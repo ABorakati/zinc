@@ -46,7 +46,7 @@ if ($HotPatch) {
     # dx records each crate's rustc command through its own rustc wrapper. A compiler cache set
     # as the global `build.rustc-wrapper` (kache, sccache) answers from its cache first, so dx
     # never sees that command ("Missing rustc capture"): turn it off for this build only.
-    $dxArgs += @("--hot-patch", '--cargo-args=--config=build.rustc-wrapper=''""''')
+    $dxArgs += @("--hot-patch", "--features", "hot-reload", '--cargo-args=--config=build.rustc-wrapper=''""''')
 }
 Push-Location $GpuiRsRoot
 try {

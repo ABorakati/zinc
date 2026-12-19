@@ -538,3 +538,71 @@ fn settings_general_exposes_and_persists_themed_window_titlebar_toggle(cx: &mut 
         "restored custom_titlebar = true should be persisted to prefs.json"
     );
 }
+
+#[gpui::test]
+fn status_bar_keeps_single_connected_indicator_and_hides_steady_sync_pill(cx: &mut TestAppContext) {
+    let mut r = open_app_rig(cx, "window-chrome-status-bar-single-connected");
+
+    // 1. Initial SyncState::Idle shows only the single connector pill and no sync pill.
+    assert!(
+        matches!(
+            r.state.read_with(r.cx, |st, _| st.sync_status.clone()),
+            zn_ui_state::SyncState::Idle
+        ),
+        "initial sync_status should be SyncState::Idle"
+    );
+    assert!(
+        r.cx.debug_bounds("status-connector-pill").is_some(),
+        "status-connector-pill should render on initial SyncState::Idle"
+    );
+    assert!(
+        r.cx.debug_bounds("status-sync-pill").is_none(),
+        "status-sync-pill must be hidden on initial SyncState::Idle"
+    );
+
+    // 2. Steady connected SyncState::Synced("Connected as ...") must not add a second pill.
+    r.state.update(r.cx, |st, cx| {
+        st.sync_status =
+            zn_ui_state::SyncState::Synced("Connected as aborakati (user 5106252)".into());
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    r.draw_frame();
+    assert!(
+        r.cx.debug_bounds("status-connector-pill").is_some(),
+        "status-connector-pill should remain visible when SyncState::Synced"
+    );
+    assert!(
+        r.cx.debug_bounds("status-sync-pill").is_none(),
+        "status-sync-pill must stay hidden when SyncState::Synced (no duplicate connected pill)"
+    );
+
+    // 3. Active SyncState::Syncing shows the transient sync pill.
+    r.state.update(r.cx, |st, cx| {
+        st.sync_status = zn_ui_state::SyncState::Syncing;
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    r.draw_frame();
+    assert!(
+        r.cx.debug_bounds("status-sync-pill").is_some(),
+        "status-sync-pill should appear during SyncState::Syncing"
+    );
+
+    // 4. Returning to steady SyncState::Synced hides the sync pill again.
+    r.state.update(r.cx, |st, cx| {
+        st.sync_status =
+            zn_ui_state::SyncState::Synced("Connected as aborakati (user 5106252)".into());
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    r.draw_frame();
+    assert!(
+        r.cx.debug_bounds("status-connector-pill").is_some(),
+        "status-connector-pill should remain visible after sync completes"
+    );
+    assert!(
+        r.cx.debug_bounds("status-sync-pill").is_none(),
+        "status-sync-pill must disappear once SyncState::Synced resumes"
+    );
+}

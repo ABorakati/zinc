@@ -417,16 +417,25 @@ impl TraceSpan {
 impl Drop for TraceSpan {
     fn drop(&mut self) {
         let dur = self.started.elapsed();
+        let slow = self.warn_threshold.is_some_and(|t| dur >= t);
+        let trace_on = trace_enabled();
+        let debug_on = log::log_enabled!(target: "zinc::trace", log::Level::Debug);
+        if !slow && !trace_on && !debug_on {
+            return;
+        }
         let dur_ms = dur.as_millis();
         let total_ms = process_start().elapsed().as_millis();
-        let slow = self.warn_threshold.is_some_and(|t| dur >= t);
-        let safe_detail = redact_sensitive(&self.detail);
-        let suffix = if safe_detail.is_empty() {
+        let suffix = if self.detail.is_empty() {
             String::new()
         } else {
-            format!(" {safe_detail}")
+            let safe_detail = redact_sensitive(&self.detail);
+            if safe_detail.is_empty() {
+                String::new()
+            } else {
+                format!(" {safe_detail}")
+            }
         };
-        if trace_enabled() {
+        if trace_on {
             eprintln!(
                 "[zn-t] span:{} {}ms (t+{}ms){}",
                 self.phase, dur_ms, total_ms, suffix
@@ -441,7 +450,7 @@ impl Drop for TraceSpan {
                 total_ms,
                 suffix
             );
-        } else {
+        } else if debug_on {
             log::debug!(
                 target: "zinc::trace",
                 "span {} {}ms (t+{}ms){}",
@@ -825,5 +834,36 @@ mod tests {
         assert!(tail.contains("async warn"));
         drop(writer);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trace_span_fast_path_drops_silently_with_sensitive_detail() {
+        let span = TraceSpan::start(
+            "test::fast_sensitive",
+            "Authorization: Bearer secret_tok_12345 api_key=abc999",
+        );
+        drop(span);
+
+        let span_under_threshold = TraceSpan::start(
+            "test::fast_threshold",
+            "password=should_not_be_redacted_on_fast_path",
+        )
+        .with_slow_warn(Duration::from_secs(3600));
+        drop(span_under_threshold);
+    }
+
+    #[test]
+    fn trace_span_slow_threshold_drops_without_panic() {
+        let slow_with_detail = TraceSpan::start(
+            "test::slow_detail",
+            "Authorization: Bearer secret_tok_12345",
+        )
+        .with_slow_warn(Duration::ZERO);
+        let _ = slow_with_detail.elapsed();
+        drop(slow_with_detail);
+
+        let slow_empty =
+            TraceSpan::start("test::slow_empty", "").with_slow_warn(Duration::ZERO);
+        drop(slow_empty);
     }
 }

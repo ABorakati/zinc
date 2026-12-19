@@ -55,18 +55,27 @@ pub use window_chrome::{
     window_drag_area, window_frame, windows_caption_buttons,
 };
 
-#[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
+/// Whether live UI hot-reload via `subsecond` is compiled in and active.
+///
+/// Always `false` in release builds and on `wasm32` targets.
+pub const HOT_RELOAD_ACTIVE: bool = cfg!(all(
+    debug_assertions,
+    feature = "hot-reload",
+    not(target_arch = "wasm32")
+));
+
+#[cfg(all(debug_assertions, feature = "hot-reload", not(target_arch = "wasm32")))]
 pub use subsecond;
 
 /// Wraps a GPUI render/handler closure in `subsecond::call` when `hot-reload` is active,
 /// enabling sub-second live UI hot-patching via `dx serve --hotpatch` without restarting the app.
 #[inline]
 pub fn hot_call<R>(mut f: impl FnMut() -> R) -> R {
-    #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
+    #[cfg(all(debug_assertions, feature = "hot-reload", not(target_arch = "wasm32")))]
     {
         subsecond::call(move || f())
     }
-    #[cfg(not(all(feature = "hot-reload", not(target_arch = "wasm32"))))]
+    #[cfg(not(all(debug_assertions, feature = "hot-reload", not(target_arch = "wasm32"))))]
     {
         f()
     }
@@ -74,12 +83,36 @@ pub fn hot_call<R>(mut f: impl FnMut() -> R) -> R {
 
 /// Registers a callback invoked whenever `subsecond` applies a live patch so GPUI repaints all windows.
 pub fn register_hot_reload_handler(handler: impl Fn() + Send + Sync + 'static) {
-    #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]
+    #[cfg(all(debug_assertions, feature = "hot-reload", not(target_arch = "wasm32")))]
     {
         subsecond::register_handler(std::sync::Arc::new(handler));
     }
-    #[cfg(not(all(feature = "hot-reload", not(target_arch = "wasm32"))))]
+    #[cfg(not(all(debug_assertions, feature = "hot-reload", not(target_arch = "wasm32"))))]
     {
         let _ = handler;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_call_executes_closure_and_returns_value() {
+        let mut called = 0usize;
+        let out = hot_call(|| {
+            called += 1;
+            42
+        });
+        assert_eq!(out, 42);
+        assert_eq!(called, 1);
+        assert_eq!(
+            HOT_RELOAD_ACTIVE,
+            cfg!(all(
+                debug_assertions,
+                feature = "hot-reload",
+                not(target_arch = "wasm32")
+            ))
+        );
     }
 }

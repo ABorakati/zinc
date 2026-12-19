@@ -1027,8 +1027,10 @@ fn open_main_window(
     };
     app_state.update(cx, |s, _| s.active_custom_titlebar = custom_titlebar);
 
-    let window = cx
-        .open_window(
+    let window = {
+        let _span = telemetry::TraceSpan::start("open_window_create", "")
+            .with_slow_warn(std::time::Duration::from_millis(250));
+        cx.open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 display_id,
@@ -1045,10 +1047,15 @@ fn open_main_window(
             },
             view,
         )
-        .map_err(|err| log::warn!("zinc-gpui: failed to open the main window: {err:#}"))
-        .ok()?;
+    }
+    .map_err(|err| log::warn!("zinc-gpui: failed to open the main window: {err:#}"))
+    .ok()?;
     // Re-apply native menus now that `ZincApp::new` has loaded user shortcuts into the keymap.
-    cx.set_menus(build_app_menus());
+    {
+        let _span = telemetry::TraceSpan::start("set_app_menus", "")
+            .with_slow_warn(std::time::Duration::from_millis(100));
+        cx.set_menus(build_app_menus());
+    }
     // The window's one "should close" handler also saves the window's frame, so the
     // frame tracker hands its closing step to the note-saving handler below.
     let save_frame_on_close: Box<dyn Fn(&mut Window, &mut App)> =
@@ -2346,21 +2353,27 @@ fn main() {
             // On Windows, `cx.activate(true)` is a no-op; explicitly activate + lift the HWND,
             // apply native DWM titlebar/border colors and `.ico` app icon.
             if started_in_tray {
+                let _span = telemetry::TraceSpan::start("window_activate_lift", "tray")
+                    .with_slow_warn(std::time::Duration::from_millis(100));
                 let _ = window.update(cx, |_view, window, _cx| {
                     window.minimize_window();
                 });
                 win_native::apply_window_icon();
                 sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
             } else {
-                let _ = window.update(cx, |view, window, cx| {
-                    let fh = view.focus_handle(cx);
-                    window.focus(&fh, cx);
-                    window.activate_window();
-                    cx.activate(true);
-                });
-                win_native::force_show_and_lift(launch.focus_dialog);
-                win_native::apply_window_icon();
-                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                {
+                    let _span = telemetry::TraceSpan::start("window_activate_lift", "")
+                        .with_slow_warn(std::time::Duration::from_millis(100));
+                    let _ = window.update(cx, |view, window, cx| {
+                        let fh = view.focus_handle(cx);
+                        window.focus(&fh, cx);
+                        window.activate_window();
+                        cx.activate(true);
+                    });
+                    win_native::force_show_and_lift(launch.focus_dialog);
+                    win_native::apply_window_icon();
+                    sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+                }
 
                 let focus_dialog = launch.focus_dialog;
                 let win_handle = window;
@@ -2392,9 +2405,13 @@ fn main() {
                 .update(cx, |_view, _window, cx| cx.entity())
                 .expect("ZincApp entity available");
             // Mount the docked right-edge citation handle on initial startup when enabled.
-            app_entity_poll.update(cx, |view, cx| {
-                view.sync_edge_cite_panel(cx);
-            });
+            {
+                let _span = telemetry::TraceSpan::start("edge_cite_init", "")
+                    .with_slow_warn(std::time::Duration::from_millis(100));
+                app_entity_poll.update(cx, |view, cx| {
+                    view.sync_edge_cite_panel(cx);
+                });
+            }
             // React immediately to pin/edge-sidebar state changes without waiting for the poll tick.
             let app_entity_obs = app_entity_poll.clone();
             let panel_sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));

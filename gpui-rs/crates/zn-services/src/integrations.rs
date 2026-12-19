@@ -285,6 +285,10 @@ fn host_targets_for_os(
 
 #[cfg(target_os = "windows")]
 const WORD_ADDIN_KEY: &str = r"HKCU\Software\Microsoft\Office\Word\Addins\ZoteroNext.WordAddIn";
+#[cfg(target_os = "windows")]
+const WORD_LAUNCHER_KEY: &str = r"HKCU\Software\ZoteroNextWord";
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const WORD_STAGE_DIR_NAME: &str = "zinc-word-addin";
 
 #[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 const UNSUPPORTED_WORD_MSG: &str =
@@ -408,9 +412,11 @@ mod native_impl {
 #[derive(Debug, Clone)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct IntegrationPaths {
+    repo_root: PathBuf,
     word_install: PathBuf,
     word_uninstall: PathBuf,
     word_built: PathBuf,
+    word_is_packaged: bool,
     host_install: PathBuf,
     host_uninstall: PathBuf,
     host_exe: PathBuf,
@@ -499,7 +505,8 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
         .join("dist")
         .join("addin")
         .join("ZoteroNextWord.dll");
-    let word_built = if packaged_word_dll.is_file() {
+    let word_is_packaged = packaged_word_dll.is_file();
+    let word_built = if word_is_packaged {
         packaged_word_dll
     } else {
         dev_word_dll
@@ -550,9 +557,11 @@ fn integration_paths(repo: &Path) -> IntegrationPaths {
     }
 
     IntegrationPaths {
+        repo_root: repo.to_path_buf(),
         word_install: repo.join("word").join("install.ps1"),
         word_uninstall: repo.join("word").join("uninstall.ps1"),
         word_built,
+        word_is_packaged,
         host_install,
         host_uninstall,
         host_exe,
@@ -1130,19 +1139,419 @@ fn is_word_running() -> bool {
     out.to_ascii_uppercase().contains("WINWORD.EXE")
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StagedWordAddin {
+    pub slot_name: String,
+    pub slot_dir: PathBuf,
+    pub word_dir: PathBuf,
+    pub addin_dir: PathBuf,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn word_stage_root(local_app_data: &Path) -> PathBuf {
+    local_app_data.join(WORD_STAGE_DIR_NAME)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn path_is_under(child: &Path, parent: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let c = norm(child);
+    let par = norm(parent);
+    if par.is_empty() {
+        return false;
+    }
+    c == par || c.strip_prefix(&par).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn should_stage_word_addin(
+    repo: &Path,
+    word_is_packaged: bool,
+    local_app_data: Option<&Path>,
+) -> bool {
+    if word_is_packaged {
+        return true;
+    }
+    if let Some(lad) = local_app_data {
+        return path_is_under(repo, &lad.join("Zinc"));
+    }
+    false
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn sanitize_word_stage_tag(raw: &str) -> String {
+    let mut s = raw.trim_start_matches('\u{feff}').trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && (bytes[0] == b'v' || bytes[0] == b'V') && bytes[1].is_ascii_digit() {
+        s = &s[1..];
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut last_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
+            if ch == '-' {
+                if !last_dash {
+                    out.push('-');
+                    last_dash = true;
+                }
+            } else {
+                out.push(ch);
+                last_dash = false;
+            }
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(['.', '-']);
+    if trimmed.len() <= 64 {
+        trimmed.to_owned()
+    } else {
+        trimmed[..64].trim_end_matches(['.', '-']).to_owned()
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn unix_secs_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn word_stage_tag_for_repo(repo: &Path, word_dll: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(repo.join("version.txt")) {
+        let tag = sanitize_word_stage_tag(&raw);
+        if !tag.is_empty() {
+            return tag;
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(word_dll) {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        return format!("{}-{mtime}", meta.len());
+    }
+    unix_secs_now().to_string()
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_plain_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn copy_dir_recursive(src: &Path, dst: &Path, skip_top_level: &[&str]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && skip_top_level.iter().any(|skip| name_str.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(name);
+        if ft.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path, &[])?;
+        } else if ft.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn file_is_locked(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+    {
+        Ok(_) => false,
+        Err(e) => {
+            matches!(e.kind(), std::io::ErrorKind::PermissionDenied)
+                || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "windows"), test))]
+fn file_is_locked(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|m| m.permissions().readonly())
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn dir_has_locked_dll(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if ft.is_dir() {
+            if dir_has_locked_dll(&path) {
+                return true;
+            }
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            && file_is_locked(&path)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn is_word_slot_locked(slot_dir: &Path) -> bool {
+    let addin_dir = slot_dir.join("word").join("addin");
+    if !addin_dir.is_dir() {
+        return false;
+    }
+    dir_has_locked_dll(&addin_dir)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn stage_word_addin_with(
+    repo: &Path,
+    word_dll: &Path,
+    stage_root: &Path,
+    now_secs: u64,
+    is_locked: impl Fn(&Path) -> bool,
+) -> Result<StagedWordAddin, String> {
+    let src_word_dir = repo.join("word");
+    if !src_word_dir.is_dir() {
+        return Err(format!(
+            "Source Word add-in folder not found: {}",
+            src_word_dir.display()
+        ));
+    }
+    std::fs::create_dir_all(stage_root).map_err(|e| {
+        format!(
+            "failed to create Word add-in staging directory {}: {e}",
+            stage_root.display()
+        )
+    })?;
+
+    let tag = word_stage_tag_for_repo(repo, word_dll);
+    let mut slot_name = format!("v{tag}");
+    let mut slot_dir = stage_root.join(&slot_name);
+    if slot_dir.exists() && is_locked(&slot_dir) {
+        slot_name = format!("v{tag}-{now_secs}");
+        slot_dir = stage_root.join(&slot_name);
+        let mut attempt = 1u64;
+        while slot_dir.exists() && is_locked(&slot_dir) {
+            slot_name = format!("v{tag}-{now_secs}-{attempt}");
+            slot_dir = stage_root.join(&slot_name);
+            attempt += 1;
+        }
+    }
+
+    let pid = std::process::id();
+    let mut tmp_dir = stage_root.join(format!(".staging-{pid}-{now_secs}"));
+    let mut tmp_idx = 1u64;
+    while tmp_dir.exists() {
+        tmp_dir = stage_root.join(format!(".staging-{pid}-{now_secs}-{tmp_idx}"));
+        tmp_idx += 1;
+    }
+
+    let tmp_word_dir = tmp_dir.join("word");
+    let copy_res = copy_dir_recursive(&src_word_dir, &tmp_word_dir, &["dist"]).and_then(|()| {
+        let dev_addin = src_word_dir.join("dist").join("addin");
+        if !tmp_word_dir.join("addin").is_dir() && dev_addin.is_dir() {
+            copy_dir_recursive(&dev_addin, &tmp_word_dir.join("addin"), &[])?;
+        }
+        Ok(())
+    });
+    if let Err(e) = copy_res {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "failed to copy Word add-in files into {}: {e}",
+            tmp_word_dir.display()
+        ));
+    }
+
+    if slot_dir.exists() && std::fs::remove_dir_all(&slot_dir).is_err() {
+        slot_name = format!("v{tag}-{now_secs}");
+        slot_dir = stage_root.join(&slot_name);
+        let mut attempt = 1u64;
+        while slot_dir.exists() {
+            slot_name = format!("v{tag}-{now_secs}-{attempt}");
+            slot_dir = stage_root.join(&slot_name);
+            attempt += 1;
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_dir, &slot_dir) {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(format!(
+            "failed to finalize Word add-in slot {}: {e}",
+            slot_dir.display()
+        ));
+    }
+
+    let word_dir = slot_dir.join("word");
+    let addin_dir = word_dir.join("addin");
+    Ok(StagedWordAddin {
+        slot_name,
+        slot_dir,
+        word_dir,
+        addin_dir,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn stage_word_addin(
+    repo: &Path,
+    word_dll: &Path,
+    stage_root: &Path,
+) -> Result<StagedWordAddin, String> {
+    stage_word_addin_with(repo, word_dll, stage_root, unix_secs_now(), is_word_slot_locked)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn prune_old_word_stage_slots(stage_root: &Path, keep_slot_name: &str) {
+    if !is_plain_dir(stage_root) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(stage_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == keep_slot_name {
+            continue;
+        }
+        if !name_str.starts_with('v') && !name_str.starts_with(".staging-") {
+            continue;
+        }
+        let path = entry.path();
+        if !is_plain_dir(&path) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn remove_word_stage_root(stage_root: &Path) {
+    if !is_plain_dir(stage_root) {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(stage_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with('v') && !name_str.starts_with(".staging-") {
+                continue;
+            }
+            let path = entry.path();
+            if is_plain_dir(&path) {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(stage_root);
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(super) fn latest_staged_word_dir(stage_root: &Path) -> Option<PathBuf> {
+    if !is_plain_dir(stage_root) {
+        return None;
+    }
+    let mut slots: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(stage_root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if !name_str.starts_with('v') {
+                return None;
+            }
+            let path = entry.path();
+            if !is_plain_dir(&path) {
+                return None;
+            }
+            let mtime = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, path.join("word")))
+        })
+        .collect();
+    slots.sort_by(|a, b| b.0.cmp(&a.0));
+    slots
+        .into_iter()
+        .map(|(_, word_dir)| word_dir)
+        .find(|word_dir| {
+            word_dir.join("uninstall.ps1").is_file()
+                || word_dir
+                    .join("addin")
+                    .join("ZoteroNextWord.dll")
+                    .is_file()
+        })
+}
+
+#[cfg(target_os = "windows")]
+fn reg_set_string_value(key: &str, name: &str, value: &Path) -> Result<(), String> {
+    let val_str = value.to_string_lossy().into_owned();
+    let (code, out) = run_hidden(
+        "reg",
+        &["add", key, "/v", name, "/t", "REG_SZ", "/d", &val_str, "/f"],
+    );
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("reg add {key} /v {name} failed: {}", tail_lines(&out)))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_powershell_args(script: &Path, extra_args: &[&str]) -> (i32, String) {
+    let script_str = script.to_string_lossy().into_owned();
+    let mut args = vec![
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        &script_str,
+    ];
+    args.extend_from_slice(extra_args);
+    run_hidden("powershell.exe", &args)
+}
+
 #[cfg(target_os = "windows")]
 fn run_powershell(script: &Path) -> (i32, String) {
-    let script_str = script.to_string_lossy().into_owned();
-    run_hidden(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script_str,
-        ],
-    )
+    run_powershell_args(script, &[])
 }
 
 #[cfg(target_os = "windows")]
@@ -1386,29 +1795,115 @@ fn handle_word_action(action: &str, p: &IntegrationPaths) -> Option<ApiResponse>
                 &json!({ "error": "Close Microsoft Word first, then try again." }),
             ));
         }
-        if action == "install" && !p.word_built.is_file() {
+        if action == "install" {
+            if !p.word_built.is_file() {
+                return Some(json_resp(
+                    409,
+                    &json!({ "error": "The Word add-in is not built yet (run word\\build.ps1)." }),
+                ));
+            }
+            if !p.word_install.is_file() {
+                return Some(json_resp(
+                    404,
+                    &json!({ "error": format!("Word {action} script not found: {}", p.word_install.display()) }),
+                ));
+            }
+            let local_app_data = windows_local_app_data().ok();
+            let use_staging = should_stage_word_addin(
+                &p.repo_root,
+                p.word_is_packaged,
+                local_app_data.as_deref(),
+            );
+            let (code, out) = if use_staging {
+                let lad = match local_app_data {
+                    Some(dir) => dir,
+                    None => {
+                        return Some(json_resp(
+                            500,
+                            &json!({ "error": "LOCALAPPDATA environment variable is not set." }),
+                        ));
+                    }
+                };
+                let stage_root = word_stage_root(&lad);
+                let staged = match stage_word_addin(&p.repo_root, &p.word_built, &stage_root) {
+                    Ok(s) => s,
+                    Err(msg) => return Some(json_resp(500, &json!({ "error": msg }))),
+                };
+                let app_exe = p.repo_root.join("zinc-gpui.exe");
+                let fallback_exe = p.repo_root.join("zotero-next-gpui.exe");
+                let launcher = if app_exe.is_file() {
+                    Some(app_exe)
+                } else if fallback_exe.is_file() {
+                    Some(fallback_exe)
+                } else {
+                    None
+                };
+                if let Some(exe) = launcher
+                    && let Err(msg) = reg_set_string_value(WORD_LAUNCHER_KEY, "Launcher", &exe)
+                {
+                    log::info!("could not update Word Launcher registry value: {msg}");
+                }
+                let staged_script = staged.word_dir.join("install.ps1");
+                let script = if staged_script.is_file() {
+                    &staged_script
+                } else {
+                    &p.word_install
+                };
+                let addin_arg = staged.addin_dir.to_string_lossy().into_owned();
+                let res = run_powershell_args(script, &["-AddinDir", &addin_arg]);
+                if res.0 == 0 {
+                    prune_old_word_stage_slots(&stage_root, &staged.slot_name);
+                }
+                res
+            } else {
+                run_powershell(&p.word_install)
+            };
+            if code != 0 {
+                return Some(json_resp(
+                    500,
+                    &json!({ "error": format!("The {action}er failed: {}", tail_lines(&out)) }),
+                ));
+            }
             return Some(json_resp(
-                409,
-                &json!({ "error": "The Word add-in is not built yet (run word\\build.ps1)." }),
+                200,
+                &json!({ "ok": true, "status": integrations_status() }),
             ));
         }
-        let script = if action == "install" {
-            &p.word_install
-        } else {
+
+        // uninstall
+        let stage_root = windows_local_app_data().ok().map(|lad| word_stage_root(&lad));
+        let staged_word_dir = stage_root.as_deref().and_then(latest_staged_word_dir);
+        let staged_uninstall = staged_word_dir.as_ref().map(|d| d.join("uninstall.ps1"));
+        let script = if p.word_uninstall.is_file() {
             &p.word_uninstall
-        };
-        if !script.is_file() {
+        } else if let Some(ref s) = staged_uninstall
+            && s.is_file()
+        {
+            s
+        } else {
             return Some(json_resp(
                 404,
-                &json!({ "error": format!("Word {action} script not found: {}", script.display()) }),
+                &json!({ "error": format!("Word {action} script not found: {}", p.word_uninstall.display()) }),
             ));
-        }
-        let (code, out) = run_powershell(script);
+        };
+        let staged_addin = staged_word_dir
+            .as_ref()
+            .map(|d| d.join("addin"))
+            .filter(|d| d.join("ZoteroNextWord.dll").is_file());
+        let (code, out) = if let Some(ref addin_dir) = staged_addin {
+            let addin_arg = addin_dir.to_string_lossy().into_owned();
+            run_powershell_args(script, &["-AddinDir", &addin_arg])
+        } else {
+            run_powershell(script)
+        };
         if code != 0 {
             return Some(json_resp(
                 500,
                 &json!({ "error": format!("The {action}er failed: {}", tail_lines(&out)) }),
             ));
+        }
+        if let Some(ref root) = stage_root {
+            remove_word_stage_root(root);
         }
         Some(json_resp(
             200,
@@ -2319,6 +2814,231 @@ mod tests {
             parsed_win["allowed_origins"],
             json!([default_chrome_origin, custom_chrome_origin])
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn word_stage_tag_sanitizes_version_and_falls_back_to_dll_metadata() {
+        assert_eq!(
+            native_impl::sanitize_word_stage_tag("\u{feff} 0.6.0+abc1234-20261219 \r\n"),
+            "0.6.0-abc1234-20261219"
+        );
+        assert_eq!(native_impl::sanitize_word_stage_tag("v0.6.0"), "0.6.0");
+        assert_eq!(native_impl::sanitize_word_stage_tag("V1.2.3-beta.1"), "1.2.3-beta.1");
+        assert_eq!(native_impl::sanitize_word_stage_tag("  ..///..  "), "");
+        assert_eq!(native_impl::sanitize_word_stage_tag("dev/branch:1"), "dev-branch-1");
+        let long = format!("0.6.0-{}", "a".repeat(90));
+        let sanitized_long = native_impl::sanitize_word_stage_tag(&long);
+        assert!(sanitized_long.len() <= 64);
+        assert!(!sanitized_long.ends_with('.') && !sanitized_long.ends_with('-'));
+
+        let root = scratch_dir("word-stage-tag");
+        let dll = root.join("word").join("addin").join("ZoteroNextWord.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, b"1234567890").unwrap();
+
+        // No version.txt -> deterministic `<len>-<mtime>` fallback.
+        let fallback = native_impl::word_stage_tag_for_repo(&root, &dll);
+        assert!(
+            fallback.starts_with("10-"),
+            "expected DLL length prefix in fallback tag, got {fallback}"
+        );
+
+        // Blank/invalid version.txt still falls back.
+        std::fs::write(root.join("version.txt"), "  ///  ").unwrap();
+        assert_eq!(native_impl::word_stage_tag_for_repo(&root, &dll), fallback);
+
+        // Valid version.txt wins.
+        std::fs::write(root.join("version.txt"), "\u{feff}0.6.0+deadbeef-20261219\n").unwrap();
+        assert_eq!(
+            native_impl::word_stage_tag_for_repo(&root, &dll),
+            "0.6.0-deadbeef-20261219"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn should_stage_word_addin_matches_packaged_and_velopack_dirs() {
+        let lad = Path::new(r"C:\Users\Ada\AppData\Local");
+        // Packaged layout always stages externally.
+        assert!(native_impl::should_stage_word_addin(
+            Path::new(r"C:\Custom\Zinc"),
+            true,
+            Some(lad)
+        ));
+        // Dev layout inside %LOCALAPPDATA%\Zinc (case-insensitive) stages externally.
+        assert!(native_impl::should_stage_word_addin(
+            Path::new(r"c:\users\ada\appdata\local\zinc\current"),
+            false,
+            Some(lad)
+        ));
+        // Sibling prefix %LOCALAPPDATA%\ZincOther must not match %LOCALAPPDATA%\Zinc.
+        assert!(!native_impl::should_stage_word_addin(
+            Path::new(r"C:\Users\Ada\AppData\Local\ZincOther\current"),
+            false,
+            Some(lad)
+        ));
+        // Dev checkout outside %LOCALAPPDATA%\Zinc does not stage externally.
+        assert!(!native_impl::should_stage_word_addin(
+            Path::new(r"C:\Users\Ada\zotero-next"),
+            false,
+            Some(lad)
+        ));
+        assert_eq!(
+            native_impl::word_stage_root(lad),
+            lad.join("zinc-word-addin")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stage_word_addin_preserves_relative_layout_and_skips_dev_dist() {
+        let root = scratch_dir("word-stage-layout");
+        let repo = root.join("app");
+        let stage_root = root.join("zinc-word-addin");
+        let word = repo.join("word");
+        std::fs::create_dir_all(word.join("addin").join("sidebar")).unwrap();
+        std::fs::create_dir_all(word.join("sidebar").join("dist")).unwrap();
+        std::fs::create_dir_all(word.join("dist").join("old")).unwrap();
+        let dll = word.join("addin").join("ZoteroNextWord.dll");
+        std::fs::write(&dll, b"dll-v1").unwrap();
+        std::fs::write(word.join("addin").join("WebView2Loader.dll"), b"wv2").unwrap();
+        std::fs::write(word.join("addin").join("sidebar").join("index.html"), b"<h1>addin-sidebar</h1>").unwrap();
+        std::fs::write(word.join("sidebar").join("dist").join("index.html"), b"<h1>word-sidebar</h1>").unwrap();
+        std::fs::write(word.join("install.ps1"), b"# install").unwrap();
+        std::fs::write(word.join("uninstall.ps1"), b"# uninstall").unwrap();
+        std::fs::write(word.join("dist").join("old").join("skip.txt"), b"skip").unwrap();
+        std::fs::write(repo.join("version.txt"), "0.6.0+abc1234").unwrap();
+
+        let staged = native_impl::stage_word_addin_with(&repo, &dll, &stage_root, 1_700_000_000, |_| false)
+            .expect("stage packaged word add-in");
+
+        assert_eq!(staged.slot_name, "v0.6.0-abc1234");
+        assert_eq!(staged.slot_dir, stage_root.join("v0.6.0-abc1234"));
+        assert_eq!(staged.word_dir, staged.slot_dir.join("word"));
+        assert_eq!(staged.addin_dir, staged.word_dir.join("addin"));
+        assert_eq!(std::fs::read(staged.addin_dir.join("ZoteroNextWord.dll")).unwrap(), b"dll-v1");
+        assert_eq!(std::fs::read(staged.addin_dir.join("WebView2Loader.dll")).unwrap(), b"wv2");
+        assert_eq!(
+            std::fs::read(staged.addin_dir.join("sidebar").join("index.html")).unwrap(),
+            b"<h1>addin-sidebar</h1>"
+        );
+        assert_eq!(
+            std::fs::read(staged.word_dir.join("sidebar").join("dist").join("index.html")).unwrap(),
+            b"<h1>word-sidebar</h1>"
+        );
+        assert!(staged.word_dir.join("install.ps1").is_file());
+        assert!(staged.word_dir.join("uninstall.ps1").is_file());
+        assert!(!staged.word_dir.join("dist").exists());
+
+        // Dev layout inside Velopack dir (only word/dist/addin exists) promotes dist/addin -> word/addin.
+        let dev_repo = root.join("dev-app");
+        let dev_dll = dev_repo.join("word").join("dist").join("addin").join("ZoteroNextWord.dll");
+        std::fs::create_dir_all(dev_dll.parent().unwrap()).unwrap();
+        std::fs::write(&dev_dll, b"dev-dll").unwrap();
+        std::fs::write(dev_repo.join("version.txt"), "0.6.1").unwrap();
+        let dev_staged =
+            native_impl::stage_word_addin_with(&dev_repo, &dev_dll, &stage_root, 1_700_000_005, |_| false)
+                .expect("stage dev layout word add-in");
+        assert_eq!(
+            std::fs::read(dev_staged.addin_dir.join("ZoteroNextWord.dll")).unwrap(),
+            b"dev-dll"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stage_word_addin_picks_timestamped_fallback_when_slot_locked_and_prunes_old_slots() {
+        let root = scratch_dir("word-stage-lock-prune");
+        let repo = root.join("app");
+        let stage_root = root.join("zinc-word-addin");
+        let dll = repo.join("word").join("addin").join("ZoteroNextWord.dll");
+        std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+        std::fs::write(&dll, b"dll-v2").unwrap();
+        std::fs::write(repo.join("word").join("install.ps1"), b"# install").unwrap();
+        std::fs::write(repo.join("word").join("uninstall.ps1"), b"# uninstall").unwrap();
+        std::fs::write(repo.join("version.txt"), "0.6.0").unwrap();
+
+        // Pre-populate v0.6.0 and v0.6.0-1700000100 as locked, plus older unlocked slots and an unrelated folder.
+        let locked_primary = stage_root.join("v0.6.0");
+        let locked_ts = stage_root.join("v0.6.0-1700000100");
+        let old_slot = stage_root.join("v0.5.5");
+        let leftover_tmp = stage_root.join(".staging-999-123");
+        let unrelated = stage_root.join("notes");
+        for dir in [&locked_primary, &locked_ts, &old_slot, &leftover_tmp, &unrelated] {
+            std::fs::create_dir_all(dir.join("word").join("addin")).unwrap();
+        }
+        std::fs::write(locked_primary.join("word").join("addin").join("ZoteroNextWord.dll"), b"old-locked").unwrap();
+        std::fs::write(locked_ts.join("word").join("addin").join("ZoteroNextWord.dll"), b"ts-locked").unwrap();
+        std::fs::write(old_slot.join("word").join("addin").join("ZoteroNextWord.dll"), b"v055").unwrap();
+
+        let staged = native_impl::stage_word_addin_with(
+            &repo,
+            &dll,
+            &stage_root,
+            1_700_000_100,
+            |slot| slot == locked_primary || slot == locked_ts,
+        )
+        .expect("stage fallback slot");
+
+        assert_eq!(staged.slot_name, "v0.6.0-1700000100-1");
+        assert_eq!(std::fs::read(staged.addin_dir.join("ZoteroNextWord.dll")).unwrap(), b"dll-v2");
+        // Locked slots were not overwritten.
+        assert_eq!(
+            std::fs::read(locked_primary.join("word").join("addin").join("ZoteroNextWord.dll")).unwrap(),
+            b"old-locked"
+        );
+
+        // Prune older unlocked slots while preserving the active slot and unrelated folders.
+        native_impl::prune_old_word_stage_slots(&stage_root, &staged.slot_name);
+        assert!(staged.slot_dir.is_dir());
+        assert!(unrelated.is_dir());
+        assert!(!old_slot.exists());
+        assert!(!leftover_tmp.exists());
+
+        // Real unremovable/read-only file check: mark v0.6.0 DLL read-only so real lock detector sees it.
+        let ro_dll = stage_root.join("v0.6.0").join("word").join("addin").join("ZoteroNextWord.dll");
+        std::fs::create_dir_all(ro_dll.parent().unwrap()).unwrap();
+        std::fs::write(&ro_dll, b"readonly").unwrap();
+        let mut perms = std::fs::metadata(&ro_dll).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_dll, perms).unwrap();
+        assert!(native_impl::is_word_slot_locked(&stage_root.join("v0.6.0")));
+        let ro_staged = native_impl::stage_word_addin_with(
+            &repo,
+            &dll,
+            &stage_root,
+            1_700_000_200,
+            native_impl::is_word_slot_locked,
+        )
+        .expect("stage around readonly dll");
+        assert_eq!(ro_staged.slot_name, "v0.6.0-1700000200");
+
+        // Restore writable bit before cleanup so remove_word_stage_root deletes everything cleanly.
+        let mut perms = std::fs::metadata(&ro_dll).unwrap().permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            perms.set_mode(0o644);
+        }
+        #[cfg(not(unix))]
+        {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+        }
+        let _ = std::fs::set_permissions(&ro_dll, perms);
+
+        assert!(native_impl::latest_staged_word_dir(&stage_root).is_some());
+        native_impl::remove_word_stage_root(&stage_root);
+        assert!(!ro_staged.slot_dir.exists());
+        // Unrelated directory prevents stage_root itself from being wiped.
+        assert!(unrelated.is_dir());
 
         let _ = std::fs::remove_dir_all(&root);
     }

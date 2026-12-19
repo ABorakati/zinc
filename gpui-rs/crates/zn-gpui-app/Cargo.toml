@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [features]
 test-support = []
-default = ["hot-reload", "v8", "velopack"]
+default = ["velopack"]
 # Live code patching under `dx serve --hot-patch` (debug builds only; the GPUI build script
 # leaves it out of release builds): GPUI connects to the dx server and swaps in patched code.
 hot-reload = ["zn-ui-theme/hot-reload", "gpui/hot-reload"]
@@ -59,7 +59,7 @@ embed-resource = "3.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zn-db.workspace = true
-gpui = { workspace = true, features = ["hot-reload", "test-support"] }
+gpui = { workspace = true, features = ["test-support"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 

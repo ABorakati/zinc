@@ -88,6 +88,7 @@ pub fn restart_to_update(
 
 /// The "Downloaded" row of the Updates section: the version, "Restart to Update" (unless this
 /// copy installs by hand, with the reason), and "Open Folder".
+#[allow(clippy::too_many_arguments)]
 pub fn downloaded_row(
     meta: &SettingMeta,
     last: bool,
@@ -95,6 +96,7 @@ pub fn downloaded_row(
     path: &Path,
     manifest: &UpdateManifest,
     manual_reason: Option<&String>,
+    install_error: Option<&String>,
     state: &Entity<AppState>,
     theme: &ThemeTokens,
     cx: &mut Context<SettingsView>,
@@ -154,6 +156,24 @@ pub fn downloaded_row(
     );
 
     let mut panel = div().flex().flex_col().gap(px(6.)).w_full().child(row);
+    if let Some(err) = install_error {
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .child(status_badge("Update paused", BadgeTone::Warning, theme))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(err.clone()),
+                ),
+        );
+    }
     if let Some(reason) = manual_reason {
         panel = panel.child(
             div()

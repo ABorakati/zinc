@@ -735,7 +735,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         if: matrix.os == 'windows-latest'
         with:
-          bun-version: 1.4.5
+          bun-version: 1.5.0
 
       - name: Set up .NET 10 (for Velopack vpk CLI)
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
@@ -750,6 +750,16 @@ jobs:
           $vpkDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           $env:PATH = "$vpkDir$([IO.Path]::PathSeparator)$env:PATH"
           vpk --help | Select-Object -First 4
+
+      - name: Verify end-to-end Velopack 0.5.5 -> 0.6.0 update & relaunch (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: pwsh -NoProfile -File gpui-rs/scripts/test-velopack-e2e.ps1
+
+      - name: Verify end-to-end Velopack 0.5.5 -> 0.6.0 update & relaunch (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: bash gpui-rs/scripts/test-velopack-e2e.sh
 
       - name: Package Windows Velopack installer & portable ZIP (with Word add-in and connector)
         if: matrix.os == 'windows-latest'
@@ -942,6 +952,11 @@ jobs:
           dotnet tool install -g vpk --version 1.2.161
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
           "$HOME/.dotnet/tools/vpk" --help | head -n 4
+
+      - name: Verify end-to-end Velopack 0.5.5 -> 0.6.0 update & relaunch (macOS)
+        if: needs.gate.outputs.macos_package == 'true'
+        shell: bash
+        run: bash gpui-rs/scripts/test-velopack-e2e.sh
 
       - name: Package macOS Velopack installer & updater bundle
         if: needs.gate.outputs.macos_package == 'true'

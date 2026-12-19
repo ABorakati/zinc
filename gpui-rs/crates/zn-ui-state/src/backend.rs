@@ -551,6 +551,10 @@ pub struct AppState {
     /// Notifications added since the tray last opened; the bell's unread badge.
     pub unread_notifications: usize,
     pub notification_tray_open: bool,
+    /// Pending action triggered from an update notification button (consumed by `SettingsView`).
+    pub pending_update_action: Option<PendingUpdateNotificationAction>,
+    /// Update version ignored for the current session so quiet checks do not re-notify.
+    pub ignored_update_version: Option<String>,
     next_toast_id: u64,
     next_toast_hide_token: u64,
     export_collection_key: Option<String>,
@@ -1434,6 +1438,8 @@ impl AppState {
             notifications: Vec::new(),
             unread_notifications: 0,
             notification_tray_open: false,
+            pending_update_action: None,
+            ignored_update_version: None,
             next_toast_id: 1,
             next_toast_hide_token: 1,
             export_collection_key: None,
@@ -2257,13 +2263,164 @@ impl AppState {
     }
 
     /// Show an update in the tray until dismissed or replaced by a newer update.
-    pub fn update_notification(&mut self, title: impl Into<String>, desc: Option<String>, kind: ToastKind, cx: &mut Context<Self>) {
-        let old: Vec<u64> = self.notifications.iter().filter(|n| n.is_update).map(|n| n.id).collect();
-        for id in old { self.dismiss_notification(id, cx); }
+    pub fn update_notification(
+        &mut self,
+        title: impl Into<String>,
+        desc: Option<String>,
+        kind: ToastKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_notification_with_phase(title, desc, kind, None, cx);
+    }
+
+    /// Show an update notification with optional lifecycle phase driving action buttons in both
+    /// the live toast and the notification tray.
+    pub fn update_notification_with_phase(
+        &mut self,
+        title: impl Into<String>,
+        desc: Option<String>,
+        kind: ToastKind,
+        phase: Option<UpdateNotificationPhase>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut old: Vec<u64> = self
+            .notifications
+            .iter()
+            .filter(|n| n.is_update)
+            .map(|n| n.id)
+            .collect();
+        for t in &self.toasts {
+            if t.update_phase.is_some() && !old.contains(&t.id) {
+                old.push(t.id);
+            }
+        }
+        for id in old {
+            self.dismiss_notification(id, cx);
+        }
         let id = self.next_toast_id;
+        self.next_toast_id += 1;
         let title = title.into();
-        self.toast(title.clone(), desc.clone(), kind, cx);
-        self.record_notification(id, title, desc, kind, true);
+        let hide_secs = match &phase {
+            Some(
+                UpdateNotificationPhase::Available { .. }
+                | UpdateNotificationPhase::ReadyToRestart { .. },
+            ) => Some(TOAST_UPDATE_AUTO_HIDE_SECS),
+            Some(UpdateNotificationPhase::Downloading { .. }) => Some(TOAST_PROGRESS_AUTO_HIDE_SECS),
+            None => kind.auto_hide_secs(),
+        };
+        self.push_toast_with_phase(id, title.clone(), desc.clone(), kind, phase.clone());
+        if let Some(secs) = hide_secs {
+            self.schedule_toast_hide(id, secs, cx);
+        }
+        self.record_notification_with_phase(id, title, desc, kind, true, phase);
+        cx.notify();
+    }
+
+    /// Update download progress in place on any live update toast and tray entry without bumping
+    /// unread counts or creating duplicate entries.
+    pub fn set_update_notification_progress(
+        &mut self,
+        version: &str,
+        received: u64,
+        total: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let new_phase = UpdateNotificationPhase::Downloading {
+            version: version.to_owned(),
+            received,
+            total,
+        };
+        let desc = if total > 0 {
+            let pct = ((received.min(total) as f64 / total as f64) * 100.0).round() as u32;
+            format!("Downloading update… {pct}%")
+        } else {
+            "Downloading update…".to_owned()
+        };
+        let mut changed = false;
+        let mut refreshed_toasts = Vec::new();
+        for entry in &mut self.notifications {
+            if entry.is_update {
+                entry.update_phase = Some(new_phase.clone());
+                entry.description = Some(desc.clone());
+                changed = true;
+            }
+        }
+        for toast in &mut self.toasts {
+            if toast.update_phase.is_some() {
+                toast.update_phase = Some(new_phase.clone());
+                toast.description = Some(desc.clone());
+                refreshed_toasts.push(toast.id);
+                changed = true;
+            }
+        }
+        for id in refreshed_toasts {
+            self.schedule_toast_hide(id, TOAST_PROGRESS_AUTO_HIDE_SECS, cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Handle clicking an action button on an update toast or notification tray entry.
+    pub fn trigger_update_notification_action(
+        &mut self,
+        id: u64,
+        action: PendingUpdateNotificationAction,
+        cx: &mut Context<Self>,
+    ) {
+        let version = self
+            .notifications
+            .iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.update_phase.as_ref())
+            .or_else(|| {
+                self.toasts
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.update_phase.as_ref())
+            })
+            .map(|phase| match phase {
+                UpdateNotificationPhase::Available { version, .. }
+                | UpdateNotificationPhase::Downloading { version, .. }
+                | UpdateNotificationPhase::ReadyToRestart { version, .. } => version.clone(),
+            });
+
+        match action {
+            PendingUpdateNotificationAction::IgnoreForNow => {
+                if let Some(ver) = version {
+                    self.ignored_update_version = Some(ver);
+                }
+                let mut remove_ids = vec![id];
+                for n in &self.notifications {
+                    if n.is_update && !remove_ids.contains(&n.id) {
+                        remove_ids.push(n.id);
+                    }
+                }
+                for t in &self.toasts {
+                    if t.update_phase.is_some() && !remove_ids.contains(&t.id) {
+                        remove_ids.push(t.id);
+                    }
+                }
+                for rm_id in remove_ids {
+                    self.dismiss_notification(rm_id, cx);
+                }
+                self.pending_update_action = Some(PendingUpdateNotificationAction::IgnoreForNow);
+            }
+            PendingUpdateNotificationAction::Download => {
+                self.pending_update_action = Some(PendingUpdateNotificationAction::Download);
+            }
+            PendingUpdateNotificationAction::RestartToUpdate => {
+                self.notification_tray_open = false;
+                self.dismiss_toast(id, cx);
+                self.pending_update_action =
+                    Some(PendingUpdateNotificationAction::RestartToUpdate);
+            }
+            PendingUpdateNotificationAction::OpenUpdatesSettings => {
+                self.dismiss_toast(id, cx);
+                self.notification_tray_open = false;
+                self.open_settings(Some("updates"), cx);
+            }
+        }
         cx.notify();
     }
 
@@ -2324,11 +2481,23 @@ impl AppState {
 
     /// Put a temporary toast on screen, dropping the oldest once the stack is full.
     fn push_toast(&mut self, id: u64, title: String, desc: Option<String>, kind: ToastKind) {
+        self.push_toast_with_phase(id, title, desc, kind, None);
+    }
+
+    fn push_toast_with_phase(
+        &mut self,
+        id: u64,
+        title: String,
+        desc: Option<String>,
+        kind: ToastKind,
+        update_phase: Option<UpdateNotificationPhase>,
+    ) {
         self.toasts.push(ToastMessage {
             id,
             title,
             description: desc,
             kind,
+            update_phase,
             hide_token: 0,
         });
         if self.toasts.len() > TOAST_HISTORY_LIMIT {
@@ -2345,6 +2514,18 @@ impl AppState {
         kind: ToastKind,
         is_update: bool,
     ) {
+        self.record_notification_with_phase(id, title, desc, kind, is_update, None);
+    }
+
+    fn record_notification_with_phase(
+        &mut self,
+        id: u64,
+        title: String,
+        desc: Option<String>,
+        kind: ToastKind,
+        is_update: bool,
+        update_phase: Option<UpdateNotificationPhase>,
+    ) {
         let unread = !self.notification_tray_open;
         self.notifications.insert(
             0,
@@ -2354,6 +2535,7 @@ impl AppState {
                 title,
                 description: desc,
                 kind,
+                update_phase,
                 created_at_ms: notifications_now_ms(),
                 unread,
             },

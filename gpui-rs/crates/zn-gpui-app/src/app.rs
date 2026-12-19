@@ -29,6 +29,24 @@ use zn_ui_theme::{
     ButtonVariant, CloseWindow, ThemeTokens, button, format_number, hot_call, icon, mix_hsla,
     window_frame, with_alpha,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use zn_ui_theme::telemetry::TraceSpan;
+
+#[cfg(target_arch = "wasm32")]
+struct TraceSpan;
+
+#[cfg(target_arch = "wasm32")]
+impl TraceSpan {
+    #[inline]
+    fn start(_phase: &'static str, _detail: impl Into<String>) -> Self {
+        Self
+    }
+
+    #[inline]
+    fn with_slow_warn(self, _threshold: std::time::Duration) -> Self {
+        self
+    }
+}
 use zn_ui_webview::{
     is_image_tab_content_type, is_web_tab_content_type, ImageViewerView, WebTabKind, WebTabView,
 };
@@ -784,36 +802,69 @@ impl ZincApp {
         }
     }
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let _app_span = TraceSpan::start("zinc_app_new", "")
+            .with_slow_warn(std::time::Duration::from_millis(250));
         let (is_demo, initial_left_open, initial_right_open) = {
             let st = state.read(cx);
             (st.is_demo, st.left_open, st.right_open)
         };
-        let top_bar = cx.new(|cx| TopBarView::new(state.clone(), cx));
-        let sidebar = cx.new(|cx| SidebarView::new(state.clone(), cx));
-        let items_pane = cx.new(|cx| ItemsPaneView::new(state.clone(), cx));
-        let item_pane = cx.new(|cx| ItemPaneView::new(state.clone(), cx));
-        let settings_view = cx.new(|cx| SettingsView::new(state.clone(), cx));
+        let top_bar = {
+            let _span = TraceSpan::start("view_top_bar", "");
+            cx.new(|cx| TopBarView::new(state.clone(), cx))
+        };
+        let sidebar = {
+            let _span = TraceSpan::start("view_sidebar", "");
+            cx.new(|cx| SidebarView::new(state.clone(), cx))
+        };
+        let items_pane = {
+            let _span = TraceSpan::start("view_items_pane", "");
+            cx.new(|cx| ItemsPaneView::new(state.clone(), cx))
+        };
+        let item_pane = {
+            let _span = TraceSpan::start("view_item_pane", "");
+            cx.new(|cx| ItemPaneView::new(state.clone(), cx))
+        };
+        let settings_view = {
+            let _span = TraceSpan::start("view_settings", "");
+            cx.new(|cx| SettingsView::new(state.clone(), cx))
+        };
         if !is_demo {
             settings_view.update(cx, |view, cx| view.start_auto_update_checks(cx));
         }
         // Keep an installed browser connector pointed at this build's zinc-host: a Linux
         // AppImage mounts at a new path every launch, and updates replace the binary.
+        // Deferred past first window paint so browser manifest disk I/O does not contend
+        // with startup under Windows Defender/SPP spikes.
         #[cfg(not(target_arch = "wasm32"))]
         if !is_demo
             && !cfg!(test)
             && std::env::var_os("ZN_TEST_MODE").is_none()
             && std::env::var_os("ZN_AUTOMATION").is_none()
         {
-            let _ = std::thread::Builder::new()
-                .name("zinc-host-sync".into())
-                .spawn(zn_services::integrations::sync_native_host_on_startup);
+            cx.spawn(async move |_this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(450))
+                    .await;
+                let _ = std::thread::Builder::new()
+                    .name("zinc-host-sync".into())
+                    .spawn(zn_services::integrations::sync_native_host_on_startup);
+            })
+            .detach();
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let overlay_host = cx.new(|cx| {
-            OverlayHostView::new(state.clone(), cx).with_standalone_integration_dialog(!cfg!(test))
-        });
-        #[cfg(target_arch = "wasm32")]
-        let overlay_host = cx.new(|cx| OverlayHostView::new(state.clone(), cx));
+        let overlay_host = {
+            let _span = TraceSpan::start("view_overlay_host", "");
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                cx.new(|cx| {
+                    OverlayHostView::new(state.clone(), cx)
+                        .with_standalone_integration_dialog(!cfg!(test))
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                cx.new(|cx| OverlayHostView::new(state.clone(), cx))
+            }
+        };
 
         let (shortcuts_revision, shortcuts) = {
             let st = state.read(cx);
@@ -937,7 +988,10 @@ impl ZincApp {
         // The main window exists now: `main-window-load` for plugins, `app-shutdown` on quit,
         // and the plugin timer pump on the background executor (desktop plugins only).
         #[cfg(not(target_arch = "wasm32"))]
-        state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx));
+        {
+            let _span = TraceSpan::start("wire_plugin_lifecycle", "");
+            state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         cx.on_app_quit(|this: &mut Self, cx| {
             hot_call(|| {
@@ -2623,20 +2677,6 @@ impl ZincApp {
             }
         };
 
-        let (sync_label, sync_color) = match sync_status {
-            SyncState::Idle => ("Sync ready".to_owned(), theme.muted_foreground),
-            SyncState::Syncing => ("Syncing…".to_owned(), theme.primary),
-            SyncState::Synced(msg) => (
-                if msg.is_empty() {
-                    "Synced".to_owned()
-                } else {
-                    msg.clone()
-                },
-                theme.success,
-            ),
-            SyncState::Error(_) => ("Sync error".to_owned(), theme.destructive),
-        };
-
         let conn_dot_color = if services_connected {
             theme.success_foreground
         } else {
@@ -2650,6 +2690,7 @@ impl ZincApp {
 
         let mut conn_pill = div()
             .id("status-connector-pill")
+            .debug_selector(|| "status-connector-pill".into())
             .flex()
             .h(px(18.))
             .items_center()
@@ -2674,32 +2715,41 @@ impl ZincApp {
             );
         }
 
-        let mut sync_pill = div()
-            .id("status-sync-pill")
-            .flex()
-            .h(px(18.))
-            .items_center()
-            .gap(px(4.))
-            .rounded_full()
-            .px(px(if show_sync_label { 7. } else { 5. }))
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                this.state.update(cx, |s, cx| {
-                    s.open_dialog = Some(ActiveDialog::SyncStatus);
-                    cx.notify();
-                });
-            }))
-            .child(icon("refresh-cw", 11., sync_color));
-        if show_sync_label {
-            sync_pill = sync_pill.child(
-                div()
-                    .text_size(px(11. * theme.scale))
-                    .text_color(sync_color)
-                    .whitespace_nowrap()
-                    .child(sync_label),
-            );
+        let sync_pill = match sync_status {
+            SyncState::Syncing => Some(("Syncing…", theme.primary_deep)),
+            SyncState::Error(_) => Some(("Sync error", theme.destructive)),
+            SyncState::Idle | SyncState::Synced(_) => None,
         }
+        .map(|(sync_label, sync_color)| {
+            let mut pill = div()
+                .id("status-sync-pill")
+                .debug_selector(|| "status-sync-pill".into())
+                .flex()
+                .h(px(18.))
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .px(px(if show_sync_label { 7. } else { 5. }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.open_dialog = Some(ActiveDialog::SyncStatus);
+                        cx.notify();
+                    });
+                }))
+                .child(icon("refresh-cw", 11., sync_color));
+            if show_sync_label {
+                pill = pill.child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(sync_color)
+                        .whitespace_nowrap()
+                        .child(sync_label),
+                );
+            }
+            pill
+        });
 
         let mut layout_btn = div()
             .id("status-customize-layout")
@@ -2770,7 +2820,7 @@ impl ZincApp {
                     .text_color(theme.muted_foreground)
                     .child(count_text),
             )
-            // Right: Integrations status, Sync state, Notifications, Customize Layout, Shortcut Help (?)
+            // Right: Integrations status, active Sync state, Notifications, Customize Layout, Shortcut Help (?)
             .child(
                 div()
                     .id("zinc-status-bar-right")
@@ -2780,7 +2830,7 @@ impl ZincApp {
                     .items_center()
                     .gap(px(if tight { 4. } else { 6. }))
                     .child(conn_pill)
-                    .child(sync_pill)
+                    .when_some(sync_pill, |d, pill| d.child(pill))
                     // Notification bell: unread count, opens the tray of past toasts
                     .child(
                         div()

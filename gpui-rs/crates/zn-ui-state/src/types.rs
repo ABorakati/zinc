@@ -489,6 +489,8 @@ pub enum AdvancedSearchOptionFlag {
 pub const TOAST_AUTO_HIDE_SECS: u64 = 5;
 /// Seconds a toast updated in place (`upsert_toast`, progress) shows after its last update.
 pub const TOAST_PROGRESS_AUTO_HIDE_SECS: u64 = 10;
+/// Seconds an actionable app update toast stays on screen before moving to the tray only.
+pub const TOAST_UPDATE_AUTO_HIDE_SECS: u64 = 12;
 /// Toast rows the overlay stacks at once; older ones stay in the notification tray.
 pub const TOAST_VISIBLE_LIMIT: usize = 3;
 /// Notifications the tray keeps, newest first.
@@ -511,12 +513,44 @@ impl ToastKind {
     }
 }
 
+/// Lifecycle phase of an app update notification, driving action buttons in toasts and the notification tray.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateNotificationPhase {
+    /// An update was found and can be downloaded (or opened in Settings when `manual_only`).
+    Available {
+        version: String,
+        manual_only: bool,
+    },
+    /// The update is currently downloading (`received` / `total` bytes).
+    Downloading {
+        version: String,
+        received: u64,
+        total: u64,
+    },
+    /// The update is downloaded and ready to restart to apply (or show in Settings when `manual_only`).
+    ReadyToRestart {
+        version: String,
+        manual_only: bool,
+    },
+}
+
+/// Action requested by clicking an update notification button in a toast or the notification tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingUpdateNotificationAction {
+    Download,
+    RestartToUpdate,
+    OpenUpdatesSettings,
+    IgnoreForNow,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastMessage {
     pub id: u64,
     pub title: String,
     pub description: Option<String>,
     pub kind: ToastKind,
+    /// Present for app update toasts so the overlay can render phase-appropriate action buttons.
+    pub update_phase: Option<UpdateNotificationPhase>,
     /// The auto-hide timer that hides this toast; a newer timer makes an older one a no-op.
     pub(crate) hide_token: u64,
 }
@@ -530,6 +564,8 @@ pub struct NotificationEntry {
     pub title: String,
     pub description: Option<String>,
     pub kind: ToastKind,
+    /// Present for app update notifications so the tray can render phase-appropriate action buttons.
+    pub update_phase: Option<UpdateNotificationPhase>,
     /// Wall-clock milliseconds when the toast first appeared.
     pub created_at_ms: i64,
     /// Counted in the bell's unread badge until the tray opens.

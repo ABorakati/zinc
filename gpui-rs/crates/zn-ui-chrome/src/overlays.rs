@@ -10,9 +10,9 @@ use gpui::{
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
-    CardTileMode, ConflictResolution, MenuAction, NotificationEntry, OpenMenu, PopupMenuItem,
-    SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, ViewMode, notifications_now_ms,
-    palette_hex,
+    CardTileMode, ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
+    PendingUpdateNotificationAction, PopupMenuItem, SyncState, TOAST_VISIBLE_LIMIT, ToastKind,
+    ToastMessage, UpdateNotificationPhase, ViewMode, notifications_now_ms, palette_hex,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
@@ -7181,6 +7181,11 @@ impl OverlayHostView {
                         .child(desc.clone()),
                 );
             }
+            if let Some(ref phase) = toast.update_phase {
+                text_col = text_col.child(self.render_update_notification_actions(
+                    toast_id, phase, false, theme, cx,
+                ));
+            }
 
             stack = stack.child(
                 div()
@@ -7219,6 +7224,250 @@ impl OverlayHostView {
         }
 
         stack
+    }
+
+    /// One action button for an update toast or notification tray row. Stopping propagation on
+    /// both mouse-down and click prevents the outer toast or tray backdrop from firing.
+    #[allow(clippy::too_many_arguments)]
+    fn update_notification_action_button(
+        &self,
+        entry_id: u64,
+        label: &'static str,
+        icon_name: Option<&'static str>,
+        variant: ButtonVariant,
+        height_px: f32,
+        selector: &'static str,
+        action: PendingUpdateNotificationAction,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        button(
+            (selector, entry_id as usize),
+            label,
+            icon_name,
+            variant,
+            height_px,
+            theme,
+        )
+        .debug_selector(move || selector.to_owned())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.state.update(cx, |st, cx| {
+                st.trigger_update_notification_action(entry_id, action, cx);
+            });
+        }))
+    }
+
+    /// Action buttons (and optional download progress bar) shared by update toasts and the
+    /// notification tray. Every button stops propagation so outer toast/tray handlers never fire.
+    fn render_update_notification_actions(
+        &self,
+        entry_id: u64,
+        phase: &UpdateNotificationPhase,
+        in_tray: bool,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let btn_h = if in_tray { 22. } else { 24. };
+        let mut container = div().flex().flex_col().gap(px(5.)).pt(px(4.)).w_full();
+        let mut row = div().flex().flex_row().flex_wrap().items_center().gap(px(6.));
+
+        let (dl_sel, restart_sel, details_sel, ignore_sel) = if in_tray {
+            (
+                "tray-update-notif-download",
+                "tray-update-notif-restart",
+                "tray-update-notif-details",
+                "tray-update-notif-ignore",
+            )
+        } else {
+            (
+                "update-notif-download",
+                "update-notif-restart",
+                "update-notif-details",
+                "update-notif-ignore",
+            )
+        };
+
+        match phase {
+            UpdateNotificationPhase::Available {
+                manual_only: false, ..
+            } => {
+                row = row
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Download",
+                        Some("download"),
+                        ButtonVariant::Primary,
+                        btn_h,
+                        dl_sel,
+                        PendingUpdateNotificationAction::Download,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Release notes",
+                        None,
+                        ButtonVariant::Outline,
+                        btn_h,
+                        details_sel,
+                        PendingUpdateNotificationAction::OpenUpdatesSettings,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Ignore for now",
+                        None,
+                        ButtonVariant::Ghost,
+                        btn_h,
+                        ignore_sel,
+                        PendingUpdateNotificationAction::IgnoreForNow,
+                        theme,
+                        cx,
+                    ));
+            }
+            UpdateNotificationPhase::Available {
+                manual_only: true, ..
+            } => {
+                row = row
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "View update",
+                        Some("external-link"),
+                        ButtonVariant::Primary,
+                        btn_h,
+                        details_sel,
+                        PendingUpdateNotificationAction::OpenUpdatesSettings,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Ignore for now",
+                        None,
+                        ButtonVariant::Ghost,
+                        btn_h,
+                        ignore_sel,
+                        PendingUpdateNotificationAction::IgnoreForNow,
+                        theme,
+                        cx,
+                    ));
+            }
+            UpdateNotificationPhase::Downloading {
+                received, total, ..
+            } => {
+                if *total > 0 {
+                    let frac = (*received as f32 / *total as f32).clamp(0.0, 1.0);
+                    container = container.child(
+                        div()
+                            .w_full()
+                            .h(px(3.))
+                            .rounded(px(2.))
+                            .bg(with_alpha(theme.foreground, 0.12))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .rounded(px(2.))
+                                    .bg(theme.primary),
+                            ),
+                    );
+                }
+                row = row
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "View progress",
+                        None,
+                        ButtonVariant::Outline,
+                        btn_h,
+                        details_sel,
+                        PendingUpdateNotificationAction::OpenUpdatesSettings,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Ignore for now",
+                        None,
+                        ButtonVariant::Ghost,
+                        btn_h,
+                        ignore_sel,
+                        PendingUpdateNotificationAction::IgnoreForNow,
+                        theme,
+                        cx,
+                    ));
+            }
+            UpdateNotificationPhase::ReadyToRestart {
+                manual_only: false, ..
+            } => {
+                row = row
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Restart to Update",
+                        Some("refresh-cw"),
+                        ButtonVariant::Primary,
+                        btn_h,
+                        restart_sel,
+                        PendingUpdateNotificationAction::RestartToUpdate,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Release notes",
+                        None,
+                        ButtonVariant::Outline,
+                        btn_h,
+                        details_sel,
+                        PendingUpdateNotificationAction::OpenUpdatesSettings,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Ignore for now",
+                        None,
+                        ButtonVariant::Ghost,
+                        btn_h,
+                        ignore_sel,
+                        PendingUpdateNotificationAction::IgnoreForNow,
+                        theme,
+                        cx,
+                    ));
+            }
+            UpdateNotificationPhase::ReadyToRestart {
+                manual_only: true, ..
+            } => {
+                row = row
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Open Updates",
+                        None,
+                        ButtonVariant::Primary,
+                        btn_h,
+                        details_sel,
+                        PendingUpdateNotificationAction::OpenUpdatesSettings,
+                        theme,
+                        cx,
+                    ))
+                    .child(self.update_notification_action_button(
+                        entry_id,
+                        "Ignore for now",
+                        None,
+                        ButtonVariant::Ghost,
+                        btn_h,
+                        ignore_sel,
+                        PendingUpdateNotificationAction::IgnoreForNow,
+                        theme,
+                        cx,
+                    ));
+            }
+        }
+
+        container.child(row)
     }
 
     fn render_connector_setup_notice(
@@ -7497,6 +7746,11 @@ impl OverlayHostView {
                         .text_color(theme.muted_foreground)
                         .child(desc.clone()),
                 );
+            }
+            if let Some(ref phase) = entry.update_phase {
+                text_col = text_col.child(self.render_update_notification_actions(
+                    entry_id, phase, true, theme, cx,
+                ));
             }
 
             rows = rows.child(

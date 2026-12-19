@@ -12,19 +12,25 @@
                          move a locked host binary aside (`.old-<timestamp>`). With `-ReportWord`, exit 4
                          after all that when Microsoft Word runs, so Setup needs no separate CheckWord run.
       - PostInstall:     register the browser connector host and the Microsoft Word COM add-in
-                         (`-SkipConnector` / `-SkipWord` leave one out; Word is also skipped with a log
-                         line when it runs). Exit code: 1 connector not registered, 2 Word add-in not registered.
+                         (`-SkipConnector` / `-SkipWord` leave one out). Packaged Word add-in files
+                         are staged into an external versioned folder (`%LOCALAPPDATA%\zinc-word-addin\v<tag>\word\`)
+                         so Microsoft Word never locks files inside the app install directory, allowing
+                         updates to stage and register even while Word is open; unlocked older `v*`
+                         slots are pruned best-effort. Exit code: 1 connector not registered,
+                         2 Word add-in not registered.
       - RemoveComponent: unregister and delete the browser connector or the Word add-in (`-Component`).
                          Exit code 4 when Word runs and the add-in is left as it is.
       - PreUninstall:    stop running connector hosts, unregister the browser connector and
                          Word add-in (skipping Word unregistration when Word is running; it only
-                         unregisters, never passes `-RemoveData`), and optionally remove only the
+                         unregisters, never passes `-RemoveData`), remove the external Word add-in
+                         staging folder best-effort, and optionally remove only the
                          known Zinc settings and log files. It never infers deletions from `library.json`
                          or a database location, and never deletes `*.sqlite*`, `*.db`, `storage\`,
                          unknown files or folders, or `library.json`.
       - PostUninstall:   remove leftover connector host `.old-*` copies and generated manifests.
-    Test hooks: `-TestHive` registers the Word add-in into a private registry hive file; `-AppDataOverride`
-    replaces %APPDATA% for the settings cleanup.
+    Test hooks: `-TestHive` registers the Word add-in into a private registry hive file (skipping
+    external Word staging unless `-WordStageRoot` is also passed); `-WordStageRoot` overrides
+    `%LOCALAPPDATA%\zinc-word-addin`; `-AppDataOverride` replaces %APPDATA% for the settings cleanup.
 #>
 [CmdletBinding()]
 param(
@@ -45,7 +51,8 @@ param(
     [switch]$RemoveSettings,
     [switch]$Silent,
     [string]$TestHive = "",
-    [string]$AppDataOverride = ""
+    [string]$AppDataOverride = "",
+    [string]$WordStageRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -226,16 +233,243 @@ function Get-NativePowerShell {
     return (Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe")
 }
 
+function Get-UnixSecondsNow {
+    $epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    return [long]([Math]::Floor(([DateTime]::UtcNow - $epoch).TotalSeconds))
+}
+
+function ConvertTo-SafeWordStageTag {
+    param([string]$Raw)
+    if (-not $Raw) { return "" }
+    $s = $Raw.TrimStart([char]0xFEFF).Trim()
+    if (-not $s) { return "" }
+    if ($s -match '^[vV](?=\d)') {
+        $s = $s.Substring(1)
+    }
+    $s = [regex]::Replace($s, '[^A-Za-z0-9._-]', '-')
+    $s = [regex]::Replace($s, '-{2,}', '-')
+    $s = $s.Trim('.', '-')
+    if ($s.Length -gt 64) {
+        $s = $s.Substring(0, 64).TrimEnd('.', '-')
+    }
+    return $s
+}
+
+function Get-WordStageTag {
+    param([string]$Dir)
+    $versionFile = Join-Path $Dir "version.txt"
+    if (Test-Path -LiteralPath $versionFile -PathType Leaf) {
+        try {
+            $raw = [IO.File]::ReadAllText($versionFile, [Text.Encoding]::UTF8)
+            $tag = ConvertTo-SafeWordStageTag -Raw $raw
+            if ($tag) { return $tag }
+        } catch {
+            # Fall through to file metadata fallback.
+        }
+    }
+    $dllPath = Join-Path $Dir "word\addin\ZoteroNextWord.dll"
+    if (Test-Path -LiteralPath $dllPath -PathType Leaf) {
+        try {
+            $item = Get-Item -LiteralPath $dllPath -ErrorAction Stop
+            $epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            $mtime = [long]([Math]::Floor(($item.LastWriteTimeUtc - $epoch).TotalSeconds))
+            return "$($item.Length)-$mtime"
+        } catch {
+            # Fall through to timestamp fallback.
+        }
+    }
+    return "$(Get-UnixSecondsNow)"
+}
+
+function Resolve-WordStageRoot {
+    if ($WordStageRoot) {
+        return [IO.Path]::GetFullPath($WordStageRoot).TrimEnd('\')
+    }
+    # Preserve existing -TestHive tests that assert AddinDir points inside $InstallDir\word\addin
+    # unless a test explicitly supplies -WordStageRoot.
+    if ($TestHive) {
+        return ""
+    }
+    $localAppData = $env:LOCALAPPDATA
+    if (-not $localAppData) {
+        return ""
+    }
+    return [IO.Path]::GetFullPath((Join-Path $localAppData "zinc-word-addin")).TrimEnd('\')
+}
+
+function Test-WordSlotLocked {
+    param([string]$SlotDir)
+    if (-not (Test-Path -LiteralPath $SlotDir -PathType Container)) {
+        return $false
+    }
+    $addinDir = Join-Path $SlotDir "word\addin"
+    if (-not (Test-Path -LiteralPath $addinDir -PathType Container)) {
+        return $false
+    }
+    $dlls = @(Get-ChildItem -LiteralPath $addinDir -Filter "*.dll" -File -Recurse -ErrorAction SilentlyContinue)
+    foreach ($dll in $dlls) {
+        $stream = $null
+        try {
+            $stream = [IO.File]::Open($dll.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        } catch {
+            return $true
+        } finally {
+            if ($stream) { $stream.Dispose() }
+        }
+    }
+    return $false
+}
+
+function Copy-WordTree {
+    param(
+        [string]$SrcWordDir,
+        [string]$DstWordDir
+    )
+    if (-not (Test-Path -LiteralPath $SrcWordDir -PathType Container)) {
+        throw "Source Word add-in folder not found: $SrcWordDir"
+    }
+    New-Item -ItemType Directory -Path $DstWordDir -Force | Out-Null
+    $entries = @(Get-ChildItem -LiteralPath $SrcWordDir -Force -ErrorAction Stop)
+    foreach ($entry in $entries) {
+        if ($entry.PSIsContainer -and $entry.Name -ieq "dist") {
+            continue
+        }
+        $dst = Join-Path $DstWordDir $entry.Name
+        Copy-Item -LiteralPath $entry.FullName -Destination $dst -Recurse -Force -ErrorAction Stop
+    }
+}
+
+function Stage-WordAddin {
+    param(
+        [string]$Dir,
+        [string]$StageRoot
+    )
+    $srcWordDir = Join-Path $Dir "word"
+    if (-not (Test-Path -LiteralPath $StageRoot -PathType Container)) {
+        New-Item -ItemType Directory -Path $StageRoot -Force | Out-Null
+    }
+    $tag = Get-WordStageTag -Dir $Dir
+    $unixSecs = Get-UnixSecondsNow
+    $slotName = "v$tag"
+    $slotDir = Join-Path $StageRoot $slotName
+    if ((Test-Path -LiteralPath $slotDir) -and (Test-WordSlotLocked -SlotDir $slotDir)) {
+        $slotName = "v$tag-$unixSecs"
+        $slotDir = Join-Path $StageRoot $slotName
+        $attempt = 1
+        while ((Test-Path -LiteralPath $slotDir) -and (Test-WordSlotLocked -SlotDir $slotDir)) {
+            $slotName = "v$tag-$unixSecs-$attempt"
+            $slotDir = Join-Path $StageRoot $slotName
+            $attempt++
+        }
+    }
+
+    $tmpName = ".staging-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $tmpDir = Join-Path $StageRoot $tmpName
+    try {
+        Copy-WordTree -SrcWordDir $srcWordDir -DstWordDir (Join-Path $tmpDir "word")
+        if (Test-Path -LiteralPath $slotDir) {
+            try {
+                Remove-Item -LiteralPath $slotDir -Recurse -Force -ErrorAction Stop
+            } catch {
+                # Slot became locked between check and replace: fall back to a fresh timestamped slot.
+                $slotName = "v$tag-$unixSecs"
+                $slotDir = Join-Path $StageRoot $slotName
+                $attempt = 1
+                while (Test-Path -LiteralPath $slotDir) {
+                    $slotName = "v$tag-$unixSecs-$attempt"
+                    $slotDir = Join-Path $StageRoot $slotName
+                    $attempt++
+                }
+            }
+        }
+        Move-Item -LiteralPath $tmpDir -Destination $slotDir -Force -ErrorAction Stop
+    } finally {
+        if (Test-Path -LiteralPath $tmpDir) {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $stagedWordDir = Join-Path $slotDir "word"
+    $stagedAddinDir = Join-Path $stagedWordDir "addin"
+    Write-Host "[zinc-installer] Staged Word add-in into $stagedWordDir"
+    return [pscustomobject]@{
+        SlotName = $slotName
+        SlotDir  = $slotDir
+        WordDir  = $stagedWordDir
+        AddinDir = $stagedAddinDir
+    }
+}
+
+function Remove-OldWordStageSlots {
+    param(
+        [string]$StageRoot,
+        [string]$KeepSlotName
+    )
+    if (-not $StageRoot -or -not (Test-PlainDirectory -Path $StageRoot)) {
+        return
+    }
+    $dirs = @(Get-ChildItem -LiteralPath $StageRoot -Directory -Force -ErrorAction SilentlyContinue)
+    foreach ($d in $dirs) {
+        if ($d.Name -eq $KeepSlotName) { continue }
+        if (-not (($d.Name -like "v*") -or ($d.Name -like ".staging-*"))) { continue }
+        if (-not (Test-PlainDirectory -Path $d.FullName)) { continue }
+        try {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+            Write-Host "[zinc-installer] Pruned old Word add-in slot: $($d.Name)"
+        } catch {
+            # Still locked by an open WINWORD.EXE session; will be removed on a future update.
+        }
+    }
+}
+
+function Remove-WordStageRoot {
+    param([string]$StageRoot)
+    if (-not $StageRoot -or -not (Test-PlainDirectory -Path $StageRoot)) {
+        return
+    }
+    $dirs = @(Get-ChildItem -LiteralPath $StageRoot -Directory -Force -ErrorAction SilentlyContinue)
+    foreach ($d in $dirs) {
+        if (-not (($d.Name -like "v*") -or ($d.Name -like ".staging-*"))) { continue }
+        if (-not (Test-PlainDirectory -Path $d.FullName)) { continue }
+        try {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+        } catch {
+            # Still locked by an open WINWORD.EXE session; leave it for later cleanup.
+        }
+    }
+    Remove-EmptyDirectory -Path $StageRoot
+}
+
+function Get-LatestStagedWordDir {
+    param([string]$StageRoot)
+    if (-not $StageRoot -or -not (Test-PlainDirectory -Path $StageRoot)) {
+        return ""
+    }
+    $slots = @(Get-ChildItem -LiteralPath $StageRoot -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "v*" -and (Test-PlainDirectory -Path $_.FullName) } |
+        Sort-Object -Property LastWriteTimeUtc -Descending)
+    foreach ($slot in $slots) {
+        $candidate = Join-Path $slot.FullName "word"
+        if ((Test-Path -LiteralPath (Join-Path $candidate "uninstall.ps1") -PathType Leaf) -or
+            (Test-Path -LiteralPath (Join-Path $candidate "addin\ZoteroNextWord.dll") -PathType Leaf)) {
+            return $candidate
+        }
+    }
+    return ""
+}
+
 # The Word add-in's scripts run in a PowerShell of their own: they load the add-in into the process and leave an
 # AssemblyResolve handler behind, which overflows the stack once the script's variables are gone if this process
 # goes on running.
 function Invoke-WordScript {
     param(
-        [string]$ScriptName
+        [string]$ScriptName,
+        [string]$ScriptPathOverride = "",
+        [string]$AddinDirOverride = ""
     )
     $wordDir = Join-Path $InstallDir "word"
-    $scriptPath = Join-Path $wordDir $ScriptName
-    $addinDir = Join-Path $wordDir "addin"
+    $scriptPath = if ($ScriptPathOverride) { $ScriptPathOverride } else { Join-Path $wordDir $ScriptName }
+    $addinDir = if ($AddinDirOverride) { $AddinDirOverride } else { Join-Path $wordDir "addin" }
     if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
         Write-Host "[zinc-installer] Word add-in script not present, skipping: $scriptPath"
         return 0
@@ -249,7 +483,7 @@ function Invoke-WordScript {
     if ($TestHive) {
         $argsList += @("-TestHive", $TestHive)
     }
-    Write-Host "[zinc-installer] Running Word add-in $ScriptName..."
+    Write-Host "[zinc-installer] Running Word add-in $ScriptName (AddinDir: $addinDir)..."
     & $ps @argsList | Out-Host
     $rc = $LASTEXITCODE
     Write-Host "[zinc-installer] Word add-in $ScriptName exited with code $rc"
@@ -469,23 +703,47 @@ switch ($Action) {
 
         $wordInstall = Join-Path $InstallDir "word\install.ps1"
         if ((-not $SkipWord) -and (Test-Path -LiteralPath $wordInstall -PathType Leaf)) {
-            if (-not $TestHive -and (Test-WordRunning)) {
-                Write-Host "[zinc-installer] Word is running: skipping Word add-in registration (left as-is). Close Word and re-run Setup or run `"$wordInstall`" -AddinDir `"$InstallDir\word\addin`" later."
-            } else {
-                if (-not $TestHive) {
-                    try {
-                        $launcherKey = "HKCU:\Software\ZoteroNextWord"
-                        New-Item -Path $launcherKey -Force | Out-Null
-                        Set-ItemProperty -Path $launcherKey -Name "Launcher" -Value (Join-Path $InstallDir "zinc-gpui.exe")
-                    } catch {
-                        Write-Host "[zinc-installer] Warning: could not write ZoteroNextWord Launcher registry key: $($_.Exception.Message)"
+            $stageRoot = Resolve-WordStageRoot
+            if ($stageRoot) {
+                $staged = $null
+                try {
+                    $staged = Stage-WordAddin -Dir $InstallDir -StageRoot $stageRoot
+                } catch {
+                    Write-Host "[zinc-installer] Warning: Word add-in staging failed: $($_.Exception.Message)"
+                    $exitCode = $exitCode -bor 2
+                }
+                if ($staged) {
+                    if (-not $TestHive) {
+                        try {
+                            $launcherKey = "HKCU:\Software\ZoteroNextWord"
+                            New-Item -Path $launcherKey -Force | Out-Null
+                            Set-ItemProperty -Path $launcherKey -Name "Launcher" -Value (Join-Path $InstallDir "zinc-gpui.exe")
+                        } catch {
+                            Write-Host "[zinc-installer] Warning: could not write ZoteroNextWord Launcher registry key: $($_.Exception.Message)"
+                        }
+                    }
+                    $stagedInstall = Join-Path $staged.WordDir "install.ps1"
+                    $scriptToRun = if (Test-Path -LiteralPath $stagedInstall -PathType Leaf) { $stagedInstall } else { $wordInstall }
+                    $wordRc = Invoke-WordScript -ScriptName "install.ps1" -ScriptPathOverride $scriptToRun -AddinDirOverride $staged.AddinDir
+                    if ($wordRc -ne 0) {
+                        Write-Host "[zinc-installer] Warning: Word add-in registration failed (exit code $wordRc)."
+                        $exitCode = $exitCode -bor 2
+                    } else {
+                        if (-not $TestHive -and (Test-WordRunning)) {
+                            Write-Host "[zinc-installer] Word is running: staged and registered $($staged.SlotName) for the next Word restart."
+                        }
+                        Remove-OldWordStageSlots -StageRoot $stageRoot -KeepSlotName $staged.SlotName
                     }
                 }
+            } elseif ($TestHive) {
                 $wordRc = Invoke-WordScript -ScriptName "install.ps1"
                 if ($wordRc -ne 0) {
                     Write-Host "[zinc-installer] Warning: Word add-in registration failed (exit code $wordRc)."
                     $exitCode = $exitCode -bor 2
                 }
+            } else {
+                Write-Host "[zinc-installer] Warning: LOCALAPPDATA is not set; skipping external Word add-in staging and registration."
+                $exitCode = $exitCode -bor 2
             }
         }
         exit $exitCode
@@ -505,11 +763,29 @@ switch ($Action) {
                 Write-Host "[zinc-installer] Word is running: the Word add-in is left as it is."
                 exit 4
             }
-            $wordRc = Invoke-WordScript -ScriptName "uninstall.ps1"
+            $stageRoot = Resolve-WordStageRoot
+            $installedUninstall = Join-Path $InstallDir "word\uninstall.ps1"
+            $stagedWordDir = if ($stageRoot) { Get-LatestStagedWordDir -StageRoot $stageRoot } else { "" }
+            $scriptToRun = if (Test-Path -LiteralPath $installedUninstall -PathType Leaf) {
+                $installedUninstall
+            } elseif ($stagedWordDir) {
+                Join-Path $stagedWordDir "uninstall.ps1"
+            } else {
+                $installedUninstall
+            }
+            $addinDirToUse = if ($stagedWordDir -and (Test-Path -LiteralPath (Join-Path $stagedWordDir "addin\ZoteroNextWord.dll") -PathType Leaf)) {
+                Join-Path $stagedWordDir "addin"
+            } else {
+                Join-Path $InstallDir "word\addin"
+            }
+            $wordRc = Invoke-WordScript -ScriptName "uninstall.ps1" -ScriptPathOverride $scriptToRun -AddinDirOverride $addinDirToUse
             if ($wordRc -ne 0) {
                 Write-Host "[zinc-installer] Warning: Word add-in unregistration failed (exit code $wordRc)."
             }
             Remove-Item -LiteralPath (Join-Path $InstallDir "word") -Recurse -Force -ErrorAction SilentlyContinue
+            if ($stageRoot) {
+                Remove-WordStageRoot -StageRoot $stageRoot
+            }
         }
     }
 
@@ -522,16 +798,35 @@ switch ($Action) {
         }
         Remove-LegacyConnectorRegistration -ConnDir (Join-Path $InstallDir "connector")
 
-        $wordUninstall = Join-Path $InstallDir "word\uninstall.ps1"
-        if (Test-Path -LiteralPath $wordUninstall -PathType Leaf) {
+        $stageRoot = Resolve-WordStageRoot
+        $installedUninstall = Join-Path $InstallDir "word\uninstall.ps1"
+        $stagedWordDir = if ($stageRoot) { Get-LatestStagedWordDir -StageRoot $stageRoot } else { "" }
+        $wordUninstall = if (Test-Path -LiteralPath $installedUninstall -PathType Leaf) {
+            $installedUninstall
+        } elseif ($stagedWordDir -and (Test-Path -LiteralPath (Join-Path $stagedWordDir "uninstall.ps1") -PathType Leaf)) {
+            Join-Path $stagedWordDir "uninstall.ps1"
+        } else {
+            ""
+        }
+        $addinDirToUse = if ($stagedWordDir -and (Test-Path -LiteralPath (Join-Path $stagedWordDir "addin\ZoteroNextWord.dll") -PathType Leaf)) {
+            Join-Path $stagedWordDir "addin"
+        } else {
+            Join-Path $InstallDir "word\addin"
+        }
+        if ($wordUninstall) {
             if (-not $TestHive -and (Test-WordRunning)) {
                 Write-Host "[zinc-installer] Word is running: skipping Word add-in unregistration (left as-is)."
             } else {
-                $wordRc = Invoke-WordScript -ScriptName "uninstall.ps1"
+                $wordRc = Invoke-WordScript -ScriptName "uninstall.ps1" -ScriptPathOverride $wordUninstall -AddinDirOverride $addinDirToUse
                 if ($wordRc -ne 0) {
                     Write-Host "[zinc-installer] Warning: Word add-in unregistration failed (exit code $wordRc)."
                 }
+                if ($stageRoot) {
+                    Remove-WordStageRoot -StageRoot $stageRoot
+                }
             }
+        } elseif ($stageRoot -and ($TestHive -or -not (Test-WordRunning))) {
+            Remove-WordStageRoot -StageRoot $stageRoot
         }
 
         if ($RemoveSettings) {

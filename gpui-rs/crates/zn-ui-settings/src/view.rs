@@ -23,7 +23,8 @@ use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig, Chord,
     CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
-    QuickSearchMode, ServiceStatus, SyncState, ToastKind, ViewMode,
+    PendingUpdateNotificationAction, QuickSearchMode, ServiceStatus, SyncState, ToastKind,
+    UpdateNotificationPhase, ViewMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
@@ -200,6 +201,8 @@ enum UpdateUiState {
         manifest: zn_services::UpdateManifest,
         /// Why this copy installs by hand, if it cannot replace itself.
         manual_reason: Option<String>,
+        /// Retryable error from the last "Restart to Update" attempt (e.g. Word still open).
+        install_error: Option<String>,
     },
     NoFeed,
     Error(String),
@@ -267,6 +270,9 @@ pub(crate) fn friendly_update_error(raw: &str) -> String {
         "Automatic updates aren't available for this preview build.".to_owned()
     } else if lower.contains("installer")
         || lower.contains("velopack")
+        || lower.contains("microsoft word")
+        || lower.contains("before restarting")
+        || lower.contains("blocks the update")
         || lower.contains("replace it")
         || lower.contains("replace itself")
         || lower.contains("by hand")
@@ -880,6 +886,7 @@ pub struct SettingsView {
     csl_category: &'static str,
     csl_visible_limit: usize,
     csl_custom_styles: Vec<CslStyleItem>,
+    csl_styles_loaded: bool,
     repo_index_state: RepoIndexState,
     repo_installing_id: Option<String>,
     extra: ExtraSettings,
@@ -1048,7 +1055,32 @@ impl SettingsView {
             (folder_pattern_input, name_pattern_input, folder_pattern_sub, name_pattern_sub)
         };
 
-        let state_obs = cx.observe(&state, |_, state, cx| hot_call(|| {
+        let state_obs = cx.observe(&state, |this, state, cx| hot_call(|| {
+            // Handle update notification button actions even while Settings is hidden.
+            let pending_update = if state.read(cx).pending_update_action.is_some() {
+                state.update(cx, |s, _| s.pending_update_action.take())
+            } else {
+                None
+            };
+            if let Some(action) = pending_update {
+                match action {
+                    PendingUpdateNotificationAction::Download => {
+                        if let UpdateUiState::Available(manifest) = &this.update_state {
+                            let m = manifest.clone();
+                            this.download_available_update(m, cx);
+                        }
+                    }
+                    PendingUpdateNotificationAction::RestartToUpdate => {
+                        if let UpdateUiState::Downloaded { manifest, path, .. } = &this.update_state
+                        {
+                            let (m, p) = (manifest.clone(), path.clone());
+                            this.install_downloaded_update(m, p, cx);
+                        }
+                    }
+                    PendingUpdateNotificationAction::OpenUpdatesSettings
+                    | PendingUpdateNotificationAction::IgnoreForNow => {}
+                }
+            }
             // Skip work and re-renders while the Settings tab is hidden.
             let (visible, open, section) = {
                 let s = state.read(cx);
@@ -1204,7 +1236,7 @@ impl SettingsView {
             }),
         );
 
-        let csl_custom_styles = scan_all_user_csl_styles();
+        let csl_custom_styles = Vec::new();
         let extra = ExtraSettings::load();
         #[cfg(not(target_arch = "wasm32"))]
         let zotero_local =
@@ -1233,6 +1265,26 @@ impl SettingsView {
         #[cfg(not(target_arch = "wasm32"))]
         let fulltext = crate::fulltext_sources_section::FullTextSection::new(state.clone(), cx);
         let about = crate::about_section::AboutSection::new(cx);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !state.read(cx).is_demo && !cfg!(test) {
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(600))
+                    .await;
+                let styles = cx
+                    .background_executor()
+                    .spawn(async move { scan_all_user_csl_styles() })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if !view.csl_styles_loaded {
+                        view.csl_custom_styles = styles;
+                        view.csl_styles_loaded = true;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         Self {
             state,
             bbt,
@@ -1274,6 +1326,7 @@ impl SettingsView {
             csl_category: "all",
             csl_visible_limit: CSL_PAGE_SIZE,
             csl_custom_styles,
+            csl_styles_loaded: false,
             repo_index_state: RepoIndexState::Idle,
             repo_installing_id: None,
             extra,
@@ -1302,6 +1355,13 @@ impl SettingsView {
                 #[cfg(not(target_arch = "wasm32"))]
                 name_pattern_sub,
             ],
+        }
+    }
+
+    fn ensure_csl_custom_styles(&mut self) {
+        if !self.csl_styles_loaded {
+            self.csl_custom_styles = scan_all_user_csl_styles();
+            self.csl_styles_loaded = true;
         }
     }
 
@@ -1852,6 +1912,7 @@ impl SettingsView {
                 match result {
                     Ok(installed) => {
                         view.csl_custom_styles = scan_all_user_csl_styles();
+                        view.csl_styles_loaded = true;
                         if let RepoIndexState::Loaded(ref mut entries) = view.repo_index_state {
                             for item in entries.iter_mut() {
                                 if item.id.eq_ignore_ascii_case(&style_id)
@@ -1981,6 +2042,7 @@ impl SettingsView {
         match install_local_csl_to_dir(Path::new(cleaned), &target_dir) {
             Ok(installed) => {
                 self.csl_custom_styles = scan_all_user_csl_styles();
+                self.csl_styles_loaded = true;
                 self.csl_install_input
                     .update(cx, |inp, cx| inp.set_text("", cx));
                 let style_id = installed.id.clone();
@@ -2021,6 +2083,7 @@ impl SettingsView {
         });
         if removed {
             self.csl_custom_styles = scan_all_user_csl_styles();
+            self.csl_styles_loaded = true;
             self.state.update(cx, |s, cx| {
                 s.clear_style_preview(cx);
                 cx.notify();
@@ -2122,6 +2185,9 @@ impl SettingsView {
         };
         let channel_key = self.extra.update_channel.as_str().to_owned();
         let channel_label = self.extra.update_channel.label();
+        if !quiet {
+            self.state.update(cx, |s, _| s.ignored_update_version = None);
+        }
         self.update_state = UpdateUiState::Checking;
         cx.notify();
 
@@ -2163,14 +2229,25 @@ impl SettingsView {
                         };
                         #[cfg(target_arch = "wasm32")]
                         let manual_only = true;
+                        let ignored = quiet
+                            && view.state.read(cx).ignored_update_version.as_deref()
+                                == Some(ver.as_str());
                         let auto_download = view.extra.auto_update_download && !manual_only;
                         let for_download = manifest.clone();
                         view.update_state = UpdateUiState::Available(manifest);
+                        if ignored {
+                            cx.notify();
+                            return;
+                        }
                         view.state.update(cx, |s, cx| {
-                            s.update_notification(
+                            s.update_notification_with_phase(
                                 format!("Update available: Zinc {ver}"),
-                                Some("You can download the update right from Settings.".into()),
+                                Some("Download now or review release notes in Settings.".into()),
                                 ToastKind::Info,
+                                Some(UpdateNotificationPhase::Available {
+                                    version: ver.clone(),
+                                    manual_only,
+                                }),
                                 cx,
                             );
                         });
@@ -2245,11 +2322,25 @@ impl SettingsView {
         #[cfg(not(target_arch = "wasm32"))]
         let use_velopack = Self::use_velopack_updater();
         let display_ver = zn_services::updater::display_version(&manifest.version);
+        let total_prog = manifest.size;
         self.update_state = UpdateUiState::Downloading {
             manifest: manifest.clone(),
             received: 0,
-            total: manifest.size,
+            total: total_prog,
         };
+        self.state.update(cx, |s, cx| {
+            s.update_notification_with_phase(
+                format!("Downloading Zinc {display_ver}"),
+                Some("Downloading update…".into()),
+                ToastKind::Info,
+                Some(UpdateNotificationPhase::Downloading {
+                    version: display_ver.clone(),
+                    received: 0,
+                    total: total_prog,
+                }),
+                cx,
+            );
+        });
         cx.notify();
 
         // Linux must download next to the AppImage so the swap is one atomic rename.
@@ -2277,6 +2368,7 @@ impl SettingsView {
             })
         });
 
+        let display_ver_prog = display_ver.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor()
@@ -2287,6 +2379,14 @@ impl SettingsView {
                         let now = received.load(std::sync::atomic::Ordering::Relaxed);
                         if *shown != now {
                             *shown = now;
+                            view.state.update(cx, |s, cx| {
+                                s.set_update_notification_progress(
+                                    &display_ver_prog,
+                                    now,
+                                    total_prog,
+                                    cx,
+                                );
+                            });
                             cx.notify();
                         }
                         true
@@ -2322,17 +2422,23 @@ impl SettingsView {
                         } else {
                             "Restart Zinc to finish updating."
                         };
+                        let is_manual = manual_reason.is_some();
                         view.update_state = UpdateUiState::Downloaded {
                             version: display_ver.clone(),
                             path,
                             manifest: manifest_for_install.clone(),
                             manual_reason,
+                            install_error: None,
                         };
                         view.state.update(cx, |s, cx| {
-                            s.update_notification(
+                            s.update_notification_with_phase(
                                 format!("Zinc {display_ver} is ready"),
                                 Some(detail.into()),
                                 ToastKind::Success,
+                                Some(UpdateNotificationPhase::ReadyToRestart {
+                                    version: display_ver.clone(),
+                                    manual_only: is_manual,
+                                }),
                                 cx,
                             );
                         });
@@ -2367,7 +2473,25 @@ impl SettingsView {
         if let Some(friendly) =
             crate::update_section::restart_to_update(&self.state, &manifest, path, cx)
         {
-            self.update_state = UpdateUiState::Error(friendly);
+            if Self::use_velopack_updater()
+                && let UpdateUiState::Downloaded { install_error, .. } = &mut self.update_state
+            {
+                // Keep the downloaded package and "Restart to Update" button so the user can
+                // close a blocking app (such as Microsoft Word) and retry immediately.
+                *install_error = Some(friendly);
+            } else {
+                self.update_state = UpdateUiState::Error(friendly);
+            }
+            let on_updates_page = {
+                let s = self.state.read(cx);
+                s.active_tab == ActiveTab::Settings
+                    && s.settings_open
+                    && SectionId::from_str_or_default(&s.settings_section) == SectionId::Updates
+            };
+            if !on_updates_page {
+                self.state
+                    .update(cx, |s, cx| s.open_settings(Some("updates"), cx));
+            }
             cx.notify();
         }
     }
@@ -2561,6 +2685,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.ensure_csl_custom_styles();
         let theme = cx.global::<ThemeTokens>().clone();
         let vp_w = f32::from(window.viewport_size().width);
         let is_narrow = vp_w.is_finite() && vp_w > 0.0 && vp_w < 720.0;
@@ -5743,6 +5868,7 @@ impl SettingsView {
                     path,
                     manifest,
                     manual_reason,
+                    install_error,
                 } => crate::update_section::downloaded_row(
                     meta,
                     last,
@@ -5750,6 +5876,7 @@ impl SettingsView {
                     path,
                     manifest,
                     manual_reason.as_ref(),
+                    install_error.as_ref(),
                     &self.state,
                     theme,
                     cx,
@@ -6082,7 +6209,12 @@ impl SettingsView {
             }
             // ======================== DEVELOPER TOOLS ========================
             "experimental.hot_reload" => {
-                let ctrl = status_badge("Active", BadgeTone::Success, theme).into_any_element();
+                let ctrl = if zn_ui_theme::HOT_RELOAD_ACTIVE {
+                    status_badge("Active", BadgeTone::Success, theme)
+                } else {
+                    status_badge("Inactive", BadgeTone::Muted, theme)
+                }
+                .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "experimental.engines" => {
@@ -11231,6 +11363,12 @@ mod tests {
             assert!(!lower.contains("manifest"));
             assert!(!lower.contains("dns"));
         }
+    }
+
+    #[test]
+    fn friendly_update_errors_preserve_word_blocker_message() {
+        let msg = "Close Microsoft Word and click Restart to Update again. Word is currently using Zinc's Word add-in files, which blocks the update.";
+        assert_eq!(friendly_update_error(msg), msg);
     }
 
     #[test]

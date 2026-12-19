@@ -97,11 +97,14 @@ pub fn configured_source() -> Option<String> {
     )
 }
 
-fn open_manager(source: &str) -> Result<velopack::UpdateManager, UpdateError> {
+fn open_manager_with_locator(
+    source: &str,
+    locator: Option<velopack::locator::VelopackLocatorConfig>,
+) -> Result<velopack::UpdateManager, UpdateError> {
     let result = if source.starts_with("http://") || source.starts_with("https://") {
-        velopack::UpdateManager::new(velopack::sources::HttpSource::new(source), None, None)
+        velopack::UpdateManager::new(velopack::sources::HttpSource::new(source), None, locator)
     } else {
-        velopack::UpdateManager::new(velopack::sources::FileSource::new(source), None, None)
+        velopack::UpdateManager::new(velopack::sources::FileSource::new(source), None, locator)
     };
     result.map_err(|e| UpdateError::Installer(format!("Velopack updater unavailable: {e}")))
 }
@@ -141,7 +144,19 @@ pub fn check_for_update() -> UpdateCheckOutcome {
     let Some(source) = configured_source() else {
         return UpdateCheckOutcome::NoFeedConfigured;
     };
-    let um = match open_manager(&source) {
+    check_for_update_from(&source, None)
+}
+
+/// Check an explicit Velopack source (URL or local releases directory) using an optional explicit
+/// [`velopack::locator::VelopackLocatorConfig`], staging any available [`velopack::UpdateInfo`]
+/// for [`download_update_with_locator`] and [`wait_exit_then_apply_with_options`].
+///
+/// Used by [`check_for_update`] (with `locator = None`) and by cross-platform update tests.
+pub fn check_for_update_from(
+    source: &str,
+    locator: Option<velopack::locator::VelopackLocatorConfig>,
+) -> UpdateCheckOutcome {
+    let um = match open_manager_with_locator(source, locator) {
         Ok(um) => um,
         Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
     };
@@ -160,7 +175,7 @@ pub fn check_for_update() -> UpdateCheckOutcome {
                 version: info.TargetFullRelease.Version.to_string(),
                 released_at: String::new(),
                 notes: info.TargetFullRelease.NotesMarkdown.clone(),
-                url: source.clone(),
+                url: source.to_owned(),
                 sha256: String::new(),
                 size: total_bytes,
                 min_version: None,
@@ -169,7 +184,7 @@ pub fn check_for_update() -> UpdateCheckOutcome {
             };
             if let Ok(mut slot) = STAGED_UPDATE.lock() {
                 *slot = Some(StagedUpdate {
-                    source,
+                    source: source.to_owned(),
                     info,
                     total_bytes,
                 });
@@ -183,6 +198,21 @@ pub fn check_for_update() -> UpdateCheckOutcome {
 /// Download the staged Velopack update (delta or full) and forward progress to `on_progress`
 /// as `(received_bytes, total_bytes)` for the Settings > Updates progress bar.
 pub fn download_update(on_progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf, UpdateError> {
+    download_update_with_locator(None, on_progress)
+}
+
+/// Download the staged Velopack update using an optional explicit
+/// [`velopack::locator::VelopackLocatorConfig`] and forward progress to `on_progress` as
+/// `(received_bytes, total_bytes)`.
+///
+/// Velopack's `UpdateManager::download_updates` checks whether `packages/<file>` already exists
+/// and skips re-downloading it (so retrying after closing Microsoft Word performs zero redundant
+/// network requests). Every newly downloaded `.partial` file is verified against its feed size
+/// and SHA-256 (or SHA-1 fallback) before being renamed into `packages/`.
+pub fn download_update_with_locator(
+    locator: Option<velopack::locator::VelopackLocatorConfig>,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, UpdateError> {
     let staged = STAGED_UPDATE
         .lock()
         .map_err(|_| UpdateError::Installer("Velopack update state lock poisoned".to_owned()))?
@@ -193,7 +223,8 @@ pub fn download_update(on_progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf,
             )
         })?;
 
-    let um = open_manager(&staged.source)?;
+    let explicit_packages_dir = locator.as_ref().map(|cfg| cfg.PackagesDir.clone());
+    let um = open_manager_with_locator(&staged.source, locator)?;
     let total = staged.total_bytes;
     let file_name = staged.info.TargetFullRelease.FileName.clone();
     on_progress(0, total);
@@ -217,11 +248,17 @@ pub fn download_update(on_progress: &mut dyn FnMut(u64, u64)) -> Result<PathBuf,
     download_res.map_err(|e| UpdateError::Installer(format!("Velopack download failed: {e}")))?;
     on_progress(total, total);
 
-    let dir = velopack_packages_dir().unwrap_or_else(default_updates_dir);
-    Ok(if file_name.is_empty() {
+    let dir = explicit_packages_dir
+        .or_else(velopack_packages_dir)
+        .unwrap_or_else(default_updates_dir);
+    let safe_leaf = file_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file_name.as_str());
+    Ok(if safe_leaf.is_empty() {
         dir
     } else {
-        dir.join(file_name)
+        dir.join(safe_leaf)
     })
 }
 
@@ -239,6 +276,241 @@ fn install_root() -> Option<PathBuf> {
 #[cfg(not(target_os = "macos"))]
 fn install_root() -> Option<PathBuf> {
     None
+}
+
+/// The `current/` application directory managed by Velopack on Windows.
+#[cfg(target_os = "windows")]
+fn current_app_dir() -> Option<PathBuf> {
+    velopack::locator::auto_locate_app_manifest(
+        velopack::locator::LocationContext::FromCurrentExe,
+    )
+    .ok()
+    .map(|locator| locator.get_current_bin_dir())
+}
+
+/// Message shown when Microsoft Word is running with Zinc's Word add-in loaded from `current/`.
+const WORD_LOCKING_UPDATE_MSG: &str = "Close Microsoft Word and click Restart to Update again. \
+Word is currently using Zinc's Word add-in files, which blocks the update.";
+
+#[cfg(target_os = "windows")]
+const WORD_ADDIN_PROGID_CLSID_KEY: &str = r"HKCU\Software\Classes\ZoteroNext.WordAddIn\CLSID";
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Returns `true` when `tasklist.exe /FI "IMAGENAME eq WINWORD.EXE" /NH /FO CSV` output lists
+/// at least one running `WINWORD.EXE` process.
+#[cfg(any(target_os = "windows", test))]
+fn csv_lists_winword(output: &str) -> bool {
+    output.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix('"')
+            .and_then(|rest| rest.split('"').next())
+            .is_some_and(|image| image.eq_ignore_ascii_case("WINWORD.EXE"))
+    })
+}
+
+/// Extract a registry string value from `reg.exe query` output.
+/// When `value_name` is `None`, matches the key's default (`/ve`) `REG_SZ` line on any locale.
+#[cfg(any(target_os = "windows", test))]
+fn parse_reg_value(output: &str, value_name: Option<&str>) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+            continue;
+        }
+        let rest = if let Some(expected) = value_name {
+            let Some(prefix) = trimmed.get(..expected.len()) else {
+                continue;
+            };
+            if !prefix.eq_ignore_ascii_case(expected) {
+                continue;
+            }
+            let after = &trimmed[expected.len()..];
+            if !after.starts_with(char::is_whitespace) {
+                continue;
+            }
+            after.trim_start()
+        } else {
+            let Some((_, after_type)) = trimmed.split_once("REG_SZ") else {
+                continue;
+            };
+            let val = after_type.trim();
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+            continue;
+        };
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let Some(reg_type) = parts.next() else {
+            continue;
+        };
+        if !reg_type.starts_with("REG_") {
+            continue;
+        }
+        if let Some(val) = parts.next().map(str::trim).filter(|v| !v.is_empty()) {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Convert a CLR COM `CodeBase` value (e.g. `file:///C:/Users/.../ZoteroNextWord.dll`) into a
+/// normalized Windows filesystem path string.
+fn parse_file_uri_windows_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_scheme = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file:///"))
+    {
+        &trimmed[8..]
+    } else if trimmed
+        .get(..17)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://localhost/"))
+    {
+        &trimmed[17..]
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    percent_decode_utf8(without_scheme).replace('/', "\\")
+}
+
+/// Case-insensitive Windows directory containment check with separator boundary handling.
+fn windows_path_is_under_dir(path: &str, dir: &Path) -> bool {
+    let normalize = |s: &str| {
+        let s = s.trim().replace('/', "\\");
+        let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        s.trim_end_matches('\\').to_ascii_lowercase()
+    };
+    let path_norm = normalize(path);
+    let dir_norm = normalize(&dir.to_string_lossy());
+    if dir_norm.is_empty() || path_norm.is_empty() {
+        return false;
+    }
+    if path_norm == dir_norm {
+        return true;
+    }
+    path_norm
+        .strip_prefix(&dir_norm)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+#[cfg(target_os = "windows")]
+fn run_silent_stdout(program: &str, args: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let output = Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Pure cross-platform check for whether a running Microsoft Word process has loaded Zinc's
+/// Word COM add-in DLL from inside `current_dir` (which causes Windows to deny renaming
+/// `current\` during a silent Velopack update).
+///
+/// Called by `check_windows_apply_blockers` on Windows and exposed directly so cross-platform
+/// integration tests can verify both the blocking (`current\`) and non-blocking (external
+/// add-in directory) paths.
+pub fn check_external_addin_lock_in_dir(
+    current_dir: &Path,
+    winword_running: bool,
+    registered_codebase_uri: Option<&str>,
+) -> Result<(), UpdateError> {
+    if !winword_running {
+        return Ok(());
+    }
+    let Some(codebase) = registered_codebase_uri else {
+        return Ok(());
+    };
+    let dll_path = parse_file_uri_windows_path(codebase);
+    if windows_path_is_under_dir(&dll_path, current_dir) {
+        log::warn!(
+            "zn-services: blocking silent Velopack apply because WINWORD.EXE is running while \
+             Word add-in CodeBase points inside {}: {}",
+            current_dir.display(),
+            dll_path
+        );
+        return Err(UpdateError::Installer(WORD_LOCKING_UPDATE_MSG.to_owned()));
+    }
+    Ok(())
+}
+
+/// On Windows, Velopack's `Update.exe` only terminates processes whose executable path sits
+/// inside the install directory. `WINWORD.EXE` lives under `Program Files`, so when it has
+/// loaded Zinc's Word COM add-in DLLs from `current\word\addin\`, Windows denies renaming
+/// `current\` (OS error 5) and silent updates fail back to the old version. Detect that before
+/// quitting Zinc so the user gets an actionable message instead of a silent rollback.
+#[cfg(target_os = "windows")]
+fn check_windows_apply_blockers(current_dir: &Path) -> Result<(), UpdateError> {
+    let Some(tasklist) = run_silent_stdout(
+        "tasklist.exe",
+        &["/FI", "IMAGENAME eq WINWORD.EXE", "/NH", "/FO", "CSV"],
+    ) else {
+        return Ok(());
+    };
+    let winword_running = csv_lists_winword(&tasklist);
+    if !winword_running {
+        return Ok(());
+    }
+    let Some(clsid_out) = run_silent_stdout("reg.exe", &["query", WORD_ADDIN_PROGID_CLSID_KEY, "/ve"])
+    else {
+        return Ok(());
+    };
+    let Some(clsid) = parse_reg_value(&clsid_out, None) else {
+        return Ok(());
+    };
+    let inproc_key = format!(r"HKCU\Software\Classes\CLSID\{clsid}\InprocServer32");
+    let Some(codebase_out) = run_silent_stdout("reg.exe", &["query", &inproc_key, "/v", "CodeBase"])
+    else {
+        return Ok(());
+    };
+    let Some(codebase) = parse_reg_value(&codebase_out, Some("CodeBase")) else {
+        return Ok(());
+    };
+    check_external_addin_lock_in_dir(current_dir, winword_running, Some(&codebase))
 }
 
 /// Whether Velopack's updater may run silently, with no window of its own.
@@ -298,6 +570,22 @@ fn is_writable(path: &Path) -> bool {
 /// The caller must trigger a clean GPUI quit (`cx.quit()`, which flushes pending note edits
 /// and window state) immediately upon `Ok(())`.
 pub fn wait_exit_then_apply_updates() -> Result<(), UpdateError> {
+    wait_exit_then_apply_with_options(None, None, true, &[])
+}
+
+/// Spawn Velopack's platform updater with explicit locator and wait-mode options.
+///
+/// - `locator = None` auto-locates the running executable (production behavior).
+/// - `wait_pid = None` waits for the current process (`ApplyWaitMode::WaitCurrentProcess`).
+/// - `wait_pid = Some(0)` does not wait (`ApplyWaitMode::NoWait`).
+/// - `wait_pid = Some(pid)` waits for the specified PID (`ApplyWaitMode::WaitPid(pid)`), allowing
+///   integration tests to verify real updater process-waiting without terminating the test runner.
+pub fn wait_exit_then_apply_with_options(
+    locator: Option<velopack::locator::VelopackLocatorConfig>,
+    wait_pid: Option<u32>,
+    restart: bool,
+    restart_args: &[String],
+) -> Result<(), UpdateError> {
     let staged = STAGED_UPDATE
         .lock()
         .map_err(|_| UpdateError::Installer("Velopack update state lock poisoned".to_owned()))?
@@ -309,7 +597,28 @@ pub fn wait_exit_then_apply_updates() -> Result<(), UpdateError> {
             )
         })?;
 
-    let install_root = install_root();
+    #[cfg(target_os = "windows")]
+    if let Some(current_dir) = locator
+        .as_ref()
+        .map(|cfg| cfg.CurrentBinaryDir.clone())
+        .or_else(current_app_dir)
+    {
+        check_windows_apply_blockers(&current_dir)?;
+    }
+
+    let install_root = {
+        #[cfg(target_os = "macos")]
+        {
+            locator
+                .as_ref()
+                .map(|cfg| cfg.RootAppDir.clone())
+                .or_else(install_root)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            install_root()
+        }
+    };
     let silent = apply_silently(install_root.as_deref());
     if !silent {
         log::info!(
@@ -318,14 +627,15 @@ pub fn wait_exit_then_apply_updates() -> Result<(), UpdateError> {
         );
     }
 
-    let um = open_manager(&staged.source)?;
-    um.wait_exit_then_apply_updates(
-        &staged.info,
-        silent, /* no native progress window, unless a password is needed */
-        true,   /* restart: relaunch Zinc after swap */
-        Vec::<String>::new(),
-    )
-    .map_err(|e| UpdateError::Installer(format!("Velopack apply failed: {e}")))
+    let wait_mode = match wait_pid {
+        None => velopack::ApplyWaitMode::WaitCurrentProcess,
+        Some(0) => velopack::ApplyWaitMode::NoWait,
+        Some(pid) => velopack::ApplyWaitMode::WaitPid(pid),
+    };
+
+    let um = open_manager_with_locator(&staged.source, locator)?;
+    um.unsafe_apply_updates(&staged.info, silent, wait_mode, restart, restart_args)
+        .map_err(|e| UpdateError::Installer(format!("Velopack apply failed: {e}")))
 }
 
 #[cfg(test)]
@@ -433,5 +743,72 @@ mod tests {
             assert_eq!(configured_source(), None);
             assert!(!active_for_current_install());
         }
+    }
+
+    #[test]
+    fn csv_lists_winword_matches_running_process_only() {
+        assert!(csv_lists_winword(
+            "\"WINWORD.EXE\",\"41812\",\"Console\",\"1\",\"192,456 K\"\r\n"
+        ));
+        assert!(csv_lists_winword(
+            "\"winword.exe\",\"1234\",\"Console\",\"1\",\"10,000 K\"\n"
+        ));
+        assert!(!csv_lists_winword(
+            "INFO: No tasks are running which match the specified criteria.\r\n"
+        ));
+        assert!(!csv_lists_winword(
+            "\"WINWORDPAD.EXE\",\"41812\",\"Console\",\"1\",\"10,000 K\"\r\n"
+        ));
+        assert!(!csv_lists_winword(""));
+    }
+
+    #[test]
+    fn parse_reg_value_extracts_default_and_codebase() {
+        let clsid_output = "\r\nHKEY_CURRENT_USER\\Software\\Classes\\ZoteroNext.WordAddIn\\CLSID\r\n    (Default)    REG_SZ    {D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\r\n\r\n";
+        assert_eq!(
+            parse_reg_value(clsid_output, None),
+            Some("{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}".to_owned())
+        );
+
+        let localized_default = "HKEY_CURRENT_USER\\Software\\Classes\\ZoteroNext.WordAddIn\\CLSID\r\n    (Standard)    REG_SZ    {D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\r\n";
+        assert_eq!(
+            parse_reg_value(localized_default, None),
+            Some("{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}".to_owned())
+        );
+
+        let codebase_output = "\r\nHKEY_CURRENT_USER\\Software\\Classes\\CLSID\\{D2A7E6B4-3C19-4F5E-9A08-71B6C4E2F853}\\InprocServer32\r\n    CodeBase    REG_SZ    file:///C:/Users/abora/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll\r\n\r\n";
+        assert_eq!(
+            parse_reg_value(codebase_output, Some("CodeBase")),
+            Some(
+                "file:///C:/Users/abora/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll"
+                    .to_owned()
+            )
+        );
+        assert_eq!(parse_reg_value(codebase_output, Some("Missing")), None);
+    }
+
+    #[test]
+    fn word_addin_codebase_containment_handles_uris_spaces_and_sibling_dirs() {
+        let current_dir = Path::new(r"C:\Users\Jane Doe\AppData\Local\Zinc\current");
+        let inside = parse_file_uri_windows_path(
+            "file:///C:/Users/Jane%20Doe/AppData/Local/Zinc/current/word/addin/ZoteroNextWord.dll",
+        );
+        assert_eq!(
+            inside,
+            r"C:\Users\Jane Doe\AppData\Local\Zinc\current\word\addin\ZoteroNextWord.dll"
+        );
+        assert!(windows_path_is_under_dir(&inside, current_dir));
+
+        let prefix_trap = parse_file_uri_windows_path(
+            "file:///C:/Users/Jane%20Doe/AppData/Local/Zinc/current2/word/addin/ZoteroNextWord.dll",
+        );
+        assert!(!windows_path_is_under_dir(&prefix_trap, current_dir));
+
+        let outside = parse_file_uri_windows_path(
+            "file:///C:/Users/Jane%20Doe/AppData/Local/Zinc/word-addin/ZoteroNextWord.dll",
+        );
+        assert!(!windows_path_is_under_dir(&outside, current_dir));
+
+        assert!(!WORD_LOCKING_UPDATE_MSG.to_ascii_lowercase().contains("velopack"));
     }
 }

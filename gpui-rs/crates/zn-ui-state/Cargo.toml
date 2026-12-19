@@ -39,8 +39,7 @@ zn-io.workspace = true
 zn-zport.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-gpui = { workspace = true, features = ["hot-reload", "test-support"] }
-zn-cite-runtime = { path = "../zn-cite-runtime", features = ["v8"] }
+gpui = { workspace = true, features = ["test-support"] }
 zn-services = { path = "../zn-services", features = ["velopack"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 
