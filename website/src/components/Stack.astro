@@ -19,7 +19,7 @@ const layers: { title: string; parts: Part[] }[] = [
 		title: "Your library and papers",
 		parts: [
 			{ name: "SQLite", role: "Your library is one Zotero-format file on disk. In the browser it is kept in the browser's own storage.", logo: L("siSqlite") },
-			{ name: "hayro", role: "Draws PDF pages, pulls out their text and reflows articles for the reading view.", icon: "file-text" },
+			{ name: "hayro", role: "Draws PDF pages with GPU-accelerated vector rendering (vello, with automatic CPU fallback) and high-zoom tiling, runs built-in scanned-PDF OCR, pulls out text, and reflows articles for the reading view.", icon: "file-text" },
 			{ name: "citeproc-rs", role: "Zinc's citation formatter, a rewrite in Rust of the one Zotero uses. It is the default on the desktop, in Word and in the browser, matching Zotero character for character on 97.8% of 5,728 citations and reference lists across all 2,867 official CSL styles (with the remaining 2.2% being known citeproc-js bugs), plus live Word field checks. Optional user-supplied citeproc-js is also supported in Settings, and Hayagriva provides quick previews.", icon: "quote" },
 			{ name: "Native capture & translators", role: "Built-in pure-Rust extractors handle Highwire, PRISM, Schema.org JSON-LD, COinS, Dublin Core, OpenGraph, DOI/PMID/arXiv/ISBN, BibTeX, RIS, EndNote, MODS and CSL JSON, alongside sandboxed WASM extractors and optional one-click sync for Zotero's community translators.", icon: "languages" },
 		],
@@ -29,7 +29,7 @@ const layers: { title: string; parts: Part[] }[] = [
 		parts: [
 			{ name: "MCP", role: "A standard connection that lets AI assistants search and edit your library. Zinc has one for the library and one for the Word document you have open.", logo: L("siModelcontextprotocol") },
 			{ name: ".NET", role: "The Word add-in runs on Microsoft's .NET Framework 4.8 and shows its sidebar in Word through WebView2. A second version uses Office.js.", logo: L("siDotnet") },
-			{ name: "Browser extension", role: "Zinc's clean-room MV3 extension for Chrome, Edge and Firefox saves directly to Desktop Zinc or its built-in browser WASM library with no helper program required, and opens your library in a tab. On Windows, an optional native-messaging helper also lets it write straight to your desktop library while Zinc is closed.", logo: L("siGooglechrome") },
+			{ name: "Browser extension", role: "Zinc's clean-room MV3 extension for Chrome, Edge and Firefox saves directly to Desktop Zinc or its built-in browser WASM library with no helper program required, and opens your library in a tab. Across Windows, Linux and macOS, the bundled auto-updating zinc-host native-messaging helper also lets it write straight to your desktop library while Zinc is closed.", logo: L("siGooglechrome") },
 		],
 	},
 ];

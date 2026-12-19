@@ -50,9 +50,9 @@ const why = bullets(section("## Why Zinc"));
 				<div class="actions">
 					<a class="btn btn-primary btn-lg" href={`${base}download/`} data-home-dl><Icon name="download" /><span data-home-dl-label>Download Zinc</span></a>
 					<a class="btn btn-outline btn-lg" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try hosted demo</a>
-					<a class="btn btn-ghost btn-lg" href="https://github.com/ABorakati/zinc/releases/download/v0.4.11/Zinc-Web-Chrome-0.4.11.zip" data-home-web><Icon name="globe" /><span data-home-web-label>Zinc Web (Chrome / Edge)</span></a>
+					<a class="btn btn-ghost btn-lg" href="https://github.com/ABorakati/zinc/releases/download/v0.6.5/Zinc-Web-Chrome-0.6.5.zip" data-home-web><Icon name="globe" /><span data-home-web-label>Zinc Web (Chrome / Edge)</span></a>
 				</div>
-				<p class="fine"><span class="mono">0.4.11</span> · Free and open source (Apache-2.0) · Windows, Linux and macOS · installs without administrator rights</p>
+				<p class="fine"><span class="mono">0.6.5</span> · Free and open source (Apache-2.0) · Windows, Linux and macOS · installs without administrator rights</p>
 				<p class="fine footnote">*97.8% of 5,728 test citations and reference lists, across all 2,867 official citation styles, come out exactly as Zotero's formatter makes them. The other 2.2% are known mistakes in Zotero's formatter that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
 			</div>
 			<HeroShow />
@@ -62,8 +62,8 @@ const why = bullets(section("## Why Zinc"));
 	<section class="room-tight" style="padding-bottom: clamp(4rem, 8vw, 6.5rem)">
 		<div class="wrap volume" style="align-items: center">
 			<div class="prose">
-				<h2 class="h2" style="margin-bottom: 1.1rem">A 12,400-paper library, ready in 0.65 seconds</h2>
-				<p>We opened the same library in Zotero 10 and in Zinc and replayed both at real speed. Zinc had the library ready in 0.65 s, where Zotero 10 took 16.3 s. A search for a common word came back in a tenth of a second instead of two, and Zinc used a third of the memory.</p>
+				<h2 class="h2" style="margin-bottom: 1.1rem">A 12,400-paper library, ready in 0.53 seconds</h2>
+				<p>We opened the same library in Zotero 10 and in Zinc and replayed both at real speed. Zinc had the library ready in 0.53 s, where Zotero 10 took 16.3 s. A search for a common word came back in under 10 milliseconds instead of two seconds, and Zinc used a quarter of the memory.</p>
 			</div>
 			<Race />
 		</div>
@@ -80,7 +80,7 @@ const why = bullets(section("## Why Zinc"));
 					<ul class="points">
 						<li><strong>Word documents keep working.</strong> Zinc writes the same fields as Zotero's Word plugin, so a document goes back and forth between the two.</li>
 						<li><strong>Verified across all 2,867 official styles (plus live Word checks).</strong> 97.8% of 5,728 citations and reference lists across the entire official CSL style repository match Zotero character for character (the remaining 2.2% are known mistakes in Zotero's <code style="font-size: 0.9em">citeproc-js</code>), and 84 additional end-to-end Word field checks in APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature matched Zotero exactly.</li>
-						<li><strong>Incremental Rust engine by default.</strong> <code style="font-size: 0.9em">citeproc-rs</code> keeps a live session per document — formatting a kept-session edit in ~67 ms and a 200-citation APA refresh in 0.2 s instead of 1.6 s. Optional user-supplied <code style="font-size: 0.9em">citeproc-js</code> is also supported in Settings &gt; Cite.</li>
+						<li><strong>Incremental Rust engine by default.</strong> <code style="font-size: 0.9em">citeproc-rs</code> keeps a live session per document — formatting a warm single-citation edit in ~4.8 ms (APA) / ~1.8 ms (Vancouver) and a 200-citation APA refresh in 0.2 s instead of 1.6 s. Optional user-supplied <code style="font-size: 0.9em">citeproc-js</code> is also supported in Settings &gt; Cite.</li>
 					</ul>
 				</div>
 				<CiteRace />
@@ -114,7 +114,7 @@ const why = bullets(section("## Why Zinc"));
 		<div class="wrap closed">
 			<div class="closed-head">
 				<h2 class="h2">Works with the app closed</h2>
-				<p>Cite a paper in Word, save one from your browser, or ask an AI assistant about your library without opening Zinc. Each reads your library file directly. Word and saving with Zinc closed need Windows for now.</p>
+				<p>Cite a paper in Word, save one from your browser, or ask an AI assistant about your library without opening Zinc. Each reads your library file directly. The Microsoft Word COM add-in is Windows-only; saving from the browser with Zinc closed works on Windows, Linux and macOS via the bundled zinc-host helper.</p>
 			</div>
 			<div class="closed-show" data-closed-show>
 				<div class="closed-stage" aria-hidden="true">
@@ -245,7 +245,7 @@ const why = bullets(section("## Why Zinc"));
 			const webLink = document.querySelector("[data-home-web]");
 			const webLabel = document.querySelector("[data-home-web-label]");
 			if (webLink && webLabel && /firefox/i.test(navigator.userAgent || "")) {
-				webLink.href = "https://github.com/ABorakati/zinc/releases/download/v0.4.11/Zinc-Web-Firefox-0.4.11.xpi";
+				webLink.href = "https://github.com/ABorakati/zinc/releases/download/v0.6.5/Zinc-Web-Firefox-0.6.5.xpi";
 				webLabel.textContent = "Zinc Web (Firefox)";
 			}
 		})();

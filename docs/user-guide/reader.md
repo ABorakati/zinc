@@ -17,7 +17,7 @@ Click **Open PDF** on an item, or choose **Open** from its menu, to open the PDF
 | Page appearance | Tint the pages (see [Page appearance](#page-appearance)). |
 | View menu | Page layout, page commands and Print (see below). |
 | Print (`Ctrl+P`) | Print the document. |
-| **Find in document** | Search the text of every page. The matches drop down under the search box, each shown in its sentence with the match in bold; click one to go there. Step through them with the arrows, `Enter` and `Shift+Enter`, `Up` and `Down`, or `F3` and `Shift+F3`; the list button folds the list away. Closing Find (`Esc` or ×) takes its highlights off the pages, and opening it again brings the last search back. On a narrow window the search box drops down from the Find button. |
+| **Find in document** | Search the text of every page, including ligatures and words hyphenated across line breaks. The matches drop down under the search box, each shown in its sentence with the match in bold; click one to go there. Step through them with the arrows, `Enter` and `Shift+Enter`, `Up` and `Down`, or `F3` and `Shift+F3`; the list button folds the list away. Closing Find (`Esc` or ×) takes its highlights off the pages, and opening it again brings the last search back. On a narrow window the search box drops down from the Find button. |
 | Annotation tools | Highlight, underline, note, ink and eraser (see below). |
 | **Read aloud** (`Ctrl+Shift+Space`) | Listen to the document in PDF view or Reading view, with live sentence and word/line highlighting (see [Read Aloud](./read-aloud.md)). |
 | **Reading view** | Switch to the reflowed view (see below). |
@@ -72,6 +72,13 @@ The tabs of the side panel are icons; hover one for its name. The reader has:
 
 Whether the panel is open when a PDF opens is set in **Settings > Reader > Side panel on open** (As I left it, Always open, Always closed).
 
+## Rendering, zoom, and open tabs
+
+- **Hardware-accelerated PDF rendering:** PDF vector paths and text render on your graphics card by default, with automatic CPU fallback for complex transparency masks or unsupported hardware. Toggle it under **Settings > Reader > PDF viewer > Hardware-accelerated PDF rendering**.
+- **Crisp high-zoom tiled rendering:** zoomed pages render through a 512×512 viewport tile cache (up to 350% zoom) so text and vector graphics stay sharp without blurry upscaling or large whole-page memory spikes.
+- **Instant opening and warm tab switching:** the first visible page renders immediately on open before background document analysis runs, and Zinc keeps visible pages warm across up to 8 recently visited open PDF tabs for instant switching.
+- **Photo-preserving Dark Mode:** switching page appearance to **Dark** inverts the page background and text while keeping embedded photographs and figures in their natural colours.
+
 ## Page layouts
 
 The **View** menu sets the layout for the current document:
@@ -83,9 +90,11 @@ The **View** menu sets the layout for the current document:
 
 The View menu also holds the page commands and **Print…**. The defaults for PDFs you open for the first time are under **Settings > Reader** (Default zoom, Page appearance, Side panel on open, Scroll mode, Page spreads). **Restore reader defaults** resets them.
 
-### Rotate and delete pages
+### Rotate, delete, and other page tools
 
 The View menu and the right-click menu of a thumbnail offer **Rotate Page Left**, **Rotate Page Right** and **Delete Page…** (with the page count when several thumbnails are selected). They act on the selected thumbnails, or on the current page when none is selected. These commands change the PDF file itself, as Zotero does, and deleting pages also removes any annotations on them and cannot be undone. A PDF always keeps at least one page.
+
+For **extracting pages**, **splitting**, **merging**, **cropping**, or **OCR on scanned PDFs** (using native OS text recognition on Windows and macOS, plus offline pure-Rust recognition with deskewing and searchable embedded text layers indexed into full-text search), use the `pdf_edit` tool through [MCP for AI agents](mcp.md).
 
 ### Print
 
@@ -93,11 +102,11 @@ The View menu and the right-click menu of a thumbnail offer **Rotate Page Left**
 
 ### Page appearance
 
-The palette button in the toolbar tints the pages: **Normal**, **Dark** or **Sepia**, or a custom paper colour. **Settings > Reader > Page appearance** sets the default: **Follow the app theme** (dark pages in dark mode), **Normal**, **Dark** (inverted pages) or **Sepia**.
+The palette button in the toolbar tints the pages: **Normal**, **Dark** (embedded photographs and figures keep their natural colours) or **Sepia**, or a custom paper colour. **Settings > Reader > Page appearance** sets the default: **Follow the app theme** (dark pages in dark mode), **Normal**, **Dark** (inverted pages) or **Sepia**.
 
 ## Annotations
 
-Annotations are stored in the Zotero reader format, so Zotero and the other Zotero readers see the same ones.
+Annotations are stored in the Zotero reader format, so Zotero and the other Zotero readers see the same ones. When written back into the PDF file, Zinc generates standard embedded appearance streams and smooth curved ink strokes so highlights, notes, and ink look consistent in external PDF viewers (Preview, Acrobat, Chrome, Edge, and others), including encrypted PDFs and digital-signature-preserving saves.
 
 ### Making annotations
 

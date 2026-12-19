@@ -7,7 +7,7 @@ Zinc runs on Windows, Linux, macOS, and directly in your browser. Each release o
 | Windows 10 or 11, 64-bit | `Zinc-win-Setup.exe` | `Zinc-win-Portable.zip` | Nothing else. No administrator rights. |
 | Linux, 64-bit (x86-64) | `Zinc-linux-x64.AppImage` | `Zinc-<version>-linux-x64.tar.gz` | X11 or Wayland. Optional `libwebkit2gtk-4.1-0` for embedded web tabs. |
 | macOS 13+, Apple Silicon | `Zinc-osx-arm64-Setup.pkg` | `Zinc-osx-arm64-Portable.zip` | Nothing else. Intel Macs are not supported. |
-| Browser / Web (All OS) | `Zinc-Extension-<version>.zip` | `Zinc-Web-v<version>.zip` | Chrome, Edge, Brave, Vivaldi, or Firefox. Zero local server required for the extension. |
+| Browser / Web (All OS) | `Zinc-Web-Chrome-<version>.zip` / `Zinc-Web-Firefox-<version>.xpi` | `Zinc-Web-v<version>.zip` | Chrome, Edge, Brave, Vivaldi, or Firefox. Zero local server required for the extension. |
 
 On Windows, Linux, and macOS, Zinc works with the unified **Zinc Web** browser extension (supporting both Desktop connector mode and standalone browser-only WASM mode), the bundled **`zinc-host`** native-messaging host (`org.zinc.connector_host`, kept up to date automatically on Desktop startup), the official Zotero Connector (`:23119`), LibreOffice Writer / WordCraft (`:23116`), Better BibTeX tools, and Zotero 10 Local API tools — including with the window closed when the background daemon or system tray is enabled (see [Existing Zotero plugins & tools](zotero-plugins.md)). The Microsoft Word COM add-in is Windows-only; on macOS and Linux, use LibreOffice/WordCraft, Quick Cite Anywhere (`Cmd+Shift+Y` / `Ctrl+Alt+K`), or the Document Citation Scanner.
 
@@ -161,7 +161,7 @@ All desktop packages, `Zinc-Extension-<version>.zip`, and `Zinc-Web-v<version>.z
 
 ```bash
 gh attestation verify Zinc-linux-x64.AppImage -R ABorakati/zinc
-gh attestation verify Zinc-Extension-0.4.11.zip -R ABorakati/zinc
+gh attestation verify Zinc-Web-Chrome-0.6.5.zip -R ABorakati/zinc
 ```
 
 ## Notes

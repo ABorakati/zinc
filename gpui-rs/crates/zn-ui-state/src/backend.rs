@@ -8900,12 +8900,21 @@ fn find_sample_pdf() -> Option<String> {
 #[cfg(not(target_arch = "wasm32"))]
 fn find_sample_pdf() -> Option<String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let gpui_rs_root = manifest_dir.parent()?.parent()?;
-    let candidate = gpui_rs_root.join("assets").join("demo-article.pdf");
-    if candidate.is_file() {
-        return Some(candidate.to_string_lossy().into_owned());
+    if let Some(gpui_rs_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+        let candidate = gpui_rs_root.join("assets").join("demo-article.pdf");
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
     }
-    None
+    static EMBEDDED_DEMO_PDF: &[u8] = include_bytes!("../../../assets/demo-article.pdf");
+    let temp_pdf = std::env::temp_dir().join("zinc-demo-article.pdf");
+    let existing_len = std::fs::metadata(&temp_pdf).ok().map(|m| m.len());
+    if existing_len != Some(EMBEDDED_DEMO_PDF.len() as u64)
+        && std::fs::write(&temp_pdf, EMBEDDED_DEMO_PDF).is_err()
+    {
+        return None;
+    }
+    Some(temp_pdf.to_string_lossy().into_owned())
 }
 
 fn to_db_search_operator(field: &str, op: &str) -> &'static str {

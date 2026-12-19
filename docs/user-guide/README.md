@@ -9,10 +9,10 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 
 ## Your library
 
-- [Library basics](library.md): Folio Split cards, thumbnails, Classic table, grouping, collections, tags, saved searches, duplicates, trash
-- [Layouts](layouts.md): arrange, stack and hide panes; Edit layout mode, card layout tiers, presets, undo
+- [Library basics](library.md): Folio Split cards, thumbnails, Classic table, grouping, collections, tags, saved searches, duplicates, trash, resizable item pane previews
+- [Layouts](layouts.md): arrange, stack and hide panes; Edit layout mode, item pane preview & tabs, card layout tiers, presets, undo
 - [Adding items](adding-items.md): drag and paste, add from URL, identifiers, the Zinc Web extension and browser connector
-- [The PDF reader](reader.md): annotations, reading view, Read Aloud, cards, print
+- [The PDF reader](reader.md): GPU-accelerated rendering, high-zoom tiles, dark mode photo preservation, annotations, OCR & page tools, reading view, Read Aloud, cards, print
 - [Read Aloud](read-aloud.md): listen in PDF view and Reading view; cross-platform system, local and cloud voices; mathematics and chemistry
 - [Notes and web tabs](notes-and-web-tabs.md)
 - [Find Full Text](find-full-text.md)
@@ -34,6 +34,6 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 - [Plugins](plugins.md): turning plugins on, permissions, tools for AI agents (experimental)
 - [Settings reference](settings.md)
 - [Logs and Report a problem](logs-and-reports.md)
-- [Updates](updates.md)
+- [Updates](updates.md): actionable update notifications, automatic updates, and seamless Windows updates while Word is open
 - [Troubleshooting and FAQ](troubleshooting.md)
 - [Comparison with other reference managers](comparison.md)

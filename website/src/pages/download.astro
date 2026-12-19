@@ -4,8 +4,8 @@ import Site from "../layouts/Site.astro";
 
 const base = import.meta.env.BASE_URL;
 // the current release: every version and date on this page comes from these two (bump them with each release)
-const version = "0.4.11";
-const released = "10 Dec 2026";
+const version = "0.6.5";
+const released = "19 Dec 2026";
 const dlBase = `https://github.com/ABorakati/zinc/releases/download/v${version}`;
 const winSetup = `${dlBase}/Zinc-win-Setup.exe`;
 const winPortable = `${dlBase}/Zinc-win-Portable.zip`;
@@ -90,7 +90,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or Zinc Web)
 				<div class="volume" style="align-items: start">
 					<div class="prose">
 						<h2 class="h2" style="margin-bottom: 1.1rem">Install on Windows</h2>
-						<p>One installer sets up the native desktop app, Microsoft Word COM add-in, and optional closed-app browser connector helper without administrator rights. Your installed copy lives in <code>%LOCALAPPDATA%\Zinc</code>; uninstalling never touches your library.</p>
+						<p>One installer sets up the native desktop app, Microsoft Word COM add-in, and optional closed-app browser connector helper without administrator rights. Your installed copy lives in <code>%LOCALAPPDATA%\Zinc</code>, and the Word add-in is staged in <code>%LOCALAPPDATA%\zinc-word-addin</code> so auto-updates apply cleanly even while Word is open. Uninstalling never touches your library.</p>
 						<p>The installer is not code-signed yet, so Windows SmartScreen may show an "unknown publisher" warning: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={winSetup}><Icon name="download" />Zinc-win-Setup.exe</a>
@@ -117,7 +117,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or Zinc Web)
 				<div class="volume" style="align-items: start">
 					<div class="prose">
 						<h2 class="h2" style="margin-bottom: 1.1rem">Install on macOS</h2>
-						<p>Native GPU-accelerated Apple Silicon app (macOS 13+) with the same SQLite library, PDF/EPUB reader, 15-format importer, native macOS menu bar, and Velopack auto-updates.</p>
+						<p>Native GPU-accelerated Apple Silicon app (macOS 13+) with a themed window title bar, hardware-accelerated PDF rendering with photo-preserving Dark Mode, the same SQLite library, PDF/EPUB reader, 15-format importer, native macOS menu bar, and Velopack auto-updates.</p>
 						<p>Because the package is ad-hoc signed rather than Apple notarized yet, macOS Gatekeeper asks you to approve opening it once by hand (steps on the right).</p>
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={macPkg}><Icon name="download" />Zinc-osx-arm64-Setup.pkg</a>
@@ -141,7 +141,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or Zinc Web)
 				<div class="volume" style="align-items: start">
 					<div class="prose">
 						<h2 class="h2" style="margin-bottom: 1.1rem">Install on Linux</h2>
-						<p>Single-file x86-64 AppImage (or portable <code>.tar.gz</code>) with native Vulkan/GPUI rendering, X11/Wayland support, pure-Rust PDF/EPUB reader, 15-format importer, and in-place Velopack self-updates. No root or administrator rights needed.</p>
+						<p>Single-file x86-64 AppImage (or portable <code>.tar.gz</code>) with a themed window title bar, hardware-accelerated PDF rendering, native Vulkan/GPUI interface, X11/Wayland support, pure-Rust PDF/EPUB reader, 15-format importer, and in-place Velopack self-updates. No root or administrator rights needed.</p>
 						<p>LibreOffice Writer (official Zotero plugin) and WordCraft connect automatically over port <code>23116</code>, and browser connectors work over port <code>23119</code> or via the native messaging host.</p>
 						<div class="actions" style="margin-top: 1.25rem">
 							<a class="btn btn-primary" href={linuxAppImage}><Icon name="download" />Zinc-linux-x64.AppImage</a>
@@ -250,7 +250,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or Zinc Web)
 				</div>
 				<div class="ledger-row">
 					<h3><span class="row-icon"><Icon name="bot" size={18} /></span>MCP for agents</h3>
-					<p>Connect Claude Code or another MCP client to your library over HTTP (:23120/mcp) or stdio (--mcp-stdio).</p>
+					<p>Connect Claude Code or another MCP client to your library over HTTP (:23120/mcp) or stdio (--mcp-stdio) — 25 built-in tools including PDF inspection, rendering, annotation, OCR, and page editing.</p>
 					<a class="btn btn-ghost btn-sm" href={`${base}user-guide/mcp/`}>MCP setup<Icon name="arrow-right" size={14} /></a>
 				</div>
 				<div class="ledger-row">

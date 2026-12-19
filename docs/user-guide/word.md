@@ -10,9 +10,9 @@ The add-in reads your library file directly, in read-only mode, so searching you
 
 There are two ways to install the add-in. Both install it for your Windows user only, with no administrator rights, and neither changes any machine-wide setting.
 
-**With the Zinc installer.** The installer has an optional component, **Word add-in**, which is ticked by default. Leave it ticked and the add-in is copied into the app folder (`word\addin` inside the install folder) and registered for your user. Untick it to skip. If Word is open while you install, the add-in is left as it is; close Word and install again.
+**With the Zinc installer.** The installer has an optional component, **Word add-in**, which is ticked by default. Leave it ticked and the add-in is staged into an external versioned folder under `%LOCALAPPDATA%\zinc-word-addin\` outside Zinc's app folder and registered for your user. Because it lives outside the application directory, Zinc auto-updates apply cleanly even while Word documents are open. Untick it to skip. Close Word when first installing, reinstalling, or uninstalling the add-in itself.
 
-**From the app.** Go to **Settings > Integrations** (see [Settings reference](settings.md#integrations)), find **Microsoft Word add-in** under Word processors and click **Install Microsoft Word add-in**. The row then shows **Installed** with **Reinstall** and **Uninstall** buttons. Close Word before installing or removing; the row reminds you. When it finishes you are told to open Word and look for the **Zinc** tab.
+**From the app.** Go to **Settings > Integrations** (see [Settings reference](settings.md#integrations)), find **Microsoft Word add-in** under Word processors and click **Install Microsoft Word add-in**. The row then shows **Installed** with **Reinstall** and **Uninstall** buttons. Close Word before installing, reinstalling, or removing the add-in; the row reminds you. When it finishes you are told to open Word and look for the **Zinc** tab.
 
 Uninstalling the app removes the add-in too. Your library and documents are never touched.
 

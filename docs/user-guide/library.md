@@ -246,9 +246,14 @@ Give the search a name and click **Save** to keep it. Saved searches appear in t
 
 ## The item pane
 
-Selecting an item shows its details on the right. At the top is the header with the item type, title, creators, publication and date, and the buttons **Open PDF** (or **Open EPUB** or **Open snapshot**), **Cite** (copies a citation), **Find full text** (when there is no PDF yet) and a **⋯** menu with **Locate**, **Copy bibliography**, **Copy DOI** and **Find full text again**.
+Selecting an item shows its details on the right. At the top is a resizable header containing the item type, title, creators, publication, date, an inline preview, and action buttons (**Open PDF**, **Open EPUB**, or **Open snapshot**, **Cite**, **Find full text** when there is no PDF yet, and a **⋯** menu with **Locate**, **Copy bibliography**, **Copy DOI**, and **Find full text again**).
 
-Below the header a tab row jumps between sections of one scrolling pane. This is the default order. Under [Settings > Appearance > Sidebars](settings.md#sidebars) you can hide sections or reorder them, and the tabs follow:
+- **Inline live preview:** PDFs and images show a scrollable preview stage with `< 1 / N >` page navigation and an expand/collapse toggle; web snapshots and items with a DOI or URL show compact favicon and source preview cards that expand cleanly without clipping long author or venue lines.
+- **Resizable split:** drag the hover-glow horizontal splitter between the top preview and the section tab row to resize anywhere from a minimal title header to a full-width preview stage. Double-click the splitter to reset the height.
+- **Automatic expand and compact:** clicking or editing metadata in the bottom pane compacts the top preview automatically; clicking the top preview expands it again. Set the starting style under **Settings > Layout > Item pane > Default top pane view** (**Expanded** or **Compact**).
+- **Independent scrollbars:** both the top preview pane and the bottom metadata pane have draggable vertical scrollbars so each scrolls on its own.
+
+Below the splitter, a tab row jumps between sections of the scrolling metadata pane. When the item pane is wide, each tab displays both its icon and label (plus counts); below 480 px, labels collapse cleanly to icons and counts. This is the default order — under [Settings > Appearance > Sidebars](settings.md#sidebars) you can hide sections or reorder them, and the tabs follow:
 
 | Tab | Section |
 |---|---|
@@ -264,11 +269,11 @@ Selecting several items shows a summary instead. Edits are saved as you make the
 
 ### PDF preview
 
-When an item's main attachment is a PDF, the **Files** section starts with its pages as thumbnails in a box you can scroll with the mouse wheel or trackpad. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab at that page.
+When an item's main attachment is a PDF, you can preview its pages both in the item pane header (scrollable with `< 1 / N >` navigation) and at the top of the **Files** section as thumbnails. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab at that page.
 
-- EPUBs, snapshots and links get no preview.
+- EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead).
 - A PDF over 30 MB is not read until you click **Show preview**. A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.
 - Moving quickly through the list with the arrow keys does not load each PDF. The preview waits until you stop on an item. Pages you saw recently show again at once.
-- The preview's scrollbar cannot be dragged yet. Use the wheel or trackpad.
+- Both the top preview pane and the bottom metadata pane have draggable vertical scrollbars.
 
 Next: [Adding items](adding-items.md), [The reader](reader.md).

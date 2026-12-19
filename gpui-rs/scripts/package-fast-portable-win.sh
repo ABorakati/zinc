@@ -50,6 +50,12 @@ mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts" "$OUT_DIR"
 cp "$BIN_SRC" "$APP_DIR/zinc-gpui.exe"
 printf '%s' "$BUILD_STAMP" > "$APP_DIR/version.txt"
 
+# Prune final linked executable outputs before CI target-dir caching so only .rlib/.rmeta/build/.fingerprint
+# artifacts (including [patch.crates-io] gpui, hayro, vello, and core/native crates) are persisted.
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+  rm -f "$BIN_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-gpui.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc_gpui-"*
+fi
+
 # Stage Lucide SVG icons
 cp "$GPUI_RS_ROOT/assets/icons/"*.svg "$VENDOR_DIR/icons/"
 

@@ -4,7 +4,7 @@ Zinc has two separate [Model Context Protocol](https://modelcontextprotocol.io) 
 
 | Server | What an agent can do | Where it runs |
 | --- | --- | --- |
-| **Library MCP** (core) | Search and read items, full text and annotations; organise collections and tags; format bibliographies | `http://127.0.0.1:23120/mcp` while the app is running, or over stdio with the app closed |
+| **Library MCP** (core) | Search and read items, full text and annotations; organise collections and tags; format bibliographies and documents; inspect, render, annotate, OCR and edit PDFs | `http://127.0.0.1:23120/mcp` while the app is running, or over stdio with the app closed |
 | **Word MCP** (add-in, Windows only) | Read and edit citations and the bibliography in a document open in Word | `http://127.0.0.1:23125/mcp` while Word is running with the add-in |
 
 The library server works on Windows, Linux and macOS. The Word server is Windows only. Both listen on the loopback address only. Neither is reachable from other computers, and both refuse requests that come from a web page.
@@ -33,10 +33,13 @@ The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). I
 
 ### Tools
 
-Read-only:
+Zinc ships **25 built-in MCP tools** covering library search and organisation, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
+
+Read-only (library):
 
 | Tool | Purpose |
 | --- | --- |
+| `list_libraries` | List available libraries (My Library and synced group libraries) with their ids and read-only status |
 | `search_library` | Full-text search over metadata, notes and PDF text; results carry snippets with the matches marked and where they matched |
 | `list_items` | Browse top-level items, optionally by collection, tag, unfiled or trash, with sorting and paging |
 | `get_item` | One item's metadata, tags, collections, attachments (with paths) and notes as plain text |
@@ -45,14 +48,24 @@ Read-only:
 | `list_collections` | The collection tree with keys and counts |
 | `get_file_path` | Absolute path of an attachment file (the best PDF for a parent item) |
 
-Formatting (these tools can download a missing style from zotero.org, so they are not read-only):
+Read-only (PDF inspection & rendering — extracted text is wrapped in an untrusted-content notice):
+
+| Tool | Purpose |
+| --- | --- |
+| `pdf_inspect` | Inspect a PDF attachment or an item's primary PDF. Choose `op`: `info` (page count, dimensions, rotation, signature flag, scanned detection, annotation counts), `outline` (bookmarks), `pages` (structured text and headings), `tables` (markdown/CSV/TSV/HTML), `search` (hyphen- and ligature-aware search across line breaks), or `annotations` (SQLite plus embedded PDF annotations) |
+| `pdf_render_page` | Render a single PDF page to a PNG preview image (configurable `dpi` and `max_width`) |
+
+Formatting and citations (these tools can download a missing style from zotero.org, so they are not read-only):
 
 | Tool | Purpose |
 | --- | --- |
 | `format_bibliography` | Format items as a bibliography or one in-text citation in any CSL style (default: your Quick Copy style); text, HTML or RTF. See the note below the tables. |
 | `format_document` | Format a whole document in one call: citation clusters in document order, plus uncited items. Follows the Zotero Word plugin's rules for numbering, Ibid and the 2020a/2020b suffixes. Text or HTML only. |
+| `cite_cluster` | Format a single citation cluster for any destination (`formatted`, `pandoc`, `latex`, `scannable`, or `bibliography`), including rich `#zn-cite:v1:` HTML anchors |
+| `scan_document_citations` | Surgically scan and format citations in a document file (`.docx`, `.odt`, `.md`, `.rtf`) or inline text, preserving document structure and Track Changes |
+| `refresh_rich_citations` | Refresh `#zn-cite:v1:` anchors and inline citation markers in rich HTML or plain text (optionally updating the bibliography) |
 
-Write:
+Write (library):
 
 | Tool | Purpose |
 | --- | --- |
@@ -62,9 +75,16 @@ Write:
 | `update_item` | Patch Zotero fields on an item. The key, item type, tags, collections and trash state cannot be changed this way. Marked as destructive because it overwrites fields. |
 | `trash_item`, `restore_item` | Move an item to the trash, or bring it back. Marked as destructive, though trashing is recoverable. |
 
-Item keys are 8-character strings. Results are paged with `limit` and `offset`. Full parameters are documented in `core/MCP.md` and the tool schemas themselves, which the agent reads from the server.
+Write (PDF annotation & editing):
 
-**Which formatter the formatting tools use.** Over stdio (`zinc-gpui --mcp-stdio`), `format_bibliography` and `format_document` use the formatter chosen under **Settings > Cite > Formatting mode**. Zinc reads that choice on every call, so a change applies to the next call. With Quick preview, `format_document` uses citeproc-rs instead, as documents do. Exception: `format_bibliography` with `format` set to `rtf` always uses citeproc-rs. `format_document` does not return RTF. As in Zotero, a journal, magazine or newspaper article that has page numbers is cited without its web address and access date, unless **Settings > Cite > Include URLs of paper articles in references** is on. Over HTTP both tools answer "bibliography formatting is not configured in this host", so use the stdio route for formatted citations.
+| Tool | Purpose |
+| --- | --- |
+| `pdf_annotate` | Create, update, delete, write back, or import embedded PDF annotations (`op`: `create`, `update`, `delete`, `writeback`, `import_embedded`). Writes standard embedded appearance streams and smooth ink strokes back to the PDF on disk by default (when the file exists) |
+| `pdf_edit` | Structurally edit PDFs or run OCR (`op`: `extract_pages`, `split`, `merge`, `rotate`, `crop`, `delete_pages`, `ocr`). `ocr` renders scanned pages, recognizes text (OS-native on Windows/macOS or offline pure-Rust recognition with optional deskewing), embeds searchable text layers, and updates full-text search |
+
+Item keys are 8-character strings. Results are paged with `limit` and `offset`. Full parameters are documented in the tool schemas themselves, which the agent reads from the server.
+
+**Which formatter the formatting tools use.** Both the HTTP endpoint (`http://127.0.0.1:23120/mcp` while Zinc is running) and stdio (`zinc-gpui --mcp-stdio`) expose the citation and PDF tools and read the formatter chosen under **Settings > Cite > Formatting mode** on every call, so a change applies to the next call. With Quick preview, `format_document` uses citeproc-rs instead, as documents do. Exception: `format_bibliography` with `format` set to `rtf` always uses citeproc-rs. `format_document` does not return RTF. As in Zotero, a journal, magazine or newspaper article that has page numbers is cited without its web address and access date, unless **Settings > Cite > Include URLs of paper articles in references** is on.
 
 ### Tools from plugins
 

@@ -63,6 +63,7 @@ How the library's panes and Folio Split item cards are arranged. See [Layouts](l
 | --- | --- | --- |
 | Default layout | How the library is arranged. Choosing one arranges the library that way now (it can be undone); Reset layout returns to it. | **Standard** (sidebar, item list and item details side by side), Stacked (item details below the list), Triage (a wide list with Tags and Collections beside it) |
 | Customize layout (button: **Customize...**) | Starts edit layout mode: every pane gets a header, so you can drag panes and item pane sections to another place, stack them as tabs or hide them. Press **Done** or Escape to finish. | |
+| Default top pane view | Under **Item pane**. Show the preview full width below the title by default, or docked beside the title in compact view. | **Expanded**, Compact |
 | Card density | Vertical spacing and padding of Folio Split cards in the item list. | **Comfortable**, Compact |
 | Right-side preview | Show a lazy-loaded PDF page-1 thumbnail or frameless website icon on the right of each card (click to open the PDF or webpage). | **PDF & Site** (`PDF + Website`), PDF only, Off |
 | Fetch website favicons (`card_fetch_site_icons`) | Fetch publisher/website favicons in the background for cards without a PDF thumbnail. Fetching icons sends requests to websites in your library; when saving via the Zinc Web extension, the browser tab's favicon is forwarded directly. | On |
@@ -82,6 +83,8 @@ For finer per-card controls — including venue/publication, abstract snippet, D
 | --- | --- | --- |
 | Show the sidebar | Collections and tags on the left of the library. The top bar button toggles it too. | On |
 | Show the item pane | Details of the selected item on the right of the library. | On |
+| Show the menu bar | Display the classic menu strip at the top of the window. | Off |
+| Themed window title bar | Merge the window title bar and window controls into Zinc's top bar so they match your active light or dark palette (preserving Windows 11 Snap Layouts on Maximize hover and Aero Snap, macOS traffic lights and double-click zoom, and Wayland/X11 window controls and resize edges on Linux). Turn off to use the operating system's standard title bar (takes effect immediately on Linux, and on restart on Windows and macOS). | **On** |
 
 ### Item list
 
@@ -119,11 +122,12 @@ Defaults of the PDF reader, used when a document is opened for the first time. S
 | Setting | What it does | Default / options |
 | --- | --- | --- |
 | Default zoom | Zoom for a PDF opened for the first time. | **Fit width**, Fit page, 50%, 75%, 100%, 125%, 150%, 200%, 300% |
-| Page appearance | How the PDF pages are tinted. | **Follow the app theme** (dark pages in dark mode), Normal, Dark (inverted pages), Sepia |
+| Page appearance | How the PDF pages are tinted. In **Dark** mode, embedded photographs and figures preserve their natural colours. | **Follow the app theme** (dark pages in dark mode), Normal, Dark (inverted pages), Sepia |
+| Hardware-accelerated PDF rendering | Render PDF vector paths and text on the graphics card, automatically switching to CPU rendering for complex transparency masks or unsupported hardware. | **On** |
 | Side panel on open | Outline and thumbnails. | **As I left it**, Always open, Always closed |
 | Scroll mode | How the pages are laid out. Change it for one document in the reader's View menu. | **Vertical scrolling**, Horizontal scrolling, Wrapped scrolling |
 | Page spreads | Show two pages side by side, like an open book. | **No spreads**, Odd spreads (1-2, 3-4...), Even spreads (1 alone, then 2-3, 4-5...) |
-| Restore reader defaults (button: **Restore defaults**) | Resets the five rows above. | |
+| Restore reader defaults (button: **Restore defaults**) | Resets the reader options above. | |
 
 ### Reading view
 
@@ -274,7 +278,7 @@ Zotero port compatibility, background service, word processors, browser connecto
 | Use Zotero's Word Processor port (23116) | Let the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc on Windows, Linux and macOS. | On |
 | When Zinc closes | Choose whether closing the window stops Zinc completely, hands off to a tiny **Background daemon**, or minimizes to the **System tray**. | **Quit completely**, Background daemon, System tray |
 | Start background service at login | Automatically start Zinc in the background when you sign in so Zotero plugins work before you open the window. | Off |
-| Microsoft Word add-in | Windows only. A Zinc sidebar in Word: search, insert citations and a bibliography (Zotero-compatible). Buttons: **Install Microsoft Word add-in**, then **Reinstall** and **Uninstall**. Close Word first. Also displays live LibreOffice & WordCraft port status. See [Word add-in](word.md). | Installed if you kept the installer's Word component |
+| Microsoft Word add-in | Windows only. A Zinc sidebar in Word: search, insert citations and a bibliography (Zotero-compatible). Buttons: **Install Microsoft Word add-in**, then **Reinstall** and **Uninstall**. Staged outside Zinc's versioned app folder (`%LOCALAPPDATA%\zinc-word-addin\`) so Zinc auto-updates succeed even while Word is open. Close Word when first installing, reinstalling, or uninstalling. Also displays live LibreOffice & WordCraft port status. See [Word add-in](word.md). | Installed if you kept the installer's Word component |
 | Browser connector (Chrome / Edge / Brave / Vivaldi / Firefox) | Cross-platform native-messaging host **`zinc-host`** (`org.zinc.connector_host`) for the unified **Zinc Web** extension (saves pages with the app closed, opens items via **Open in Zinc** / **Open in Web**, and opens your library in a browser tab). **Install Browser Connector** installs the host and browser manifests; **Reinstall** / **Uninstall** manage it afterwards. Bundled in Desktop installers and automatically kept up to date on Desktop startup (preserving custom/unpacked extension IDs). On Windows, Linux and macOS the official Zotero Connector also works over port 23119. See [Adding items](adding-items.md#the-browser-connector). | |
 | Notify on startup if connectors are not installed | Shows a non-blocking startup notification when the Microsoft Word add-in or Browser connector is missing, with one-click install buttons, **Integrations Settings**, and **Never ask again**. Turn this back on here if you previously clicked **Never ask again**. | On |
 | AI Tools (MCP server) | Shows the HTTP (`http://127.0.0.1:23120/mcp`) and stdio (`zinc-gpui --mcp-stdio`) MCP endpoints with one-click setup for Claude Desktop, Claude Code, ChatGPT, Codex, Antigravity and Pi. See [MCP for AI agents](mcp.md). | |
@@ -303,15 +307,15 @@ The core connection, saved interface state and about.
 
 ### Updates
 
-Settings under System > Updates. See [Updates](updates.md). Auto-updates work on Windows, Linux (AppImage) and macOS (Zinc.app in a writable folder).
+Settings under **Settings > Updates**. See [Updates](updates.md). Auto-updates work on Windows, Linux (AppImage) and macOS (Zinc.app in a writable folder).
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Version | The version and build of this Zinc. | |
-| Check for updates | Status of the last check, with **Check now**, and when an update is found **What's new**, **Install on exit** and **Install now**. Updates are signed; a download that does not match its signature, size and checksum is never run. | |
-| Check automatically | Look for a new version when Zinc starts and once a day. When off, nothing is requested from the internet unless you press Check now. | On |
-| Download automatically | Fetch the installer in the background as soon as a new version is found. It is installed only when you choose Install now or Install on exit. | Off |
-| Update feed | The https address of the signed `latest.json`. Empty uses the address built into this version, if any. | Empty |
+| Current version | The version and build of this Zinc. | |
+| Update channel | Stable receives verified releases; Beta receives early previews of new features. | **Stable**, Beta |
+| Check for updates | Status of the last check, with **Check now**. When an update is available, popup toasts and the notification bell tray offer **Download**, a live download progress bar, **Restart to Update**, **Release notes**, and **Ignore for now**. Updates are signed; a download that does not match its signature, size and checksum is never run. | |
+| Automatic update check | Look for a new version when Zinc starts and once daily. When off, nothing is requested from the internet unless you press **Check now**. | On |
+| Automatic downloads | Download an update in the background as soon as a new version is found. It still installs only when you choose **Restart to Update**. | Off |
 
 ## Plugins
 
