@@ -1084,6 +1084,18 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let nc_button = if button == MouseButton::Left {
+            match wparam.0 as u32 {
+                code @ (HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => Some(code),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(code) = nc_button {
+            self.state.nc_button_pressed.set(Some(code));
+        }
+
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1111,17 +1123,7 @@ impl WindowsWindowInner {
         };
 
         // Since these are handled in handle_nc_mouse_up_msg we must prevent the default window proc
-        if button == MouseButton::Left {
-            match wparam.0 as u32 {
-                HTMINBUTTON => self.state.nc_button_pressed.set(Some(HTMINBUTTON)),
-                HTMAXBUTTON => self.state.nc_button_pressed.set(Some(HTMAXBUTTON)),
-                HTCLOSE => self.state.nc_button_pressed.set(Some(HTCLOSE)),
-                _ => return None,
-            };
-            Some(0)
-        } else {
-            None
-        }
+        if nc_button.is_some() { Some(0) } else { None }
     }
 
     fn handle_nc_mouse_up_msg(
@@ -1131,6 +1133,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let last_pressed = if button == MouseButton::Left {
+            self.state.nc_button_pressed.take()
+        } else {
+            None
+        };
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
 
@@ -1154,10 +1161,7 @@ impl WindowsWindowInner {
         } else {
         }
 
-        let last_pressed = self.state.nc_button_pressed.take();
-        if button == MouseButton::Left
-            && let Some(last_pressed) = last_pressed
-        {
+        if let Some(last_pressed) = last_pressed {
             let handled = match (wparam.0 as u32, last_pressed) {
                 (HTMINBUTTON, HTMINBUTTON) if self.is_minimizable => {
                     unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };

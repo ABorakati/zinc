@@ -213,6 +213,11 @@ pub fn window_drag_area(id: impl Into<ElementId>, drag: &WindowDragState) -> Sta
         .id(id)
         .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, _| {
+            let client_handled = !cfg!(target_os = "windows") || client_decorations(window).is_some();
+            if !client_handled {
+                on_down.set(false);
+                return;
+            }
             let double_click = ev.click_count >= 2;
             on_down.set(!double_click);
             if double_click {
@@ -220,13 +225,19 @@ pub fn window_drag_area(id: impl Into<ElementId>, drag: &WindowDragState) -> Sta
             }
         })
         .on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
+            let client_handled = !cfg!(target_os = "windows") || client_decorations(window).is_some();
+            if !client_handled {
+                on_move.set(false);
+                return;
+            }
             if on_move.replace(false) && ev.pressed_button == Some(MouseButton::Left) {
                 window.start_window_move();
             }
         })
         .on_mouse_up(MouseButton::Left, move |_, _, _| on_up.set(false))
         .on_mouse_down(MouseButton::Right, |ev: &MouseDownEvent, window, _| {
-            if window.window_controls().window_menu {
+            let client_handled = !cfg!(target_os = "windows") || client_decorations(window).is_some();
+            if client_handled && window.window_controls().window_menu {
                 window.show_window_menu(ev.position);
             }
         })
