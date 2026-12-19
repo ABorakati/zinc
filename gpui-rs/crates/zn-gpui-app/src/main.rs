@@ -1021,7 +1021,10 @@ fn open_main_window(
         telemetry::trace_mark("window_frame_restored", &format!("{:?}", plan.state));
     }
 
-    let custom_titlebar = app_state.read(cx).custom_titlebar;
+    let (custom_titlebar, show_menubar) = {
+        let st = app_state.read(cx);
+        (st.custom_titlebar, st.show_menubar)
+    };
     app_state.update(cx, |s, _| s.active_custom_titlebar = custom_titlebar);
 
     let window = cx
@@ -1029,7 +1032,8 @@ fn open_main_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 display_id,
-                titlebar: Some(build_titlebar_options(custom_titlebar)),
+                titlebar: Some(build_titlebar_options(custom_titlebar, show_menubar)),
+                app_owns_titlebar_drag: build_app_owns_titlebar_drag(custom_titlebar),
                 app_id: Some("org.zinc.app".to_owned()),
                 icon: zn_gpui_app::zinc_window_icon(),
                 window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
@@ -1239,12 +1243,18 @@ fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<Strin
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_titlebar_options_for(target_os: &str, custom_titlebar: bool) -> TitlebarOptions {
+fn build_titlebar_options_for(
+    target_os: &str,
+    custom_titlebar: bool,
+    show_menubar: bool,
+) -> TitlebarOptions {
     let transparent = custom_titlebar && matches!(target_os, "windows" | "macos");
     let traffic_light_position = (custom_titlebar && target_os == "macos").then(|| {
+        // Compute `(40 - 12)/2 = 14` or `(28 - 12)/2 = 8` directly from `MACOS_TRAFFIC_LIGHT_X_PX`
+        // and `macos_traffic_light_y(show_menubar)`.
         gpui::point(
             px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_X_PX),
-            px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_Y_PX),
+            px(zn_ui_theme::macos_traffic_light_y(show_menubar)),
         )
     });
     TitlebarOptions {
@@ -1255,8 +1265,21 @@ fn build_titlebar_options_for(target_os: &str, custom_titlebar: bool) -> Titleba
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_titlebar_options(custom_titlebar: bool) -> TitlebarOptions {
-    build_titlebar_options_for(std::env::consts::OS, custom_titlebar)
+fn build_titlebar_options(custom_titlebar: bool, show_menubar: bool) -> TitlebarOptions {
+    build_titlebar_options_for(std::env::consts::OS, custom_titlebar, show_menubar)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_app_owns_titlebar_drag_for(target_os: &str, custom_titlebar: bool) -> bool {
+    // On macOS with a custom full-size title bar, claim `_opaqueRectForWindowMoveWhenInTitlebar`
+    // (just like Zed) so AppKit does not hijack tab drags or delay clicks in the top 38 px;
+    // empty drag zones invoke `[NSWindow performWindowDragWithEvent:]` via `start_window_move`.
+    custom_titlebar && target_os == "macos"
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_app_owns_titlebar_drag(custom_titlebar: bool) -> bool {
+    build_app_owns_titlebar_drag_for(std::env::consts::OS, custom_titlebar)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2605,16 +2628,17 @@ mod tests {
 
     #[test]
     fn titlebar_options_set_cross_platform_defaults() {
-        let win_custom = build_titlebar_options_for("windows", true);
+        let win_custom = build_titlebar_options_for("windows", true, false);
         assert_eq!(win_custom.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
         assert!(win_custom.appears_transparent);
         assert!(win_custom.traffic_light_position.is_none());
+        assert!(!build_app_owns_titlebar_drag_for("windows", true));
         assert_eq!(
             build_window_decorations_for("windows", true),
             WindowDecorations::Server
         );
 
-        let win_native = build_titlebar_options_for("windows", false);
+        let win_native = build_titlebar_options_for("windows", false, false);
         assert_eq!(win_native.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
         assert!(!win_native.appears_transparent);
         assert!(win_native.traffic_light_position.is_none());
@@ -2623,9 +2647,10 @@ mod tests {
             WindowDecorations::Server
         );
 
-        let mac_custom = build_titlebar_options_for("macos", true);
+        let mac_custom = build_titlebar_options_for("macos", true, false);
         assert_eq!(mac_custom.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
         assert!(mac_custom.appears_transparent);
+        assert!(build_app_owns_titlebar_drag_for("macos", true));
         assert_eq!(
             mac_custom.traffic_light_position,
             Some(gpui::point(
@@ -2634,32 +2659,50 @@ mod tests {
             ))
         );
         assert_eq!(
+            mac_custom.traffic_light_position.map(|p| p.y),
+            Some(px(14.0))
+        );
+        let mac_custom_menubar = build_titlebar_options_for("macos", true, true);
+        assert_eq!(
+            mac_custom_menubar.traffic_light_position,
+            Some(gpui::point(
+                px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_X_PX),
+                px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_MENUBAR_Y_PX),
+            ))
+        );
+        assert_eq!(
+            mac_custom_menubar.traffic_light_position.map(|p| p.y),
+            Some(px(8.0))
+        );
+        assert_eq!(
             build_window_decorations_for("macos", true),
             WindowDecorations::Server
         );
 
-        let mac_native = build_titlebar_options_for("macos", false);
+        let mac_native = build_titlebar_options_for("macos", false, false);
         assert_eq!(mac_native.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
         assert!(!mac_native.appears_transparent);
+        assert!(!build_app_owns_titlebar_drag_for("macos", false));
         assert!(mac_native.traffic_light_position.is_none());
         assert_eq!(
             build_window_decorations_for("macos", false),
             WindowDecorations::Server
         );
 
-        let linux_custom = build_titlebar_options_for("linux", true);
+        let linux_custom = build_titlebar_options_for("linux", true, false);
         assert_eq!(
             linux_custom.title.as_ref().map(|s| s.as_ref()),
             Some("Zinc")
         );
         assert!(!linux_custom.appears_transparent);
+        assert!(!build_app_owns_titlebar_drag_for("linux", true));
         assert!(linux_custom.traffic_light_position.is_none());
         assert_eq!(
             build_window_decorations_for("linux", true),
             WindowDecorations::Client
         );
 
-        let linux_native = build_titlebar_options_for("linux", false);
+        let linux_native = build_titlebar_options_for("linux", false, false);
         assert_eq!(
             linux_native.title.as_ref().map(|s| s.as_ref()),
             Some("Zinc")

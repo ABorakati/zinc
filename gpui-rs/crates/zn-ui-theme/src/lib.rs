@@ -48,9 +48,10 @@ pub use tokens::{
     item_type_label, mix_hsla, parse_hex_color, with_alpha,
 };
 pub use window_chrome::{
-    CloseWindow, MACOS_TRAFFIC_LIGHTS_INSET_PX, MACOS_TRAFFIC_LIGHT_X_PX, MACOS_TRAFFIC_LIGHT_Y_PX,
-    TopChromePlatform, WIN_CAPTION_BTN_NARROW_W_PX, WIN_CAPTION_BTN_W_PX, WindowDragState,
-    client_decorations, resolve_top_chrome, resolve_top_chrome_for, window_control_buttons,
+    CloseWindow, MACOS_TRAFFIC_LIGHTS_INSET_PX, MACOS_TRAFFIC_LIGHT_MENUBAR_Y_PX,
+    MACOS_TRAFFIC_LIGHT_X_PX, MACOS_TRAFFIC_LIGHT_Y_PX, TopChromePlatform,
+    WIN_CAPTION_BTN_NARROW_W_PX, WIN_CAPTION_BTN_W_PX, WindowDragState, client_decorations,
+    macos_traffic_light_y, resolve_top_chrome, resolve_top_chrome_for, window_control_buttons,
     window_drag_area, window_frame, windows_caption_buttons,
 };
 

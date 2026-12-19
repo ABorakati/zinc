@@ -67,6 +67,13 @@ impl TopBarView {
         let draws_title_bar = chrome != TopChromePlatform::NativeServer;
         let macos_traffic_inset =
             matches!(chrome, TopChromePlatform::MacOs) && !window.is_fullscreen();
+        #[cfg(target_os = "macos")]
+        if macos_traffic_inset {
+            window.set_traffic_light_position(point(
+                px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_X_PX),
+                px(zn_ui_theme::macos_traffic_light_y(show_menubar)),
+            ));
+        }
         let main_macos_inset = !show_menubar && macos_traffic_inset;
         let main_win_buttons = !show_menubar && matches!(chrome, TopChromePlatform::Windows);
         let main_linux_buttons = !show_menubar && matches!(chrome, TopChromePlatform::LinuxClient);

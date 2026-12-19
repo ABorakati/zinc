@@ -3398,6 +3398,26 @@ impl SettingsView {
                         } else {
                             gpui::WindowDecorations::Server
                         });
+                        let has_csd = zn_ui_theme::client_decorations(window).is_some();
+                        if !next && has_csd {
+                            state.update(cx, |s, cx| {
+                                s.toast(
+                                    "Desktop uses app-drawn title bars",
+                                    Some("This Wayland desktop does not draw native title bars, so Zinc keeps its window buttons visible.".into()),
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            });
+                        } else if next && !has_csd {
+                            state.update(cx, |s, cx| {
+                                s.toast(
+                                    "Desktop window frame active",
+                                    Some("A compositor is required for themed window frames on X11.".into()),
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            });
+                        }
                     }
                     #[cfg(not(target_os = "linux"))]
                     {

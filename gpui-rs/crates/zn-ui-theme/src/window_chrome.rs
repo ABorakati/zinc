@@ -39,8 +39,20 @@ pub const RESIZE_CORNER_PX: f32 = 10.;
 pub const MACOS_TRAFFIC_LIGHTS_INSET_PX: f32 = 74.0;
 /// Horizontal origin passed to macOS `TitlebarOptions::traffic_light_position`.
 pub const MACOS_TRAFFIC_LIGHT_X_PX: f32 = 14.0;
-/// Vertical origin passed to macOS `TitlebarOptions::traffic_light_position`.
-pub const MACOS_TRAFFIC_LIGHT_Y_PX: f32 = 13.0;
+/// Vertical origin for macOS traffic lights inside the 40 px main top bar (`(40 - 12) / 2 = 14`).
+pub const MACOS_TRAFFIC_LIGHT_Y_PX: f32 = 14.0;
+/// Vertical origin for macOS traffic lights inside the 28 px in-window menubar (`(28 - 12) / 2 = 8`).
+pub const MACOS_TRAFFIC_LIGHT_MENUBAR_Y_PX: f32 = 8.0;
+
+/// Vertical origin for macOS traffic lights so the 12 px native buttons stay vertically centered
+/// in whichever top row is topmost (`28 px` menubar when shown, `40 px` main bar otherwise).
+pub const fn macos_traffic_light_y(show_menubar: bool) -> f32 {
+    if show_menubar {
+        MACOS_TRAFFIC_LIGHT_MENUBAR_Y_PX
+    } else {
+        MACOS_TRAFFIC_LIGHT_Y_PX
+    }
+}
 /// Standard width of a Windows 10/11 caption button (Minimize / Maximize / Close).
 pub const WIN_CAPTION_BTN_W_PX: f32 = 46.0;
 /// Narrow width of a Windows caption button for compact window layouts.
@@ -221,7 +233,14 @@ pub fn window_drag_area(id: impl Into<ElementId>, drag: &WindowDragState) -> Sta
             let double_click = ev.click_count >= 2;
             on_down.set(!double_click);
             if double_click {
-                window.zoom_window();
+                #[cfg(target_os = "macos")]
+                {
+                    window.titlebar_double_click();
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window.zoom_window();
+                }
             }
         })
         .on_mouse_move(move |ev: &MouseMoveEvent, window, _| {
@@ -498,5 +517,11 @@ mod tests {
             resolve_top_chrome_for("unknown", false, true),
             TopChromePlatform::NativeServer
         );
+    }
+
+    #[test]
+    fn macos_traffic_light_y_centers_in_main_bar_and_menubar() {
+        assert_eq!(macos_traffic_light_y(false), 14.0);
+        assert_eq!(macos_traffic_light_y(true), 8.0);
     }
 }
