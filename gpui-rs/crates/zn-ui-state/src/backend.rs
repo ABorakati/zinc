@@ -39,6 +39,8 @@ use zn_db::db::{
     tags::{TagColor, TagCount, add_tags, get_tag_colors, remove_tags, set_tag_colors},
 };
 #[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::collections::list_collections_without_counts;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::tags::list_tags;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::store::SystemClock;
@@ -821,6 +823,12 @@ impl Drop for AppState {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum BgHydrateMsg {
+    /// Full collection list with exact per-collection item counts hydrated off the UI thread.
+    Collections {
+        library_id: i64,
+        boot_gen: u64,
+        collections: Vec<Collection>,
+    },
     /// Exact group buckets of the view, sent first so group headers show correct counts while
     /// the rows are still arriving.
     Groups {
@@ -2711,7 +2719,8 @@ impl AppState {
             let _sidebar_span = TraceSpan::start("initial_sidebar_counts", "")
                 .with_slow_warn(Duration::from_millis(50));
             self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
-            self.collections = list_collections(&*self.db, self.library_id).unwrap_or_default();
+            self.collections =
+                list_collections_without_counts(&*self.db, self.library_id).unwrap_or_default();
             if self
                 .collection_styles
                 .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
@@ -3305,6 +3314,23 @@ impl AppState {
                     return;
                 };
 
+                {
+                    let _span = TraceSpan::start("bg_collections_counts", "");
+                    if let Ok(collections) = list_collections(&ro_db, lib_id) {
+                        if cancelled()
+                            || tx
+                                .send(BgHydrateMsg::Collections {
+                                    library_id: lib_id,
+                                    boot_gen,
+                                    collections,
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+
                 // Hydrate the current view in two phases: a quick 500-item near-viewport buffer so
                 // an immediate flick scroll has rows right after first paint, then coalesced
                 // large batches (`BG_HYDRATE_BATCH_ITEMS`) read in 1,000-row SQL pages so a 12k+
@@ -3490,6 +3516,16 @@ impl AppState {
         if let Some(rx) = self.bg_hydrate_rx.as_ref() {
             loop {
                 match rx.try_recv() {
+                    Ok(BgHydrateMsg::Collections {
+                        library_id,
+                        boot_gen,
+                        collections,
+                    }) => {
+                        if library_id == self.library_id && boot_gen == self.boot_generation {
+                            self.collections = collections;
+                            changed = true;
+                        }
+                    }
                     Ok(BgHydrateMsg::Groups {
                         library_id,
                         boot_gen,

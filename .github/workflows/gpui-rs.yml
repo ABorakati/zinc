@@ -621,6 +621,7 @@ jobs:
           cache-key-prefix: kache-wasm32
           max-size: 1GiB
           pr-comment: false
+          sync: true
           save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
 
       - name: Check gpui-rs zn-gpui-web for wasm32-unknown-unknown
@@ -1029,6 +1030,7 @@ jobs:
           cache-key-prefix: kache-wasm-web
           max-size: 6GiB
           pr-comment: false
+          sync: true
           save-cache: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
       - name: Install prebuilt wasm-bindgen-cli
@@ -1104,6 +1106,7 @@ jobs:
           cache-key-prefix: kache-win-xwin-fast
           max-size: 6GiB
           pr-comment: false
+          sync: true
           save-cache: true
 
       - name: Install prebuilt cargo-xwin

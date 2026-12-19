@@ -50,6 +50,18 @@ pub fn list_collections(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<
     rows.iter().map(row_to_collection).collect()
 }
 
+/// Fast collection hierarchy fetch without per-collection item-count joins, used on first paint
+/// so collection folders appear in <1 ms while exact item counts hydrate off the UI thread.
+pub fn list_collections_without_counts(
+    db: &dyn SqlBackend,
+    library_id: i64,
+) -> CoreResult<Vec<Collection>> {
+    const SQL: &str = "SELECT c.key, c.name, c.parent_key, c.library_id, 0 AS item_count \
+        FROM collections c WHERE c.library_id = ? ORDER BY c.name COLLATE NOCASE, c.key";
+    let rows = db.query_rows(SQL, &[SqlValue::Integer(library_id)])?;
+    rows.iter().map(row_to_collection).collect()
+}
+
 pub fn get_collection(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<Collection>> {
     let sql = format!("{COLLECTION_SQL} WHERE c.key = ?");
     let rows = db.query_rows(&sql, &[SqlValue::Text(key.to_owned())])?;
@@ -467,5 +479,36 @@ mod tests {
         delete_collection(&db, &theirs.key).unwrap();
         assert!(!collection_exists(&db, &theirs.key).unwrap());
         assert!(!collection_exists(&db, &sub.key).unwrap());
+    }
+
+    #[test]
+    fn list_collections_without_counts_preserves_order_hierarchy_and_zero_counts() {
+        let db = open_mem();
+        let parent = create_collection(&db, "Beta", None, None, Default::default()).unwrap();
+        let child =
+            create_collection(&db, "Alpha", Some(&parent.key), None, Default::default()).unwrap();
+        let input = serde_json::json!({ "itemType": "book", "title": "T" });
+        let item = crate::db::items::create_item(
+            &db,
+            input.as_object().unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap()
+        .data["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        add_items_to_collection(&db, &parent.key, &[item]).unwrap();
+
+        let full = list_collections(&db, USER_LIBRARY).unwrap();
+        let fast = list_collections_without_counts(&db, USER_LIBRARY).unwrap();
+        assert_eq!(fast.len(), full.len());
+        assert_eq!(fast[0].key, child.key);
+        assert_eq!(fast[0].parent_key.as_deref(), Some(parent.key.as_str()));
+        assert_eq!(fast[0].item_count, 0);
+        assert_eq!(fast[1].key, parent.key);
+        assert_eq!(fast[1].item_count, 0);
+        assert_eq!(full[1].item_count, 1);
     }
 }

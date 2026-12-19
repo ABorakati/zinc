@@ -6,6 +6,20 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-19
+
+### Added
+- **Hardware-Accelerated PDF Rendering, Photo-Preserving Dark Mode & High-Zoom Tiling:** PDFs now render with GPU acceleration by default (with automatic CPU fallback and a **Hardware-accelerated PDF rendering** toggle under `Settings > Reader > PDF viewer`), preserve natural colors in embedded photographs and figures in Dark Mode, and tile crisp pages seamlessly at high zoom levels.
+- **Scanned-PDF OCR, Standard PDF Annotation Streams & Page Operations:** added scanned-page OCR with searchable PDF text layers, standard embedded PDF appearance streams and smooth ink curves for saved annotations (including encrypted PDFs and signature-preserving saves), page split, merge, extract, rotate, delete, and crop operations, ligature- and hyphen-aware search across line breaks, and four new MCP PDF inspection, rendering, annotation, and editing tools.
+- **Actionable Update Notifications:** update notifications in both popup toasts and the notification tray now include **Download**, **Restart to Update**, **Release notes**, live download progress bars, and **Ignore for now** buttons.
+
+### Changed
+- **Faster App Startup, Instant PDF Opening & Smaller Executable:** cut executable size by over 44 MB and reduced cold launch time by eliminating unused startup network waits, skipping Windows system font rescans, deferring collection item-count queries, custom citation style folder scans, and connector manifest checks off first paint, coalescing background library loading batches, rendering the first visible PDF page immediately before background document analysis, and keeping visible pages warm across open PDF tabs for instant tab switching.
+
+### Fixed
+- **Seamless Desktop Auto-Updates While Microsoft Word Is Open:** staged the Windows Word add-in outside the versioned application folder so open Word documents no longer lock application files during auto-updates, added pre-restart lock detection that keeps downloaded updates ready to retry without re-downloading, and added cross-platform end-to-end auto-update verification across Windows, macOS, and Linux.
+- **Single Connected Indicator in the Status Bar:** removed the duplicate steady-state sync indicator next to **Connected** in the bottom status bar so sync status only appears during active syncing or sync errors.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added
@@ -823,7 +837,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.6.0...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.6.5...HEAD
+[0.6.5]: https://github.com/ABorakati/zinc/compare/v0.6.0...v0.6.5
 [0.6.0]: https://github.com/ABorakati/zinc/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/ABorakati/zinc/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/ABorakati/zinc/compare/v0.5.3...v0.5.4
