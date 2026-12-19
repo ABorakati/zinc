@@ -226,6 +226,14 @@ pub struct AppState {
     pub left_open: bool,
     pub right_open: bool,
     pub show_menubar: bool,
+    /// User preference for themed custom window title bar (`Settings > General > Window`).
+    pub custom_titlebar: bool,
+    /// Whether the currently open native desktop window was created with custom title bar chrome
+    /// (prevents double or missing title bars on Windows/macOS before restart, and updates live on Linux).
+    pub active_custom_titlebar: bool,
+    /// Optional platform chrome override used by headless `zn-ui-tests` to verify Windows, macOS,
+    /// and Linux top-bar layouts on any host OS.
+    pub top_chrome_override: Option<zn_ui_theme::TopChromePlatform>,
     pub sidebar_width: f32,
     pub itempane_width: f32,
     pub itempane_header_mode: ItemPaneHeaderMode,
@@ -1154,6 +1162,9 @@ impl AppState {
             left_open: prefs.left_open,
             right_open: prefs.right_open,
             show_menubar: prefs.show_menubar,
+            custom_titlebar: prefs.custom_titlebar,
+            active_custom_titlebar: false,
+            top_chrome_override: None,
             system_dark: false,
             sidebar_width: prefs.sidebar_width,
             itempane_width: prefs.itempane_width,
@@ -1697,6 +1708,7 @@ impl AppState {
                     &self.item_section_order,
                 ),
                 show_menubar: self.show_menubar,
+                custom_titlebar: self.custom_titlebar,
                 library_section_open: self.library_section_open,
                 collections_section_open: self.collections_section_open,
                 tags_section_open: self.tags_section_open,
@@ -10651,5 +10663,40 @@ mod tests {
         );
         drop(fast_st);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_prefs_custom_titlebar_defaults_and_round_trips() {
+        assert!(PersistedPrefs::default().custom_titlebar);
+
+        let legacy = json!({
+            "theme_mode": "light",
+            "color_scheme": "paper",
+            "custom_accent": "#2f6fdc",
+            "font_choice": "inter",
+            "base_font_size": 13.0,
+            "view_mode": "cards",
+            "group_by": "year",
+            "sort_levels": [{ "key": "year", "dir": "desc" }],
+            "qmode": "titleCreatorYear",
+            "left_open": true,
+            "right_open": true,
+            "sidebar_width": 244.0,
+            "itempane_width": 390.0,
+            "cite_engine": "citeproc-rs",
+            "cite_style": "apa",
+            "card_density": "comfortable",
+            "show_unread_dots": true
+        });
+        let parsed: PersistedPrefs = serde_json::from_value(legacy).expect("legacy prefs");
+        assert!(parsed.custom_titlebar);
+
+        let custom = PersistedPrefs {
+            custom_titlebar: false,
+            ..PersistedPrefs::default()
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize prefs");
+        let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
+        assert!(!decoded.custom_titlebar);
     }
 }

@@ -678,6 +678,7 @@ pub(crate) struct SettingsSnapshot {
     left_open: bool,
     right_open: bool,
     show_menubar: bool,
+    custom_titlebar: bool,
     library_section_open: bool,
     collections_section_open: bool,
     tags_section_open: bool,
@@ -770,6 +771,7 @@ impl SettingsSnapshot {
             left_open: s.left_open,
             right_open: s.right_open,
             show_menubar: s.show_menubar,
+            custom_titlebar: s.custom_titlebar,
             library_section_open: s.library_section_open,
             collections_section_open: s.collections_section_open,
             tags_section_open: s.tags_section_open,
@@ -3360,6 +3362,49 @@ impl SettingsView {
                         });
                     })
                     .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "general.custom_titlebar" => {
+                let ctrl = toggle_switch(
+                    "settings-general-custom-titlebar",
+                    snap.custom_titlebar,
+                    theme,
+                )
+                .debug_selector(|| "settings-general-custom-titlebar".into())
+                .on_click(move |_ev, window, cx| {
+                    let next = state.update(cx, |s, cx| {
+                        s.custom_titlebar = !s.custom_titlebar;
+                        #[cfg(target_os = "linux")]
+                        {
+                            s.active_custom_titlebar = s.custom_titlebar;
+                        }
+                        s.save_prefs_now();
+                        #[cfg(not(any(target_os = "linux", target_arch = "wasm32")))]
+                        {
+                            s.toast(
+                                "Title bar preference saved",
+                                Some("Restart Zinc to apply the window frame change.".into()),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                        s.custom_titlebar
+                    });
+                    #[cfg(target_os = "linux")]
+                    {
+                        window.request_decorations(if next {
+                            gpui::WindowDecorations::Client
+                        } else {
+                            gpui::WindowDecorations::Server
+                        });
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = (window, next);
+                    }
+                })
+                .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "general.quick_search" => {

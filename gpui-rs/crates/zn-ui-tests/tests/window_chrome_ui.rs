@@ -11,10 +11,13 @@ use gpui::{
 };
 use zn_gpui_app::{CloseRequest, ZincApp};
 use zn_ui_chrome::IntegrationDialogView;
-use zn_ui_state::AppState;
+use zn_ui_state::{AppState, PersistedPrefs};
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::window_chrome::resize_edges;
-use zn_ui_theme::{CloseWindow, client_decorations};
+use zn_ui_theme::{
+    CloseWindow, MACOS_TRAFFIC_LIGHTS_INSET_PX, TopChromePlatform, WIN_CAPTION_BTN_W_PX,
+    client_decorations,
+};
 
 const WINDOW_W: f32 = 1280.0;
 const WINDOW_H: f32 = 800.0;
@@ -22,6 +25,7 @@ const WINDOW_H: f32 = 800.0;
 struct AppRig<'a> {
     cx: &'a mut VisualTestContext,
     app: Entity<ZincApp>,
+    state: Entity<AppState>,
     window: AnyWindowHandle,
     _fixture: TempLibraryFixture,
     _env: EnvIsolationGuard,
@@ -34,12 +38,14 @@ fn open_app_rig<'a>(cx: &'a mut TestAppContext, label: &str) -> AppRig<'a> {
         .expect("open temp library");
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));
-    let (app, vcx) = cx.add_window_view(move |_, cx| ZincApp::new(state, cx));
+    let app_state_for_view = state.clone();
+    let (app, vcx) = cx.add_window_view(move |_, cx| ZincApp::new(app_state_for_view, cx));
     vcx.simulate_resize(size(px(WINDOW_W), px(WINDOW_H)));
     let window = vcx.update(|window, _| window.window_handle());
     let mut rig = AppRig {
         cx: vcx,
         app,
+        state,
         window,
         _fixture: fixture,
         _env: env,
@@ -320,4 +326,215 @@ fn standalone_integration_dialog_uses_client_decorations_drag_and_resize(cx: &mu
     vcx.run_until_parked();
     draw_dialog(vcx);
     assert_eq!(vcx.update(|window, _| client_decorations(window)), None);
+}
+
+#[gpui::test]
+fn cross_platform_top_chrome_renders_windows_flush_controls_macos_traffic_inset_and_menubar_pinning(
+    cx: &mut TestAppContext,
+) {
+    let mut r = open_app_rig(cx, "window-chrome-cross-platform");
+
+    // 1. Windows with menubar hidden: flush 46x40 caption buttons at top-right, no macOS spacer.
+    r.state.update(r.cx, |s, cx| {
+        s.show_menubar = false;
+        s.top_chrome_override = Some(TopChromePlatform::Windows);
+        cx.notify();
+    });
+    r.draw_frame();
+
+    for sel in [
+        "window-minimize",
+        "window-maximize",
+        "window-close",
+        "topbar-drag-area",
+    ] {
+        assert!(
+            r.cx.debug_bounds(sel).is_some(),
+            "`{sel}` should render under TopChromePlatform::Windows"
+        );
+    }
+    assert!(
+        r.cx.debug_bounds("topbar-macos-traffic-spacer").is_none(),
+        "macOS traffic-light spacer must not render on Windows"
+    );
+    let close_b = r
+        .cx
+        .debug_bounds("window-close")
+        .expect("window-close bounds on Windows");
+    assert!(
+        (f32::from(close_b.right()) - WINDOW_W).abs() <= 1.0,
+        "window-close right edge should be flush with window edge, got {}",
+        f32::from(close_b.right())
+    );
+    assert!(
+        f32::from(close_b.top()).abs() <= 1.0,
+        "window-close top edge should be flush with window top, got {}",
+        f32::from(close_b.top())
+    );
+    assert!(
+        (f32::from(close_b.size.width) - WIN_CAPTION_BTN_W_PX).abs() <= 1.0,
+        "window-close width should be {WIN_CAPTION_BTN_W_PX}, got {}",
+        f32::from(close_b.size.width)
+    );
+    assert!(
+        (f32::from(close_b.size.height) - 40.0).abs() <= 1.0,
+        "window-close height should be 40.0 when menubar is hidden, got {}",
+        f32::from(close_b.size.height)
+    );
+
+    // 2. Windows with menubar shown: caption buttons move up into the 28px menubar row at top-right.
+    r.state.update(r.cx, |s, cx| {
+        s.show_menubar = true;
+        s.top_chrome_override = Some(TopChromePlatform::Windows);
+        cx.notify();
+    });
+    r.draw_frame();
+
+    assert!(
+        r.cx.debug_bounds("topbar-menubar").is_some(),
+        "topbar-menubar should render when show_menubar is true"
+    );
+    let close_b = r
+        .cx
+        .debug_bounds("window-close")
+        .expect("window-close bounds on Windows with menubar");
+    assert!(
+        (f32::from(close_b.right()) - WINDOW_W).abs() <= 1.0,
+        "window-close right edge should remain flush with menubar shown, got {}",
+        f32::from(close_b.right())
+    );
+    assert!(
+        f32::from(close_b.top()).abs() <= 1.0,
+        "window-close top edge should remain flush at y=0 in menubar, got {}",
+        f32::from(close_b.top())
+    );
+    assert!(
+        (f32::from(close_b.size.height) - 28.0).abs() <= 1.0,
+        "window-close height should match 28px menubar, got {}",
+        f32::from(close_b.size.height)
+    );
+
+    // 3. macOS with menubar hidden: 74px left traffic-light spacer at x=0, no right-hand buttons.
+    r.state.update(r.cx, |s, cx| {
+        s.show_menubar = false;
+        s.top_chrome_override = Some(TopChromePlatform::MacOs);
+        cx.notify();
+    });
+    r.draw_frame();
+
+    let spacer_b = r
+        .cx
+        .debug_bounds("topbar-macos-traffic-spacer")
+        .expect("topbar-macos-traffic-spacer should render on macOS");
+    let left_toggle_b = r
+        .cx
+        .debug_bounds("topbar-left-toggle")
+        .expect("topbar-left-toggle should render on macOS");
+    assert!(
+        f32::from(spacer_b.origin.x).abs() <= 1.0,
+        "macOS traffic-light spacer should start at x=0, got {}",
+        f32::from(spacer_b.origin.x)
+    );
+    assert!(
+        (f32::from(spacer_b.size.width) - MACOS_TRAFFIC_LIGHTS_INSET_PX).abs() <= 1.0,
+        "macOS traffic-light spacer width should be {MACOS_TRAFFIC_LIGHTS_INSET_PX}, got {}",
+        f32::from(spacer_b.size.width)
+    );
+    assert!(
+        spacer_b.right() <= left_toggle_b.left() + px(1.0),
+        "macOS traffic-light spacer ({:?}) should sit to the left of topbar-left-toggle ({:?})",
+        spacer_b,
+        left_toggle_b
+    );
+    assert!(
+        r.cx.debug_bounds("topbar-drag-area").is_some(),
+        "topbar-drag-area should render on macOS"
+    );
+    for sel in ["window-minimize", "window-maximize", "window-close"] {
+        assert!(
+            r.cx.debug_bounds(sel).is_none(),
+            "`{sel}` must not render on macOS (AppKit owns the traffic lights)"
+        );
+    }
+
+    // 4. Linux client decorations with menubar shown: window buttons sit on row 1 (topbar-menubar).
+    r.state.update(r.cx, |s, cx| {
+        s.show_menubar = true;
+        s.top_chrome_override = Some(TopChromePlatform::LinuxClient);
+        cx.notify();
+    });
+    r.draw_frame();
+
+    for sel in ["window-minimize", "window-maximize", "window-close"] {
+        assert!(
+            r.cx.debug_bounds(sel).is_some(),
+            "`{sel}` should render under TopChromePlatform::LinuxClient with menubar"
+        );
+    }
+    let close_b = r
+        .cx
+        .debug_bounds("window-close")
+        .expect("window-close bounds on LinuxClient with menubar");
+    assert!(
+        f32::from(close_b.top()) < 28.0,
+        "window-close should sit on topbar-menubar (top < 28), got {}",
+        f32::from(close_b.top())
+    );
+}
+
+#[gpui::test]
+fn settings_general_exposes_and_persists_themed_window_titlebar_toggle(cx: &mut TestAppContext) {
+    let mut r = open_app_rig(cx, "window-chrome-settings-titlebar");
+    assert!(
+        r.state.read_with(r.cx, |s, _| s.custom_titlebar),
+        "custom_titlebar should default to true"
+    );
+
+    r.state.update(r.cx, |s, cx| {
+        s.open_settings(Some("general"), cx);
+    });
+    r.draw_frame();
+
+    let toggle_b = r
+        .cx
+        .debug_bounds("settings-general-custom-titlebar")
+        .expect("settings-general-custom-titlebar should render in Settings > General");
+    r.cx.simulate_click(toggle_b.center(), Modifiers::default());
+    r.cx.run_until_parked();
+    r.draw_frame();
+
+    assert!(
+        !r.state.read_with(r.cx, |s, _| s.custom_titlebar),
+        "clicking settings-general-custom-titlebar should set custom_titlebar to false"
+    );
+    let prefs_file = zn_ui_state::backend::prefs_path().expect("isolated prefs path");
+    let saved: PersistedPrefs = serde_json::from_str(
+        &std::fs::read_to_string(&prefs_file).expect("read saved prefs.json"),
+    )
+    .expect("parse saved prefs.json");
+    assert!(
+        !saved.custom_titlebar,
+        "custom_titlebar = false should be persisted to prefs.json"
+    );
+
+    let toggle_b = r
+        .cx
+        .debug_bounds("settings-general-custom-titlebar")
+        .expect("settings-general-custom-titlebar should remain rendered after toggle");
+    r.cx.simulate_click(toggle_b.center(), Modifiers::default());
+    r.cx.run_until_parked();
+    r.draw_frame();
+
+    assert!(
+        r.state.read_with(r.cx, |s, _| s.custom_titlebar),
+        "clicking settings-general-custom-titlebar again should restore custom_titlebar to true"
+    );
+    let saved: PersistedPrefs = serde_json::from_str(
+        &std::fs::read_to_string(&prefs_file).expect("read saved prefs.json"),
+    )
+    .expect("parse saved prefs.json");
+    assert!(
+        saved.custom_titlebar,
+        "restored custom_titlebar = true should be persisted to prefs.json"
+    );
 }

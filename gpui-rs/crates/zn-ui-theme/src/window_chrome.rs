@@ -15,7 +15,8 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, CursorStyle, Decorations, Div, ElementId, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, ResizeEdge, Stateful,
-    StatefulInteractiveElement, Styled, Tiling, Window, actions, div, px,
+    StatefulInteractiveElement, Styled, Tiling, Window, WindowControlArea, actions, div, px, rgb,
+    white,
 };
 
 use crate::{ThemeTokens, WhenExt, icon, with_alpha};
@@ -34,6 +35,67 @@ actions!(
 pub const RESIZE_EDGE_PX: f32 = 5.;
 /// Side of the square in each free corner that resizes the window in both directions.
 pub const RESIZE_CORNER_PX: f32 = 10.;
+/// Leading horizontal inset reserved for macOS traffic-light window buttons when not fullscreen.
+pub const MACOS_TRAFFIC_LIGHTS_INSET_PX: f32 = 74.0;
+/// Horizontal origin passed to macOS `TitlebarOptions::traffic_light_position`.
+pub const MACOS_TRAFFIC_LIGHT_X_PX: f32 = 14.0;
+/// Vertical origin passed to macOS `TitlebarOptions::traffic_light_position`.
+pub const MACOS_TRAFFIC_LIGHT_Y_PX: f32 = 13.0;
+/// Standard width of a Windows 10/11 caption button (Minimize / Maximize / Close).
+pub const WIN_CAPTION_BTN_W_PX: f32 = 46.0;
+/// Narrow width of a Windows caption button for compact window layouts.
+pub const WIN_CAPTION_BTN_NARROW_W_PX: f32 = 36.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopChromePlatform {
+    /// Native OS title bar is drawn by the desktop; TopBarView adds no window buttons or traffic-light spacer.
+    NativeServer,
+    /// Windows custom DWM title bar (`TitlebarOptions::appears_transparent = true`):
+    /// flush right-hand caption buttons (`WindowControlArea::{Min, Max, Close}`) + `WindowControlArea::Drag`.
+    Windows,
+    /// macOS transparent full-size content view (`appears_transparent = true` + `traffic_light_position`):
+    /// left traffic-light inset (when not fullscreen) + drag area; AppKit draws the real traffic lights.
+    MacOs,
+    /// Linux Wayland & X11 client-side decorations (`Decorations::Client { tiling }`):
+    /// right-hand themed Minimize / Maximize / Close buttons + `window_drag_area` + `window_frame` resize zones.
+    LinuxClient,
+}
+
+pub fn resolve_top_chrome_for(
+    target_os: &str,
+    has_client_decorations: bool,
+    active_custom_titlebar: bool,
+) -> TopChromePlatform {
+    if has_client_decorations {
+        return TopChromePlatform::LinuxClient;
+    }
+    if !active_custom_titlebar {
+        return TopChromePlatform::NativeServer;
+    }
+    match target_os {
+        "windows" => TopChromePlatform::Windows,
+        "macos" => TopChromePlatform::MacOs,
+        // On Linux, actual client-side mode is reflected in `window.window_decorations()`
+        // (`has_client_decorations`). If X11 fell back to `Decorations::Server` (e.g. no compositor),
+        // we must not draw a duplicate title bar.
+        _ => TopChromePlatform::NativeServer,
+    }
+}
+
+pub fn resolve_top_chrome(
+    window: &Window,
+    active_custom_titlebar: bool,
+    platform_override: Option<TopChromePlatform>,
+) -> TopChromePlatform {
+    if let Some(ov) = platform_override {
+        return ov;
+    }
+    resolve_top_chrome_for(
+        std::env::consts::OS,
+        client_decorations(window).is_some(),
+        active_custom_titlebar,
+    )
+}
 
 /// The window's tiling when Zinc has to draw the window frame itself, or `None` when the desktop
 /// draws it. A maximised or full-screen window is tiled on every side.
@@ -149,6 +211,7 @@ pub fn window_drag_area(id: impl Into<ElementId>, drag: &WindowDragState) -> Sta
     let on_up = drag.0.clone();
     div()
         .id(id)
+        .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, _| {
             let double_click = ev.click_count >= 2;
             on_down.set(!double_click);
@@ -207,20 +270,138 @@ pub fn window_control_buttons(window: &Window, theme: &ThemeTokens) -> Div {
         .pl(px(8.))
         .when(controls.minimize, |d| {
             d.child(
-                control_button("window-minimize", "minus", theme)
-                    .on_click(|_, window, _| window.minimize_window()),
+                control_button("window-minimize", "minus", theme).on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.minimize_window();
+                }),
             )
         })
         .when(controls.maximize, |d| {
             d.child(
-                control_button("window-maximize", maximize_icon, theme)
-                    .on_click(|_, window, _| window.zoom_window()),
+                control_button("window-maximize", maximize_icon, theme).on_click(
+                    |_, window, cx| {
+                        cx.stop_propagation();
+                        window.zoom_window();
+                    },
+                ),
             )
         })
         .child(
             control_button("window-close", "x", theme).on_click(|_, window, cx| {
+                cx.stop_propagation();
                 window.dispatch_action(Box::new(CloseWindow), cx);
             }),
+        )
+}
+
+/// Windows 10/11 flush right-hand caption buttons (Minimize / Maximize or Restore / Close) for a
+/// custom DWM title bar. Each button tags its native [`WindowControlArea`] so `WM_NCHITTEST`
+/// reports `HTMINBUTTON`, `HTMAXBUTTON` (enabling Windows 11 Snap Layouts), and `HTCLOSE`.
+/// Click handlers call `cx.stop_propagation()` so `WM_NCLBUTTONUP` does not double-fire.
+pub fn windows_caption_buttons(
+    window: &Window,
+    row_height: f32,
+    narrow: bool,
+    theme: &ThemeTokens,
+) -> Div {
+    let controls = window.window_controls();
+    let btn_w = if narrow {
+        WIN_CAPTION_BTN_NARROW_W_PX
+    } else {
+        WIN_CAPTION_BTN_W_PX
+    };
+    let maximize_icon = if window.is_maximized() {
+        "copy"
+    } else {
+        "square"
+    };
+    let hover_bg = with_alpha(theme.foreground, if theme.dark { 0.09 } else { 0.07 });
+    let active_bg = with_alpha(theme.foreground, if theme.dark { 0.15 } else { 0.12 });
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(row_height))
+        .when(controls.minimize, |d| {
+            d.child(
+                div()
+                    .id("window-minimize")
+                    .debug_selector(|| "window-minimize".into())
+                    .window_control_area(WindowControlArea::Min)
+                    .flex()
+                    .flex_none()
+                    .w(px(btn_w))
+                    .h(px(row_height))
+                    .items_center()
+                    .justify_center()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .child(icon("minus", 14., theme.foreground))
+                    .on_click(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.minimize_window();
+                    }),
+            )
+        })
+        .when(controls.maximize, |d| {
+            d.child(
+                div()
+                    .id("window-maximize")
+                    .debug_selector(|| "window-maximize".into())
+                    .window_control_area(WindowControlArea::Max)
+                    .flex()
+                    .flex_none()
+                    .w(px(btn_w))
+                    .h(px(row_height))
+                    .items_center()
+                    .justify_center()
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .child(icon(maximize_icon, 13., theme.foreground))
+                    .on_click(|_, window, cx| {
+                        cx.stop_propagation();
+                        window.zoom_window();
+                    }),
+            )
+        })
+        .child(
+            div()
+                .id("window-close")
+                .debug_selector(|| "window-close".into())
+                .window_control_area(WindowControlArea::Close)
+                .group("win-caption-close")
+                .relative()
+                .flex()
+                .flex_none()
+                .w(px(btn_w))
+                .h(px(row_height))
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(rgb(0xc42b1c)))
+                .active(|s| s.bg(rgb(0xb12618)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .group_hover("win-caption-close", |s| s.opacity(0.0))
+                        .child(icon("x", 15., theme.foreground)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.0)
+                        .group_hover("win-caption-close", |s| s.opacity(1.0))
+                        .child(icon("x", 15., white())),
+                )
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(CloseWindow), cx);
+                }),
         )
 }
 
@@ -258,5 +439,53 @@ mod tests {
             right: false,
         };
         assert_eq!(resize_edges(tiling), vec![ResizeEdge::Right]);
+    }
+
+    #[test]
+    fn resolve_top_chrome_for_windows() {
+        assert_eq!(
+            resolve_top_chrome_for("windows", false, true),
+            TopChromePlatform::Windows
+        );
+        assert_eq!(
+            resolve_top_chrome_for("windows", false, false),
+            TopChromePlatform::NativeServer
+        );
+    }
+
+    #[test]
+    fn resolve_top_chrome_for_macos() {
+        assert_eq!(
+            resolve_top_chrome_for("macos", false, true),
+            TopChromePlatform::MacOs
+        );
+        assert_eq!(
+            resolve_top_chrome_for("macos", false, false),
+            TopChromePlatform::NativeServer
+        );
+    }
+
+    #[test]
+    fn resolve_top_chrome_for_linux_and_fallback() {
+        assert_eq!(
+            resolve_top_chrome_for("linux", true, true),
+            TopChromePlatform::LinuxClient
+        );
+        assert_eq!(
+            resolve_top_chrome_for("linux", true, false),
+            TopChromePlatform::LinuxClient
+        );
+        assert_eq!(
+            resolve_top_chrome_for("linux", false, true),
+            TopChromePlatform::NativeServer
+        );
+    }
+
+    #[test]
+    fn resolve_top_chrome_for_unknown_os() {
+        assert_eq!(
+            resolve_top_chrome_for("unknown", false, true),
+            TopChromePlatform::NativeServer
+        );
     }
 }

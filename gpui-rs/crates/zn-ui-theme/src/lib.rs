@@ -48,8 +48,10 @@ pub use tokens::{
     item_type_label, mix_hsla, parse_hex_color, with_alpha,
 };
 pub use window_chrome::{
-    CloseWindow, WindowDragState, client_decorations, window_control_buttons, window_drag_area,
-    window_frame,
+    CloseWindow, MACOS_TRAFFIC_LIGHTS_INSET_PX, MACOS_TRAFFIC_LIGHT_X_PX, MACOS_TRAFFIC_LIGHT_Y_PX,
+    TopChromePlatform, WIN_CAPTION_BTN_NARROW_W_PX, WIN_CAPTION_BTN_W_PX, WindowDragState,
+    client_decorations, resolve_top_chrome, resolve_top_chrome_for, window_control_buttons,
+    window_drag_area, window_frame, windows_caption_buttons,
 };
 
 #[cfg(all(feature = "hot-reload", not(target_arch = "wasm32")))]

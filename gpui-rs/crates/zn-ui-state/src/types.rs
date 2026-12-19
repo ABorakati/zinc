@@ -1042,6 +1042,10 @@ pub struct PersistedPrefs {
     /// none of these fields, so each one falls back to what the app did before.
     #[serde(default)]
     pub show_menubar: bool,
+    /// Merge the window title bar and caption controls into Zinc's themed top bar ("Themed window
+    /// title bar" in Settings > General). Defaults to `true` across Windows, macOS, and Linux.
+    #[serde(default = "default_true")]
+    pub custom_titlebar: bool,
     #[serde(default = "default_true")]
     pub library_section_open: bool,
     #[serde(default = "default_true")]
@@ -1183,6 +1187,7 @@ impl Default for PersistedPrefs {
             shortcut_overrides: Default::default(),
             item_section_order: Vec::new(),
             show_menubar: false,
+            custom_titlebar: true,
             library_section_open: true,
             collections_section_open: true,
             tags_section_open: true,

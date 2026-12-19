@@ -1021,16 +1021,19 @@ fn open_main_window(
         telemetry::trace_mark("window_frame_restored", &format!("{:?}", plan.state));
     }
 
+    let custom_titlebar = app_state.read(cx).custom_titlebar;
+    app_state.update(cx, |s, _| s.active_custom_titlebar = custom_titlebar);
+
     let window = cx
         .open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 display_id,
-                titlebar: Some(build_titlebar_options()),
+                titlebar: Some(build_titlebar_options(custom_titlebar)),
                 app_id: Some("org.zinc.app".to_owned()),
                 icon: zn_gpui_app::zinc_window_icon(),
                 window_min_size: Some(size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
-                window_decorations: Some(WindowDecorations::Server),
+                window_decorations: Some(build_window_decorations(custom_titlebar)),
                 tabbing_identifier: Some("org.zinc.app.main".to_owned()),
                 focus,
                 show: true,
@@ -1236,12 +1239,40 @@ fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<Strin
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn build_titlebar_options() -> TitlebarOptions {
+fn build_titlebar_options_for(target_os: &str, custom_titlebar: bool) -> TitlebarOptions {
+    let transparent = custom_titlebar && matches!(target_os, "windows" | "macos");
+    let traffic_light_position = (custom_titlebar && target_os == "macos").then(|| {
+        gpui::point(
+            px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_X_PX),
+            px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_Y_PX),
+        )
+    });
     TitlebarOptions {
         title: Some("Zinc".into()),
-        appears_transparent: false,
-        traffic_light_position: None,
+        appears_transparent: transparent,
+        traffic_light_position,
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_titlebar_options(custom_titlebar: bool) -> TitlebarOptions {
+    build_titlebar_options_for(std::env::consts::OS, custom_titlebar)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_window_decorations_for(target_os: &str, custom_titlebar: bool) -> WindowDecorations {
+    if custom_titlebar && target_os == "linux" {
+        WindowDecorations::Client
+    } else {
+        // On Windows & macOS, `TitlebarOptions::appears_transparent` hides the OS title bar
+        // while keeping native DWM / AppKit borders, shadows, rounded corners, and Snap/Tiling.
+        WindowDecorations::Server
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn build_window_decorations(custom_titlebar: bool) -> WindowDecorations {
+    build_window_decorations_for(std::env::consts::OS, custom_titlebar)
 }
 
 #[cfg(all(feature = "velopack", windows))]
@@ -2574,10 +2605,71 @@ mod tests {
 
     #[test]
     fn titlebar_options_set_cross_platform_defaults() {
-        let tb = build_titlebar_options();
-        assert_eq!(tb.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
-        assert!(!tb.appears_transparent);
-        assert!(tb.traffic_light_position.is_none());
+        let win_custom = build_titlebar_options_for("windows", true);
+        assert_eq!(win_custom.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
+        assert!(win_custom.appears_transparent);
+        assert!(win_custom.traffic_light_position.is_none());
+        assert_eq!(
+            build_window_decorations_for("windows", true),
+            WindowDecorations::Server
+        );
+
+        let win_native = build_titlebar_options_for("windows", false);
+        assert_eq!(win_native.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
+        assert!(!win_native.appears_transparent);
+        assert!(win_native.traffic_light_position.is_none());
+        assert_eq!(
+            build_window_decorations_for("windows", false),
+            WindowDecorations::Server
+        );
+
+        let mac_custom = build_titlebar_options_for("macos", true);
+        assert_eq!(mac_custom.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
+        assert!(mac_custom.appears_transparent);
+        assert_eq!(
+            mac_custom.traffic_light_position,
+            Some(gpui::point(
+                px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_X_PX),
+                px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_Y_PX),
+            ))
+        );
+        assert_eq!(
+            build_window_decorations_for("macos", true),
+            WindowDecorations::Server
+        );
+
+        let mac_native = build_titlebar_options_for("macos", false);
+        assert_eq!(mac_native.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
+        assert!(!mac_native.appears_transparent);
+        assert!(mac_native.traffic_light_position.is_none());
+        assert_eq!(
+            build_window_decorations_for("macos", false),
+            WindowDecorations::Server
+        );
+
+        let linux_custom = build_titlebar_options_for("linux", true);
+        assert_eq!(
+            linux_custom.title.as_ref().map(|s| s.as_ref()),
+            Some("Zinc")
+        );
+        assert!(!linux_custom.appears_transparent);
+        assert!(linux_custom.traffic_light_position.is_none());
+        assert_eq!(
+            build_window_decorations_for("linux", true),
+            WindowDecorations::Client
+        );
+
+        let linux_native = build_titlebar_options_for("linux", false);
+        assert_eq!(
+            linux_native.title.as_ref().map(|s| s.as_ref()),
+            Some("Zinc")
+        );
+        assert!(!linux_native.appears_transparent);
+        assert!(linux_native.traffic_light_position.is_none());
+        assert_eq!(
+            build_window_decorations_for("linux", false),
+            WindowDecorations::Server
+        );
     }
 
     #[test]

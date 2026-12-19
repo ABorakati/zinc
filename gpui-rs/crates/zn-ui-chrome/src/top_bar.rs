@@ -5,9 +5,9 @@ use gpui::{
 };
 use zn_ui_state::{ActiveTab, AppState, MenuAction, PopupMenuItem, ReaderTabInfo, ViewMode};
 use zn_ui_theme::{
-    client_decorations, hot_call, icon, icon_button, is_web_snapshot_content_type,
-    window_control_buttons, window_drag_area, with_alpha, ThemeMode, ThemeTokens, WhenExt,
-    WindowDragState,
+    hot_call, icon, icon_button, is_web_snapshot_content_type, resolve_top_chrome,
+    window_control_buttons, window_drag_area, windows_caption_buttons, with_alpha, ThemeMode,
+    ThemeTokens, TopChromePlatform, WhenExt, WindowDragState, MACOS_TRAFFIC_LIGHTS_INSET_PX,
 };
 
 pub struct TopBarView {
@@ -39,11 +39,17 @@ impl TopBarView {
             1280.0
         };
         let is_narrow = eff_w < 500.0;
-        // The desktop draws no title bar, so the top bar carries the window buttons and its empty
-        // space moves the window.
-        let draws_title_bar = client_decorations(window).is_some();
 
-        let (show_menubar, active_tab, reader_tabs, settings_open, left_open, right_open) = {
+        let (
+            show_menubar,
+            active_tab,
+            reader_tabs,
+            settings_open,
+            left_open,
+            right_open,
+            active_custom_titlebar,
+            top_chrome_override,
+        ) = {
             let st = self.state.read(cx);
             (
                 st.show_menubar,
@@ -52,8 +58,19 @@ impl TopBarView {
                 st.settings_open,
                 st.left_open,
                 st.right_open,
+                st.active_custom_titlebar,
+                st.top_chrome_override,
             )
         };
+
+        let chrome = resolve_top_chrome(window, active_custom_titlebar, top_chrome_override);
+        let draws_title_bar = chrome != TopChromePlatform::NativeServer;
+        let macos_traffic_inset =
+            matches!(chrome, TopChromePlatform::MacOs) && !window.is_fullscreen();
+        let main_macos_inset = !show_menubar && macos_traffic_inset;
+        let main_win_buttons = !show_menubar && matches!(chrome, TopChromePlatform::Windows);
+        let main_linux_buttons = !show_menubar && matches!(chrome, TopChromePlatform::LinuxClient);
+        let side_pad = if is_narrow { 6. } else { 12. };
 
         let on_library = active_tab == ActiveTab::Library;
 
@@ -66,7 +83,14 @@ impl TopBarView {
             .font_family(theme.font_sans.clone());
 
         if show_menubar {
-            root = root.child(self.render_menubar(&theme, draws_title_bar, cx));
+            root = root.child(self.render_menubar(
+                window,
+                &theme,
+                chrome,
+                macos_traffic_inset,
+                is_narrow,
+                cx,
+            ));
         }
 
         root.child(
@@ -84,7 +108,18 @@ impl TopBarView {
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.topbar)
-                .px(px(if is_narrow { 6. } else { 12. }))
+                .pl(px(if main_macos_inset { 0. } else { side_pad }))
+                .pr(px(if main_win_buttons { 0. } else { side_pad }))
+                // macOS traffic-light spacer when menubar is hidden
+                .when(main_macos_inset, |row| {
+                    row.child(
+                        window_drag_area("topbar-macos-traffic-spacer", &self.window_drag)
+                            .debug_selector(|| "topbar-macos-traffic-spacer".into())
+                            .flex_none()
+                            .w(px(MACOS_TRAFFIC_LIGHTS_INSET_PX))
+                            .h_full(),
+                    )
+                })
                 // Left sidebar toggle
                 .child(
                     div()
@@ -100,6 +135,7 @@ impl TopBarView {
                                 false,
                                 &theme,
                             )
+                            .debug_selector(|| "topbar-left-toggle".into())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if !on_library {
@@ -130,10 +166,14 @@ impl TopBarView {
                     right_open,
                     active_tab == ActiveTab::Settings,
                     is_narrow,
+                    main_win_buttons,
                     &theme,
                     cx,
                 ))
-                .when(draws_title_bar, |row| {
+                .when(main_win_buttons, |row| {
+                    row.child(windows_caption_buttons(window, 40.0, is_narrow, &theme))
+                })
+                .when(main_linux_buttons, |row| {
                     row.child(window_control_buttons(window, &theme))
                 }),
         )
@@ -141,10 +181,13 @@ impl TopBarView {
 
     fn render_menubar(
         &self,
+        window: &mut Window,
         theme: &ThemeTokens,
-        draws_title_bar: bool,
+        chrome: TopChromePlatform,
+        macos_traffic_inset: bool,
+        is_narrow: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         const MENUS: &[(&str, &str)] = &[
             ("file", "File"),
             ("edit", "Edit"),
@@ -154,11 +197,16 @@ impl TopBarView {
             ("help", "Help"),
         ];
 
+        let draws_title_bar = chrome != TopChromePlatform::NativeServer;
+        let is_win = matches!(chrome, TopChromePlatform::Windows);
+        let is_linux_csd = matches!(chrome, TopChromePlatform::LinuxClient);
         let hover_bg = with_alpha(theme.foreground, 0.05);
         let mut row = div()
+            .id("topbar-menubar")
+            .debug_selector(|| "topbar-menubar".into())
             .flex()
-            .flex_wrap()
-            .min_h(px(28.))
+            .when(is_win, |d| d.h(px(28.)).overflow_hidden())
+            .when(!is_win, |d| d.flex_wrap().min_h(px(28.)))
             .flex_none()
             .w_full()
             .min_w_0()
@@ -167,8 +215,19 @@ impl TopBarView {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.topbar)
-            .px(px(8.))
-            .py(px(2.));
+            .pl(px(if macos_traffic_inset { 0. } else { 8. }))
+            .pr(px(if is_win { 0. } else { 8. }))
+            .py(px(if is_win { 0. } else { 2. }));
+
+        if macos_traffic_inset {
+            row = row.child(
+                window_drag_area("topbar-macos-traffic-spacer", &self.window_drag)
+                    .debug_selector(|| "topbar-macos-traffic-spacer".into())
+                    .flex_none()
+                    .w(px(MACOS_TRAFFIC_LIGHTS_INSET_PX))
+                    .h(px(28.)),
+            );
+        }
 
         for &(menu_id, label) in MENUS {
             row = row.child(
@@ -206,9 +265,17 @@ impl TopBarView {
         if draws_title_bar {
             row = row.child(
                 window_drag_area("menubar-drag-area", &self.window_drag)
+                    .debug_selector(|| "menubar-drag-area".into())
                     .flex_1()
-                    .h(px(24.)),
+                    .min_w(px(24.))
+                    .h(px(if is_win { 28. } else { 24. })),
             );
+        }
+
+        if is_win {
+            row = row.child(windows_caption_buttons(window, 28.0, is_narrow, theme));
+        } else if is_linux_csd {
+            row = row.child(window_control_buttons(window, theme));
         }
 
         row
@@ -988,6 +1055,7 @@ impl TopBarView {
         if draws_title_bar {
             strip = strip.child(
                 window_drag_area("topbar-drag-area", &self.window_drag)
+                    .debug_selector(|| "topbar-drag-area".into())
                     .flex_1()
                     .min_w(px(24.))
                     .h(px(32.)),
@@ -1003,6 +1071,7 @@ impl TopBarView {
         right_open: bool,
         settings_active: bool,
         is_narrow: bool,
+        win_caption_gap: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1013,6 +1082,9 @@ impl TopBarView {
             .flex_none()
             .items_center()
             .gap(px(if is_narrow { 2. } else { 4. }))
+            .when(win_caption_gap, |d| {
+                d.mr(px(if is_narrow { 4. } else { 8. }))
+            })
             // Right pane toggle
             .child(
                 div()
