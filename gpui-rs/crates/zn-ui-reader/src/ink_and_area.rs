@@ -1,10 +1,8 @@
 //! Freehand ink drawing, vector GPUI canvas rendering, area-crop PNG export,
 //! and incremental PDF annotation write-back via `zn-pdf-annot`.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Write as _;
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -532,15 +530,27 @@ pub fn reader_annotation_to_pdf_annot(
     }
 }
 
-/// Convert `annotations` and write them to `pdf_path` via a pure-Rust PDF incremental update
-/// (`zn_pdf_annot::write_pdf_annotations`), preserving every original PDF byte verbatim.
+/// Convert `annotations` and write them to `pdf_path` via [`zn_pdf_annot::sync_pdf_annotations`]
+/// (with `/AP` Form XObject appearance streams, Catmull-Rom cubic Bézier ink, signature-safe
+/// incremental updates, and crash-safe verified atomic replacement).
 ///
-/// On desktop, writes atomically via a sibling temporary file + rename.
 /// On `wasm32`, updates an in-memory PDF registered via `register_memory_pdf`.
 /// Returns the number of annotations written.
 pub fn save_annotations_to_pdf(
     pdf_path: &Path,
     annotations: &[ReaderAnnotation],
+    page_sizes_pt: &[(f32, f32)],
+) -> Result<usize> {
+    save_annotations_to_pdf_with_options(pdf_path, annotations, &[], None, page_sizes_pt)
+}
+
+/// Sync `annotations` and explicit `deleted_ids` into `pdf_path` (supporting optional R2–R6
+/// `password`, `/AP /N` appearance stream generation, and atomic verified replacement).
+pub fn save_annotations_to_pdf_with_options(
+    pdf_path: &Path,
+    annotations: &[ReaderAnnotation],
+    deleted_ids: &[String],
+    password: Option<&str>,
     page_sizes_pt: &[(f32, f32)],
 ) -> Result<usize> {
     let key_str = pdf_path.to_str();
@@ -587,11 +597,19 @@ pub fn save_annotations_to_pdf(
         .collect();
 
     let count = pdf_annots.len();
-    let updated_bytes = zn_pdf_annot::write_pdf_annotations(&orig_bytes, &pdf_annots)
-        .map_err(|e| anyhow::anyhow!("PDF incremental annotation write failed: {e}"))?;
+    let opts = zn_pdf_annot::WriteAnnotationsOptions {
+        password: password.map(str::to_owned),
+        deleted_ids: deleted_ids.to_vec(),
+        generate_appearances: true,
+        compact_if_unsigned: false,
+    };
+    let updated_bytes = zn_pdf_annot::sync_pdf_annotations(&orig_bytes, &pdf_annots, &opts)
+        .map_err(|e| anyhow::anyhow!("PDF annotation sync failed: {e}"))?;
 
     #[cfg(target_arch = "wasm32")]
     {
+        zn_pdf_annot::atomic::verify_pdf_bytes(&updated_bytes)
+            .map_err(|e| anyhow::anyhow!("verifying updated PDF bytes failed: {e}"))?;
         if let Some(key) = key_str {
             crate::pdf_engine::register_memory_pdf(key, updated_bytes);
         }
@@ -601,53 +619,16 @@ pub fn save_annotations_to_pdf(
     #[cfg(not(target_arch = "wasm32"))]
     {
         if write_to_memory {
+            zn_pdf_annot::atomic::verify_pdf_bytes(&updated_bytes)
+                .map_err(|e| anyhow::anyhow!("verifying updated PDF bytes failed: {e}"))?;
             if let Some(key) = key_str {
                 crate::pdf_engine::register_memory_pdf(key, updated_bytes);
             }
             return Ok(count);
         }
 
-        // Atomic write: write + flush to a unique sibling temp file, then rename over `pdf_path`.
-        let parent = pdf_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let file_stem = pdf_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("document.pdf");
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_path = parent.join(format!(".{file_stem}.{}.{nonce}.tmp", std::process::id()));
-
-        let write_res = (|| -> Result<()> {
-            let mut file = std::fs::File::create(&tmp_path)
-                .with_context(|| format!("creating temp PDF {}", tmp_path.display()))?;
-            file.write_all(&updated_bytes)
-                .with_context(|| format!("writing temp PDF {}", tmp_path.display()))?;
-            file.sync_all()
-                .with_context(|| format!("syncing temp PDF {}", tmp_path.display()))?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        if let Err(err) = std::fs::rename(&tmp_path, pdf_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err).with_context(|| {
-                format!(
-                    "atomically replacing {} with {}",
-                    pdf_path.display(),
-                    tmp_path.display()
-                )
-            });
-        }
-
+        zn_pdf_annot::atomic_write_verified_pdf(pdf_path, &updated_bytes)
+            .map_err(|e| anyhow::anyhow!("atomic PDF save failed: {e}"))?;
         Ok(count)
     }
 }

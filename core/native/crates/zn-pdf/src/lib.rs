@@ -1,3 +1,9 @@
 pub use zn_base::html;
 #[cfg(feature = "pdf-hayro")]
 pub mod pdf_hayro;
+#[cfg(feature = "pdf-hayro")]
+pub mod search;
+#[cfg(feature = "pdf-hayro")]
+pub mod structure;
+#[cfg(feature = "pdf-hayro")]
+pub mod tables;

@@ -15,6 +15,7 @@ members = [
     "crates/zn-connector",
     "crates/zn-mcp",
     "crates/zn-pdf-annot",
+    "crates/zn-ocr",
     "crates/zn-speech",
     "crates/zn-epub",
     "crates/zn-plugin-sup",
@@ -81,3 +82,12 @@ codegen-units = 16
 strip = "none"
 opt-level = 2
 incremental = true
+
+# Hayro 0.10 subcrates with Zinc's codec safety & CJK fixes (see gpui-rs/third_party/README.md).
+[patch.crates-io]
+hayro-cmap = { path = "../../gpui-rs/third_party/hayro_cmap" }
+hayro-font = { path = "../../gpui-rs/third_party/hayro_font" }
+hayro-jbig2 = { path = "../../gpui-rs/third_party/hayro_jbig2" }
+hayro-jpeg2000 = { path = "../../gpui-rs/third_party/hayro_jpeg2000" }
+hayro-syntax = { path = "../../gpui-rs/third_party/hayro_syntax" }
+hayro-interpret = { path = "../../gpui-rs/third_party/hayro_interpret" }

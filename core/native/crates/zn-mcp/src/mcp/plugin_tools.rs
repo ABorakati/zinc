@@ -820,6 +820,7 @@ pub fn run_plugin_tool(
         content: vec![ToolContent {
             kind: "text".into(),
             text: out,
+            ..Default::default()
         }],
         is_error: None,
         structured_content: if tool.output_schema.is_some() {
@@ -827,6 +828,7 @@ pub fn run_plugin_tool(
         } else {
             None
         },
+        ..Default::default()
     }
 }
 
@@ -1167,7 +1169,10 @@ mod tests {
             plugin_tools: Some(&bad),
             ..Default::default()
         };
-        assert_eq!(list_all_tools(&opts).len(), 21);
+        assert_eq!(
+            list_all_tools(&opts).len(),
+            crate::mcp::tools::BUILTIN_TOOL_NAMES.len()
+        );
         let r = call_any_tool(&db, "list_collections", &json!({}), &opts);
         assert_ne!(r.is_error, Some(true));
     }

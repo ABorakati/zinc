@@ -1,15 +1,17 @@
 //! Pure-Rust PDF parser and annotation extractor.
 //!
 //! Parses classic `xref` tables, PDF 1.5+ cross-reference streams (`/XRef`),
-//! hybrid-reference PDFs (`/XRefStm`), `/FlateDecode` streams (with TIFF/PNG
-//! predictors), and `/ObjStm` compressed object streams.
+//! hybrid-reference PDFs (`/XRefStm`), bounded stream filters (`/FlateDecode`,
+//! `/LZWDecode`, `/ASCII85Decode`, `/ASCIIHexDecode`, `/RunLengthDecode` with
+//! TIFF/PNG predictors), `/ObjStm` compressed object streams, and ISO 32000-2
+//! Standard Security Handler (`R2–R6`) decryption.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
 
-use flate2::read::{DeflateDecoder, ZlibDecoder};
 use zn_base::error::{CoreError, CoreResult};
 
+use crate::crypt::{EncryptDict, SecurityHandler};
+use crate::filters::decode_stream_dict;
 use crate::{AnnotationPosition, ImportAnnotationsResult, PdfAnnotation};
 
 const LETTER_MEDIABOX: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
@@ -103,6 +105,10 @@ pub(crate) fn dict_set(dict: &mut Vec<(String, PdfObject)>, key: String, val: Pd
     }
 }
 
+pub(crate) fn dict_remove(dict: &mut Vec<(String, PdfObject)>, key: &str) {
+    dict.retain(|(k, _)| k != key);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum XrefEntry {
     Free,
@@ -125,18 +131,25 @@ impl PageInfo {
     }
 }
 
-/// Parsed PDF document structure (xref index + trailer + cached object streams).
+/// Parsed PDF document structure (xref index + trailer + optional security handler).
 pub(crate) struct PdfDocument<'a> {
     data: &'a [u8],
     pub(crate) xref: HashMap<u32, XrefEntry>,
     pub(crate) trailer: Vec<(String, PdfObject)>,
     pub(crate) startxref: usize,
     pub(crate) is_xref_stream: bool,
+    pub(crate) security: Option<SecurityHandler>,
+    pub(crate) encrypt_obj_num: Option<u32>,
     obj_stream_cache: HashMap<u32, Vec<(u32, PdfObject)>>,
 }
 
 impl<'a> PdfDocument<'a> {
+    #[allow(dead_code)]
     pub(crate) fn parse(data: &'a [u8]) -> CoreResult<Self> {
+        Self::parse_with_password(data, None)
+    }
+
+    pub(crate) fn parse_with_password(data: &'a [u8], password: Option<&str>) -> CoreResult<Self> {
         // Verify %PDF- header within the first 1024 bytes (per PDF spec).
         let head_end = data.len().min(1024);
         if find_subslice(&data[..head_end], b"%PDF-").is_none() {
@@ -152,6 +165,8 @@ impl<'a> PdfDocument<'a> {
             trailer: Vec::new(),
             startxref,
             is_xref_stream: false,
+            security: None,
+            encrypt_obj_num: None,
             obj_stream_cache: HashMap::new(),
         };
 
@@ -163,15 +178,59 @@ impl<'a> PdfDocument<'a> {
                 "PDF trailer dictionary not found".to_owned(),
             ));
         }
-        if let Some(enc) = dict_get(&doc.trailer, "Encrypt") {
-            if !matches!(enc, PdfObject::Null) {
-                return Err(CoreError::Unsupported(
-                    "encrypted PDFs are not supported".to_owned(),
-                ));
+
+        doc.init_security_handler(password)?;
+        Ok(doc)
+    }
+
+    fn init_security_handler(&mut self, password: Option<&str>) -> CoreResult<()> {
+        let Some(enc_entry) = dict_get(&self.trailer, "Encrypt").cloned() else {
+            return Ok(());
+        };
+        if matches!(enc_entry, PdfObject::Null) {
+            return Ok(());
+        }
+        self.encrypt_obj_num = enc_entry.as_ref().map(|(n, _)| n);
+
+        // Per ISO 32000-2 §7.6.2, /Encrypt and /ID must NOT be decrypted.
+        let enc_obj = self.deref_raw(&enc_entry)?;
+        let Some(mut enc_dict_raw) = enc_obj.as_dict().map(<[_]>::to_vec) else {
+            return Err(CoreError::Unsupported(
+                "encrypted PDF has missing or unsupported /Encrypt dictionary".to_owned(),
+            ));
+        };
+
+        // Resolve indirect /CF sub-dictionaries if present so EncryptDict parsing sees them.
+        if let Some(cf_obj) = dict_get(&enc_dict_raw, "CF").cloned() {
+            if let Ok(cf_resolved) = self.deref_raw(&cf_obj) {
+                if let Some(mut cf_entries) = cf_resolved.as_dict().map(<[_]>::to_vec) {
+                    for (_, v) in &mut cf_entries {
+                        if matches!(v, PdfObject::Ref(_, _)) {
+                            if let Ok(rv) = self.deref_raw(v) {
+                                *v = rv;
+                            }
+                        }
+                    }
+                    dict_set(&mut enc_dict_raw, "CF".to_owned(), PdfObject::Dict(cf_entries));
+                }
             }
         }
 
-        Ok(doc)
+        let id0 = if let Some(id_entry) = dict_get(&self.trailer, "ID").cloned() {
+            self.deref_raw(&id_entry)
+                .ok()
+                .and_then(|o| o.as_array().and_then(|a| a.first()).cloned())
+                .and_then(|first| self.deref_raw(&first).ok())
+                .and_then(|o| o.as_bytes().map(<[_]>::to_vec))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let enc_dict = EncryptDict::from_pdf_dict(&enc_dict_raw);
+        let handler = SecurityHandler::open(enc_dict, &id0, password)?;
+        self.security = Some(handler);
+        Ok(())
     }
 
     pub(crate) fn max_object_num(&self) -> u32 {
@@ -267,14 +326,6 @@ impl<'a> PdfDocument<'a> {
             }
         };
 
-        if let Some(enc) = dict_get(&trailer_dict, "Encrypt") {
-            if !matches!(enc, PdfObject::Null) {
-                return Err(CoreError::Unsupported(
-                    "encrypted PDFs are not supported".to_owned(),
-                ));
-            }
-        }
-
         let prev_offset = dict_get(&trailer_dict, "Prev")
             .and_then(PdfObject::as_i64)
             .and_then(|v| usize::try_from(v).ok());
@@ -320,15 +371,7 @@ impl<'a> PdfDocument<'a> {
             ));
         }
 
-        if let Some(enc) = dict_get(&dict, "Encrypt") {
-            if !matches!(enc, PdfObject::Null) {
-                return Err(CoreError::Unsupported(
-                    "encrypted PDFs are not supported".to_owned(),
-                ));
-            }
-        }
-
-        let decoded = decode_stream(&dict, &raw_data)?;
+        let decoded = decode_stream_dict(&dict, &raw_data)?;
 
         let w_arr = dict_get(&dict, "W")
             .and_then(PdfObject::as_array)
@@ -421,11 +464,48 @@ impl<'a> PdfDocument<'a> {
         };
         match entry {
             XrefEntry::Free => Ok(PdfObject::Null),
-            XrefEntry::InUse { offset, .. } => {
+            XrefEntry::InUse { offset, gen_num } => {
                 if offset >= self.data.len() {
                     return Ok(PdfObject::Null);
                 }
                 // Pre-check if the object has an indirect /Length for a stream.
+                let mut probe = Parser::new(self.data, offset);
+                let indirect_len = self.resolve_stream_length_if_indirect(&mut probe);
+                let mut parser = Parser::new(self.data, offset);
+                let (_num, parsed_gen, mut obj) = parser.parse_indirect_object(indirect_len)?;
+                let eff_gen = if parsed_gen != 0 { parsed_gen } else { gen_num };
+                if let Some(ref sec) = self.security {
+                    if self.encrypt_obj_num != Some(obj_num) {
+                        sec.decrypt_object_strings(obj_num, eff_gen, &mut obj);
+                        if let PdfObject::Stream { ref dict, ref mut data } = obj {
+                            let is_xref = dict_get(dict, "Type").and_then(PdfObject::as_name)
+                                == Some("XRef");
+                            if !is_xref {
+                                let kind = SecurityHandler::stream_kind(dict);
+                                *data = sec.decrypt_stream(obj_num, eff_gen, data, kind);
+                            }
+                        }
+                    }
+                }
+                Ok(obj)
+            }
+            XrefEntry::Compressed {
+                obj_stream_num,
+                index,
+            } => self.resolve_compressed_object(obj_stream_num, obj_num, index),
+        }
+    }
+
+    pub(crate) fn resolve_object_raw(&mut self, obj_num: u32) -> CoreResult<PdfObject> {
+        let Some(&entry) = self.xref.get(&obj_num) else {
+            return Ok(PdfObject::Null);
+        };
+        match entry {
+            XrefEntry::Free => Ok(PdfObject::Null),
+            XrefEntry::InUse { offset, .. } => {
+                if offset >= self.data.len() {
+                    return Ok(PdfObject::Null);
+                }
                 let mut probe = Parser::new(self.data, offset);
                 let indirect_len = self.resolve_stream_length_if_indirect(&mut probe);
                 let mut parser = Parser::new(self.data, offset);
@@ -437,6 +517,18 @@ impl<'a> PdfDocument<'a> {
                 index,
             } => self.resolve_compressed_object(obj_stream_num, obj_num, index),
         }
+    }
+
+    pub(crate) fn deref_raw(&mut self, obj: &PdfObject) -> CoreResult<PdfObject> {
+        let mut current = obj.clone();
+        for _ in 0..MAX_DEREF_DEPTH {
+            if let PdfObject::Ref(num, _) = current {
+                current = self.resolve_object_raw(num)?;
+            } else {
+                break;
+            }
+        }
+        Ok(current)
     }
 
     fn resolve_stream_length_if_indirect(&mut self, probe: &mut Parser<'a>) -> Option<usize> {
@@ -479,7 +571,7 @@ impl<'a> PdfDocument<'a> {
                 .and_then(PdfObject::as_i64)
                 .unwrap_or(0)
                 .max(0) as usize;
-            let decoded = decode_stream(&dict, &raw_data)?;
+            let decoded = decode_stream_dict(&dict, &raw_data)?;
 
             let mut header_parser = Parser::new(&decoded, 0);
             let mut offsets = Vec::with_capacity(n);
@@ -788,9 +880,17 @@ struct PageLabelRule {
     start: u32,
 }
 
-/// Top-level annotation extraction implementation.
+/// Top-level annotation extraction implementation (tries empty password if encrypted).
 pub(crate) fn read_annotations_result(pdf_bytes: &[u8]) -> CoreResult<ImportAnnotationsResult> {
-    let mut doc = PdfDocument::parse(pdf_bytes)?;
+    read_annotations_result_with_password(pdf_bytes, None)
+}
+
+/// Password-aware annotation extraction implementation (`R2–R6` Standard Security Handler).
+pub(crate) fn read_annotations_result_with_password(
+    pdf_bytes: &[u8],
+    password: Option<&str>,
+) -> CoreResult<ImportAnnotationsResult> {
+    let mut doc = PdfDocument::parse_with_password(pdf_bytes, password)?;
     let pages = doc.collect_pages()?;
     let page_count = pages.len();
     let page_labels = doc.compute_page_labels(page_count);
@@ -871,11 +971,18 @@ fn extract_single_annotation(
     let annotation_type = match subtype {
         "Highlight" => "highlight",
         "Underline" => "underline",
+        "Squiggly" => "squiggly",
         "StrikeOut" => "strikeout",
         "Text" => "note",
         "Square" => "image",
+        "Circle" => "circle",
         "FreeText" => "text",
         "Ink" => "ink",
+        "Line" => "line",
+        "Polygon" => "polygon",
+        "PolyLine" => "polyline",
+        "Stamp" => "stamp",
+        "Caret" => "caret",
         _ => return None,
     };
 
@@ -889,7 +996,8 @@ fn extract_single_annotation(
     let id = doc.extract_annotation_id(dict).unwrap_or_default();
 
     let (position, top_y) = match annotation_type {
-        "highlight" | "underline" | "strikeout" | "note" | "image" => {
+        "highlight" | "underline" | "squiggly" | "strikeout" | "note" | "image" | "circle"
+        | "stamp" | "caret" => {
             let quad_rects = doc
                 .resolve_number_array(dict, "QuadPoints")
                 .filter(|qp| !qp.is_empty() && qp.len() % 8 == 0)
@@ -919,6 +1027,80 @@ fn extract_single_annotation(
                     rects: Some(rects),
                     paths: None,
                     width: None,
+                    rotation: None,
+                    font_size: None,
+                },
+                top_y,
+            )
+        }
+        "line" => {
+            let rect = doc.resolve_rect_field(dict, "Rect").map(|mut r| {
+                for v in &mut r {
+                    *v = round3(*v);
+                }
+                r
+            });
+            let l_coords = doc
+                .resolve_number_array(dict, "L")
+                .filter(|v| v.len() >= 4)
+                .map(|v| v.into_iter().take(4).map(round3).collect::<Vec<_>>());
+            let top_y = rect
+                .map(|r| r[3])
+                .or_else(|| l_coords.as_ref().map(|c| c[1].max(c[3])))?;
+            let width = dict_get(dict, "BS")
+                .cloned()
+                .and_then(|bs| doc.deref(&bs).ok())
+                .and_then(|bs| {
+                    bs.as_dict()
+                        .and_then(|d| dict_get(d, "W"))
+                        .and_then(PdfObject::as_f64)
+                })
+                .map(round3);
+            (
+                AnnotationPosition {
+                    page_index,
+                    rects: rect.map(|r| vec![r]),
+                    paths: l_coords.map(|c| vec![c]),
+                    width,
+                    rotation: None,
+                    font_size: None,
+                },
+                top_y,
+            )
+        }
+        "polygon" | "polyline" => {
+            let rect = doc.resolve_rect_field(dict, "Rect").map(|mut r| {
+                for v in &mut r {
+                    *v = round3(*v);
+                }
+                r
+            });
+            let verts = doc
+                .resolve_number_array(dict, "Vertices")
+                .filter(|v| v.len() >= 4 && v.len() % 2 == 0)
+                .map(|v| v.into_iter().map(round3).collect::<Vec<_>>());
+            let top_y = rect
+                .map(|r| r[3])
+                .or_else(|| {
+                    verts
+                        .as_ref()
+                        .and_then(|v| v.chunks_exact(2).map(|p| p[1]).reduce(f64::max))
+                })?;
+            let width = dict_get(dict, "BS")
+                .cloned()
+                .and_then(|bs| doc.deref(&bs).ok())
+                .and_then(|bs| {
+                    bs.as_dict()
+                        .and_then(|d| dict_get(d, "W"))
+                        .and_then(PdfObject::as_f64)
+                })
+                .map(round3);
+            (
+                AnnotationPosition {
+                    page_index,
+                    rects: rect.map(|r| vec![r]),
+                    paths: verts.map(|v| vec![v]),
+                    width,
                     rotation: None,
                     font_size: None,
                 },
@@ -999,7 +1181,12 @@ fn extract_single_annotation(
         _ => return None,
     };
 
-    let comment = doc.resolve_string_field(dict, "Contents").unwrap_or_default();
+    let mut comment = doc.resolve_string_field(dict, "Contents").unwrap_or_default();
+    if comment.is_empty() && subtype == "Stamp" {
+        if let Some(name) = dict_get(dict, "Name").and_then(PdfObject::as_name) {
+            comment = name.to_owned();
+        }
+    }
     let author_name = doc
         .resolve_string_field(dict, "Zotero:AuthorName")
         .filter(|s| !s.is_empty())
@@ -1024,8 +1211,11 @@ fn extract_single_annotation(
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .unwrap_or_default();
 
-    let transferable = matches!(subtype, "Text" | "Highlight" | "Underline")
-        || (matches!(subtype, "Square" | "Ink" | "FreeText") && has_zotero_id);
+    let transferable = matches!(subtype, "Text" | "Highlight" | "Underline" | "Squiggly")
+        || (matches!(
+            subtype,
+            "Square" | "Circle" | "Ink" | "FreeText" | "Line" | "Polygon" | "PolyLine" | "Stamp" | "Caret"
+        ) && has_zotero_id);
 
     let top = (page_view[3] - top_y).max(0.0).floor() as u32;
     let sort_index = format!(
@@ -1296,186 +1486,223 @@ fn to_alpha(n: u32) -> String {
     std::iter::repeat_n(ch, repeat).collect()
 }
 
-fn decode_stream(dict: &[(String, PdfObject)], raw: &[u8]) -> CoreResult<Vec<u8>> {
-    let filter_obj = dict_get(dict, "Filter");
-    let filters: Vec<&str> = match filter_obj {
-        None | Some(PdfObject::Null) => Vec::new(),
-        Some(PdfObject::Name(n)) => vec![n.as_str()],
-        Some(PdfObject::Array(arr)) => arr.iter().filter_map(PdfObject::as_name).collect(),
-        _ => {
-            return Err(CoreError::Unsupported(
-                "unsupported /Filter entry in PDF stream".to_owned(),
-            ));
-        }
+/// Detect whether a PDF contains any digital signature field (`/FT /Sig`) or `/DocMDP` entry.
+///
+/// Performs both a fast byte scan (catches signatures even when a PDF is encrypted
+/// with an unknown password) and a structured object scan (catches signatures stored
+/// inside compressed `/ObjStm` streams).
+pub(crate) fn has_digital_signature(pdf_bytes: &[u8]) -> bool {
+    if contains_sig_marker(pdf_bytes) {
+        return true;
+    }
+    let Ok(mut doc) = PdfDocument::parse_with_password(pdf_bytes, None) else {
+        return false;
     };
-
-    if filters.is_empty() {
-        return Ok(raw.to_vec());
-    }
-
-    let mut buf = raw.to_vec();
-    for (idx, filter) in filters.iter().enumerate() {
-        match *filter {
-            "FlateDecode" | "Fl" => {
-                buf = flate_decompress(&buf)?;
-                if let Some(parms) = decode_parms_for(dict, idx) {
-                    buf = unpredict_stream(&buf, parms)?;
-                }
-            }
-            other => {
-                return Err(CoreError::Unsupported(format!(
-                    "unsupported PDF stream filter /{other}"
-                )));
+    let Some(root_ref) = dict_get(&doc.trailer, "Root").cloned() else {
+        return false;
+    };
+    let Ok(root) = doc.deref(&root_ref) else {
+        return false;
+    };
+    let Some(root_dict) = root.as_dict().map(<[_]>::to_vec) else {
+        return false;
+    };
+    if let Some(perms_ref) = dict_get(&root_dict, "Perms").cloned() {
+        if let Ok(perms) = doc.deref(&perms_ref) {
+            if perms
+                .as_dict()
+                .is_some_and(|d| dict_get(d, "DocMDP").is_some())
+            {
+                return true;
             }
         }
     }
-    Ok(buf)
-}
-
-fn decode_parms_for<'a>(
-    dict: &'a [(String, PdfObject)],
-    idx: usize,
-) -> Option<&'a [(String, PdfObject)]> {
-    match dict_get(dict, "DecodeParms")? {
-        PdfObject::Dict(d) => Some(d.as_slice()),
-        PdfObject::Array(arr) => arr.get(idx)?.as_dict(),
-        _ => None,
-    }
-}
-
-fn flate_decompress(input: &[u8]) -> CoreResult<Vec<u8>> {
-    let mut zlib = ZlibDecoder::new(input);
-    let mut out = Vec::new();
-    if zlib.read_to_end(&mut out).is_ok() {
-        return Ok(out);
-    }
-    out.clear();
-    let mut raw = DeflateDecoder::new(input);
-    raw.read_to_end(&mut out).map_err(|e| {
-        CoreError::Unsupported(format!("failed to decompress /FlateDecode stream: {e}"))
-    })?;
-    Ok(out)
-}
-
-fn unpredict_stream(data: &[u8], parms: &[(String, PdfObject)]) -> CoreResult<Vec<u8>> {
-    let predictor = dict_get(parms, "Predictor")
-        .and_then(PdfObject::as_i64)
-        .unwrap_or(1);
-    if predictor <= 1 {
-        return Ok(data.to_vec());
-    }
-
-    let columns = dict_get(parms, "Columns")
-        .and_then(PdfObject::as_i64)
-        .unwrap_or(1)
-        .max(1) as usize;
-    let colors = dict_get(parms, "Colors")
-        .and_then(PdfObject::as_i64)
-        .unwrap_or(1)
-        .max(1) as usize;
-    let bpc = dict_get(parms, "BitsPerComponent")
-        .and_then(PdfObject::as_i64)
-        .unwrap_or(8)
-        .max(1) as usize;
-
-    let bpp = (colors * bpc).div_ceil(8).max(1);
-    let row_bytes = (columns * colors * bpc).div_ceil(8);
-    if row_bytes == 0 {
-        return Ok(Vec::new());
-    }
-
-    if predictor == 2 {
-        let mut out = Vec::with_capacity(data.len());
-        for chunk in data.chunks(row_bytes) {
-            let mut row = chunk.to_vec();
-            for i in bpp..row.len() {
-                row[i] = row[i].wrapping_add(row[i - bpp]);
-            }
-            out.extend_from_slice(&row);
-        }
-        return Ok(out);
-    }
-
-    if (10..=15).contains(&predictor) {
-        let stride = row_bytes + 1;
-        let mut out = Vec::with_capacity((data.len() / stride) * row_bytes);
-        let mut prev_row = vec![0u8; row_bytes];
-        for chunk in data.chunks(stride) {
-            if chunk.len() < 2 {
-                break;
-            }
-            let filter = chunk[0];
-            let src = &chunk[1..];
-            let mut cur = vec![0u8; src.len()];
-            match filter {
-                0 => cur.copy_from_slice(src),
-                1 => {
-                    for i in 0..src.len() {
-                        let left = if i >= bpp { cur[i - bpp] } else { 0 };
-                        cur[i] = src[i].wrapping_add(left);
+    if let Some(acro_ref) = dict_get(&root_dict, "AcroForm").cloned() {
+        if let Ok(acro) = doc.deref(&acro_ref) {
+            if let Some(fields_ref) = acro.as_dict().and_then(|d| dict_get(d, "Fields")).cloned() {
+                if let Ok(fields) = doc.deref(&fields_ref) {
+                    if let Some(arr) = fields.as_array().map(<[_]>::to_vec) {
+                        if fields_have_signature(&mut doc, &arr, 0) {
+                            return true;
+                        }
                     }
                 }
-                2 => {
-                    for i in 0..src.len() {
-                        let up = prev_row.get(i).copied().unwrap_or(0);
-                        cur[i] = src[i].wrapping_add(up);
-                    }
-                }
-                3 => {
-                    for i in 0..src.len() {
-                        let left = if i >= bpp { cur[i - bpp] } else { 0 };
-                        let up = prev_row.get(i).copied().unwrap_or(0);
-                        let avg = ((left as u16 + up as u16) / 2) as u8;
-                        cur[i] = src[i].wrapping_add(avg);
-                    }
-                }
-                4 => {
-                    for i in 0..src.len() {
-                        let left = if i >= bpp { cur[i - bpp] } else { 0 };
-                        let up = prev_row.get(i).copied().unwrap_or(0);
-                        let up_left = if i >= bpp {
-                            prev_row.get(i - bpp).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        cur[i] = src[i].wrapping_add(paeth_predictor(left, up, up_left));
-                    }
-                }
-                _ => {
-                    return Err(CoreError::Unsupported(format!(
-                        "unsupported PNG predictor filter byte {filter}"
-                    )));
-                }
-            }
-            out.extend_from_slice(&cur);
-            if cur.len() == row_bytes {
-                prev_row = cur;
-            } else {
-                prev_row[..cur.len()].copy_from_slice(&cur);
             }
         }
-        return Ok(out);
     }
-
-    Err(CoreError::Unsupported(format!(
-        "unsupported PDF stream predictor {predictor}"
-    )))
+    if let Ok(pages) = doc.collect_pages() {
+        for page in pages {
+            if let Some(annots_ref) = page.dict_get("Annots").cloned() {
+                if let Ok(annots) = doc.deref(&annots_ref) {
+                    if let Some(arr) = annots.as_array().map(<[_]>::to_vec) {
+                        if fields_have_signature(&mut doc, &arr, 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
-fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let a = a as i32;
-    let b = b as i32;
-    let c = c as i32;
-    let p = a + b - c;
-    let pa = (p - a).abs();
-    let pb = (p - b).abs();
-    let pc = (p - c).abs();
-    if pa <= pb && pa <= pc {
-        a as u8
-    } else if pb <= pc {
-        b as u8
-    } else {
-        c as u8
+fn contains_sig_marker(bytes: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b"/DocMDP",
+        b"/FT /Sig",
+        b"/FT/Sig",
+        b"/FT\n/Sig",
+        b"/FT\r/Sig",
+        b"/Type /Sig",
+        b"/Type/Sig",
+        b"/Type\n/Sig",
+    ];
+    MARKERS.iter().any(|m| find_subslice(bytes, m).is_some())
+}
+
+fn fields_have_signature(doc: &mut PdfDocument<'_>, items: &[PdfObject], depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    for item in items {
+        let Ok(obj) = doc.deref(item) else {
+            continue;
+        };
+        let Some(dict) = obj.as_dict().map(<[_]>::to_vec) else {
+            continue;
+        };
+        if dict_get(&dict, "FT").and_then(PdfObject::as_name) == Some("Sig")
+            || dict_get(&dict, "Type").and_then(PdfObject::as_name) == Some("Sig")
+        {
+            return true;
+        }
+        if let Some(v_obj) = dict_get(&dict, "V").cloned() {
+            if let Ok(v) = doc.deref(&v_obj) {
+                if v.as_dict()
+                    .and_then(|d| dict_get(d, "Type"))
+                    .and_then(PdfObject::as_name)
+                    == Some("Sig")
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(kids_obj) = dict_get(&dict, "Kids").cloned() {
+            if let Ok(kids) = doc.deref(&kids_obj) {
+                if let Some(arr) = kids.as_array().map(<[_]>::to_vec) {
+                    if fields_have_signature(doc, &arr, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inherited page metadata used by structural page extraction (`pages.rs`).
+#[derive(Debug, Clone)]
+pub(crate) struct InheritedPageInfo {
+    pub(crate) dict: Vec<(String, PdfObject)>,
+    pub(crate) media_box: [f64; 4],
+    pub(crate) crop_box: Option<[f64; 4]>,
+    pub(crate) rotate: Option<i64>,
+    pub(crate) resources: Option<PdfObject>,
+}
+
+impl<'a> PdfDocument<'a> {
+    pub(crate) fn collect_pages_with_inheritance(
+        &mut self,
+    ) -> CoreResult<Vec<InheritedPageInfo>> {
+        let root_ref = dict_get(&self.trailer, "Root")
+            .cloned()
+            .ok_or_else(|| CoreError::Unsupported("missing /Root in PDF trailer".to_owned()))?;
+        let root = self.deref(&root_ref)?;
+        let root_dict = root
+            .as_dict()
+            .ok_or_else(|| CoreError::Unsupported("/Root is not a dictionary".to_owned()))?;
+        let pages_ref = dict_get(root_dict, "Pages")
+            .cloned()
+            .ok_or_else(|| CoreError::Unsupported("missing /Pages in PDF catalog".to_owned()))?;
+
+        let mut pages = Vec::new();
+        let mut visited = HashSet::new();
+        self.collect_inherited_recursive(
+            &pages_ref,
+            LETTER_MEDIABOX,
+            None,
+            None,
+            None,
+            &mut visited,
+            &mut pages,
+        )?;
+        Ok(pages)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_inherited_recursive(
+        &mut self,
+        node_ref: &PdfObject,
+        inherited_media_box: [f64; 4],
+        inherited_crop_box: Option<[f64; 4]>,
+        inherited_rotate: Option<i64>,
+        inherited_resources: Option<PdfObject>,
+        visited: &mut HashSet<u32>,
+        out: &mut Vec<InheritedPageInfo>,
+    ) -> CoreResult<()> {
+        if let PdfObject::Ref(n, _) = node_ref {
+            if !visited.insert(*n) {
+                return Ok(());
+            }
+        }
+        let node = self.deref(node_ref)?;
+        let Some(dict_slice) = node.as_dict() else {
+            return Ok(());
+        };
+        let dict = dict_slice.to_vec();
+
+        let media_box = self
+            .resolve_rect_field(&dict, "MediaBox")
+            .unwrap_or(inherited_media_box);
+        let crop_box = self
+            .resolve_rect_field(&dict, "CropBox")
+            .or(inherited_crop_box);
+        let rotate = dict_get(&dict, "Rotate")
+            .and_then(PdfObject::as_i64)
+            .or(inherited_rotate);
+        let resources = dict_get(&dict, "Resources")
+            .cloned()
+            .or(inherited_resources);
+
+        let node_type = dict_get(&dict, "Type").and_then(PdfObject::as_name);
+        if node_type == Some("Pages") || dict_get(&dict, "Kids").is_some() {
+            if let Some(kids_obj) = dict_get(&dict, "Kids").cloned() {
+                let kids_resolved = self.deref(&kids_obj)?;
+                if let Some(kids) = kids_resolved.as_array() {
+                    let kids_vec = kids.to_vec();
+                    for kid in kids_vec {
+                        self.collect_inherited_recursive(
+                            &kid,
+                            media_box,
+                            crop_box,
+                            rotate,
+                            resources.clone(),
+                            visited,
+                            out,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            out.push(InheritedPageInfo {
+                dict,
+                media_box,
+                crop_box,
+                rotate,
+                resources,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1499,7 +1726,7 @@ fn find_startxref(data: &[u8]) -> CoreResult<usize> {
         .ok_or_else(|| CoreError::Unsupported("malformed startxref offset in PDF".to_owned()))
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)

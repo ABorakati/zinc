@@ -101,6 +101,30 @@ impl PageAppearance {
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
     }
+
+    pub fn to_render_theme(self) -> crate::hayro_render::RenderTheme {
+        match self {
+            Self::Normal => crate::hayro_render::RenderTheme::Normal,
+            Self::Dark => crate::hayro_render::RenderTheme::Dark,
+            Self::Sepia => crate::hayro_render::RenderTheme::Sepia,
+        }
+    }
+
+    pub fn to_tile_tag(self) -> crate::tile_cache::TileAppearanceTag {
+        crate::tile_cache::TileAppearanceTag(match self {
+            Self::Normal => 0,
+            Self::Dark => 1,
+            Self::Sepia => 2,
+        })
+    }
+
+    pub fn from_tile_tag(tag: crate::tile_cache::TileAppearanceTag) -> Self {
+        match tag.0 {
+            1 => Self::Dark,
+            2 => Self::Sepia,
+            _ => Self::Normal,
+        }
+    }
 }
 
 /// Top-left normalized rectangle in `[0.0, 1.0]` page coordinates.
@@ -1004,8 +1028,9 @@ fn with_vello_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
 }
 
 /// Shared single-page BGRA8 rasterizer over any zero-copy [`PdfData`] backing
-/// (`Arc<Vec<u8>>` or `Arc<memmap2::Mmap>`), reusing per-thread `vello_cpu::Resources` scratch
-/// allocations across calls.
+/// (`Arc<Vec<u8>>` or `Arc<memmap2::Mmap>`), using GPU `vello` compute shaders by default
+/// with automatic seamless fallback to `hayro_render` (`vello_cpu` SIMD), and applying
+/// perceptual Oklab photo-preserving Dark Mode / Sepia at paint & whole-image classification time.
 fn rasterize_pdf_data_page_bgra(
     data: PdfData,
     page_index: usize,
@@ -1035,38 +1060,451 @@ fn rasterize_pdf_data_page_bgra(
         let transform =
             Affine::scale(eff_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
 
-        let cache = RenderCache::new();
+        let render_theme = appearance.to_render_theme();
+        let hr_cache = crate::hayro_render::RenderCache::new();
         let interp_settings = InterpreterSettings::default();
-        let render_settings = RenderSettings::default();
-        let mut ctx = RenderContext::new(fw as u16, fh as u16);
-        render_into(
+        let hr_settings = crate::hayro_render::RenderSettings::default();
+
+        // 1. Default GPU path (`vello 0.11` + `wgpu 30`) when enabled and not on wasm32:
+        //    record the page DisplayList once; if GPU-compatible, render on the GPU; if the
+        //    hardware/driver declines GPU while the DisplayList itself had no soft masks, replay
+        //    the already-recorded DisplayList on CPU without interpreting the PDF a second time!
+        if crate::gpu_render::is_pdf_gpu_enabled() && fw <= 4096 && fh <= 4096 {
+            let dl = crate::hayro_render::record_page_display_list(
+                page,
+                &hr_cache,
+                &interp_settings,
+                &hr_settings,
+                fw as u16,
+                fh as u16,
+                transform,
+                render_theme,
+            );
+            if dl.gpu_fallback_reason().is_none() {
+                let bg_bgra = render_theme.bg_bgra8();
+                let paper_rgba = [bg_bgra[2], bg_bgra[1], bg_bgra[0], bg_bgra[3]];
+                let default_ink = render_theme.ink([0, 0, 0, 255], false);
+                let scene = crate::gpu_render::GpuPageScene::build(
+                    fw as f32,
+                    fh as f32,
+                    1.0,
+                    paper_rgba,
+                    default_ink,
+                    |sink| dl.replay_to_gpu_sink(sink),
+                );
+                if let Some((bgra, solid)) =
+                    crate::gpu_render::render_scene_region_bgra(&scene, 1.0, 0, 0, fw, fh)
+                {
+                    let buf = expand_or_take_bgra(fw, fh, bgra, solid);
+                    return Some((fw, fh, buf));
+                }
+                let (bgra, solid) =
+                    dl.render_tile_bgra(1.0, 1.0, 0, 0, fw as u16, fh as u16, render_theme);
+                let buf = expand_or_take_bgra(fw, fh, bgra, solid);
+                return Some((fw, fh, buf));
+            }
+        }
+
+        // 2. Automatic CPU fallback (`vello_cpu` SIMD with full /SMask & stencil support and
+        //    identical Oklab photo-preserving Dark Mode / Sepia).
+        let buf = crate::hayro_render::render_page_into_bgra(
             page,
-            &cache,
+            &hr_cache,
             &interp_settings,
-            &render_settings,
-            &mut ctx,
+            &hr_settings,
+            fw as u16,
+            fh as u16,
             transform,
+            render_theme,
         );
-        ctx.flush();
-
-        let mut pm = Pixmap::new(ctx.width(), ctx.height());
-        let raster_settings = RasterizerSettings {
-            target_init: TargetInit::Clear(WHITE),
-            ..Default::default()
-        };
-        with_vello_resources(|resources| {
-            ctx.render_with(&mut pm, resources, raster_settings);
-        });
-        drop(ctx);
-
-        let w = pm.width() as u32;
-        let h = pm.height() as u32;
-        let mut buf = pm.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
-        recolor_rgba_to_bgra(&mut buf, appearance);
-        Some((w, h, buf))
+        if buf.len() == (fw as usize) * (fh as usize) * 4 {
+            Some((fw, fh, buf))
+        } else {
+            None
+        }
     }))
     .ok()
     .flatten()
+}
+
+fn expand_or_take_bgra(w: u32, h: u32, bgra: Vec<u8>, solid: Option<[u8; 4]>) -> Vec<u8> {
+    if let Some(px) = solid {
+        let count = (w as usize).saturating_mul(h as usize);
+        let mut out = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            out.extend_from_slice(&px);
+        }
+        out
+    } else {
+        bgra
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// GPU + DisplayList 512x512 Tile Backend (`TileBackend` for `TileCache`)
+// ------------------------------------------------------------------------------------------------
+
+struct RegisteredTileDoc {
+    bytes: Arc<Vec<u8>>,
+    password: Option<String>,
+}
+
+struct CachedPageDisplayList {
+    doc_id: u64,
+    page_index: u32,
+    rotation: u16,
+    appearance: crate::tile_cache::TileAppearanceTag,
+    recorded_scale: f32,
+    page_w_px: u32,
+    page_h_px: u32,
+    list: Arc<crate::hayro_render::DisplayList>,
+    gpu_scene: Option<Arc<crate::gpu_render::GpuPageScene>>,
+}
+
+/// Shared [`crate::tile_cache::TileBackend`] driving `512×512` viewport tiles via recorded
+/// [`crate::hayro_render::DisplayList`]s, preferring GPU `vello` compute shaders by default and
+/// falling back automatically per-page or per-device to `vello_cpu` SIMD.
+pub struct PdfTileBackend {
+    docs: Mutex<HashMap<u64, RegisteredTileDoc>>,
+    lists: Mutex<std::collections::VecDeque<CachedPageDisplayList>>,
+}
+
+static NEXT_TILE_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static GLOBAL_PDF_TILE_BACKEND: OnceLock<Arc<PdfTileBackend>> = OnceLock::new();
+
+pub fn global_pdf_tile_backend() -> Arc<PdfTileBackend> {
+    Arc::clone(GLOBAL_PDF_TILE_BACKEND.get_or_init(|| {
+        Arc::new(PdfTileBackend {
+            docs: Mutex::new(HashMap::new()),
+            lists: Mutex::new(std::collections::VecDeque::with_capacity(16)),
+        })
+    }))
+}
+
+pub fn register_tile_doc(bytes: Arc<Vec<u8>>, password: Option<String>) -> u64 {
+    let id = NEXT_TILE_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut docs) = global_pdf_tile_backend().docs.lock() {
+        docs.insert(id, RegisteredTileDoc { bytes, password });
+    }
+    id
+}
+
+pub fn unregister_tile_doc(doc_id: u64) {
+    let backend = global_pdf_tile_backend();
+    if let Ok(mut docs) = backend.docs.lock() {
+        docs.remove(&doc_id);
+    }
+    if let Ok(mut lists) = backend.lists.lock() {
+        lists.retain(|entry| entry.doc_id != doc_id);
+    }
+}
+
+impl PdfTileBackend {
+    fn get_or_record_list(
+        &self,
+        key: crate::tile_cache::TileKey,
+        target_scale: f32,
+    ) -> Option<(
+        u32,
+        u32,
+        f32,
+        Arc<crate::hayro_render::DisplayList>,
+        Option<Arc<crate::gpu_render::GpuPageScene>>,
+    )> {
+        if let Ok(lists) = self.lists.lock() {
+            if let Some(hit) = lists.iter().find(|e| {
+                e.doc_id == key.doc_id
+                    && e.page_index == key.page_index
+                    && e.rotation == key.rotation
+                    && e.appearance == key.appearance
+                    && e.list.serves(e.recorded_scale, target_scale)
+            }) {
+                let ratio = target_scale / hit.recorded_scale.max(1e-4);
+                let w_px = ((hit.page_w_px as f32 * ratio).round() as u32)
+                    .clamp(1, crate::pdf_virtualize_tiles::MAX_PAGE_SIDE_PX);
+                let h_px = ((hit.page_h_px as f32 * ratio).round() as u32)
+                    .clamp(1, crate::pdf_virtualize_tiles::MAX_PAGE_SIDE_PX);
+                return Some((
+                    w_px,
+                    h_px,
+                    hit.recorded_scale,
+                    Arc::clone(&hit.list),
+                    hit.gpu_scene.clone(),
+                ));
+            }
+        }
+
+        let (bytes, password) = {
+            let docs = self.docs.lock().ok()?;
+            let d = docs.get(&key.doc_id)?;
+            (Arc::clone(&d.bytes), d.password.clone())
+        };
+        if bytes.is_empty() {
+            return None;
+        }
+
+        let render_theme = PageAppearance::from_tile_tag(key.appearance).to_render_theme();
+        let recorded = catch_unwind(AssertUnwindSafe(|| {
+            let pdf = Pdf::new_with_password(
+                PdfData::from(bytes),
+                password.as_deref().unwrap_or(""),
+            )
+            .ok()?;
+            let page = pdf.pages().get(key.page_index as usize)?;
+            let (pw, ph) = page.render_dimensions();
+            let rot = key.rotation % 360;
+            let (bw, bh) = if rot % 180 == 0 { (pw, ph) } else { (ph, pw) };
+            let max_s = (u16::MAX as f32 / bw.max(bh).max(1.0)).max(0.05);
+            let rec_scale = target_scale.clamp(0.05, max_s);
+            let fw = ((bw * rec_scale).round() as u32).clamp(1, u16::MAX as u32) as u16;
+            let fh = ((bh * rec_scale).round() as u32).clamp(1, u16::MAX as u32) as u16;
+            let rotm = match rot {
+                90 => Affine::new([0.0, 1.0, -1.0, 0.0, ph as f64, 0.0]),
+                180 => Affine::new([-1.0, 0.0, 0.0, -1.0, pw as f64, ph as f64]),
+                270 => Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, pw as f64]),
+                _ => Affine::IDENTITY,
+            };
+            let transform =
+                Affine::scale(rec_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
+            let hr_cache = crate::hayro_render::RenderCache::new();
+            let interp = InterpreterSettings::default();
+            let hr_settings = crate::hayro_render::RenderSettings::default();
+            let dl = crate::hayro_render::record_page_display_list(
+                page,
+                &hr_cache,
+                &interp,
+                &hr_settings,
+                fw,
+                fh,
+                transform,
+                render_theme,
+            );
+            let gpu_scene = if dl.gpu_fallback_reason().is_none() {
+                let bg_bgra = render_theme.bg_bgra8();
+                let paper_rgba = [bg_bgra[2], bg_bgra[1], bg_bgra[0], bg_bgra[3]];
+                let default_ink = render_theme.ink([0, 0, 0, 255], false);
+                let scene = crate::gpu_render::GpuPageScene::build(
+                    fw as f32,
+                    fh as f32,
+                    rec_scale,
+                    paper_rgba,
+                    default_ink,
+                    |sink| dl.replay_to_gpu_sink(sink),
+                );
+                (scene.fallback_reason().is_none()).then(|| Arc::new(scene))
+            } else {
+                None
+            };
+            Some((fw as u32, fh as u32, rec_scale, dl, gpu_scene))
+        }))
+        .ok()
+        .flatten()?;
+
+        let (fw, fh, rec_scale, dl, gpu_scene) = recorded;
+        if let Ok(mut lists) = self.lists.lock() {
+            if lists.len() >= 16 {
+                lists.pop_front();
+            }
+            lists.push_back(CachedPageDisplayList {
+                doc_id: key.doc_id,
+                page_index: key.page_index,
+                rotation: key.rotation,
+                appearance: key.appearance,
+                recorded_scale: rec_scale,
+                page_w_px: fw,
+                page_h_px: fh,
+                list: Arc::clone(&dl),
+                gpu_scene: gpu_scene.clone(),
+            });
+        }
+        Some((fw, fh, rec_scale, dl, gpu_scene))
+    }
+}
+
+impl crate::tile_cache::TileBackend for PdfTileBackend {
+    fn render_tile(
+        &self,
+        key: crate::tile_cache::TileKey,
+    ) -> Option<crate::tile_cache::RenderedTileOutput> {
+        let target_scale = key.scale();
+        let render_theme = PageAppearance::from_tile_tag(key.appearance).to_render_theme();
+        let (page_w_px, page_h_px, rec_scale, dl, gpu_scene) =
+            self.get_or_record_list(key, target_scale)?;
+
+        let (tx, ty, tw, th) = match key.kind {
+            crate::tile_cache::TileKind::Preview => {
+                (0u32, 0u32, page_w_px.min(2048), page_h_px.min(2048))
+            }
+            crate::tile_cache::TileKind::Tile { col, row } => {
+                let x = u32::from(col).checked_mul(crate::tile_cache::TILE_SIZE)?;
+                let y = u32::from(row).checked_mul(crate::tile_cache::TILE_SIZE)?;
+                if x >= page_w_px || y >= page_h_px {
+                    return None;
+                }
+                let w = crate::tile_cache::TILE_SIZE.min(page_w_px - x);
+                let h = crate::tile_cache::TILE_SIZE.min(page_h_px - y);
+                (x, y, w, h)
+            }
+        };
+        if tw == 0 || th == 0 {
+            return None;
+        }
+
+        // 1. Try GPU `vello` compute shaders first when enabled and scene is compatible.
+        if crate::gpu_render::is_pdf_gpu_enabled()
+            && let Some(scene) = gpu_scene.as_ref()
+            && let Some((bgra, solid_bgra)) = crate::gpu_render::render_scene_region_bgra(
+                scene,
+                target_scale,
+                tx,
+                ty,
+                tw,
+                th,
+            )
+        {
+            return Some(crate::tile_cache::RenderedTileOutput {
+                width: tw,
+                height: th,
+                bgra,
+                solid_bgra,
+                provisional: false,
+            });
+        }
+
+        // 2. If DisplayList had soft masks/filters (`gpu_fallback_reason().is_some()`) and fit
+        //    within direct rasterization bounds, render directly via `vello_cpu` and slice tile.
+        if dl.gpu_fallback_reason().is_some() && page_w_px <= 8192 && page_h_px <= 8192 {
+            let (bytes, password) = {
+                let docs = self.docs.lock().ok()?;
+                let d = docs.get(&key.doc_id)?;
+                (Arc::clone(&d.bytes), d.password.clone())
+            };
+            if let Some((fw, fh, full_bgra)) = rasterize_page_bgra_with_password(
+                &bytes,
+                key.page_index as usize,
+                target_scale,
+                key.rotation,
+                PageAppearance::from_tile_tag(key.appearance),
+                password.as_deref(),
+            ) && tx < fw
+                && ty < fh
+            {
+                let cw = tw.min(fw - tx);
+                let ch = th.min(fh - ty);
+                let mut sub = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+                for row in 0..ch {
+                    let s0 = (((ty + row) as usize) * (fw as usize) + (tx as usize)) * 4;
+                    sub.extend_from_slice(&full_bgra[s0..s0 + (cw as usize) * 4]);
+                }
+                let solid = crate::tile_cache::detect_solid_bgra(&sub);
+                if solid.is_some() {
+                    sub.clear();
+                }
+                return Some(crate::tile_cache::RenderedTileOutput {
+                    width: cw,
+                    height: ch,
+                    bgra: sub,
+                    solid_bgra: solid,
+                    provisional: false,
+                });
+            }
+        }
+
+        // 3. Fast CPU `DisplayList` tile replay (`vello_cpu` SIMD).
+        let (bgra, solid_bgra) = dl.render_tile_bgra(
+            rec_scale,
+            target_scale,
+            tx,
+            ty,
+            tw as u16,
+            th as u16,
+            render_theme,
+        );
+        Some(crate::tile_cache::RenderedTileOutput {
+            width: tw,
+            height: th,
+            bgra,
+            solid_bgra,
+            provisional: false,
+        })
+    }
+}
+
+/// Run in-process OCR (`zn_ocr::recognize_page`) on one PDF page (rendered at ~200 DPI) and return
+/// `(reader_text_words, ocr_result, embeddable_type3_layer_spec)`.
+pub fn ocr_pdf_page(
+    bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    password: Option<&str>,
+) -> anyhow::Result<(
+    Vec<TextWord>,
+    zn_ocr::OcrPageResult,
+    zn_pdf_annot::OcrPageLayerSpec,
+)> {
+    let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
+    let pdf = parse_pdf(Arc::clone(bytes), resolved_pw.as_deref())
+        .map_err(|e| anyhow::anyhow!("cannot open PDF for OCR: {e}"))?;
+    let page = pdf
+        .pages()
+        .get(page_index)
+        .ok_or_else(|| anyhow::anyhow!("page index {page_index} out of bounds"))?;
+    let (pw, ph) = page.render_dimensions();
+    let dpi = 200.0_f32;
+    let scale = dpi / 72.0;
+    let (w, h, bgra) = rasterize_page_bgra_with_password(
+        bytes,
+        page_index,
+        scale,
+        0,
+        PageAppearance::Normal,
+        resolved_pw.as_deref(),
+    )
+    .ok_or_else(|| anyhow::anyhow!("failed to rasterize page {} for OCR", page_index + 1))?;
+
+    let mut opts = zn_ocr::OcrOptions::default();
+    opts.preprocess.deskew = true;
+    let ocr = zn_ocr::recognize_page(
+        zn_ocr::OcrImageRef {
+            data: &bgra,
+            width: w,
+            height: h,
+            format: zn_ocr::RasterPixelFormat::Bgra8,
+            dpi,
+        },
+        &opts,
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("OCR failed on page {}: {e}", page_index + 1))?;
+
+    let text_words: Vec<TextWord> = ocr
+        .words
+        .iter()
+        .map(|word| TextWord {
+            text: word.text.clone(),
+            x: word.norm_rect[0],
+            y: word.norm_rect[1],
+            w: word.norm_rect[2],
+            h: word.norm_rect[3],
+            line: word.line_index,
+            vertical: false,
+        })
+        .collect();
+
+    let t3 = zn_ocr::build_type3_ocr_layer(f64::from(pw), f64::from(ph), w, h, &ocr.words);
+    let layer_spec = zn_pdf_annot::OcrPageLayerSpec {
+        page_index,
+        fonts: t3
+            .fonts
+            .into_iter()
+            .map(|f| zn_pdf_annot::OcrFontSpec {
+                resource_name: f.resource_name,
+                glyph_count: f.glyph_count,
+                to_unicode_cmap: f.to_unicode_cmap,
+            })
+            .collect(),
+        content_stream: t3.content_stream,
+    };
+    Ok((text_words, ocr, layer_spec))
 }
 
 /// Rasterize one PDF page at `scale` (device px / pt) with `rotation`, `appearance`, and an
@@ -3349,10 +3787,29 @@ fn find_last_startxref(bytes: &[u8]) -> Option<usize> {
     offset_str.parse::<usize>().ok()
 }
 
-/// Build a lossless 1-page PDF via incremental update for classic-xref PDFs.
-/// Returns `None` if the PDF uses xref streams or cannot be re-parsed cleanly as 1 page.
+/// Build a lossless, object-pruned 1-page PDF (works on both classic xref and PDF 1.5+ xref
+/// streams), falling back to an incremental catalog wrapper if pruning is declined.
 pub fn extract_single_page_pdf_bytes(orig_bytes: &[u8], page_index: usize) -> Option<Vec<u8>> {
+    extract_single_page_pdf_bytes_with_password(orig_bytes, page_index, None)
+}
+
+/// Password-aware object-pruned 1-page PDF extractor.
+pub fn extract_single_page_pdf_bytes_with_password(
+    orig_bytes: &[u8],
+    page_index: usize,
+    password: Option<&str>,
+) -> Option<Vec<u8>> {
     if orig_bytes.is_empty() {
+        return None;
+    }
+    if let Ok(pruned) = zn_pdf_annot::extract_pages(orig_bytes, &[page_index], password)
+        && parse_pdf(Arc::new(pruned.clone()), None)
+            .ok()
+            .is_some_and(|v| v.pages().len() == 1)
+    {
+        return Some(pruned);
+    }
+    if password.is_some() {
         return None;
     }
     let prev_xref = find_last_startxref(orig_bytes)?;
@@ -3451,12 +3908,19 @@ pub fn extract_page_to_file(
 
     let page_num = page_index + 1;
     let password = doc.password();
-    if rotation % 360 == 0 && password.is_none() {
-        if let Some(pdf_bytes) = extract_single_page_pdf_bytes(&doc.bytes, page_index) {
-            let out_path = dir.join(format!("{stem}_page_{page_num}.pdf"));
-            std::fs::write(&out_path, pdf_bytes)?;
-            return Ok(out_path);
+    if let Some(mut pdf_bytes) =
+        extract_single_page_pdf_bytes_with_password(&doc.bytes, page_index, password.as_deref())
+    {
+        if rotation % 360 != 0
+            && let Ok(rotated) =
+                zn_pdf_annot::rotate_pages(&pdf_bytes, &[0], i32::from(rotation % 360), None)
+        {
+            pdf_bytes = rotated;
         }
+        let out_path = dir.join(format!("{stem}_page_{page_num}.pdf"));
+        zn_pdf_annot::atomic_write_verified_pdf(&out_path, &pdf_bytes)
+            .map_err(|e| anyhow::anyhow!("saving extracted page PDF failed: {e}"))?;
+        return Ok(out_path);
     }
 
     let (w, h, mut bgra) = rasterize_page_bgra_with_password(

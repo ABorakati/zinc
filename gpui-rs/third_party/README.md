@@ -59,3 +59,131 @@ note editor works around them too.
 
 To move to a newer GPUI release, copy the new crates.io sources over these
 folders, then re-apply the `Zinc:` changes.
+
+---
+
+# Vendored Hayro 0.10 crates
+
+`hayro_jpeg2000/` (`0.6.0`), `hayro_jbig2/` (`0.5.0`), `hayro_cmap/` (`0.1.2`),
+`hayro_font/` (`0.6.0`), `hayro_syntax/` (`0.10.0`) and `hayro_interpret/`
+(`0.10.0`) are the crates.io releases patched through `[patch.crates-io]` in
+both `core/native/Cargo.toml` and `gpui-rs/Cargo.toml`. Every public signature
+consumed by unvendored `hayro = "0.10.0"` is preserved unchanged.
+
+Zinc's changes are marked `Zinc:` in comments. They cherry-pick unmerged
+safety limits, decompression/allocation bomb guards, CJK text/rendering fixes,
+and path-handling fixes audited from `darkline/vendor/hayro-*.patch` and
+`craft-libs/vendor/` against Hayro `0.10.0`.
+
+## `hayro_jpeg2000` (`0.6.0`)
+
+- **`src/j2c/codestream.rs` (`num_tiles`).** Reject codestreams declaring more
+  than 65,535 tiles (the 16-bit `Isot` limit in ISO/IEC 15444-1 Annex A.4.2)
+  with `ValidationError::ImageTooLarge` before tile setup allocations. Adds
+  unit test `tile_count_tests::more_tiles_than_a_tile_part_can_number`.
+
+## `hayro_jbig2` (`0.5.0`)
+
+- **`src/lib.rs` (`page_bitmap_area`).** Reject page-refining regions whose
+  origin plus dimensions extend past the page bitmap before allocating an
+  oversized blank reference. Adds unit test
+  `refinement_tests::a_refinement_region_past_the_page`.
+- Already merged upstream in `0.5.0` (verified, no patch needed): `i16`
+  adaptive template pixel X offsets (`-HDPW`) in `decode/mod.rs` and
+  `decode/pattern.rs`, empty height-class stall guard in `decode/symbol.rs`,
+  and `MemoryBudget`-bounded bitplane allocation in `gray_scale.rs`.
+
+## `hayro_cmap` (`0.1.2`)
+
+- **`src/bcmap/mod.rs` (`SEGMENT_USECMAP`).** Pass `depth + 1` instead of
+  `depth` into `parse::parse_inner` so self-referencing binary CMaps hit the
+  16-level nesting limit instead of overflowing the stack.
+- **`src/parse.rs` (`#3177`).** Skip malformed `codespacerange`, `cidrange`,
+  `cidchar`, `bfchar`, and `bfrange` entries and unresolvable `usecmap`
+  references instead of discarding the whole CMap, returning `None` only when
+  nothing usable was parsed. Adds unit tests
+  `tests::bad_bfchar_entry_is_skipped` and
+  `tests::unresolvable_usecmap_is_skipped`.
+- Already present in `0.1.2`: public `codespace_ranges()`, `base()`,
+  `cid_ranges()`, and `notdef_ranges()` accessors.
+
+## `hayro_font` (`0.6.0`)
+
+- **`src/cid.rs` (`read_code`, `codespace_len`).** When no CID matches, step
+  by the CMap's codespace range byte length (falling back through `usecmap`
+  bases) so an unmapped multi-byte CJK code cannot desynchronize the rest of
+  the byte stream.
+- **`src/cid.rs` & `src/program/mod.rs` (embedded reverse `cmap`).** When an
+  embedded SFNT Type0 font lacks a code-indexed `/ToUnicode` map, recover
+  Unicode from its own `cmap` table (skipping private-use code points and
+  preferring unified ideographs over compatibility blocks) before falling back
+  to a CID-indexed UCS2 CMap.
+- **`src/cid.rs` & `src/program/mod.rs` (`vert`/`vrt2` vertical forms, `#7665`).**
+  For non-embedded vertical CJK Type0 fonts, substitute GSUB `vert`/`vrt2`
+  single substitutions (capped at 65,536 entries) or Unicode vertical
+  presentation forms.
+- **`src/true_type.rs` (`read_encoding`).** Use `saturating_add(1)` on
+  `/Differences` codes to prevent signed overflow at `i64::MAX`.
+- Already present in `0.6.0`: range-based `Widths<T>` (`BTreeMap`) and UCS2
+  fallback for embedded fonts.
+
+## `hayro_syntax` (`0.10.0`)
+
+- **`src/lib.rs` (`MAX_DECODED_STREAM_LEN`).** Public 256 MiB hard safety
+  ceiling enforced by stream decoders.
+- **`src/filter/ascii_85.rs`, `lzw_flate.rs`, `run_length.rs`.** Cap decoded
+  output at `MAX_DECODED_STREAM_LEN` across `ASCII85Decode` (including `z`
+  4-byte zero runs), `FlateDecode` (both `zlib-rs` `unsafe` and `miniz_oxide`
+  pure-Rust paths), `LZWDecode`, and `RunLengthDecode`.
+- **`src/filter/ccitt.rs`.** Refuse overflowing `/Columns`, bound known `/Rows`
+  and unknown `/Rows 0` decodes by both `MAX_DECODED_STREAM_LEN` and a 2^28
+  pixel ceiling, and cap row-buffer growth in `push_row`.
+- **`src/filter/jpx.rs`.** Step down `target_resolution` when intermediate JPX
+  buffers would exceed `MAX_DECODED_STREAM_LEN`, and tighten `scale()` from
+  `bit_per_component > 32` to `> 16` to avoid shift overflow.
+- **`src/object/stream.rs`.** Reject filter chains longer than 8 filters.
+- **`src/reader.rs` & `src/object/indirect.rs`.** Cap indirect object
+  resolution depth at `MAX_OBJECT_RESOLUTION_DEPTH = 64` to prevent stack
+  overflow from long non-cyclic chains.
+- Already present in `0.10.0`: `skip_blanks_before_eol` (`#3378`) in
+  `object/stream.rs`.
+
+## `hayro_interpret` (`0.10.0`)
+
+- **`src/function/type0.rs`.** Bound the derived `Vec<f32>` sample table by
+  `hayro_syntax::MAX_DECODED_STREAM_LEN` before decoding the stream, and check
+  bit length in `u64`.
+- **`src/interpret/mod.rs` (`LineTo`, `CubicTo`, `CubicStartTo`, `CubicEndTo`).**
+  After a closed subpath (`re`, ISO 32000-2 Table 59), emit `move_to(last_point)`
+  before the next segment so `kurbo::BezPath` starts cleanly at `(x, y)` instead
+  of carrying a bare segment after `ClosePath`. (`RectPath` already sets
+  `last_point` and `sub_path_start` to `(x, y)` in `0.10.0`.)
+- **`src/interpret/mod.rs` (`interpret_annotation`, `appearance_state`).** Skip
+  degenerate or non-finite `/BBox` / `/Rect` before dividing, and pick `/AP /N`
+  state subdictionary entries deterministically.
+- **`src/x_object/image.rs`, `decode/mod.rs`, `decode/mask.rs`, `decode/image.rs`.**
+  Enforce a 2^28 image pixel ceiling in `ImageXObject::new`, add
+  `bounded_packed_grid`, and use checked arithmetic bounded by
+  `MAX_DECODED_STREAM_LEN` in `fix_image_length`, `decode_bilevel_mask_data`,
+  `convert_to_rgb`, and `decode_color_key_mask`.
+- Already present in `0.10.0`: `MAX_FUNCTION_DEPTH` in `function/mod.rs`,
+  `MAX_PROCEDURE_DEPTH` and checked `idiv` in `function/type4.rs`, and
+  `MAX_NESTED_INTERPRETATION_DEPTH` checks in `font/type3.rs` and `pattern.rs`.
+
+## Updating
+
+To move to a newer Hayro release, copy the new crates.io sources over these
+folders, re-apply the `Zinc:` changes, and verify every `pub` signature against
+the unvendored `hayro` crate.
+
+---
+
+# Vendored Vello 0.11 crates
+
+`vello/` (`0.11.0`) and `vello_shaders/` (`0.11.0`) are the crates.io releases
+(Apache-2.0 OR MIT, Linebender) patched with `anomalyco/darkline`'s dynamic GPU
+work-buffer sizing (`render_to_texture_sized`, `bump_usage`,
+`free_pooled_buffers`, `bin_data` underflow guard) and Apple Metal WGSL
+intrinsic rewrites, targeting standard crates.io `wgpu = "30.0.0"` on desktop
+for hardware-accelerated PDF rendering (`zn-ui-reader::gpu_render`) with
+automatic seamless fallback to `vello_cpu`.

@@ -18,12 +18,16 @@ workspace = true
 
 ### BEGIN HAKARI SECTION
 [dependencies]
+bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 crc32fast = { version = "1" }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 indexmap = { version = "2", features = ["serde"] }
 memchr = { version = "2" }
+miniz_oxide = { version = "0.8", features = ["simd"] }
 percent-encoding = { version = "2" }
 serde = { version = "1", features = ["derive"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
+simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
 stable_deref_trait = { version = "1", default-features = false, features = ["alloc"] }
 yoke = { version = "0.8", features = ["derive"] }
@@ -38,11 +42,13 @@ syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-trai
 
 [target.aarch64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
+libc = { version = "0.2" }
 once_cell = { version = "1", default-features = false, features = ["std"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 fastrand = { version = "2" }
+libc = { version = "0.2" }
 once_cell = { version = "1", default-features = false, features = ["std"] }
 
 [target.wasm32-unknown-unknown.dependencies]

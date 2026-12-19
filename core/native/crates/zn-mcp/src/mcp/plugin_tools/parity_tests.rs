@@ -120,7 +120,7 @@ fn opts_for(f: &Fake) -> McpOptions<'_> {
     }
 }
 
-const BUILTIN_COUNT: usize = 21;
+const BUILTIN_COUNT: usize = crate::mcp::tools::BUILTIN_TOOL_NAMES.len();
 
 // ---------------------------------------------------------------- tools/list
 

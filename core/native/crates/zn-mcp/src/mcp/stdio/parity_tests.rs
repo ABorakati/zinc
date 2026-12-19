@@ -72,7 +72,10 @@ fn a_library_file_is_opened_directly_and_serves_tool_list_and_search_over_the_li
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0]["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(
+        lines[0]["result"]["tools"].as_array().unwrap().len(),
+        crate::mcp::tools::BUILTIN_TOOL_NAMES.len()
+    );
     let body: Value =
         serde_json::from_str(lines[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(body["total"], 1);

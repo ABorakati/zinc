@@ -3003,6 +3003,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "futures-intrusive"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
+dependencies = [
+ "futures-core",
+ "lock_api",
+ "parking_lot 0.12.5",
+]
+
+[[package]]
 name = "futures-io"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3811,6 +3822,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b17e70c989c36bad147b27a58d148c0741c51448aa5653436547323e524d0ab"
 dependencies = [
  "euclid",
+ "svg_fmt",
 ]
 
 [[package]]
@@ -3975,8 +3987,6 @@ checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
 [[package]]
 name = "hayro-cmap"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06be914cba56425c59b792fcfbb8af6ffa1e9c75c8bdb0fbca56037459c182e3"
 dependencies = [
  "brotli",
  "hayro-postscript",
@@ -3985,8 +3995,6 @@ dependencies = [
 [[package]]
 name = "hayro-font"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7280853684e279fa21a972f6d7da39df7a4833a055c27fa5af95412b721a6c08"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -4001,8 +4009,6 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfbe7770c59913e595be4ac3b3b05b1330d3dd9a36506f79aa38f6d42bf87d5b"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -4019,8 +4025,6 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
@@ -4029,8 +4033,6 @@ dependencies = [
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
 dependencies = [
  "fearless_simd",
 ]
@@ -4044,8 +4046,6 @@ checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
 [[package]]
 name = "hayro-syntax"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
@@ -5929,6 +5929,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-vision"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfc194758a2d5d7540b1ad283bfb9ca318ec608991892326e95b428230b2689b"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-web-kit"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7222,6 +7234,102 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rten"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68a8eceaf794b6a9cc37c59ea921031a51f527edce05293f72e795641556ca2c"
+dependencies = [
+ "num_cpus",
+ "rayon",
+ "rten-base",
+ "rten-gemm",
+ "rten-onnx",
+ "rten-parallel",
+ "rten-shape-inference",
+ "rten-simd",
+ "rten-tensor",
+ "rten-vecmath",
+ "rustc-hash 2.1.3",
+ "smallvec",
+ "typeid",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "rten-base"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "718b3ecab8cc677a15a978e7a232a35c48a108f09c1c02214c6980a5f2b3e851"
+
+[[package]]
+name = "rten-gemm"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a5644634733c7e2568e3796085e69da9774fc461c0d6c06535bc5c10341dfb0"
+dependencies = [
+ "rayon",
+ "rten-base",
+ "rten-parallel",
+ "rten-simd",
+ "rten-tensor",
+]
+
+[[package]]
+name = "rten-onnx"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2603fd142215bc58c099f02950cb836d463282a3b51ef9b83ce3d8ba86e0b801"
+
+[[package]]
+name = "rten-parallel"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa535561ed1dc9e878aed0ff50280d588a4f91996873978c9f64532450386e08"
+dependencies = [
+ "rayon",
+ "rten-base",
+]
+
+[[package]]
+name = "rten-shape-inference"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47c5835450abda8a2d5a5c056ea323d8a49ee8cb069a500247ebf6ac467db84a"
+dependencies = [
+ "rten-tensor",
+ "smallvec",
+]
+
+[[package]]
+name = "rten-simd"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f844a9756ca67c6a2a808642caafd781d4ad2c4eb5d4b78e5c300b3cbb29167f"
+
+[[package]]
+name = "rten-tensor"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2fcfdd96084216840a4be918add09f09b6a5c9532dbb8ce4ce70d99c783ab10d"
+dependencies = [
+ "rayon",
+ "rten-base",
+ "rten-parallel",
+ "smallvec",
+ "typeid",
+]
+
+[[package]]
+name = "rten-vecmath"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37594106d3db45458fabb6f62c2b23b8591b2d3dc733cf7b3aded16c1626d802"
+dependencies = [
+ "rten-base",
+ "rten-simd",
 ]
 
 [[package]]
@@ -9247,6 +9355,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "vello"
+version = "0.11.0"
+dependencies = [
+ "bytemuck",
+ "futures-intrusive",
+ "log",
+ "peniko",
+ "png",
+ "skrifa 0.44.0",
+ "static_assertions",
+ "thiserror 2.0.21",
+ "vello_encoding",
+ "vello_shaders",
+ "wgpu",
+ "wgpu-profiler",
+]
+
+[[package]]
 name = "vello_common"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9276,6 +9402,30 @@ dependencies = [
  "hashbrown 0.17.2",
  "png",
  "vello_common",
+]
+
+[[package]]
+name = "vello_encoding"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1fb9548d2b46b0f79137b5b1d208ecbd76d432f74e7a2ba838615d117f11532"
+dependencies = [
+ "bytemuck",
+ "guillotiere",
+ "peniko",
+ "skrifa 0.44.0",
+ "smallvec",
+]
+
+[[package]]
+name = "vello_shaders"
+version = "0.11.0"
+dependencies = [
+ "bytemuck",
+ "log",
+ "naga",
+ "thiserror 2.0.21",
+ "vello_encoding",
 ]
 
 [[package]]
@@ -10095,6 +10245,17 @@ checksum = "44a62ead68aad7cd40ac9e2cd2b8ec64f32dfbad2765f429b9fb74b8b735869f"
 dependencies = [
  "naga",
  "wgpu-types",
+]
+
+[[package]]
+name = "wgpu-profiler"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a15a635a2a2ec0b9787589f17dbbffaa7960e779bcf0348a67f73c3e7665f9eb"
+dependencies = [
+ "parking_lot 0.12.5",
+ "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]
@@ -11505,19 +11666,24 @@ name = "zn-core-workspace-hack"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "bytemuck",
  "crc32fast",
  "fastrand",
  "futures-channel",
  "futures-sink",
  "futures-util",
+ "hashbrown 0.17.2",
  "indexmap 2.14.2",
+ "libc",
  "memchr",
+ "miniz_oxide 0.8.9",
  "once_cell",
  "percent-encoding",
  "proc-macro2",
  "quote",
  "serde",
  "serde_core",
+ "simd-adler32",
  "smallvec",
  "stable_deref_trait",
  "syn 2.0.119",
@@ -11614,6 +11780,7 @@ dependencies = [
 name = "zn-gpui-workspace-hack"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "ahash 0.8.15",
  "allocator-api2",
  "anyhow",
@@ -11625,6 +11792,7 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "cipher",
+ "color",
  "concurrent-queue",
  "cranelift-bitset",
  "crc32fast",
@@ -11634,6 +11802,7 @@ dependencies = [
  "dispatch2",
  "either",
  "errno",
+ "euclid",
  "event-listener",
  "event-listener-strategy",
  "fastrand",
@@ -11647,6 +11816,7 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
+ "guillotiere",
  "half",
  "hashbrown 0.16.1",
  "hashbrown 0.17.2",
@@ -11659,6 +11829,7 @@ dependencies = [
  "icu_provider",
  "indexmap 2.14.2",
  "inout",
+ "kurbo",
  "libc",
  "linux-raw-sys 0.12.1",
  "lock_api",
@@ -11666,25 +11837,31 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.8.9",
  "moxcms",
+ "naga",
+ "naga-types",
  "num-bigint",
  "num-rational",
  "num-traits",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
  "object 0.40.0",
  "once_cell",
  "parking_lot 0.12.5",
  "parking_lot_core 0.9.12",
+ "peniko",
  "percent-encoding",
  "phf 0.13.1",
  "phf_shared 0.13.1",
  "postcard",
  "proc-macro2",
+ "profiling",
  "pulley-interpreter",
  "quote",
  "rand 0.10.4",
@@ -11692,9 +11869,11 @@ dependencies = [
  "rand 0.9.5",
  "rand_core 0.6.4",
  "raw-window-handle",
+ "read-fonts 0.41.0",
  "regex",
  "regex-automata",
  "regex-syntax",
+ "rustc-hash 1.1.0",
  "rustix 1.1.6",
  "semver 1.0.28",
  "serde",
@@ -11702,6 +11881,7 @@ dependencies = [
  "serde_json",
  "serde_spanned 1.1.3",
  "simd-adler32",
+ "skrifa 0.44.0",
  "slab",
  "slotmap",
  "smallvec",
@@ -11718,10 +11898,17 @@ dependencies = [
  "typenum",
  "url",
  "uuid",
+ "vello_encoding",
+ "wasm-bindgen-futures",
  "wasm-encoder",
  "wasmparser",
  "wasmtime-internal-core",
  "web-sys",
+ "wgpu",
+ "wgpu-core",
+ "wgpu-core-deps-windows-linux-android",
+ "wgpu-hal",
+ "wgpu-types",
  "winapi",
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -11756,11 +11943,17 @@ dependencies = [
 name = "zn-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "hayro",
+ "png",
  "serde",
  "serde_json",
  "zn-base",
  "zn-core-workspace-hack",
  "zn-db",
+ "zn-ocr",
+ "zn-pdf",
+ "zn-pdf-annot",
  "zn-search",
 ]
 
@@ -11770,6 +11963,24 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "zn-base",
+ "zn-core-workspace-hack",
+]
+
+[[package]]
+name = "zn-ocr"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-vision",
+ "rten",
+ "rten-tensor",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
  "zn-base",
  "zn-core-workspace-hack",
 ]
@@ -11806,9 +12017,13 @@ dependencies = [
 name = "zn-pdf-annot"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "flate2",
+ "md-5",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "unicode-normalization",
  "zn-base",
  "zn-core-workspace-hack",
 ]
@@ -11990,7 +12205,10 @@ dependencies = [
 name = "zn-ui-reader"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph_rasterizer",
  "anyhow",
+ "bytemuck",
+ "fearless_simd",
  "gpui-unofficial",
  "hayro",
  "hayro-syntax",
@@ -11998,18 +12216,23 @@ dependencies = [
  "log",
  "memmap2",
  "pic-scale",
+ "rustc-hash 2.1.3",
  "serde",
  "serde_json",
  "smallvec",
  "ureq",
+ "vello",
+ "wgpu",
  "zn-base",
  "zn-cite-runtime",
  "zn-connector",
  "zn-db",
  "zn-gpui-workspace-hack",
  "zn-notes",
+ "zn-ocr",
  "zn-pdf",
  "zn-pdf-annot",
+ "zn-search",
  "zn-services",
  "zn-speech",
  "zn-ui-state",

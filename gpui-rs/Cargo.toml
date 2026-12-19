@@ -85,6 +85,7 @@ zn-notes = { path = "../core/native/crates/zn-notes" }
 zn-richtext = { path = "../core/native/crates/zn-richtext" }
 zn-pdf = { path = "../core/native/crates/zn-pdf" }
 zn-pdf-annot = { path = "../core/native/crates/zn-pdf-annot" }
+zn-ocr = { path = "../core/native/crates/zn-ocr" }
 zn-speech = { path = "../core/native/crates/zn-speech" }
 zn-epub = { path = "../core/native/crates/zn-epub" }
 zn-cite = { path = "../core/native/crates/zn-cite" }
@@ -139,6 +140,34 @@ opt-level = 2
 debug = 0
 
 [profile.dev.package.zn-pdf]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zn-ocr]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.rten]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.rten-tensor]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.vello_cpu]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.vello_common]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.vello]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.vello_encoding]
 opt-level = 2
 debug = 0
 
@@ -261,9 +290,17 @@ lto = "off"
 codegen-units = 16
 strip = "symbols"
 
-# GPUI 1.30.2 with Zinc's patches (see third_party/README.md).
+# GPUI 1.30.2 & Hayro 0.10 with Zinc's patches (see third_party/README.md).
 [patch.crates-io]
 gpui = { package = "gpui-unofficial", path = "third_party/gpui" }
 gpui-windows-gpui-unofficial = { path = "third_party/gpui_windows" }
 gpui-linux-gpui-unofficial = { path = "third_party/gpui_linux" }
+hayro-cmap = { path = "third_party/hayro_cmap" }
+hayro-font = { path = "third_party/hayro_font" }
+hayro-jbig2 = { path = "third_party/hayro_jbig2" }
+hayro-jpeg2000 = { path = "third_party/hayro_jpeg2000" }
+hayro-syntax = { path = "third_party/hayro_syntax" }
+hayro-interpret = { path = "third_party/hayro_interpret" }
+vello = { path = "third_party/vello" }
+vello_shaders = { path = "third_party/vello_shaders" }
 indexmap-allocator-api = { git = "https://github.com/Hans-Halverson/indexmap-allocator-api.git", rev = "36852f985c01fb9f58f2d9e510655ca1dbb1f4d0" }

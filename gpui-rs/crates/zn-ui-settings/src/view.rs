@@ -736,6 +736,7 @@ pub(crate) struct SettingsSnapshot {
     reader_scroll_mode: String,
     reader_spread_mode: String,
     reader_open_reading_view: bool,
+    pdf_gpu_rendering: bool,
 
     auto_attach_pdfs: bool,
     auto_tag: bool,
@@ -822,6 +823,7 @@ impl SettingsSnapshot {
             reader_scroll_mode: s.reader_scroll_mode.clone(),
             reader_spread_mode: s.reader_spread_mode.clone(),
             reader_open_reading_view: s.reader_open_reading_view,
+            pdf_gpu_rendering: s.pdf_gpu_rendering,
             auto_attach_pdfs: s.auto_attach_pdfs,
             auto_tag: s.auto_tag,
             native_note_editor: s.native_note_editor,
@@ -4041,6 +4043,22 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "reader.gpu_rendering" => {
+                let ctrl = toggle_switch(
+                    "settings-reader-gpu-rendering",
+                    snap.pdf_gpu_rendering,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| {
+                        s.pdf_gpu_rendering = !s.pdf_gpu_rendering;
+                        s.save_prefs_now();
+                        cx.notify();
+                    });
+                })
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "reader.scroll_mode" => {
                 let cur = READER_SCROLL_OPTIONS
                     .iter()
@@ -4117,6 +4135,7 @@ impl SettingsView {
                         s.reader_scroll_mode = "vertical".into();
                         s.reader_spread_mode = "none".into();
                         s.reader_open_reading_view = false;
+                        s.pdf_gpu_rendering = true;
                         s.save_prefs_now();
                         s.toast("Reader defaults restored", None, ToastKind::Info, cx);
                     });

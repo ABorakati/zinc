@@ -1069,6 +1069,10 @@ pub struct PersistedPrefs {
     pub reader_spread_mode: String,
     #[serde(default)]
     pub reader_open_reading_view: bool,
+    /// Render PDF vector paths and text on the GPU when available, automatically falling back to
+    /// CPU rendering for unsupported masks or hardware. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub pdf_gpu_rendering: bool,
     /// Import behaviour from Settings > General.
     #[serde(default = "default_true")]
     pub auto_attach_pdfs: bool,
@@ -1198,6 +1202,7 @@ impl Default for PersistedPrefs {
             reader_scroll_mode: default_reader_scroll_mode(),
             reader_spread_mode: default_reader_spread_mode(),
             reader_open_reading_view: false,
+            pdf_gpu_rendering: true,
             auto_attach_pdfs: true,
             auto_tag: true,
             prefer_site_translators: false,

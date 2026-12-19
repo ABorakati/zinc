@@ -1,0 +1,67 @@
+[package]
+name = "zn-ocr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust and native-OS scanned PDF OCR, image preprocessing, and glyphless Type 3 searchable text layer builder for Zinc."
+publish = false
+
+[dependencies]
+zn-base = { path = "../zn-base" }
+serde.workspace = true
+serde_json.workspace = true
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28"
+zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSString",
+    "NSError",
+    "NSDictionary",
+    "NSValue",
+    "NSRange",
+    "NSAutoreleasePool",
+    "NSObject",
+    "NSGeometry",
+    "NSEnumerator",
+    "NSProcessInfo",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFData",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGImage",
+    "CGColorSpace",
+    "CGDataProvider",
+    "CGGeometry",
+] }
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "std",
+    "VNRequest",
+    "VNRecognizeTextRequest",
+    "VNObservation",
+    "VNRequestHandler",
+    "VNTypes",
+    "objc2-core-graphics",
+    "objc2-core-foundation",
+] }
+
+[lints]
+workspace = true

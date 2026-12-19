@@ -1516,6 +1516,10 @@ pub struct ReaderView {
     stale_page_cache: HashMap<usize, Arc<RenderImage>>,
     pending_pages: HashSet<RenderKey>,
     pending_gpu_drops: Vec<Arc<RenderImage>>,
+    tile_cache: Arc<crate::tile_cache::TileCache>,
+    tile_doc_id: u64,
+    tile_poll_active: bool,
+    last_pdf_gpu_rendering: bool,
     cache_generation: u64,
     last_canvas_scale_x100: Option<u32>,
     last_canvas_appearance: PageAppearance,
@@ -1771,13 +1775,21 @@ impl ReaderView {
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.on_release(|view, cx| hot_call(|| {
+    cx.on_release(|view, cx| hot_call(|| {
+            if view.tile_doc_id != 0 {
+                crate::pdf_engine::unregister_tile_doc(view.tile_doc_id);
+                view.tile_cache.invalidate_doc(view.tile_doc_id);
+                view.tile_doc_id = 0;
+            }
             view.persist_session();
             flush_reader_sessions_now();
             view.annotation_store
                 .flush(&view.state, &view.attachment_key, cx);
         }))
         .detach();
+
+        let initial_gpu_pref = state.read(cx).pdf_gpu_rendering;
+        crate::gpu_render::set_pdf_gpu_enabled(initial_gpu_pref);
 
         let saved_session = load_reader_session(&attachment_key);
         let saved_read_aloud_at = saved_session
@@ -2046,6 +2058,13 @@ impl ReaderView {
         );
 
         let sub_state = cx.observe(&state, |this, st, cx| hot_call(|| {
+            let gpu_pref = st.read(cx).pdf_gpu_rendering;
+            if gpu_pref != this.last_pdf_gpu_rendering {
+                this.last_pdf_gpu_rendering = gpu_pref;
+                crate::gpu_render::set_pdf_gpu_enabled(gpu_pref);
+                this.tile_cache.clear();
+                this.clear_all_caches_for_document_reload();
+            }
             let has_refs = !this.doc_analysis.references.is_empty()
                 || !this.doc_analysis.cited_by.is_empty();
             if has_refs {
@@ -2064,6 +2083,19 @@ impl ReaderView {
             this.apply_pending_sidebar_tab(cx);
             cx.notify();
         }));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let tile_cache = crate::tile_cache::TileCache::new(
+            crate::pdf_engine::global_pdf_tile_backend(),
+            crate::tile_cache::DEFAULT_DESKTOP_TILE_BUDGET,
+            2,
+        );
+        #[cfg(target_arch = "wasm32")]
+        let tile_cache = crate::tile_cache::TileCache::new(
+            crate::pdf_engine::global_pdf_tile_backend(),
+            crate::tile_cache::DEFAULT_WASM_TILE_BUDGET,
+            0,
+        );
 
         let mut view = Self {
             attachment_key,
@@ -2162,6 +2194,10 @@ impl ReaderView {
             stale_page_cache: HashMap::new(),
             pending_pages: HashSet::new(),
             pending_gpu_drops: Vec::new(),
+            tile_cache,
+            tile_doc_id: 0,
+            tile_poll_active: false,
+            last_pdf_gpu_rendering: initial_gpu_pref,
             cache_generation: 0,
             last_canvas_scale_x100: None,
             last_canvas_appearance: appearance,
@@ -2450,6 +2486,7 @@ impl ReaderView {
                     let doc_ptr = Arc::as_ptr(&doc) as usize;
                     view.doc = Some(Arc::clone(&doc));
                     view.doc_generation = view.doc_generation.wrapping_add(1);
+                    view.refresh_tile_doc_registration();
                     view.find_ui.index = find_results::FindIndex::default();
                     view.ensure_reading_figures();
                     view.reading_cache.borrow_mut().install_prebuilt_model(
@@ -2825,6 +2862,9 @@ impl ReaderView {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn clear_all_caches_for_document_reload(&mut self) {
         self.clear_page_bitmaps_for_visual_change();
+        if self.tile_doc_id != 0 {
+            self.tile_cache.invalidate_doc(self.tile_doc_id);
+        }
         self.desired_render_pages.clear();
         let thumbs: Vec<Arc<RenderImage>> = self.thumb_cache.drain().map(|(_, v)| v).collect();
         for img in thumbs {
@@ -4322,6 +4362,7 @@ impl ReaderView {
                             view.current_page = view.current_page.min(view.page_order.len().saturating_sub(1));
                             view.doc = Some(doc);
                             view.doc_generation = view.doc_generation.wrapping_add(1);
+                            view.refresh_tile_doc_registration();
                             view.clear_all_caches_for_document_reload();
                             if !view.find_query.trim().is_empty() {
                                 let q = view.find_query.clone();
@@ -6865,6 +6906,58 @@ impl ReaderView {
         );
     }
 
+    fn refresh_tile_doc_registration(&mut self) {
+        if self.tile_doc_id != 0 {
+            crate::pdf_engine::unregister_tile_doc(self.tile_doc_id);
+            self.tile_cache.invalidate_doc(self.tile_doc_id);
+            self.tile_doc_id = 0;
+        }
+        if let Some(doc) = self.doc.as_ref()
+            && !doc.bytes.is_empty()
+        {
+            self.tile_doc_id =
+                crate::pdf_engine::register_tile_doc(Arc::clone(&doc.bytes), doc.password());
+        }
+    }
+
+    fn ensure_tile_progress_pump(&mut self, cx: &mut Context<Self>) {
+        if self.tile_poll_active {
+            return;
+        }
+        self.tile_poll_active = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        #[cfg(target_arch = "wasm32")]
+                        let stepped = view.tile_cache.step_one_tile();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let stepped = false;
+                        let st = view.tile_cache.stats();
+                        let active = st.in_flight > 0 || st.queued > 0;
+                        if stepped || active {
+                            cx.notify();
+                        }
+                        if !active && !stepped {
+                            view.tile_poll_active = false;
+                            cx.notify();
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn cached_page(&self, raw_page: usize, render_scale: f32) -> Option<Arc<RenderImage>> {
         let rot = self.effective_page_rotation(raw_page);
         let exact = RenderKey {
@@ -8654,6 +8747,10 @@ impl ReaderView {
         let active_pop_key = self.popover_key.clone();
         let selected_ann_id = self.selected_annotation_id.clone();
         let read_aloud_marks = self.read_aloud_marks(cx).unwrap_or_default();
+        let win_scale_factor = window.scale_factor();
+        let scroll_x = (-f32::from(self.canvas_scroll.offset().x)).max(0.0);
+        let mut desired_tiles: Vec<crate::tile_cache::TileKey> = Vec::new();
+        let mut any_tile_missing = false;
 
         for (row_idx, row) in rows.iter().enumerate() {
             let mut row_div = div()
@@ -8749,6 +8846,93 @@ impl ReaderView {
                                     .child(format!("Rendering page {}…", disp_idx + 1)),
                             ),
                     );
+                }
+
+                // Sharp 512x512 viewport tile overlay at high zoom (bypasses the 16 Mpx whole-page
+                // bitmap cap up to 65535x65535 device px via DisplayList + GPU vello / CPU fallback).
+                if self.tile_doc_id != 0
+                    && crate::pdf_virtualize_tiles::should_use_tiled_rendering(pw, ph, render_scale)
+                {
+                    let row_top = row_tops.get(row_idx).copied().unwrap_or(0.0);
+                    let (vis_x, vis_y, vis_w, vis_h) = if horizontal {
+                        let vx0 = (scroll_main - row_top).clamp(0.0, disp_w);
+                        let vx1 = (scroll_main + viewport_main - row_top).clamp(vx0, disp_w);
+                        let vy0 = (scroll_y - CANVAS_PAD_Y).max(0.0).clamp(0.0, disp_h);
+                        let vy1 = (vy0 + viewport_h).clamp(vy0, disp_h);
+                        (vx0, vy0, (vx1 - vx0).max(1.0), (vy1 - vy0).max(1.0))
+                    } else {
+                        let vy0 = (scroll_main - row_top).clamp(0.0, disp_h);
+                        let vy1 = (scroll_main + viewport_main - row_top).clamp(vy0, disp_h);
+                        let page_left_pad = ((viewport_w - disp_w) * 0.5).max(CANVAS_PAD_X);
+                        let vx0 = (scroll_x - page_left_pad).clamp(0.0, disp_w);
+                        let vx1 = (vx0 + viewport_w).clamp(vx0, disp_w);
+                        (vx0, vy0, (vx1 - vx0).max(1.0), (vy1 - vy0).max(1.0))
+                    };
+                    let (grid, tile_specs) =
+                        crate::pdf_virtualize_tiles::compute_visible_page_tiles(
+                            pw,
+                            ph,
+                            eff_zoom * CSS_PER_PT,
+                            win_scale_factor,
+                            [vis_x, vis_y, vis_w, vis_h],
+                            1,
+                        );
+                    let app_tag = self.appearance.to_tile_tag();
+                    let mut tile_layer = div().absolute().inset_0().overflow_hidden();
+                    let mut has_exact_tile = false;
+                    for spec in tile_specs {
+                        let tkey = crate::tile_cache::TileKey {
+                            doc_id: self.tile_doc_id,
+                            page_index: page_idx as u32,
+                            scale_q: grid.scale_q,
+                            rotation: rot,
+                            appearance: app_tag,
+                            kind: crate::tile_cache::TileKind::Tile {
+                                col: spec.col,
+                                row: spec.row,
+                            },
+                        };
+                        match self.tile_cache.lookup(tkey) {
+                            crate::tile_cache::TileLookup::Exact(cached) if !cached.provisional => {
+                                if spec.primary {
+                                    has_exact_tile = true;
+                                    match &cached.paint {
+                                        crate::tile_cache::CachedTilePaint::Solid {
+                                            color, ..
+                                        } => {
+                                            tile_layer = tile_layer.child(
+                                                div()
+                                                    .absolute()
+                                                    .left(px(spec.x_pt))
+                                                    .top(px(spec.y_pt))
+                                                    .w(px(spec.w_pt))
+                                                    .h(px(spec.h_pt))
+                                                    .bg(*color),
+                                            );
+                                        }
+                                        crate::tile_cache::CachedTilePaint::Image(timg) => {
+                                            tile_layer = tile_layer.child(
+                                                img(Arc::clone(timg))
+                                                    .absolute()
+                                                    .left(px(spec.x_pt))
+                                                    .top(px(spec.y_pt))
+                                                    .w(px(spec.w_pt))
+                                                    .h(px(spec.h_pt))
+                                                    .object_fit(ObjectFit::Fill),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {
+                                any_tile_missing = true;
+                                desired_tiles.push(tkey);
+                            }
+                        }
+                    }
+                    if has_exact_tile {
+                        sheet = sheet.child(tile_layer);
+                    }
                 }
 
                 // Invisible full-page tracker to capture exact window bounds for mouse selection
@@ -9418,6 +9602,13 @@ impl ReaderView {
             }
 
             canvas = canvas.child(row_div);
+        }
+
+        if !desired_tiles.is_empty() || self.tile_cache.stats().queued > 0 {
+            self.tile_cache.set_desired(desired_tiles);
+            if any_tile_missing {
+                self.ensure_tile_progress_pump(cx);
+            }
         }
 
         // Subtle demo status footer when showing the built-in synthetic PDF

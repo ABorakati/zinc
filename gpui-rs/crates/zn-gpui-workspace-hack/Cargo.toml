@@ -18,30 +18,46 @@ workspace = true
 arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 base64 = { version = "0.23" }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics"] }
+color = { version = "0.3", default-features = false, features = ["bytemuck", "std"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 either = { version = "1", default-features = false, features = ["use_std"] }
+euclid = { version = "0.22", features = ["libm"] }
 flate2 = { version = "1", features = ["zlib-rs"] }
 form_urlencoded = { version = "1" }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher"] }
+futures-core = { version = "0.3", default-features = false, features = ["std"] }
+guillotiere = { version = "0.7", default-features = false, features = ["std"] }
+half = { version = "2", features = ["num-traits"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 http = { version = "1" }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
 icu_locale = { version = "2" }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data", "utf16_iter", "utf8_iter"] }
 indexmap = { version = "2", features = ["serde"] }
+kurbo = { version = "0.13" }
 log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
-miniz_oxide = { version = "0.8", features = ["simd"] }
 moxcms = { version = "0.8", features = ["in_place"] }
+naga = { version = "30", default-features = false, features = ["msl-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
 num-traits = { version = "0.2", features = ["libm"] }
 once_cell = { version = "1" }
+peniko = { version = "0.6", features = ["bytemuck"] }
 percent-encoding = { version = "2" }
+profiling = { version = "1" }
+raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
+read-fonts = { version = "0.41", default-features = false, features = ["experimental_font_api", "std"] }
+rustc-hash = { version = "1" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 simd-adler32 = { version = "0.3" }
+skrifa = { version = "0.44", default-features = false, features = ["autohint_shaping", "std"] }
+smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
+thiserror = { version = "2" }
 tinystr = { version = "0.8", features = ["zerovec"] }
 url = { version = "2", features = ["serde"] }
+vello_encoding = { version = "0.11", default-features = false, features = ["bump_estimate"] }
 yoke = { version = "0.8", features = ["derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1", features = ["derive"] }
@@ -50,19 +66,33 @@ zn-pdf = { path = "../../../core/native/crates/zn-pdf" }
 zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
+arrayvec = { version = "0.7", default-features = false, features = ["std"] }
+half = { version = "2", features = ["num-traits"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
+indexmap = { version = "2", features = ["serde"] }
+log = { version = "0.4", default-features = false, features = ["serde", "std"] }
+naga = { version = "30", default-features = false, features = ["msl-out", "wgsl-in"] }
+naga-types = { version = "30", default-features = false, features = ["std"] }
+num-traits = { version = "0.2", features = ["libm"] }
+once_cell = { version = "1" }
 percent-encoding = { version = "2" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
+rustc-hash = { version = "1" }
 serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+thiserror = { version = "2" }
+zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
+allocator-api2 = { version = "0.2" }
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
 async-channel = { version = "2" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 byteorder = { version = "1" }
+cipher = { version = "0.4", default-features = false, features = ["zeroize"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
@@ -76,12 +106,14 @@ getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-f
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
-hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
+hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 httparse = { version = "1" }
 icu_normalizer = { version = "2" }
 icu_properties = { version = "2", features = ["alloc"] }
 icu_provider = { version = "2", default-features = false, features = ["baked", "export"] }
 libc = { version = "0.2" }
+miniz_oxide = { version = "0.8", features = ["simd"] }
+naga = { version = "30", features = ["hlsl-out", "spv-out"] }
 num-bigint = { version = "0.4" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
@@ -91,23 +123,25 @@ rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
-raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 semver = { version = "1", features = ["serde"] }
 slab = { version = "0.4" }
 slotmap = { version = "1", features = ["serde"] }
-smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
-thiserror = { version = "2" }
+smallvec = { version = "1", default-features = false, features = ["serde"] }
 timezone_provider = { version = "0.2", features = ["tzif", "zoneinfo64"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v4", "v5"] }
 wasm-encoder = { version = "0.261", features = ["wasmparser"] }
 wasmparser = { version = "0.261", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "50", default-features = false, features = ["serde", "std"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "std", "vulkan", "wgsl"] }
+wgpu-core = { version = "30", features = ["dx12", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
+wgpu-core-deps-windows-linux-android = { version = "30", default-features = false, features = ["dx12", "renderdoc", "vulkan"] }
+wgpu-hal = { version = "30", default-features = false, features = ["dx12", "portable-atomic", "renderdoc", "vulkan"] }
 winapi = { version = "0.3", default-features = false, features = ["errhandlingapi", "fileapi", "handleapi", "minwinbase", "minwindef", "ntstatus", "processthreadsapi", "synchapi", "winbase", "winerror", "winnt"] }
-windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "UI_ViewManagement", "Wdk_System_SystemServices", "Wdk_System_Threading", "Win32_Devices_Properties", "Win32_Globalization", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Hlsl", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WindowsProgramming", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "UI_Notifications", "UI_ViewManagement", "Wdk_System_SystemServices", "Wdk_System_Threading", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Globalization", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Hlsl", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WindowsProgramming", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
 windows-core = { version = "0.62" }
 windows-numerics = { version = "0.3" }
 windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
@@ -119,23 +153,24 @@ zerovec = { version = "0.11", default-features = false, features = ["alloc", "da
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
 anyhow = { version = "1" }
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2" }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "serde"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
 icu_locale = { version = "2" }
 icu_normalizer = { version = "2" }
 icu_properties = { version = "2", features = ["alloc"] }
 icu_provider = { version = "2", default-features = false, features = ["baked", "export"] }
-indexmap = { version = "2", features = ["serde"] }
 libc = { version = "0.2" }
-log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 miniz_oxide = { version = "0.8", features = ["simd"] }
+naga = { version = "30", features = ["hlsl-out", "spv-out"] }
+num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
@@ -149,7 +184,6 @@ serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
-thiserror = { version = "2" }
 tinystr = { version = "0.8", features = ["zerovec"] }
 wasm-encoder = { version = "0.261", features = ["wasmparser"] }
 wasmparser = { version = "0.261", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
@@ -158,11 +192,11 @@ winapi = { version = "0.3", default-features = false, features = ["errhandlingap
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
 writeable = { version = "0.6" }
 yoke = { version = "0.8", features = ["derive", "serde"] }
-zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zerotrie = { version = "0.2", features = ["alloc", "databake", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "databake", "derive", "yoke"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 ahash = { version = "0.8", features = ["compile-time-rng"] }
 allocator-api2 = { version = "0.2" }
 anyhow = { version = "1" }
@@ -187,8 +221,7 @@ futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
-half = { version = "2", features = ["num-traits"] }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["inline-more", "serde"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 httparse = { version = "1" }
 icu_normalizer = { version = "2" }
@@ -197,6 +230,8 @@ icu_provider = { version = "2", default-features = false, features = ["baked", "
 inout = { version = "0.1", default-features = false, features = ["block-padding"] }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out"] }
 num-bigint = { version = "0.4" }
 num-rational = { version = "0.4", features = ["num-bigint-std"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
@@ -210,7 +245,6 @@ rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
-raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -218,10 +252,9 @@ rustix = { version = "1", features = ["event", "mm", "net", "param", "pipe", "pr
 semver = { version = "1", features = ["serde"] }
 slab = { version = "0.4" }
 slotmap = { version = "1", features = ["serde"] }
-smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union", "write"] }
+smallvec = { version = "1", default-features = false, features = ["serde", "write"] }
 subtle = { version = "2" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-thiserror = { version = "2" }
 timezone_provider = { version = "0.2", features = ["tzif", "zoneinfo64"] }
 tracing = { version = "0.1", features = ["log"] }
 ttf-parser = { version = "0.25", features = ["no-std-float"] }
@@ -230,6 +263,11 @@ uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v
 wasm-encoder = { version = "0.261", features = ["wasmparser"] }
 wasmparser = { version = "0.261", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "50", default-features = false, features = ["serde", "std"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "gles", "metal", "std", "vulkan", "webgpu", "wgsl"] }
+wgpu-core = { version = "30", features = ["dx12", "gles", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
+wgpu-core-deps-windows-linux-android = { version = "30", default-features = false, features = ["dx12", "gles", "renderdoc", "vulkan"] }
+wgpu-hal = { version = "30", default-features = false, features = ["dx12", "gles", "portable-atomic", "renderdoc", "vulkan"] }
+wgpu-types = { version = "30", default-features = false, features = ["std", "web"] }
 writeable = { version = "0.6" }
 yoke = { version = "0.8", default-features = false, features = ["serde"] }
 zerotrie = { version = "0.2", features = ["alloc", "databake", "yoke", "zerofrom"] }
@@ -238,6 +276,7 @@ zvariant = { version = "5", features = ["enumflags2", "gvariant", "serde_bytes"]
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 anyhow = { version = "1" }
+arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
@@ -245,17 +284,17 @@ either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2" }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "serde"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
 icu_locale = { version = "2" }
 icu_normalizer = { version = "2" }
 icu_properties = { version = "2", features = ["alloc"] }
 icu_provider = { version = "2", default-features = false, features = ["baked", "export"] }
-indexmap = { version = "2", features = ["serde"] }
 libc = { version = "0.2" }
-log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 miniz_oxide = { version = "0.8", features = ["simd"] }
+naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out"] }
+num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
@@ -271,7 +310,6 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_spanned = { version = "1", default-features = false, features = ["serde", "std"] }
 simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union", "write"] }
-thiserror = { version = "2" }
 tinystr = { version = "0.8", features = ["zerovec"] }
 toml = { version = "1" }
 toml_datetime = { version = "1", features = ["serde"] }
@@ -280,7 +318,6 @@ wasmparser = { version = "0.261", default-features = false, features = ["compone
 wasmtime-internal-core = { version = "50", default-features = false, features = ["serde", "std"] }
 writeable = { version = "0.6" }
 yoke = { version = "0.8", features = ["derive", "serde"] }
-zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zerotrie = { version = "0.2", features = ["alloc", "databake", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "databake", "derive", "yoke"] }
 zvariant = { version = "5", features = ["enumflags2", "gvariant", "serde_bytes"] }
@@ -289,8 +326,10 @@ zvariant = { version = "5", features = ["enumflags2", "gvariant", "serde_bytes"]
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
 async-channel = { version = "2" }
+bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
 byteorder = { version = "1" }
+cipher = { version = "0.4", default-features = false, features = ["zeroize"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
@@ -312,14 +351,18 @@ icu_normalizer = { version = "2" }
 icu_properties = { version = "2", features = ["alloc"] }
 icu_provider = { version = "2", default-features = false, features = ["baked", "export"] }
 libc = { version = "0.2", features = ["extra_traits"] }
+miniz_oxide = { version = "0.8", features = ["simd"] }
+naga = { version = "30" }
 num-bigint = { version = "0.4" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 objc2 = { version = "0.6", features = ["disable-encoding-assertions", "exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAppearance", "NSApplication", "NSAttributedString", "NSButton", "NSCell", "NSColor", "NSControl", "NSCursor", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSPopover", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScroller", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextFinder", "NSTextView", "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSUserInterfaceValidation", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers", "std"] }
 objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGColor", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGGeometry", "CGImage", "CGPath", "objc2", "std"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["CVBuffer", "CVHostTime", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVReturn", "objc2", "objc2-metal"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSBundle", "NSCalendar", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSStream", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
-objc2-metal = { version = "0.3", default-features = false, features = ["MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResidencySet", "MTLTexture", "MTLTypes", "block2", "dispatch2", "std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSBundle", "NSCalendar", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSIndexPath", "NSIndexSet", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSStream", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCaptureManager", "MTLCaptureScope", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLPipeline", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResidencySet", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor", "block2", "dispatch2", "std"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMetalDisplayLink", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["UTCoreTypes", "UTType", "std"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
@@ -329,7 +372,6 @@ rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
-raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -337,14 +379,16 @@ rustix = { version = "1", features = ["event", "fs", "mm", "net", "param", "pipe
 semver = { version = "1", features = ["serde"] }
 slab = { version = "0.4" }
 slotmap = { version = "1", features = ["serde"] }
-smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
-thiserror = { version = "2" }
+smallvec = { version = "1", default-features = false, features = ["serde"] }
 timezone_provider = { version = "0.2", features = ["tzif", "zoneinfo64"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v4"] }
 wasm-encoder = { version = "0.261", features = ["wasmparser"] }
 wasmparser = { version = "0.261", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "50", default-features = false, features = ["serde", "std"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "std", "vulkan", "wgsl"] }
+wgpu-core = { version = "30", features = ["dx12", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
+wgpu-hal = { version = "30", default-features = false, features = ["metal", "portable-atomic"] }
 writeable = { version = "0.6" }
 yoke = { version = "0.8", default-features = false, features = ["serde"] }
 zerotrie = { version = "0.2", features = ["alloc", "databake", "yoke", "zerofrom"] }
@@ -352,6 +396,8 @@ zerovec = { version = "0.11", default-features = false, features = ["alloc", "da
 
 [target.aarch64-apple-darwin.build-dependencies]
 anyhow = { version = "1" }
+arrayvec = { version = "0.7" }
+bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
@@ -360,21 +406,20 @@ either = { version = "1", features = ["use_std"] }
 errno = { version = "0.3" }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "serde"] }
+hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
 icu_locale = { version = "2" }
 icu_normalizer = { version = "2" }
 icu_properties = { version = "2", features = ["alloc"] }
 icu_provider = { version = "2", default-features = false, features = ["baked", "export"] }
-indexmap = { version = "2", features = ["serde"] }
 libc = { version = "0.2", features = ["extra_traits"] }
-log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 miniz_oxide = { version = "0.8", features = ["simd"] }
+naga = { version = "30" }
+num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 objc2 = { version = "0.6", features = ["disable-encoding-assertions", "exception"] }
 objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSBundle", "NSCalendar", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSStream", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
-once_cell = { version = "1" }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSBundle", "NSCalendar", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSIndexPath", "NSIndexSet", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSStream", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
@@ -389,29 +434,29 @@ serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
-thiserror = { version = "2" }
 tinystr = { version = "0.8", features = ["zerovec"] }
 wasm-encoder = { version = "0.261", features = ["wasmparser"] }
 wasmparser = { version = "0.261", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "50", default-features = false, features = ["serde", "std"] }
 writeable = { version = "0.6" }
 yoke = { version = "0.8", features = ["derive", "serde"] }
-zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zerotrie = { version = "0.2", features = ["alloc", "databake", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "databake", "derive", "yoke"] }
 
 [target.wasm32-unknown-unknown.dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["async-await-macro", "channel", "io", "sink"] }
-half = { version = "2", features = ["num-traits"] }
-hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["inline-more"] }
 lock_api = { version = "0.4", features = ["nightly"] }
+naga = { version = "30", features = ["glsl-out"] }
 parking_lot = { version = "0.12", features = ["nightly"] }
 parking_lot_core = { version = "0.9", default-features = false, features = ["nightly"] }
-raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
 ttf-parser = { version = "0.25", features = ["no-std-float"] }
+wasm-bindgen-futures = { version = "0.4" }
 web-sys = { version = "0.3", features = ["AngleInstancedArrays", "Clipboard", "ClipboardEvent", "ClipboardItem", "CompositionEvent", "CssStyleDeclaration", "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DomRect", "DragEvent", "ExtBlendMinmax", "ExtColorBufferFloat", "ExtColorBufferHalfFloat", "ExtDisjointTimerQuery", "ExtFragDepth", "ExtSRgb", "ExtShaderTextureLod", "ExtTextureFilterAnisotropic", "File", "FocusOptions", "Headers", "HtmlCanvasElement", "HtmlImageElement", "HtmlTextAreaElement", "HtmlVideoElement", "IdleDeadline", "IdleRequestOptions", "ImageBitmap", "ImageData", "InputEvent", "KeyboardEvent", "Location", "MediaQueryList", "Navigator", "NodeList", "OesElementIndexUint", "OesStandardDerivatives", "OesTextureFloat", "OesTextureFloatLinear", "OesTextureHalfFloat", "OesTextureHalfFloatLinear", "OesVertexArrayObject", "OffscreenCanvas", "OffscreenCanvasRenderingContext2d", "OvrMultiview2", "Performance", "PerformanceTiming", "PointerEvent", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamReadResult", "Request", "RequestCredentials", "RequestInit", "RequestRedirect", "ResizeObserver", "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverOptions", "ResizeObserverSize", "Response", "Screen", "Storage", "TextMetrics", "VideoFrame", "VisualViewport", "WebGl2RenderingContext", "WebGlActiveInfo", "WebGlBuffer", "WebGlFramebuffer", "WebGlProgram", "WebGlQuery", "WebGlRenderbuffer", "WebGlRenderingContext", "WebGlSampler", "WebGlShader", "WebGlShaderPrecisionFormat", "WebGlSync", "WebGlTexture", "WebGlTransformFeedback", "WebGlUniformLocation", "WebGlVertexArrayObject", "WebglColorBufferFloat", "WebglCompressedTextureAstc", "WebglCompressedTextureEtc", "WebglCompressedTextureEtc1", "WebglCompressedTexturePvrtc", "WebglCompressedTextureS3tc", "WebglCompressedTextureS3tcSrgb", "WebglDebugRendererInfo", "WebglDebugShaders", "WebglDepthTexture", "WebglDrawBuffers", "WebglLoseContext", "WheelEvent", "Window", "WorkerGlobalScope", "WorkerNavigator", "console"] }
+wgpu = { version = "30", features = ["webgl"] }
+wgpu-types = { version = "30", default-features = false, features = ["std", "web"] }
 
 [target.wasm32-unknown-unknown.build-dependencies]
 memchr = { version = "2" }
+naga = { version = "30", features = ["glsl-out"] }
 
 ### END HAKARI SECTION

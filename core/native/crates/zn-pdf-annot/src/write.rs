@@ -1,25 +1,41 @@
-//! Fast pure-Rust PDF Incremental Update writer for annotations.
+//! Pure-Rust PDF Incremental Update writer for annotations.
 //!
-//! Appends ONLY the new/updated `/Annot` indirect objects, updated page
-//! dictionaries (with updated `/Annots` arrays), and an incremental `xref`
-//! section (classic `xref` table + `trailer`, OR PDF 1.5+ `/XRef` stream
-//! matching the original PDF's format) with `/Prev` pointing to the original
-//! `startxref`. Preserves 100% of original PDF bytes, fonts, images, and
-//! structure.
+//! Appends ONLY new/updated `/Annot` indirect objects, optional `/AP << /N ... >>`
+//! Form XObject appearance streams, updated page dictionaries (with updated
+//! `/Annots` arrays supporting explicit `deleted_ids` removal), and an
+//! incremental `xref` section (classic `xref` table + `trailer`, OR PDF 1.5+
+//! `/XRef` stream matching the original PDF's format) with `/Prev` pointing to
+//! the original `startxref`.
+//!
+//! Preserves `R2–R6` encryption on new/modified objects and ALWAYS forces
+//! byte-preserving incremental append when a digital signature (`/FT /Sig` or
+//! `/DocMDP`) is present.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use zn_base::error::{CoreError, CoreResult};
 
-use crate::PdfAnnotation;
-use crate::read::{PdfDocument, PdfObject, dict_get, dict_set, normalize_rect, round3};
+use crate::appearance::{AppearanceSpec, build_appearance_stream};
+use crate::crypt::StreamKind;
+use crate::read::{PdfDocument, PdfObject, dict_get, dict_set, has_digital_signature, normalize_rect, round3};
+use crate::{PdfAnnotation, WriteAnnotationsOptions};
 
-/// Append annotations onto `pdf_bytes` via a PDF incremental update.
+/// Append annotations onto `pdf_bytes` via a PDF incremental update with `/AP /N` appearances.
 pub(crate) fn write_annotations(
     pdf_bytes: &[u8],
     annotations: &[PdfAnnotation],
 ) -> CoreResult<Vec<u8>> {
-    let mut doc = PdfDocument::parse(pdf_bytes)?;
+    let opts = WriteAnnotationsOptions::default();
+    sync_annotations(pdf_bytes, annotations, &opts)
+}
+
+/// Sync annotations (insert, update, and remove `deleted_ids` from `/Annots`).
+pub(crate) fn sync_annotations(
+    pdf_bytes: &[u8],
+    annotations: &[PdfAnnotation],
+    opts: &WriteAnnotationsOptions,
+) -> CoreResult<Vec<u8>> {
+    let mut doc = PdfDocument::parse_with_password(pdf_bytes, opts.password.as_deref())?;
     let pages = doc.collect_pages()?;
     if pages.is_empty() {
         return Err(CoreError::Unsupported(
@@ -27,7 +43,7 @@ pub(crate) fn write_annotations(
         ));
     }
 
-    if annotations.is_empty() {
+    if annotations.is_empty() && opts.deleted_ids.is_empty() {
         return Ok(pdf_bytes.to_vec());
     }
 
@@ -47,8 +63,18 @@ pub(crate) fn write_annotations(
             .push(ann);
     }
 
+    let deleted_keys: HashSet<String> = opts
+        .deleted_ids
+        .iter()
+        .filter(|id| !id.is_empty())
+        .flat_map(|id| {
+            let stripped = id.strip_prefix("Zotero-").unwrap_or(id.as_str()).to_owned();
+            [id.clone(), stripped]
+        })
+        .collect();
+
     // Copy original PDF bytes verbatim; incremental updates append after %%EOF.
-    let mut out = Vec::with_capacity(pdf_bytes.len() + annotations.len() * 512 + 512);
+    let mut out = Vec::with_capacity(pdf_bytes.len() + annotations.len() * 1024 + 512);
     out.extend_from_slice(pdf_bytes);
     if !matches!(out.last(), Some(b'\n' | b'\r')) {
         out.push(b'\n');
@@ -56,83 +82,146 @@ pub(crate) fn write_annotations(
 
     let mut next_obj_num = doc.max_object_num().saturating_add(1).max(1);
     let mut updated_objs: Vec<(u32, u16, usize)> = Vec::new();
+    let mut any_change = false;
 
-    for (page_idx, page_annots) in by_page {
+    for page_idx in 0..pages.len() {
+        let page_annots = by_page.get(&page_idx);
         let page = &pages[page_idx];
-        if page.obj_num == 0 {
-            return Err(CoreError::Unsupported(format!(
-                "page {page_idx} is not an indirect object"
-            )));
-        }
 
-        // Collect IDs of incoming annotations on this page so re-writing an
-        // existing Zotero annotation replaces it instead of duplicating it.
-        let incoming_ids: Vec<&str> = page_annots
-            .iter()
-            .map(|a| a.id.as_str())
-            .filter(|id| !id.is_empty())
-            .collect();
+        let incoming_ids: HashSet<&str> = page_annots
+            .map(|list| {
+                list.iter()
+                    .map(|a| a.id.strip_prefix("Zotero-").unwrap_or(a.id.as_str()))
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        // Preserve existing page /Annots (e.g. /Link annotations or prior markups).
+        // Check existing page /Annots and filter out replaced/deleted entries.
         let mut annots_array: Vec<PdfObject> = Vec::new();
+        let mut removed_any = false;
+        let had_annots_field = page.dict_get("Annots").is_some();
+
         if let Some(existing_field) = page.dict_get("Annots").cloned() {
             let resolved = doc.deref(&existing_field)?;
             if let Some(existing_items) = resolved.as_array().map(<[_]>::to_vec) {
                 for item in existing_items {
-                    let is_replaced = if !incoming_ids.is_empty() {
+                    let mut should_remove = false;
+                    if !incoming_ids.is_empty() || !deleted_keys.is_empty() {
                         if let Ok(existing_obj) = doc.deref(&item) {
                             if let Some(existing_dict) = existing_obj.as_dict().map(<[_]>::to_vec) {
-                                doc.extract_annotation_id(&existing_dict)
-                                    .is_some_and(|id| incoming_ids.contains(&id.as_str()))
-                            } else {
-                                false
+                                if let Some(id) = doc.extract_annotation_id(&existing_dict) {
+                                    let norm = id.strip_prefix("Zotero-").unwrap_or(&id);
+                                    if incoming_ids.contains(norm)
+                                        || deleted_keys.contains(&id)
+                                        || deleted_keys.contains(norm)
+                                    {
+                                        should_remove = true;
+                                    }
+                                } else if let Some(nm) = dict_get(&existing_dict, "NM")
+                                    .and_then(PdfObject::as_bytes)
+                                    .map(crate::read::decode_pdf_string)
+                                {
+                                    if deleted_keys.contains(&nm) {
+                                        should_remove = true;
+                                    }
+                                }
                             }
-                        } else {
-                            false
                         }
+                    }
+                    if should_remove {
+                        removed_any = true;
                     } else {
-                        false
-                    };
-                    if !is_replaced {
                         annots_array.push(item);
                     }
                 }
             }
         }
 
-        // Serialize each new annotation as a fresh indirect object.
-        for ann in page_annots {
-            let annot_dict = build_annotation_dict(ann, page.obj_num, page.gen_num)?;
-            let obj_num = next_obj_num;
-            next_obj_num = next_obj_num.saturating_add(1);
+        let has_incoming = page_annots.is_some_and(|list| !list.is_empty());
+        if !has_incoming && !removed_any {
+            continue;
+        }
+        if page.obj_num == 0 {
+            return Err(CoreError::Unsupported(format!(
+                "page {page_idx} is not an indirect object"
+            )));
+        }
+        any_change = true;
 
-            let offset = out.len();
-            write_indirect_object(&mut out, obj_num, 0, &PdfObject::Dict(annot_dict));
-            updated_objs.push((obj_num, 0, offset));
-            annots_array.push(PdfObject::Ref(obj_num, 0));
+        // Serialize each incoming annotation (and optional /AP /N Form XObject stream).
+        if let Some(list) = page_annots {
+            for ann in list {
+                let (mut annot_dict, ap_stream) =
+                    build_annotation_dict(ann, page.obj_num, page.gen_num, opts.generate_appearances)?;
+
+                if let Some(mut ap_obj) = ap_stream {
+                    let ap_num = next_obj_num;
+                    next_obj_num = next_obj_num.saturating_add(1);
+                    if let Some(ref sec) = doc.security {
+                        sec.encrypt_object_strings(ap_num, 0, &mut ap_obj);
+                        if let PdfObject::Stream { ref mut dict, ref mut data } = ap_obj {
+                            *data = sec.encrypt_stream(ap_num, 0, data, StreamKind::Normal);
+                            dict_set(dict, "Length".to_owned(), PdfObject::Int(data.len() as i64));
+                        }
+                    }
+                    let ap_offset = out.len();
+                    write_indirect_object(&mut out, ap_num, 0, &ap_obj);
+                    updated_objs.push((ap_num, 0, ap_offset));
+
+                    annot_dict.push((
+                        "AP".to_owned(),
+                        PdfObject::Dict(vec![("N".to_owned(), PdfObject::Ref(ap_num, 0))]),
+                    ));
+                }
+
+                let obj_num = next_obj_num;
+                next_obj_num = next_obj_num.saturating_add(1);
+                let mut annot_obj = PdfObject::Dict(annot_dict);
+                if let Some(ref sec) = doc.security {
+                    sec.encrypt_object_strings(obj_num, 0, &mut annot_obj);
+                }
+
+                let offset = out.len();
+                write_indirect_object(&mut out, obj_num, 0, &annot_obj);
+                updated_objs.push((obj_num, 0, offset));
+                annots_array.push(PdfObject::Ref(obj_num, 0));
+            }
         }
 
         // Write updated page dictionary with the new /Annots array.
         let mut updated_page_dict = page.dict.clone();
-        dict_set(
-            &mut updated_page_dict,
-            "Annots".to_owned(),
-            PdfObject::Array(annots_array),
-        );
+        if annots_array.is_empty() && had_annots_field {
+            dict_set(&mut updated_page_dict, "Annots".to_owned(), PdfObject::Array(Vec::new()));
+        } else {
+            dict_set(
+                &mut updated_page_dict,
+                "Annots".to_owned(),
+                PdfObject::Array(annots_array),
+            );
+        }
+        let mut page_obj = PdfObject::Dict(updated_page_dict);
+        if let Some(ref sec) = doc.security {
+            sec.encrypt_object_strings(page.obj_num, page.gen_num, &mut page_obj);
+        }
         let page_offset = out.len();
-        write_indirect_object(
-            &mut out,
-            page.obj_num,
-            page.gen_num,
-            &PdfObject::Dict(updated_page_dict),
-        );
+        write_indirect_object(&mut out, page.obj_num, page.gen_num, &page_obj);
         updated_objs.push((page.obj_num, page.gen_num, page_offset));
+    }
+
+    if !any_change {
+        return Ok(pdf_bytes.to_vec());
     }
 
     if doc.is_xref_stream {
         append_xref_stream_update(&mut out, &doc, next_obj_num, updated_objs)?;
     } else {
         append_classic_xref_update(&mut out, &doc, next_obj_num, updated_objs)?;
+    }
+
+    // Never compact signed PDFs (ISO 32000-2 incremental signature invariant) or encrypted PDFs.
+    if opts.compact_if_unsigned && doc.security.is_none() && !has_digital_signature(pdf_bytes) {
+        return crate::pages::compact_unsigned_pdf(&out);
     }
 
     Ok(out)
@@ -142,16 +231,25 @@ fn build_annotation_dict(
     ann: &PdfAnnotation,
     page_obj_num: u32,
     page_gen_num: u16,
-) -> CoreResult<Vec<(String, PdfObject)>> {
+    generate_appearance: bool,
+) -> CoreResult<(Vec<(String, PdfObject)>, Option<PdfObject>)> {
     let kind = ann.annotation_type.to_ascii_lowercase();
+    let is_arrow = kind == "arrow";
     let subtype = match kind.as_str() {
         "highlight" => "Highlight",
         "underline" => "Underline",
+        "squiggly" => "Squiggly",
         "strikeout" => "StrikeOut",
         "note" => "Text",
-        "image" | "area" => "Square",
+        "image" | "area" | "square" => "Square",
+        "circle" => "Circle",
         "ink" => "Ink",
         "text" | "freetext" => "FreeText",
+        "line" | "arrow" => "Line",
+        "polygon" => "Polygon",
+        "polyline" => "PolyLine",
+        "stamp" => "Stamp",
+        "caret" => "Caret",
         other => {
             return Err(CoreError::InvalidInput(format!(
                 "unsupported annotation type '{other}'"
@@ -159,56 +257,88 @@ fn build_annotation_dict(
         }
     };
 
-    let mut dict = Vec::with_capacity(16);
+    let mut dict = Vec::with_capacity(18);
     dict.push(("Type".to_owned(), PdfObject::Name("Annot".to_owned())));
     dict.push(("Subtype".to_owned(), PdfObject::Name(subtype.to_owned())));
     dict.push(("P".to_owned(), PdfObject::Ref(page_obj_num, page_gen_num)));
     dict.push(("F".to_owned(), PdfObject::Int(4))); // Print flag
 
     let rgb = parse_hex_color(&ann.color);
+    let ap_color = rgb.unwrap_or_else(|| match subtype {
+        "Highlight" => [1.0, 0.831, 0.0],
+        _ => [0.0, 0.0, 0.0],
+    });
+
+    let mut ap_rects: Vec<[f64; 4]> = Vec::new();
+    let mut ap_paths: Vec<Vec<f64>> = Vec::new();
+    let mut ap_stroke_w = round3(ann.position.width.unwrap_or(2.0).max(0.1));
+    let mut ap_font_size = (ann.position.font_size.unwrap_or(12.0) * 10.0).round() / 10.0;
+    let mut ap_rotation = ann.position.rotation.unwrap_or(0).rem_euclid(360);
+    let bounds: [f64; 4];
 
     match subtype {
-        "Highlight" | "Underline" | "StrikeOut" => {
+        "Highlight" | "Underline" | "Squiggly" | "StrikeOut" => {
             let rects = normalized_rects(&ann.position.rects, subtype)?;
-            let bounds = container_rect(&rects);
+            bounds = container_rect(&rects);
             dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
             dict.push(("QuadPoints".to_owned(), rects_to_quad_points(&rects)));
+            ap_rects = rects;
         }
         "Text" => {
             let rects = normalized_rects(&ann.position.rects, subtype)?;
-            let bounds = container_rect(&rects);
+            bounds = container_rect(&rects);
             dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
             dict.push((
                 "Border".to_owned(),
                 PdfObject::Array(vec![PdfObject::Int(0), PdfObject::Int(0), PdfObject::Int(1)]),
             ));
+            ap_rects = rects;
         }
-        "Square" => {
+        "Square" | "Circle" => {
             let rects = normalized_rects(&ann.position.rects, subtype)?;
-            let bounds = container_rect(&rects);
+            bounds = container_rect(&rects);
             dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
             dict.push((
                 "BS".to_owned(),
-                PdfObject::Dict(vec![("W".to_owned(), PdfObject::Int(2))]),
+                PdfObject::Dict(vec![("W".to_owned(), PdfObject::Real(ap_stroke_w))]),
             ));
+            ap_rects = rects;
+        }
+        "Stamp" => {
+            let rects = normalized_rects(&ann.position.rects, subtype)?;
+            bounds = container_rect(&rects);
+            dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
+            let stamp_name = if ann.comment.trim().is_empty() {
+                "Approved"
+            } else {
+                ann.comment.trim()
+            };
+            dict.push(("Name".to_owned(), PdfObject::Name(stamp_name.to_owned())));
+            ap_rects = rects;
+        }
+        "Caret" => {
+            let rects = normalized_rects(&ann.position.rects, subtype)?;
+            bounds = container_rect(&rects);
+            dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
+            ap_rects = rects;
         }
         "FreeText" => {
             let rects = normalized_rects(&ann.position.rects, subtype)?;
-            let bounds = container_rect(&rects);
-            let rotation = ann.position.rotation.unwrap_or(0).rem_euclid(360);
-            let font_size = (ann.position.font_size.unwrap_or(12.0) * 10.0).round() / 10.0;
+            bounds = container_rect(&rects);
+            ap_rotation = ann.position.rotation.unwrap_or(0).rem_euclid(360);
+            ap_font_size = (ann.position.font_size.unwrap_or(12.0) * 10.0).round() / 10.0;
             let [r, g, b] = rgb.unwrap_or([0.0, 0.0, 0.0]);
             let da = format!(
                 "/Helvetica {} Tf {} {} {} rg",
-                format_real(font_size),
+                format_real(ap_font_size),
                 format_real(r),
                 format_real(g),
                 format_real(b),
             );
             dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
             dict.push(("Zotero:Rect".to_owned(), rect_to_pdf_array(bounds)));
-            dict.push(("Zotero:Rotation".to_owned(), PdfObject::Int(rotation as i64)));
-            dict.push(("Zotero:FontSize".to_owned(), PdfObject::Real(font_size)));
+            dict.push(("Zotero:Rotation".to_owned(), PdfObject::Int(ap_rotation as i64)));
+            dict.push(("Zotero:FontSize".to_owned(), PdfObject::Real(ap_font_size)));
             if let Some(color) = rgb {
                 dict.push(("Zotero:Color".to_owned(), rgb_to_pdf_array(color)));
             }
@@ -217,6 +347,93 @@ fn build_annotation_dict(
                 "Border".to_owned(),
                 PdfObject::Array(vec![PdfObject::Int(0), PdfObject::Int(0), PdfObject::Int(1)]),
             ));
+            ap_rects = rects;
+        }
+        "Line" => {
+            let (l_coords, line_bounds) = if let Some(first) = ann
+                .position
+                .paths
+                .as_deref()
+                .and_then(|p| p.first())
+                .filter(|p| p.len() >= 4)
+            {
+                let x0 = round3(first[0]);
+                let y0 = round3(first[1]);
+                let x1 = round3(first[2]);
+                let y1 = round3(first[3]);
+                let b = [
+                    round3(x0.min(x1) - ap_stroke_w),
+                    round3(y0.min(y1) - ap_stroke_w),
+                    round3(x0.max(x1) + ap_stroke_w),
+                    round3(y0.max(y1) + ap_stroke_w),
+                ];
+                (vec![x0, y0, x1, y1], b)
+            } else {
+                let rects = normalized_rects(&ann.position.rects, subtype)?;
+                let b = container_rect(&rects);
+                (vec![b[0], b[1], b[2], b[3]], b)
+            };
+            bounds = line_bounds;
+            dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
+            dict.push((
+                "L".to_owned(),
+                PdfObject::Array(l_coords.iter().map(|&v| PdfObject::Real(v)).collect()),
+            ));
+            if is_arrow {
+                dict.push((
+                    "LE".to_owned(),
+                    PdfObject::Array(vec![
+                        PdfObject::Name("None".to_owned()),
+                        PdfObject::Name("OpenArrow".to_owned()),
+                    ]),
+                ));
+            }
+            dict.push((
+                "BS".to_owned(),
+                PdfObject::Dict(vec![("W".to_owned(), PdfObject::Real(ap_stroke_w))]),
+            ));
+            ap_paths.push(l_coords);
+        }
+        "Polygon" | "PolyLine" => {
+            let raw_paths = ann.position.paths.as_deref().ok_or_else(|| {
+                CoreError::InvalidInput(format!("/{subtype} annotation requires position.paths"))
+            })?;
+            let Some(verts) = raw_paths.first().filter(|p| p.len() >= 4 && p.len() % 2 == 0) else {
+                return Err(CoreError::InvalidInput(format!(
+                    "/{subtype} annotation requires an even vertex list with at least 2 points"
+                )));
+            };
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut pdf_verts = Vec::with_capacity(verts.len());
+            let mut clean_verts = Vec::with_capacity(verts.len());
+            for pair in verts.chunks_exact(2) {
+                let x = round3(pair[0]);
+                let y = round3(pair[1]);
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                pdf_verts.push(PdfObject::Real(x));
+                pdf_verts.push(PdfObject::Real(y));
+                clean_verts.push(x);
+                clean_verts.push(y);
+            }
+            bounds = [
+                round3(min_x - ap_stroke_w),
+                round3(min_y - ap_stroke_w),
+                round3(max_x + ap_stroke_w),
+                round3(max_y + ap_stroke_w),
+            ];
+            dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
+            dict.push(("Vertices".to_owned(), PdfObject::Array(pdf_verts)));
+            dict.push((
+                "BS".to_owned(),
+                PdfObject::Dict(vec![("W".to_owned(), PdfObject::Real(ap_stroke_w))]),
+            ));
+            ap_paths.push(clean_verts);
         }
         "Ink" => {
             let raw_paths = ann.position.paths.as_deref().ok_or_else(|| {
@@ -227,7 +444,7 @@ fn build_annotation_dict(
                     "ink annotation requires at least one path".to_owned(),
                 ));
             }
-            let width = round3(ann.position.width.unwrap_or(2.0).max(0.1));
+            ap_stroke_w = round3(ann.position.width.unwrap_or(2.0).max(0.1));
             let mut min_x = f64::INFINITY;
             let mut min_y = f64::INFINITY;
             let mut max_x = f64::NEG_INFINITY;
@@ -242,6 +459,7 @@ fn build_annotation_dict(
                     ));
                 }
                 let mut pdf_coords = Vec::with_capacity(path.len());
+                let mut clean_coords = Vec::with_capacity(path.len());
                 for pair in path.chunks_exact(2) {
                     let x = round3(pair[0]);
                     let y = round3(pair[1]);
@@ -251,15 +469,18 @@ fn build_annotation_dict(
                     max_y = max_y.max(y);
                     pdf_coords.push(PdfObject::Real(x));
                     pdf_coords.push(PdfObject::Real(y));
+                    clean_coords.push(x);
+                    clean_coords.push(y);
                 }
                 pdf_paths.push(PdfObject::Array(pdf_coords));
+                ap_paths.push(clean_coords);
             }
 
-            let bounds = [
-                round3(min_x - width),
-                round3(min_y - width),
-                round3(max_x + width),
-                round3(max_y + width),
+            bounds = [
+                round3(min_x - ap_stroke_w),
+                round3(min_y - ap_stroke_w),
+                round3(max_x + ap_stroke_w),
+                round3(max_y + ap_stroke_w),
             ];
             dict.push(("Rect".to_owned(), rect_to_pdf_array(bounds)));
             dict.push(("InkList".to_owned(), PdfObject::Array(pdf_paths)));
@@ -268,7 +489,7 @@ fn build_annotation_dict(
                 PdfObject::Dict(vec![
                     ("Type".to_owned(), PdfObject::Name("Border".to_owned())),
                     ("S".to_owned(), PdfObject::Name("N".to_owned())),
-                    ("W".to_owned(), PdfObject::Real(width)),
+                    ("W".to_owned(), PdfObject::Real(ap_stroke_w)),
                 ]),
             ));
         }
@@ -307,7 +528,25 @@ fn build_annotation_dict(
         dict.push(("Zotero:Tags".to_owned(), encode_pdf_text_object(&tags_json)));
     }
 
-    Ok(dict)
+    let ap_stream = if generate_appearance {
+        let spec = AppearanceSpec {
+            subtype,
+            bounds,
+            rects: &ap_rects,
+            paths: &ap_paths,
+            stroke_width: ap_stroke_w,
+            color: ap_color,
+            font_size: ap_font_size,
+            rotation: ap_rotation,
+            text: &ann.comment,
+            is_arrow,
+        };
+        Some(build_appearance_stream(&spec))
+    } else {
+        None
+    };
+
+    Ok((dict, ap_stream))
 }
 
 fn normalized_rects(rects: &Option<Vec<[f64; 4]>>, subtype: &str) -> CoreResult<Vec<[f64; 4]>> {
@@ -341,7 +580,7 @@ fn container_rect(rects: &[[f64; 4]]) -> [f64; 4] {
     bounds
 }
 
-fn rect_to_pdf_array(r: [f64; 4]) -> PdfObject {
+pub(crate) fn rect_to_pdf_array(r: [f64; 4]) -> PdfObject {
     PdfObject::Array(vec![
         PdfObject::Real(r[0]),
         PdfObject::Real(r[1]),
@@ -431,7 +670,7 @@ fn iso_to_pdf_date(s: &str) -> String {
     }
 }
 
-fn append_classic_xref_update(
+pub(crate) fn append_classic_xref_update(
     out: &mut Vec<u8>,
     doc: &PdfDocument<'_>,
     next_obj_num: u32,
@@ -466,6 +705,9 @@ fn append_classic_xref_update(
     if let Some(id) = dict_get(&doc.trailer, "ID") {
         trailer_dict.push(("ID".to_owned(), id.clone()));
     }
+    if let Some(enc) = dict_get(&doc.trailer, "Encrypt") {
+        trailer_dict.push(("Encrypt".to_owned(), enc.clone()));
+    }
     trailer_dict.push(("Prev".to_owned(), PdfObject::Int(doc.startxref as i64)));
 
     out.extend_from_slice(b"trailer\n");
@@ -474,7 +716,7 @@ fn append_classic_xref_update(
     Ok(())
 }
 
-fn append_xref_stream_update(
+pub(crate) fn append_xref_stream_update(
     out: &mut Vec<u8>,
     doc: &PdfDocument<'_>,
     next_obj_num: u32,
@@ -536,6 +778,9 @@ fn append_xref_stream_update(
     if let Some(id) = dict_get(&doc.trailer, "ID") {
         xref_dict.push(("ID".to_owned(), id.clone()));
     }
+    if let Some(enc) = dict_get(&doc.trailer, "Encrypt") {
+        xref_dict.push(("Encrypt".to_owned(), enc.clone()));
+    }
     xref_dict.push(("Prev".to_owned(), PdfObject::Int(doc.startxref as i64)));
     xref_dict.push((
         "Length".to_owned(),
@@ -566,13 +811,13 @@ fn group_consecutive(sorted: &[(u32, u16, usize)]) -> Vec<&[(u32, u16, usize)]> 
     groups
 }
 
-fn write_indirect_object(out: &mut Vec<u8>, obj_num: u32, gen_num: u16, obj: &PdfObject) {
+pub(crate) fn write_indirect_object(out: &mut Vec<u8>, obj_num: u32, gen_num: u16, obj: &PdfObject) {
     out.extend_from_slice(format!("{obj_num} {gen_num} obj\n").as_bytes());
     write_pdf_object(out, obj);
     out.extend_from_slice(b"\nendobj\n");
 }
 
-fn write_pdf_object(out: &mut Vec<u8>, obj: &PdfObject) {
+pub(crate) fn write_pdf_object(out: &mut Vec<u8>, obj: &PdfObject) {
     match obj {
         PdfObject::Null => out.extend_from_slice(b"null"),
         PdfObject::Bool(true) => out.extend_from_slice(b"true"),
@@ -613,7 +858,7 @@ fn write_pdf_object(out: &mut Vec<u8>, obj: &PdfObject) {
     }
 }
 
-fn format_real(val: f64) -> String {
+pub(crate) fn format_real(val: f64) -> String {
     if !val.is_finite() || val == 0.0 {
         return "0".to_owned();
     }
@@ -626,7 +871,7 @@ fn format_real(val: f64) -> String {
     }
 }
 
-fn write_pdf_name(out: &mut Vec<u8>, name: &str) {
+pub(crate) fn write_pdf_name(out: &mut Vec<u8>, name: &str) {
     out.push(b'/');
     for &b in name.as_bytes() {
         let needs_escape = !(0x21..=0x7E).contains(&b)
@@ -642,7 +887,7 @@ fn write_pdf_name(out: &mut Vec<u8>, name: &str) {
     }
 }
 
-fn write_pdf_string(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_pdf_string(out: &mut Vec<u8>, bytes: &[u8]) {
     let is_utf16_bom = bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF;
     let is_clean_ascii = !is_utf16_bom
         && bytes

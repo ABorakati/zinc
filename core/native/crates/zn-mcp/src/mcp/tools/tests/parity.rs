@@ -30,6 +30,10 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "list_collections",
         "list_items",
         "list_libraries",
+        "pdf_annotate",
+        "pdf_edit",
+        "pdf_inspect",
+        "pdf_render_page",
         "refresh_rich_citations",
         "remove_from_collection",
         "remove_tags",
@@ -61,11 +65,17 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
         "get_file_path",
         "cite_cluster",
         "refresh_rich_citations",
+        "pdf_inspect",
+        "pdf_render_page",
     ] {
         assert!(by[read].annotations.read_only_hint, "{read}");
         assert!(!by[read].annotations.destructive_hint, "{read}");
     }
     assert!(!by["scan_document_citations"].annotations.destructive_hint);
+    assert!(!by["pdf_annotate"].annotations.read_only_hint);
+    assert!(!by["pdf_annotate"].annotations.destructive_hint);
+    assert!(!by["pdf_edit"].annotations.read_only_hint);
+    assert!(by["pdf_edit"].annotations.destructive_hint);
 }
 
 #[test]

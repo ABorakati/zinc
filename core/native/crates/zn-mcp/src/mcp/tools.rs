@@ -64,14 +64,64 @@ pub struct ToolDef {
     pub annotations: ToolAnnotations,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 pub struct ToolContent {
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(default)]
     pub text: String,
+    #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl ToolContent {
+    pub fn text(s: impl Into<String>) -> Self {
+        Self {
+            kind: "text".to_owned(),
+            text: s.into(),
+            mime_type: None,
+            data: None,
+        }
+    }
+
+    pub fn image(mime_type: impl Into<String>, data_base64: impl Into<String>) -> Self {
+        Self {
+            kind: "image".to_owned(),
+            text: String::new(),
+            mime_type: Some(mime_type.into()),
+            data: Some(data_base64.into()),
+        }
+    }
+}
+
+impl Serialize for ToolContent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // Always emit `text` for text blocks (even when empty ""), omitting it only for
+        // non-text blocks such as images that carry binary `data` and an empty placeholder `text`.
+        let include_text = !(self.text.is_empty() && self.data.is_some());
+        let len = 1
+            + usize::from(include_text)
+            + usize::from(self.mime_type.is_some())
+            + usize::from(self.data.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("type", &self.kind)?;
+        if include_text {
+            map.serialize_entry("text", &self.text)?;
+        }
+        if let Some(ref mime) = self.mime_type {
+            map.serialize_entry("mimeType", mime)?;
+        }
+        if let Some(ref data) = self.data {
+            map.serialize_entry("data", data)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
     pub content: Vec<ToolContent>,
@@ -79,17 +129,17 @@ pub struct ToolResult {
     pub is_error: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub structured_content: Option<Value>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 impl ToolResult {
     pub fn text(s: impl Into<String>) -> Self {
         Self {
-            content: vec![ToolContent {
-                kind: "text".to_owned(),
-                text: s.into(),
-            }],
+            content: vec![ToolContent::text(s)],
             is_error: None,
             structured_content: None,
+            meta: None,
         }
     }
 
@@ -99,12 +149,10 @@ impl ToolResult {
 
     pub fn fail(message: impl Into<String>) -> Self {
         Self {
-            content: vec![ToolContent {
-                kind: "text".to_owned(),
-                text: message.into(),
-            }],
+            content: vec![ToolContent::text(message)],
             is_error: Some(true),
             structured_content: None,
+            meta: None,
         }
     }
 }
@@ -375,7 +423,7 @@ impl<'a> McpOptions<'a> {
     }
 }
 
-fn read_only_hints() -> ToolAnnotations {
+pub(crate) fn read_only_hints() -> ToolAnnotations {
     ToolAnnotations {
         read_only_hint: true,
         destructive_hint: false,
@@ -384,7 +432,7 @@ fn read_only_hints() -> ToolAnnotations {
     }
 }
 
-fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotations {
+pub(crate) fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotations {
     ToolAnnotations {
         read_only_hint: false,
         destructive_hint: destructive,
@@ -393,7 +441,7 @@ fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotations {
     }
 }
 
-/// Names of all 21 built-in library tools.
+/// Names of all 25 built-in library tools.
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_libraries",
     "search_library",
@@ -416,9 +464,13 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "cite_cluster",
     "scan_document_citations",
     "refresh_rich_citations",
+    "pdf_inspect",
+    "pdf_render_page",
+    "pdf_annotate",
+    "pdf_edit",
 ];
 
-/// Return the 21 built-in MCP tool definitions with their exact JSON Schemas and annotations.
+/// Return the 25 built-in MCP tool definitions with their exact JSON Schemas and annotations.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let library_schema = json!({
         "type": "integer",
@@ -442,7 +494,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
         "description": "8-character Zotero item key"
     });
 
-    vec![
+    let mut defs = vec![
         ToolDef {
             name: "list_libraries".into(),
             title: Some("List libraries".into()),
@@ -960,7 +1012,9 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
             output_schema: None,
             annotations: read_only_hints(),
         },
-    ]
+    ];
+    defs.extend(crate::mcp::pdf_tools::pdf_tool_defs());
+    defs
 }
 
 /// List built-in tools plus any currently exposed plugin tools.
@@ -1021,15 +1075,24 @@ pub fn call_any_tool(
     ToolResult::fail(format!("Tool {name} not found"))
 }
 
-/// Call one of the 21 built-in library tools.
+/// Call one of the 25 built-in library tools.
 pub fn call_builtin_tool(
     db: &dyn SqlBackend,
     name: &str,
     args: &Value,
     opts: &McpOptions<'_>,
 ) -> ToolResult {
+    let coerced;
+    let effective_args = if matches!(args, Value::Object(_))
+        && let Some(def) = builtin_tool_defs().into_iter().find(|d| d.name == name)
+    {
+        coerced = crate::mcp::pdf_tools::coerce_args_by_schema(args, &def.input_schema);
+        &coerced
+    } else {
+        args
+    };
     let empty = Map::new();
-    let obj = match args {
+    let obj = match effective_args {
         Value::Object(m) => m,
         Value::Null => &empty,
         _ => return ToolResult::fail("arguments must be an object"),
@@ -1050,15 +1113,15 @@ fn error_message(e: &CoreError) -> String {
 // ---------------------------------------------------------------- helpers
 
 #[derive(Debug, Clone)]
-struct AttachmentInfo {
-    key: String,
-    content_type: Option<String>,
-    path: Option<String>,
-    has_file: bool,
-    has_text: bool,
+pub(crate) struct AttachmentInfo {
+    pub(crate) key: String,
+    pub(crate) content_type: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) has_file: bool,
+    pub(crate) has_text: bool,
 }
 
-fn check_file_exists(path: Option<&str>, opts: &McpOptions<'_>) -> bool {
+pub(crate) fn check_file_exists(path: Option<&str>, opts: &McpOptions<'_>) -> bool {
     if let Some(fs) = opts.fs {
         return file_exists_with(path, fs);
     }
@@ -1120,7 +1183,7 @@ fn item_type_of(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<String>> {
         .and_then(|r| r.get_str("item_type").map(str::to_owned)))
 }
 
-fn resolve_attachments(
+pub(crate) fn resolve_attachments(
     db: &dyn SqlBackend,
     key: &str,
     opts: &McpOptions<'_>,
@@ -1159,7 +1222,7 @@ fn resolve_attachments(
     attachments_of(db, key, opts)
 }
 
-fn best_of<'a>(
+pub(crate) fn best_of<'a>(
     atts: &'a [AttachmentInfo],
     ok: impl Fn(&AttachmentInfo) -> bool,
 ) -> Option<&'a AttachmentInfo> {
@@ -1243,7 +1306,7 @@ fn collection_names(db: &dyn SqlBackend) -> CoreResult<HashMap<String, String>> 
 
 // ---------------------------------------------------------------- argument extractors
 
-fn req_nonempty_str<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<&'a str, CoreError> {
+pub(crate) fn req_nonempty_str<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<&'a str, CoreError> {
     match obj.get(field) {
         Some(Value::String(s)) if !s.is_empty() => Ok(s.as_str()),
         Some(Value::String(_)) => Err(CoreError::InvalidInput(format!(
@@ -1255,7 +1318,7 @@ fn req_nonempty_str<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<&'a 
     }
 }
 
-fn opt_str<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<Option<&'a str>, CoreError> {
+pub(crate) fn opt_str<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<Option<&'a str>, CoreError> {
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.as_str())),
@@ -1263,7 +1326,7 @@ fn opt_str<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<Option<&'a st
     }
 }
 
-fn opt_bool(obj: &Map<String, Value>, field: &str) -> Result<Option<bool>, CoreError> {
+pub(crate) fn opt_bool(obj: &Map<String, Value>, field: &str) -> Result<Option<bool>, CoreError> {
     match obj.get(field) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
@@ -1273,7 +1336,7 @@ fn opt_bool(obj: &Map<String, Value>, field: &str) -> Result<Option<bool>, CoreE
     }
 }
 
-fn opt_int_range(
+pub(crate) fn opt_int_range(
     obj: &Map<String, Value>,
     field: &str,
     min: i64,
@@ -1323,7 +1386,7 @@ fn opt_int_range(
     Ok(Some(n))
 }
 
-fn opt_library(db: &dyn SqlBackend, obj: &Map<String, Value>) -> CoreResult<Option<i64>> {
+pub(crate) fn opt_library(db: &dyn SqlBackend, obj: &Map<String, Value>) -> CoreResult<Option<i64>> {
     match obj.get("library") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => {
@@ -1364,7 +1427,7 @@ fn req_str_array(
     Ok(out)
 }
 
-fn opt_enum<'a>(
+pub(crate) fn opt_enum<'a>(
     obj: &'a Map<String, Value>,
     field: &str,
     allowed: &[&str],
@@ -1391,7 +1454,7 @@ fn at_path(path: &str, e: CoreError) -> CoreError {
 }
 
 /// An optional string that counts as absent when empty.
-fn opt_nonempty_str(obj: &Map<String, Value>, field: &str) -> CoreResult<Option<String>> {
+pub(crate) fn opt_nonempty_str(obj: &Map<String, Value>, field: &str) -> CoreResult<Option<String>> {
     Ok(opt_str(obj, field)?.filter(|s| !s.is_empty()).map(str::to_owned))
 }
 
@@ -2106,6 +2169,9 @@ fn dispatch_builtin(
             )?;
             Ok(ToolResult::json_value(&serde_json::to_value(&refreshed)?))
         }
+        "pdf_inspect" | "pdf_render_page" | "pdf_annotate" | "pdf_edit" => {
+            crate::mcp::pdf_tools::dispatch_pdf_tool(db, name, obj, opts)
+        }
         _ => Ok(ToolResult::fail(format!("Tool {name} not found"))),
     }
 }
@@ -2329,9 +2395,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_21_tools_with_annotations() {
+    fn lists_all_25_tools_with_annotations() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 25);
         let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         let mut expected = BUILTIN_TOOL_NAMES.to_vec();

@@ -11,7 +11,7 @@ Detailed Rust workspace rules live in [`.agents/rules/rust-policy.md`](.agents/r
   - `crates/zn-ui-{theme,state,chrome,list,itempane,reader,webview,settings}` — Modular UI crates (portable over `Box<dyn SqlBackend>`).
   - `crates/zn-cite-runtime`, `zn-wasm-runtime`, `zn-services` — In-process `hayagriva` + `rquickjs` CSL/translators, Wasmtime `zinc:plugin@0.1.0` host with Install/Uninstall, local HTTP/MCP/Connector/Sync services.
   - `crates/zn-ui-tests`, `zn-bench` — Headless E2E tests, Word/connector tests, pure-Rust property fuzz suite (`fuzz_rust`), and `--release` benchmarks.
-- `core/native/` — Shared 20-crate pure-Rust core (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-pdf` on `hayro 0.8`, `zn-pdf-annot`, `zn-cite`, `zn-notes`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-onnx`, `zn-core`, `zn-core-napi`, `zn-core-wasm`, `zn-connector-host`).
+- `core/native/` — Shared 21-crate pure-Rust core (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-pdf` on `hayro 0.10`, `zn-pdf-annot`, `zn-ocr`, `zn-cite`, `zn-notes`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-onnx`, `zn-core`, `zn-core-napi`, `zn-core-wasm`, `zn-connector-host`).
 - `word/` — Microsoft Word COM add-in (`word/addin`, `word/sidebar`, `word/harness`) and Office.js task-pane add-in (`word/officejs`).
 - `connector-host/` — Windows native-messaging host registration scripts (`install.ps1`, `uninstall.ps1`) for the pure-Rust `zn-connector-host` binary.
 - `website/` & `docs/` — Astro documentation site (GitHub Pages at `https://aborakati.github.io/zinc/`) and user/developer guides.

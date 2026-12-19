@@ -22,13 +22,50 @@ const WORDS_AFTER: usize = 18;
 /// Longest context, in bytes; longer runs (broken text layers) are cut around the match.
 const MAX_CONTEXT_BYTES: usize = 360;
 
-/// Turn what was typed into the text searched for: runs of spaces become one space, and the
-/// whole is lowercased the way page words are.
+/// Expand Latin presentation ligatures (`ﬀ–ﬆ`), drop soft hyphens (`\u{00AD}`) and combining
+/// dot-above (`\u{0307}` after Turkish `İ`), and fold Turkish/Greek variants (`İ`/`ı` -> `i`,
+/// `ς`/`Σ` -> `σ`) into `out`.
+fn push_folded_char(c: char, out: &mut String) {
+    match c {
+        '\u{00AD}' | '\u{0307}' => {}
+        '\u{FB00}' => out.push_str("ff"),
+        '\u{FB01}' => out.push_str("fi"),
+        '\u{FB02}' => out.push_str("fl"),
+        '\u{FB03}' => out.push_str("ffi"),
+        '\u{FB04}' => out.push_str("ffl"),
+        '\u{FB05}' | '\u{FB06}' => out.push_str("st"),
+        'İ' | 'ı' => out.push('i'),
+        'ς' | 'Σ' => out.push('σ'),
+        other => {
+            for lc in other.to_lowercase() {
+                if lc != '\u{0307}' {
+                    out.push(lc);
+                }
+            }
+        }
+    }
+}
+
+fn is_line_wrap_hyphen(word: &str) -> bool {
+    let chars: Vec<char> = word.chars().collect();
+    chars.len() >= 2
+        && matches!(chars.last(), Some('-' | '\u{2010}' | '\u{2011}'))
+        && chars[chars.len() - 2].is_alphabetic()
+}
+
+/// Turn what was typed into the text searched for: runs of spaces become one space, Latin
+/// ligatures expand, soft hyphens strip, and Turkish/Greek characters fold cleanly.
 pub fn normalize_query(raw: &str) -> String {
-    raw.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(raw.len());
+    for (i, token) in raw.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        for c in token.chars() {
+            push_folded_char(c, &mut out);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -44,11 +81,30 @@ struct Span {
     word_index: Option<u32>,
 }
 
-/// One page's searchable text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinViewMode {
+    /// Standard space-separated words (`"self- attention"` -> also exposes `"self attention"` via `DeHyphenSpaced`).
+    AsWrittenSpaced,
+    /// End-of-line hyphen glued directly to next line's first word (`"self-attention"`).
+    HyphenKept,
+    /// End-of-line hyphen stripped and joined (`"selfattention"` / `"transplantation"`).
+    HyphenJoined,
+    /// End-of-line hyphen replaced by space (`"self attention"`).
+    HyphenSpaced,
+}
+
+struct SearchView {
+    lower: String,
+    /// `(lower_start, lower_end)` per span in `PageFindText::spans`.
+    bounds: Vec<(u32, u32)>,
+}
+
+/// One page's searchable text (with 3-way hyphenated line-break views & ligature folding).
 pub struct PageFindText {
     lower: String,
     orig: String,
     spans: Vec<Span>,
+    extra_views: Vec<SearchView>,
 }
 
 impl PageFindText {
@@ -71,6 +127,7 @@ impl PageFindText {
                 Some(idx as u32),
             );
         }
+        out.build_hyphen_views();
         (!out.spans.is_empty()).then_some(out)
     }
 
@@ -78,9 +135,12 @@ impl PageFindText {
     /// `None` when the text is empty.
     pub fn from_plain(text: &str) -> Option<Self> {
         let mut out = Self::with_capacity(text.len() / 6);
-        for word in text.split_whitespace() {
-            out.push_word(word, None, None);
+        for (line_idx, line) in text.lines().enumerate() {
+            for word in line.split_whitespace() {
+                out.push_word_on_line(word, None, None, Some(line_idx as u32));
+            }
         }
+        out.build_hyphen_views();
         (!out.spans.is_empty()).then_some(out)
     }
 
@@ -89,6 +149,7 @@ impl PageFindText {
             lower: String::with_capacity(words * 7),
             orig: String::with_capacity(words * 7),
             spans: Vec::with_capacity(words),
+            extra_views: Vec::new(),
         }
     }
 
@@ -97,6 +158,17 @@ impl PageFindText {
         text: &str,
         rect: Option<(NormalizedRect, u32)>,
         word_index: Option<u32>,
+    ) {
+        let line_hint = rect.map(|(_, ln)| ln);
+        self.push_word_on_line(text, rect, word_index, line_hint);
+    }
+
+    fn push_word_on_line(
+        &mut self,
+        text: &str,
+        rect: Option<(NormalizedRect, u32)>,
+        word_index: Option<u32>,
+        _line_hint: Option<u32>,
     ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -108,7 +180,7 @@ impl PageFindText {
         }
         let lo_start = self.lower.len();
         for c in trimmed.chars() {
-            self.lower.extend(c.to_lowercase());
+            push_folded_char(c, &mut self.lower);
         }
         let or_start = self.orig.len();
         self.orig.push_str(trimmed);
@@ -120,45 +192,216 @@ impl PageFindText {
         });
     }
 
+    fn build_hyphen_views(&mut self) {
+        let has_wrap_hyphen = self.spans.windows(2).any(|pair| {
+            let w0 = &self.orig[pair[0].orig.0 as usize..pair[0].orig.1 as usize];
+            let next_is_new_line = match (pair[0].rect, pair[1].rect) {
+                (Some((_, l0)), Some((_, l1))) => l1 != l0,
+                _ => true,
+            };
+            next_is_new_line && is_line_wrap_hyphen(w0)
+        });
+        if !has_wrap_hyphen {
+            return;
+        }
+        for mode in [
+            JoinViewMode::HyphenKept,
+            JoinViewMode::HyphenJoined,
+            JoinViewMode::HyphenSpaced,
+        ] {
+            if mode == JoinViewMode::AsWrittenSpaced {
+                continue;
+            }
+            let mut lower = String::with_capacity(self.lower.len());
+            let mut bounds = Vec::with_capacity(self.spans.len());
+            let mut glue_prev = false;
+            for (i, sp) in self.spans.iter().enumerate() {
+                if i > 0 && !glue_prev {
+                    lower.push(' ');
+                }
+                let raw_orig = &self.orig[sp.orig.0 as usize..sp.orig.1 as usize];
+                let wraps_to_next = i + 1 < self.spans.len() && {
+                    let next_sp = &self.spans[i + 1];
+                    let diff_line = match (sp.rect, next_sp.rect) {
+                        (Some((_, l0)), Some((_, l1))) => l1 != l0,
+                        _ => true,
+                    };
+                    diff_line && is_line_wrap_hyphen(raw_orig)
+                };
+                let start = lower.len() as u32;
+                let base_lower = &self.lower[sp.lower.0 as usize..sp.lower.1 as usize];
+                if wraps_to_next {
+                    let stripped = base_lower.trim_end_matches(['-', '\u{2010}', '\u{2011}']);
+                    match mode {
+                        JoinViewMode::HyphenKept => {
+                            lower.push_str(stripped);
+                            lower.push('-');
+                            glue_prev = true;
+                        }
+                        JoinViewMode::HyphenJoined => {
+                            lower.push_str(stripped);
+                            glue_prev = true;
+                        }
+                        JoinViewMode::HyphenSpaced => {
+                            lower.push_str(stripped);
+                            glue_prev = false;
+                        }
+                        JoinViewMode::AsWrittenSpaced => unreachable!(),
+                    }
+                } else {
+                    lower.push_str(base_lower);
+                    glue_prev = false;
+                }
+                bounds.push((start, lower.len() as u32));
+            }
+            self.extra_views.push(SearchView { lower, bounds });
+        }
+    }
+
     /// Append to `out` every place `needle` (from [`normalize_query`]) occurs on this page, in
     /// reading order, stopping once `out` holds `limit` matches.
     pub fn search(&self, page: usize, needle: &str, out: &mut Vec<SearchMatch>, limit: usize) {
-        if needle.is_empty() {
+        if needle.is_empty() || out.len() >= limit {
             return;
         }
+        if self.extra_views.is_empty() {
+            let mut from = 0usize;
+            while out.len() < limit && from < self.lower.len() {
+                let Some(rel) = self.lower[from..].find(needle) else {
+                    break;
+                };
+                let start = from + rel;
+                let end = start + needle.len();
+                from = end;
+
+                let first = self.spans.partition_point(|s| s.lower.1 as usize <= start);
+                if first >= self.spans.len() {
+                    break;
+                }
+                let last = self
+                    .spans
+                    .partition_point(|s| (s.lower.0 as usize) < end)
+                    .saturating_sub(1)
+                    .max(first);
+
+                let rects = self.match_rects(first, last, start, end);
+                let (snippet, snippet_match) = self.context(first, last, start, end);
+                let word_range = match (self.spans[first].word_index, self.spans[last].word_index) {
+                    (Some(w0), Some(w1)) => Some(w0..(w1.saturating_add(1))),
+                    _ => None,
+                };
+                out.push(SearchMatch {
+                    page,
+                    rects,
+                    snippet,
+                    snippet_match,
+                    word_range,
+                });
+            }
+            return;
+        }
+
+        // Multi-view 3-way hyphen search: collect hits across primary + hyphen views and
+        // deduplicate by covered `(first, last, start_char_in_first)` in reading order.
+        let mut candidates: Vec<(usize, usize, SearchMatch)> = Vec::new();
+        let mut seen_spans: std::collections::HashSet<(usize, usize)> =
+            std::collections::HashSet::new();
+
+        self.collect_view_hits(
+            page,
+            needle,
+            &self.lower,
+            None,
+            &mut seen_spans,
+            &mut candidates,
+        );
+        for view in &self.extra_views {
+            self.collect_view_hits(
+                page,
+                needle,
+                &view.lower,
+                Some(&view.bounds),
+                &mut seen_spans,
+                &mut candidates,
+            );
+        }
+        candidates.sort_by_key(|(first, last, _)| (*first, *last));
+        for (_, _, hit) in candidates {
+            if out.len() >= limit {
+                break;
+            }
+            out.push(hit);
+        }
+    }
+
+    fn collect_view_hits(
+        &self,
+        page: usize,
+        needle: &str,
+        view_lower: &str,
+        custom_bounds: Option<&[(u32, u32)]>,
+        seen_spans: &mut std::collections::HashSet<(usize, usize)>,
+        candidates: &mut Vec<(usize, usize, SearchMatch)>,
+    ) {
+        let span_len = self.spans.len();
+        let bound_of = |idx: usize| -> (u32, u32) {
+            match custom_bounds {
+                Some(b) => b[idx],
+                None => self.spans[idx].lower,
+            }
+        };
         let mut from = 0usize;
-        while out.len() < limit && from < self.lower.len() {
-            let Some(rel) = self.lower[from..].find(needle) else {
+        while from < view_lower.len() {
+            let Some(rel) = view_lower[from..].find(needle) else {
                 break;
             };
             let start = from + rel;
             let end = start + needle.len();
             from = end;
 
-            // The words the match touches: `first` holds its start, `last` its final byte.
-            let first = self.spans.partition_point(|s| s.lower.1 as usize <= start);
-            if first >= self.spans.len() {
+            let mut first = 0usize;
+            while first < span_len && (bound_of(first).1 as usize) <= start {
+                first += 1;
+            }
+            if first >= span_len {
                 break;
             }
-            let last = self
-                .spans
-                .partition_point(|s| (s.lower.0 as usize) < end)
-                .saturating_sub(1)
-                .max(first);
+            let mut last = first;
+            while last + 1 < span_len && (bound_of(last + 1).0 as usize) < end {
+                last += 1;
+            }
+            if !seen_spans.insert((first, last)) {
+                continue;
+            }
 
-            let rects = self.match_rects(first, last, start, end);
-            let (snippet, snippet_match) = self.context(first, last, start, end);
+            let rects = self.match_rects_with_view(first, last, start, end, view_lower, &bound_of);
+            // Map start/end back into primary `self.lower` offsets for `context()`.
+            let p_start = (self.spans[first].lower.0 as usize)
+                .saturating_add(start.saturating_sub(bound_of(first).0 as usize))
+                .min(self.spans[first].lower.1 as usize);
+            let p_end = if end >= bound_of(last).1 as usize {
+                self.spans[last].lower.1 as usize
+            } else {
+                (self.spans[last].lower.0 as usize)
+                    .saturating_add(end.saturating_sub(bound_of(last).0 as usize))
+                    .min(self.spans[last].lower.1 as usize)
+            };
+            let (snippet, snippet_match) = self.context(first, last, p_start, p_end);
             let word_range = match (self.spans[first].word_index, self.spans[last].word_index) {
                 (Some(w0), Some(w1)) => Some(w0..(w1.saturating_add(1))),
                 _ => None,
             };
-            out.push(SearchMatch {
-                page,
-                rects,
-                snippet,
-                snippet_match,
-                word_range,
-            });
+            candidates.push((
+                first,
+                last,
+                SearchMatch {
+                    page,
+                    rects,
+                    snippet,
+                    snippet_match,
+                    word_range,
+                },
+            ));
         }
     }
 
@@ -170,14 +413,29 @@ impl PageFindText {
         start: usize,
         end: usize,
     ) -> Vec<NormalizedRect> {
+        self.match_rects_with_view(first, last, start, end, &self.lower, &|idx| {
+            self.spans[idx].lower
+        })
+    }
+
+    fn match_rects_with_view(
+        &self,
+        first: usize,
+        last: usize,
+        start: usize,
+        end: usize,
+        view_lower: &str,
+        bound_of: &dyn Fn(usize) -> (u32, u32),
+    ) -> Vec<NormalizedRect> {
         let mut rects: Vec<NormalizedRect> = Vec::new();
         let mut cur_line: Option<(u32, NormalizedRect)> = None;
-        for sp in &self.spans[first..=last] {
+        for (idx, sp) in self.spans[first..=last].iter().enumerate() {
             let Some((w, line)) = sp.rect else {
                 continue;
             };
-            let (ws, we) = (sp.lower.0 as usize, sp.lower.1 as usize);
-            let word = &self.lower[ws..we];
+            let (b0, b1) = bound_of(first + idx);
+            let (ws, we) = (b0 as usize, b1 as usize);
+            let word = &view_lower[ws..we];
             let total = word.chars().count().max(1) as f32;
             let ov_start = start.max(ws) - ws;
             let ov_end = end.min(we) - ws;
@@ -500,5 +758,57 @@ mod tests {
         assert!(out[0].rects.is_empty());
         assert_eq!(out[0].snippet, "Second line here.");
         assert_eq!(marked(&out[0]), "Second");
+    }
+
+    #[test]
+    fn three_way_hyphenated_line_break_and_ligatures_match_across_lines() {
+        let w = vec![
+            TextWord {
+                text: "Modern".into(),
+                x: 0.10,
+                y: 0.10,
+                w: 0.12,
+                h: 0.02,
+                line: 0,
+                vertical: false,
+            },
+            TextWord {
+                text: "self-".into(),
+                x: 0.24,
+                y: 0.10,
+                w: 0.10,
+                h: 0.02,
+                line: 0,
+                vertical: false,
+            },
+            TextWord {
+                text: "attention".into(),
+                x: 0.10,
+                y: 0.14,
+                w: 0.16,
+                h: 0.02,
+                line: 1,
+                vertical: false,
+            },
+            TextWord {
+                text: "ﬁelds".into(),
+                x: 0.28,
+                y: 0.14,
+                w: 0.10,
+                h: 0.02,
+                line: 1,
+                vertical: false,
+            },
+        ];
+        let page = PageFindText::from_words(&w).unwrap();
+        for q in ["self-attention", "selfattention", "self attention"] {
+            let mut hits = Vec::new();
+            page.search(0, &normalize_query(q), &mut hits, 10);
+            assert_eq!(hits.len(), 1, "query {q:?} should match hyphen wrap");
+            assert_eq!(hits[0].rects.len(), 2, "query {q:?} should highlight both lines");
+        }
+        let mut lig_hits = Vec::new();
+        page.search(0, &normalize_query("fields"), &mut lig_hits, 10);
+        assert_eq!(lig_hits.len(), 1);
     }
 }

@@ -1,0 +1,382 @@
+// Adapted from hayro 0.10.0 (Laurenz Stampfl) and anomalyco/darkline
+// (`crates/core/src/hayro/render/paint.rs`).
+// Licensed under Apache-2.0 OR MIT.
+
+use super::{RenderTheme, Renderer};
+use hayro::hayro_interpret::Paint;
+use hayro::hayro_interpret::color::{AlphaColor as HayroColor, ColorComponents};
+use hayro::hayro_interpret::encode::{EncodedShadingType, texture_dimensions};
+use hayro::hayro_interpret::gradient::SvgGradientKind;
+use hayro::hayro_interpret::pattern::{Pattern, ShadingPattern};
+use hayro::hayro_interpret::shading::ShadingType;
+use hayro::hayro_interpret::util::x_y_advances;
+use hayro::kurbo::{Affine, BezPath, Point, Rect};
+use hayro::vello_cpu::color::{AlphaColor, DynamicColor, Srgb};
+use hayro::vello_cpu::peniko::{ColorStop, Gradient, ImageQuality, ImageSampler};
+use hayro::vello_cpu::{Image, ImageSource, PaintType, PixelMetadata, Pixmap, peniko};
+use std::sync::Arc;
+
+/// Points per side of the grid a patch is cut into at most.
+const PATCH_GRID_MAX: usize = 20;
+/// Device pixels per grid step of a patch: smaller patches get fewer triangles.
+const PATCH_STEP_PX: f64 = 3.0;
+/// Upper bound on direct mesh texture pixels so pathological zooms fall back safely.
+const MAX_MESH_PIXELS: u64 = 16 * 1024 * 1024;
+
+impl Renderer<'_> {
+    pub(super) fn solid_color(&self, rgba: [u8; 4]) -> AlphaColor<Srgb> {
+        let [r, g, b, a] = if self.in_glyph_run {
+            self.theme.ink(rgba, true)
+        } else {
+            self.theme.paint(rgba, false, self.is_highlight())
+        };
+        AlphaColor::from_rgba8(r, g, b, a)
+    }
+
+    #[must_use]
+    pub(super) fn set_paint(
+        &mut self,
+        paint: &Paint<'_>,
+        path_bbox: impl Fn() -> Rect,
+        is_stroke: bool,
+    ) -> Option<BezPath> {
+        let mut paint_transform = Affine::IDENTITY;
+        // A native gradient's: the path transform's inverse and the gradient's device transform.
+        let mut gradient_at = None;
+        let mut clip_path = None;
+
+        let paint: PaintType = match paint.clone() {
+            Paint::Color(c) => self.solid_color(c.to_rgba().to_rgba8()).into(),
+            Paint::Pattern(p) => {
+                let path_transform = self.ctx.transform();
+                let bbox = {
+                    let mut bbox = path_transform.transform_rect_bbox(path_bbox());
+
+                    if is_stroke {
+                        let (a1, a2) = x_y_advances(path_transform);
+                        let factor = a1.length().max(a2.length()) * self.ctx.stroke().width;
+                        bbox = bbox.inflate(factor, factor);
+                    }
+
+                    bbox.intersect(Rect::new(
+                        0.0,
+                        0.0,
+                        self.ctx.width() as f64,
+                        self.ctx.height() as f64,
+                    ))
+                };
+
+                match *p {
+                    Pattern::Shading(s) => {
+                        const NATIVE_GRADIENT_TOLERANCE: f32 = 0.01;
+
+                        clip_path = s.shading.clip_path.clone();
+                        if let Some((pixmap, transform)) =
+                            mesh_texture(&s, bbox.expand(), self.theme)
+                        {
+                            paint_transform = path_transform.inverse() * transform;
+                            PaintType::Image(Image {
+                                image: ImageSource::Pixmap(Arc::new(pixmap)),
+                                sampler: ImageSampler {
+                                    x_extend: peniko::Extend::Pad,
+                                    y_extend: peniko::Extend::Pad,
+                                    quality: ImageQuality::Medium,
+                                    alpha: 1.0,
+                                },
+                            })
+                        } else {
+                            let encoded = s.encode();
+
+                            if let EncodedShadingType::RadialAxial(gradient) = &encoded.shading_type
+                                && let Some(native) =
+                                    gradient.as_svg_gradient(&encoded, NATIVE_GRADIENT_TOLERANCE)
+                            {
+                                gradient_at = Some((path_transform.inverse(), native.transform));
+
+                                let stops = native
+                                    .stops
+                                    .iter()
+                                    .map(|stop| ColorStop {
+                                        offset: stop.offset,
+                                        color: DynamicColor::from_alpha_color(
+                                            self.theme.shade(stop.color),
+                                        ),
+                                    })
+                                    .collect::<Vec<_>>();
+
+                                let gradient = match native.kind {
+                                    SvgGradientKind::Linear { start, end } => {
+                                        Gradient::new_linear(start, end)
+                                    }
+                                    SvgGradientKind::Radial {
+                                        start_center,
+                                        start_radius,
+                                        end_center,
+                                        end_radius,
+                                    } => Gradient::new_two_point_radial(
+                                        start_center,
+                                        start_radius,
+                                        end_center,
+                                        end_radius,
+                                    ),
+                                }
+                                .with_extend(peniko::Extend::Pad)
+                                .with_stops(stops.as_slice());
+
+                                PaintType::Gradient(gradient)
+                            } else {
+                                let bbox = bbox.expand();
+                                let (width, height) = texture_dimensions(bbox, 1.0);
+                                let mut image =
+                                    Vec::with_capacity(width as usize * height as usize);
+                                let mut may_have_transparency = false;
+                                let mut shade_pixel = self.theme.texture_mapper();
+                                let (width, height, transform) =
+                                    encoded.sample_texture(bbox, 1.0, |sample| {
+                                        let pixel = shade_pixel(sample).premultiply().to_rgba8();
+                                        may_have_transparency |= pixel.a != 255;
+                                        image.push(pixel);
+                                    });
+                                paint_transform = path_transform.inverse() * transform;
+
+                                let pixmap = Pixmap::from_parts(
+                                    bytemuck::cast_vec(image),
+                                    width as u16,
+                                    height as u16,
+                                    PixelMetadata {
+                                        may_have_transparency,
+                                        ..Default::default()
+                                    },
+                                );
+
+                                let image = Image {
+                                    image: ImageSource::Pixmap(Arc::new(pixmap)),
+                                    sampler: ImageSampler {
+                                        x_extend: peniko::Extend::Pad,
+                                        y_extend: peniko::Extend::Pad,
+                                        quality: ImageQuality::Medium,
+                                        alpha: 1.0,
+                                    },
+                                };
+
+                                PaintType::Image(image)
+                            }
+                        }
+                    }
+                    Pattern::Tiling(t) => {
+                        let (image, transform) = self.tiling_paint(&t, bbox);
+                        paint_transform = path_transform.inverse() * transform;
+
+                        PaintType::Image(image)
+                    }
+                }
+            }
+        };
+
+        // A shading or pattern drawn into a texture at this scale's pixels: a list keeps its scale.
+        if matches!(paint, PaintType::Image(_)) && self.ctx.recording() {
+            self.ctx.scale_bound();
+        }
+        match gradient_at {
+            Some((inverse, gradient)) => self.ctx.set_gradient_transform(inverse, gradient),
+            None => self.ctx.set_paint_transform(paint_transform),
+        }
+        self.ctx.set_paint(paint);
+
+        clip_path
+    }
+}
+
+/// Evaluate a tensor-product cubic Bézier patch at `(u, v) in [0, 1]^2`.
+fn eval_patch_point(cp: &[[Point; 4]; 4], u: f64, v: f64) -> Point {
+    let bernstein = |t: f64| {
+        let s = 1.0 - t;
+        [s * s * s, 3.0 * t * s * s, 3.0 * t * t * s, t * t * t]
+    };
+    let bu = bernstein(u);
+    let bv = bernstein(v);
+    let mut x = 0.0;
+    let mut y = 0.0;
+    for (i, &w_u) in bu.iter().enumerate() {
+        for (j, &w_v) in bv.iter().enumerate() {
+            let w = w_u * w_v;
+            x += w * cp[i][j].x;
+            y += w * cp[i][j].y;
+        }
+    }
+    Point::new(x, y)
+}
+
+/// Bilinearly interpolate patch corner colors `[[c00, c01], [c10, c11]]` at `(u, v)`.
+fn eval_patch_color(colors: &[[ColorComponents; 2]; 2], u: f64, v: f64) -> ColorComponents {
+    let c00 = &colors[0][0];
+    let c01 = &colors[0][1];
+    let c10 = &colors[1][0];
+    let c11 = &colors[1][1];
+    let n = c00.len().min(c01.len()).min(c10.len()).min(c11.len());
+    let mut out = ColorComponents::with_capacity(n);
+    let (su, sv) = (1.0 - u, 1.0 - v);
+    for k in 0..n {
+        let val = su * sv * c00[k] as f64
+            + su * v * c01[k] as f64
+            + u * sv * c10[k] as f64
+            + u * v * c11[k] as f64;
+        out.push(val as f32);
+    }
+    out
+}
+
+/// A mesh shading (types 4 to 7) rasterised directly into a texture over `bbox` (device pixels),
+/// skipping patches outside `bbox` and sizing each patch grid to its screen footprint.
+fn mesh_texture(
+    s: &ShadingPattern,
+    bbox: Rect,
+    theme: RenderTheme,
+) -> Option<(Pixmap, Affine)> {
+    let function = match s.shading.shading_type.as_ref() {
+        ShadingType::TriangleMesh { function, .. } | ShadingType::PatchMesh { function, .. } => {
+            function
+        }
+        _ => return None,
+    };
+    let (w, h) = texture_dimensions(bbox, 1.0);
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || u64::from(w) * u64::from(h) > MAX_MESH_PIXELS
+    {
+        return None;
+    }
+
+    let space = &s.shading.color_space;
+    let mut shade_pixel = theme.texture_mapper();
+    let mut finish = |c: HayroColor| {
+        let mut k = c.components();
+        k[3] *= s.opacity;
+        if let Some(tf) = &s.transfer_function {
+            k = tf.apply(&HayroColor::new(k)).components();
+        }
+        shade_pixel(k).premultiply().to_rgba8()
+    };
+    let background = finish(
+        s.shading
+            .background
+            .as_ref()
+            .map_or(HayroColor::TRANSPARENT, |b| space.to_rgba(b, 1.0)),
+    );
+    let mut px = vec![background; w as usize * h as usize];
+    let mut out = [0.0f32; 16];
+    let mut shade = |comps: &[f32]| match function {
+        Some(f) => {
+            let n = f.num_outputs().min(out.len());
+            f.eval(comps, &mut out[..n])
+                .map(|_| finish(space.to_rgba(&out[..n], 1.0)))
+        }
+        None => Some(finish(space.to_rgba(comps, 1.0))),
+    };
+    let m = s.matrix;
+    let mut comps: ColorComponents = Default::default();
+    let mut fill = |a: (Point, &[f32]), b: (Point, &[f32]), c: (Point, &[f32])| {
+        let area = (b.0.x - a.0.x) * (c.0.y - a.0.y) - (b.0.y - a.0.y) * (c.0.x - a.0.x);
+        if area.abs() < 1e-9 {
+            return;
+        }
+        let x0 = (a.0.x.min(b.0.x).min(c.0.x) - bbox.x0).floor().max(0.0) as i64;
+        let x1 = ((a.0.x.max(b.0.x).max(c.0.x) - bbox.x0).ceil() as i64).min(w as i64);
+        let y0 = (a.0.y.min(b.0.y).min(c.0.y) - bbox.y0).floor().max(0.0) as i64;
+        let y1 = ((a.0.y.max(b.0.y).max(c.0.y) - bbox.y0).ceil() as i64).min(h as i64);
+        for y in y0..y1 {
+            let py = bbox.y0 + y as f64 + 0.5;
+            for x in x0..x1 {
+                let px_ = bbox.x0 + x as f64 + 0.5;
+                let wa = ((b.0.x - px_) * (c.0.y - py) - (b.0.y - py) * (c.0.x - px_)) / area;
+                let wb = ((c.0.x - px_) * (a.0.y - py) - (c.0.y - py) * (a.0.x - px_)) / area;
+                let wc = 1.0 - wa - wb;
+                if wa < 0.0 || wb < 0.0 || wc < 0.0 {
+                    continue;
+                }
+                comps.clear();
+                comps.extend(
+                    a.1.iter()
+                        .zip(b.1)
+                        .zip(c.1)
+                        .map(|((&ca, &cb), &cc)| {
+                            (wa * ca as f64 + wb * cb as f64 + wc * cc as f64) as f32
+                        }),
+                );
+                if let Some(p) = shade(&comps) {
+                    px[y as usize * w as usize + x as usize] = p;
+                }
+            }
+        }
+    };
+    let visible = |r: Rect| r.x1 >= bbox.x0 && r.x0 <= bbox.x1 && r.y1 >= bbox.y0 && r.y0 <= bbox.y1;
+
+    match s.shading.shading_type.as_ref() {
+        ShadingType::TriangleMesh { triangles, .. } => {
+            for t in triangles {
+                let [v0, v1, v2] = &t.vertices;
+                let (a, b, c) = (m * v0.point, m * v1.point, m * v2.point);
+                let r = Rect::from_points(a, b).union_pt(c);
+                if visible(r) {
+                    fill((a, &v0.colors), (b, &v1.colors), (c, &v2.colors));
+                }
+            }
+        }
+        ShadingType::PatchMesh { patches, .. } => {
+            for p in patches {
+                let r = p
+                    .control_points
+                    .iter()
+                    .flatten()
+                    .map(|pt| m * *pt)
+                    .fold(
+                        Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN),
+                        |acc, pt| acc.union_pt(pt),
+                    );
+                if !visible(r) {
+                    continue;
+                }
+                let steps = ((r.width().max(r.height()) / PATCH_STEP_PX).ceil() as usize)
+                    .clamp(1, PATCH_GRID_MAX - 1);
+                let n = steps + 1;
+                let grid: Vec<(Point, ColorComponents)> = (0..n)
+                    .flat_map(|i| (0..n).map(move |j| (i, j)))
+                    .map(|(i, j)| {
+                        let u = i as f64 / steps as f64;
+                        let v = j as f64 / steps as f64;
+                        (
+                            m * eval_patch_point(&p.control_points, u, v),
+                            eval_patch_color(&p.colors, u, v),
+                        )
+                    })
+                    .collect();
+                for i in 0..steps {
+                    for j in 0..steps {
+                        let (p00, p10, p01, p11) = (
+                            &grid[i * n + j],
+                            &grid[(i + 1) * n + j],
+                            &grid[i * n + j + 1],
+                            &grid[(i + 1) * n + j + 1],
+                        );
+                        fill((p00.0, &p00.1), (p10.0, &p10.1), (p01.0, &p01.1));
+                        fill((p10.0, &p10.1), (p11.0, &p11.1), (p01.0, &p01.1));
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    let transparent = px.iter().any(|p| p.a != 255);
+    let pixmap = Pixmap::from_parts(
+        bytemuck::cast_vec(px),
+        w as u16,
+        h as u16,
+        PixelMetadata {
+            may_have_transparency: transparent,
+            ..Default::default()
+        },
+    );
+    Some((pixmap, Affine::translate((bbox.x0, bbox.y0))))
+}

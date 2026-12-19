@@ -128,7 +128,7 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         label: "Reader",
         icon: "file-text",
         description: "Defaults of the PDF reader and its Reading view.",
-        keywords: &["reader", "pdf", "viewer", "zoom", "sepia", "scroll", "spread", "reading view"],
+        keywords: &["reader", "pdf", "viewer", "zoom", "sepia", "scroll", "spread", "reading view", "gpu", "hardware"],
     },
     SectionMeta {
         id: SectionId::ReadAloud,
@@ -779,6 +779,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Page appearance",
         description: Some("How the PDF pages are tinted."),
         keywords: &["normal", "dark", "sepia", "night", "invert", "tint"],
+    },
+    SettingMeta {
+        id: "reader.gpu_rendering",
+        section: SectionId::Reader,
+        group: Some("PDF viewer"),
+        label: "Hardware-accelerated PDF rendering",
+        description: Some("Render PDF vector paths and text on the graphics card, automatically switching to CPU rendering for complex transparency masks or unsupported hardware."),
+        keywords: &["gpu", "hardware", "acceleration", "vello", "cpu", "fallback", "performance", "render"],
     },
     SettingMeta {
         id: "reader.scroll_mode",

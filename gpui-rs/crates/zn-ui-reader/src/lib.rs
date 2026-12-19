@@ -4,8 +4,11 @@ mod annotation_store;
 pub mod citations_overlay;
 pub mod controls;
 mod find_text;
+pub mod gpu_render;
+pub mod hayro_render;
 pub mod ink_and_area;
 pub mod pdf_engine;
+pub mod pdf_virtualize_tiles;
 pub mod plugin_pages;
 mod reader_view;
 pub mod reading_selection;
@@ -16,6 +19,7 @@ pub mod right_panel;
 mod scrollbar;
 pub mod session_and_ops;
 mod sidebar;
+pub mod tile_cache;
 
 pub use annotation_popup::AnnotationPopupAction;
 pub use citations_overlay::{

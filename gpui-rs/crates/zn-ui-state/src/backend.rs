@@ -411,6 +411,8 @@ pub struct AppState {
     pub reader_scroll_mode: String,
     pub reader_spread_mode: String,
     pub reader_open_reading_view: bool,
+    /// Render PDF vector paths and text on the GPU when available (`Settings > Reader`).
+    pub pdf_gpu_rendering: bool,
     /// Settings > Read Aloud, with API keys loaded from the keychain.
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
     /// Goes up whenever `read_aloud` changes, so an open reader knows to re-read it.
@@ -1317,6 +1319,7 @@ impl AppState {
             reader_scroll_mode: prefs.reader_scroll_mode,
             reader_spread_mode: prefs.reader_spread_mode,
             reader_open_reading_view: prefs.reader_open_reading_view,
+            pdf_gpu_rendering: prefs.pdf_gpu_rendering,
             // API keys are loaded from the keychain when Read Aloud is first used.
             read_aloud: prefs.read_aloud.sanitized(),
             read_aloud_seq: 0,
@@ -1719,6 +1722,7 @@ impl AppState {
                 reader_scroll_mode: self.reader_scroll_mode.clone(),
                 reader_spread_mode: self.reader_spread_mode.clone(),
                 reader_open_reading_view: self.reader_open_reading_view,
+                pdf_gpu_rendering: self.pdf_gpu_rendering,
                 auto_attach_pdfs: self.auto_attach_pdfs,
                 auto_tag: self.auto_tag,
                 prefer_site_translators: self.prefer_site_translators,
@@ -10698,5 +10702,40 @@ mod tests {
         let encoded = serde_json::to_string(&custom).expect("serialize prefs");
         let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
         assert!(!decoded.custom_titlebar);
+    }
+
+    #[test]
+    fn persisted_prefs_pdf_gpu_rendering_defaults_true_and_round_trips() {
+        assert!(PersistedPrefs::default().pdf_gpu_rendering);
+
+        let legacy = json!({
+            "theme_mode": "light",
+            "color_scheme": "paper",
+            "custom_accent": "#2f6fdc",
+            "font_choice": "inter",
+            "base_font_size": 13.0,
+            "view_mode": "cards",
+            "group_by": "year",
+            "sort_levels": [{ "key": "year", "dir": "desc" }],
+            "qmode": "titleCreatorYear",
+            "left_open": true,
+            "right_open": true,
+            "sidebar_width": 244.0,
+            "itempane_width": 390.0,
+            "cite_engine": "citeproc-rs",
+            "cite_style": "apa",
+            "card_density": "comfortable",
+            "show_unread_dots": true
+        });
+        let parsed: PersistedPrefs = serde_json::from_value(legacy).expect("legacy prefs");
+        assert!(parsed.pdf_gpu_rendering);
+
+        let custom = PersistedPrefs {
+            pdf_gpu_rendering: false,
+            ..PersistedPrefs::default()
+        };
+        let encoded = serde_json::to_string(&custom).expect("serialize prefs");
+        let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
+        assert!(!decoded.pdf_gpu_rendering);
     }
 }

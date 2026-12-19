@@ -10,9 +10,18 @@ publish = false
 zn-base = { path = "../zn-base" }
 zn-db = { path = "../zn-db" }
 zn-search = { path = "../zn-search" }
+zn-pdf = { path = "../zn-pdf" }
+zn-pdf-annot = { path = "../zn-pdf-annot" }
+zn-ocr = { path = "../zn-ocr" }
+hayro = "0.10"
+png = "0.18"
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
+
+[dev-dependencies]
+flate2.workspace = true
 
 [lints]
 workspace = true
