@@ -106,25 +106,136 @@ debug = 0
 strip = "debuginfo"
 incremental = true
 
+# Default external & path dependencies (`gpui`, `gpui_windows`, `windows`, `wasmtime`, `zn-db`,
+# `zn-ops`, `zn-sync`, etc.) to `opt-level = 0` for fast dev/test compiles; explicitly optimize
+# CPU-bound JS/WASM/CSL interpreters, PDF rasterizers, image codecs, and text shapers below.
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 0
 debug = 0
 
 # brimstone_core clamps MAX_DISPATCH_DEPTH to 32 under debug_assertions (too shallow for
 # citeproc-js's recursive buildStyle) and its debug_assert! on NonNull::is_null() is
-# constant-folded away when combined with opt-level = 2 above.
+# constant-folded away when combined with opt-level = 2.
 [profile.dev.package.brimstone_core]
 opt-level = 2
 debug-assertions = false
 debug = 0
 
-# Optimize pure-compute citation and WASM runtime crates in dev/test builds so
-# citeproc parity, session equivalence, and translator suites run fast in CI.
+# Citation, WASM plugin, and PDF engines
 [profile.dev.package.zn-cite-runtime]
 opt-level = 2
 debug = 0
 
 [profile.dev.package.zn-wasm-runtime]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zn-cite]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.citeproc]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zn-pdf]
+opt-level = 2
+debug = 0
+
+# PDF rendering, image scaling/decoding, compression, and text shaping hot loops
+[profile.dev.package.hayro]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-syntax]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-interpret]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-font]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-cmap]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-ccitt]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-jbig2]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-jpeg2000]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.hayro-postscript]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.pic-scale]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.resvg]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.image]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.png]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.flate2]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zune-core]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zune-inflate]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.ttf-parser]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.harfrust]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.cosmic-text]
 opt-level = 2
 debug = 0
 

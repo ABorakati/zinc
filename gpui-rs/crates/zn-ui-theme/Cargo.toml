@@ -24,5 +24,8 @@ subsecond = { workspace = true, optional = true }
 js-sys.workspace = true
 wasm-bindgen.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+gpui = { workspace = true, features = ["hot-reload", "test-support"] }
+
 [lints]
 workspace = true

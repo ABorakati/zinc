@@ -11399,6 +11399,7 @@ dependencies = [
  "zn-base",
  "zn-cite-runtime",
  "zn-db",
+ "zn-gpui-workspace-hack",
  "zn-ops",
  "zn-search",
  "zn-services",
@@ -11642,7 +11643,6 @@ dependencies = [
  "futures-core",
  "futures-executor",
  "futures-io",
- "futures-lite",
  "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -11937,10 +11937,13 @@ version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
  "serde_json",
+ "zn-cite-runtime",
  "zn-gpui-workspace-hack",
  "zn-plugin-sup",
+ "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-wasm-runtime",
 ]
 
 [[package]]
@@ -11950,14 +11953,17 @@ dependencies = [
  "gpui-unofficial",
  "serde_json",
  "zn-base",
+ "zn-cite-runtime",
  "zn-db",
  "zn-gpui-workspace-hack",
  "zn-notes",
  "zn-richtext",
+ "zn-services",
  "zn-ui-reader",
  "zn-ui-richtext",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-wasm-runtime",
 ]
 
 [[package]]
@@ -11971,10 +11977,13 @@ dependencies = [
  "serde_json",
  "smallvec",
  "ureq",
+ "zn-cite-runtime",
  "zn-gpui-workspace-hack",
+ "zn-services",
  "zn-ui-reader",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-wasm-runtime",
 ]
 
 [[package]]
@@ -11994,6 +12003,7 @@ dependencies = [
  "smallvec",
  "ureq",
  "zn-base",
+ "zn-cite-runtime",
  "zn-connector",
  "zn-db",
  "zn-gpui-workspace-hack",
@@ -12081,6 +12091,7 @@ dependencies = [
  "zn-cite-runtime",
  "zn-db",
  "zn-gpui-app",
+ "zn-gpui-workspace-hack",
  "zn-io",
  "zn-notes",
  "zn-ops",
@@ -12128,9 +12139,12 @@ dependencies = [
  "log",
  "raw-window-handle",
  "wry",
+ "zn-cite-runtime",
  "zn-gpui-workspace-hack",
+ "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-wasm-runtime",
 ]
 
 [[package]]

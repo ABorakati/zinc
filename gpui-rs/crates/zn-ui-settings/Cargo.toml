@@ -20,5 +20,8 @@ zn-ui-state = { path = "../zn-ui-state" }
 zn-tts = { path = "../zn-tts" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+gpui = { workspace = true, features = ["hot-reload", "test-support"] }
+
 [lints]
 workspace = true

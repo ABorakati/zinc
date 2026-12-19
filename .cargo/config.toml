@@ -1,2 +1,3 @@
 [target.x86_64-pc-windows-msvc]
-linker = "gpui-rs/scripts/win-link.cmd"
+linker = "rust-lld.exe"
+rustflags = ["-C", "linker-flavor=lld-link"]

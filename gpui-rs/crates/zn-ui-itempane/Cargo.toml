@@ -21,5 +21,11 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 # Accessors used only by the headless UI tests in `zn-ui-tests`.
 test-support = []
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+gpui = { workspace = true, features = ["hot-reload", "test-support"] }
+zn-cite-runtime = { path = "../zn-cite-runtime", features = ["v8"] }
+zn-services = { path = "../zn-services", features = ["velopack"] }
+zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
+
 [lints]
 workspace = true

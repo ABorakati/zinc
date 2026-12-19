@@ -14,8 +14,8 @@ zn-ui-theme = { path = "../zn-ui-theme" }
 zn-richtext.workspace = true
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
-[dev-dependencies]
-gpui = { workspace = true, features = ["test-support"] }
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+gpui = { workspace = true, features = ["hot-reload", "test-support"] }
 
 [lints]
 workspace = true

@@ -27,10 +27,6 @@ workspace-members = [
 # Keep vendored GPUI crates out of workspace-hack output (while still traversing their
 # transitive crates above so shared deps like `bitflags` unify cleanly).
 [final-excludes]
-workspace-members = [
-    "zn-ui-tests",
-    "zn-bench",
-]
 third-party = [
     { name = "gpui-unofficial", path = "third_party/gpui" },
     { name = "gpui-windows-gpui-unofficial", path = "third_party/gpui_windows" },

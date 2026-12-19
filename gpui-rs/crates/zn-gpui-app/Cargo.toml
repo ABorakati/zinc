@@ -59,6 +59,9 @@ embed-resource = "3.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 zn-db.workspace = true
+gpui = { workspace = true, features = ["hot-reload", "test-support"] }
+zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
+zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }

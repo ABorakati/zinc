@@ -288,6 +288,19 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Exclude build directories from Windows Defender real-time scanning
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "D:\t" | Out-Null
+          $paths = @("D:\t", $env:GITHUB_WORKSPACE, (Join-Path $HOME ".cargo"), (Join-Path $HOME ".forge"), (Join-Path $HOME ".rustup"))
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Skipped Defender exclusion for ${p}: $_" }
+          }
+          foreach ($proc in @("rustc.exe", "rust-lld.exe", "cargo.exe", "forge.exe")) {
+            try { Add-MpPreference -ExclusionProcess $proc -ErrorAction Stop } catch { Write-Host "Skipped Defender process exclusion for ${proc}: $_" }
+          }
+
       - name: Install Linux GTK, WebKitGTK, XKB, Vulkan, and mold linker
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
@@ -437,43 +450,58 @@ jobs:
         shell: bash
         run: bash scripts/zinc-vendor.sh fetch
 
-      # Optional citeproc-js runtime: fetch citeproc_commonjs.js for the test job so optional citeproc-js
-      # parity, resilience, and session tests run alongside the default citeproc-rs engine.
+      - name: Decide whether to run slow citeproc-js parity and fuzz_rust suites
+        id: cite-scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # Always run the full citation and fuzz_rust suites on releases and manual dispatches.
+          BASE_SHA=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          fi
+          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
+            echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+            echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # On PRs and main pushes, run zn-cite-runtime (5-7 min citeproc-js parity/session fuzzing)
+          # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
+          if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
+            && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+              echo "Citation/workspace files changed — running full zn-cite-runtime suite."
+              echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
+              echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
+            fi
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+              echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
+              echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No core/reader/fuzz/workspace files changed — running zn-ui-tests::ui and skipping slow fuzz_rust."
+              echo "run_fuzz_rust=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Could not compute diff against $BASE_SHA — defaulting to full suites."
+            echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+            echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Fetch optional citeproc_commonjs.js (for citeproc-js tests)
+        if: steps.cite-scope.outputs.run_cite_runtime != 'false'
         shell: bash
         # A relative folder: Git Bash's tar reads the drive letter of a Windows path ("D:\...") as a remote host.
         run: |
           mkdir -p gpui-rs/target/citeproc
           curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
           echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
-
-      - name: Decide whether to run slow citeproc-js parity/session suite
-        id: cite-scope
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # Always run the full citation suite on main, release tags, and manual dispatches.
-          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_BASE_SHA" ]; then
-            echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # On PRs, run zn-cite-runtime (incl. 5-7 min citeproc-js parity/session fuzzing) only when
-          # citation code, workspace manifests/lockfile, or this workflow changed; fail-open to true.
-          if git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null \
-            && CHANGED=$(git diff --name-only "$PR_BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
-              echo "Citation/workspace files changed — running full zn-cite-runtime suite."
-              echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "No citation/workspace files changed on PR — skipping slow zn-cite-runtime parity/session suite."
-              echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "Could not compute PR diff — defaulting to full suite."
-            echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         id: workspace-tests
@@ -483,6 +511,7 @@ jobs:
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
           RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
+          RUN_FUZZ_RUST: ${{ steps.cite-scope.outputs.run_fuzz_rust }}
         # On Linux, macOS, and Windows, `forge test --fast` does what nextest's `ci` profile does (each test in its own
         # process, in parallel, every test run, slow tests reported after 60 s); `forge nextest` would skip Forge.
         run: |
@@ -491,18 +520,20 @@ jobs:
           if [ "${RUN_CITE_RUNTIME:-true}" = "false" ]; then
             EXTRA_ARGS+=(--exclude zn-cite-runtime)
           fi
+          if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+            EXTRA_ARGS+=(--exclude zn-ui-tests)
+          fi
           if [ "${ZN_CARGO:-}" = forge ]; then
             forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --target-dir "$TARGET_DIR"
+            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+              forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
+            fi
           else
             cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --profile ci --target-dir "$TARGET_DIR"
+            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+              cargo nextest run --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --profile ci --target-dir "$TARGET_DIR"
+            fi
           fi
-
-      - name: Run gpui-rs doctests
-        if: ${{ !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
-        shell: bash
-        env:
-          ZN_CITE_JS_TIMEOUT_SECS: "120"
-        run: ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir "${ZN_TARGET_DIR:-gpui-rs/target}"
 
   # Workspace feature unification turns on zn-gpui-app's default `v8` and `velopack` features;
   # run the default-off Brimstone-only and signed-feed checks in parallel with `test` instead of
@@ -637,6 +668,19 @@ jobs:
             echo "::error::The release tag does not point to this workflow's commit. Run the workflow from the tag or a ref at the same commit."
             exit 1
           fi
+
+      - name: Exclude build directories from Windows Defender real-time scanning
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "D:\t" | Out-Null
+          $paths = @("D:\t", $env:GITHUB_WORKSPACE, (Join-Path $HOME ".cargo"), (Join-Path $HOME ".forge"), (Join-Path $HOME ".rustup"))
+          foreach ($p in $paths) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Skipped Defender exclusion for ${p}: $_" }
+          }
+          foreach ($proc in @("rustc.exe", "rust-lld.exe", "cargo.exe", "forge.exe")) {
+            try { Add-MpPreference -ExclusionProcess $proc -ErrorAction Stop } catch { Write-Host "Skipped Defender process exclusion for ${proc}: $_" }
+          }
 
       - name: Install Linux desktop packaging libraries and mold linker
         if: matrix.os == 'ubuntu-24.04'
@@ -797,38 +841,57 @@ jobs:
         shell: bash
         run: bash scripts/zinc-vendor.sh fetch
 
-      - name: Fetch optional citeproc_commonjs.js (for citeproc-js tests)
-        if: needs.gate.outputs.macos_test == 'true'
-        shell: bash
-        run: |
-          mkdir -p gpui-rs/target/citeproc
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
-
-      - name: Decide whether to run slow citeproc-js parity/session suite
+      - name: Decide whether to run slow citeproc-js parity and fuzz_rust suites
         if: needs.gate.outputs.macos_test == 'true'
         id: cite-scope
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$PR_BASE_SHA" ]; then
+          # Always run the full citation and fuzz_rust suites on releases and manual dispatches.
+          BASE_SHA=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          fi
+          if [ -z "$BASE_SHA" ] || [[ "$BASE_SHA" =~ ^0+$ ]]; then
             echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+            echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null \
-            && CHANGED=$(git diff --name-only "$PR_BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+          # On PRs and main pushes, run zn-cite-runtime (5-7 min citeproc-js parity/session fuzzing)
+          # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
+          if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
+            && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Citation/workspace files changed — running full zn-cite-runtime suite."
               echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
             else
-              echo "No citation/workspace files changed on PR — skipping slow zn-cite-runtime parity/session suite."
+              echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
               echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
             fi
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+              echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
+              echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "No core/reader/fuzz/workspace files changed — running zn-ui-tests::ui and skipping slow fuzz_rust."
+              echo "run_fuzz_rust=false" >> "$GITHUB_OUTPUT"
+            fi
           else
-            echo "Could not compute PR diff — defaulting to full suite."
+            echo "Could not compute diff against $BASE_SHA — defaulting to full suites."
             echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
+            echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Fetch optional citeproc_commonjs.js (for citeproc-js tests)
+        if: needs.gate.outputs.macos_test == 'true' && steps.cite-scope.outputs.run_cite_runtime != 'false'
+        shell: bash
+        run: |
+          mkdir -p gpui-rs/target/citeproc
+          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
 
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         if: needs.gate.outputs.macos_test == 'true'
@@ -836,27 +899,29 @@ jobs:
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-          ZN_CITEPROC_JS: ${{ github.workspace }}/gpui-rs/target/citeproc/citeproc_commonjs.js
+          ZN_CITEPROC_JS: ${{ steps.cite-scope.outputs.run_cite_runtime != 'false' && format('{0}/gpui-rs/target/citeproc/citeproc_commonjs.js', github.workspace) || '' }}
           RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
+          RUN_FUZZ_RUST: ${{ steps.cite-scope.outputs.run_fuzz_rust }}
         run: |
           TARGET_DIR="${ZN_TARGET_DIR:-gpui-rs/target}"
           EXTRA_ARGS=()
           if [ "${RUN_CITE_RUNTIME:-true}" = "false" ]; then
             EXTRA_ARGS+=(--exclude zn-cite-runtime)
           fi
+          if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+            EXTRA_ARGS+=(--exclude zn-ui-tests)
+          fi
           if [ "${ZN_CARGO:-}" = forge ]; then
             forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --target-dir "$TARGET_DIR"
+            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+              forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
+            fi
           else
             cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --profile ci --target-dir "$TARGET_DIR"
+            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+              cargo nextest run --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --profile ci --target-dir "$TARGET_DIR"
+            fi
           fi
-
-      - name: Run gpui-rs doctests
-        if: ${{ needs.gate.outputs.macos_test == 'true' && !cancelled() && (steps.workspace-tests.outcome == 'success' || steps.workspace-tests.outcome == 'failure') }}
-        shell: bash
-        env:
-          ZN_CITE_JS_TIMEOUT_SECS: "120"
-          ZN_CITEPROC_JS: ${{ github.workspace }}/gpui-rs/target/citeproc/citeproc_commonjs.js
-        run: ${ZN_CARGO:-cargo} test --manifest-path gpui-rs/Cargo.toml --workspace --locked --doc --no-fail-fast --target-dir "${ZN_TARGET_DIR:-gpui-rs/target}"
 
       # --- macOS packaging steps (run immediately on the same runner after tests pass, or standalone when tests already passed) ---
       - name: Verify static vendor assets (icons from gpui-rs/assets/icons)

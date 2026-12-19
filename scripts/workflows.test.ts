@@ -292,4 +292,29 @@ describe("workflows", () => {
 		expect(needsOf(wf.jobs.release!)).toContain("macos");
 		expect(wf.jobs.release!.if).toContain("needs.macos.result == 'success'");
 	});
+
+	test("gpui-rs.yml diff-gates slow citeproc-js and fuzz_rust on PRs and main pushes, excludes Windows Defender build dirs, and skips empty gpui-rs doctests", () => {
+		const raw = text("gpui-rs.yml");
+		const wf = parse("gpui-rs.yml");
+
+		for (const jobId of ["test", "macos"] as const) {
+			const job = wf.jobs[jobId]!;
+			const stepsText = JSON.stringify(job.steps ?? []);
+			expect(stepsText, `${jobId} missing PUSH_BEFORE_SHA`).toContain("PUSH_BEFORE_SHA");
+			expect(stepsText, `${jobId} missing github.event.before`).toContain("github.event.before");
+			expect(stepsText, `${jobId} missing run_cite_runtime`).toContain("run_cite_runtime");
+			expect(stepsText, `${jobId} missing run_fuzz_rust`).toContain("run_fuzz_rust");
+			expect(stepsText, `${jobId} missing -p zn-ui-tests --test ui`).toContain("-p zn-ui-tests --test ui");
+		}
+
+		for (const jobId of ["test", "package"] as const) {
+			const defender = (wf.jobs[jobId]!.steps ?? []).find((s) => (s.run ?? "").includes("Add-MpPreference"));
+			expect(defender, `${jobId} missing Windows Defender exclusion step`).toBeDefined();
+			expect(defender!.if, `${jobId} Defender exclusion not gated on windows-latest`).toBe("matrix.os == 'windows-latest'");
+			expect(defender!.run, `${jobId} Defender exclusion missing D:\\t`).toContain("D:\\t");
+		}
+
+		expect(raw).not.toContain("Run gpui-rs doctests");
+		expect(raw).not.toContain("--doc");
+	});
 });

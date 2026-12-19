@@ -21,11 +21,8 @@ bytemuck = { version = "1", default-features = false, features = ["aarch64_simd"
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
 either = { version = "1", default-features = false, features = ["use_std"] }
-fastrand = { version = "2" }
 flate2 = { version = "1", features = ["zlib-rs"] }
 form_urlencoded = { version = "1" }
-futures-io = { version = "0.3" }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher"] }
 http = { version = "1" }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
@@ -53,7 +50,6 @@ zn-pdf = { path = "../../../core/native/crates/zn-pdf" }
 zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
-fastrand = { version = "2" }
 percent-encoding = { version = "2" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
@@ -73,10 +69,12 @@ crypto-common = { version = "0.1", default-features = false, features = ["getran
 digest = { version = "0.10", features = ["mac", "std"] }
 either = { version = "1" }
 event-listener = { version = "5" }
+fastrand = { version = "2" }
 futures-channel = { version = "0.3", features = ["sink"] }
-futures-lite = { version = "2" }
+futures-io = { version = "0.3" }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
 httparse = { version = "1" }
@@ -125,6 +123,7 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
 either = { version = "1", features = ["use_std"] }
+fastrand = { version = "2" }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
@@ -179,13 +178,15 @@ digest = { version = "0.10", features = ["mac", "std"] }
 either = { version = "1" }
 event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
+fastrand = { version = "2" }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
 futures-executor = { version = "0.3" }
-futures-lite = { version = "2" }
+futures-io = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 half = { version = "2", features = ["num-traits"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["inline-more", "serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
@@ -241,6 +242,7 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 cranelift-bitset = { version = "0.137", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
 either = { version = "1", features = ["use_std"] }
+fastrand = { version = "2" }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more", "serde"] }
@@ -299,9 +301,10 @@ errno = { version = "0.3" }
 event-listener = { version = "5" }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
-futures-lite = { version = "2" }
+futures-io = { version = "0.3" }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
 httparse = { version = "1" }
@@ -399,7 +402,6 @@ zerovec = { version = "0.11", default-features = false, features = ["alloc", "da
 
 [target.wasm32-unknown-unknown.dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["async-await-macro", "channel", "io", "sink"] }
-getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["wasm_js"] }
 half = { version = "2", features = ["num-traits"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["inline-more"] }
 lock_api = { version = "0.4", features = ["nightly"] }
