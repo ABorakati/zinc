@@ -207,6 +207,7 @@ describe("workflows", () => {
 		const verusRuns = (wf.jobs.verus!.steps ?? []).map((s) => s.run ?? "").join("\n");
 		expect(verusRuns).toContain("sha256sum -c -");
 		expect(verusRuns).toContain("docs/spikes/verus-zn-sync/sync_state_machine.rs");
+		expect(verusRuns).toContain("docs/spikes/verus-zinc-doc-session/doc_session_state_machine.rs");
 
 		// Miri checks pure-Rust core/native crates and AVX2+FMA SIMD kernels under Tree Borrows
 		const miriRuns = (wf.jobs.miri!.steps ?? []).map((s) => s.run ?? "").join("\n");

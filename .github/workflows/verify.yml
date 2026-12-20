@@ -1,7 +1,7 @@
 name: Rust Verification (Miri, Verus & Mutants)
 
 # Undefined-behavior checking (Miri + Tree Borrows) on pure-Rust core/native crates and AVX2+FMA SIMD kernels,
-# unbounded Z3 SMT proofs (Verus) for zn-sync state-machine invariants, plus diff-scoped PR mutation testing
+# unbounded Z3 SMT proofs (Verus) for zn-sync and ZincDocSession state-machine invariants, plus diff-scoped PR mutation testing
 # and nightly mutation testing on critical logic crates (`cargo-mutants`).
 on:
   pull_request:
@@ -15,6 +15,7 @@ on:
       - "gpui-rs/scripts/verify_thumbnail_proofs.py"
       - "gpui-rs/scripts/verify_codebase_proofs.py"
       - "docs/spikes/verus-zn-sync/**"
+      - "docs/spikes/verus-zinc-doc-session/**"
       - ".github/workflows/verify.yml"
   push:
     branches: [main]
@@ -28,6 +29,7 @@ on:
       - "gpui-rs/scripts/verify_thumbnail_proofs.py"
       - "gpui-rs/scripts/verify_codebase_proofs.py"
       - "docs/spikes/verus-zn-sync/**"
+      - "docs/spikes/verus-zinc-doc-session/**"
       - ".github/workflows/verify.yml"
   schedule:
     - cron: "30 4 * * *" # 04:30 UTC daily (offset from fuzz-nightly.yml at 03:17 UTC)
@@ -131,7 +133,7 @@ jobs:
             -- --skip schema_l10n --skip schema::
 
   verus:
-    name: Verus (zn-sync Z3 proofs)
+    name: Verus (zn-sync & ZincDocSession Z3 proofs)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -166,6 +168,10 @@ jobs:
       - name: Verify zn-sync conflict, retry, and push invariants with Verus
         run: |
           /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zn-sync/sync_state_machine.rs
+
+      - name: Verify ZincDocSession and RsSession invariants with Verus
+        run: |
+          /tmp/verus-ci/verus-x86-linux/verus --time docs/spikes/verus-zinc-doc-session/doc_session_state_machine.rs
 
   z3-thumbnails:
     name: Z3 SMT (thumbnail & codebase formal proofs)
