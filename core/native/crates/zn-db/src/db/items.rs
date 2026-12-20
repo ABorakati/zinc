@@ -517,13 +517,14 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
         where_parts.len() == 4 && !opts.trash && driver.is_empty() && library == USER_LIBRARY;
     let has_driver = !driver.is_empty();
     let can_use_sort_index =
-        !has_driver && library == USER_LIBRARY && !opts.trash && opts.extra_filter.is_none();
+        !has_driver && library == USER_LIBRARY && !opts.trash && !include_trash;
     // The base conditions are exactly the WHERE of the partial index `items_top_added`, so
     // scanning it answers them without reading the item rows (their `data` column is large and
     // sits before `deleted` and `library_id`). Left to itself SQLite scans `items_by_library`
     // and reads every row. Do it only when nothing else in the filter needs the rows: then the
     // rows are read just for the matches, and a LIKE over row columns stays a sequential scan.
     let top_added = can_use_sort_index
+        && opts.extra_filter.is_none()
         && !opts.publications
         && (q_nonempty.is_none() || indexed_quick)
         && has_index(db, "items_top_added")?;
@@ -3218,10 +3219,37 @@ mod tests {
             }),
             ..Default::default()
         };
+        assert!(!build_filter(&db, &opts).unwrap().can_use_sort_index);
         let page = list_items(&db, &opts).unwrap();
         assert_eq!(page.total, 2);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].key, "CCCCCCC3");
+    }
+
+    #[test]
+    fn extra_filter_without_trash_uses_sort_index() {
+        let db = build_fixture();
+        let opts = ListOptions {
+            sort: Some("dateAdded".into()),
+            dir: Some("desc".into()),
+            limit: Some(2),
+            extra_filter: Some(ExtraFilter {
+                sql: "i.title LIKE ?".into(),
+                params: vec![SqlValue::Text("%a%".into())],
+                include_trash: false,
+            }),
+            ..Default::default()
+        };
+        let f = build_filter(&db, &opts).unwrap();
+        assert!(f.can_use_sort_index);
+        // `f.from` stays unforced for count(*) so row-reading filters do not lose sequential scans.
+        assert_eq!(f.from, "items i");
+
+        let page = list_items(&db, &opts).unwrap();
+        assert!(page.total >= page.items.len() as i64);
+        assert_eq!(page.items.len(), 2);
+        // Verify sort order (dateAdded desc, key desc) matches without temp-sort drift.
+        assert!(page.items[0].date_added >= page.items[1].date_added);
     }
 
     #[test]
