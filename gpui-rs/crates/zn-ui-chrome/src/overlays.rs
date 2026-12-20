@@ -179,6 +179,12 @@ pub struct OverlayHostView {
     menu_auto_gen: u64,
     /// Where the mouse was last seen over the popup menu (NaN: not yet).
     menu_mouse_at: std::cell::Cell<(f32, f32)>,
+    /// Per-level scroll handles, identities and revealed highlights for cascading popout submenus.
+    submenu_scrolls: Vec<gpui::ScrollHandle>,
+    submenu_identities: Vec<u64>,
+    submenu_revealed: Vec<Option<usize>>,
+    /// Placed rectangles of the root menu and each open cascading submenu from the last render.
+    menu_panel_placements: RefCell<Vec<zn_ui_state::MenuPlacement>>,
 }
 
 impl OverlayHostView {
@@ -561,6 +567,10 @@ impl OverlayHostView {
             menu_auto_dir: 0,
             menu_auto_gen: 0,
             menu_mouse_at: std::cell::Cell::new((f32::NAN, f32::NAN)),
+            submenu_scrolls: Vec::new(),
+            submenu_identities: Vec::new(),
+            submenu_revealed: Vec::new(),
+            menu_panel_placements: RefCell::new(Vec::new()),
         }
     }
 
@@ -1139,8 +1149,8 @@ impl OverlayHostView {
     }
 
     /// Keys for the open popup menu: arrows, Home and End move the highlight (the menu scrolls to
-    /// keep it in view), Enter or Right opens the highlighted entry, Left goes back out of a
-    /// submenu. Escape is the dismiss action. Returns whether the key was used.
+    /// keep it in view), Enter or Right opens the highlighted entry or popout submenu, Left closes
+    /// the deepest popout submenu. Escape is the dismiss action. Returns whether the key was used.
     pub fn handle_menu_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
         if self.state.read(cx).open_menu.is_none() {
             return false;
@@ -1152,23 +1162,53 @@ impl OverlayHostView {
         if let Some(nav) = zn_ui_state::MenuNav::from_key(ks) {
             return self.state.update(cx, |st, cx| st.menu_navigate(nav, cx));
         }
-        let chosen = match ks.key.as_str() {
-            "enter" | "space" => self.state.read(cx).menu_highlighted(),
-            "right" => self
-                .state
-                .read(cx)
-                .menu_highlighted()
-                .filter(|(label, _)| label.ends_with('›')),
-            "left" => self.state.read(cx).menu_back_action(),
-            _ => None,
-        };
-        match chosen {
-            Some((label, action)) => {
-                self.execute_menu_item(label, action, cx);
-                true
+        match ks.key.as_str() {
+            "left" => self.state.update(cx, |st, cx| st.pop_menu_submenu(cx)),
+            "right" => {
+                let entry = self.state.read(cx).menu_highlighted_entry();
+                if let Some((
+                    depth,
+                    idx,
+                    _label,
+                    MenuAction::Extra(zn_ui_state::ExtraAction::Enter(items)),
+                )) = entry
+                {
+                    self.state
+                        .update(cx, |st, cx| st.open_menu_submenu(depth, idx, items, true, cx));
+                    true
+                } else {
+                    false
+                }
             }
-            None => false,
+            "enter" | "space" => {
+                let entry = self.state.read(cx).menu_highlighted_entry();
+                match entry {
+                    Some((
+                        depth,
+                        idx,
+                        _label,
+                        MenuAction::Extra(zn_ui_state::ExtraAction::Enter(items)),
+                    )) => {
+                        self.state.update(cx, |st, cx| {
+                            st.open_menu_submenu(depth, idx, items, true, cx);
+                        });
+                        true
+                    }
+                    Some((_depth, _idx, label, action)) => {
+                        self.execute_menu_item(label, action, cx);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
         }
+    }
+
+    /// Placed rectangles for the root popup menu (`[0]`) and every open cascading submenu
+    /// (`[1..]`) from the last rendered frame.
+    pub fn menu_panel_placements(&self) -> Vec<zn_ui_state::MenuPlacement> {
+        self.menu_panel_placements.borrow().clone()
     }
 
     /// How far the popup menu is scrolled and how far it could scroll (pixels), as laid out in the
@@ -1372,164 +1412,18 @@ impl OverlayHostView {
                 }
             }));
 
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(menu.items.len());
-        for (idx, item) in menu.items.iter().enumerate() {
-            match item {
-                PopupMenuItem::Separator => {
-                    rows.push(
-                        div()
-                            .my(px(4.))
-                            .h(px(1.))
-                            .w_full()
-                            .flex_none()
-                            .bg(theme.border)
-                            .into_any_element(),
-                    );
-                }
-                PopupMenuItem::Heading(text) => {
-                    rows.push(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .px(px(8.))
-                            // Exactly the height the menu was sized for (`item_height`), so
-                            // the last entry is never cut off.
-                            .h(px(zn_ui_state::item_height(item)))
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.muted_foreground)
-                                    .child(text.clone()),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                PopupMenuItem::Action {
-                    label,
-                    icon: icon_name,
-                    shortcut,
-                    checked,
-                    danger,
-                    disabled,
-                    action,
-                } => {
-                    let fg = if *danger {
-                        theme.destructive
-                    } else {
-                        theme.popover_foreground
-                    };
-                    let hover_bg = if *danger {
-                        with_alpha(destructive, 0.12)
-                    } else {
-                        accent
-                    };
-                    let pressed_bg = theme.glass.pressed_fill(hover_bg);
-                    let row_glow = theme.glass.row_glow_shadows();
-                    let pressed_shadows = theme.glass.pressed_shadows();
-                    let highlighted = menu.highlight == Some(idx);
-
-                    let mut row = div()
-                        .id(("overlay-menu-item", idx))
-                        .flex()
-                        .flex_none()
-                        .w_full()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(5.))
-                        .px(px(8.))
-                        .h(px(zn_ui_state::item_height(item)))
-                        .when(!*disabled, move |d| {
-                            d.cursor_pointer()
-                                .relative()
-                                .hover(move |s| s.bg(hover_bg).shadow(row_glow))
-                                .active(move |s| s.bg(pressed_bg).shadow(pressed_shadows))
-                        })
-                        .when(highlighted, move |d| d.bg(hover_bg))
-                        .when(*disabled, |d| d.opacity(0.45));
-
-                    if !*disabled {
-                        let act = action.clone();
-                        let lbl = label.clone();
-                        row = row.on_click(cx.listener(move |this, _, _, cx| {
-                            // Never let closing the menu propagate or steal focus back from
-                            // a newly opened dialog input or inline editor.
-                            cx.stop_propagation();
-                            this.execute_menu_item(lbl.clone(), act.clone(), cx);
-                        }));
-                        row = row.child(glow_layer_rounded(theme, 5.));
-                    }
-
-                    let (display_label, effective_icon, has_submenu_chevron) =
-                        menu_row_presentation(label, icon_name.as_deref());
-
-                    if has_lead {
-                        let mut lead = div()
-                            .flex()
-                            .size(px(14.))
-                            .flex_none()
-                            .items_center()
-                            .justify_center();
-                        if *checked {
-                            lead = lead.child(icon("check", 14., fg));
-                        } else if let Some(ic) = effective_icon {
-                            let ic_color = if *danger {
-                                theme.destructive
-                            } else {
-                                theme.muted_foreground
-                            };
-                            lead = lead.child(icon(ic, 14., ic_color));
-                        }
-                        row = row.child(lead);
-                    }
-
-                    row = row.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(13. * theme.scale))
-                            .text_color(fg)
-                            .child(display_label.to_owned()),
-                    );
-
-                    if let Some(sc) = shortcut {
-                        row = row.child(
-                            div()
-                                .ml(px(16.))
-                                .flex_none()
-                                .text_size(px(11.5 * theme.scale))
-                                .text_color(with_alpha(fg, 0.6))
-                                .whitespace_nowrap()
-                                .child(sc.clone()),
-                        );
-                    }
-
-                    if has_submenu_chevron {
-                        let chevron_color = if *danger {
-                            theme.destructive
-                        } else {
-                            theme.muted_foreground
-                        };
-                        row = row.child(
-                            div()
-                                .ml(px(8.))
-                                .flex()
-                                .size(px(14.))
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("chevron-right", 14., chevron_color)),
-                        );
-                    }
-
-                    rows.push(row.into_any_element());
-                }
-            }
-        }
+        let root_open_child = menu.submenus.first().map(|s| s.parent_index);
+        let rows = self.render_menu_rows(
+            0,
+            &menu.items,
+            menu.highlight,
+            root_open_child,
+            has_lead,
+            accent,
+            destructive,
+            theme,
+            cx,
+        );
         let mut footer = div()
             .id("overlay-menu-footer")
             .track_scroll(&self.menu_footer)
@@ -1650,6 +1544,197 @@ impl OverlayHostView {
             panel = panel.child(edge(1, cx));
         }
 
+        let mut placements = Vec::with_capacity(1 + menu.submenus.len());
+        placements.push(place);
+
+        while self.submenu_scrolls.len() < menu.submenus.len() {
+            self.submenu_scrolls.push(gpui::ScrollHandle::new());
+            self.submenu_identities.push(0);
+            self.submenu_revealed.push(None);
+        }
+
+        let mut submenu_panels: Vec<AnyElement> = Vec::with_capacity(menu.submenus.len());
+        let mut prev_place = place;
+        let mut prev_items: &[PopupMenuItem] = &menu.items;
+        let mut prev_pin_from = pin_from;
+        let mut prev_footer_box = footer_box;
+        let mut prev_scroll_y = scroll_y;
+
+        for (sub_idx, sub) in menu.submenus.iter().enumerate() {
+            let depth = sub_idx + 1;
+            let anchor_y = if sub.parent_index >= prev_pin_from {
+                let footer_top = prev_place.top + prev_place.height - 1.0 - prev_footer_box;
+                let off: f32 = prev_items
+                    [prev_pin_from..sub.parent_index.min(prev_items.len())]
+                    .iter()
+                    .map(zn_ui_state::item_height)
+                    .sum();
+                footer_top + off
+            } else {
+                let off: f32 = prev_items[..sub.parent_index.min(prev_items.len())]
+                    .iter()
+                    .map(zn_ui_state::item_height)
+                    .sum();
+                let min_y = prev_place.top + zn_ui_state::MENU_TOP_INSET;
+                let max_y = (prev_place.top + prev_place.height - 30.0).max(min_y);
+                (min_y + off + prev_scroll_y).clamp(min_y, max_y)
+            };
+
+            let sub_w = zn_ui_state::menu_width(sub.width, &sub.items, theme.scale);
+            let sub_full_h = zn_ui_state::full_height(&sub.items);
+            let sub_place = zn_ui_state::place_submenu(
+                prev_place,
+                anchor_y,
+                sub_w,
+                sub_full_h,
+                (f32::from(vp.width), f32::from(vp.height)),
+            );
+            placements.push(sub_place);
+
+            let mut sub_hasher = std::collections::hash_map::DefaultHasher::new();
+            identity.hash(&mut sub_hasher);
+            depth.hash(&mut sub_hasher);
+            sub.parent_index.hash(&mut sub_hasher);
+            sub.items.len().hash(&mut sub_hasher);
+            for it in &sub.items {
+                if let PopupMenuItem::Action { label, .. } = it {
+                    label.hash(&mut sub_hasher);
+                }
+            }
+            let sub_identity = sub_hasher.finish();
+            if self.submenu_identities[sub_idx] != sub_identity {
+                self.submenu_identities[sub_idx] = sub_identity;
+                self.submenu_revealed[sub_idx] = None;
+                self.submenu_scrolls[sub_idx].set_offset(gpui::point(px(0.), px(0.)));
+            }
+
+            if self.submenu_revealed[sub_idx] != sub.highlight {
+                self.submenu_revealed[sub_idx] = sub.highlight;
+                if let Some(at) = sub.highlight {
+                    let actions: Vec<usize> = sub
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, it)| {
+                            matches!(it, PopupMenuItem::Action { .. }).then_some(i)
+                        })
+                        .collect();
+                    if actions.first() == Some(&at) {
+                        self.submenu_scrolls[sub_idx].set_offset(gpui::point(px(0.), px(0.)));
+                    } else if actions.last() == Some(&at) {
+                        self.submenu_scrolls[sub_idx].scroll_to_bottom();
+                    } else {
+                        self.submenu_scrolls[sub_idx].scroll_to_item(at);
+                    }
+                }
+            }
+
+            let sub_scroll_y = f32::from(self.submenu_scrolls[sub_idx].offset().y);
+            let sub_measured_max = f32::from(self.submenu_scrolls[sub_idx].max_offset().y);
+            let sub_max_scroll = if sub_measured_max > 0.5 {
+                sub_measured_max
+            } else {
+                (sub_full_h - sub_place.height).max(0.0)
+            };
+            let sub_view_h = (sub_place.height - 2.0).max(0.0);
+            let sub_has_lead = sub.items.iter().any(|it| match it {
+                PopupMenuItem::Action {
+                    label,
+                    icon,
+                    checked,
+                    ..
+                } => icon.is_some() || *checked || label.starts_with('‹'),
+                _ => false,
+            });
+            let next_open_child = menu.submenus.get(depth).map(|s| s.parent_index);
+            let sub_rows = self.render_menu_rows(
+                depth,
+                &sub.items,
+                sub.highlight,
+                next_open_child,
+                sub_has_lead,
+                accent,
+                destructive,
+                theme,
+                cx,
+            );
+
+            let mut sub_scroller = div()
+                .id(("overlay-submenu-scroll", sub_idx))
+                .occlude()
+                .flex()
+                .flex_col()
+                .w_full()
+                .max_h(px(sub_view_h))
+                .overflow_y_scroll()
+                .track_scroll(&self.submenu_scrolls[sub_idx])
+                .p(px(4.))
+                .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    let at = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    let last = this.menu_mouse_at.replace(at);
+                    if last.0.is_finite() && (at.0 - last.0).abs() + (at.1 - last.1).abs() > 2.0 {
+                        this.state.update(cx, |st, cx| st.menu_clear_highlight(cx));
+                    }
+                }));
+            for row in sub_rows {
+                sub_scroller = sub_scroller.child(row);
+            }
+
+            let mut sub_panel = div()
+                .id(("overlay-submenu-panel", sub_idx))
+                .occlude()
+                .absolute()
+                .left(px(sub_place.left))
+                .top(px(sub_place.top))
+                .w(px(sub_place.width))
+                .max_h(px(sub_place.height))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(theme.glass.menu_border)
+                .bg(theme.glass.menu)
+                .shadow(theme.raised_shadow())
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(sub_scroller);
+
+            if sub_place.scrolls && sub_max_scroll > 0.5 {
+                let track = (sub_view_h - 8.0).max(20.0);
+                let thumb_h = (track * sub_view_h / (sub_view_h + sub_max_scroll)).clamp(24.0, track);
+                let progress = (-sub_scroll_y / sub_max_scroll).clamp(0.0, 1.0);
+                sub_panel = sub_panel
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.))
+                            .top(px(4.))
+                            .w(px(6.))
+                            .h(px(track))
+                            .rounded_full()
+                            .bg(with_alpha(theme.muted_foreground, 0.12)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(2.))
+                            .top(px(4. + (track - thumb_h) * progress))
+                            .w(px(6.))
+                            .h(px(thumb_h))
+                            .rounded_full()
+                            .bg(with_alpha(theme.muted_foreground, 0.7)),
+                    );
+            }
+
+            submenu_panels.push(sub_panel.into_any_element());
+            prev_place = sub_place;
+            prev_items = &sub.items;
+            prev_pin_from = sub.items.len();
+            prev_footer_box = 0.0;
+            prev_scroll_y = sub_scroll_y;
+        }
+
+        *self.menu_panel_placements.borrow_mut() = placements;
+
         div()
             .absolute()
             .inset_0()
@@ -1674,6 +1759,223 @@ impl OverlayHostView {
                     ),
             )
             .child(panel)
+            .children(submenu_panels)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_menu_rows(
+        &self,
+        depth: usize,
+        items: &[PopupMenuItem],
+        highlight: Option<usize>,
+        open_child_parent_index: Option<usize>,
+        has_lead: bool,
+        accent: Hsla,
+        destructive: Hsla,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                PopupMenuItem::Separator => {
+                    rows.push(
+                        div()
+                            .my(px(4.))
+                            .h(px(1.))
+                            .w_full()
+                            .flex_none()
+                            .bg(theme.border)
+                            .into_any_element(),
+                    );
+                }
+                PopupMenuItem::Heading(text) => {
+                    rows.push(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .px(px(8.))
+                            // Exactly the height the menu was sized for (`item_height`), so
+                            // the last entry is never cut off.
+                            .h(px(zn_ui_state::item_height(item)))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted_foreground)
+                                    .child(text.clone()),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                PopupMenuItem::Action {
+                    label,
+                    icon: icon_name,
+                    shortcut,
+                    checked,
+                    danger,
+                    disabled,
+                    action,
+                } => {
+                    let fg = if *danger {
+                        theme.destructive
+                    } else {
+                        theme.popover_foreground
+                    };
+                    let hover_bg = if *danger {
+                        with_alpha(destructive, 0.12)
+                    } else {
+                        accent
+                    };
+                    let pressed_bg = theme.glass.pressed_fill(hover_bg);
+                    let row_glow = theme.glass.row_glow_shadows();
+                    let pressed_shadows = theme.glass.pressed_shadows();
+                    let highlighted =
+                        highlight == Some(idx) || open_child_parent_index == Some(idx);
+
+                    let mut row = div()
+                        .id(("overlay-menu-item", depth * 10_000 + idx))
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(5.))
+                        .px(px(8.))
+                        .h(px(zn_ui_state::item_height(item)))
+                        .when(!*disabled, move |d| {
+                            d.cursor_pointer()
+                                .relative()
+                                .hover(move |s| s.bg(hover_bg).shadow(row_glow))
+                                .active(move |s| s.bg(pressed_bg).shadow(pressed_shadows))
+                        })
+                        .when(highlighted, move |d| d.bg(hover_bg))
+                        .when(*disabled, |d| d.opacity(0.45));
+
+                    if !*disabled {
+                        if let MenuAction::Extra(zn_ui_state::ExtraAction::Enter(sub_items)) =
+                            action
+                        {
+                            let hover_items = sub_items.clone();
+                            let click_items = sub_items.clone();
+                            row = row
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.state.update(cx, |st, cx| {
+                                            st.open_menu_submenu(
+                                                depth,
+                                                idx,
+                                                hover_items.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.update(cx, |st, cx| {
+                                        st.open_menu_submenu(
+                                            depth,
+                                            idx,
+                                            click_items.clone(),
+                                            false,
+                                            cx,
+                                        );
+                                    });
+                                }));
+                        } else {
+                            let act = action.clone();
+                            let lbl = label.clone();
+                            row = row
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.state.update(cx, |st, cx| {
+                                            st.close_submenus_after(depth, cx);
+                                        });
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    // Never let closing the menu propagate or steal focus back from
+                                    // a newly opened dialog input or inline editor.
+                                    cx.stop_propagation();
+                                    this.execute_menu_item(lbl.clone(), act.clone(), cx);
+                                }));
+                        }
+                        row = row.child(glow_layer_rounded(theme, 5.));
+                    }
+
+                    let (display_label, effective_icon, has_submenu_chevron) =
+                        menu_row_presentation(label, icon_name.as_deref());
+
+                    if has_lead {
+                        let mut lead = div()
+                            .flex()
+                            .size(px(14.))
+                            .flex_none()
+                            .items_center()
+                            .justify_center();
+                        if *checked {
+                            lead = lead.child(icon("check", 14., fg));
+                        } else if let Some(ic) = effective_icon {
+                            let ic_color = if *danger {
+                                theme.destructive
+                            } else {
+                                theme.muted_foreground
+                            };
+                            lead = lead.child(icon(ic, 14., ic_color));
+                        }
+                        row = row.child(lead);
+                    }
+
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(13. * theme.scale))
+                            .text_color(fg)
+                            .child(display_label.to_owned()),
+                    );
+
+                    if let Some(sc) = shortcut {
+                        row = row.child(
+                            div()
+                                .ml(px(16.))
+                                .flex_none()
+                                .text_size(px(11.5 * theme.scale))
+                                .text_color(with_alpha(fg, 0.6))
+                                .whitespace_nowrap()
+                                .child(sc.clone()),
+                        );
+                    }
+
+                    if has_submenu_chevron {
+                        let chevron_color = if *danger {
+                            theme.destructive
+                        } else {
+                            theme.muted_foreground
+                        };
+                        row = row.child(
+                            div()
+                                .ml(px(8.))
+                                .flex()
+                                .size(px(14.))
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("chevron-right", 14., chevron_color)),
+                        );
+                    }
+
+                    rows.push(row.into_any_element());
+                }
+            }
+        }
+        rows
     }
 
     fn render_dialog(

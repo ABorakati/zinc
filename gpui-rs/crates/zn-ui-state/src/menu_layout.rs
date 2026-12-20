@@ -8,6 +8,10 @@ use crate::types::PopupMenuItem;
 pub const MENU_EDGE: f32 = 8.0;
 /// Padding (4 + 4) and border (1 + 1) around the entries.
 pub const MENU_CHROME: f32 = 10.0;
+/// Vertical inset from a panel's top edge to its first entry (1px border + 4px padding).
+pub const MENU_TOP_INSET: f32 = 5.0;
+/// Horizontal overlap between a parent menu panel and its cascading submenu.
+pub const SUBMENU_OVERLAP: f32 = 4.0;
 /// The narrowest and widest a menu is drawn.
 pub const MENU_MIN_WIDTH: f32 = 180.0;
 pub const MENU_MAX_WIDTH: f32 = 380.0;
@@ -79,6 +83,59 @@ pub fn place_menu(x: f32, y: f32, width: f32, full: f32, window: (f32, f32)) -> 
             (y, room, false)
         }
     };
+    MenuPlacement {
+        left,
+        top,
+        width,
+        height,
+        scrolls: full > height + 0.5,
+        opens_up,
+    }
+}
+
+/// Place a cascading popout submenu beside its `parent` panel, aligned with `anchor_y` (the top
+/// edge of the parent row in window coordinates).
+///
+/// Opens to the right of `parent` when it fits, flips to the left when it would overflow the
+/// right edge, and clamps/scrolls vertically inside the window edge space.
+pub fn place_submenu(
+    parent: MenuPlacement,
+    anchor_y: f32,
+    width: f32,
+    full: f32,
+    window: (f32, f32),
+) -> MenuPlacement {
+    let (win_w, win_h) = window;
+    let width = width.clamp(MENU_MIN_WIDTH, MENU_MAX_WIDTH);
+    let right_x = parent.left + parent.width - SUBMENU_OVERLAP;
+    let left_x = parent.left - width + SUBMENU_OVERLAP;
+    let fits_right = right_x + width <= win_w - MENU_EDGE + 0.5;
+    let fits_left = left_x >= MENU_EDGE - 0.5;
+    let left = if fits_right {
+        right_x
+    } else if fits_left {
+        left_x
+    } else {
+        let room_right = (win_w - MENU_EDGE - right_x).max(0.0);
+        let room_left = (parent.left + SUBMENU_OVERLAP - MENU_EDGE).max(0.0);
+        let raw = if room_right >= room_left {
+            right_x
+        } else {
+            left_x
+        };
+        raw.clamp(MENU_EDGE, (win_w - width - MENU_EDGE).max(MENU_EDGE))
+    };
+
+    let usable = (win_h - 2.0 * MENU_EDGE).max(0.0);
+    let desired_top =
+        (anchor_y - MENU_TOP_INSET).clamp(MENU_EDGE, (win_h - MENU_EDGE).max(MENU_EDGE));
+    let (top, height, opens_up) = if full <= usable {
+        let clamped_top = desired_top.min((win_h - MENU_EDGE - full).max(MENU_EDGE));
+        (clamped_top, full, clamped_top + 0.5 < desired_top)
+    } else {
+        (MENU_EDGE, usable, false)
+    };
+
     MenuPlacement {
         left,
         top,
@@ -168,5 +225,32 @@ mod tests {
     fn menu_stays_inside_the_window_sideways() {
         let p = place_menu(790.0, 10.0, 400.0, 100.0, (800.0, 600.0));
         assert!(p.left + p.width <= 800.0 - MENU_EDGE + 0.01);
+    }
+
+    #[test]
+    fn submenu_opens_to_the_right_aligned_with_parent_row() {
+        let parent = place_menu(100.0, 100.0, 220.0, 240.0, (1000.0, 700.0));
+        let sub = place_submenu(parent, 165.0, 200.0, 150.0, (1000.0, 700.0));
+        assert_eq!(sub.left, parent.left + parent.width - SUBMENU_OVERLAP);
+        assert_eq!(sub.top, 165.0 - MENU_TOP_INSET);
+        assert!(!sub.scrolls);
+    }
+
+    #[test]
+    fn submenu_flips_to_the_left_near_right_window_edge() {
+        let parent = place_menu(620.0, 100.0, 220.0, 240.0, (860.0, 700.0));
+        let sub = place_submenu(parent, 165.0, 200.0, 150.0, (860.0, 700.0));
+        assert_eq!(sub.left, parent.left - sub.width + SUBMENU_OVERLAP);
+        assert!(sub.left >= MENU_EDGE);
+        assert!(sub.left + sub.width <= parent.left + SUBMENU_OVERLAP + 0.01);
+    }
+
+    #[test]
+    fn tall_submenu_clamps_and_scrolls_inside_window() {
+        let parent = place_menu(100.0, 100.0, 220.0, 240.0, (1000.0, 500.0));
+        let sub = place_submenu(parent, 400.0, 200.0, 900.0, (1000.0, 500.0));
+        assert!(sub.scrolls);
+        assert_eq!(sub.top, MENU_EDGE);
+        assert_eq!(sub.height, 500.0 - 2.0 * MENU_EDGE);
     }
 }

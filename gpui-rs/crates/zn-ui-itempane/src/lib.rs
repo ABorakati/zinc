@@ -139,7 +139,6 @@ pub struct ItemPaneView {
     pub(crate) header_preview_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     #[cfg(not(target_arch = "wasm32"))]
     header_favicon_poll_host: Option<String>,
-    pub(crate) locate_menu_open: bool,
     pub(crate) attach_form_mode: AttachFormMode,
     pub(crate) adding_related: bool,
     /// Library items found for what is typed in the "Add Related" picker.
@@ -340,7 +339,6 @@ impl ItemPaneView {
             header_preview_scrollbar_bounds: Rc::new(RefCell::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
             header_favicon_poll_host: None,
-            locate_menu_open: false,
             attach_form_mode: AttachFormMode::None,
             adding_related: false,
             related_results: Vec::new(),
@@ -451,7 +449,6 @@ impl ItemPaneView {
             {
                 self.header_favicon_poll_host = None;
             }
-            self.locate_menu_open = false;
             self.scroll_spy_last_y.set(None);
             self.scroll_spy_jump_pending.set(false);
             self.attach_form_mode = AttachFormMode::None;
@@ -2355,6 +2352,15 @@ impl ItemPaneView {
             .overflow_hidden()
             .font_family(theme.font_sans.clone())
             .text_color(theme.foreground)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    if this.type_picker_open {
+                        this.type_picker_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(size_probe)
             .child(content)
     }

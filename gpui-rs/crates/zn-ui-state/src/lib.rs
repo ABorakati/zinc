@@ -105,7 +105,10 @@ pub use backend::{ExportFullRequest, ExportFullResult, ExportScope};
 pub use collection_style::*;
 pub use item_menu::{ItemMenuEntry, ItemMenuLayout};
 pub use read_aloud::ReadAloudPrefs;
-pub use menu_layout::{MenuPlacement, full_height, item_height, menu_width, place_menu};
+pub use menu_layout::{
+    MENU_TOP_INSET, MenuPlacement, SUBMENU_OVERLAP, full_height, item_height, menu_width,
+    place_menu, place_submenu,
+};
 pub use item_sections::{
     DragSectionPayload, ItemSection, SectionDestination, SectionMove, merge_section_order,
     move_section_before, section_order_to_ids, step_section,

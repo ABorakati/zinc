@@ -3,9 +3,9 @@
 //! collection…, Add to collection, My Publications, Create Bibliography from Items…,
 //! Export Item(s)… and Move to Storage Folder, plus the Locate engines the Locate menu reads.
 //!
-//! The popup menu has no nested lists, so a submenu replaces the open menu with its entries and
-//! starts with "Back" (see [`ExtraAction::Enter`]). Every entry runs through one
-//! [`MenuAction::Extra`] arm, so the shared action list stays small.
+//! Submenus (`ExtraAction::Enter`) open as cascading popout panels beside their parent entry
+//! (`OpenMenu::submenus`). Every entry runs through one [`MenuAction::Extra`] arm, so the
+//! shared action list stays small.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -27,7 +27,8 @@ use crate::locate::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::locate::{merge_engines, parse_zotero_engines};
 use crate::types::{
-    ActiveDialog, ActiveTab, LibraryView, MenuAction, OpenMenu, PopupMenuItem, ToastKind,
+    ActiveDialog, ActiveTab, LibraryView, MenuAction, OpenMenu, OpenSubmenu, PopupMenuItem,
+    ToastKind,
 };
 
 /// Opens a web address instead of the browser (tests only).
@@ -609,7 +610,7 @@ impl AppState {
         )
     }
 
-    fn locate_menu_items(&self, detail: Option<&ItemDetail>) -> Vec<PopupMenuItem> {
+    pub fn locate_menu_items(&self, detail: Option<&ItemDetail>) -> Vec<PopupMenuItem> {
         let Some(detail) = detail else {
             return vec![act("Nothing to look up", "globe", true, MenuAction::Noop)];
         };
@@ -626,7 +627,15 @@ impl AppState {
                 }
                 None => (true, MenuAction::Noop),
             };
-            out.push(act(entry.label, entry.icon, disabled, action));
+            out.push(PopupMenuItem::Action {
+                label: entry.label,
+                icon: Some(entry.icon.to_owned()),
+                shortcut: entry.hint,
+                checked: false,
+                danger: false,
+                disabled,
+                action,
+            });
         }
         out
     }
@@ -859,32 +868,31 @@ impl AppState {
     ) {
         match action {
             ExtraAction::Enter(items) => {
-                if let Some(menu) = previous {
-                    let mut shown = vec![act(
-                        "‹ Back",
-                        "chevron-left",
-                        false,
-                        extra(ExtraAction::Replace(menu.items.clone())),
-                    )];
-                    shown.push(PopupMenuItem::Separator);
-                    shown.extend(items);
-                    self.open_menu = Some(OpenMenu {
-                        position: menu.position,
-                        width: menu.width,
-                        items: shown,
+                if let Some(mut menu) = previous {
+                    let parent_index = find_submenu_parent_index(&menu, &items);
+                    let width = menu.width;
+                    if let Some(last) = menu.submenus.last_mut() {
+                        last.highlight = Some(parent_index);
+                    } else {
+                        menu.highlight = Some(parent_index);
+                    }
+                    menu.submenus.push(OpenSubmenu {
+                        parent_index,
+                        width,
+                        items,
                         highlight: None,
                     });
+                    self.open_menu = Some(menu);
                     cx.notify();
                 }
             }
             ExtraAction::Replace(items) => {
-                if let Some(menu) = previous {
-                    self.open_menu = Some(OpenMenu {
-                        position: menu.position,
-                        width: menu.width,
-                        items,
-                        highlight: None,
-                    });
+                if let Some(mut menu) = previous {
+                    if menu.submenus.pop().is_none() {
+                        menu.items = items;
+                        menu.highlight = None;
+                    }
+                    self.open_menu = Some(menu);
                     cx.notify();
                 }
             }
@@ -1184,14 +1192,15 @@ impl AppState {
         cx.notify();
     }
 
-    /// Move the highlight of the open popup menu (arrow keys, Home, End). The highlight skips
-    /// dividers, headings and greyed-out entries, and wraps around. Returns whether a menu is open.
+    /// Move the highlight of the deepest open popup menu (arrow keys, Home, End). The highlight
+    /// skips dividers, headings and greyed-out entries, and wraps around. Returns whether a menu
+    /// is open.
     pub fn menu_navigate(&mut self, nav: MenuNav, cx: &mut Context<Self>) -> bool {
         let Some(menu) = self.open_menu.as_mut() else {
             return false;
         };
-        let usable: Vec<usize> = menu
-            .items
+        let (items, highlight) = menu.active_items_and_highlight_mut();
+        let usable: Vec<usize> = items
             .iter()
             .enumerate()
             .filter_map(|(i, item)| match item {
@@ -1199,7 +1208,7 @@ impl AppState {
                 _ => None,
             })
             .collect();
-        let at = menu.highlight.and_then(|h| usable.iter().position(|&i| i == h));
+        let at = (*highlight).and_then(|h| usable.iter().position(|&i| i == h));
         let next = match (nav, at) {
             (_, _) if usable.is_empty() => None,
             (MenuNav::First, _) | (MenuNav::Next, None) => usable.first().copied(),
@@ -1207,26 +1216,101 @@ impl AppState {
             (MenuNav::Next, Some(p)) => Some(usable[(p + 1) % usable.len()]),
             (MenuNav::Previous, Some(p)) => Some(usable[(p + usable.len() - 1) % usable.len()]),
         };
-        if menu.highlight != next {
-            menu.highlight = next;
+        if *highlight != next {
+            *highlight = next;
             cx.notify();
         }
         true
     }
 
-    /// Forget the keyboard highlight (the mouse took over).
-    pub fn menu_clear_highlight(&mut self, cx: &mut Context<Self>) {
+    /// Open (or switch) the cascading popout submenu hanging off entry `parent_index` of the
+    /// menu at `depth` (`0` = root menu, `1+` = nested submenu). Closes any deeper submenus.
+    pub fn open_menu_submenu(
+        &mut self,
+        depth: usize,
+        parent_index: usize,
+        items: Vec<PopupMenuItem>,
+        highlight_first: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.open_menu.as_mut() else {
+            return;
+        };
+        if depth > menu.submenus.len() {
+            return;
+        }
+        if let Some(existing) = menu.submenus.get(depth) {
+            if existing.parent_index == parent_index
+                && menu.submenus.len() == depth + 1
+                && (!highlight_first || existing.highlight.is_some())
+            {
+                return;
+            }
+        }
+        menu.submenus.truncate(depth);
+        if depth == 0 {
+            menu.highlight = Some(parent_index);
+        } else if let Some(parent) = menu.submenus.get_mut(depth - 1) {
+            parent.highlight = Some(parent_index);
+        }
+        let initial_highlight = if highlight_first {
+            items.iter().position(|it| {
+                matches!(it, PopupMenuItem::Action { disabled: false, .. })
+            })
+        } else {
+            None
+        };
+        let width = menu.width;
+        menu.submenus.push(OpenSubmenu {
+            parent_index,
+            width,
+            items,
+            highlight: initial_highlight,
+        });
+        cx.notify();
+    }
+
+    /// Close all cascading popout submenus deeper than `depth` (`0` keeps only the root menu).
+    pub fn close_submenus_after(&mut self, depth: usize, cx: &mut Context<Self>) {
         if let Some(menu) = self.open_menu.as_mut() {
-            if menu.highlight.take().is_some() {
+            if menu.submenus.len() > depth {
+                menu.submenus.truncate(depth);
                 cx.notify();
             }
         }
     }
 
-    /// The highlighted entry's label and action, as a click on it would give.
+    /// Close the deepest open cascading submenu and return keyboard focus to its parent entry.
+    pub fn pop_menu_submenu(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.open_menu.as_mut() else {
+            return false;
+        };
+        let Some(popped) = menu.submenus.pop() else {
+            return false;
+        };
+        if let Some(parent) = menu.submenus.last_mut() {
+            parent.highlight = Some(popped.parent_index);
+        } else {
+            menu.highlight = Some(popped.parent_index);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Forget the keyboard highlight on the deepest active menu (the mouse took over).
+    pub fn menu_clear_highlight(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.open_menu.as_mut() {
+            let (_, highlight) = menu.active_items_and_highlight_mut();
+            if highlight.take().is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// The highlighted entry's label and action in the deepest active menu.
     pub fn menu_highlighted(&self) -> Option<(String, MenuAction)> {
         let menu = self.open_menu.as_ref()?;
-        match menu.items.get(menu.highlight?)? {
+        match menu.active_items().get(menu.active_highlight()?)? {
             PopupMenuItem::Action {
                 label,
                 action,
@@ -1237,16 +1321,65 @@ impl AppState {
         }
     }
 
-    /// The "‹ Back" entry of a submenu, if the open menu is one.
-    pub fn menu_back_action(&self) -> Option<(String, MenuAction)> {
+    /// The highlighted entry's `(depth, index, label, action)` in the deepest active menu.
+    pub fn menu_highlighted_entry(&self) -> Option<(usize, usize, String, MenuAction)> {
         let menu = self.open_menu.as_ref()?;
-        match menu.items.first()? {
-            PopupMenuItem::Action { label, action, .. } if label.starts_with('‹') => {
-                Some((label.clone(), action.clone()))
-            }
+        let depth = menu.active_depth();
+        let idx = menu.active_highlight()?;
+        match menu.active_items().get(idx)? {
+            PopupMenuItem::Action {
+                label,
+                action,
+                disabled: false,
+                ..
+            } => Some((depth, idx, label.clone(), action.clone())),
             _ => None,
         }
     }
+
+    /// Whether a cascading submenu is currently open (can be popped with Left).
+    pub fn has_open_submenu(&self) -> bool {
+        self.open_menu
+            .as_ref()
+            .is_some_and(|m| !m.submenus.is_empty())
+    }
+}
+
+fn find_submenu_parent_index(menu: &OpenMenu, target: &[PopupMenuItem]) -> usize {
+    let items = menu.active_items();
+    let matches_target = |candidate: &[PopupMenuItem]| -> bool {
+        candidate.len() == target.len()
+            && candidate.iter().zip(target.iter()).all(|(a, b)| match (a, b) {
+                (
+                    PopupMenuItem::Action { label: la, .. },
+                    PopupMenuItem::Action { label: lb, .. },
+                ) => la == lb,
+                (PopupMenuItem::Heading(ha), PopupMenuItem::Heading(hb)) => ha == hb,
+                (PopupMenuItem::Separator, PopupMenuItem::Separator) => true,
+                _ => false,
+            })
+    };
+    if let Some(hi) = menu.active_highlight() {
+        if let Some(PopupMenuItem::Action {
+            action: MenuAction::Extra(ExtraAction::Enter(cand)),
+            ..
+        }) = items.get(hi)
+        {
+            if matches_target(cand) {
+                return hi;
+            }
+        }
+    }
+    items
+        .iter()
+        .position(|it| match it {
+            PopupMenuItem::Action {
+                action: MenuAction::Extra(ExtraAction::Enter(cand)),
+                ..
+            } => matches_target(cand),
+            _ => false,
+        })
+        .unwrap_or(0)
 }
 
 /// What a key press meant at the window level (see [`AppState::handle_global_key`]).

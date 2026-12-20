@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, AsyncApp, Context, CursorStyle, Div, ElementId, Focusable,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render,
-    SharedString, Stateful, WeakEntity, Window, div, point, prelude::*, px,
+    Anchor, AnyElement, AsyncApp, Context, CursorStyle, Div, ElementId, Focusable, FontWeight,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render, SharedString,
+    Stateful, WeakEntity, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use serde_json::Value;
 use zn_db::db::attachments::update_attachment_fields;
@@ -1183,7 +1183,7 @@ pub fn render_info_section(
                     |p| p.plan.to_label.clone(),
                 );
                 let hover_bg = theme.accent;
-                let mut stack = div().flex().flex_col().w_full().gap(px(4.)).child(
+                let mut stack = div().relative().w_full().child(
                     div()
                         .id("ip-item-type-btn")
                         .flex()
@@ -1203,6 +1203,7 @@ pub fn render_info_section(
                         .py(px(3.))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.toggle_type_picker(cx);
                         }))
@@ -1224,16 +1225,18 @@ pub fn render_info_section(
                         .occlude()
                         .flex()
                         .flex_col()
-                        .w_full()
+                        .w(px(220.))
                         .max_h(px(240.))
                         .overflow_y_scroll()
                         .track_scroll(&view.type_picker_scroll)
-                        .rounded(px(6.))
+                        .rounded(px(8.))
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.popover)
-                        .p(px(3.))
-                        .pr(px(9.));
+                        .shadow(theme.raised_shadow())
+                        .p(px(4.))
+                        .pr(px(10.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                     for (type_id, label) in item_type_options(&item_type_id) {
                         let is_current = type_id == item_type_id;
                         let key = item_key.clone();
@@ -1247,7 +1250,7 @@ pub fn render_info_section(
                                 .gap(px(6.))
                                 .rounded(px(4.))
                                 .px(px(6.))
-                                .py(px(3.))
+                                .py(px(4.))
                                 .cursor_pointer()
                                 .when(is_current, |d| d.bg(theme.primary_soft))
                                 .hover(move |s| s.bg(hover_bg))
@@ -1271,11 +1274,23 @@ pub fn render_info_section(
                                 ),
                         );
                     }
-                    let mut list_wrap = div().relative().w_full().child(list);
+                    let mut list_wrap = div().relative().w(px(220.)).child(list);
                     if let Some(thumb) = scroll_thumb_overlay(&view.type_picker_scroll, theme) {
                         list_wrap = list_wrap.child(thumb);
                     }
-                    stack = stack.child(list_wrap);
+                    stack = stack.child(
+                        div()
+                            .absolute()
+                            .top_full()
+                            .left_0()
+                            .mt(px(4.))
+                            .child(deferred(
+                                anchored()
+                                    .anchor(Anchor::TopLeft)
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(list_wrap),
+                            )),
+                    );
                 }
                 stack.into_any_element()
             } else {

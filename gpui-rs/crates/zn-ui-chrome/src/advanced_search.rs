@@ -11,9 +11,9 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use gpui::{
-    div, px, AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
-    Styled, Window,
+    anchored, deferred, div, px, Anchor, AnyElement, AppContext, Context, Entity, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::backend::saved_search_full::{self, SavedSearchPreview};
 use zn_ui_state::{
@@ -1080,102 +1080,156 @@ pub fn render(
             .bg(theme.muted)
             .p(px(8.));
 
+        let mut field_wrap = div().relative().flex_none().child(
+            div()
+                .id(("ss-row-field-btn", idx))
+                .flex()
+                .h(px(30.))
+                .w(px(116.))
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .px(px(8.))
+                .cursor_pointer()
+                .when(field_open, |d| {
+                    d.bg(theme.primary_tint).border_color(theme.primary_line)
+                })
+                .when(!field_open, |d| {
+                    d.bg(theme.background)
+                        .border_color(theme.input)
+                        .hover(move |s| s.border_color(hover_border))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.advanced_search.expanded_picker =
+                        if this.advanced_search.expanded_picker == Some((idx, true)) {
+                            None
+                        } else {
+                            Some((idx, true))
+                        };
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(saved_search_full::field_label(&row.field)),
+                )
+                .child(icon("chevron-down", 12., theme.muted_foreground)),
+        );
+        if field_open {
+            let picker = field_picker(st, idx, theme, hover_border, cx);
+            let popover = div()
+                .occlude()
+                .w(px(300.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow(theme.raised_shadow())
+                .p(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(picker);
+            field_wrap = field_wrap.child(
+                div().absolute().top_full().left_0().mt(px(4.)).child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopLeft)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(popover),
+                    )
+                    .with_priority(1),
+                ),
+            );
+        }
+
+        let mut op_wrap = div().relative().flex_none().child(
+            div()
+                .id(("ss-row-op-btn", idx))
+                .flex()
+                .h(px(30.))
+                .w(px(126.))
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .px(px(8.))
+                .cursor_pointer()
+                .when(op_open, |d| {
+                    d.bg(theme.primary_tint).border_color(theme.primary_line)
+                })
+                .when(!op_open, |d| {
+                    d.bg(theme.background)
+                        .border_color(theme.input)
+                        .hover(move |s| s.border_color(hover_border))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.advanced_search.expanded_picker =
+                        if this.advanced_search.expanded_picker == Some((idx, false)) {
+                            None
+                        } else {
+                            Some((idx, false))
+                        };
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(saved_search_full::operator_label(&row.operator).to_owned()),
+                )
+                .child(icon("chevron-down", 12., theme.muted_foreground)),
+        );
+        if op_open {
+            let picker = operator_picker(st, idx, theme, hover_border, cx);
+            let popover = div()
+                .occlude()
+                .w(px(220.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow(theme.raised_shadow())
+                .p(px(8.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(picker);
+            op_wrap = op_wrap.child(
+                div().absolute().top_full().left_0().mt(px(4.)).child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopLeft)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(popover),
+                    )
+                    .with_priority(1),
+                ),
+            );
+        }
+
         let controls = div()
             .flex()
             .items_center()
             .gap(px(6.))
             .w_full()
             // Field selector pill
-            .child(
-                div()
-                    .id(("ss-row-field-btn", idx))
-                    .flex()
-                    .h(px(30.))
-                    .w(px(116.))
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .when(field_open, |d| {
-                        d.bg(theme.primary_tint).border_color(theme.primary_line)
-                    })
-                    .when(!field_open, |d| {
-                        d.bg(theme.background)
-                            .border_color(theme.input)
-                            .hover(move |s| s.border_color(hover_border))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.advanced_search.expanded_picker =
-                            if this.advanced_search.expanded_picker == Some((idx, true)) {
-                                None
-                            } else {
-                                Some((idx, true))
-                            };
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(saved_search_full::field_label(&row.field)),
-                    )
-                    .child(icon("chevron-down", 12., theme.muted_foreground)),
-            )
+            .child(field_wrap)
             // Operator selector pill
-            .child(
-                div()
-                    .id(("ss-row-op-btn", idx))
-                    .flex()
-                    .h(px(30.))
-                    .w(px(126.))
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(4.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .px(px(8.))
-                    .cursor_pointer()
-                    .when(op_open, |d| {
-                        d.bg(theme.primary_tint).border_color(theme.primary_line)
-                    })
-                    .when(!op_open, |d| {
-                        d.bg(theme.background)
-                            .border_color(theme.input)
-                            .hover(move |s| s.border_color(hover_border))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.advanced_search.expanded_picker =
-                            if this.advanced_search.expanded_picker == Some((idx, false)) {
-                                None
-                            } else {
-                                Some((idx, false))
-                            };
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(
-                                saved_search_full::operator_label(&row.operator).to_owned(),
-                            ),
-                    )
-                    .child(icon("chevron-down", 12., theme.muted_foreground)),
-            )
+            .child(op_wrap)
             // Value text input
             .child(div().flex_1().min_w_0().child(row.input.clone()))
             // Remove row button
@@ -1218,14 +1272,6 @@ pub fn render(
 
         row_block = row_block.child(controls);
 
-        if field_open {
-            let picker = field_picker(st, idx, theme, hover_border, cx);
-            row_block = row_block.child(picker);
-        }
-        if op_open {
-            let picker = operator_picker(st, idx, theme, hover_border, cx);
-            row_block = row_block.child(picker);
-        }
         if let Some(extra) = typed_controls(st, idx, state, theme, hover_border, cx) {
             row_block = row_block.child(extra);
         }
@@ -1501,6 +1547,14 @@ pub fn render(
         .flex_col()
         .gap(px(12.))
         .w_full()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                if this.advanced_search.expanded_picker.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
         .child(dialog_title(
             if is_edit {
                 "Edit Saved Search"

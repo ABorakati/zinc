@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gpui::{
-    AnyElement, App, AppContext, AsyncApp, Context, Div, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, Keystroke, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity,
-    Window, div, px, relative, rgb,
+    Anchor, AnyElement, App, AppContext, AsyncApp, Context, Div, ElementId, Entity, FontWeight,
+    Hsla, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
+    PathPromptOptions, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, WeakEntity, Window, anchored, deferred, div, px, relative, rgb,
 };
 use zn_cite_runtime::{
     CiteRuntimeEngine, CiteprocJsSource, CiteprocJsStatus, EnginePreviewOutput, RepoStyleEntry,
@@ -6711,15 +6711,11 @@ impl SettingsView {
             )
             .child(icon("chevrons-up-down", 14., theme.muted_foreground));
 
-        let mut picker = div()
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(8.))
-            .child(trigger);
+        let mut trigger_wrap = div().relative().child(trigger);
 
         if is_open {
             let mut menu = div()
+                .occlude()
                 .w(px(230.))
                 .flex()
                 .flex_col()
@@ -6729,7 +6725,8 @@ impl SettingsView {
                 .border_color(theme.border)
                 .bg(theme.popover)
                 .p(px(4.))
-                .shadow(theme.raised_shadow());
+                .shadow(theme.raised_shadow())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
             for (idx, &choice) in FontChoice::ALL.iter().enumerate() {
                 let active = choice == snap.font_choice;
@@ -6775,11 +6772,27 @@ impl SettingsView {
                         ),
                 );
             }
-            picker = picker.child(menu);
+            trigger_wrap = trigger_wrap.child(
+                div().absolute().top(px(32.)).left_0().child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopLeft)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu),
+                    )
+                    .with_priority(1),
+                ),
+            );
         }
 
         // Live appearance preview showing section header, card surface, heading font, and UI font
-        picker.child(render_appearance_preview(theme))
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(8.))
+            .child(trigger_wrap)
+            .child(render_appearance_preview(theme))
     }
 
     fn render_cite_engine_cards(

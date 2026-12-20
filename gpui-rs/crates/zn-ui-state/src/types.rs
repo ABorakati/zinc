@@ -826,6 +826,17 @@ pub enum PopupMenuItem {
     Separator,
 }
 
+/// One open cascading popout submenu panel hanging off its parent menu's `parent_index` entry.
+#[derive(Debug, Clone)]
+pub struct OpenSubmenu {
+    /// Index into the parent menu's `items` that opened this submenu.
+    pub parent_index: usize,
+    pub width: f32,
+    pub items: Vec<PopupMenuItem>,
+    /// The entry the arrow keys are on (an index into `items`); `None` until a key moves it.
+    pub highlight: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenMenu {
     pub position: Point<Pixels>,
@@ -833,6 +844,36 @@ pub struct OpenMenu {
     pub items: Vec<PopupMenuItem>,
     /// The entry the arrow keys are on (an index into `items`); `None` until a key moves it.
     pub highlight: Option<usize>,
+    /// Open cascading popout submenus, shallowest (depth 1) to deepest.
+    pub submenus: Vec<OpenSubmenu>,
+}
+
+impl OpenMenu {
+    /// Items of the deepest active menu (the last open submenu, or the root menu).
+    pub fn active_items(&self) -> &[PopupMenuItem] {
+        self.submenus.last().map_or(&self.items, |sub| &sub.items)
+    }
+
+    /// Highlight index of the deepest active menu.
+    pub fn active_highlight(&self) -> Option<usize> {
+        self.submenus
+            .last()
+            .map_or(self.highlight, |sub| sub.highlight)
+    }
+
+    /// Depth of the deepest active menu (`0` = root menu, `1+` = popout submenu level).
+    pub fn active_depth(&self) -> usize {
+        self.submenus.len()
+    }
+
+    /// Mutable access to the deepest active menu's items and highlight.
+    pub fn active_items_and_highlight_mut(&mut self) -> (&[PopupMenuItem], &mut Option<usize>) {
+        if let Some(sub) = self.submenus.last_mut() {
+            (&sub.items, &mut sub.highlight)
+        } else {
+            (&self.items, &mut self.highlight)
+        }
+    }
 }
 
 /// A change applied to every item in a selection.

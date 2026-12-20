@@ -6,10 +6,11 @@
 use std::collections::HashSet;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, AsyncApp, Context, CursorStyle, Entity, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    Anchor, AnyElement, AnyView, App, AppContext, AsyncApp, Context, CursorStyle, Entity,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, deferred, div,
+    px,
 };
 use zn_ui_state::{
     AppState, CiteEngine, CitePreviewSample, ItemSummary, RepoStyleEntry, StyleCatalogEntry,
@@ -2462,7 +2463,17 @@ impl Render for EdgeCiteSidebarView {
                 .border_color(theme.border)
                 .bg(with_alpha(theme.popover, surface_alpha))
                 .text_color(theme.popover_foreground)
-                .font_family(theme.font_sans.clone());
+                .font_family(theme.font_sans.clone())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.format_dropdown_open || this.style_dropdown_open {
+                            this.format_dropdown_open = false;
+                            this.style_dropdown_open = false;
+                            cx.notify();
+                        }
+                    }),
+                );
             let layer_surface = self.layer_surface;
             let gutter = window.viewport_size().width - px(sidebar_w);
             let wrap_panel = |panel: AnyElement| {
@@ -2773,6 +2784,7 @@ impl Render for EdgeCiteSidebarView {
                         .hover(move |s| s.bg(primary_hover))
                 })
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_format_dropdown(cx);
                 }))
@@ -2832,6 +2844,7 @@ impl Render for EdgeCiteSidebarView {
                         .hover(move |s| s.bg(primary_hover))
                 })
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_style_dropdown(cx);
                 }))
@@ -2865,7 +2878,9 @@ impl Render for EdgeCiteSidebarView {
                     },
                 ));
 
-            let format_and_style_row = div()
+            let dropdown_w = (sidebar_w - 22.0).max(260.0);
+            let mut format_and_style_row = div()
+                .relative()
                 .flex_none()
                 .flex()
                 .flex_row()
@@ -2875,44 +2890,23 @@ impl Render for EdgeCiteSidebarView {
                 .child(format_dropdown_btn)
                 .child(active_style_btn);
 
-            let search_bar = div()
-                .id("edge-cite-search")
-                .debug_selector(|| "edge-cite-search".into())
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .w_full()
-                .child(icon("search", 14., theme.muted_foreground))
-                .child(div().flex_1().min_w_0().child(self.search_input.clone()));
-
-            let mut body = div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .pl(px(12.))
-                .pr(px(10.))
-                .py(px(10.))
-                .gap(px(8.))
-                .child(format_and_style_row);
-
             if fmt_open {
                 let mut menu = div()
                     .id("edge-cite-format-dropdown-menu")
                     .debug_selector(|| "edge-cite-format-dropdown-menu".into())
+                    .occlude()
                     .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .w_full()
+                    .w(px(dropdown_w))
                     .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)
-                    .shadow(theme.card_shadow())
-                    .p(px(4.));
+                    .shadow(theme.raised_shadow())
+                    .p(px(4.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                 for (idx, fmt) in UniversalCiteFormat::ALL.iter().copied().enumerate() {
                     let is_sel = fmt == active_fmt;
                     menu = menu.child(
@@ -2989,7 +2983,17 @@ impl Render for EdgeCiteSidebarView {
                             ),
                     );
                 }
-                body = body.child(menu);
+                format_and_style_row = format_and_style_row.child(
+                    div().absolute().top_full().left_0().mt(px(4.)).child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::TopLeft)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(menu),
+                        )
+                        .with_priority(1),
+                    ),
+                );
             } else if style_open {
                 let active_style_norm = normalize_style_id(&cite_style);
                 let style_panel = render_style_picker_panel(
@@ -3003,25 +3007,58 @@ impl Render for EdgeCiteSidebarView {
                     &theme,
                     cx,
                 );
-                body = body.child(
-                    div()
-                        .id("edge-cite-style-dropdown-menu")
-                        .debug_selector(|| "edge-cite-style-dropdown-menu".into())
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .rounded(px(theme.radius_md))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.popover)
-                        .shadow(theme.card_shadow())
-                        .p(px(8.))
-                        .child(style_panel),
+                let menu = div()
+                    .id("edge-cite-style-dropdown-menu")
+                    .debug_selector(|| "edge-cite-style-dropdown-menu".into())
+                    .occlude()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .w(px(dropdown_w))
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow(theme.raised_shadow())
+                    .p(px(8.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(style_panel);
+                format_and_style_row = format_and_style_row.child(
+                    div().absolute().top_full().left_0().mt(px(4.)).child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::TopLeft)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(menu),
+                        )
+                        .with_priority(1),
+                    ),
                 );
             }
 
-            body = body.child(search_bar);
+            let search_bar = div()
+                .id("edge-cite-search")
+                .debug_selector(|| "edge-cite-search".into())
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .w_full()
+                .child(icon("search", 14., theme.muted_foreground))
+                .child(div().flex_1().min_w_0().child(self.search_input.clone()));
+
+            let mut body = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pl(px(12.))
+                .pr(px(10.))
+                .py(px(10.))
+                .gap(px(8.))
+                .child(format_and_style_row)
+                .child(search_bar);
 
             if let Some(ref copied_preview) = self.copied_flash {
                 body = body.child(

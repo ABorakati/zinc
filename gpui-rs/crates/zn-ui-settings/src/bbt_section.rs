@@ -11,8 +11,9 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, PathPromptOptions, WeakEntity};
 use gpui::{
-    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    Anchor, AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, anchored, deferred, div, px,
 };
 use zn_services::bbt_service::{
     AutoExport, AutoExportStatus, BbtExportFormat, BbtSettings, DoiAndUrl, FormulaPreview,
@@ -1124,10 +1125,9 @@ fn scope_dropdown(
                 .child(current_label.to_owned()),
         )
         .child(icon("chevrons-up-down", 14., theme.muted_foreground));
-    let mut wrapper = div().flex().flex_col().child(trigger);
+    let mut wrapper = div().relative().flex().flex_col().child(trigger);
     if open {
         let mut menu = div()
-            .mt(px(4.))
             .w(px(280.))
             .max_h(px(240.))
             .id("settings-bbt-add-scope-menu")
@@ -1185,7 +1185,18 @@ fn scope_dropdown(
                     ),
             );
         }
-        wrapper = wrapper.child(menu);
+        wrapper = wrapper.child(
+            div()
+                .absolute()
+                .top(px(32.))
+                .left_0()
+                .child(deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu),
+                )),
+        );
     }
     wrapper.into_any_element()
 }

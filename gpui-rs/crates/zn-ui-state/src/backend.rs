@@ -7281,6 +7281,7 @@ impl AppState {
             width,
             items,
             highlight: None,
+            submenus: Vec::new(),
         });
         cx.notify();
     }

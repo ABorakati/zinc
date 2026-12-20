@@ -9,7 +9,7 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, ScrollHandle, SharedString, Stateful,
     StyledText, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
-use zn_ui_state::{AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem, ToastKind};
+use zn_ui_state::{AttachmentKind, ItemDetail, ItemSection, MenuAction, PopupMenuItem};
 use zn_ui_theme::bidi::{bidi_isolate, field_direction, Dir};
 use zn_ui_theme::{
     ScrollEdges, ScrollInertia, ThemeTokens, glow_layer, icon, inertia_listener, item_type_icon,
@@ -186,7 +186,6 @@ pub fn render_header(
             child_pdf,
         )
     };
-    let locate_open = view.locate_menu_open;
 
     let (pane_w, _pane_h) = view.pane_size.get();
     let narrow = pane_w < 460.0;
@@ -640,26 +639,8 @@ pub fn render_header(
     };
 
     let locate_btn = {
-        let hover_bg = if locate_open {
-            theme.primary_tint
-        } else {
-            theme.muted
-        };
-        let btn_bg = if locate_open {
-            theme.primary_soft
-        } else {
-            theme.background
-        };
-        let btn_border = if locate_open {
-            theme.primary_line
-        } else {
-            theme.input
-        };
-        let btn_fg = if locate_open {
-            theme.primary_deep
-        } else {
-            theme.foreground
-        };
+        let hover_bg = theme.muted;
+        let detail_for_locate = detail.clone();
 
         div()
             .id("ip-action-locate")
@@ -672,32 +653,35 @@ pub fn render_header(
             .rounded(px(7.))
             .px(px(sec_btn_px))
             .border_1()
-            .border_color(btn_border)
-            .bg(btn_bg)
+            .border_color(theme.input)
+            .bg(theme.background)
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                cx.stop_propagation();
-                this.locate_menu_open = !this.locate_menu_open;
-                cx.notify();
-            }))
-            .child(icon("compass", 13., btn_fg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _window: &mut Window, cx| {
+                    cx.stop_propagation();
+                    let detail = detail_for_locate.clone();
+                    let pos = point(
+                        (ev.position.x - px(16.)).max(px(8.)),
+                        ev.position.y + px(14.),
+                    );
+                    this.state.update(cx, |s, cx| {
+                        let items = s.locate_menu_items(Some(&detail));
+                        s.open_popup_menu(pos, 240.0, items, cx);
+                    });
+                }),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(icon("compass", 13., theme.foreground))
             .child(
                 div()
                     .text_size(px(12. * theme.scale))
-                    .text_color(btn_fg)
+                    .text_color(theme.foreground)
                     .whitespace_nowrap()
                     .child("Locate"),
             )
-            .child(icon(
-                if locate_open {
-                    "chevron-up"
-                } else {
-                    "chevron-down"
-                },
-                11.,
-                theme.muted_foreground,
-            ))
+            .child(icon("chevron-down", 11., theme.muted_foreground))
     };
 
     let find_fulltext_btn = (!has_pdf).then(|| {
@@ -925,123 +909,6 @@ pub fn render_header(
         );
     }
 
-    // Inline Locate dropdown: View Online, Library Lookup, Search Google Scholar, Show File, then
-    // the engines chosen in Settings (the old app's Locate menu).
-    let locate_panel = if locate_open {
-        let (entries, engines_from) = view.state.read(cx).locate_entries_for(detail);
-
-        let mut panel = div()
-            .mt(px(8.))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .shadow(theme.sm_shadow())
-            .p(px(4.))
-            .gap(px(2.))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        for (idx, entry) in entries.into_iter().enumerate() {
-            if idx == engines_from && idx > 0 {
-                panel = panel.child(
-                    div()
-                        .flex_none()
-                        .my(px(3.))
-                        .h(px(1.))
-                        .w_full()
-                        .bg(theme.border_soft),
-                );
-            }
-            let target = entry.target.clone();
-            let enabled = target.is_some();
-            let hover_bg = theme.accent;
-            let row_fg = if enabled {
-                theme.foreground
-            } else {
-                with_alpha(theme.muted_foreground, 0.55)
-            };
-            let ic_fg = if enabled {
-                theme.primary_deep
-            } else {
-                with_alpha(theme.muted_foreground, 0.45)
-            };
-            let eng_label = entry.label.clone();
-
-            let mut row = div()
-                .id(SharedString::from(format!("ip-locate-{idx}")))
-                .flex()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .h(px(28.))
-                .rounded(px(5.))
-                .px(px(8.))
-                .gap(px(8.))
-                .child(icon(entry.icon, 13., ic_fg))
-                .child(
-                    div()
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(px(12. * theme.scale))
-                        .text_color(row_fg)
-                        .child(entry.label.clone()),
-                )
-                .when_some(entry.hint.clone(), |d, h| {
-                    d.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_right()
-                            .text_size(px(10.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(h),
-                    )
-                });
-
-            if let Some(target) = target {
-                row = row
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        cx.stop_propagation();
-                        this.locate_menu_open = false;
-                        let target = target.clone();
-                        let label = eng_label.clone();
-                        this.state.update(cx, |s, cx| match target {
-                            zn_ui_state::locate::LocateTarget::Url(url) => {
-                                if s.open_link(&url, cx) {
-                                    s.toast(
-                                        format!("Opened in {label}"),
-                                        Some(url),
-                                        ToastKind::Info,
-                                        cx,
-                                    );
-                                }
-                            }
-                            zn_ui_state::locate::LocateTarget::ShowFile(key) => {
-                                s.run_menu_action(MenuAction::ShowAttachmentFile(vec![key]), cx);
-                            }
-                        });
-                        cx.notify();
-                    }));
-            }
-
-            panel = panel.child(row);
-        }
-
-        Some(panel)
-    } else {
-        None
-    };
-
     let compact_thumb = (!is_minimal && !is_stage && has_tall_preview).then(|| {
         let thumb_w = if pane_w < 350.0 { 116.0 } else { 136.0 };
         let thumb_h = (h - 86.0).round().clamp(96.0, 154.0);
@@ -1063,10 +930,9 @@ pub fn render_header(
     };
 
     let fixed_h = !editing_title
-        && !locate_open
         && !view.header_authors_expanded
         && (has_tall_preview || view.header_height_custom);
-    let has_min_h = editing_title || locate_open || view.header_authors_expanded;
+    let has_min_h = editing_title || view.header_authors_expanded;
     let stage_fill = fixed_h && is_stage && has_tall_preview;
     let compact_fill = fixed_h && !is_stage && has_tall_preview;
 
@@ -1145,8 +1011,7 @@ pub fn render_header(
             |d| d.min_h(px(h)),
         )
         .child(upper_body)
-        .child(actions_row)
-        .when_some(locate_panel, |d, el| d.child(el));
+        .child(actions_row);
 
     let header_scroll_viewport = div()
         .id("ip-header-scroll")

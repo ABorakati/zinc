@@ -144,7 +144,7 @@ fn menu_labels(h: &ZnTestHarness, cx: &mut gpui::App) -> Vec<String> {
         .read(cx)
         .open_menu
         .as_ref()
-        .map(|m| labels(&m.items))
+        .map(|m| labels(m.active_items()))
         .unwrap_or_default()
 }
 
@@ -160,7 +160,7 @@ fn click(h: &ZnTestHarness, cx: &mut gpui::App, label: &str) {
     let (action, disabled) = {
         let st = h.state.read(cx);
         let menu = st.open_menu.as_ref().expect("a menu is open");
-        menu.items
+        menu.active_items()
             .iter()
             .find_map(|i| match i {
                 PopupMenuItem::Action {
@@ -174,7 +174,7 @@ fn click(h: &ZnTestHarness, cx: &mut gpui::App, label: &str) {
             .unwrap_or_else(|| {
                 panic!(
                     "the menu has no entry \"{label}\": {:?}",
-                    labels(&menu.items)
+                    labels(menu.active_items())
                 )
             })
     };
@@ -290,7 +290,6 @@ fn locate_submenu_follows_the_engine_list_and_the_list_is_kept(cx: &mut TestAppC
         assert_eq!(
             menu_labels(&h, cx),
             [
-                "‹ Back",
                 "View Online",
                 "Library Lookup",
                 "Show File",
@@ -305,7 +304,7 @@ fn locate_submenu_follows_the_engine_list_and_the_list_is_kept(cx: &mut TestAppC
             .open_menu
             .as_ref()
             .unwrap()
-            .items
+            .active_items()
             .iter()
             .filter_map(|i| match i {
                 PopupMenuItem::Action {
@@ -373,8 +372,8 @@ fn locate_submenu_follows_the_engine_list_and_the_list_is_kept(cx: &mut TestAppC
             "so is the switch"
         );
 
-        // "Back" returns to the item menu.
-        click(&h, cx, "‹ Back");
+        // Popping the Locate popout returns to its parent menu (More ›).
+        assert!(h.state.update(cx, |st, cx| st.pop_menu_submenu(cx)));
         assert!(menu_labels(&h, cx).contains(&"Locate ›".to_owned()));
 
         h.state.update(cx, |st, cx| st.locate_remove(0, cx));
@@ -467,17 +466,17 @@ fn collection_entries_add_show_and_tick(cx: &mut TestAppContext) {
     crate::run_test_app_with_fixture(cx, fixture, move |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
 
-        // The tree: a collection with subcollections opens a list that starts with itself.
+        // The tree: a collection with subcollections opens a cascading popout that starts with itself.
         open_menu_for(&h, cx, ALPHA);
         click(&h, cx, "Add to collection ›");
-        assert_eq!(menu_labels(&h, cx), ["‹ Back", "Parent ›", "Solo"]);
+        assert_eq!(menu_labels(&h, cx), ["Parent ›", "Solo"]);
         let solo_row = h
             .state
             .read(cx)
             .open_menu
             .as_ref()
             .unwrap()
-            .items
+            .active_items()
             .iter()
             .find_map(|i| match i {
                 PopupMenuItem::Action {
@@ -496,7 +495,12 @@ fn collection_entries_add_show_and_tick(cx: &mut TestAppContext) {
         );
 
         click(&h, cx, "Parent ›");
-        assert_eq!(menu_labels(&h, cx), ["‹ Back", "Parent", "Child"]);
+        assert_eq!(menu_labels(&h, cx), ["Parent", "Child"]);
+        assert_eq!(
+            h.state.read(cx).open_menu.as_ref().unwrap().submenus.len(),
+            2,
+            "nested collection submenu cascades two levels deep while keeping parents open"
+        );
         click(&h, cx, "Child");
         let db = fixture.open_db().expect("open fixture");
         let detail = get_item_detail(&db, ALPHA).expect("detail").expect("item");
@@ -512,7 +516,7 @@ fn collection_entries_add_show_and_tick(cx: &mut TestAppContext) {
         // Show in collection: one row per collection the item is in; choosing one opens it.
         open_menu_for(&h, cx, ALPHA);
         click(&h, cx, "Show in collection… ›");
-        assert_eq!(menu_labels(&h, cx), ["‹ Back", "Child", "Solo"]);
+        assert_eq!(menu_labels(&h, cx), ["Child", "Solo"]);
         click(&h, cx, "Child");
         assert_eq!(
             h.state.read(cx).view,
@@ -531,7 +535,7 @@ fn collection_entries_add_show_and_tick(cx: &mut TestAppContext) {
             .open_menu
             .as_ref()
             .unwrap()
-            .items
+            .active_items()
             .iter()
             .any(|i| matches!(i, PopupMenuItem::Action { label, disabled: true, .. } if label == "Show in collection… ›"));
         assert!(greyed);
@@ -1056,7 +1060,7 @@ fn menu_shape(h: &ZnTestHarness, cx: &mut gpui::App) -> Vec<String> {
         .read(cx)
         .open_menu
         .as_ref()
-        .map(|m| shape(&m.items))
+        .map(|m| shape(m.active_items()))
         .unwrap_or_default()
 }
 
@@ -1161,8 +1165,8 @@ fn everything_the_old_menu_offered_is_still_reachable(cx: &mut TestAppContext) {
         ] {
             assert!(reachable.iter().any(|l| l == want), "\"{want}\" is not reachable: {reachable:?}");
         }
-        // More starts with Back and ends with the way to Settings.
-        assert_eq!(more.first().map(String::as_str), Some("‹ Back"));
+        // More opens as a cascading popout without a Back row and ends with the way to Settings.
+        assert!(!more.contains(&"‹ Back".to_owned()), "cascading popouts have no Back item");
         assert_eq!(more.last().map(String::as_str), Some("Customise menu…"));
         // The things that stay at the top level are not repeated inside More.
         for top_level in ["Show File", "Duplicate Item", "Move to Trash", "Export Item…"] {
@@ -1240,7 +1244,7 @@ fn add_note_and_add_attachment_act_on_the_item(cx: &mut TestAppContext) {
         click(&h, cx, "Add Attachment ›");
         assert_eq!(
             menu_labels(&h, cx),
-            ["‹ Back", "Attach File…", "Attach Link to URI…"]
+            ["Attach File…", "Attach Link to URI…"]
         );
         click(&h, cx, "Attach Link to URI…");
         assert_eq!(
@@ -1352,7 +1356,14 @@ fn the_popup_never_grows_past_the_window_and_scrolls_when_it_must(cx: &mut TestA
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
         open_menu_for(&h, cx, ALPHA);
         click(&h, cx, "More ›");
-        let items = h.state.read(cx).open_menu.as_ref().unwrap().items.clone();
+        let items = h
+            .state
+            .read(cx)
+            .open_menu
+            .as_ref()
+            .unwrap()
+            .active_items()
+            .to_vec();
         let full = zn_ui_state::full_height(&items);
         assert!(full > 400.0, "More is a long menu ({full}px)");
         for window_h in [260.0_f32, 420.0, 600.0, 900.0] {
@@ -1525,7 +1536,7 @@ fn a_long_menu_keeps_its_last_group_on_screen_and_shows_a_scrollbar(cx: &mut Tes
     assert!(on_screen(&r, last), "the pinned entry stays on screen while the rows scroll");
 }
 
-/// Enter opens the highlighted entry; Left goes back out of a submenu.
+/// Enter/Right opens a cascading popout submenu beside its parent panel; Left closes it.
 #[gpui::test]
 fn enter_and_left_work_in_the_item_menu(cx: &mut TestAppContext) {
     let mut r = rig(cx, "menus-extra-popup-enter");
@@ -1535,21 +1546,83 @@ fn enter_and_left_work_in_the_item_menu(cx: &mut TestAppContext) {
         s.open_popup_menu(point(px(20.), px(20.)), 260., entries, cx);
     });
     r.settle();
+    let overlay = r.cx.read(|cx| r.app.read(cx).test_overlay_host().clone());
+    assert_eq!(r.cx.read(|cx| overlay.read(cx).menu_panel_placements().len()), 1);
+
     r.press("end");
     r.press("enter");
+    r.settle();
     let labels_now = |r: &Rig| {
         r.cx.read(|cx| {
             r.state
                 .read(cx)
                 .open_menu
                 .as_ref()
-                .map(|m| labels(&m.items))
+                .map(|m| labels(m.active_items()))
                 .unwrap_or_default()
         })
     };
+    let root_labels = r.cx.read(|cx| {
+        r.state
+            .read(cx)
+            .open_menu
+            .as_ref()
+            .map(|m| labels(&m.items))
+            .unwrap_or_default()
+    });
+    assert!(
+        root_labels.contains(&"More ›".to_owned()),
+        "parent menu stays open while submenu pops out"
+    );
     let more = labels_now(&r);
-    assert_eq!(more.first().map(String::as_str), Some("‹ Back"), "End then Enter opens More");
+    assert!(
+        !more.contains(&"‹ Back".to_owned()),
+        "cascading popout submenu does not replace parent with Back"
+    );
     assert!(more.contains(&"Customise menu…".to_owned()));
+
+    let placements = r.cx.read(|cx| overlay.read(cx).menu_panel_placements());
+    assert_eq!(
+        placements.len(),
+        2,
+        "root menu and cascading popout submenu render simultaneously"
+    );
+    assert!(
+        placements[1].left >= placements[0].left + placements[0].width - zn_ui_state::SUBMENU_OVERLAP - 0.5,
+        "submenu opens beside the parent panel: root={:?}, sub={:?}",
+        placements[0],
+        placements[1]
+    );
+
     r.press("left");
-    assert!(labels_now(&r).contains(&"More ›".to_owned()), "Left goes back");
+    r.settle();
+    assert_eq!(
+        r.cx.read(|cx| overlay.read(cx).menu_panel_placements().len()),
+        1,
+        "Left closes the popout submenu"
+    );
+    assert!(labels_now(&r).contains(&"More ›".to_owned()), "Left returns focus to parent");
+}
+
+/// Clicking Locate in the item pane opens a floating popup menu (never an inline expanding div).
+#[gpui::test]
+fn item_pane_locate_opens_floating_popup_menu(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("menus-extra-ip-locate").expect("fixture");
+    seed_three(&fixture);
+    crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
+        let h = ZnTestHarness::from_fixture(fixture, cx).expect("open fixture");
+        h.state.update(cx, |st, cx| {
+            st.select_item(ALPHA.to_owned(), 0, false, false, cx);
+            let detail = st.selected_detail.clone();
+            let items = st.locate_menu_items(detail.as_ref());
+            st.open_popup_menu(point(px(600.), px(90.)), 240., items, cx);
+        });
+        let st = h.state.read(cx);
+        let menu = st.open_menu.as_ref().expect("Locate opens a floating popup menu");
+        assert!(menu.submenus.is_empty());
+        assert_eq!(
+            labels(&menu.items),
+            ["View Online", "Library Lookup", "Show File", "Google Scholar"]
+        );
+    });
 }

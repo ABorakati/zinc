@@ -1063,14 +1063,17 @@ impl VisualTestContext {
             let mut element = Drawable::new(f(window, cx));
             element.layout_as_root(space.into(), window, cx);
             window.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
+            window.prepaint_deferred_draws(cx);
 
             window.invalidator.set_phase(DrawPhase::Paint);
             let (request_layout_state, prepaint_state) = element.paint(window, cx);
+            window.paint_deferred_draws(cx);
 
             window.invalidator.set_phase(DrawPhase::None);
             window.refresh();
 
             drop(element);
+            window.next_frame.deferred_draws.clear();
             arena_scope.exit(&cx.element_arena).clear(cx);
 
             (request_layout_state, prepaint_state)
