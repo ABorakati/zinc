@@ -15,9 +15,9 @@ This page covers building, testing, benchmarking and packaging the pure-Rust **Z
 
 - **Browser WebAssembly edition (`zn-gpui-web`)**: `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` (`cargo install wasm-bindgen-cli`).
 - **Release packaging (Velopack on Windows, macOS, and Linux)**: .NET SDK (`dotnet`) and the Velopack CLI (`dotnet tool install -g vpk`). On Windows, packaging runs via PowerShell 7 (`pwsh`), and the Word add-in needs Bun (next line).
-- **Windows Word add-in (`word/`)**: .NET SDK (`dotnet`) with .NET Framework 4.8 targeting assemblies (pulled automatically from NuGet) and Bun 1.4.5 for `word/sidebar`.
+- **Windows Word add-in (`word/`)**: .NET SDK (`dotnet`) with .NET Framework 4.8 targeting assemblies (pulled automatically from NuGet) and Bun 1.5.0 for `word/sidebar`.
 - **Linux AppImage (`package-linux.sh`)**: `appimagetool` (optional; skipped gracefully if absent, still produces the `.tar.gz` archive).
-- **Vendored Zotero translators / legacy TypeScript suites**: Bun 1.4.5 (only needed for legacy `gpui-ui/`, `core/` TS tests, or the Astro `website/`; fetching the vendored Zotero code needs only Rust, see below).
+- **Vendored Zotero translators / legacy TypeScript suites**: Bun 1.5.0 (only needed for legacy `gpui-ui/`, `core/` TS tests, or the Astro `website/`; fetching the vendored Zotero code needs only Rust, see below).
 
 ## Building and testing the pure-Rust workspace
 

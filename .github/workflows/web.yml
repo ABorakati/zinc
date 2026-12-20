@@ -46,7 +46,7 @@ permissions:
   contents: read
 
 env:
-  BUN_VERSION: 1.4.5
+  BUN_VERSION: 1.5.0
   CARGO_TERM_COLOR: always
   # Pinned to match wasm-bindgen in gpui-rs/Cargo.toml
   WASM_BINDGEN_VERSION: 0.2.127
