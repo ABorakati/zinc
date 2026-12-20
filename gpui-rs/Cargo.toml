@@ -55,7 +55,7 @@ quick_cache = "0.6"
 hayro = "0.10"
 hayro-syntax = "0.10"
 memmap2 = "0.9"
-pic-scale = { version = "0.7.12", default-features = false, features = ["avx", "neon", "sse"] }
+pic-scale = { version = "0.7.17", default-features = false, features = ["avx", "neon", "sse"] }
 # Pure-Rust JS engine (copying tracing GC, OS mmap/VirtualAlloc 4 GiB-aligned heap) for optional citeproc-js on desktop.
 brimstone_core = { git = "https://github.com/ABorakati/brimstone", rev = "d756f875c53ac36452cf736cf16ae8ca184544fb", default-features = false, features = ["no_jemalloc", "alloc_error"] }
 # Unicode collation (CLDR data compiled in) for citeproc-js sorting on desktop.
@@ -64,7 +64,7 @@ icu_collator = "=2.2.0"
 icu_locale_core = "=2.2.0"
 # V8 (rusty_v8, prebuilt static library) for citeproc-js on desktop; see zn-cite-runtime `v8`.
 v8 = { version = "150.4.0", default-features = false, features = ["use_custom_libcxx"] }
-wasmtime = { version = "50.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
+wasmtime = { version = "51.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
 tiny_http = "0.12"
 ureq = "3"
 wry = "0.58"

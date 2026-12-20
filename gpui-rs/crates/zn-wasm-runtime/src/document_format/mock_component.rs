@@ -15,8 +15,8 @@ use std::sync::OnceLock;
 use serde_json::{Value, json};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, CustomSection, DataSection, ExportKind, ExportSection,
-    Function, FunctionSection, GlobalSection, GlobalType, Instruction as I, MemArg, MemorySection,
-    MemoryType, Module, TypeSection, ValType,
+    Function, FunctionSection, GlobalSection, GlobalType, Instruction as I, MemArg, MemArgTarget,
+    MemorySection, MemoryType, Module, TypeSection, ValType,
 };
 use wit_component::{ComponentEncoder, StringEncoding, metadata};
 use wit_parser::{Resolve, UnresolvedPackageGroup};
@@ -104,7 +104,8 @@ fn m(offset: u64, align: u32) -> MemArg {
     MemArg {
         offset,
         align,
-        memory_index: 0,
+        target: MemArgTarget::Memory(0),
+        ordering: None,
     }
 }
 

@@ -178,9 +178,9 @@ the unvendored `hayro` crate.
 
 ---
 
-# Vendored Vello 0.11 crates
+# Vendored Vello 0.12 crates
 
-`vello/` (`0.11.0`) and `vello_shaders/` (`0.11.0`) are the crates.io releases
+`vello/` (`0.12.1`) and `vello_shaders/` (`0.12.1`) are the crates.io releases
 (Apache-2.0 OR MIT, Linebender) patched with `anomalyco/darkline`'s dynamic GPU
 work-buffer sizing (`render_to_texture_sized`, `bump_usage`,
 `free_pooled_buffers`, `bin_data` underflow guard) and Apple Metal WGSL
