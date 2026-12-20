@@ -16,8 +16,8 @@ use zn_ui_chrome::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EdgeCiteHandleView, EdgeCiteSidebarView,
     IntegrationDialogView, integration_dialog_window_spec,
 };
-use zn_ui_chrome::{OverlayHostView, SidebarView, TopBarView};
-use zn_ui_itempane::ItemPaneView;
+use zn_ui_chrome::{NewTabView, OverlayHostView, SidebarView, TopBarView};
+use zn_ui_itempane::{ItemPaneView, NoteTabView};
 use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
@@ -266,6 +266,8 @@ pub struct ZincApp {
     retired_reader_views: Vec<Entity<ReaderView>>,
     web_views: HashMap<String, Entity<WebTabView>>,
     image_views: HashMap<String, Entity<ImageViewerView>>,
+    new_tab_views: HashMap<String, Entity<NewTabView>>,
+    note_tab_views: HashMap<String, Entity<NoteTabView>>,
     focus_handle: FocusHandle,
     inspector_focus_handle: FocusHandle,
     last_focused_slot: Option<PaneSlot>,
@@ -927,6 +929,8 @@ impl ZincApp {
             retired_reader_views: Vec::new(),
             web_views: HashMap::new(),
             image_views: HashMap::new(),
+            new_tab_views: HashMap::new(),
+            note_tab_views: HashMap::new(),
             focus_handle: cx.focus_handle(),
             inspector_focus_handle: cx.focus_handle(),
             last_focused_slot: None,
@@ -3047,6 +3051,52 @@ impl ZincApp {
 
         let is_library = active_tab == ActiveTab::Library;
         let is_settings = active_tab == ActiveTab::Settings;
+
+        // Sync New Tab and Full-Screen Note Tab views (lazy-create on activation, flush note edits on close).
+        {
+            let (open_new_ids, open_note_ids): (HashSet<String>, HashSet<String>) = {
+                let st = self.state.read(cx);
+                (
+                    st.new_tabs.iter().cloned().collect(),
+                    st.note_tabs.iter().map(|n| n.id.clone()).collect(),
+                )
+            };
+            self.new_tab_views.retain(|k, _| open_new_ids.contains(k));
+            let closed_notes: Vec<String> = self
+                .note_tab_views
+                .keys()
+                .filter(|k| !open_note_ids.contains(*k))
+                .cloned()
+                .collect();
+            for closed_id in closed_notes {
+                if let Some(nv) = self.note_tab_views.remove(&closed_id) {
+                    nv.update(cx, |v, cx| v.flush_pending_edits(cx));
+                }
+            }
+            match &active_tab {
+                ActiveTab::NewTab(id) if !self.new_tab_views.contains_key(id) => {
+                    let st = self.state.clone();
+                    let tab_id = id.clone();
+                    let view = cx.new(|cx| NewTabView::new(tab_id, st, window, cx));
+                    self.new_tab_views.insert(id.clone(), view);
+                }
+                ActiveTab::Note(id) if !self.note_tab_views.contains_key(id) => {
+                    let st = self.state.clone();
+                    let note_id = id.clone();
+                    let view = cx.new(|cx| NoteTabView::new(note_id, st, window, cx));
+                    self.note_tab_views.insert(id.clone(), view);
+                }
+                _ => {}
+            }
+        }
+        let active_new_tab = match &active_tab {
+            ActiveTab::NewTab(id) => self.new_tab_views.get(id).cloned(),
+            _ => None,
+        };
+        let active_note_tab = match &active_tab {
+            ActiveTab::Note(id) => self.note_tab_views.get(id).cloned(),
+            _ => None,
+        };
         let active_web_view = match &active_tab {
             ActiveTab::Reader(id) => self.web_views.get(id).cloned(),
             _ => None,
@@ -3446,6 +3496,32 @@ impl ZincApp {
                         .w_full()
                         .bg(theme.canvas)
                         .child(rv),
+                )
+            })
+            // Active ChatGPT-style New Tab start page
+            .when_some(active_new_tab, |root, ntv| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(theme.canvas)
+                        .child(ntv),
+                )
+            })
+            // Active Full-Screen Note Editor / Reader tab
+            .when_some(active_note_tab, |root, nv| {
+                root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(theme.background)
+                        .child(nv),
                 )
             })
             // Settings tab

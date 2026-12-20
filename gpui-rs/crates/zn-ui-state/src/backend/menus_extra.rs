@@ -1394,17 +1394,11 @@ pub enum GlobalKey {
 }
 
 impl AppState {
-    /// The tabs of the top bar, left to right: the library, the open documents, then Settings.
+    /// The tabs of the top bar, left to right: the pinned library tab followed by all open
+    /// closable tabs (documents, full-screen notes, new-tab pages, and Settings) in user order.
     pub fn tab_order(&self) -> Vec<ActiveTab> {
         let mut order = vec![ActiveTab::Library];
-        order.extend(
-            self.reader_tabs
-                .iter()
-                .map(|t| ActiveTab::Reader(t.id.clone())),
-        );
-        if self.settings_open {
-            order.push(ActiveTab::Settings);
-        }
+        order.extend(self.closable_tabs_in_order());
         order
     }
 
@@ -1442,6 +1436,14 @@ impl AppState {
                 self.close_reader_tab(&id, cx);
                 true
             }
+            ActiveTab::Note(id) => {
+                self.close_note_tab(&id, cx);
+                true
+            }
+            ActiveTab::NewTab(id) => {
+                self.close_new_tab(&id, cx);
+                true
+            }
             ActiveTab::Settings => {
                 self.close_settings(cx);
                 true
@@ -1449,7 +1451,7 @@ impl AppState {
         }
     }
 
-    /// Window-level shortcuts: tabs (Ctrl+Tab, Ctrl+W, Ctrl+1 to 9), the quick search box,
+    /// Window-level shortcuts: tabs (Ctrl+Tab, Ctrl+T, Ctrl+W, Ctrl+1 to 9), the quick search box,
     /// and adding an item. Ignored while a menu or dialog is open.
     pub fn handle_global_key(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> GlobalKey {
         if self.open_dialog.is_some() || self.open_menu.is_some() {
@@ -1471,6 +1473,9 @@ impl AppState {
         match command.id {
             "tabs.next" => self.step_tab(1, cx),
             "tabs.previous" => self.step_tab(-1, cx),
+            "tabs.new" => {
+                self.open_new_tab(cx);
+            }
             "tabs.close" => {
                 if !self.close_active_tab(cx) {
                     return GlobalKey::Ignored;

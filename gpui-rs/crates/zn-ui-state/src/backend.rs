@@ -226,6 +226,10 @@ pub struct AppState {
     // Tabs & layout
     pub active_tab: ActiveTab,
     pub reader_tabs: Vec<ReaderTabInfo>,
+    pub note_tabs: Vec<NoteTabInfo>,
+    pub new_tabs: Vec<String>,
+    next_new_tab_seq: u64,
+    pub closable_tab_order: Vec<ActiveTab>,
     #[cfg(not(target_arch = "wasm32"))]
     institutional_pdf: fulltext_attach::InstitutionalPdfState,
     pub settings_open: bool,
@@ -1231,6 +1235,10 @@ impl AppState {
             services,
             active_tab: ActiveTab::Library,
             reader_tabs: Vec::new(),
+            note_tabs: Vec::new(),
+            new_tabs: Vec::new(),
+            next_new_tab_seq: 1,
+            closable_tab_order: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             institutional_pdf: Default::default(),
             settings_open: false,
@@ -6015,7 +6023,11 @@ impl AppState {
             file_path,
             content_type,
         });
-        self.active_tab = ActiveTab::Reader(att_key.to_owned());
+        let tab_ref = ActiveTab::Reader(att_key.to_owned());
+        if !self.closable_tab_order.contains(&tab_ref) {
+            self.closable_tab_order.push(tab_ref.clone());
+        }
+        self.active_tab = tab_ref;
         if let Ok(ph) = self.plugin_host.lock() {
             if let Some(ctx) = ph.host_context() {
                 ctx.set_reader_active(
@@ -6034,6 +6046,8 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         self.institutional_pdf.remove_tab(att_key);
         self.reader_tabs.retain(|t| t.id != att_key);
+        self.closable_tab_order
+            .retain(|t| !matches!(t, ActiveTab::Reader(id) if id == att_key));
         if self.active_tab == ActiveTab::Reader(att_key.to_owned()) {
             self.active_tab = ActiveTab::Library;
             if let Ok(ph) = self.plugin_host.lock() {
@@ -6043,6 +6057,450 @@ impl AppState {
             }
         }
         cx.notify();
+    }
+
+    /// Reconciles `closable_tab_order` with live `reader_tabs`, `note_tabs`, `new_tabs`, and
+    /// `settings_open` so tabs appear in user-reordered order even if a caller pushed directly to
+    /// `reader_tabs` or toggled `settings_open`.
+    pub fn closable_tabs_in_order(&self) -> Vec<ActiveTab> {
+        let mut live: Vec<ActiveTab> = Vec::new();
+        for tab in &self.closable_tab_order {
+            let exists = match tab {
+                ActiveTab::Library => false,
+                ActiveTab::Reader(id) => self.reader_tabs.iter().any(|t| t.id == *id),
+                ActiveTab::Note(id) => self.note_tabs.iter().any(|t| t.id == *id),
+                ActiveTab::NewTab(id) => self.new_tabs.iter().any(|t| t == id),
+                ActiveTab::Settings => self.settings_open,
+            };
+            if exists && !live.contains(tab) {
+                live.push(tab.clone());
+            }
+        }
+        for t in &self.reader_tabs {
+            let tab = ActiveTab::Reader(t.id.clone());
+            if !live.contains(&tab) {
+                live.push(tab);
+            }
+        }
+        for t in &self.note_tabs {
+            let tab = ActiveTab::Note(t.id.clone());
+            if !live.contains(&tab) {
+                live.push(tab);
+            }
+        }
+        for id in &self.new_tabs {
+            let tab = ActiveTab::NewTab(id.clone());
+            if !live.contains(&tab) {
+                live.push(tab);
+            }
+        }
+        if self.settings_open && !live.contains(&ActiveTab::Settings) {
+            live.push(ActiveTab::Settings);
+        }
+        live
+    }
+
+    fn sync_closable_tab_order(&mut self) {
+        self.closable_tab_order = self.closable_tabs_in_order();
+    }
+
+    /// Reorder a closable tab before or after `target` in the top tab strip.
+    /// `ActiveTab::Library` stays pinned first and cannot be moved or displaced.
+    pub fn reorder_tab(
+        &mut self,
+        dragged: &ActiveTab,
+        target: &ActiveTab,
+        place_after: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if *dragged == ActiveTab::Library || *target == ActiveTab::Library || dragged == target {
+            return;
+        }
+        self.sync_closable_tab_order();
+        let Some(from_idx) = self.closable_tab_order.iter().position(|t| t == dragged) else {
+            return;
+        };
+        if !self.closable_tab_order.iter().any(|t| t == target) {
+            return;
+        }
+        let item = self.closable_tab_order.remove(from_idx);
+        let Some(target_idx) = self.closable_tab_order.iter().position(|t| t == target) else {
+            self.closable_tab_order.push(item);
+            return;
+        };
+        let insert_idx = if place_after {
+            target_idx + 1
+        } else {
+            target_idx
+        };
+        self.closable_tab_order.insert(insert_idx, item);
+
+        // Keep `reader_tabs` and `note_tabs` in matching relative order for any consumers iterating them.
+        let mut new_readers = Vec::with_capacity(self.reader_tabs.len());
+        for tab in &self.closable_tab_order {
+            if let ActiveTab::Reader(id) = tab {
+                if let Some(pos) = self.reader_tabs.iter().position(|r| r.id == *id) {
+                    new_readers.push(self.reader_tabs.remove(pos));
+                }
+            }
+        }
+        new_readers.append(&mut self.reader_tabs);
+        self.reader_tabs = new_readers;
+
+        let mut new_notes = Vec::with_capacity(self.note_tabs.len());
+        for tab in &self.closable_tab_order {
+            if let ActiveTab::Note(id) = tab {
+                if let Some(pos) = self.note_tabs.iter().position(|n| n.id == *id) {
+                    new_notes.push(self.note_tabs.remove(pos));
+                }
+            }
+        }
+        new_notes.append(&mut self.note_tabs);
+        self.note_tabs = new_notes;
+
+        cx.notify();
+    }
+
+    /// Open a fresh New Tab start page (PDF Reader / Full-Screen Note Editor launcher).
+    pub fn open_new_tab(&mut self, cx: &mut Context<Self>) -> String {
+        let id = format!("newtab-{}", self.next_new_tab_seq);
+        self.next_new_tab_seq = self.next_new_tab_seq.saturating_add(1);
+        self.sync_closable_tab_order();
+        self.new_tabs.push(id.clone());
+        let tab = ActiveTab::NewTab(id.clone());
+        self.closable_tab_order.push(tab.clone());
+        self.active_tab = tab;
+        cx.notify();
+        id
+    }
+
+    pub fn close_new_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.new_tabs.retain(|t| t != id);
+        self.closable_tab_order
+            .retain(|t| !matches!(t, ActiveTab::NewTab(tid) if tid == id));
+        if self.active_tab == ActiveTab::NewTab(id.to_owned()) {
+            self.active_tab = ActiveTab::Library;
+        }
+        cx.notify();
+    }
+
+    /// Open an existing note in a full-screen Note Editor/Reader tab, optionally replacing a
+    /// New Tab slot in place.
+    pub fn open_note_tab(
+        &mut self,
+        note_key: &str,
+        title: &str,
+        parent_key: Option<String>,
+        replace_new_tab: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_closable_tab_order();
+        let tab = ActiveTab::Note(note_key.to_owned());
+        let clean_title = if title.trim().is_empty() {
+            "Untitled Note".to_owned()
+        } else {
+            title.trim().to_owned()
+        };
+        if let Some(existing) = self.note_tabs.iter_mut().find(|n| n.id == note_key) {
+            existing.title = clean_title;
+            if parent_key.is_some() {
+                existing.parent_key = parent_key;
+            }
+            if let Some(nt_id) = replace_new_tab {
+                self.new_tabs.retain(|t| t != nt_id);
+                self.closable_tab_order
+                    .retain(|t| !matches!(t, ActiveTab::NewTab(tid) if tid == nt_id));
+            }
+            self.active_tab = tab;
+            cx.notify();
+            return;
+        }
+        self.note_tabs.push(NoteTabInfo {
+            id: note_key.to_owned(),
+            parent_key,
+            title: clean_title,
+        });
+        if let Some(nt_id) = replace_new_tab {
+            self.new_tabs.retain(|t| t != nt_id);
+            if let Some(slot) = self
+                .closable_tab_order
+                .iter_mut()
+                .find(|t| matches!(t, ActiveTab::NewTab(tid) if tid == nt_id))
+            {
+                *slot = tab.clone();
+            } else {
+                self.closable_tab_order.push(tab.clone());
+            }
+        } else {
+            self.closable_tab_order.push(tab.clone());
+        }
+        self.active_tab = tab;
+        cx.notify();
+    }
+
+    pub fn update_note_tab_title(&mut self, note_key: &str, title: &str, cx: &mut Context<Self>) {
+        let clean = if title.trim().is_empty() {
+            "Untitled Note".to_owned()
+        } else {
+            title.trim().to_owned()
+        };
+        if let Some(t) = self.note_tabs.iter_mut().find(|n| n.id == note_key) {
+            if t.title != clean {
+                t.title = clean;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn close_note_tab(&mut self, note_key: &str, cx: &mut Context<Self>) {
+        self.note_tabs.retain(|t| t.id != note_key);
+        self.closable_tab_order
+            .retain(|t| !matches!(t, ActiveTab::Note(id) if id == note_key));
+        if self.active_tab == ActiveTab::Note(note_key.to_owned()) {
+            self.active_tab = ActiveTab::Library;
+        }
+        cx.notify();
+    }
+
+    /// Create a fresh standalone note in the active library and open it in a full-screen Note tab.
+    pub fn create_and_open_note_tab(
+        &mut self,
+        initial_title: Option<&str>,
+        replace_new_tab: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let heading = initial_title.map(str::trim).filter(|s| !s.is_empty());
+        let html = if let Some(h) = heading {
+            let escaped = h
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!("<div data-schema-version=\"9\"><h1>{escaped}</h1><p></p></div>")
+        } else {
+            "<div data-schema-version=\"9\"><p></p></div>".to_owned()
+        };
+        let mut map = Map::new();
+        map.insert("itemType".into(), json!("note"));
+        map.insert("note".into(), Value::String(html));
+        let Ok(det) = create_item(
+            &*self.db,
+            &map,
+            Some(self.library_id),
+            CreateItemOptions::default(),
+        ) else {
+            self.upsert_toast(None, "Could not create note.", None, ToastKind::Error, cx);
+            return None;
+        };
+        let key = det
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::to_owned)?;
+        self.reindex_item(&key);
+        self.services.acknowledge_db_self_write();
+        self.reload_items_sync();
+        let tab_title = heading.unwrap_or("Untitled Note");
+        self.open_note_tab(&key, tab_title, None, replace_new_tab, cx);
+        Some(key)
+    }
+
+    /// Open a PDF / document attachment in a Reader tab, replacing a New Tab slot in place.
+    pub fn open_attachment_replacing_new_tab(
+        &mut self,
+        att_key: &str,
+        title: &str,
+        item_key: &str,
+        replace_new_tab: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_closable_tab_order();
+        let already_open = self.reader_tabs.iter().any(|t| t.id == att_key);
+        let new_tab_pos = self
+            .closable_tab_order
+            .iter()
+            .position(|t| matches!(t, ActiveTab::NewTab(id) if id == replace_new_tab));
+        self.open_attachment_tab(att_key, title, item_key, cx);
+        // Only remove/replace the NewTab if the attachment actually opened as a reader tab
+        // (external attachments open in the OS app and leave `reader_tabs` unchanged).
+        if self.reader_tabs.iter().any(|t| t.id == att_key) {
+            self.new_tabs.retain(|t| t != replace_new_tab);
+            if already_open {
+                self.closable_tab_order
+                    .retain(|t| !matches!(t, ActiveTab::NewTab(id) if id == replace_new_tab));
+            } else if let Some(pos) = new_tab_pos {
+                self.closable_tab_order
+                    .retain(|t| !matches!(t, ActiveTab::Reader(id) if id == att_key));
+                if let Some(slot) = self.closable_tab_order.get_mut(pos) {
+                    *slot = ActiveTab::Reader(att_key.to_owned());
+                } else {
+                    self.closable_tab_order
+                        .push(ActiveTab::Reader(att_key.to_owned()));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    /// Query recent readable PDFs/documents and notes in the current library for the New Tab page.
+    pub fn list_recent_pdfs_and_notes(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> (Vec<NewTabPdfEntry>, Vec<NewTabNoteEntry>) {
+        let q = query.trim().to_ascii_lowercase();
+        let cap = limit.max(1);
+        let mut pdfs = Vec::new();
+        let mut notes = Vec::new();
+
+        // 1. Readable attachments (PDF, EPUB, HTML snapshots, images) joined with parent title/meta.
+        let pdf_sql = "SELECT a.item_key AS att_key,
+                              COALESCE(ai.parent_key, a.item_key) AS item_key,
+                              COALESCE(NULLIF(pi.title, ''), NULLIF(ai.title, ''), a.item_key) AS title,
+                              COALESCE(pi.creators_summary, '') AS creators,
+                              pi.year AS year,
+                              COALESCE(a.content_type, '') AS content_type,
+                              a.path AS path
+                       FROM attachments a
+                       JOIN items ai ON ai.key = a.item_key
+                       LEFT JOIN items pi ON pi.key = ai.parent_key
+                       WHERE ai.deleted = 0
+                         AND ai.library_id = ?
+                         AND (pi.key IS NULL OR pi.deleted = 0)
+                         AND (
+                             lower(COALESCE(a.content_type, '')) LIKE '%pdf%'
+                             OR lower(COALESCE(a.content_type, '')) LIKE '%epub%'
+                             OR lower(COALESCE(a.content_type, '')) LIKE '%html%'
+                             OR lower(COALESCE(a.path, '')) LIKE '%.pdf'
+                             OR lower(COALESCE(a.path, '')) LIKE '%.epub'
+                         )
+                       ORDER BY COALESCE(pi.date_modified, ai.date_modified) DESC
+                       LIMIT 200";
+        if let Ok(rows) = self
+            .db
+            .query_rows(pdf_sql, &[zn_base::traits::SqlValue::Integer(self.library_id)])
+        {
+            for row in rows {
+                let att_key = row.get_str("att_key").unwrap_or("").to_owned();
+                if att_key.is_empty() {
+                    continue;
+                }
+                let item_key = row.get_str("item_key").unwrap_or(&att_key).to_owned();
+                let title = row.get_str("title").unwrap_or(&att_key).to_owned();
+                let creators = row.get_str("creators").unwrap_or("");
+                let year = row.get_i64("year");
+                let subtitle = match (creators.is_empty(), year) {
+                    (false, Some(y)) => format!("{creators} · {y}"),
+                    (false, None) => creators.to_owned(),
+                    (true, Some(y)) => y.to_string(),
+                    (true, None) => String::new(),
+                };
+                if !q.is_empty()
+                    && !title.to_ascii_lowercase().contains(&q)
+                    && !subtitle.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let content_type = row
+                    .get_str("content_type")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("application/pdf")
+                    .to_owned();
+                let file_path = row
+                    .get_str("path")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                pdfs.push(NewTabPdfEntry {
+                    att_key,
+                    item_key,
+                    title,
+                    subtitle,
+                    content_type,
+                    file_path,
+                });
+                if pdfs.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        // 2. Standalone and child notes ordered by date_modified DESC.
+        let note_sql = "SELECT n.key AS note_key,
+                               n.parent_key AS parent_key,
+                               COALESCE(n.title, '') AS title,
+                               COALESCE(json_extract(n.data, '$.note'), '') AS note_html,
+                               COALESCE(pi.title, '') AS parent_title,
+                               COALESCE(n.date_modified, n.date_added, '') AS date_modified
+                        FROM items n
+                        LEFT JOIN items pi ON pi.key = n.parent_key
+                        WHERE n.item_type = 'note'
+                          AND n.deleted = 0
+                          AND n.library_id = ?
+                          AND (pi.key IS NULL OR pi.deleted = 0)
+                        ORDER BY n.date_modified DESC
+                        LIMIT 200";
+        if let Ok(rows) = self
+            .db
+            .query_rows(note_sql, &[zn_base::traits::SqlValue::Integer(self.library_id)])
+        {
+            for row in rows {
+                let note_key = row.get_str("note_key").unwrap_or("").to_owned();
+                if note_key.is_empty() {
+                    continue;
+                }
+                let parent_key = row
+                    .get_str("parent_key")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let parent_title = row
+                    .get_str("parent_title")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let raw_html = row.get_str("note_html").unwrap_or("");
+                let plain = strip_note_html_preview(raw_html);
+                let mut lines = plain.lines().map(str::trim).filter(|l| !l.is_empty());
+                let first_line = lines.next().unwrap_or("");
+                let stored_title = row.get_str("title").unwrap_or("").trim();
+                let title = if !stored_title.is_empty() {
+                    stored_title.to_owned()
+                } else if !first_line.is_empty() {
+                    first_line.chars().take(80).collect()
+                } else {
+                    "Untitled Note".to_owned()
+                };
+                let snippet: String = lines
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect();
+                if !q.is_empty()
+                    && !title.to_ascii_lowercase().contains(&q)
+                    && !plain.to_ascii_lowercase().contains(&q)
+                    && !parent_title
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&q)
+                {
+                    continue;
+                }
+                let date_modified = row.get_str("date_modified").unwrap_or("").to_owned();
+                notes.push(NewTabNoteEntry {
+                    note_key,
+                    parent_key,
+                    title,
+                    snippet,
+                    parent_title,
+                    date_modified,
+                });
+                if notes.len() >= cap {
+                    break;
+                }
+            }
+        }
+
+        (pdfs, notes)
     }
 
     pub fn open_settings(&mut self, section: Option<&str>, cx: &mut Context<Self>) {
@@ -6056,17 +6514,64 @@ impl AppState {
         if is_cite_section(&self.settings_section) {
             self.ensure_cite_preview(cx);
         }
+        self.sync_closable_tab_order();
+        if !self.closable_tab_order.contains(&ActiveTab::Settings) {
+            self.closable_tab_order.push(ActiveTab::Settings);
+        }
         self.active_tab = ActiveTab::Settings;
         cx.notify();
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
+        self.closable_tab_order
+            .retain(|t| *t != ActiveTab::Settings);
         if self.active_tab == ActiveTab::Settings {
             self.active_tab = ActiveTab::Library;
         }
         cx.notify();
     }
+}
+
+fn strip_note_html_preview(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(512));
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                tag_buf.clear();
+            }
+            '>' => {
+                in_tag = false;
+                let tag = tag_buf
+                    .trim_start_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    tag.as_str(),
+                    "p" | "div" | "br" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
+                ) && !out.ends_with('\n')
+                {
+                    out.push('\n');
+                }
+            }
+            _ if in_tag => tag_buf.push(ch),
+            _ => out.push(ch),
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+impl AppState {
 
     /// Warm citeproc-js up in the background for the default citation style so the first Copy
     /// Citation / Create Bibliography of the session is fast. The app calls this a few seconds

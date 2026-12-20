@@ -106,6 +106,13 @@ pub const COMMANDS: &[CommandDef] = &[
         defaults: &["ctrl-shift-tab", "ctrl-pageup"],
     },
     CommandDef {
+        id: "tabs.new",
+        label: "Open a new tab",
+        group: GROUP_NAVIGATION,
+        keywords: "tab new open pdf reader note editor start",
+        defaults: &["ctrl-t"],
+    },
+    CommandDef {
         id: "tabs.close",
         label: "Close the current tab",
         group: GROUP_NAVIGATION,

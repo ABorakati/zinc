@@ -4,12 +4,14 @@ pub mod duplicates_merge_pane;
 pub mod export_full_dialog;
 mod advanced_search;
 pub mod first_run;
+pub mod new_tab;
 pub mod overlays;
 pub mod sidebar;
 pub mod top_bar;
 
 pub use duplicates_merge_pane::DuplicatesMergePane;
 pub use first_run::FirstRunStep;
+pub use new_tab::NewTabView;
 pub use overlays::edge_cite_sidebar::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
     EdgeCiteSidebarView,

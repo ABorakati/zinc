@@ -13,10 +13,12 @@ use zn_ui_theme::tokens::{
 
 use crate::collection_style::{CollectionGroupKey, CollectionSortKey};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ActiveTab {
     Library,
     Reader(String),
+    Note(String),
+    NewTab(String),
     Settings,
 }
 
@@ -27,6 +29,35 @@ pub struct ReaderTabInfo {
     pub title: String,
     pub file_path: Option<String>,
     pub content_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteTabInfo {
+    pub id: String,
+    pub parent_key: Option<String>,
+    pub title: String,
+}
+
+/// Summary row for a PDF / readable document shown on the New Tab page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTabPdfEntry {
+    pub att_key: String,
+    pub item_key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub content_type: String,
+    pub file_path: Option<String>,
+}
+
+/// Summary row for a standalone or child note shown on the New Tab page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTabNoteEntry {
+    pub note_key: String,
+    pub parent_key: Option<String>,
+    pub title: String,
+    pub snippet: String,
+    pub parent_title: Option<String>,
+    pub date_modified: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

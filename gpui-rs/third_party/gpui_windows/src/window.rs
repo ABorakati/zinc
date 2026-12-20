@@ -63,6 +63,10 @@ pub struct WindowsWindowState {
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
+    /// Currently armed Win32 `TrackMouseEvent` flags (`TME_LEAVE` vs `TME_LEAVE | TME_NONCLIENT`),
+    /// tracked separately from `hovered` so crossing client <-> non-client boundaries (e.g.
+    /// custom titlebar drag area <-> tab strip) re-arms tracking without clearing window hover.
+    pub mouse_track_flags: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
@@ -184,6 +188,7 @@ impl WindowsWindowState {
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
+            mouse_track_flags: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),

@@ -110,7 +110,8 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE => self.handle_mouse_leave_msg(handle, TME_LEAVE),
+            WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle, TME_LEAVE | TME_NONCLIENT),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -397,7 +398,25 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(
+        &self,
+        handle: HWND,
+        leaving_flags: TRACKMOUSEEVENT_FLAGS,
+    ) -> Option<isize> {
+        if self.state.mouse_track_flags.get() == Some(leaving_flags) {
+            self.state.mouse_track_flags.set(None);
+        }
+        // Moving between non-client chrome (e.g. custom titlebar HTCAPTION / HTTOP / caption
+        // buttons) and client content (e.g. tabs) emits WM_NCMOUSELEAVE / WM_MOUSELEAVE while
+        // the pointer is still on this window. Keep `hovered` alive so hover styles on tabs
+        // are not dropped on boundary crossings.
+        let mut cursor_pos = POINT::default();
+        // SAFETY: `cursor_pos` is a valid out-pointer and `WindowFromPoint` is a pure Win32 query.
+        let still_on_window = unsafe { GetCursorPos(&mut cursor_pos).is_ok() }
+            && unsafe { WindowFromPoint(cursor_pos) == handle };
+        if still_on_window {
+            return Some(0);
+        }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -1531,8 +1550,9 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
+        if self.state.mouse_track_flags.get() != Some(flags) {
+            self.state.mouse_track_flags.set(Some(flags));
+            // SAFETY: `TRACKMOUSEEVENT` is stack-allocated with its exact byte size and valid `handle`.
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1542,6 +1562,9 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
+        }
+        if !self.state.hovered.get() {
+            self.state.hovered.set(true);
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
                 self.state

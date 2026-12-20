@@ -2111,6 +2111,34 @@ pub fn render_notes_section(
                             })
                             .child(
                                 icon_button(
+                                    SharedString::from(format!("ip-note-tab-btn-{nk}")),
+                                    "maximize-2",
+                                    22.,
+                                    12.,
+                                    false,
+                                    false,
+                                    theme,
+                                )
+                                .on_click(cx.listener({
+                                    let nk = nk.clone();
+                                    let pk = parent_key.clone();
+                                    let title = display_title.clone();
+                                    move |this, _ev, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.state.update(cx, |s, cx| {
+                                            s.open_note_tab(
+                                                &nk,
+                                                &title,
+                                                Some(pk.clone()),
+                                                None,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })),
+                            )
+                            .child(
+                                icon_button(
                                     SharedString::from(format!("ip-note-edit-btn-{nk}")),
                                     "pencil",
                                     22.,

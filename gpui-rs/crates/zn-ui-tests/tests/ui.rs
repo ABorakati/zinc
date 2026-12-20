@@ -76,6 +76,7 @@ mod stateful_ui_fuzz;
 mod style_preview;
 mod sync_account;
 mod table_columns;
+mod tabs_and_new_tab;
 mod tag_display_automatic;
 mod tag_filter_bar;
 mod trash_files;

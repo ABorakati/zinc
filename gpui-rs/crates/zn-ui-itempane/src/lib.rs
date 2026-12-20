@@ -1,6 +1,7 @@
 mod header;
 mod info_actions;
 mod native_note;
+pub mod note_tab;
 mod note_toolbar;
 pub mod plugin_view;
 mod previews;
@@ -14,6 +15,7 @@ mod views;
 
 pub use header::item_copy_menu_items;
 pub use native_note::NoteSaveOutcome;
+pub use note_tab::NoteTabView;
 pub use previews::{
     HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MAX_H, HEADER_MIN_H,
     HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, TAB_LABELS_MIN_WIDTH,
