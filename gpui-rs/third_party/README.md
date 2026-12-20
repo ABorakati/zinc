@@ -1,7 +1,7 @@
 # Vendored GPUI crates
 
-`gpui/`, `gpui_windows/` and `gpui_linux/` are the crates.io releases `gpui-unofficial` 1.30.2,
-`gpui-windows-gpui-unofficial` 1.30.2 and `gpui-linux-gpui-unofficial` 1.30.2, used through
+`gpui/`, `gpui_windows/` and `gpui_linux/` are the crates.io releases `gpui-unofficial` 1.32.0,
+`gpui-windows-gpui-unofficial` 1.32.0 and `gpui-linux-gpui-unofficial` 1.32.0, used through
 `[patch.crates-io]` in `gpui-rs/Cargo.toml`. The first commit that adds them changes nothing.
 Examples, tests and benches were left out of `gpui/` to keep the copy small.
 

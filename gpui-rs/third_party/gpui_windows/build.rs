@@ -1,34 +1,49 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 
-use std::path::PathBuf;
+use std::{env, fs, path::PathBuf};
 
+/// Release builds that target Windows embed precompiled HLSL shaders.
+///
+/// On Windows they are compiled with `fxc.exe` when available. Otherwise (including
+/// cross-compilation with `cargo-xwin`), `GPUI_SHADERS_BYTES` overrides the path or
+/// Zinc falls back to the checked-in `src/prebuilt_shaders_bytes.rs`.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let target_is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
-    let target_debug_assertions = std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+    println!("cargo:rerun-if-env-changed=GPUI_SHADERS_BYTES");
 
-    if target_is_windows && !target_debug_assertions {
-        let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-        let shader_path = manifest_dir.join("src/shaders.hlsl");
-        let prebuilt_path = manifest_dir.join("src/prebuilt_shaders_bytes.rs");
-        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-        let rust_binding_path = out_dir.join("shaders_bytes.rs");
-
-        println!("cargo:rerun-if-changed={}", shader_path.display());
-        println!("cargo:rerun-if-changed={}", prebuilt_path.display());
-
-        #[cfg(target_os = "windows")]
-        if let Some(fxc_path) = shader_compilation::try_find_fxc_compiler() {
-            shader_compilation::compile_shaders(&fxc_path, &shader_path, &out_dir, &rust_binding_path);
-            return;
-        }
-
-        std::fs::copy(&prebuilt_path, &rust_binding_path)
-            .expect("Failed to copy prebuilt_shaders_bytes.rs to OUT_DIR/shaders_bytes.rs");
+    let targets_windows = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    let debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
+    if !targets_windows || debug_assertions {
+        return;
     }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let rust_binding_path = out_dir.join("shaders_bytes.rs");
+
+    if let Ok(path) = env::var("GPUI_SHADERS_BYTES") {
+        println!("cargo:rerun-if-changed={path}");
+        fs::copy(&path, &rust_binding_path)
+            .unwrap_or_else(|e| panic!("Failed to copy GPUI_SHADERS_BYTES ({path}): {e}"));
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let shader_path = manifest_dir.join("src/shaders.hlsl");
+    let prebuilt_path = manifest_dir.join("src/prebuilt_shaders_bytes.rs");
+    println!("cargo:rerun-if-changed={}", shader_path.display());
+    println!("cargo:rerun-if-changed={}", prebuilt_path.display());
+
+    #[cfg(windows)]
+    if let Some(fxc_path) = shader_compilation::try_find_fxc_compiler() {
+        shader_compilation::compile_shaders(&fxc_path, &shader_path, &out_dir, &rust_binding_path);
+        return;
+    }
+
+    fs::copy(&prebuilt_path, &rust_binding_path)
+        .expect("Failed to copy prebuilt_shaders_bytes.rs to OUT_DIR/shaders_bytes.rs");
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 mod shader_compilation {
     use std::{
         fs,

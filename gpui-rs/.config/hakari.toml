@@ -32,6 +32,6 @@ third-party = [
     { name = "gpui-windows-gpui-unofficial", path = "third_party/gpui_windows" },
     { name = "gpui-platform-gpui-unofficial" },
     { name = "gpui-web-gpui-unofficial" },
-    { name = "collections-gpui-unofficial" },
+    { name = "gpui-util-gpui-unofficial" },
     { name = "http-client-gpui-unofficial" },
 ]

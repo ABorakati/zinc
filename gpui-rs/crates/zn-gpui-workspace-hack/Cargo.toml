@@ -41,7 +41,7 @@ moxcms = { version = "0.8", features = ["in_place"] }
 naga = { version = "30", default-features = false, features = ["msl-out", "wgsl-in"] }
 naga-types = { version = "30", default-features = false, features = ["std"] }
 num-traits = { version = "0.2", features = ["libm"] }
-once_cell = { version = "1" }
+once_cell = { version = "1", default-features = false, features = ["std"] }
 peniko = { version = "0.6", features = ["bytemuck"] }
 percent-encoding = { version = "2" }
 profiling = { version = "1" }
@@ -72,7 +72,7 @@ log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 naga = { version = "30", default-features = false, features = ["msl-out", "wgsl-in"] }
 naga-types = { version = "30", default-features = false, features = ["std"] }
 num-traits = { version = "0.2", features = ["libm"] }
-once_cell = { version = "1" }
+once_cell = { version = "1", default-features = false, features = ["std"] }
 percent-encoding = { version = "2" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
@@ -115,6 +115,7 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 naga = { version = "30", features = ["hlsl-out", "spv-out"] }
 num-bigint = { version = "0.4" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
+once_cell = { version = "1" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
@@ -167,6 +168,7 @@ memchr = { version = "2" }
 miniz_oxide = { version = "0.8", features = ["simd"] }
 naga = { version = "30", features = ["hlsl-out", "spv-out"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
+once_cell = { version = "1" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
@@ -231,6 +233,7 @@ num-bigint = { version = "0.4" }
 num-rational = { version = "0.4", features = ["num-bigint-std"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
+once_cell = { version = "1" }
 phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
@@ -288,6 +291,7 @@ memchr = { version = "2" }
 miniz_oxide = { version = "0.8", features = ["simd"] }
 naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
+once_cell = { version = "1" }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
@@ -349,15 +353,16 @@ naga = { version = "30" }
 num-bigint = { version = "0.4" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 objc2 = { version = "0.6", features = ["disable-encoding-assertions", "exception"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAppearance", "NSApplication", "NSAttributedString", "NSButton", "NSCell", "NSColor", "NSControl", "NSCursor", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSPopover", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScroller", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextFinder", "NSTextView", "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSUserInterfaceValidation", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-uniform-type-identifiers", "std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAppearance", "NSApplication", "NSAttributedString", "NSButton", "NSCell", "NSColor", "NSControl", "NSCursor", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSPopover", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScroller", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextFinder", "NSTextView", "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSUserInterfaceValidation", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-quartz-core", "objc2-uniform-type-identifiers", "std"] }
 objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGColor", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGGeometry", "CGImage", "CGPath", "objc2", "std"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["CVBuffer", "CVHostTime", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVReturn", "objc2", "objc2-metal"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSBundle", "NSCalendar", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSIndexPath", "NSIndexSet", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSStream", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
 objc2-metal = { version = "0.3", default-features = false, features = ["MTLAccelerationStructureCommandEncoder", "MTLAccelerationStructureTypes", "MTLBlitCommandEncoder", "MTLBlitPass", "MTLBuffer", "MTLCaptureManager", "MTLCaptureScope", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDepthStencil", "MTLDevice", "MTLDrawable", "MTLEvent", "MTLPipeline", "MTLPixelFormat", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLResidencySet", "MTLSampler", "MTLStageInputOutputDescriptor", "MTLTexture", "MTLTypes", "MTLVertexDescriptor", "block2", "dispatch2", "std"] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMetalDisplayLink", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CADisplayLink", "CALayer", "CAMediaTiming", "CAMediaTimingFunction", "CAMetalLayer", "CAOpenGLLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"] }
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["UTCoreTypes", "UTType", "std"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
+once_cell = { version = "1" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
@@ -396,7 +401,7 @@ crc32fast = { version = "1" }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 either = { version = "1", features = ["use_std"] }
 errno = { version = "0.3" }
-getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
+getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
 icu_locale = { version = "2" }
@@ -411,6 +416,7 @@ num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 objc2 = { version = "0.6", features = ["disable-encoding-assertions", "exception"] }
 objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSBundle", "NSCalendar", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSIndexPath", "NSIndexSet", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSStream", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
+once_cell = { version = "1" }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
