@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "lumen"
-version = "0.1.7"
-source = "git+https://github.com/lucid-softworks/lumen?rev=a8dfe81610cd8b02fbbccc1058114c7164098632#a8dfe81610cd8b02fbbccc1058114c7164098632"
+version = "0.1.8"
+source = "git+https://github.com/lucid-softworks/lumen?rev=591987060dd3987300376047ac1bfbc2d1373d4d#591987060dd3987300376047ac1bfbc2d1373d4d"
 
 [[package]]
 name = "zn-translator-guest"

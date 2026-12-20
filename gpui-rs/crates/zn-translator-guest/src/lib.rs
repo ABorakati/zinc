@@ -4,8 +4,8 @@
 //! translator execution:
 //! - Linear memory is reclaimed completely on `Store` drop (zero cycle leaks).
 //! - The full Zotero DOM / CSS / XPath / URL / Utilities prelude is pre-parsed
-//!   into a Lumen AST snapshot at build time (`prelude.snap`) and decoded via
-//!   `Engine::eval_snapshot`.
+//!   into a Lumen AST snapshot at build time (`prelude.snap`) and decoded lazily
+//!   via `Engine::eval_static_snapshot`.
 //! - Host wall-clock milliseconds are wired into `lumen::set_host_clock`, and
 //!   `globalThis.$262` is removed before any translator code runs.
 //! - Native HTML5 parsing, SSRF-guarded HTTP, sub-translator chaining, and
@@ -539,7 +539,7 @@ fn init_fresh_engine() -> Result<Engine, String> {
     engine.define_global("__zn_write_export", 1, native_zn_write_export);
     engine.define_global("__zn_done", 1, native_zn_done);
 
-    match engine.eval_snapshot(PRELUDE_SNAPSHOT, false) {
+    match engine.eval_static_snapshot(PRELUDE_SNAPSHOT, false) {
         Ok(Completion::Value(_)) => Ok(engine),
         Ok(Completion::Throw { name, message }) => Err(format!("prelude throw {name}: {message}")),
         Err(e) => Err(format!("prelude snapshot decode error: {}", e.message)),

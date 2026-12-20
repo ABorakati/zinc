@@ -11,10 +11,10 @@ name = "translator_guest"
 crate-type = ["cdylib"]
 
 [dependencies]
-lumen = { git = "https://github.com/lucid-softworks/lumen", rev = "a8dfe81610cd8b02fbbccc1058114c7164098632", default-features = false, features = ["embed"] }
+lumen = { git = "https://github.com/lucid-softworks/lumen", rev = "591987060dd3987300376047ac1bfbc2d1373d4d", default-features = false, features = ["embed"] }
 
 [build-dependencies]
-lumen = { git = "https://github.com/lucid-softworks/lumen", rev = "a8dfe81610cd8b02fbbccc1058114c7164098632", default-features = false }
+lumen = { git = "https://github.com/lucid-softworks/lumen", rev = "591987060dd3987300376047ac1bfbc2d1373d4d", default-features = false }
 
 [profile.release]
 opt-level = "s"
