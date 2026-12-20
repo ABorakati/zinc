@@ -3,7 +3,7 @@
 
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeBuilderOpts, TreeSink};
-use html5ever::{local_name, namespace_url, ns, Attribute, ParseOpts, QualName};
+use html5ever::{local_name, ns, Attribute, ParseOpts, QualName};
 use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 
@@ -403,7 +403,7 @@ fn opts() -> ParseOpts {
 pub fn parse_body_fragment(html: &str) -> (Dom, NodeId) {
     let sink = Sink { dom: RefCell::new(Dom::new()) };
     let ctx = QualName::new(None, ns!(html), local_name!("body"));
-    let dom = html5ever::parse_fragment(sink, opts(), ctx, vec![]).one(html);
+    let dom = html5ever::parse_fragment(sink, opts(), ctx, vec![], false).one(html);
     // the fragment parser puts the result under a synthetic <html> element
     let root = dom.nodes[DOCUMENT].children.iter().copied().find(|c| dom.is_element(*c)).unwrap_or(DOCUMENT);
     (dom, root)

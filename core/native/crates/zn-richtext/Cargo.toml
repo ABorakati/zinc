@@ -13,8 +13,8 @@ rustc-hash = "2"
 unicode-segmentation = "1"
 web-time = "1"
 # a spec-compliant HTML5 tokenizer and tree builder (the algorithm Gecko and parse5 follow, with the full named-entity table); wasm-safe
-html5ever = "0.29"
-markup5ever = "0.14"
+html5ever = "0.40"
+markup5ever = "0.40"
 unicode-normalization = { workspace = true }
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 

@@ -120,7 +120,6 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
@@ -157,7 +156,6 @@ cranelift-bitset = { version = "0.138", default-features = false, features = ["e
 crc32fast = { version = "1" }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2" }
-getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
 icu_locale = { version = "2" }
@@ -172,8 +170,6 @@ num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
-rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -242,7 +238,6 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
@@ -281,7 +276,6 @@ cranelift-bitset = { version = "0.138", default-features = false, features = ["e
 crc32fast = { version = "1" }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2" }
-getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
@@ -298,8 +292,6 @@ phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
-rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
@@ -371,7 +363,6 @@ proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
@@ -406,7 +397,6 @@ dispatch2 = { version = "0.3", default-features = false, features = ["block2", "
 either = { version = "1", features = ["use_std"] }
 errno = { version = "0.3" }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
-getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 icu_collections = { version = "2", default-features = false, features = ["alloc"] }
 icu_locale = { version = "2" }
@@ -424,8 +414,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSA
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
-rand-c38e5c1d305a1b54 = { package = "rand", version = "0.8", features = ["small_rng"] }
-rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
