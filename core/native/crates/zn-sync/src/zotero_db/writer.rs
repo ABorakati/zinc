@@ -2219,7 +2219,7 @@ mod native_writer {
 
     use rusqlite::{
         Connection, OpenFlags, ToSql, params_from_iter,
-        types::{ToSqlOutput, ValueRef},
+        types::{Assign, ValueRef},
     };
 
     use super::*;
@@ -2238,7 +2238,7 @@ mod native_writer {
     struct SqlValueRef<'a>(&'a SqlValue);
 
     impl ToSql for SqlValueRef<'_> {
-        fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
             let vr = match self.0 {
                 SqlValue::Null => ValueRef::Null,
                 SqlValue::Integer(i) => ValueRef::Integer(*i),
@@ -2246,7 +2246,7 @@ mod native_writer {
                 SqlValue::Text(s) => ValueRef::Text(s.as_bytes()),
                 SqlValue::Blob(b) => ValueRef::Blob(b.as_slice()),
             };
-            Ok(ToSqlOutput::Borrowed(vr))
+            vr.to_sql(a)
         }
     }
 
