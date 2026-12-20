@@ -1225,10 +1225,18 @@ mod native {
     /// Spawn a background thread to initialize `wgpu` + `vello::Renderer` and compile WGSL
     /// compute pipelines (with persistent disk `PipelineCache`) off the UI and page-render paths.
     ///
-    /// Safe to call multiple times from any thread; does nothing if GPU rendering is disabled or
-    /// initialization has already started.
+    /// Safe to call multiple times from any thread; does nothing if GPU rendering is disabled,
+    /// under unit tests (where a detached `wgpu`/Mesa thread can race with `exit()` teardown),
+    /// on headless Linux without `DISPLAY`/`WAYLAND_DISPLAY`, or if initialization has already
+    /// started.
     pub fn prewarm_pdf_gpu_renderer() {
-        if !is_pdf_gpu_enabled() || GPU_ENGINE.get().is_some() {
+        if cfg!(test) || !is_pdf_gpu_enabled() || GPU_ENGINE.get().is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty())
+            && std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty())
+        {
             return;
         }
         if GPU_PREWARM_STARTED.swap(true, Ordering::AcqRel) {

@@ -95,9 +95,8 @@ pub open spec fn cited_ids_of(
     active_clusters: Set<u64>,
     known_ids: Set<u64>,
 ) -> Set<u64> {
-    Set::new(|item_id: u64|
-        known_ids.contains(item_id)
-        && exists|cid: u64| #![trigger active_clusters.contains(cid)]
+    known_ids.filter(|item_id: u64|
+        exists|cid: u64| #![trigger active_clusters.contains(cid)]
             active_clusters.contains(cid)
             && citations.contains_key(cid)
             && citations[cid].items.contains(item_id)
@@ -115,17 +114,15 @@ pub open spec fn compute_applied_uncited(
     if !enabled {
         Set::empty()
     } else {
-        Set::new(|id: u64|
-            raw_uncited.contains(id)
-            && known_ids.contains(id)
-            && !cited_ids.contains(id)
+        raw_uncited.filter(|id: u64|
+            known_ids.contains(id) && !cited_ids.contains(id)
         )
     }
 }
 
 /// Set union helper written explicitly to stay self-contained across `vstd` releases.
 pub open spec fn set_union(a: Set<u64>, b: Set<u64>) -> Set<u64> {
-    Set::new(|x: u64| a.contains(x) || b.contains(x))
+    a.union(b)
 }
 
 /// Recompute `active_clusters` from `citations` and `known_ids`.
@@ -133,9 +130,7 @@ pub open spec fn compute_active_clusters(
     citations: Map<u64, CitationRec>,
     known_ids: Set<u64>,
 ) -> Set<u64> {
-    Set::new(|cid: u64|
-        citations.contains_key(cid) && is_active_spec(citations[cid], known_ids)
-    )
+    citations.dom().filter(|cid: u64| is_active_spec(citations[cid], known_ids))
 }
 
 /// Recompute `unsorted_cluster_ids` from `citations` and `active_clusters`.
@@ -143,10 +138,8 @@ pub open spec fn compute_unsorted_clusters(
     citations: Map<u64, CitationRec>,
     active_clusters: Set<u64>,
 ) -> Set<u64> {
-    Set::new(|cid: u64|
-        active_clusters.contains(cid)
-        && citations.contains_key(cid)
-        && citations[cid].unsorted
+    active_clusters.filter(|cid: u64|
+        citations.contains_key(cid) && citations[cid].unsorted
     )
 }
 
@@ -157,7 +150,7 @@ pub open spec fn prune_citations_to_order(
     order: Seq<u64>,
 ) -> Map<u64, CitationRec> {
     Map::new(
-        |cid: u64| citations.contains_key(cid) && seq_contains(order, cid),
+        citations.dom().filter(|cid: u64| seq_contains(order, cid)),
         |cid: u64| citations[cid],
     )
 }
@@ -167,7 +160,7 @@ pub open spec fn restrict_rendered(
     last_rendered: Set<u64>,
     active_clusters: Set<u64>,
 ) -> Set<u64> {
-    Set::new(|cid: u64| last_rendered.contains(cid) && active_clusters.contains(cid))
+    last_rendered.intersect(active_clusters)
 }
 
 impl SessionModel {
@@ -323,10 +316,9 @@ pub open spec fn step_session_model(m: SessionModel, op: SessionOp) -> SessionMo
                 m
             } else {
                 let citations = Map::new(
-                    |cid: u64|
-                        m.citations.contains_key(cid)
-                        && !removed_ids.contains(cid)
-                        && seq_contains(order, cid),
+                    m.citations.dom().filter(|cid: u64|
+                        !removed_ids.contains(cid) && seq_contains(order, cid)
+                    ),
                     |cid: u64| m.citations[cid],
                 );
                 let active = compute_active_clusters(citations, m.known_ids);
