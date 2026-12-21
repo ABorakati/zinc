@@ -6,8 +6,11 @@
 //! This crate is 100% pure Rust with no OS or async runtime dependencies and
 //! compiles cleanly to `wasm32-unknown-unknown`.
 
+pub mod blocklist;
 pub mod permissions;
 pub mod rpc;
+
+pub use blocklist::{BlockSeverity, PluginBlocklist, PluginBlocklistEntry};
 
 pub use permissions::{
     capability_tier, check_net_host_allowed, declared_permissions, describe_permissions,

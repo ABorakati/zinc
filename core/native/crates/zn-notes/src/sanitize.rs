@@ -196,78 +196,186 @@ pub fn push_escaped_html_attr(out: &mut String, input: &str) {
     out.push_str(&input[last..]);
 }
 
-/// Check whether a URL is safe for `<a href="...">`.
-///
-/// Blocks `javascript:`, `vbscript:`, `file:`, and `data:` schemes (even with
-/// obfuscating ASCII whitespace or control characters). Permits `http:`,
-/// `https:`, `mailto:`, `zotero:`, `tel:`, and relative URLs.
-pub fn is_safe_href(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    match extract_scheme(trimmed) {
-        None => true, // relative URL, anchor, or query
-        Some(scheme) => {
-            !matches!(
-                scheme.as_str(),
-                "javascript" | "vbscript" | "data" | "file"
-            )
-        }
-    }
+enum SchemeScan<'a> {
+    /// No scheme separator `:` appeared before `/`, `?`, or `#` (relative URL, anchor, or query).
+    Relative,
+    /// Protocol-relative (`//host`, `/\host`) or leading-backslash URL.
+    ProtocolRelative,
+    /// Malformed scheme prefix (e.g. empty scheme before `:`).
+    Invalid,
+    /// Scheme found before `/`, `?`, or `#`; `buf[..len]` is ASCII-lowercased.
+    Scheme {
+        buf: [u8; 16],
+        len: usize,
+        overflow: bool,
+        after_colon: &'a [u8],
+    },
 }
 
-/// Check whether a URL is safe for `<img src="...">`.
-///
-/// Allows safe `href` schemes plus `data:image/` (used by embedded Zotero note
-/// images). Rejects `data:image/svg+xml` scripts? Wait: keeps raster `data:image/`
-/// safe while blocking `javascript:`, `vbscript:`, `file:`, and non-image `data:`.
-pub fn is_safe_img_src(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    match extract_scheme(trimmed) {
-        None => true,
-        Some(scheme) if scheme == "data" => {
-            // Allow data:image/... (e.g. png, jpeg, gif, webp) for Zotero note images
-            let rest = trimmed
-                .find(':')
-                .map(|idx| trimmed[idx + 1..].trim_start())
-                .unwrap_or("");
-            let lower_prefix: String = rest
-                .chars()
-                .take(16)
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            lower_prefix.starts_with("image/") && !lower_prefix.starts_with("image/svg")
-        }
-        Some(scheme) => !matches!(scheme.as_str(), "javascript" | "vbscript" | "file"),
-    }
+#[inline]
+fn is_ignorable_url_byte(b: u8) -> bool {
+    b <= 0x20 || b == 0x7f
 }
 
-/// Extract a lowercase URL scheme if one appears before any `/`, `?`, or `#`,
-/// ignoring embedded ASCII control/whitespace characters that browsers ignore
-/// when parsing schemes (e.g. `java\tscript:`).
-fn extract_scheme(url: &str) -> Option<String> {
-    let mut scheme = String::new();
-    for ch in url.chars() {
-        if ch.is_ascii_control() || ch.is_ascii_whitespace() {
+#[inline]
+fn trim_url(url: &str) -> &str {
+    url.trim_matches(|c: char| c.is_whitespace() || c.is_control() || c == '\u{FEFF}')
+}
+
+/// Zero-allocation byte scan for a URL scheme before any `/`, `?`, or `#`,
+/// ignoring embedded ASCII control/whitespace bytes that browsers skip when
+/// parsing schemes (e.g. `java\tscript:`).
+fn scan_scheme(bytes: &[u8]) -> SchemeScan<'_> {
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
+    let mut overflow = false;
+    let mut saw_first = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if is_ignorable_url_byte(b) {
             continue;
         }
-        if ch == ':' {
-            return if scheme.is_empty() { None } else { Some(scheme) };
+        if !saw_first {
+            saw_first = true;
+            if b == b'\\' {
+                return SchemeScan::ProtocolRelative;
+            }
+            if b == b'/' {
+                for &next in &bytes[i + 1..] {
+                    if is_ignorable_url_byte(next) {
+                        continue;
+                    }
+                    return if next == b'/' || next == b'\\' {
+                        SchemeScan::ProtocolRelative
+                    } else {
+                        SchemeScan::Relative
+                    };
+                }
+                return SchemeScan::Relative;
+            }
         }
-        if ch == '/' || ch == '?' || ch == '#' {
-            return None;
-        }
-        if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') {
-            scheme.push(ch.to_ascii_lowercase());
-        } else {
-            return None;
+        match b {
+            b':' => {
+                if len == 0 && !overflow {
+                    return SchemeScan::Invalid;
+                }
+                return SchemeScan::Scheme {
+                    buf,
+                    len,
+                    overflow,
+                    after_colon: &bytes[i + 1..],
+                };
+            }
+            b'/' | b'?' | b'#' => return SchemeScan::Relative,
+            _ if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') => {
+                if len < buf.len() {
+                    buf[len] = b.to_ascii_lowercase();
+                    len += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+            _ => return SchemeScan::Relative,
         }
     }
-    None
+    SchemeScan::Relative
+}
+
+#[inline]
+fn is_safe_data_image_mime(after_colon: &[u8]) -> bool {
+    let mut mime = [0u8; 24];
+    let mut len = 0usize;
+    let mut saw_delim = false;
+    for &b in after_colon {
+        if is_ignorable_url_byte(b) {
+            continue;
+        }
+        if b == b';' || b == b',' {
+            saw_delim = true;
+            break;
+        }
+        if len == mime.len() {
+            return false;
+        }
+        mime[len] = b.to_ascii_lowercase();
+        len += 1;
+    }
+    if !saw_delim {
+        return false;
+    }
+    matches!(
+        &mime[..len],
+        b"image/png"
+            | b"image/jpeg"
+            | b"image/jpg"
+            | b"image/gif"
+            | b"image/webp"
+            | b"image/avif"
+            | b"image/bmp"
+            | b"image/x-icon"
+    )
+}
+
+/// Check whether a URL is safe for `<a href="...">` using a strict allowlist.
+///
+/// Permits relative URLs (excluding protocol-relative `//`), fragments, queries,
+/// and the schemes `http`, `https`, `mailto`, `tel`, `zotero`, and `zinc`
+/// (ASCII case-insensitive, stripping obfuscating control/whitespace characters).
+#[inline]
+pub fn is_safe_href(url: &str) -> bool {
+    let trimmed = trim_url(url);
+    if trimmed.is_empty() {
+        return false;
+    }
+    match scan_scheme(trimmed.as_bytes()) {
+        SchemeScan::Relative => true,
+        SchemeScan::ProtocolRelative | SchemeScan::Invalid => false,
+        SchemeScan::Scheme {
+            buf,
+            len,
+            overflow,
+            ..
+        } => {
+            !overflow
+                && matches!(
+                    &buf[..len],
+                    b"http" | b"https" | b"mailto" | b"tel" | b"zotero" | b"zinc"
+                )
+        }
+    }
+}
+
+/// Check whether a URL is safe for `<img src="...">` using a strict allowlist.
+///
+/// Permits relative URLs (excluding protocol-relative `//`), `http`, `https`,
+/// and non-SVG raster `data:image/*` URIs (`png`, `jpeg`, `jpg`, `gif`, `webp`,
+/// `avif`, `bmp`, `x-icon`). Rejects `data:image/svg+xml`, `zotero://`,
+/// `zinc://`, `chrome:`, `resource:`, `file:`, `javascript:`, and all others.
+#[inline]
+pub fn is_safe_img_src(url: &str) -> bool {
+    let trimmed = trim_url(url);
+    if trimmed.is_empty() {
+        return false;
+    }
+    match scan_scheme(trimmed.as_bytes()) {
+        SchemeScan::Relative => true,
+        SchemeScan::ProtocolRelative | SchemeScan::Invalid => false,
+        SchemeScan::Scheme {
+            buf,
+            len,
+            overflow,
+            after_colon,
+        } => {
+            if overflow {
+                return false;
+            }
+            match &buf[..len] {
+                b"http" | b"https" => true,
+                b"data" => is_safe_data_image_mime(after_colon),
+                _ => false,
+            }
+        }
+    }
 }
 
 /// Returns `true` if `html` only uses simple tags and attributes that survive
@@ -849,4 +957,115 @@ pub(crate) fn parse_raw_attributes(attr_str: &str) -> Vec<(String, String)> {
         attrs.push((name, value));
     }
     attrs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn href_allowlist_accepts_safe_urls_and_rejects_disallowed_schemes() {
+        for ok in [
+            "http://example.com",
+            "HTTPS://example.org/paper?a=1#top",
+            "mailto:author@example.org",
+            "tel:+1-555-0100",
+            "zotero://select/library/items/ABCD1234",
+            "ZINC://open/item/ABCD1234",
+            "/relative/path",
+            "relative/path.html",
+            "./sibling.html",
+            "../parent.html",
+            "#section-2",
+            "?page=3",
+            "/",
+            "  https://example.com  ",
+        ] {
+            assert!(is_safe_href(ok), "expected is_safe_href to allow {ok:?}");
+        }
+
+        for bad in [
+            "",
+            "   \t\n\u{FEFF}",
+            "javascript:alert(1)",
+            "JaVa\tScRiPt:alert(1)",
+            "\x01\x02java\nscript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "file:///etc/passwd",
+            "ChRoMe://settings",
+            "chrome-extension://abcdef",
+            "resource://gre/modules",
+            "ms-msdt:/id PCWDiagnostic",
+            "smb://server/share/file",
+            "ftp://example.com/file",
+            "//evil.example/path",
+            "/\\evil.example/path",
+            "\\evil.example\\path",
+            "  / /evil.example/path",
+            "://missing-scheme",
+            "abcdefghijklmnopqr://too-long",
+        ] {
+            assert!(!is_safe_href(bad), "expected is_safe_href to reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn img_src_allowlist_accepts_safe_images_and_rejects_svg_and_app_schemes() {
+        for ok in [
+            "http://example.com/a.png",
+            "HTTPS://cdn.example.org/fig.webp",
+            "/images/fig.png",
+            "images/fig.jpg",
+            "./fig.png",
+            "?asset=1",
+            "data:image/png;base64,AAAA",
+            "DATA:IMAGE/JPEG;base64,AAAA",
+            "data:image/jpg;base64,AAAA",
+            "data:image/gif;base64,AAAA",
+            "data:image/webp;base64,AAAA",
+            "data:image/avif;base64,AAAA",
+            "data:image/bmp;base64,AAAA",
+            "data:image/x-icon;base64,AAAA",
+            "data:\timage/png;base64,AAAA",
+            "data:image/png,rawbytes",
+        ] {
+            assert!(is_safe_img_src(ok), "expected is_safe_img_src to allow {ok:?}");
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "zotero://select/library/items/ABCD1234",
+            "zinc://open/item/ABCD1234",
+            "mailto:author@example.org",
+            "tel:+123456",
+            "ChRoMe://settings/icon.png",
+            "resource://gre/chrome/icon.png",
+            "file:///etc/passwd",
+            "ms-msdt:/id",
+            "smb://server/share/img.png",
+            "ftp://example.com/img.png",
+            "javascript:alert(1)",
+            "java\tscript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "data:image/svg+xml,<svg onload=alert(1)>",
+            "data:image/SVG+XML;base64,AAAA",
+            "data:\timage/svg+xml,<svg>",
+            "data:image/svg%2bxml,<svg>",
+            "data:image/png+svg;base64,AAAA",
+            "data:image/png",
+            "//evil.example/tracker.png",
+            "/\\evil.example/tracker.png",
+            "\\evil.example\\tracker.png",
+            "://missing-scheme",
+        ] {
+            assert!(
+                !is_safe_img_src(bad),
+                "expected is_safe_img_src to reject {bad:?}"
+            );
+        }
+    }
 }

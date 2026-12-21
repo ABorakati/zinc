@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::search::fold::fold_search_text;
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
 
@@ -92,7 +93,8 @@ pub fn parse_query(q: &str) -> Vec<Term> {
         };
 
         let prefix = !is_quoted && raw.ends_with('*');
-        let text = split_alnum_words(raw);
+        let folded = fold_search_text(raw);
+        let text = split_alnum_words(folded.as_ref());
         if text.is_empty() {
             continue;
         }
@@ -245,5 +247,16 @@ mod tests {
     #[test]
     fn fts5_trigram_escape_doubles_quotes() {
         assert_eq!(fts5_escape_trigram("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
+
+    #[test]
+    fn parse_query_folds_accents_typographics_and_ligatures() {
+        assert_eq!(sanitize_query("café"), "\"cafe\"");
+        assert_eq!(sanitize_query("Straße"), "\"strasse\"");
+        assert_eq!(sanitize_query("ﬁancée"), "\"fiancee\"");
+        assert_eq!(sanitize_query("can’t"), sanitize_query("can't"));
+        assert_eq!(sanitize_query("co–op"), sanitize_query("co-op"));
+        assert_eq!(sanitize_query("ばね"), "\"ばね\"");
+        assert_ne!(sanitize_query("ばね"), sanitize_query("はね"));
     }
 }

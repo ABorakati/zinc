@@ -95,7 +95,7 @@ fn clean_definition(
 ) -> CoreResult<SearchDefinition> {
     let conds: Vec<SearchCondition> = normalize_conditions(conditions)?
         .into_iter()
-        .filter(|c| !c.value.is_empty())
+        .filter(|c| c.operator.is_valueless() || !c.value.is_empty())
         .collect();
     if conds.is_empty() {
         return Err(CoreError::http(

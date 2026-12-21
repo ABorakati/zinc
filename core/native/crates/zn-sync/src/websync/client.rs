@@ -10,6 +10,8 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 
 pub const DEFAULT_API: &str = "https://api.zotero.org";
+pub const STORAGE_SETTINGS_URL: &str = "https://www.zotero.org/settings/storage";
+pub const STORAGE_QUOTA_ERROR_CODE: &str = "storage_quota_exceeded";
 const MAX_ATTEMPTS: usize = 5;
 
 /// Base URL: `ZN_ZOTERO_API` (on native targets), else `https://api.zotero.org`.
@@ -68,6 +70,52 @@ pub fn is_precondition_failed(err: &CoreError) -> bool {
     matches!(err, CoreError::Http { status: 412, .. })
 }
 
+pub fn is_storage_quota_body(body: &[u8]) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    lower.contains("storage quota")
+        || lower.contains("quota exceeded")
+        || lower.contains("insufficient storage")
+        || lower.contains("entity too large")
+        || lower.contains("file storage quota")
+        || lower.contains("maximum storage")
+}
+
+pub fn is_storage_quota_status_or_body(status: u16, body: &[u8]) -> bool {
+    status == 413 || status == 507 || is_storage_quota_body(body)
+}
+
+pub fn is_storage_quota_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Http {
+            status,
+            code,
+            message,
+        } => {
+            *status == 413
+                || *status == 507
+                || code.as_deref() == Some(STORAGE_QUOTA_ERROR_CODE)
+                || is_storage_quota_body(message.as_bytes())
+        }
+        CoreError::Io(msg) => is_storage_quota_body(msg.as_bytes()),
+        _ => false,
+    }
+}
+
+pub fn format_storage_quota_message(detail: Option<&str>) -> String {
+    let clean = detail
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(200).collect::<String>());
+    match clean {
+        Some(d) if d.contains(STORAGE_SETTINGS_URL) => d,
+        Some(d) => format!("Zotero storage quota exceeded ({d}). Manage storage at {STORAGE_SETTINGS_URL}"),
+        None => format!("Zotero storage quota exceeded. Manage storage at {STORAGE_SETTINGS_URL}"),
+    }
+}
+
 pub fn library_version(res: &HttpResponse) -> Option<i64> {
     let raw = header_ci(&res.headers, "last-modified-version")?.trim();
     if raw.is_empty() {
@@ -80,6 +128,16 @@ pub fn library_version(res: &HttpResponse) -> Option<i64> {
 pub fn failure(res: &HttpResponse) -> CoreError {
     if res.status == 412 {
         return CoreError::http(412, "the library changed on zotero.org");
+    }
+    if is_storage_quota_status_or_body(res.status, &res.body) {
+        let lossy = String::from_utf8_lossy(&res.body);
+        let text = lossy.trim();
+        let detail = (!text.is_empty()).then_some(text);
+        return CoreError::http_code(
+            res.status,
+            STORAGE_QUOTA_ERROR_CODE,
+            format_storage_quota_message(detail),
+        );
     }
     if res.status == 401 {
         return CoreError::http(401, "the API key was rejected");
@@ -594,6 +652,25 @@ mod tests {
             body: Vec::new(),
         };
         assert!(failure(&r403).to_string().contains("does not allow"));
+
+        let r413 = HttpResponse {
+            status: 413,
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let err413 = failure(&r413);
+        assert!(is_storage_quota_error(&err413));
+        assert!(err413.to_string().contains(STORAGE_SETTINGS_URL));
+
+        let r_quota_body = HttpResponse {
+            status: 403,
+            headers: BTreeMap::new(),
+            body: b"File storage quota exceeded".to_vec(),
+        };
+        let err_quota = failure(&r_quota_body);
+        assert!(is_storage_quota_error(&err_quota));
+        assert!(err_quota.to_string().contains(STORAGE_SETTINGS_URL));
+        assert!(err_quota.to_string().contains("File storage quota exceeded"));
     }
 
     #[test]

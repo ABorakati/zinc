@@ -4,12 +4,18 @@
 //! Mirrors `assertQuickMode` / `quickSearchClause` in `core/src/searches/compile.ts`
 //! and the `titleCreatorYear` trigram/LIKE logic in `core/src/db.ts`.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
+use crate::search::fold::fold_search_text;
 use crate::search::query::fts5_escape_trigram;
-use crate::searches::eval::like_esc;
+use crate::searches::eval::{compile_condition_clause, like_esc};
 use crate::searches::store::ensure_search_schema;
-use crate::searches::types::QuickSearchMode;
+use crate::searches::types::{
+    ConditionGroup, ConditionNode, Operator, QuickSearchMode, SearchCondition, DEFAULT_OPTIONS,
+};
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
 
@@ -90,11 +96,27 @@ pub fn quick_search_clause(
 /// Full `db.ts` quick-search filter: uses the `quick_search` trigram index for terms >= 3 chars
 /// in `titleCreatorYear` mode (with LIKE + `bbt_keys` fallback for < 3 chars or pre-migration-3 DBs),
 /// and ensures search schema + `quick_search_clause` for `fields` / `everything`.
+///
+/// Structured Zotero-11 quick-search queries (shorthands like `by:smith`, `tag:foo`, `after:2020`,
+/// boolean ops `and`/`or`/`not`/`-`, parentheses, and natural-language clauses like
+/// `creator is smith`) are parsed and compiled automatically while plain queries stay on the
+/// fast trigram/LIKE path.
 pub fn quick_search_sql(
     db: &dyn SqlBackend,
     q: &str,
     mode: QuickSearchMode,
 ) -> CoreResult<QuickSearchClause> {
+    if may_have_structured_syntax(q) {
+        let parsed = parse_structured_quick_query(q);
+        if parsed.has_structured_syntax {
+            #[cfg(not(target_arch = "wasm32"))]
+            let now_ms = crate::searches::eval::system_now_ms();
+            #[cfg(target_arch = "wasm32")]
+            let now_ms = 0;
+            return compile_structured_quick_query(db, &parsed, mode, now_ms);
+        }
+    }
+
     if mode != QuickSearchMode::TitleCreatorYear {
         ensure_search_schema(db)?;
         let quick_all = zn_db::migrations::has_quick_all(db)?;
@@ -106,19 +128,8 @@ pub fn quick_search_sql(
     let mut parts = Vec::new();
     let mut params = Vec::new();
 
-    for term in split_js_ws(q) {
-        if trigram && term.chars().count() >= 3 {
-            parts.push("i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?)".to_owned());
-            params.push(SqlValue::Text(fts5_escape_trigram(term)));
-            continue;
-        }
-        let like = format!("%{}%", like_esc(term));
-        parts.push(format!(
-            "(i.title LIKE ? {ESC} OR i.creators_summary LIKE ? {ESC} OR CAST(i.year AS TEXT) LIKE ? {ESC} OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {ESC}))"
-        ));
-        for _ in 0..4 {
-            params.push(SqlValue::Text(like.clone()));
-        }
+    for term in split_js_ws(q).take(MAX_QUICK_TERMS) {
+        parts.push(plain_term_title_creator_year_sql(term, trigram, &mut params));
     }
 
     Ok(QuickSearchClause {
@@ -129,6 +140,1026 @@ pub fn quick_search_sql(
         },
         params,
     })
+}
+
+fn plain_term_title_creator_year_sql(
+    term: &str,
+    trigram: bool,
+    params: &mut Vec<SqlValue>,
+) -> String {
+    let clean = strip_nul(term);
+    if clean.is_empty() {
+        return "1".to_owned();
+    }
+    let single = |t: &str, params: &mut Vec<SqlValue>| -> String {
+        if trigram && t.chars().count() >= 3 {
+            params.push(SqlValue::Text(fts5_escape_trigram(t)));
+            return "i.rowid IN (SELECT rowid FROM quick_search WHERE quick_search MATCH ?)".to_owned();
+        }
+        let like = format!("%{}%", like_esc(t));
+        for _ in 0..4 {
+            params.push(SqlValue::Text(like.clone()));
+        }
+        format!(
+            "(i.title LIKE ? {ESC} OR i.creators_summary LIKE ? {ESC} OR CAST(i.year AS TEXT) LIKE ? {ESC} OR i.key IN (SELECT item_key FROM bbt_keys WHERE key LIKE ? {ESC}))"
+        )
+    };
+    let folded = fold_search_text(clean.as_ref());
+    if folded.as_ref() == clean.as_ref() || folded.as_ref().eq_ignore_ascii_case(clean.as_ref()) {
+        single(clean.as_ref(), params)
+    } else {
+        let raw_sql = single(clean.as_ref(), params);
+        let folded_sql = single(folded.as_ref(), params);
+        format!("({raw_sql} OR {folded_sql})")
+    }
+}
+
+#[inline]
+fn strip_nul(term: &str) -> Cow<'_, str> {
+    if term.contains('\0') {
+        Cow::Owned(term.replace('\0', ""))
+    } else {
+        Cow::Borrowed(term)
+    }
+}
+
+// ---------------------------------------------------------------- structured quick-search syntax
+
+/// Highlighting token category produced by [`tokenize_quick_query`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum QuickTokenKind {
+    FieldKey,
+    Operator,
+    BooleanOp,
+    Quote,
+    Paren,
+    Value,
+    Plain,
+}
+
+/// Byte span and kind for inline syntax highlighting in the quick-search box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickTokenSpan {
+    pub range: Range<usize>,
+    pub kind: QuickTokenKind,
+}
+
+/// A parsed `field <op> value` clause inside a [`StructuredQuickQuery`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickFieldClause {
+    pub field: String,
+    pub operator: Operator,
+    pub value: String,
+}
+
+/// Recursive boolean expression tree produced by [`parse_structured_quick_query`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QuickExpr {
+    Term { text: String, exact: bool },
+    Field(QuickFieldClause),
+    Not(Box<QuickExpr>),
+    And(Vec<QuickExpr>),
+    Or(Vec<QuickExpr>),
+}
+
+/// Parsed representation of a quick-search bar query.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StructuredQuickQuery {
+    pub expr: Option<QuickExpr>,
+    /// `true` if the query used any structured field clause, boolean operator, negation, or parens.
+    pub has_structured_syntax: bool,
+}
+
+/// Cheap pre-scan so purely plain queries skip allocating lexer/AST buffers.
+#[inline]
+fn may_have_structured_syntax(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut prev_ws = true;
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b':' | b'(' | b')' | b'&' | b'|') {
+            return true;
+        }
+        if b == b'-' && prev_ws && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+            return true;
+        }
+        prev_ws = b.is_ascii_whitespace();
+    }
+    // Check for keyword boolean operators (`and`, `or`, `not`) or natural-language operators (`is`, `contains`, ...).
+    let mut count = 0usize;
+    for word in split_js_ws(input) {
+        count += 1;
+        let w = word.to_ascii_lowercase();
+        if matches!(
+            w.as_str(),
+            "and"
+                | "or"
+                | "not"
+                | "is"
+                | "isnot"
+                | "contains"
+                | "doesnotcontain"
+                | "beginswith"
+                | "startswith"
+                | "isbefore"
+                | "isafter"
+                | "isinthelast"
+                | "isempty"
+                | "isnotempty"
+                | "isgreaterthan"
+                | "islessthan"
+        ) {
+            return true;
+        }
+        if count > 64 {
+            break;
+        }
+    }
+    false
+}
+
+/// Maps shorthand prefixes (e.g. `by:`, `author:`, `after:`) to `(canonical_field, default_operator)`.
+fn resolve_shorthand_prefix(prefix: &str) -> Option<(&'static str, Operator)> {
+    match prefix.to_ascii_lowercase().as_str() {
+        "by" | "author" | "creator" => Some(("creator", Operator::Contains)),
+        "after" => Some(("date", Operator::IsAfter)),
+        "before" => Some(("date", Operator::IsBefore)),
+        "year" => Some(("year", Operator::Is)),
+        "tag" => Some(("tag", Operator::Is)),
+        "title" => Some(("title", Operator::Contains)),
+        "type" | "itemtype" => Some(("itemType", Operator::Is)),
+        "doi" => Some(("DOI", Operator::Contains)),
+        "venue" | "journal" | "publication" | "publicationtitle" => {
+            Some(("publicationTitle", Operator::Contains))
+        }
+        "collection" => Some(("collection", Operator::Is)),
+        "note" => Some(("note", Operator::Contains)),
+        "abstract" | "abstractnote" => Some(("abstractNote", Operator::Contains)),
+        "publisher" => Some(("publisher", Operator::Contains)),
+        "language" => Some(("language", Operator::Is)),
+        "annotationtype" => Some(("annotationType", Operator::Is)),
+        "annotationcolor" => Some(("annotationColor", Operator::Is)),
+        "annotationauthor" => Some(("annotationAuthor", Operator::Contains)),
+        "storagetype" | "attachmentstoragetype" => {
+            Some(("attachmentStorageType", Operator::Is))
+        }
+        "filetype" | "attachmentfiletype" => Some(("attachmentFileType", Operator::Is)),
+        _ => None,
+    }
+}
+
+/// Maps recognized natural-language field names to canonical search engine field names.
+fn resolve_nl_field(word: &str) -> Option<&'static str> {
+    match word.to_ascii_lowercase().as_str() {
+        "title" => Some("title"),
+        "creator" | "author" | "by" => Some("creator"),
+        "year" => Some("year"),
+        "date" => Some("date"),
+        "dateadded" => Some("dateAdded"),
+        "datemodified" => Some("dateModified"),
+        "publication" | "publicationtitle" | "venue" | "journal" => Some("publicationTitle"),
+        "type" | "itemtype" => Some("itemType"),
+        "tag" => Some("tag"),
+        "collection" => Some("collection"),
+        "note" => Some("note"),
+        "doi" => Some("DOI"),
+        "abstract" | "abstractnote" => Some("abstractNote"),
+        "publisher" => Some("publisher"),
+        "isbn" => Some("ISBN"),
+        "issn" => Some("ISSN"),
+        "url" => Some("url"),
+        "volume" => Some("volume"),
+        "issue" => Some("issue"),
+        "pages" => Some("pages"),
+        "language" => Some("language"),
+        "attachmentfiletype" | "filetype" => Some("attachmentFileType"),
+        "attachmentstoragetype" | "storagetype" => Some("attachmentStorageType"),
+        "attachmentlastread" | "lastread" => Some("attachmentLastRead"),
+        "fulltextcontent" | "fulltext" => Some("fulltextContent"),
+        "annotationtype" => Some("annotationType"),
+        "annotationcolor" => Some("annotationColor"),
+        "annotationauthor" => Some("annotationAuthor"),
+        "annotationcount" => Some("annotationCount"),
+        "attachmentcount" => Some("attachmentCount"),
+        "notecount" => Some("noteCount"),
+        "tagcount" => Some("tagCount"),
+        "anyfield" => Some("anyField"),
+        _ => None,
+    }
+}
+
+/// Maps natural-language operator words to engine [`Operator`] values.
+fn resolve_nl_operator(word: &str) -> Option<Operator> {
+    match word.to_ascii_lowercase().as_str() {
+        "is" => Some(Operator::Is),
+        "isnot" | "!=" => Some(Operator::IsNot),
+        "contains" => Some(Operator::Contains),
+        "doesnotcontain" => Some(Operator::DoesNotContain),
+        "beginswith" | "startswith" => Some(Operator::BeginsWith),
+        "isbefore" | "before" | "<" => Some(Operator::IsBefore),
+        "isafter" | "after" | ">" => Some(Operator::IsAfter),
+        "isinthelast" => Some(Operator::IsInTheLast),
+        "isempty" => Some(Operator::IsEmpty),
+        "isnotempty" => Some(Operator::IsNotEmpty),
+        "isgreaterthan" => Some(Operator::IsGreaterThan),
+        "islessthan" => Some(Operator::IsLessThan),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LexTok<'a> {
+    LParen(usize),
+    RParen(usize),
+    And(Range<usize>),
+    Or(Range<usize>),
+    Not(Range<usize>),
+    Shorthand {
+        key_range: Range<usize>,
+        colon_range: Range<usize>,
+        val_open_quote: Option<usize>,
+        val_range: Range<usize>,
+        val_close_quote: Option<usize>,
+        field: &'static str,
+        operator: Operator,
+        value: String,
+    },
+    Quoted {
+        open_quote: usize,
+        content_range: Range<usize>,
+        close_quote: Option<usize>,
+        text: String,
+    },
+    Word {
+        range: Range<usize>,
+        raw: &'a str,
+    },
+}
+
+fn scan_quoted(input: &str, open_pos: usize) -> (Range<usize>, Option<usize>, String, usize) {
+    let bytes = input.as_bytes();
+    let content_start = open_pos + 1;
+    let mut i = content_start;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'"' | b'\\') {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            return (content_start..i, Some(i), out, i + 1);
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (content_start..bytes.len(), None, out, bytes.len())
+}
+
+fn is_bare_stop(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'"')
+}
+
+/// Single-pass zero-copy lexer producing structured tokens for both parsing and highlighting.
+fn lex_quick_query<'a>(input: &'a str) -> Vec<LexTok<'a>> {
+    let bytes = input.as_bytes();
+    let mut tokens = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let ch = input[pos..].chars().next().unwrap();
+        if ch.is_whitespace() || ch == '\u{FEFF}' {
+            pos += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '(' => {
+                tokens.push(LexTok::LParen(pos));
+                pos += 1;
+                continue;
+            }
+            ')' => {
+                tokens.push(LexTok::RParen(pos));
+                pos += 1;
+                continue;
+            }
+            '"' => {
+                let (content_range, close_quote, text, next) = scan_quoted(input, pos);
+                tokens.push(LexTok::Quoted {
+                    open_quote: pos,
+                    content_range,
+                    close_quote,
+                    text,
+                });
+                pos = next;
+                continue;
+            }
+            '-' if pos + 1 < bytes.len() => {
+                let next_ch = input[pos + 1..].chars().next().unwrap();
+                if !next_ch.is_whitespace() && next_ch != '\u{FEFF}' && next_ch != ')' {
+                    tokens.push(LexTok::Not(pos..pos + 1));
+                    pos += 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        // Read contiguous non-whitespace word (stopping before `(`, `)`, `"`).
+        let start = pos;
+        let mut end = pos;
+        let mut first_colon: Option<usize> = None;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b < 0x80 {
+                if is_bare_stop(b) {
+                    break;
+                }
+                if b == b':' && first_colon.is_none() {
+                    first_colon = Some(end);
+                }
+                end += 1;
+            } else {
+                let c = input[end..].chars().next().unwrap();
+                if c.is_whitespace() || c == '\u{FEFF}' {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+        }
+
+        // Check shorthand `prefix:value` when there is NO whitespace after `:`.
+        if let Some(colon) = first_colon {
+            let prefix = &input[start..colon];
+            if let Some((field, operator)) = resolve_shorthand_prefix(prefix) {
+                let after_colon = colon + 1;
+                if after_colon < bytes.len() && bytes[after_colon] == b'"' {
+                    let (content_range, close_quote, value, next) =
+                        scan_quoted(input, after_colon);
+                    tokens.push(LexTok::Shorthand {
+                        key_range: start..colon,
+                        colon_range: colon..after_colon,
+                        val_open_quote: Some(after_colon),
+                        val_range: content_range,
+                        val_close_quote: close_quote,
+                        field,
+                        operator,
+                        value,
+                    });
+                    pos = next;
+                    continue;
+                }
+                if after_colon < end {
+                    let raw_val = &input[after_colon..end];
+                    tokens.push(LexTok::Shorthand {
+                        key_range: start..colon,
+                        colon_range: colon..after_colon,
+                        val_open_quote: None,
+                        val_range: after_colon..end,
+                        val_close_quote: None,
+                        field,
+                        operator,
+                        value: raw_val.to_owned(),
+                    });
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+
+        let raw = &input[start..end];
+        if raw.eq_ignore_ascii_case("and") || raw == "&&" {
+            tokens.push(LexTok::And(start..end));
+        } else if raw.eq_ignore_ascii_case("or") || raw == "||" {
+            tokens.push(LexTok::Or(start..end));
+        } else if raw.eq_ignore_ascii_case("not") {
+            tokens.push(LexTok::Not(start..end));
+        } else {
+            tokens.push(LexTok::Word {
+                range: start..end,
+                raw,
+            });
+        }
+        pos = end;
+    }
+
+    tokens
+}
+
+fn is_period_unit(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let base = lower.strip_suffix('s').unwrap_or(&lower);
+    matches!(base, "day" | "week" | "month" | "year")
+}
+
+/// Tokenize a quick-search query into byte-range spans for inline UI syntax highlighting.
+pub fn tokenize_quick_query(input: &str) -> Vec<QuickTokenSpan> {
+    let toks = lex_quick_query(input);
+    let mut spans = Vec::with_capacity(toks.len());
+    let mut i = 0usize;
+
+    while i < toks.len() {
+        match &toks[i] {
+            LexTok::LParen(p) | LexTok::RParen(p) => {
+                spans.push(QuickTokenSpan {
+                    range: *p..*p + 1,
+                    kind: QuickTokenKind::Paren,
+                });
+                i += 1;
+            }
+            LexTok::And(r) | LexTok::Or(r) => {
+                spans.push(QuickTokenSpan {
+                    range: r.clone(),
+                    kind: QuickTokenKind::BooleanOp,
+                });
+                i += 1;
+            }
+            LexTok::Not(range) => {
+                spans.push(QuickTokenSpan {
+                    range: range.clone(),
+                    kind: QuickTokenKind::BooleanOp,
+                });
+                i += 1;
+            }
+            LexTok::Shorthand {
+                key_range,
+                colon_range,
+                val_open_quote,
+                val_range,
+                val_close_quote,
+                ..
+            } => {
+                spans.push(QuickTokenSpan {
+                    range: key_range.clone(),
+                    kind: QuickTokenKind::FieldKey,
+                });
+                spans.push(QuickTokenSpan {
+                    range: colon_range.clone(),
+                    kind: QuickTokenKind::Operator,
+                });
+                if let Some(oq) = val_open_quote {
+                    spans.push(QuickTokenSpan {
+                        range: *oq..*oq + 1,
+                        kind: QuickTokenKind::Quote,
+                    });
+                }
+                if !val_range.is_empty() {
+                    spans.push(QuickTokenSpan {
+                        range: val_range.clone(),
+                        kind: QuickTokenKind::Value,
+                    });
+                }
+                if let Some(cq) = val_close_quote {
+                    spans.push(QuickTokenSpan {
+                        range: *cq..*cq + 1,
+                        kind: QuickTokenKind::Quote,
+                    });
+                }
+                i += 1;
+            }
+            LexTok::Quoted {
+                open_quote,
+                content_range,
+                close_quote,
+                ..
+            } => {
+                spans.push(QuickTokenSpan {
+                    range: *open_quote..*open_quote + 1,
+                    kind: QuickTokenKind::Quote,
+                });
+                if !content_range.is_empty() {
+                    spans.push(QuickTokenSpan {
+                        range: content_range.clone(),
+                        kind: QuickTokenKind::Plain,
+                    });
+                }
+                if let Some(cq) = close_quote {
+                    spans.push(QuickTokenSpan {
+                        range: *cq..*cq + 1,
+                        kind: QuickTokenKind::Quote,
+                    });
+                }
+                i += 1;
+            }
+            LexTok::Word { range, raw } => {
+                // Detect natural-language `<field> <op> [<value>]` pattern.
+                if let Some(_field) = resolve_nl_field(raw)
+                    && let Some(LexTok::Word {
+                        range: op_range,
+                        raw: op_raw,
+                    }) = toks.get(i + 1)
+                    && let Some(op) = resolve_nl_operator(op_raw)
+                {
+                    spans.push(QuickTokenSpan {
+                        range: range.clone(),
+                        kind: QuickTokenKind::FieldKey,
+                    });
+                    spans.push(QuickTokenSpan {
+                        range: op_range.clone(),
+                        kind: QuickTokenKind::Operator,
+                    });
+                    if op.is_valueless() {
+                        i += 2;
+                        continue;
+                    }
+                    match toks.get(i + 2) {
+                        Some(LexTok::Quoted {
+                            open_quote,
+                            content_range,
+                            close_quote,
+                            ..
+                        }) => {
+                            spans.push(QuickTokenSpan {
+                                range: *open_quote..*open_quote + 1,
+                                kind: QuickTokenKind::Quote,
+                            });
+                            if !content_range.is_empty() {
+                                spans.push(QuickTokenSpan {
+                                    range: content_range.clone(),
+                                    kind: QuickTokenKind::Value,
+                                });
+                            }
+                            if let Some(cq) = close_quote {
+                                spans.push(QuickTokenSpan {
+                                    range: *cq..*cq + 1,
+                                    kind: QuickTokenKind::Quote,
+                                });
+                            }
+                            i += 3;
+                            continue;
+                        }
+                        Some(LexTok::Word { range: vr, raw: vw }) => {
+                            if op == Operator::IsInTheLast
+                                && vw.bytes().all(|b| b.is_ascii_digit())
+                                && let Some(LexTok::Word {
+                                    range: ur,
+                                    raw: uw,
+                                }) = toks.get(i + 3)
+                                && is_period_unit(uw)
+                            {
+                                spans.push(QuickTokenSpan {
+                                    range: vr.start..ur.end,
+                                    kind: QuickTokenKind::Value,
+                                });
+                                i += 4;
+                                continue;
+                            }
+                            spans.push(QuickTokenSpan {
+                                range: vr.clone(),
+                                kind: QuickTokenKind::Value,
+                            });
+                            i += 3;
+                            continue;
+                        }
+                        _ => {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+                spans.push(QuickTokenSpan {
+                    range: range.clone(),
+                    kind: QuickTokenKind::Plain,
+                });
+                i += 1;
+            }
+        }
+    }
+
+    spans
+}
+
+struct Parser<'a> {
+    toks: Vec<LexTok<'a>>,
+    pos: usize,
+    structured: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&LexTok<'a>> {
+        self.toks.get(self.pos)
+    }
+
+    fn parse_or(&mut self) -> Option<QuickExpr> {
+        let first = self.parse_and()?;
+        let mut items = vec![first];
+        while matches!(self.peek(), Some(LexTok::Or(_))) {
+            self.structured = true;
+            self.pos += 1;
+            if let Some(rhs) = self.parse_and() {
+                items.push(rhs);
+            }
+        }
+        if items.len() == 1 {
+            items.pop()
+        } else {
+            Some(QuickExpr::Or(items))
+        }
+    }
+
+    fn parse_and(&mut self) -> Option<QuickExpr> {
+        let first = self.parse_not()?;
+        let mut items = vec![first];
+        loop {
+            match self.peek() {
+                Some(LexTok::And(_)) => {
+                    self.structured = true;
+                    self.pos += 1;
+                    if let Some(rhs) = self.parse_not() {
+                        items.push(rhs);
+                    }
+                }
+                None | Some(LexTok::Or(_)) | Some(LexTok::RParen(_)) => break,
+                _ => {
+                    if let Some(rhs) = self.parse_not() {
+                        items.push(rhs);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if items.len() == 1 {
+            items.pop()
+        } else {
+            Some(QuickExpr::And(items))
+        }
+    }
+
+    fn parse_not(&mut self) -> Option<QuickExpr> {
+        if let Some(LexTok::Not(_)) = self.peek() {
+            self.structured = true;
+            self.pos += 1;
+            return self.parse_not().map(|inner| QuickExpr::Not(Box::new(inner)));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<QuickExpr> {
+        loop {
+            let tok = self.toks.get(self.pos)?.clone();
+            match tok {
+                LexTok::LParen(_) => {
+                    self.structured = true;
+                    self.pos += 1;
+                    let inner = self.parse_or();
+                    if matches!(self.peek(), Some(LexTok::RParen(_))) {
+                        self.pos += 1;
+                    }
+                    if inner.is_some() {
+                        return inner;
+                    }
+                    continue;
+                }
+                LexTok::RParen(_) => {
+                    // Gracefully skip stray closing parenthesis.
+                    self.pos += 1;
+                    continue;
+                }
+                LexTok::And(_) | LexTok::Or(_) => {
+                    // Gracefully skip stray binary operator.
+                    self.structured = true;
+                    self.pos += 1;
+                    continue;
+                }
+                LexTok::Not(_) => {
+                    return self.parse_not();
+                }
+                LexTok::Shorthand {
+                    field,
+                    operator,
+                    value,
+                    ..
+                } => {
+                    self.structured = true;
+                    self.pos += 1;
+                    if value.is_empty() && !operator.is_valueless() {
+                        continue;
+                    }
+                    return Some(QuickExpr::Field(QuickFieldClause {
+                        field: field.to_owned(),
+                        operator,
+                        value,
+                    }));
+                }
+                LexTok::Quoted { text, .. } => {
+                    self.pos += 1;
+                    if text.is_empty() {
+                        continue;
+                    }
+                    return Some(QuickExpr::Term { text, exact: true });
+                }
+                LexTok::Word { raw, .. } => {
+                    if let Some(field) = resolve_nl_field(raw)
+                        && let Some(LexTok::Word { raw: op_raw, .. }) = self.toks.get(self.pos + 1)
+                        && let Some(op) = resolve_nl_operator(op_raw)
+                    {
+                        self.structured = true;
+                        if op.is_valueless() {
+                            self.pos += 2;
+                            return Some(QuickExpr::Field(QuickFieldClause {
+                                field: field.to_owned(),
+                                operator: op,
+                                value: String::new(),
+                            }));
+                        }
+                        match self.toks.get(self.pos + 2).cloned() {
+                            Some(LexTok::Quoted { text, .. }) => {
+                                self.pos += 3;
+                                return Some(QuickExpr::Field(QuickFieldClause {
+                                    field: field.to_owned(),
+                                    operator: op,
+                                    value: text,
+                                }));
+                            }
+                            Some(LexTok::Word { raw: vw, .. }) => {
+                                if op == Operator::IsInTheLast
+                                    && vw.bytes().all(|b| b.is_ascii_digit())
+                                    && let Some(LexTok::Word { raw: uw, .. }) =
+                                        self.toks.get(self.pos + 3)
+                                    && is_period_unit(uw)
+                                {
+                                    let val = format!("{vw} {uw}");
+                                    self.pos += 4;
+                                    return Some(QuickExpr::Field(QuickFieldClause {
+                                        field: field.to_owned(),
+                                        operator: op,
+                                        value: val,
+                                    }));
+                                }
+                                let val = vw.to_owned();
+                                self.pos += 3;
+                                return Some(QuickExpr::Field(QuickFieldClause {
+                                    field: field.to_owned(),
+                                    operator: op,
+                                    value: val,
+                                }));
+                            }
+                            _ => {
+                                // Dangling `<field> <op>` falls back to plain literal words.
+                                self.pos += 1;
+                                return Some(QuickExpr::Term {
+                                    text: raw.to_owned(),
+                                    exact: false,
+                                });
+                            }
+                        }
+                    }
+                    self.pos += 1;
+                    return Some(QuickExpr::Term {
+                        text: raw.to_owned(),
+                        exact: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Parse a quick-search string into a [`StructuredQuickQuery`] with graceful literal fallback
+/// for DOIs (`10.1000/foo:bar`), URLs (`https://...`), timestamps (`12:30`), and titles with colons.
+pub fn parse_structured_quick_query(input: &str) -> StructuredQuickQuery {
+    let toks = lex_quick_query(input);
+    if toks.is_empty() {
+        return StructuredQuickQuery::default();
+    }
+    let mut parser = Parser {
+        toks,
+        pos: 0,
+        structured: false,
+    };
+    let mut parts = Vec::new();
+    while parser.pos < parser.toks.len() {
+        if let Some(expr) = parser.parse_or() {
+            parts.push(expr);
+        } else {
+            break;
+        }
+    }
+    let expr = match parts.len() {
+        0 => None,
+        1 => parts.pop(),
+        _ => Some(QuickExpr::And(parts)),
+    };
+    StructuredQuickQuery {
+        expr,
+        has_structured_syntax: parser.structured,
+    }
+}
+
+fn negate_operator(op: Operator) -> Operator {
+    match op {
+        Operator::Is => Operator::IsNot,
+        Operator::IsNot => Operator::Is,
+        Operator::Contains => Operator::DoesNotContain,
+        Operator::DoesNotContain => Operator::Contains,
+        Operator::IsEmpty => Operator::IsNotEmpty,
+        Operator::IsNotEmpty => Operator::IsEmpty,
+        Operator::IsBefore => Operator::IsAfter,
+        Operator::IsAfter => Operator::IsBefore,
+        Operator::IsGreaterThan => Operator::IsLessThan,
+        Operator::IsLessThan => Operator::IsGreaterThan,
+        other => other,
+    }
+}
+
+fn expr_to_condition_node(expr: QuickExpr, negated: bool) -> ConditionNode {
+    match expr {
+        QuickExpr::Term { text, .. } => ConditionNode::Leaf(SearchCondition {
+            field: "anyField".to_owned(),
+            operator: if negated {
+                Operator::DoesNotContain
+            } else {
+                Operator::Contains
+            },
+            value: text,
+        }),
+        QuickExpr::Field(clause) => ConditionNode::Leaf(SearchCondition {
+            field: clause.field,
+            operator: if negated {
+                negate_operator(clause.operator)
+            } else {
+                clause.operator
+            },
+            value: clause.value,
+        }),
+        QuickExpr::Not(inner) => expr_to_condition_node(*inner, !negated),
+        QuickExpr::And(children) => {
+            // De Morgan's law when negated: !(A && B) == (!A || !B).
+            let nodes = children
+                .into_iter()
+                .map(|c| expr_to_condition_node(c, negated))
+                .collect();
+            ConditionNode::Group(ConditionGroup {
+                match_all: !negated,
+                children: nodes,
+            })
+        }
+        QuickExpr::Or(children) => {
+            // De Morgan's law when negated: !(A || B) == (!A && !B).
+            let nodes = children
+                .into_iter()
+                .map(|c| expr_to_condition_node(c, negated))
+                .collect();
+            ConditionNode::Group(ConditionGroup {
+                match_all: negated,
+                children: nodes,
+            })
+        }
+    }
+}
+
+/// Convert a quick-search string into an advanced-search [`ConditionGroup`] for C3 prefill.
+pub fn quick_query_to_advanced_conditions(input: &str) -> Option<ConditionGroup> {
+    let parsed = parse_structured_quick_query(input);
+    let expr = parsed.expr?;
+    match expr_to_condition_node(expr, false) {
+        ConditionNode::Group(group) => Some(group),
+        leaf @ ConditionNode::Leaf(_) => Some(ConditionGroup::all(vec![leaf])),
+    }
+}
+
+/// Compile a parsed [`StructuredQuickQuery`] into a SQL predicate over items alias `i`.
+pub fn compile_structured_quick_query(
+    db: &dyn SqlBackend,
+    query: &StructuredQuickQuery,
+    mode: QuickSearchMode,
+    now_ms: i64,
+) -> CoreResult<QuickSearchClause> {
+    let Some(expr) = &query.expr else {
+        return Ok(QuickSearchClause {
+            sql: "1".to_owned(),
+            params: Vec::new(),
+        });
+    };
+    if mode != QuickSearchMode::TitleCreatorYear {
+        ensure_search_schema(db)?;
+    }
+    let trigram = has_quick_index(db)?;
+    let quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
+    let tag_trigram = zn_db::migrations::has_tag_trigram(db).unwrap_or(false);
+
+    let mut params = Vec::new();
+    let sql = compile_quick_expr(
+        db,
+        expr,
+        mode,
+        trigram,
+        quick_all,
+        tag_trigram,
+        now_ms,
+        &mut params,
+    )?;
+    Ok(QuickSearchClause { sql, params })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_quick_expr(
+    db: &dyn SqlBackend,
+    expr: &QuickExpr,
+    mode: QuickSearchMode,
+    trigram: bool,
+    quick_all: bool,
+    tag_trigram: bool,
+    now_ms: i64,
+    params: &mut Vec<SqlValue>,
+) -> CoreResult<String> {
+    match expr {
+        QuickExpr::Term { text, .. } => {
+            if mode == QuickSearchMode::TitleCreatorYear {
+                Ok(plain_term_title_creator_year_sql(text, trigram, params))
+            } else {
+                let (mut sql, qparams, _) = zn_db::db::items::quick_search_extended(
+                    text,
+                    mode == QuickSearchMode::Everything,
+                    quick_all,
+                    tag_trigram,
+                );
+                let folded = fold_search_text(text);
+                if folded.as_ref() != text.as_str()
+                    && !folded.as_ref().eq_ignore_ascii_case(text.as_str())
+                {
+                    let (fsql, fparams, _) = zn_db::db::items::quick_search_extended(
+                        folded.as_ref(),
+                        mode == QuickSearchMode::Everything,
+                        quick_all,
+                        tag_trigram,
+                    );
+                    sql = format!("({sql} OR {fsql})");
+                    params.extend(qparams);
+                    params.extend(fparams);
+                } else {
+                    params.extend(qparams);
+                }
+                Ok(sql)
+            }
+        }
+        QuickExpr::Field(clause) => {
+            let cond = SearchCondition {
+                field: clause.field.clone(),
+                operator: clause.operator,
+                value: clause.value.clone(),
+            };
+            let (sql, cparams) =
+                compile_condition_clause(db, &cond, DEFAULT_OPTIONS, now_ms)?;
+            params.extend(cparams);
+            Ok(sql)
+        }
+        QuickExpr::Not(inner) => {
+            let inner_sql = compile_quick_expr(
+                db,
+                inner,
+                mode,
+                trigram,
+                quick_all,
+                tag_trigram,
+                now_ms,
+                params,
+            )?;
+            Ok(format!("NOT COALESCE(({inner_sql}), 0)"))
+        }
+        QuickExpr::And(children) => {
+            let mut parts = Vec::with_capacity(children.len());
+            for child in children {
+                parts.push(compile_quick_expr(
+                    db,
+                    child,
+                    mode,
+                    trigram,
+                    quick_all,
+                    tag_trigram,
+                    now_ms,
+                    params,
+                )?);
+            }
+            if parts.is_empty() {
+                Ok("1".to_owned())
+            } else {
+                Ok(format!("({})", parts.join(" AND ")))
+            }
+        }
+        QuickExpr::Or(children) => {
+            let mut parts = Vec::with_capacity(children.len());
+            for child in children {
+                parts.push(compile_quick_expr(
+                    db,
+                    child,
+                    mode,
+                    trigram,
+                    quick_all,
+                    tag_trigram,
+                    now_ms,
+                    params,
+                )?);
+            }
+            if parts.is_empty() {
+                Ok("0".to_owned())
+            } else {
+                Ok(format!("({})", parts.join(" OR ")))
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -569,5 +1600,156 @@ mod tests {
         assert_eq!(empty.sql, "1");
         assert!(empty.params.is_empty());
         let _: Value = serde_json::to_value(&empty).unwrap();
+    }
+
+    #[test]
+    fn structured_quick_search_shorthands_boolean_parens_and_fallbacks() {
+        // 1. Shorthand prefixes & quoted values
+        let q = parse_structured_quick_query(
+            r#"by:smith after:2020 before:2024 year:2023 tag:"to read" title:"deep learning" type:book doi:10.1000/xyz venue:nature collection:neuro"#,
+        );
+        assert!(q.has_structured_syntax);
+        let group = quick_query_to_advanced_conditions(
+            r#"by:smith after:2020 before:2024 year:2023 tag:"to read" title:"deep learning" type:book doi:10.1000/xyz venue:nature collection:neuro"#,
+        )
+        .unwrap();
+        assert!(group.match_all);
+        assert_eq!(group.children.len(), 10);
+
+        // 2. Boolean precedence & parentheses
+        let nested = parse_structured_quick_query("creator is smith and (tag is foo or bar)");
+        assert!(nested.has_structured_syntax);
+        assert_eq!(
+            nested.expr,
+            Some(QuickExpr::And(vec![
+                QuickExpr::Field(QuickFieldClause {
+                    field: "creator".to_owned(),
+                    operator: Operator::Is,
+                    value: "smith".to_owned(),
+                }),
+                QuickExpr::Or(vec![
+                    QuickExpr::Field(QuickFieldClause {
+                        field: "tag".to_owned(),
+                        operator: Operator::Is,
+                        value: "foo".to_owned(),
+                    }),
+                    QuickExpr::Term {
+                        text: "bar".to_owned(),
+                        exact: false,
+                    },
+                ]),
+            ]))
+        );
+
+        // 3. Negation with `not` and `-`
+        let neg1 = parse_structured_quick_query("not tag:draft");
+        let neg2 = parse_structured_quick_query("-tag:draft");
+        assert_eq!(neg1.expr, neg2.expr);
+        assert!(neg1.has_structured_syntax);
+        assert_eq!(
+            quick_query_to_advanced_conditions("-tag:draft"),
+            Some(ConditionGroup::all(vec![ConditionNode::Leaf(
+                SearchCondition {
+                    field: "tag".to_owned(),
+                    operator: Operator::IsNot,
+                    value: "draft".to_owned(),
+                }
+            )]))
+        );
+
+        // 4. Graceful literal fallback: DOIs, URLs, timestamps, unrecognized colons, Title: Subtitle
+        for literal in [
+            "10.1000/foo:bar",
+            "https://example.com/a:b",
+            "12:30",
+            "Introduction: Methods",
+            "Title: Subtitle",
+            "plain query",
+        ] {
+            let parsed = parse_structured_quick_query(literal);
+            assert!(
+                !parsed.has_structured_syntax,
+                "expected plain fallback for {literal:?}, got {parsed:?}"
+            );
+            assert!(parsed.expr.is_some());
+        }
+
+        // 5. Syntax highlighting token spans cover field keys, operators, quotes, parens, values
+        let spans = tokenize_quick_query(r#"creator is smith and (tag:"to read" or -bar)"#);
+        let kinds: Vec<QuickTokenKind> = spans.iter().map(|s| s.kind).collect();
+        assert!(kinds.contains(&QuickTokenKind::FieldKey));
+        assert!(kinds.contains(&QuickTokenKind::Operator));
+        assert!(kinds.contains(&QuickTokenKind::BooleanOp));
+        assert!(kinds.contains(&QuickTokenKind::Paren));
+        assert!(kinds.contains(&QuickTokenKind::Quote));
+        assert!(kinds.contains(&QuickTokenKind::Value));
+        for span in &spans {
+            assert!(span.range.start <= span.range.end);
+            assert!(span.range.end <= r#"creator is smith and (tag:"to read" or -bar)"#.len());
+        }
+
+        // 6. Malformed input never panics
+        for nasty in ["(", ")", "((", "))", "and", "or", "not", "tag:", "\"unterminated"] {
+            let _ = tokenize_quick_query(nasty);
+            let _ = parse_structured_quick_query(nasty);
+            let _ = quick_query_to_advanced_conditions(nasty);
+        }
+
+        // 7. End-to-end execution against SQLite
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let insert = |key: &str, title: &str, last_name: &str, year: i64, tags: &[&str]| {
+            let tags_json: Vec<Value> = tags.iter().map(|t| json!({ "tag": t })).collect();
+            let data = json!({
+                "key": key,
+                "itemType": "journalArticle",
+                "title": title,
+                "date": year.to_string(),
+                "creators": [{ "creatorType": "author", "firstName": "A", "lastName": last_name }],
+                "tags": tags_json,
+                "dateAdded": "2024-01-01T00:00:00Z",
+                "dateModified": "2024-01-01T00:00:00Z",
+            });
+            db.execute(
+                "INSERT INTO items(key, item_type, parent_key, title, creators_summary, year, data, date_added, date_modified, deleted) \
+                 VALUES(?, 'journalArticle', NULL, ?, ?, ?, ?, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', 0)",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Text(title.to_owned()),
+                    SqlValue::Text(last_name.to_owned()),
+                    SqlValue::Integer(year),
+                    SqlValue::Text(data.to_string()),
+                ],
+            )
+            .unwrap();
+            for t in tags {
+                db.execute(
+                    "INSERT INTO item_tags(item_key, tag, type) VALUES(?, ?, 0)",
+                    &[SqlValue::Text(key.to_owned()), SqlValue::Text((*t).to_owned())],
+                )
+                .unwrap();
+            }
+        };
+        insert("QSITEM01", "Deep learning", "Smith", 2022, &["foo", "read"]);
+        insert("QSITEM02", "Draft notes", "Smith", 2021, &["draft"]);
+        insert("QSITEM03", "Older paper", "Jones", 2018, &["foo"]);
+
+        assert_eq!(
+            via_quick(&db, "by:smith after:2020 -tag:draft", QuickSearchMode::TitleCreatorYear),
+            vec!["QSITEM01"]
+        );
+        assert_eq!(
+            via_quick(&db, "creator is smith and (tag is foo or tag is draft)", QuickSearchMode::TitleCreatorYear),
+            vec!["QSITEM01", "QSITEM02"]
+        );
+        assert_eq!(
+            via_quick(&db, "year:2018", QuickSearchMode::TitleCreatorYear),
+            vec!["QSITEM03"]
+        );
+
+        // Accent-insensitive folded query matches ASCII stored title
+        assert_eq!(
+            via_quick(&db, "déép", QuickSearchMode::TitleCreatorYear),
+            vec!["QSITEM01"]
+        );
     }
 }

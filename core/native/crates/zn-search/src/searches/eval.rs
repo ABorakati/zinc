@@ -9,10 +9,12 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::search::fold::fold_search_text;
 use crate::search::query::{fts5_escape_trigram, sanitize_query};
 use crate::searches::types::{
-    MatchMode, Operator, SearchCondition, SearchDefinition, SearchOptions, DEFAULT_OPTIONS,
-    MAX_CONDITIONS, MAX_VALUE_LEN,
+    ConditionGroup, ConditionNode, MatchMode, Operator, SavedSearchDef, SearchCondition,
+    SearchDefinition, SearchOptions, SearchResultLevel, DEFAULT_OPTIONS, MAX_CONDITIONS,
+    MAX_VALUE_LEN,
 };
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::schema::canonical_field;
@@ -34,6 +36,20 @@ pub struct CompiledSearch {
     pub empty: bool,
 }
 
+pub const MAX_GROUP_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompiledLevelSearch {
+    pub result_level: SearchResultLevel,
+    pub from_sql: String,
+    pub key_expr: String,
+    pub where_sql: String,
+    pub params: Vec<SqlValue>,
+    pub include_trash: bool,
+    pub empty: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
     Text,
@@ -48,6 +64,12 @@ pub enum FieldKind {
     FileType,
     Fulltext,
     Any,
+    AnnotationType,
+    AnnotationColor,
+    AnnotationAuthor,
+    AttachmentStorageType,
+    AttachmentLastRead,
+    Count,
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +127,8 @@ const TEXT_OPS: &[Operator] = &[
     Operator::Contains,
     Operator::DoesNotContain,
     Operator::BeginsWith,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
 ];
 const DATE_OPS: &[Operator] = &[
     Operator::Is,
@@ -112,6 +136,8 @@ const DATE_OPS: &[Operator] = &[
     Operator::IsBefore,
     Operator::IsAfter,
     Operator::IsInTheLast,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
 ];
 const YEAR_OPS: &[Operator] = &[
     Operator::Is,
@@ -120,17 +146,76 @@ const YEAR_OPS: &[Operator] = &[
     Operator::IsAfter,
     Operator::Contains,
     Operator::BeginsWith,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
 ];
 const ITEM_TYPE_OPS: &[Operator] = &[
     Operator::Is,
     Operator::IsNot,
     Operator::Contains,
     Operator::DoesNotContain,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
 ];
-const COLLECTION_OPS: &[Operator] = &[Operator::Is, Operator::IsNot];
-const NOTE_OPS: &[Operator] = &[Operator::Contains, Operator::DoesNotContain];
-const FILE_TYPE_OPS: &[Operator] = &[Operator::Is, Operator::IsNot];
-const FULLTEXT_OPS: &[Operator] = &[Operator::Contains, Operator::DoesNotContain];
+const COLLECTION_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const NOTE_OPS: &[Operator] = &[
+    Operator::Contains,
+    Operator::DoesNotContain,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const FILE_TYPE_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const FULLTEXT_OPS: &[Operator] = &[
+    Operator::Contains,
+    Operator::DoesNotContain,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const ANNOTATION_TYPE_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const ANNOTATION_COLOR_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::Contains,
+    Operator::DoesNotContain,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const ANNOTATION_AUTHOR_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::Contains,
+    Operator::DoesNotContain,
+    Operator::BeginsWith,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const STORAGE_TYPE_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::IsEmpty,
+    Operator::IsNotEmpty,
+];
+const COUNT_OPS: &[Operator] = &[
+    Operator::Is,
+    Operator::IsNot,
+    Operator::IsGreaterThan,
+    Operator::IsLessThan,
+];
 const TEXT_ON_DATE: &[Operator] = &[
     Operator::Contains,
     Operator::DoesNotContain,
@@ -141,12 +226,17 @@ fn ops_for_kind(kind: FieldKind) -> &'static [Operator] {
     match kind {
         FieldKind::Text | FieldKind::Creator | FieldKind::Tag | FieldKind::Any => TEXT_OPS,
         FieldKind::Year => YEAR_OPS,
-        FieldKind::Date | FieldKind::Datetime => DATE_OPS,
+        FieldKind::Date | FieldKind::Datetime | FieldKind::AttachmentLastRead => DATE_OPS,
         FieldKind::ItemType => ITEM_TYPE_OPS,
         FieldKind::Collection => COLLECTION_OPS,
         FieldKind::Note => NOTE_OPS,
         FieldKind::FileType => FILE_TYPE_OPS,
         FieldKind::Fulltext => FULLTEXT_OPS,
+        FieldKind::AnnotationType => ANNOTATION_TYPE_OPS,
+        FieldKind::AnnotationColor => ANNOTATION_COLOR_OPS,
+        FieldKind::AnnotationAuthor => ANNOTATION_AUTHOR_OPS,
+        FieldKind::AttachmentStorageType => STORAGE_TYPE_OPS,
+        FieldKind::Count => COUNT_OPS,
     }
 }
 
@@ -300,6 +390,25 @@ pub fn resolve_field(name: &str) -> CoreResult<FieldSpec> {
         "attachmentfiletype" => return Ok(simple_spec(FieldKind::FileType, "attachmentFileType")),
         "fulltextcontent" => return Ok(simple_spec(FieldKind::Fulltext, "fulltextContent")),
         "anyfield" => return Ok(simple_spec(FieldKind::Any, "anyField")),
+        "annotationtype" => return Ok(simple_spec(FieldKind::AnnotationType, "annotationType")),
+        "annotationcolor" => return Ok(simple_spec(FieldKind::AnnotationColor, "annotationColor")),
+        "annotationauthor" => return Ok(simple_spec(FieldKind::AnnotationAuthor, "annotationAuthor")),
+        "attachmentstoragetype" => {
+            return Ok(simple_spec(
+                FieldKind::AttachmentStorageType,
+                "attachmentStorageType",
+            ));
+        }
+        "attachmentlastread" => {
+            return Ok(simple_spec(
+                FieldKind::AttachmentLastRead,
+                "attachmentLastRead",
+            ));
+        }
+        "annotationcount" => return Ok(simple_spec(FieldKind::Count, "annotationCount")),
+        "attachmentcount" => return Ok(simple_spec(FieldKind::Count, "attachmentCount")),
+        "notecount" => return Ok(simple_spec(FieldKind::Count, "noteCount")),
+        "tagcount" => return Ok(simple_spec(FieldKind::Count, "tagCount")),
         _ => {}
     }
 
@@ -460,6 +569,129 @@ pub fn normalize_search(input: &Value) -> CoreResult<SearchDefinition> {
         conditions: normalize_conditions(conds)?,
         options: normalize_options(opts)?,
     })
+}
+
+fn normalize_single_condition(obj: &serde_json::Map<String, Value>, label: &str) -> CoreResult<SearchCondition> {
+    let field = match obj.get("field") {
+        Some(Value::String(s)) if !js_trim(s).is_empty() => s.as_str(),
+        _ => {
+            return Err(CoreError::http(400, format!("{label}: field is required")));
+        }
+    };
+    let op_str = obj.get("operator").and_then(Value::as_str).ok_or_else(|| {
+        let disp = obj
+            .get("operator")
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_else(|| "undefined".to_owned());
+        CoreError::http(400, format!("{label}: invalid operator {disp}"))
+    })?;
+    let op = Operator::parse(op_str)
+        .ok_or_else(|| CoreError::http(400, format!("{label}: invalid operator {op_str}")))?;
+    let raw_val = match obj.get("value") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(_) => {
+            return Err(CoreError::http(400, format!("{label}: value must be a string")));
+        }
+    };
+    let v = js_trim(&raw_val).to_owned();
+    if v.chars().count() > MAX_VALUE_LEN {
+        return Err(CoreError::http(400, format!("{label}: value too long")));
+    }
+    let spec = resolve_field(field)?;
+    if !allowed(spec.kind, op) {
+        return Err(CoreError::http(
+            400,
+            format!(
+                "{label}: operator {} is not valid for {}",
+                op.as_str(),
+                spec.field
+            ),
+        ));
+    }
+    Ok(SearchCondition {
+        field: spec.field,
+        operator: op,
+        value: v,
+    })
+}
+
+fn normalize_group_inner(
+    input: &Value,
+    depth: usize,
+    leaf_count: &mut usize,
+) -> CoreResult<ConditionGroup> {
+    if depth > MAX_GROUP_DEPTH {
+        return Err(CoreError::http(
+            400,
+            format!("condition nesting exceeds maximum depth ({MAX_GROUP_DEPTH})"),
+        ));
+    }
+    let Some(obj) = input.as_object() else {
+        return Err(CoreError::http(400, "condition group must be an object"));
+    };
+    let match_all = match (obj.get("matchAll"), obj.get("match")) {
+        (Some(Value::Bool(b)), _) => *b,
+        (None, Some(Value::String(s))) if s == "all" => true,
+        (None, Some(Value::String(s))) if s == "any" => false,
+        (None, None) => true,
+        _ => {
+            return Err(CoreError::http(
+                400,
+                "condition group matchAll must be a boolean",
+            ));
+        }
+    };
+    let Some(arr) = obj.get("children").and_then(Value::as_array) else {
+        return Err(CoreError::http(
+            400,
+            "condition group children must be an array",
+        ));
+    };
+    let mut children = Vec::with_capacity(arr.len());
+    for (idx, child) in arr.iter().enumerate() {
+        let Some(cobj) = child.as_object() else {
+            return Err(CoreError::http(
+                400,
+                format!("condition node {} must be an object", idx + 1),
+            ));
+        };
+        let is_group = cobj
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == "group")
+            || (cobj.get("children").is_some() && cobj.get("field").is_none());
+        if is_group {
+            children.push(ConditionNode::Group(normalize_group_inner(
+                child,
+                depth + 1,
+                leaf_count,
+            )?));
+        } else {
+            *leaf_count += 1;
+            if *leaf_count > MAX_CONDITIONS {
+                return Err(CoreError::http(
+                    400,
+                    format!("at most {MAX_CONDITIONS} conditions"),
+                ));
+            }
+            let cond = normalize_single_condition(cobj, &format!("condition {}", *leaf_count))?;
+            children.push(ConditionNode::Leaf(cond));
+        }
+    }
+    Ok(ConditionGroup {
+        match_all,
+        children,
+    })
+}
+
+pub fn normalize_condition_group(input: &Value) -> CoreResult<ConditionGroup> {
+    let mut leaf_count = 0usize;
+    normalize_group_inner(input, 0, &mut leaf_count)
 }
 
 // ---------------------------------------------------------------- value helpers
@@ -733,6 +965,7 @@ struct Ctx<'a> {
     has_quick_all: bool,
     has_zn_funcs: bool,
     opts: SearchOptions,
+    result_level: SearchResultLevel,
     now_ms: i64,
     ps: Vec<SqlValue>,
 }
@@ -750,23 +983,34 @@ impl<'a> Ctx<'a> {
 }
 
 fn text_match(c: &mut Ctx<'_>, expr: &str, op: Operator, v: &str) -> CoreResult<String> {
-    match op {
-        Operator::Is => {
-            let p = c.push_text(v);
-            Ok(format!("{expr} = {p} COLLATE NOCASE"))
+    let folded = fold_search_text(v);
+    let single = |c: &mut Ctx<'_>, val: &str| -> CoreResult<String> {
+        match op {
+            Operator::Is => {
+                let p = c.push_text(val);
+                Ok(format!("{expr} = {p} COLLATE NOCASE"))
+            }
+            Operator::Contains => {
+                let p = c.push_text(format!("%{}%", like_esc(val)));
+                Ok(format!("{expr} LIKE {p} {ESC}"))
+            }
+            Operator::BeginsWith => {
+                let p = c.push_text(format!("{}%", like_esc(val)));
+                Ok(format!("{expr} LIKE {p} {ESC}"))
+            }
+            _ => Err(CoreError::http(
+                400,
+                format!("operator {} is not a text operator", op.as_str()),
+            )),
         }
-        Operator::Contains => {
-            let p = c.push_text(format!("%{}%", like_esc(v)));
-            Ok(format!("{expr} LIKE {p} {ESC}"))
-        }
-        Operator::BeginsWith => {
-            let p = c.push_text(format!("{}%", like_esc(v)));
-            Ok(format!("{expr} LIKE {p} {ESC}"))
-        }
-        _ => Err(CoreError::http(
-            400,
-            format!("operator {} is not a text operator", op.as_str()),
-        )),
+    };
+    // Keep pure ASCII queries as a single fast SQL predicate with zero extra branch.
+    if folded.as_ref() == v || folded.as_ref().eq_ignore_ascii_case(v) {
+        single(c, v)
+    } else {
+        let raw_sql = single(c, v)?;
+        let folded_sql = single(c, folded.as_ref())?;
+        Ok(format!("({raw_sql} OR {folded_sql})"))
     }
 }
 
@@ -986,6 +1230,7 @@ pub fn compile_any_field_contains(v: &str, params: &mut Vec<SqlValue>) -> CoreRe
         has_quick_all: false,
         has_zn_funcs: false,
         opts: DEFAULT_OPTIONS,
+        result_level: SearchResultLevel::TopLevelItems,
         now_ms: 0,
         ps: std::mem::take(params),
     };
@@ -1148,10 +1393,304 @@ fn file_type_pred(c: &mut Ctx<'_>, v: &str) -> CoreResult<String> {
     ))
 }
 
+const LAST_READ_EXPR: &str = "COALESCE(NULLIF(json_extract(vs.data, '$.lastRead'), ''), NULLIF(json_extract(vs.data, '$.lastOpened'), ''), NULLIF(json_extract(vs.data, '$.updatedAt'), ''))";
+
+fn annotation_json_key(kind: FieldKind) -> &'static str {
+    match kind {
+        FieldKind::AnnotationType => "$.type",
+        FieldKind::AnnotationColor => "$.color",
+        FieldKind::AnnotationAuthor => "$.authorName",
+        _ => "$.type",
+    }
+}
+
+fn annotation_field_pred(
+    c: &mut Ctx<'_>,
+    a: &str,
+    kind: FieldKind,
+    op: Operator,
+    v: &str,
+) -> CoreResult<String> {
+    let key = annotation_json_key(kind);
+    if c.result_level == SearchResultLevel::Annotations {
+        let expr = format!("json_extract(an.data, '{key}')");
+        return text_match(c, &expr, op, v);
+    }
+    let expr = format!("json_extract(an.data, '{key}')");
+    let m = text_match(c, &expr, op, v)?;
+    if c.result_level == SearchResultLevel::Attachments {
+        return Ok(format!(
+            "EXISTS (SELECT 1 FROM annotations an WHERE an.attachment_key = {a}.key AND {m})"
+        ));
+    }
+    let trash = if c.opts.include_trash {
+        ""
+    } else {
+        "AND att.deleted = 0 "
+    };
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM annotations an JOIN items att ON att.key = an.attachment_key WHERE (att.key = {a}.key OR att.parent_key = {a}.key) {trash}AND {m})"
+    ))
+}
+
+fn annotation_field_is_empty(c: &Ctx<'_>, a: &str, kind: FieldKind) -> String {
+    let key = annotation_json_key(kind);
+    if c.result_level == SearchResultLevel::Annotations {
+        return format!(
+            "(json_extract(an.data, '{key}') IS NULL OR trim(CAST(json_extract(an.data, '{key}') AS TEXT)) = '')"
+        );
+    }
+    if c.result_level == SearchResultLevel::Attachments {
+        return format!(
+            "NOT EXISTS (SELECT 1 FROM annotations an WHERE an.attachment_key = {a}.key AND trim(COALESCE(CAST(json_extract(an.data, '{key}') AS TEXT), '')) <> '')"
+        );
+    }
+    let trash = if c.opts.include_trash {
+        ""
+    } else {
+        "AND att.deleted = 0 "
+    };
+    format!(
+        "NOT EXISTS (SELECT 1 FROM annotations an JOIN items att ON att.key = an.attachment_key WHERE (att.key = {a}.key OR att.parent_key = {a}.key) {trash}AND trim(COALESCE(CAST(json_extract(an.data, '{key}') AS TEXT), '')) <> '')"
+    )
+}
+
+fn storage_type_test(v: &str) -> CoreResult<&'static str> {
+    match v.to_ascii_lowercase().as_str() {
+        "stored" => Ok("at.link_mode IN ('imported_file', 'imported_url')"),
+        "linked" => Ok("at.link_mode IN ('linked_file', 'linked_url')"),
+        "imported_file" => Ok("at.link_mode = 'imported_file'"),
+        "imported_url" => Ok("at.link_mode = 'imported_url'"),
+        "linked_file" => Ok("at.link_mode = 'linked_file'"),
+        "linked_url" => Ok("at.link_mode = 'linked_url'"),
+        _ => Err(CoreError::http(
+            400,
+            format!("unknown attachment storage type: {v}"),
+        )),
+    }
+}
+
+fn storage_type_pred(c: &Ctx<'_>, a: &str, v: &str) -> CoreResult<String> {
+    let test = storage_type_test(v)?;
+    match c.result_level {
+        SearchResultLevel::Attachments => Ok(format!(
+            "EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = {a}.key AND {test})"
+        )),
+        SearchResultLevel::Annotations => Ok(format!(
+            "EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = att.key AND {test})"
+        )),
+        _ => {
+            let trash = if c.opts.include_trash {
+                ""
+            } else {
+                "AND ch.deleted = 0 "
+            };
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM attachments at WHERE (at.item_key = {a}.key OR at.item_key IN (SELECT ch.key FROM items ch WHERE ch.parent_key = {a}.key {trash})) AND {test})"
+            ))
+        }
+    }
+}
+
+fn storage_type_is_empty(c: &Ctx<'_>, a: &str) -> String {
+    match c.result_level {
+        SearchResultLevel::Attachments => {
+            format!("NOT EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = {a}.key)")
+        }
+        SearchResultLevel::Annotations => {
+            "NOT EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = att.key)".to_owned()
+        }
+        _ => {
+            let trash = if c.opts.include_trash {
+                ""
+            } else {
+                "AND ch.deleted = 0 "
+            };
+            format!(
+                "NOT EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = {a}.key OR at.item_key IN (SELECT ch.key FROM items ch WHERE ch.parent_key = {a}.key {trash}))"
+            )
+        }
+    }
+}
+
+fn attachment_scope_where(c: &Ctx<'_>, alias: &str, a: &str) -> String {
+    match c.result_level {
+        SearchResultLevel::Attachments => format!("{alias}.attachment_key = {a}.key"),
+        SearchResultLevel::Annotations => format!("{alias}.attachment_key = att.key"),
+        _ => {
+            let trash = if c.opts.include_trash {
+                ""
+            } else {
+                "AND ch.deleted = 0 "
+            };
+            format!(
+                "({alias}.attachment_key = {a}.key OR {alias}.attachment_key IN (SELECT ch.key FROM items ch WHERE ch.parent_key = {a}.key {trash}))"
+            )
+        }
+    }
+}
+
+fn last_read_pred(c: &mut Ctx<'_>, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    let scope = attachment_scope_where(c, "vs", a);
+    if op == Operator::IsInTheLast {
+        let cutoff = parse_in_the_last(v, c.now_ms)?;
+        let norm = norm_date(c, LAST_READ_EXPR, None);
+        let cmp = date_compare(c, &norm, ">=", &cutoff[..10]);
+        return Ok(format!(
+            "EXISTS (SELECT 1 FROM view_state vs WHERE {scope} AND {LAST_READ_EXPR} IS NOT NULL AND {cmp})"
+        ));
+    }
+    if TEXT_ON_DATE.contains(&op) {
+        let m = text_match(c, LAST_READ_EXPR, op, v)?;
+        return Ok(format!(
+            "EXISTS (SELECT 1 FROM view_state vs WHERE {scope} AND {LAST_READ_EXPR} IS NOT NULL AND {m})"
+        ));
+    }
+    let sym = match op {
+        Operator::Is => "=",
+        Operator::IsBefore => "<",
+        _ => ">",
+    };
+    let parsed = parse_date_value(v)?;
+    let norm = norm_date(c, LAST_READ_EXPR, None);
+    let cmp = date_compare(c, &norm, sym, &parsed);
+    Ok(format!(
+        "EXISTS (SELECT 1 FROM view_state vs WHERE {scope} AND {LAST_READ_EXPR} IS NOT NULL AND {cmp})"
+    ))
+}
+
+fn last_read_is_empty(c: &Ctx<'_>, a: &str) -> String {
+    let scope = attachment_scope_where(c, "vs", a);
+    format!("NOT EXISTS (SELECT 1 FROM view_state vs WHERE {scope} AND {LAST_READ_EXPR} IS NOT NULL)")
+}
+
+fn count_expr(c: &Ctx<'_>, field: &str, a: &str) -> CoreResult<String> {
+    let trash_ch = if c.opts.include_trash {
+        ""
+    } else {
+        "AND ch.deleted = 0 "
+    };
+    let trash_att = if c.opts.include_trash {
+        ""
+    } else {
+        "AND att.deleted = 0 "
+    };
+    match field.to_ascii_lowercase().as_str() {
+        "annotationcount" => {
+            if c.result_level == SearchResultLevel::Attachments && a == "i" {
+                Ok(format!(
+                    "(SELECT count(*) FROM annotations an WHERE an.attachment_key = {a}.key)"
+                ))
+            } else {
+                Ok(format!(
+                    "(SELECT count(*) FROM annotations an2 JOIN items att2 ON att2.key = an2.attachment_key WHERE (att2.key = {a}.key OR att2.parent_key = {a}.key) {})",
+                    trash_att.replace("att.", "att2.")
+                ))
+            }
+        }
+        "attachmentcount" => Ok(format!(
+            "(SELECT count(*) FROM items ch WHERE ch.parent_key = {a}.key AND ch.item_type = 'attachment' {trash_ch})"
+        )),
+        "notecount" => Ok(format!(
+            "(SELECT count(*) FROM items ch WHERE ch.parent_key = {a}.key AND ch.item_type = 'note' {trash_ch})"
+        )),
+        "tagcount" => Ok(format!(
+            "(SELECT count(*) FROM item_tags t WHERE t.item_key = {a}.key)"
+        )),
+        _ => Err(CoreError::http(400, format!("unknown count field: {field}"))),
+    }
+}
+
+fn count_pred(c: &mut Ctx<'_>, spec: &FieldSpec, a: &str, op: Operator, v: &str) -> CoreResult<String> {
+    let n: i64 = v
+        .parse()
+        .ok()
+        .filter(|&x| x >= 0)
+        .ok_or_else(|| CoreError::http(400, format!("count must be a non-negative integer: {v}")))?;
+    let expr = count_expr(c, &spec.field, a)?;
+    let sym = match op {
+        Operator::Is => "=",
+        Operator::IsGreaterThan | Operator::IsAfter => ">",
+        Operator::IsLessThan | Operator::IsBefore => "<",
+        _ => {
+            return Err(CoreError::http(
+                400,
+                format!("operator {} is not valid for {}", op.as_str(), spec.field),
+            ));
+        }
+    };
+    let p = c.push_int(n);
+    Ok(format!("{expr} {sym} {p}"))
+}
+
+fn is_empty_pred(c: &Ctx<'_>, spec: &FieldSpec, a: &str) -> String {
+    match spec.kind {
+        FieldKind::Text => {
+            let expr = spec.expr(a);
+            format!("({expr} IS NULL OR trim(CAST({expr} AS TEXT)) = '')")
+        }
+        FieldKind::Creator => format!(
+            "NOT EXISTS (SELECT 1 FROM json_each({a}.data, '$.creators') j WHERE trim(COALESCE(json_extract(j.value, '$.lastName'), '') || COALESCE(json_extract(j.value, '$.firstName'), '') || COALESCE(json_extract(j.value, '$.name'), '')) <> '')"
+        ),
+        FieldKind::Year => format!("{a}.year IS NULL"),
+        FieldKind::Date => {
+            let expr = spec.expr(a);
+            format!("({expr} IS NULL OR trim(CAST({expr} AS TEXT)) = '')")
+        }
+        FieldKind::Datetime => format!("({a}.{} IS NULL OR trim({a}.{}) = '')", spec.col, spec.col),
+        FieldKind::ItemType => format!("({a}.item_type IS NULL OR trim({a}.item_type) = '')"),
+        FieldKind::Tag => {
+            if c.result_level == SearchResultLevel::Annotations {
+                format!(
+                    "(NOT EXISTS (SELECT 1 FROM json_each(an.data, '$.tags') jt WHERE trim(COALESCE(CASE WHEN json_type(jt.value) = 'text' THEN jt.value ELSE json_extract(jt.value, '$.tag') END, '')) <> '') AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = COALESCE(p.key, att.key)))"
+                )
+            } else {
+                format!("NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = {a}.key)")
+            }
+        }
+        FieldKind::Collection => format!(
+            "NOT EXISTS (SELECT 1 FROM collection_items ci WHERE ci.item_key = COALESCE({a}.parent_key, {a}.key))"
+        ),
+        FieldKind::Note => {
+            if c.result_level == SearchResultLevel::Notes {
+                format!("trim(COALESCE(json_extract({a}.data, '$.note'), '')) = ''")
+            } else if c.result_level == SearchResultLevel::Annotations {
+                "trim(COALESCE(json_extract(an.data, '$.comment'), '') || COALESCE(json_extract(an.data, '$.text'), '')) = ''".to_owned()
+            } else {
+                let trash = if c.opts.include_trash {
+                    ""
+                } else {
+                    "AND nt.deleted = 0 "
+                };
+                format!(
+                    "NOT EXISTS (SELECT 1 FROM items nt WHERE nt.parent_key = {a}.key AND nt.item_type = 'note' {trash}AND trim(COALESCE(json_extract(nt.data, '$.note'), '')) <> '')"
+                )
+            }
+        }
+        FieldKind::FileType => storage_type_is_empty(c, a),
+        FieldKind::Fulltext => {
+            let scope = attachment_scope_where(c, "f", a);
+            format!(
+                "NOT EXISTS (SELECT 1 FROM fulltext f WHERE {scope} AND trim(COALESCE(f.content, '')) <> '')"
+            )
+        }
+        FieldKind::Any => format!(
+            "(NOT EXISTS (SELECT 1 FROM json_each({a}.data) j WHERE j.type = 'text' AND j.key NOT IN {ANY_SKIP} AND trim(j.value) <> '') AND NOT EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = {a}.key))"
+        ),
+        FieldKind::AnnotationType | FieldKind::AnnotationColor | FieldKind::AnnotationAuthor => {
+            annotation_field_is_empty(c, a, spec.kind)
+        }
+        FieldKind::AttachmentStorageType => storage_type_is_empty(c, a),
+        FieldKind::AttachmentLastRead => last_read_is_empty(c, a),
+        FieldKind::Count => "0".to_owned(),
+    }
+}
+
 fn positive_op(op: Operator) -> (Operator, bool) {
     match op {
         Operator::IsNot => (Operator::Is, true),
         Operator::DoesNotContain => (Operator::Contains, true),
+        Operator::IsNotEmpty => (Operator::IsEmpty, true),
         other => (other, false),
     }
 }
@@ -1163,6 +1702,9 @@ fn predicate(
     v: &str,
     a: &str,
 ) -> CoreResult<String> {
+    if op == Operator::IsEmpty {
+        return Ok(is_empty_pred(c, spec, a));
+    }
     match spec.kind {
         FieldKind::Text => text_match(c, &spec.expr(a), op, v),
         FieldKind::Creator => creator_pred(c, a, op, v),
@@ -1180,12 +1722,92 @@ fn predicate(
             }
         }
         FieldKind::ItemType => text_match(c, &format!("{a}.item_type"), op, v),
-        FieldKind::Tag => tag_pred(c, a, op, v),
+        FieldKind::Tag => {
+            if c.result_level == SearchResultLevel::Annotations {
+                let m_json = text_match(
+                    c,
+                    "CASE WHEN json_type(jt.value) = 'text' THEN jt.value ELSE json_extract(jt.value, '$.tag') END",
+                    op,
+                    v,
+                )?;
+                let m_tag = text_match(c, "t.tag", op, v)?;
+                Ok(format!(
+                    "(EXISTS (SELECT 1 FROM json_each(an.data, '$.tags') jt WHERE {m_json}) OR EXISTS (SELECT 1 FROM item_tags t WHERE t.item_key = COALESCE(p.key, att.key) AND {m_tag}))"
+                ))
+            } else {
+                tag_pred(c, a, op, v)
+            }
+        }
         FieldKind::Collection => collection_pred(c, a, v),
         FieldKind::Any => any_field_pred(c, a, op, v),
-        FieldKind::Note => Ok(note_pred(c, v)),
-        FieldKind::FileType => file_type_pred(c, v),
-        FieldKind::Fulltext => Ok(fts_pred(c, "fulltext", v)),
+        FieldKind::Note => {
+            if c.result_level == SearchResultLevel::Notes {
+                text_match(c, &format!("json_extract({a}.data, '$.note')"), op, v)
+            } else if c.result_level == SearchResultLevel::Annotations {
+                let mc = text_match(c, "json_extract(an.data, '$.comment')", op, v)?;
+                let mt = text_match(c, "json_extract(an.data, '$.text')", op, v)?;
+                Ok(format!("(COALESCE({mc}, 0) OR COALESCE({mt}, 0))"))
+            } else {
+                Ok(note_pred(c, v))
+            }
+        }
+        FieldKind::FileType => file_type_pred_for(c, v, a),
+        FieldKind::Fulltext => Ok(fts_pred_for(c, "fulltext", v, a)),
+        FieldKind::AnnotationType | FieldKind::AnnotationColor | FieldKind::AnnotationAuthor => {
+            annotation_field_pred(c, a, spec.kind, op, v)
+        }
+        FieldKind::AttachmentStorageType => storage_type_pred(c, a, v),
+        FieldKind::AttachmentLastRead => last_read_pred(c, a, op, v),
+        FieldKind::Count => count_pred(c, spec, a, op, v),
+    }
+}
+
+fn fts_pred_for(c: &mut Ctx<'_>, column: &str, v: &str, a: &str) -> String {
+    let q = sanitize_query(v);
+    if q.is_empty() {
+        return "0".to_owned();
+    }
+    let p = c.push_text(format!("{{{column}}} : ({q})"));
+    format!("{a}.rowid IN (SELECT rowid FROM search WHERE search MATCH {p})")
+}
+
+fn file_type_pred_for(c: &mut Ctx<'_>, v: &str, a: &str) -> CoreResult<String> {
+    if a == "i" && c.result_level == SearchResultLevel::TopLevelItems {
+        return file_type_pred(c, v);
+    }
+    let lower = v.to_ascii_lowercase();
+    let static_test = file_type_test(&lower);
+    let is_mime = static_test.is_none() && is_mime_pattern(v);
+    if static_test.is_none() && !is_mime {
+        return Err(CoreError::http(
+            400,
+            format!("unknown attachment file type: {v}"),
+        ));
+    }
+    let test = match static_test {
+        Some(t) => t.to_owned(),
+        None => {
+            let p = c.push_text(v);
+            format!("at.content_type = {p} COLLATE NOCASE")
+        }
+    };
+    match c.result_level {
+        SearchResultLevel::Attachments => Ok(format!(
+            "EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = i.key AND {test})"
+        )),
+        SearchResultLevel::Annotations => Ok(format!(
+            "EXISTS (SELECT 1 FROM attachments at WHERE at.item_key = att.key AND {test})"
+        )),
+        _ => {
+            let trash = if c.opts.include_trash {
+                ""
+            } else {
+                "AND ch.deleted = 0 "
+            };
+            Ok(format!(
+                "EXISTS (SELECT 1 FROM attachments at WHERE (at.item_key = {a}.key OR at.item_key IN (SELECT ch.key FROM items ch WHERE ch.parent_key = {a}.key {trash})) AND {test})"
+            ))
+        }
     }
 }
 
@@ -1198,6 +1820,12 @@ fn no_lift(kind: FieldKind) -> bool {
             | FieldKind::Note
             | FieldKind::FileType
             | FieldKind::Fulltext
+            | FieldKind::AnnotationType
+            | FieldKind::AnnotationColor
+            | FieldKind::AnnotationAuthor
+            | FieldKind::AttachmentStorageType
+            | FieldKind::AttachmentLastRead
+            | FieldKind::Count
     )
 }
 
@@ -1210,7 +1838,101 @@ fn guaranteed_non_null_pred(kind: FieldKind) -> bool {
             | FieldKind::Fulltext
             | FieldKind::FileType
             | FieldKind::Any
+            | FieldKind::AnnotationType
+            | FieldKind::AnnotationColor
+            | FieldKind::AnnotationAuthor
+            | FieldKind::AttachmentStorageType
+            | FieldKind::AttachmentLastRead
+            | FieldKind::Count
     )
+}
+
+fn is_attachment_scoped_kind(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::FileType
+            | FieldKind::AttachmentStorageType
+            | FieldKind::AttachmentLastRead
+            | FieldKind::Fulltext
+            | FieldKind::AnnotationType
+            | FieldKind::AnnotationColor
+            | FieldKind::AnnotationAuthor
+    )
+}
+
+fn is_annotation_scoped_kind(kind: FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::AnnotationType | FieldKind::AnnotationColor | FieldKind::AnnotationAuthor
+    )
+}
+
+fn predicate_for_level(
+    c: &mut Ctx<'_>,
+    spec: &FieldSpec,
+    op: Operator,
+    v: &str,
+) -> CoreResult<String> {
+    match c.result_level {
+        SearchResultLevel::TopLevelItems => predicate(c, spec, op, v, "i"),
+        SearchResultLevel::Attachments => {
+            if is_attachment_scoped_kind(spec.kind)
+                || spec.field.eq_ignore_ascii_case("annotationCount")
+            {
+                predicate(c, spec, op, v, "i")
+            } else if spec.kind == FieldKind::Collection {
+                predicate(c, spec, op, v, "i")
+            } else {
+                // Cross-level: match on parent item `p` when attached, else standalone `i`.
+                let on_p = predicate(c, spec, op, v, "p")?;
+                let on_i = predicate(c, spec, op, v, "i")?;
+                Ok(format!(
+                    "((i.parent_key IS NOT NULL AND COALESCE({on_p}, 0)) OR (i.parent_key IS NULL AND COALESCE({on_i}, 0)))"
+                ))
+            }
+        }
+        SearchResultLevel::Annotations => {
+            if is_annotation_scoped_kind(spec.kind) || spec.kind == FieldKind::Note {
+                predicate(c, spec, op, v, "att")
+            } else if is_attachment_scoped_kind(spec.kind) {
+                predicate(c, spec, op, v, "att")
+            } else if spec.kind == FieldKind::Tag {
+                predicate(c, spec, op, v, "att")
+            } else if spec.kind == FieldKind::Collection {
+                predicate(c, spec, op, v, "att")
+            } else {
+                // Cross-level: filter annotations by parent item `p` (or standalone attachment `att`).
+                let on_p = predicate(c, spec, op, v, "p")?;
+                let on_att = predicate(c, spec, op, v, "att")?;
+                Ok(format!(
+                    "((p.key IS NOT NULL AND COALESCE({on_p}, 0)) OR (p.key IS NULL AND COALESCE({on_att}, 0)))"
+                ))
+            }
+        }
+        SearchResultLevel::Notes => {
+            if spec.kind == FieldKind::Note {
+                predicate(c, spec, op, v, "i")
+            } else if spec.kind == FieldKind::Collection {
+                predicate(c, spec, op, v, "i")
+            } else if spec.kind == FieldKind::Tag {
+                let on_i = predicate(c, spec, op, v, "i")?;
+                let on_p = predicate(c, spec, op, v, "p")?;
+                Ok(format!(
+                    "(COALESCE({on_i}, 0) OR (i.parent_key IS NOT NULL AND COALESCE({on_p}, 0)))"
+                ))
+            } else {
+                let on_p = predicate(c, spec, op, v, "p")?;
+                let on_i = predicate(c, spec, op, v, "i")?;
+                Ok(format!(
+                    "((i.parent_key IS NOT NULL AND COALESCE({on_p}, 0)) OR (i.parent_key IS NULL AND COALESCE({on_i}, 0)))"
+                ))
+            }
+        }
+    }
+}
+
+fn condition_is_active(cond: &SearchCondition) -> bool {
+    cond.operator.is_valueless() || !js_trim(&cond.value).is_empty()
 }
 
 fn condition_clause(c: &mut Ctx<'_>, cond: &SearchCondition) -> CoreResult<String> {
@@ -1225,29 +1947,75 @@ fn condition_clause(c: &mut Ctx<'_>, cond: &SearchCondition) -> CoreResult<Strin
             ),
         ));
     }
+    let trimmed = js_trim(&cond.value);
     let (op, neg) = positive_op(cond.operator);
-    let own = predicate(c, &spec, op, &cond.value, "i")?;
+    let own = predicate_for_level(c, &spec, op, trimmed)?;
     if neg {
         return Ok(format!("NOT COALESCE({own}, 0)"));
     }
-    if c.opts.include_parents_and_children && !c.opts.top_level_only && !no_lift(spec.kind) {
+    if c.result_level == SearchResultLevel::TopLevelItems
+        && c.opts.include_parents_and_children
+        && !c.opts.top_level_only
+        && !cond.operator.is_valueless()
+        && !no_lift(spec.kind)
+    {
         let trash = if c.opts.include_trash {
             ""
         } else {
             "AND ch.deleted = 0 "
         };
-        let child = predicate(c, &spec, op, &cond.value, "ch")?;
+        let child = predicate(c, &spec, op, trimmed, "ch")?;
         return Ok(format!(
             "(COALESCE({own}, 0) OR i.key IN (SELECT ch.parent_key FROM items ch WHERE ch.parent_key IS NOT NULL AND ch.item_type <> 'annotation' {trash}AND COALESCE({child}, 0)))"
         ));
     }
     // Avoid wrapping already-boolean EXISTS/IN predicates in COALESCE(..., 0), which prevents
     // SQLite from driving queries via FTS5 `quick_all` / `search` rowid IN sets.
-    if guaranteed_non_null_pred(spec.kind) {
+    if c.result_level == SearchResultLevel::TopLevelItems
+        && !cond.operator.is_valueless()
+        && guaranteed_non_null_pred(spec.kind)
+    {
         Ok(own)
     } else {
         Ok(format!("COALESCE({own}, 0)"))
     }
+}
+
+fn compile_group_clause(
+    c: &mut Ctx<'_>,
+    group: &ConditionGroup,
+    depth: usize,
+) -> CoreResult<Option<String>> {
+    if depth > MAX_GROUP_DEPTH {
+        return Err(CoreError::http(
+            400,
+            format!("condition nesting exceeds maximum depth ({MAX_GROUP_DEPTH})"),
+        ));
+    }
+    let mut parts = Vec::with_capacity(group.children.len());
+    for node in &group.children {
+        match node {
+            ConditionNode::Leaf(cond) => {
+                if !condition_is_active(cond) {
+                    continue;
+                }
+                parts.push(condition_clause(c, cond)?);
+            }
+            ConditionNode::Group(sub) => {
+                if let Some(sub_sql) = compile_group_clause(c, sub, depth + 1)? {
+                    parts.push(sub_sql);
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    if parts.len() == 1 {
+        return Ok(Some(parts.pop().unwrap()));
+    }
+    let joiner = if group.match_all { " AND " } else { " OR " };
+    Ok(Some(format!("({})", parts.join(joiner))))
 }
 
 fn compile_search_inner(
@@ -1261,7 +2029,7 @@ fn compile_search_inner(
     let conditions: Vec<SearchCondition> = normalized
         .conditions
         .into_iter()
-        .filter(|x| !x.value.is_empty())
+        .filter(condition_is_active)
         .collect();
     if conditions.is_empty() {
         return Ok(CompiledSearch {
@@ -1279,6 +2047,7 @@ fn compile_search_inner(
         has_quick_all,
         has_zn_funcs,
         opts: normalized.options,
+        result_level: SearchResultLevel::TopLevelItems,
         now_ms,
         ps: Vec::new(),
     };
@@ -1297,6 +2066,189 @@ fn compile_search_inner(
         include_trash: c.opts.include_trash,
         empty: false,
     })
+}
+
+/// Compile a single condition into a standalone SQL boolean expression over `items i`.
+pub fn compile_condition_clause(
+    db: &dyn SqlBackend,
+    cond: &SearchCondition,
+    opts: SearchOptions,
+    now_ms: i64,
+) -> CoreResult<(String, Vec<SqlValue>)> {
+    let has_quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
+    let has_zn_funcs = db.query_rows("SELECT zn_icontains('', '')", &[]).is_ok();
+    let mut c = Ctx {
+        db: Some(db),
+        has_quick_all,
+        has_zn_funcs,
+        opts,
+        result_level: SearchResultLevel::TopLevelItems,
+        now_ms,
+        ps: Vec::new(),
+    };
+    let sql = condition_clause(&mut c, cond)?;
+    Ok((sql, c.ps))
+}
+
+/// Compile a `SavedSearchDef` (including nested `condition_tree`) over `items i`.
+pub fn compile_saved_search_def(
+    db: &dyn SqlBackend,
+    def: &SavedSearchDef,
+    now_ms: i64,
+) -> CoreResult<CompiledSearch> {
+    let tree = def.effective_tree();
+    if tree.count_leaves() > MAX_CONDITIONS {
+        return Err(CoreError::http(
+            400,
+            format!("at most {MAX_CONDITIONS} conditions"),
+        ));
+    }
+    let has_quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
+    let has_zn_funcs = db.query_rows("SELECT zn_icontains('', '')", &[]).is_ok();
+    let mut c = Ctx {
+        db: Some(db),
+        has_quick_all,
+        has_zn_funcs,
+        opts: def.options,
+        result_level: SearchResultLevel::TopLevelItems,
+        now_ms,
+        ps: Vec::new(),
+    };
+    let Some(sql) = compile_group_clause(&mut c, &tree, 0)? else {
+        return Ok(CompiledSearch {
+            sql: "0".to_owned(),
+            params: Vec::new(),
+            include_trash: def.options.include_trash,
+            empty: true,
+        });
+    };
+    Ok(CompiledSearch {
+        sql,
+        params: c.ps,
+        include_trash: c.opts.include_trash,
+        empty: false,
+    })
+}
+
+/// Compile a `SavedSearchDef` for its requested [`SearchResultLevel`] (`TopLevelItems`,
+/// `Attachments`, `Annotations`, or `Notes`) with cross-level condition mapping.
+pub fn compile_search_for_level(
+    db: &dyn SqlBackend,
+    def: &SavedSearchDef,
+    now_ms: i64,
+) -> CoreResult<CompiledLevelSearch> {
+    let tree = def.effective_tree();
+    if tree.count_leaves() > MAX_CONDITIONS {
+        return Err(CoreError::http(
+            400,
+            format!("at most {MAX_CONDITIONS} conditions"),
+        ));
+    }
+    let (from_sql, key_expr, base_where) = match def.result_level {
+        SearchResultLevel::TopLevelItems => {
+            let trash = if def.options.include_trash {
+                ""
+            } else {
+                " AND i.deleted = 0"
+            };
+            (
+                "items i".to_owned(),
+                "i.key".to_owned(),
+                format!("i.parent_key IS NULL AND i.item_type <> 'annotation'{trash}"),
+            )
+        }
+        SearchResultLevel::Attachments => {
+            let trash = if def.options.include_trash {
+                ""
+            } else {
+                " AND i.deleted = 0"
+            };
+            (
+                "items i LEFT JOIN items p ON p.key = i.parent_key".to_owned(),
+                "i.key".to_owned(),
+                format!("i.item_type = 'attachment'{trash}"),
+            )
+        }
+        SearchResultLevel::Annotations => {
+            let trash = if def.options.include_trash {
+                "1".to_owned()
+            } else {
+                "att.deleted = 0 AND (p.key IS NULL OR p.deleted = 0)".to_owned()
+            };
+            (
+                "annotations an JOIN items att ON att.key = an.attachment_key LEFT JOIN items p ON p.key = att.parent_key".to_owned(),
+                "an.key".to_owned(),
+                trash,
+            )
+        }
+        SearchResultLevel::Notes => {
+            let trash = if def.options.include_trash {
+                ""
+            } else {
+                " AND i.deleted = 0"
+            };
+            (
+                "items i LEFT JOIN items p ON p.key = i.parent_key".to_owned(),
+                "i.key".to_owned(),
+                format!("i.item_type = 'note'{trash}"),
+            )
+        }
+    };
+
+    let has_quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
+    let has_zn_funcs = db.query_rows("SELECT zn_icontains('', '')", &[]).is_ok();
+    let mut c = Ctx {
+        db: Some(db),
+        has_quick_all,
+        has_zn_funcs,
+        opts: def.options,
+        result_level: def.result_level,
+        now_ms,
+        ps: Vec::new(),
+    };
+    let Some(cond_sql) = compile_group_clause(&mut c, &tree, 0)? else {
+        return Ok(CompiledLevelSearch {
+            result_level: def.result_level,
+            from_sql,
+            key_expr,
+            where_sql: format!("({base_where}) AND 0"),
+            params: Vec::new(),
+            include_trash: def.options.include_trash,
+            empty: true,
+        });
+    };
+    Ok(CompiledLevelSearch {
+        result_level: def.result_level,
+        from_sql,
+        key_expr,
+        where_sql: format!("({base_where}) AND ({cond_sql})"),
+        params: c.ps,
+        include_trash: c.opts.include_trash,
+        empty: false,
+    })
+}
+
+/// Executes a `SavedSearchDef` for its requested [`SearchResultLevel`] and returns matching keys.
+pub fn execute_search_keys(
+    db: &dyn SqlBackend,
+    def: &SavedSearchDef,
+    now_ms: i64,
+) -> CoreResult<Vec<String>> {
+    let compiled = compile_search_for_level(db, def, now_ms)?;
+    if compiled.empty {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {key} AS key FROM {from} WHERE {wh} ORDER BY key",
+        key = compiled.key_expr,
+        from = compiled.from_sql,
+        wh = compiled.where_sql,
+    );
+    Ok(db
+        .query_rows(&sql, &compiled.params)?
+        .into_iter()
+        .filter_map(|r| r.get_str("key").map(str::to_owned))
+        .collect())
 }
 
 /// Compile a `SearchDefinition` at explicit UTC timestamp `now_ms` (wasm32-safe).
@@ -3250,5 +4202,288 @@ mod tests {
         let no_db_sql = compile_any_field_contains("ml", &mut params).unwrap();
         assert!(!no_db_sql.contains("zn_icontains"), "no_db_sql={no_db_sql}");
         assert!(no_db_sql.contains("LIKE"), "no_db_sql={no_db_sql}");
+    }
+
+    #[test]
+    fn nested_groups_result_levels_emptiness_and_new_conditions() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+
+        insert_item(
+            &db,
+            json!({
+                "key": "ADVITEM1",
+                "itemType": "journalArticle",
+                "title": "Deep learning in oncology",
+                "creators": [{ "creatorType": "author", "firstName": "Ada", "lastName": "Lovelace" }],
+                "date": "2023-05-01",
+                "tags": [{ "tag": "ml" }, { "tag": "imaging" }],
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "ADVITEM2",
+                "itemType": "book",
+                "title": "Deep learning handbook",
+                "creators": [{ "creatorType": "author", "firstName": "Grace", "lastName": "Hopper" }],
+                "date": "2021-01-01",
+                "tags": [{ "tag": "reference" }],
+            }),
+            None,
+            0,
+        );
+        insert_item(
+            &db,
+            json!({
+                "key": "ADVITEM3",
+                "itemType": "journalArticle",
+                "title": "",
+                "date": "2024-02-01",
+            }),
+            None,
+            0,
+        );
+
+        // Child note on ADVITEM1
+        insert_item(
+            &db,
+            json!({
+                "key": "ADVNOTE1",
+                "itemType": "note",
+                "parentItem": "ADVITEM1",
+                "note": "<p>Key survival takeaway</p>",
+            }),
+            Some("ADVITEM1"),
+            0,
+        );
+
+        // Stored PDF on ADVITEM1 with lastRead + 2 annotations
+        insert_item(
+            &db,
+            json!({
+                "key": "ADVATT01",
+                "itemType": "attachment",
+                "title": "oncology.pdf",
+                "parentItem": "ADVITEM1",
+                "contentType": "application/pdf",
+                "linkMode": "imported_file",
+            }),
+            Some("ADVITEM1"),
+            0,
+        );
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES('ADVATT01', 'imported_file', 'application/pdf', 'attachments:oncology.pdf')",
+            &[],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO view_state(attachment_key, data) VALUES('ADVATT01', ?)",
+            &[SqlValue::Text(
+                json!({ "page": 4, "lastRead": "2026-03-20T10:00:00Z" }).to_string(),
+            )],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO annotations(key, attachment_key, data, date_modified) VALUES('ADVANN01', 'ADVATT01', ?, '2026-03-20T10:00:00Z')",
+            &[SqlValue::Text(
+                json!({
+                    "id": "ADVANN01",
+                    "type": "highlight",
+                    "color": "#ffd400",
+                    "authorName": "Alice",
+                    "text": "Important finding",
+                    "comment": "Follow up",
+                    "tags": [{ "tag": "review" }],
+                })
+                .to_string(),
+            )],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO annotations(key, attachment_key, data, date_modified) VALUES('ADVANN02', 'ADVATT01', ?, '2026-03-21T10:00:00Z')",
+            &[SqlValue::Text(
+                json!({
+                    "id": "ADVANN02",
+                    "type": "underline",
+                    "color": "#2ea8e5",
+                    "authorName": "Bob",
+                    "text": "Secondary point",
+                })
+                .to_string(),
+            )],
+        )
+        .unwrap();
+
+        // Linked PDF on ADVITEM2 (no view_state, no annotations)
+        insert_item(
+            &db,
+            json!({
+                "key": "ADVATT02",
+                "itemType": "attachment",
+                "title": "handbook.pdf",
+                "parentItem": "ADVITEM2",
+                "contentType": "application/pdf",
+                "linkMode": "linked_file",
+            }),
+            Some("ADVITEM2"),
+            0,
+        );
+        db.execute(
+            "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES('ADVATT02', 'linked_file', 'application/pdf', '/tmp/handbook.pdf')",
+            &[],
+        )
+        .unwrap();
+
+        // 1. Nested condition groups: title contains "deep" AND (tag is "imaging" OR tag is "reference")
+        let nested_def = SavedSearchDef {
+            condition_tree: Some(ConditionGroup::all(vec![
+                ConditionNode::Leaf(cond("title", Operator::Contains, "deep")),
+                ConditionNode::Group(ConditionGroup::any(vec![
+                    ConditionNode::Leaf(cond("tag", Operator::Is, "imaging")),
+                    ConditionNode::Leaf(cond("tag", Operator::Is, "reference")),
+                ])),
+            ])),
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &nested_def, NOW_MS).unwrap(),
+            vec!["ADVITEM1", "ADVITEM2"]
+        );
+
+        // 2. isEmpty / isNotEmpty on title, tag, note
+        let empty_title = SavedSearchDef {
+            conditions: vec![cond("title", Operator::IsEmpty, "")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &empty_title, NOW_MS).unwrap(),
+            vec!["ADVITEM3"]
+        );
+        let non_empty_title = SavedSearchDef {
+            conditions: vec![cond("title", Operator::IsNotEmpty, "")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &non_empty_title, NOW_MS).unwrap(),
+            vec!["ADVITEM1", "ADVITEM2"]
+        );
+        let empty_tags = SavedSearchDef {
+            conditions: vec![cond("tag", Operator::IsEmpty, "")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &empty_tags, NOW_MS).unwrap(),
+            vec!["ADVITEM3"]
+        );
+        let has_note = SavedSearchDef {
+            conditions: vec![cond("note", Operator::IsNotEmpty, "")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &has_note, NOW_MS).unwrap(),
+            vec!["ADVITEM1"]
+        );
+
+        // 3. Annotation fields + Annotations result level with cross-level parent creator filter
+        let ann_def = SavedSearchDef {
+            result_level: SearchResultLevel::Annotations,
+            conditions: vec![
+                cond("creator", Operator::Contains, "Lovelace"),
+                cond("annotationType", Operator::Is, "highlight"),
+                cond("annotationColor", Operator::Is, "#ffd400"),
+                cond("annotationAuthor", Operator::Is, "Alice"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &ann_def, NOW_MS).unwrap(),
+            vec!["ADVANN01"]
+        );
+
+        // 4. Attachments result level + storage type & lastRead
+        let stored_att = SavedSearchDef {
+            result_level: SearchResultLevel::Attachments,
+            conditions: vec![
+                cond("attachmentStorageType", Operator::Is, "stored"),
+                cond("attachmentLastRead", Operator::IsInTheLast, "30 days"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &stored_att, NOW_MS).unwrap(),
+            vec!["ADVATT01"]
+        );
+        let linked_att = SavedSearchDef {
+            result_level: SearchResultLevel::Attachments,
+            conditions: vec![
+                cond("attachmentStorageType", Operator::Is, "linked"),
+                cond("attachmentLastRead", Operator::IsEmpty, ""),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &linked_att, NOW_MS).unwrap(),
+            vec!["ADVATT02"]
+        );
+
+        // 5. Notes result level with cross-level parent filter
+        let notes_def = SavedSearchDef {
+            result_level: SearchResultLevel::Notes,
+            conditions: vec![
+                cond("creator", Operator::Contains, "Lovelace"),
+                cond("note", Operator::Contains, "survival"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &notes_def, NOW_MS).unwrap(),
+            vec!["ADVNOTE1"]
+        );
+
+        // 6. Count filters
+        let ann_gt = SavedSearchDef {
+            conditions: vec![cond("annotationCount", Operator::IsGreaterThan, "1")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &ann_gt, NOW_MS).unwrap(),
+            vec!["ADVITEM1"]
+        );
+        let tag_eq_2 = SavedSearchDef {
+            conditions: vec![cond("tagCount", Operator::Is, "2")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &tag_eq_2, NOW_MS).unwrap(),
+            vec!["ADVITEM1"]
+        );
+        let att_lt_1 = SavedSearchDef {
+            conditions: vec![cond("attachmentCount", Operator::IsLessThan, "1")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &att_lt_1, NOW_MS).unwrap(),
+            vec!["ADVITEM3"]
+        );
+        let note_eq_1 = SavedSearchDef {
+            conditions: vec![cond("noteCount", Operator::Is, "1")],
+            ..Default::default()
+        };
+        assert_eq!(
+            execute_search_keys(&db, &note_eq_1, NOW_MS).unwrap(),
+            vec!["ADVITEM1"]
+        );
+
+        // 7. Backward-compatible flat JSON loads into SavedSearchDef cleanly
+        let flat_json = r#"{"conditions":[{"field":"title","operator":"contains","value":"handbook"}],"options":{"match":"all"}}"#;
+        let parsed: SavedSearchDef = serde_json::from_str(flat_json).unwrap();
+        assert!(parsed.condition_tree.is_none());
+        assert_eq!(parsed.result_level, SearchResultLevel::TopLevelItems);
+        assert_eq!(
+            execute_search_keys(&db, &parsed, NOW_MS).unwrap(),
+            vec!["ADVITEM2"]
+        );
     }
 }

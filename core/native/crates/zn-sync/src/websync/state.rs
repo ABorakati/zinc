@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
 
+/// `sync_state` key storing a human-readable storage quota exceeded warning (with manage URL).
+pub const STORAGE_QUOTA_STATE_KEY: &str = "web_storage_quota_exceeded";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SyncModeName {
     #[default]

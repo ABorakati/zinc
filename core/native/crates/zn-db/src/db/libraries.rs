@@ -250,6 +250,48 @@ pub fn item_uri(db: &dyn SqlBackend, library_id: i64, key: &str) -> CoreResult<S
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GroupOwner {
+    pub owner_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
+}
+
+fn owner_meta_key(library_id: i64) -> String {
+    format!("library_owner:{library_id}")
+}
+
+/// Reads the persisted owner metadata for a group library, if any.
+pub fn get_library_owner(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Option<GroupOwner>> {
+    let rows = db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(owner_meta_key(library_id))],
+    )?;
+    let Some(raw) = rows.first().and_then(|r| r.get_str("value")) else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let owner: GroupOwner = serde_json::from_str(raw)?;
+    Ok(Some(owner))
+}
+
+/// Persists owner metadata for a group library in `meta`.
+pub fn set_library_owner(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    owner: &GroupOwner,
+) -> CoreResult<()> {
+    let raw = serde_json::to_string(owner)?;
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(owner_meta_key(library_id)), SqlValue::Text(raw)],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupInfo {
     pub group_id: i64,
     pub name: String,
@@ -456,6 +498,62 @@ mod tests {
         assert_eq!(
             library_versions(&db, g.id).unwrap(),
             LibraryVersions { pull: 10, write: 5 }
+        );
+    }
+
+    #[test]
+    fn group_owner_roundtrip_and_updates() {
+        let db = open_mem();
+        let g1 = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 300,
+                name: "Alpha".into(),
+                editable: true,
+                files_editable: true,
+                version: 1,
+            },
+        )
+        .unwrap();
+        let g2 = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 301,
+                name: "Beta".into(),
+                editable: false,
+                files_editable: false,
+                version: 1,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(get_library_owner(&db, USER_LIBRARY).unwrap(), None);
+        assert_eq!(get_library_owner(&db, g1.id).unwrap(), None);
+
+        let owner1 = GroupOwner {
+            owner_id: 42,
+            owner_name: Some("alice".into()),
+        };
+        set_library_owner(&db, g1.id, &owner1).unwrap();
+        assert_eq!(get_library_owner(&db, g1.id).unwrap(), Some(owner1));
+        assert_eq!(get_library_owner(&db, g2.id).unwrap(), None);
+
+        let owner1_updated = GroupOwner {
+            owner_id: 99,
+            owner_name: None,
+        };
+        set_library_owner(&db, g1.id, &owner1_updated).unwrap();
+        assert_eq!(get_library_owner(&db, g1.id).unwrap(), Some(owner1_updated));
+
+        let owner2 = GroupOwner {
+            owner_id: 7,
+            owner_name: Some("bob".into()),
+        };
+        set_library_owner(&db, g2.id, &owner2).unwrap();
+        assert_eq!(get_library_owner(&db, g2.id).unwrap(), Some(owner2));
+        assert_eq!(
+            get_library_owner(&db, g1.id).unwrap().map(|o| o.owner_id),
+            Some(99)
         );
     }
 }

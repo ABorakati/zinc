@@ -2,11 +2,13 @@
 //!
 //! Exact Rust port of `core/src/search.ts`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::search::fold::fold_search_text;
 use crate::search::query::{
     MatchedIn, SNIPPET_SQL, parse_query, sanitize_query, strip_html, term_to_fts,
 };
@@ -68,6 +70,15 @@ fn val_to_string(v: Option<&Value>) -> String {
 
 fn is_non_indexed(item_type: &str) -> bool {
     matches!(item_type, "attachment" | "note" | "annotation")
+}
+
+fn fold_for_fts(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        // FTS5 `unicode61` already handles ASCII case-folding; keep original case for snippets.
+        Cow::Borrowed(s)
+    } else {
+        fold_search_text(s)
+    }
 }
 
 fn insert_row(
@@ -159,17 +170,25 @@ fn insert_row(
 
     let abstract_note = val_to_string(data.get("abstractNote"));
 
+    let title_fts = fold_for_fts(title.unwrap_or(""));
+    let creators_fts = fold_for_fts(&creators);
+    let abstract_fts = fold_for_fts(&abstract_note);
+    let publication_fts = fold_for_fts(publication.unwrap_or(""));
+    let tags_fts = fold_for_fts(&tags);
+    let notes_fts = fold_for_fts(&notes);
+    let fulltext_fts = fold_for_fts(&fulltext);
+
     db.execute(
         "INSERT INTO search(rowid, title, creators, abstract, publication, tags, notes, fulltext) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             SqlValue::Integer(rowid),
-            SqlValue::Text(title.unwrap_or("").to_owned()),
-            SqlValue::Text(creators),
-            SqlValue::Text(abstract_note),
-            SqlValue::Text(publication.unwrap_or("").to_owned()),
-            SqlValue::Text(tags),
-            SqlValue::Text(notes),
-            SqlValue::Text(fulltext),
+            SqlValue::Text(title_fts.into_owned()),
+            SqlValue::Text(creators_fts.into_owned()),
+            SqlValue::Text(abstract_fts.into_owned()),
+            SqlValue::Text(publication_fts.into_owned()),
+            SqlValue::Text(tags_fts.into_owned()),
+            SqlValue::Text(notes_fts.into_owned()),
+            SqlValue::Text(fulltext_fts.into_owned()),
         ],
     )?;
 
@@ -1111,5 +1130,47 @@ mod tests {
         .unwrap();
         assert_eq!(res.total, 200);
         assert_eq!(res.hits.len(), 50);
+    }
+
+    #[test]
+    fn fts_matches_accents_typographic_chars_ligatures_and_german_eszett() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        insert_item(
+            &db,
+            json!({
+                "key": "FOLD0001",
+                "itemType": "journalArticle",
+                "title": "Café ﬁancée in Berliner Straße: co–op can’t fail (x²)",
+                "abstractNote": "Søren Łukasiewicz on œuvre and Æther",
+            }),
+            None,
+            0,
+        );
+        rebuild_search_index(&db).unwrap();
+
+        for q in [
+            "cafe",
+            "café",
+            "fiancee",
+            "fiancée",
+            "strasse",
+            "Straße",
+            "co-op",
+            "co–op",
+            "can't",
+            "can’t",
+            "x2",
+            "soren",
+            "lukasiewicz",
+            "oeuvre",
+            "aether",
+        ] {
+            let res = search_items(&db, q, SearchOpts::default()).unwrap();
+            assert_eq!(
+                res.hits.iter().map(|h| h.key.as_str()).collect::<Vec<_>>(),
+                vec!["FOLD0001"],
+                "FTS folded search failed for q={q:?}"
+            );
+        }
     }
 }

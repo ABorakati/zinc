@@ -9,7 +9,9 @@ use zn_ui_state::{
     ReleaseNoteGroup, ReleaseNoteItem, ReleaseNotesEntry, current_installed_release_version,
     normalize_release_version, recent_release_notes,
 };
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, icon_button, with_alpha};
+use zn_ui_theme::{
+    ButtonVariant, ThemeTokens, button, divider, icon, icon_button, mix_hsla, with_alpha,
+};
 
 use super::{OverlayHostView, open_browser_url};
 
@@ -46,11 +48,17 @@ fn release_version_label(
 
 fn group_badge_colors(heading: &str, theme: &ThemeTokens) -> (Hsla, Hsla, Hsla, Hsla) {
     if heading.eq_ignore_ascii_case("added") {
+        let accent = theme.success_foreground;
+        let fg = if theme.dark {
+            mix_hsla(accent, 0.82, theme.foreground)
+        } else {
+            mix_hsla(accent, 0.85, theme.foreground)
+        };
         (
-            with_alpha(theme.success, 0.14),
-            with_alpha(theme.success, 0.35),
-            theme.success,
-            theme.success,
+            with_alpha(accent, 0.18),
+            with_alpha(accent, 0.42),
+            fg,
+            accent,
         )
     } else if heading.eq_ignore_ascii_case("changed")
         || heading.eq_ignore_ascii_case("improved")
@@ -471,5 +479,71 @@ impl OverlayHostView {
             .child(divider(theme))
             .child(footer)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zn_ui_theme::{ColorSchemeId, FontChoice, ThemeMode};
+
+    fn composite_over(fg: Hsla, bg: Hsla) -> (f32, f32, f32) {
+        let rf: gpui::Rgba = fg.into();
+        let rb: gpui::Rgba = bg.into();
+        let a = rf.a.clamp(0.0, 1.0);
+        (
+            rf.r * a + rb.r * (1.0 - a),
+            rf.g * a + rb.g * (1.0 - a),
+            rf.b * a + rb.b * (1.0 - a),
+        )
+    }
+
+    fn rel_luminance((r, g, b): (f32, f32, f32)) -> f32 {
+        let lin = |c: f32| {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    }
+
+    fn contrast_ratio(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+        let (hi, lo) = {
+            let la = rel_luminance(a);
+            let lb = rel_luminance(b);
+            if la >= lb { (la, lb) } else { (lb, la) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn added_badge_has_accessible_contrast_in_light_and_dark_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = ThemeTokens::build(
+                mode,
+                ColorSchemeId::Paper,
+                "#2f6fdc",
+                FontChoice::Inter,
+                13.0,
+            );
+            let (badge_bg, badge_border, badge_fg, _dot) = group_badge_colors("Added", &theme);
+            assert!((badge_bg.a - 0.18).abs() < 0.01);
+            assert!((badge_border.a - 0.42).abs() < 0.01);
+
+            let effective_bg = composite_over(badge_bg, theme.background);
+            let effective_fg = composite_over(badge_fg, Hsla::from(gpui::Rgba {
+                r: effective_bg.0,
+                g: effective_bg.1,
+                b: effective_bg.2,
+                a: 1.0,
+            }));
+            let ratio = contrast_ratio(effective_fg, effective_bg);
+            assert!(
+                ratio >= 4.5,
+                "Added badge contrast ratio in {mode:?} mode was {ratio:.2}:1 (expected >= 4.5:1)"
+            );
+        }
     }
 }

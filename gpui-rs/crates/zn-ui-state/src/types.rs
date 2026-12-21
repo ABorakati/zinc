@@ -875,6 +875,19 @@ pub enum MenuAction {
     CloseTabSplit,
     /// Close the specified tab (ignores `ActiveTab::Library`).
     CloseTab(ActiveTab),
+    /// Relate every pair of currently selected items to each other.
+    RelateSelectedItems,
+    /// Remove relations between every pair of currently selected items.
+    UnrelateSelectedItems,
+}
+
+/// Pending confirmation before launching a non-executable external attachment
+/// belonging to a shared group library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingExternalAttachment {
+    pub path: String,
+    pub filename: String,
+    pub library_name: String,
 }
 
 #[derive(Debug, Clone)]

@@ -1,10 +1,11 @@
-//! Zotero 10 read-only Local Web API v3 (`/api/users/:uid/*` and `/api/groups*`).
+//! Zotero 10 Local Web API v3 (`/api/users/:uid/*` and `/api/groups*`).
 //!
 //! Serves external Zotero integrations (Obsidian Zotero Integration / ZotLit, `pyzotero(local=True)`,
 //! Raycast/Alfred, Pandoc/LaTeX scripts, third-party Zotero MCP servers) talking to Zinc's local
 //! HTTP server on port 23119 using Zotero Web API v3 envelopes, headers, filtering, pagination,
-//! and export formats.
+//! export formats, and guarded write endpoints (items, collections, tags, synced settings).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -12,17 +13,25 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 use zn_base::error::{CoreError, CoreResult};
-use zn_base::http::{header, json_response, text_response};
-use zn_base::schema::canonical_field;
+use zn_base::http::{header, is_extension_origin, json_response, no_content, read_json_body, text_response};
+use zn_base::schema::{canonical_field, has_item_type};
 use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_bbt::export_bibtex::{item_to_csl, BbtExportItem, BibOptions};
 use zn_bbt::types::BbtExportFormat;
 use zn_cite_runtime::CiteOutputFormat;
-use zn_db::db::attachments::get_attachment_with_base;
-use zn_db::db::collections::{list_collections, Collection};
+use zn_db::db::attachments::{get_attachment_with_base, insert_attachment_row, update_attachment_fields};
+use zn_db::db::collections::{
+    collection_exists, create_collection, delete_collection, list_collections, update_collection,
+    Collection, CreateCollectionOptions, UpdateCollectionPatch,
+};
+use zn_db::db::items::{
+    assert_item_shape, create_item, patch_item_at, set_items_deleted, CreateItemOptions, ItemDetail,
+};
+use zn_db::db::keys::{derive_columns, in_tx, is_valid_key, resolve_now_iso};
 use zn_db::db::libraries::{
-    get_library, library_by_group_id, list_libraries, Library, LibraryType, USER_LIBRARY,
+    assert_writable, get_library, library_by_group_id, library_of_collection, list_libraries,
+    Library, LibraryType, USER_LIBRARY,
 };
 use zn_db::files::storage::{
     configured_zotero_data_dir, effective_base_dir, guess_content_type, read_config,
@@ -35,13 +44,16 @@ use super::RouteCtx;
 
 const ZOTERO_API_VERSION: &str = "3";
 const ZOTERO_CLIENT_VERSION: &str = "10.0.0";
+const ZINC_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CLIENT_VERSION_LEN: usize = 64;
+const MAX_WRITE_TOKEN_LEN: usize = 128;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
 const MAX_QUICK_TERMS: usize = 16;
 const LIKE_ESCAPE: &str = "ESCAPE '\\'";
 const ANY_SKIP: &str = "('key', 'itemType', 'parentItem', 'dateAdded', 'dateModified', 'version', 'linkMode', 'contentType', 'md5', 'mtime')";
 
-/// Dispatches Zotero Local Web API v3 read-only requests (`/api/users/...` and `/api/groups...`).
+/// Dispatches Zotero Local Web API v3 requests (`/api/users/...` and `/api/groups...`).
 ///
 /// Returns `None` for any path outside `/api/users/...` and `/api/groups` / `/api/groups/...`.
 pub(crate) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest, enabled: bool) -> Option<ApiResponse> {
@@ -55,20 +67,128 @@ pub(crate) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest, enabled: bool) -> Opt
     }
 
     let method = req.method.to_ascii_uppercase();
-    if method != "GET" && method != "HEAD" {
-        let res = json_response(405, &json!({ "error": "Local API is read-only" }));
+    if let Some(rejection) = guard_request(req, &method) {
+        return Some(with_zotero_headers(rejection, None, Some(0)));
+    }
+
+    if !matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+    ) {
+        let res = json_response(405, &json!({ "error": "Method not allowed" }));
         return Some(with_zotero_headers(res, None, Some(0)));
     }
 
-    let mut res = dispatch(ctx, req);
+    let effective_req = split_raw_query(req);
+    let mut res = dispatch(ctx, effective_req.as_ref(), &method);
     if method == "HEAD" {
         res.body.clear();
     }
     Some(res)
 }
 
-fn matches_local_api_path(path: &str) -> bool {
+fn matches_local_api_path(raw_path: &str) -> bool {
+    let path = raw_path.split_once('?').map_or(raw_path, |(p, _)| p);
     path.starts_with("/api/users/") || path == "/api/groups" || path.starts_with("/api/groups/")
+}
+
+fn split_raw_query(req: &ApiRequest) -> Cow<'_, ApiRequest> {
+    let Some((path, raw_query)) = req.path.split_once('?') else {
+        return Cow::Borrowed(req);
+    };
+    let mut query = req.query.clone();
+    for (k, v) in parse_query_string(raw_query) {
+        query.insert(k, v);
+    }
+    Cow::Owned(ApiRequest {
+        method: req.method.clone(),
+        path: path.to_owned(),
+        query,
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+    })
+}
+
+/// Rejects cross-origin browser CSRF attempts, non-loopback `Host` headers, and unsupported
+/// `Zotero-API-Version` values.
+fn guard_request(req: &ApiRequest, method: &str) -> Option<ApiResponse> {
+    if let Some(host) = header(req, "host")
+        && !is_loopback_host(host)
+    {
+        return Some(json_response(403, &json!({ "error": "Forbidden host" })));
+    }
+
+    if let Some(api_ver) = header(req, "zotero-api-version")
+        && api_ver.trim() != ZOTERO_API_VERSION
+    {
+        return Some(json_response(
+            400,
+            &json!({ "error": format!("Unsupported Zotero-API-Version: {}", api_ver.trim()) }),
+        ));
+    }
+
+    let is_write = !matches!(method, "GET" | "HEAD" | "OPTIONS");
+    if is_write
+        && let Some(origin) = header(req, "origin")
+    {
+        let origin_trimmed = origin.trim();
+        let same_origin = header(req, "host").is_some_and(|host| {
+            let h = host.trim();
+            format!("http://{h}").eq_ignore_ascii_case(origin_trimmed)
+                || format!("https://{h}").eq_ignore_ascii_case(origin_trimmed)
+        });
+        if !same_origin
+            && !is_loopback_origin(origin_trimmed)
+            && !is_extension_origin(Some(origin_trimmed))
+        {
+            return Some(json_response(
+                403,
+                &json!({ "error": "Forbidden cross-origin request" }),
+            ));
+        }
+    }
+
+    None
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let rest = if let Some(r) = origin.strip_prefix("http://") {
+        r
+    } else if let Some(r) = origin.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+    is_loopback_host(rest)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().to_ascii_lowercase();
+    let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if suffix.is_empty() {
+            None
+        } else if let Some(p) = suffix.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (addr, port)
+    } else if let Some((name, port)) = host.split_once(':') {
+        if port.contains(':') {
+            return false;
+        }
+        (name, Some(port))
+    } else {
+        (host.as_str(), None)
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "::1")
+        && port.is_none_or(|p| !p.is_empty() && p.parse::<u16>().is_ok())
 }
 
 #[derive(Debug, Clone)]
@@ -124,12 +244,18 @@ impl LibraryScope {
     }
 }
 
-fn dispatch(ctx: &RouteCtx<'_>, req: &ApiRequest) -> ApiResponse {
+fn dispatch(ctx: &RouteCtx<'_>, req: &ApiRequest, method: &str) -> ApiResponse {
     let trimmed = req.path.trim_end_matches('/');
     let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    let is_read = matches!(method, "GET" | "HEAD");
 
     match parts.as_slice() {
-        ["api", "groups"] => handle_groups_list(ctx, req),
+        ["api", "groups"] => {
+            if !is_read {
+                return err_resp(405, "Method not allowed", None, Some(0));
+            }
+            handle_groups_list(ctx, req)
+        }
         ["api", "groups", gid_raw, rest @ ..] => {
             let gid_str = decode_segment(gid_raw);
             let Ok(gid) = gid_str.parse::<i64>() else {
@@ -141,12 +267,15 @@ fn dispatch(ctx: &RouteCtx<'_>, req: &ApiRequest) -> ApiResponse {
                 Err(e) => return core_err_resp(&e, Some(0)),
             };
             let scope = LibraryScope::group(&lib);
-            dispatch_scope(ctx, req, &scope, rest)
+            dispatch_scope(ctx, req, &scope, method, rest)
         }
         ["api", "users", uid_raw, "groups"] => {
             let uid_str = decode_segment(uid_raw);
             if !is_digits(&uid_str) {
                 return err_resp(404, "User not found", None, Some(0));
+            }
+            if !is_read {
+                return err_resp(405, "Method not allowed", None, Some(0));
             }
             handle_groups_list(ctx, req)
         }
@@ -162,7 +291,7 @@ fn dispatch(ctx: &RouteCtx<'_>, req: &ApiRequest) -> ApiResponse {
                 .map(|l| l.name)
                 .unwrap_or_else(|| "My Library".to_owned());
             let scope = LibraryScope::user(&uid_str, uid, name);
-            dispatch_scope(ctx, req, &scope, rest)
+            dispatch_scope(ctx, req, &scope, method, rest)
         }
         _ => err_resp(404, "Not found", None, Some(0)),
     }
@@ -172,9 +301,16 @@ fn dispatch_scope(
     ctx: &RouteCtx<'_>,
     req: &ApiRequest,
     scope: &LibraryScope,
+    method: &str,
     rest: &[&str],
 ) -> ApiResponse {
     let last_mod = library_max_version(ctx.db, scope.library_id).unwrap_or(0);
+    let tracked_cv = load_client_version(ctx.db, scope.library_id);
+
+    if !matches!(method, "GET" | "HEAD") {
+        return dispatch_write_scope(ctx, req, scope, method, rest, last_mod, tracked_cv.as_deref());
+    }
+
     let result: CoreResult<(ApiResponse, Option<usize>)> = match rest {
         ["items"] => handle_items_list(ctx, req, scope, ItemListKind::All),
         ["items", "top"] => handle_items_list(ctx, req, scope, ItemListKind::Top),
@@ -223,14 +359,107 @@ fn dispatch_scope(
             ),
             None,
         )),
-        ["settings"] => Ok((json_response(200, &json!({})), None)),
+        ["settings"] => handle_settings_list(ctx, scope),
+        ["settings", key] => handle_setting_single(ctx, scope, &decode_segment(key)),
         ["publications", "items"] => handle_publications_items(req),
         _ => Err(CoreError::http(404, "Not found")),
     };
 
     match result {
-        Ok((res, total)) => with_zotero_headers(res, total, Some(last_mod)),
-        Err(e) => core_err_resp(&e, Some(last_mod)),
+        Ok((res, total)) => {
+            with_zotero_headers_cv(res, total, Some(last_mod), tracked_cv.as_deref())
+        }
+        Err(e) => core_err_resp_cv(&e, Some(last_mod), tracked_cv.as_deref()),
+    }
+}
+
+fn dispatch_write_scope(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    method: &str,
+    rest: &[&str],
+    last_mod: i64,
+    tracked_cv: Option<&str>,
+) -> ApiResponse {
+    if let Err(e) = assert_writable(ctx.db, scope.library_id) {
+        return core_err_resp_cv(&e, Some(last_mod), tracked_cv);
+    }
+
+    let write_token = extract_write_token(req);
+    if let Some(ref token) = write_token
+        && let Some(cached) = lookup_write_token(ctx.db, scope.library_id, token, tracked_cv)
+    {
+        return cached;
+    }
+
+    let outcome: CoreResult<(ApiResponse, i64, Option<String>)> = match (method, rest) {
+        ("POST", ["items"]) => handle_post_items(ctx, req, scope, last_mod),
+        ("DELETE", ["items"]) => handle_delete_items_batch(ctx, req, scope, last_mod),
+        ("PUT", ["items", key]) => {
+            handle_put_or_patch_item(ctx, req, scope, &decode_segment(key), true)
+        }
+        ("PATCH", ["items", key]) => {
+            handle_put_or_patch_item(ctx, req, scope, &decode_segment(key), false)
+        }
+        ("DELETE", ["items", key]) => {
+            handle_delete_item_single(ctx, req, scope, &decode_segment(key))
+        }
+        ("POST", ["collections"]) => handle_post_collections(ctx, req, scope, last_mod),
+        ("DELETE", ["collections"]) => handle_delete_collections_batch(ctx, req, scope, last_mod),
+        ("PUT", ["collections", key]) => {
+            handle_put_or_patch_collection(ctx, req, scope, &decode_segment(key), true)
+        }
+        ("PATCH", ["collections", key]) => {
+            handle_put_or_patch_collection(ctx, req, scope, &decode_segment(key), false)
+        }
+        ("DELETE", ["collections", key]) => {
+            handle_delete_collection_single(ctx, req, scope, &decode_segment(key))
+        }
+        ("DELETE", ["tags"]) => handle_delete_tags(ctx, req, scope, last_mod),
+        ("POST", ["settings"]) => handle_post_settings(ctx, req, scope, last_mod),
+        ("PUT", ["settings", key]) => {
+            handle_put_setting(ctx, req, scope, &decode_segment(key))
+        }
+        ("DELETE", ["settings", key]) => {
+            handle_delete_setting(ctx, req, scope, &decode_segment(key))
+        }
+        (
+            _,
+            ["items"]
+            | ["items", "top" | "trash" | "tags"]
+            | ["items", _]
+            | ["items", _, "children" | "tags" | "file" | "fulltext"]
+            | ["collections"]
+            | ["collections", "top"]
+            | ["collections", _]
+            | ["collections", _, "collections" | "items" | "tags"]
+            | ["collections", _, "items", "top"]
+            | ["tags"]
+            | ["searches"]
+            | ["searches", _]
+            | ["deleted"]
+            | ["settings"]
+            | ["settings", _]
+            | ["publications", "items"],
+        ) => Err(CoreError::http(405, "Method not allowed")),
+        _ => Err(CoreError::http(404, "Not found")),
+    };
+
+    match outcome {
+        Ok((mut res, new_ver, new_cv)) => {
+            let eff_cv = new_cv.as_deref().or(tracked_cv);
+            if let Some(ref cv) = new_cv {
+                let _ = persist_client_version(ctx.db, scope.library_id, cv);
+            }
+            if let Some(ref token) = write_token {
+                res.headers
+                    .insert("Zotero-Write-Token".to_owned(), token.clone());
+                let _ = store_write_token(ctx.db, scope.library_id, token, &res, new_ver, eff_cv);
+            }
+            with_zotero_headers_cv(res, None, Some(new_ver), eff_cv)
+        }
+        Err(e) => core_err_resp_cv(&e, Some(last_mod), tracked_cv),
     }
 }
 
@@ -1683,18 +1912,1003 @@ fn sort_collections(req: &ApiRequest, colls: &mut [Collection]) -> CoreResult<()
 }
 
 // -----------------------------------------------------------------------------
+// Write Endpoints (Items, Collections, Tags, Synced Settings)
+// -----------------------------------------------------------------------------
+
+fn handle_post_items(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    current_ver: i64,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, current_ver)?;
+
+    let body = read_json_body(req)?;
+    let entries: Vec<Value> = match body {
+        Value::Array(arr) => arr,
+        Value::Object(_) => vec![body],
+        _ => return Err(CoreError::http(400, "Body must be a JSON array or object")),
+    };
+
+    let mut body_cv: Option<String> = extract_client_version(req);
+    let mut created: Vec<(String, ItemRow)> = Vec::new();
+    let mut failed = Map::new();
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let idx_str = idx.to_string();
+        let Some(mut obj) = entry.as_object().cloned() else {
+            failed.insert(
+                idx_str,
+                json!({ "code": 400, "message": "Item must be a JSON object" }),
+            );
+            continue;
+        };
+
+        if let Some(cv_val) = obj.remove("clientVersion")
+            && body_cv.is_none()
+            && let Some(cv_str) = cv_val.as_str()
+        {
+            body_cv = sanitize_client_version(cv_str);
+        }
+
+        let client_key = match obj.remove("key") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if !is_valid_key(&s) {
+                    failed.insert(
+                        idx_str,
+                        json!({ "code": 400, "message": "Invalid item key: must be 8 alphanumeric characters" }),
+                    );
+                    continue;
+                }
+                Some(s)
+            }
+            Some(_) => {
+                failed.insert(
+                    idx_str,
+                    json!({ "code": 400, "message": "Invalid item key: must be 8 alphanumeric characters" }),
+                );
+                continue;
+            }
+        };
+
+        match create_item(
+            ctx.db,
+            &obj,
+            Some(scope.library_id),
+            CreateItemOptions {
+                key: client_key,
+                now_iso: None,
+            },
+        ) {
+            Ok(detail) => {
+                let row = item_row_from_detail(detail, current_ver);
+                created.push((idx_str, row));
+            }
+            Err(e) => {
+                let (code, msg) = core_err_status_msg(&e);
+                failed.insert(idx_str, json!({ "code": code, "message": msg }));
+            }
+        }
+    }
+
+    let mut new_ver = current_ver;
+    let mut successful = Map::new();
+    let cv_out = if !created.is_empty() {
+        new_ver = next_library_version(ctx.db, scope.library_id)?;
+        let keys: Vec<&str> = created.iter().map(|(_, r)| r.key.as_str()).collect();
+        let keys_json = serde_json::to_string(&keys)?;
+        ctx.db.execute(
+            "UPDATE items
+             SET version = ?, data = json_set(data, '$.version', ?)
+             WHERE key IN (SELECT value FROM json_each(?)) AND library_id = ?",
+            &[
+                SqlValue::Integer(new_ver),
+                SqlValue::Integer(new_ver),
+                SqlValue::Text(keys_json),
+                SqlValue::Integer(scope.library_id),
+            ],
+        )?;
+
+        let mut indices = Vec::with_capacity(created.len());
+        let mut rows = Vec::with_capacity(created.len());
+        for (idx_str, mut r) in created {
+            r.version = new_ver;
+            r.data.insert("version".to_owned(), Value::from(new_ver));
+            indices.push(idx_str);
+            rows.push(r);
+        }
+
+        let includes = parse_includes(req);
+        let base_url = request_base_url(req);
+        let ctx_maps = load_item_envelope_context(ctx, &mut rows)?;
+        for (idx_str, it) in indices.into_iter().zip(rows) {
+            let env = build_item_envelope(ctx, req, scope, &base_url, it, &ctx_maps, &includes);
+            successful.insert(idx_str, env);
+        }
+        body_cv
+    } else {
+        None
+    };
+
+    let resp = json_response(
+        200,
+        &json!({
+            "successful": successful,
+            "unchanged": {},
+            "failed": failed
+        }),
+    );
+    Ok((resp, new_ver, cv_out))
+}
+
+fn handle_put_or_patch_item(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    key: &str,
+    replace: bool,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    if key.is_empty() {
+        return Err(CoreError::http(404, "Item not found"));
+    }
+    let rows = ctx.db.query_rows(
+        "SELECT version, data, parent_key, deleted
+         FROM items
+         WHERE key = ? AND library_id = ? AND item_type <> 'annotation'",
+        &[SqlValue::Text(key.to_owned()), SqlValue::Integer(scope.library_id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(404, "Item not found"));
+    };
+    let existing_ver = row.get_i64("version").unwrap_or(0);
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, existing_ver)?;
+
+    let body = read_json_body(req)?;
+    let Some(mut map) = body.as_object().cloned() else {
+        return Err(CoreError::http(400, "Body must be a JSON object"));
+    };
+
+    let mut cv = extract_client_version(req);
+    if let Some(cv_val) = map.remove("clientVersion")
+        && cv.is_none()
+        && let Some(cv_str) = cv_val.as_str()
+    {
+        cv = sanitize_client_version(cv_str);
+    }
+
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    if replace {
+        let existing_data: Map<String, Value> = row
+            .get_str("data")
+            .and_then(|s| serde_json::from_str::<Map<String, Value>>(s).ok())
+            .unwrap_or_default();
+        let existing_parent = row.get_str("parent_key").filter(|s| !s.is_empty());
+        let existing_deleted = row.get_i64("deleted").unwrap_or(0) != 0;
+        put_item_replace(
+            ctx.db,
+            scope,
+            key,
+            &map,
+            &existing_data,
+            existing_parent,
+            existing_deleted,
+            new_ver,
+        )?;
+    } else {
+        patch_item_at(ctx.db, key, &map, None)?;
+        ctx.db.execute(
+            "UPDATE items SET version = ?, data = json_set(data, '$.version', ?) WHERE key = ? AND library_id = ?",
+            &[
+                SqlValue::Integer(new_ver),
+                SqlValue::Integer(new_ver),
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Integer(scope.library_id),
+            ],
+        )?;
+    }
+
+    Ok((no_content(), new_ver, cv))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn put_item_replace(
+    db: &dyn SqlBackend,
+    scope: &LibraryScope,
+    key: &str,
+    body: &Map<String, Value>,
+    existing_data: &Map<String, Value>,
+    existing_parent: Option<&str>,
+    existing_deleted: bool,
+    new_version: i64,
+) -> CoreResult<()> {
+    let mut check_fields = Map::new();
+    for (k, v) in body {
+        if k != "itemType" {
+            check_fields.insert(k.clone(), v.clone());
+        }
+    }
+    assert_item_shape(&check_fields)?;
+
+    let item_type = match body.get("itemType") {
+        None => existing_data
+            .get("itemType")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        Some(Value::String(s)) if !s.is_empty() => {
+            if !has_item_type(s) {
+                return Err(CoreError::http(400, format!("unknown itemType: {s}")));
+            }
+            s.clone()
+        }
+        Some(_) => return Err(CoreError::http(400, "itemType must be a non-empty string")),
+    };
+
+    let tags = parse_normalized_tags(body.get("tags"));
+    let mut collections = Vec::new();
+    if existing_parent.is_none()
+        && let Some(arr) = body.get("collections").and_then(Value::as_array)
+    {
+        let mut seen = HashSet::new();
+        for v in arr {
+            let Some(ck) = v.as_str() else {
+                continue;
+            };
+            if !seen.insert(ck.to_owned()) || !collection_exists(db, ck)? {
+                continue;
+            }
+            if library_of_collection(db, ck)? != Some(scope.library_id) {
+                return Err(CoreError::http(
+                    400,
+                    format!("collection {ck} is in another library than the item"),
+                ));
+            }
+            collections.push(ck.to_owned());
+        }
+    }
+
+    let now = resolve_now_iso(db, None);
+    let mut data = Map::new();
+    data.insert("key".to_owned(), Value::String(key.to_owned()));
+    data.insert("itemType".to_owned(), Value::String(item_type.clone()));
+    if let Some(da) = existing_data.get("dateAdded") {
+        data.insert("dateAdded".to_owned(), da.clone());
+    }
+    if let Some(p) = existing_parent {
+        data.insert("parentItem".to_owned(), Value::String(p.to_owned()));
+    }
+    for (k, v) in body {
+        if matches!(
+            k.as_str(),
+            "key"
+                | "itemType"
+                | "dateAdded"
+                | "dateModified"
+                | "parentItem"
+                | "version"
+                | "tags"
+                | "collections"
+                | "deleted"
+        ) {
+            continue;
+        }
+        data.insert(k.clone(), v.clone());
+    }
+    data.insert("dateModified".to_owned(), Value::String(now.clone()));
+    data.insert("version".to_owned(), Value::from(new_version));
+
+    let tags_json: Vec<Value> = tags
+        .iter()
+        .map(|(tag, ty)| {
+            if *ty != 0 {
+                json!({ "tag": tag, "type": ty })
+            } else {
+                json!({ "tag": tag })
+            }
+        })
+        .collect();
+    data.insert("tags".to_owned(), Value::Array(tags_json));
+    data.insert(
+        "collections".to_owned(),
+        Value::Array(collections.iter().cloned().map(Value::String).collect()),
+    );
+    if !data.get("relations").is_some_and(Value::is_object) {
+        data.insert("relations".to_owned(), Value::Object(Map::new()));
+    }
+
+    let deleted_flag = match body.get("deleted") {
+        Some(v) => json_is_truthy(Some(v)),
+        None => existing_deleted,
+    };
+    if deleted_flag {
+        data.insert("deleted".to_owned(), Value::from(1));
+    }
+
+    if item_type == "attachment"
+        && data
+            .get("linkMode")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        data.insert("linkMode".to_owned(), Value::String("linked_url".to_owned()));
+    }
+
+    let cols = derive_columns(&data);
+    let data_json = serde_json::to_string(&data)?;
+
+    in_tx(db, || {
+        db.execute(
+            "DELETE FROM item_tags WHERE item_key = ?",
+            &[SqlValue::Text(key.to_owned())],
+        )?;
+        for (tag, ty) in &tags {
+            db.execute(
+                "INSERT INTO item_tags(item_key, tag, type) VALUES(?, ?, ?)",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Text(tag.clone()),
+                    SqlValue::Integer(*ty),
+                ],
+            )?;
+        }
+
+        db.execute(
+            "DELETE FROM collection_items WHERE item_key = ?",
+            &[SqlValue::Text(key.to_owned())],
+        )?;
+        for ck in &collections {
+            db.execute(
+                "INSERT OR IGNORE INTO collection_items(collection_key, item_key) VALUES(?, ?)",
+                &[SqlValue::Text(ck.clone()), SqlValue::Text(key.to_owned())],
+            )?;
+        }
+
+        db.execute(
+            "UPDATE items
+             SET data = ?, item_type = ?, title = ?, creators_summary = ?, year = ?,
+                 publication = ?, date_modified = ?, deleted = ?, version = ?
+             WHERE key = ? AND library_id = ?",
+            &[
+                SqlValue::Text(data_json),
+                SqlValue::Text(item_type.clone()),
+                SqlValue::Text(cols.title),
+                SqlValue::Text(cols.creators_summary),
+                cols.year.map(SqlValue::Integer).unwrap_or(SqlValue::Null),
+                cols.publication.map(SqlValue::Text).unwrap_or(SqlValue::Null),
+                SqlValue::Text(now),
+                SqlValue::Integer(i64::from(deleted_flag)),
+                SqlValue::Integer(new_version),
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Integer(scope.library_id),
+            ],
+        )?;
+
+        if item_type == "attachment" {
+            let has_att = !db
+                .query_rows(
+                    "SELECT 1 FROM attachments WHERE item_key = ?",
+                    &[SqlValue::Text(key.to_owned())],
+                )?
+                .is_empty();
+            let lm = data.get("linkMode").and_then(Value::as_str).unwrap_or("linked_url");
+            let ct = data.get("contentType").and_then(Value::as_str);
+            let url = data.get("url").and_then(Value::as_str);
+            if has_att {
+                update_attachment_fields(db, key, Some(lm), Some(ct), Some(url))?;
+            } else {
+                insert_attachment_row(db, key, lm, ct, None, url)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn handle_delete_item_single(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    key: &str,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    if key.is_empty() {
+        return Err(CoreError::http(404, "Item not found"));
+    }
+    let rows = ctx.db.query_rows(
+        "SELECT version FROM items WHERE key = ? AND library_id = ? AND item_type <> 'annotation'",
+        &[SqlValue::Text(key.to_owned()), SqlValue::Integer(scope.library_id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(404, "Item not found"));
+    };
+    let existing_ver = row.get_i64("version").unwrap_or(0);
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, existing_ver)?;
+
+    set_items_deleted(ctx.db, &[key.to_owned()], true)?;
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    ctx.db.execute(
+        "UPDATE items SET version = ?, data = json_set(data, '$.version', ?) WHERE key = ? AND library_id = ?",
+        &[
+            SqlValue::Integer(new_ver),
+            SqlValue::Integer(new_ver),
+            SqlValue::Text(key.to_owned()),
+            SqlValue::Integer(scope.library_id),
+        ],
+    )?;
+
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+fn handle_delete_items_batch(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    current_ver: i64,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, current_ver)?;
+
+    let raw = req
+        .query
+        .get("itemKey")
+        .map(String::as_str)
+        .unwrap_or("");
+    let keys = split_unique_csv(raw);
+    if keys.is_empty() {
+        return Err(CoreError::http(400, "itemKey query parameter is required"));
+    }
+
+    let keys_json = serde_json::to_string(&keys)?;
+    let rows = ctx.db.query_rows(
+        "SELECT key FROM items
+         WHERE library_id = ? AND item_type <> 'annotation'
+           AND key IN (SELECT value FROM json_each(?))",
+        &[SqlValue::Integer(scope.library_id), SqlValue::Text(keys_json)],
+    )?;
+    let valid_keys: Vec<String> = rows
+        .into_iter()
+        .filter_map(|r| r.get_str("key").map(str::to_owned))
+        .collect();
+
+    if valid_keys.is_empty() {
+        return Ok((no_content(), current_ver, extract_client_version(req)));
+    }
+
+    set_items_deleted(ctx.db, &valid_keys, true)?;
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    let valid_json = serde_json::to_string(&valid_keys)?;
+    ctx.db.execute(
+        "UPDATE items
+         SET version = ?, data = json_set(data, '$.version', ?)
+         WHERE key IN (SELECT value FROM json_each(?)) AND library_id = ?",
+        &[
+            SqlValue::Integer(new_ver),
+            SqlValue::Integer(new_ver),
+            SqlValue::Text(valid_json),
+            SqlValue::Integer(scope.library_id),
+        ],
+    )?;
+
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+fn handle_post_collections(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    current_ver: i64,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, current_ver)?;
+
+    let body = read_json_body(req)?;
+    let entries: Vec<Value> = match body {
+        Value::Array(arr) => arr,
+        Value::Object(_) => vec![body],
+        _ => return Err(CoreError::http(400, "Body must be a JSON array or object")),
+    };
+
+    let mut body_cv = extract_client_version(req);
+    let mut created: Vec<(String, Collection)> = Vec::new();
+    let mut failed = Map::new();
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let idx_str = idx.to_string();
+        let Some(obj) = entry.as_object() else {
+            failed.insert(
+                idx_str,
+                json!({ "code": 400, "message": "Collection must be a JSON object" }),
+            );
+            continue;
+        };
+
+        if body_cv.is_none()
+            && let Some(cv_str) = obj.get("clientVersion").and_then(Value::as_str)
+        {
+            body_cv = sanitize_client_version(cv_str);
+        }
+
+        let Some(name) = obj.get("name").and_then(Value::as_str) else {
+            failed.insert(
+                idx_str,
+                json!({ "code": 400, "message": "Collection name is required" }),
+            );
+            continue;
+        };
+
+        let parent_key = match parse_parent_collection_field(obj, false) {
+            Ok(Some(p)) => p,
+            Ok(None) => None,
+            Err(e) => {
+                let (code, msg) = core_err_status_msg(&e);
+                failed.insert(idx_str, json!({ "code": code, "message": msg }));
+                continue;
+            }
+        };
+
+        let client_key = match obj.get("key") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                if !is_valid_key(s) {
+                    failed.insert(
+                        idx_str,
+                        json!({ "code": 400, "message": "Invalid collection key: must be 8 alphanumeric characters" }),
+                    );
+                    continue;
+                }
+                Some(s.clone())
+            }
+            Some(_) => {
+                failed.insert(
+                    idx_str,
+                    json!({ "code": 400, "message": "Invalid collection key: must be 8 alphanumeric characters" }),
+                );
+                continue;
+            }
+        };
+
+        match create_collection(
+            ctx.db,
+            name,
+            parent_key.as_deref(),
+            Some(scope.library_id),
+            CreateCollectionOptions { key: client_key },
+        ) {
+            Ok(coll) => created.push((idx_str, coll)),
+            Err(e) => {
+                let (code, msg) = core_err_status_msg(&e);
+                failed.insert(idx_str, json!({ "code": code, "message": msg }));
+            }
+        }
+    }
+
+    let mut new_ver = current_ver;
+    let mut successful = Map::new();
+    let cv_out = if !created.is_empty() {
+        new_ver = next_library_version(ctx.db, scope.library_id)?;
+        let keys: Vec<&str> = created.iter().map(|(_, c)| c.key.as_str()).collect();
+        let keys_json = serde_json::to_string(&keys)?;
+        ctx.db.execute(
+            "UPDATE collections SET version = ? WHERE key IN (SELECT value FROM json_each(?)) AND library_id = ?",
+            &[
+                SqlValue::Integer(new_ver),
+                SqlValue::Text(keys_json),
+                SqlValue::Integer(scope.library_id),
+            ],
+        )?;
+        let base_url = request_base_url(req);
+        for (idx_str, coll) in created {
+            successful.insert(
+                idx_str,
+                collection_envelope(&base_url, scope, &coll, new_ver, 0),
+            );
+        }
+        body_cv
+    } else {
+        None
+    };
+
+    let resp = json_response(
+        200,
+        &json!({
+            "successful": successful,
+            "unchanged": {},
+            "failed": failed
+        }),
+    );
+    Ok((resp, new_ver, cv_out))
+}
+
+fn handle_put_or_patch_collection(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    key: &str,
+    replace: bool,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    if key.is_empty() {
+        return Err(CoreError::http(404, "Collection not found"));
+    }
+    let rows = ctx.db.query_rows(
+        "SELECT version FROM collections WHERE key = ? AND library_id = ?",
+        &[SqlValue::Text(key.to_owned()), SqlValue::Integer(scope.library_id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(404, "Collection not found"));
+    };
+    let existing_ver = row.get_i64("version").unwrap_or(0);
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, existing_ver)?;
+
+    let body = read_json_body(req)?;
+    let Some(obj) = body.as_object() else {
+        return Err(CoreError::http(400, "Body must be a JSON object"));
+    };
+
+    let mut cv = extract_client_version(req);
+    if cv.is_none()
+        && let Some(cv_str) = obj.get("clientVersion").and_then(Value::as_str)
+    {
+        cv = sanitize_client_version(cv_str);
+    }
+
+    let name = match obj.get("name") {
+        None if replace => return Err(CoreError::http(400, "Collection name is required")),
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(CoreError::http(400, "name must be a string")),
+    };
+    let parent_key = parse_parent_collection_field(obj, replace)?;
+
+    update_collection(ctx.db, key, UpdateCollectionPatch { name, parent_key })?;
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    ctx.db.execute(
+        "UPDATE collections SET version = ? WHERE key = ? AND library_id = ?",
+        &[
+            SqlValue::Integer(new_ver),
+            SqlValue::Text(key.to_owned()),
+            SqlValue::Integer(scope.library_id),
+        ],
+    )?;
+
+    Ok((no_content(), new_ver, cv))
+}
+
+fn handle_delete_collection_single(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    key: &str,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    if key.is_empty() {
+        return Err(CoreError::http(404, "Collection not found"));
+    }
+    let rows = ctx.db.query_rows(
+        "SELECT version FROM collections WHERE key = ? AND library_id = ?",
+        &[SqlValue::Text(key.to_owned()), SqlValue::Integer(scope.library_id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Err(CoreError::http(404, "Collection not found"));
+    };
+    let existing_ver = row.get_i64("version").unwrap_or(0);
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, existing_ver)?;
+
+    delete_collection(ctx.db, key)?;
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+fn handle_delete_collections_batch(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    current_ver: i64,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, current_ver)?;
+
+    let raw = req
+        .query
+        .get("collectionKey")
+        .map(String::as_str)
+        .unwrap_or("");
+    let keys = split_unique_csv(raw);
+    if keys.is_empty() {
+        return Err(CoreError::http(
+            400,
+            "collectionKey query parameter is required",
+        ));
+    }
+
+    let mut deleted_any = false;
+    for k in keys {
+        let rows = ctx.db.query_rows(
+            "SELECT 1 FROM collections WHERE key = ? AND library_id = ?",
+            &[SqlValue::Text(k.clone()), SqlValue::Integer(scope.library_id)],
+        )?;
+        if !rows.is_empty() {
+            delete_collection(ctx.db, &k)?;
+            deleted_any = true;
+        }
+    }
+
+    let new_ver = if deleted_any {
+        next_library_version(ctx.db, scope.library_id)?
+    } else {
+        current_ver
+    };
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+fn handle_delete_tags(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    current_ver: i64,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, current_ver)?;
+
+    let raw = req.query.get("tag").map(String::as_str).unwrap_or("");
+    let mut seen = HashSet::new();
+    let tags: Vec<String> = raw
+        .split("||")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .map(str::to_owned)
+        .collect();
+    if tags.is_empty() {
+        return Err(CoreError::http(400, "tag query parameter is required"));
+    }
+
+    let tags_json = serde_json::to_string(&tags)?;
+    let now = resolve_now_iso(ctx.db, None);
+    let new_ver = in_tx(ctx.db, || {
+        let affected_rows = ctx.db.query_rows(
+            "SELECT DISTINCT t.item_key
+             FROM item_tags t
+             JOIN items i ON i.key = t.item_key
+             WHERE i.library_id = ? AND t.tag IN (SELECT value FROM json_each(?))",
+            &[SqlValue::Integer(scope.library_id), SqlValue::Text(tags_json.clone())],
+        )?;
+        let affected_keys: Vec<String> = affected_rows
+            .into_iter()
+            .filter_map(|r| r.get_str("item_key").map(str::to_owned))
+            .collect();
+        if affected_keys.is_empty() {
+            return Ok(current_ver);
+        }
+
+        ctx.db.execute(
+            "DELETE FROM item_tags
+             WHERE tag IN (SELECT value FROM json_each(?))
+               AND item_key IN (SELECT key FROM items WHERE library_id = ?)",
+            &[SqlValue::Text(tags_json), SqlValue::Integer(scope.library_id)],
+        )?;
+
+        let ver = next_library_version(ctx.db, scope.library_id)?;
+        let affected_json = serde_json::to_string(&affected_keys)?;
+        let mut remaining_by_key: HashMap<String, Vec<Value>> = HashMap::new();
+        for r in ctx.db.query_rows(
+            "SELECT item_key, tag, type
+             FROM item_tags
+             WHERE item_key IN (SELECT value FROM json_each(?))
+             ORDER BY tag COLLATE NOCASE",
+            &[SqlValue::Text(affected_json)],
+        )? {
+            if let (Some(ik), Some(tag)) = (r.get_str("item_key"), r.get_str("tag")) {
+                let ty = r.get_i64("type").unwrap_or(0);
+                let entry = if ty != 0 {
+                    json!({ "tag": tag, "type": ty })
+                } else {
+                    json!({ "tag": tag })
+                };
+                remaining_by_key.entry(ik.to_owned()).or_default().push(entry);
+            }
+        }
+
+        for ik in affected_keys {
+            let rem = remaining_by_key.remove(&ik).unwrap_or_default();
+            let rem_json = serde_json::to_string(&rem)?;
+            ctx.db.execute(
+                "UPDATE items
+                 SET data = json_set(data, '$.tags', json(?), '$.dateModified', ?, '$.version', ?),
+                     date_modified = ?,
+                     version = ?
+                 WHERE key = ? AND library_id = ?",
+                &[
+                    SqlValue::Text(rem_json),
+                    SqlValue::Text(now.clone()),
+                    SqlValue::Integer(ver),
+                    SqlValue::Text(now.clone()),
+                    SqlValue::Integer(ver),
+                    SqlValue::Text(ik),
+                    SqlValue::Integer(scope.library_id),
+                ],
+            )?;
+        }
+        Ok(ver)
+    })?;
+
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+// -----------------------------------------------------------------------------
+// Synced Settings
+// -----------------------------------------------------------------------------
+
+fn settings_meta_key(library_id: i64) -> String {
+    format!("zotero_synced_settings:{library_id}")
+}
+
+fn load_synced_settings(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Map<String, Value>> {
+    let key = settings_meta_key(library_id);
+    let rows = db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(key)],
+    )?;
+    let Some(raw) = rows.first().and_then(|r| r.get_str("value")) else {
+        return Ok(Map::new());
+    };
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Ok(Map::new()),
+    }
+}
+
+fn save_synced_settings(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    settings: &Map<String, Value>,
+) -> CoreResult<()> {
+    let key = settings_meta_key(library_id);
+    let encoded = serde_json::to_string(settings)?;
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(key), SqlValue::Text(encoded)],
+    )?;
+    Ok(())
+}
+
+fn unwrap_setting_value(v: &Value) -> Value {
+    if let Value::Object(obj) = v
+        && let Some(inner) = obj.get("value")
+        && obj.keys().all(|k| matches!(k.as_str(), "value" | "version"))
+    {
+        return inner.clone();
+    }
+    v.clone()
+}
+
+fn handle_settings_list(
+    ctx: &RouteCtx<'_>,
+    scope: &LibraryScope,
+) -> CoreResult<(ApiResponse, Option<usize>)> {
+    let settings = load_synced_settings(ctx.db, scope.library_id)?;
+    Ok((json_response(200, &Value::Object(settings)), None))
+}
+
+fn handle_setting_single(
+    ctx: &RouteCtx<'_>,
+    scope: &LibraryScope,
+    key: &str,
+) -> CoreResult<(ApiResponse, Option<usize>)> {
+    if key.is_empty() {
+        return Err(CoreError::http(404, "Setting not found"));
+    }
+    let settings = load_synced_settings(ctx.db, scope.library_id)?;
+    let Some(val) = settings.get(key) else {
+        return Err(CoreError::http(404, "Setting not found"));
+    };
+    Ok((json_response(200, val), None))
+}
+
+fn handle_post_settings(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    current_ver: i64,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, current_ver)?;
+
+    let body = read_json_body(req)?;
+    let Some(obj) = body.as_object() else {
+        return Err(CoreError::http(400, "Body must be a JSON object"));
+    };
+    if obj.keys().any(|k| k.trim().is_empty()) {
+        return Err(CoreError::http(400, "Setting key must not be empty"));
+    }
+
+    let mut settings = load_synced_settings(ctx.db, scope.library_id)?;
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    for (k, v) in obj {
+        let val = unwrap_setting_value(v);
+        settings.insert(k.clone(), json!({ "value": val, "version": new_ver }));
+    }
+    save_synced_settings(ctx.db, scope.library_id, &settings)?;
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+fn handle_put_setting(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    key: &str,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    if key.trim().is_empty() {
+        return Err(CoreError::http(400, "Setting key must not be empty"));
+    }
+    let mut settings = load_synced_settings(ctx.db, scope.library_id)?;
+    let existing_ver = settings
+        .get(key)
+        .and_then(|v| v.get("version"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, existing_ver)?;
+
+    let body = read_json_body(req)?;
+    let val = unwrap_setting_value(&body);
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    settings.insert(key.to_owned(), json!({ "value": val, "version": new_ver }));
+    save_synced_settings(ctx.db, scope.library_id, &settings)?;
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+fn handle_delete_setting(
+    ctx: &RouteCtx<'_>,
+    req: &ApiRequest,
+    scope: &LibraryScope,
+    key: &str,
+) -> CoreResult<(ApiResponse, i64, Option<String>)> {
+    if key.is_empty() {
+        return Err(CoreError::http(404, "Setting not found"));
+    }
+    let mut settings = load_synced_settings(ctx.db, scope.library_id)?;
+    let Some(existing) = settings.get(key) else {
+        return Err(CoreError::http(404, "Setting not found"));
+    };
+    let existing_ver = existing.get("version").and_then(Value::as_i64).unwrap_or(0);
+    let expected = parse_if_unmodified_since(req)?;
+    check_version_precondition(expected, existing_ver)?;
+
+    settings.remove(key);
+    save_synced_settings(ctx.db, scope.library_id, &settings)?;
+    let new_ver = next_library_version(ctx.db, scope.library_id)?;
+    Ok((no_content(), new_ver, extract_client_version(req)))
+}
+
+// -----------------------------------------------------------------------------
 // Generic Helpers
 // -----------------------------------------------------------------------------
 
 fn with_zotero_headers(
+    res: ApiResponse,
+    total_results: Option<usize>,
+    last_modified_version: Option<i64>,
+) -> ApiResponse {
+    with_zotero_headers_cv(res, total_results, last_modified_version, None)
+}
+
+fn with_zotero_headers_cv(
     mut res: ApiResponse,
     total_results: Option<usize>,
     last_modified_version: Option<i64>,
+    client_version: Option<&str>,
 ) -> ApiResponse {
     res.headers
         .insert("Zotero-API-Version".to_owned(), ZOTERO_API_VERSION.to_owned());
     res.headers
         .insert("X-Zotero-Version".to_owned(), ZOTERO_CLIENT_VERSION.to_owned());
+    res.headers.insert(
+        "X-Zinc-Client-Version".to_owned(),
+        client_version.unwrap_or(ZINC_CLIENT_VERSION).to_owned(),
+    );
     if let Some(total) = total_results {
         res.headers
             .insert("Total-Results".to_owned(), total.to_string());
@@ -1716,20 +2930,312 @@ fn err_resp(
 }
 
 fn core_err_resp(err: &CoreError, last_mod: Option<i64>) -> ApiResponse {
+    core_err_resp_cv(err, last_mod, None)
+}
+
+fn core_err_resp_cv(err: &CoreError, last_mod: Option<i64>, client_version: Option<&str>) -> ApiResponse {
     let res = zn_base::http::error_response(err);
-    with_zotero_headers(res, None, last_mod)
+    with_zotero_headers_cv(res, None, last_mod, client_version)
+}
+
+fn core_err_status_msg(err: &CoreError) -> (u16, String) {
+    match err {
+        CoreError::Http { status, message, .. } => (*status, message.clone()),
+        CoreError::InvalidInput(msg) => (400, msg.clone()),
+        CoreError::Unsupported(msg) => (501, msg.clone()),
+        other => (500, other.to_string()),
+    }
+}
+
+fn meta_version_key(library_id: i64) -> String {
+    format!("zotero_api_version:{library_id}")
 }
 
 fn library_max_version(db: &dyn SqlBackend, library_id: i64) -> CoreResult<i64> {
+    let meta_key = meta_version_key(library_id);
     let rows = db.query_rows(
         "SELECT COALESCE(MAX(v), 0) AS mv FROM (
             SELECT MAX(version) AS v FROM items WHERE library_id = ?
             UNION ALL
             SELECT MAX(version) AS v FROM collections WHERE library_id = ?
+            UNION ALL
+            SELECT CAST(value AS INTEGER) AS v FROM meta WHERE name = ?
          )",
-        &[SqlValue::Integer(library_id), SqlValue::Integer(library_id)],
+        &[
+            SqlValue::Integer(library_id),
+            SqlValue::Integer(library_id),
+            SqlValue::Text(meta_key),
+        ],
     )?;
     Ok(rows.first().and_then(|r| r.get_i64("mv")).unwrap_or(0))
+}
+
+fn next_library_version(db: &dyn SqlBackend, library_id: i64) -> CoreResult<i64> {
+    let next = library_max_version(db, library_id)? + 1;
+    let meta_key = meta_version_key(library_id);
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(meta_key), SqlValue::Text(next.to_string())],
+    )?;
+    Ok(next)
+}
+
+fn client_version_meta_key(library_id: i64) -> String {
+    format!("zotero_client_version:{library_id}")
+}
+
+fn sanitize_client_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CLIENT_VERSION_LEN
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn extract_client_version(req: &ApiRequest) -> Option<String> {
+    header(req, "x-zinc-client-version")
+        .or_else(|| header(req, "zotero-client-version"))
+        .and_then(sanitize_client_version)
+}
+
+fn persist_client_version(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    client_version: &str,
+) -> CoreResult<()> {
+    let key = client_version_meta_key(library_id);
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(key), SqlValue::Text(client_version.to_owned())],
+    )?;
+    Ok(())
+}
+
+fn load_client_version(db: &dyn SqlBackend, library_id: i64) -> Option<String> {
+    let key = client_version_meta_key(library_id);
+    db.query_rows(
+        "SELECT value FROM meta WHERE name = ?",
+        &[SqlValue::Text(key)],
+    )
+    .ok()
+    .and_then(|rows| rows.first().and_then(|r| r.get_str("value")).and_then(sanitize_client_version))
+}
+
+fn write_token_meta_key(library_id: i64, token: &str) -> String {
+    format!("zotero_write_token:{library_id}:{token}")
+}
+
+fn extract_write_token(req: &ApiRequest) -> Option<String> {
+    let raw = header(req, "zotero-write-token")?.trim();
+    if raw.is_empty()
+        || raw.len() > MAX_WRITE_TOKEN_LEN
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn lookup_write_token(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    token: &str,
+    fallback_cv: Option<&str>,
+) -> Option<ApiResponse> {
+    let key = write_token_meta_key(library_id, token);
+    let rows = db
+        .query_rows(
+            "SELECT value FROM meta WHERE name = ?",
+            &[SqlValue::Text(key)],
+        )
+        .ok()?;
+    let raw = rows.first()?.get_str("value")?;
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let status = val.get("status")?.as_u64()? as u16;
+    let body = val
+        .get("body")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .as_bytes()
+        .to_vec();
+    let mut headers = BTreeMap::new();
+    if let Some(ct) = val.get("contentType").and_then(Value::as_str) {
+        headers.insert("content-type".to_owned(), ct.to_owned());
+    }
+    headers.insert("Zotero-Write-Token".to_owned(), token.to_owned());
+    let last_mod = val.get("lastModifiedVersion").and_then(Value::as_i64);
+    let cv = val.get("clientVersion").and_then(Value::as_str).or(fallback_cv);
+    Some(with_zotero_headers_cv(
+        ApiResponse {
+            status,
+            headers,
+            body,
+        },
+        None,
+        last_mod,
+        cv,
+    ))
+}
+
+fn store_write_token(
+    db: &dyn SqlBackend,
+    library_id: i64,
+    token: &str,
+    res: &ApiResponse,
+    last_mod: i64,
+    client_version: Option<&str>,
+) -> CoreResult<()> {
+    if !(200..300).contains(&res.status) {
+        return Ok(());
+    }
+    let key = write_token_meta_key(library_id, token);
+    let ct = res
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    let body_str = String::from_utf8_lossy(&res.body);
+    let record = json!({
+        "status": res.status,
+        "contentType": ct,
+        "body": body_str,
+        "lastModifiedVersion": last_mod,
+        "clientVersion": client_version,
+    });
+    let encoded = serde_json::to_string(&record)?;
+    db.execute(
+        "INSERT INTO meta(name, value) VALUES(?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+        &[SqlValue::Text(key), SqlValue::Text(encoded)],
+    )?;
+    Ok(())
+}
+
+fn parse_if_unmodified_since(req: &ApiRequest) -> CoreResult<Option<i64>> {
+    let Some(raw) = header(req, "if-unmodified-since-version") else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let ver = trimmed
+        .parse::<i64>()
+        .map_err(|_| CoreError::http(400, "Invalid If-Unmodified-Since-Version header"))?;
+    if ver < 0 {
+        return Err(CoreError::http(400, "Invalid If-Unmodified-Since-Version header"));
+    }
+    Ok(Some(ver))
+}
+
+fn check_version_precondition(expected: Option<i64>, current: i64) -> CoreResult<()> {
+    if let Some(exp) = expected
+        && current > exp
+    {
+        return Err(CoreError::http(
+            412,
+            format!("Precondition failed: current version {current} is newer than {exp}"),
+        ));
+    }
+    Ok(())
+}
+
+fn item_row_from_detail(detail: ItemDetail, version: i64) -> ItemRow {
+    let mut data = detail.data;
+    let key = data
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let item_type = data
+        .get("itemType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let parent_key = data
+        .get("parentItem")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let cols = derive_columns(&data);
+    data.insert("version".to_owned(), Value::from(version));
+    if !data.contains_key("relations") {
+        data.insert("relations".to_owned(), Value::Object(Map::new()));
+    }
+    ItemRow {
+        key,
+        item_type,
+        parent_key,
+        title: cols.title,
+        creators_summary: cols.creators_summary,
+        year: cols.year,
+        version,
+        data,
+    }
+}
+
+fn parse_normalized_tags(tags_val: Option<&Value>) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = tags_val.and_then(Value::as_array) {
+        for t in arr {
+            let (raw_tag, ty) = match t {
+                Value::String(s) => (s.as_str(), 0i64),
+                Value::Object(o) => (
+                    o.get("tag").and_then(Value::as_str).unwrap_or(""),
+                    o.get("type").and_then(Value::as_i64).unwrap_or(0),
+                ),
+                _ => ("", 0),
+            };
+            let tag = raw_tag.trim();
+            if tag.is_empty() || !seen.insert(tag.to_owned()) {
+                continue;
+            }
+            out.push((tag.to_owned(), ty));
+        }
+    }
+    out
+}
+
+fn parse_parent_collection_field(
+    obj: &Map<String, Value>,
+    clear_if_missing: bool,
+) -> CoreResult<Option<Option<String>>> {
+    let val = obj.get("parentCollection").or_else(|| obj.get("parentKey"));
+    match val {
+        None => Ok(if clear_if_missing { Some(None) } else { None }),
+        Some(Value::Bool(false)) | Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) if s.is_empty() => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(CoreError::http(
+            400,
+            "parentCollection must be a string, false, or null",
+        )),
+    }
+}
+
+fn split_unique_csv(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && seen.insert(*s))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn json_is_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
 }
 
 fn require_item_in_library(db: &dyn SqlBackend, key: &str, library_id: i64) -> CoreResult<()> {
@@ -1838,10 +3344,34 @@ fn like_escape(s: &str) -> String {
 }
 
 fn decode_segment(raw: &str) -> String {
+    percent_decode_bytes(raw, false)
+}
+
+/// Form-encoded (`application/x-www-form-urlencoded`) query value decoding:
+/// converts `+` to ASCII space (` `) while preserving `%2B` as literal `+`.
+fn decode_query_value(raw: &str) -> String {
+    percent_decode_bytes(raw, true)
+}
+
+fn parse_query_string(raw_query: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(decode_query_value(k), decode_query_value(v));
+    }
+    map
+}
+
+fn percent_decode_bytes(raw: &str, plus_as_space: bool) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        if plus_as_space && bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             let hi = (bytes[i + 1] as char).to_digit(16);
             let lo = (bytes[i + 2] as char).to_digit(16);
@@ -2147,14 +3677,16 @@ mod tests {
             assert_eq!(hdr(&disabled_groups, "X-Zotero-Version"), Some("10.0.0"));
             assert_eq!(hdr(&disabled_groups, "Zotero-API-Version"), Some("3"));
 
-            // Non-GET/HEAD returns 405 read-only JSON.
-            for method in ["POST", "PUT", "PATCH", "DELETE"] {
-                let r = handle(ctx, &req(method, "/api/users/0/items", &[]), true).unwrap();
-                assert_eq!(r.status, 405);
-                assert_eq!(json_body(&r)["error"], json!("Local API is read-only"));
-                assert_eq!(hdr(&r, "X-Zotero-Version"), Some("10.0.0"));
-                assert_eq!(hdr(&r, "Zotero-API-Version"), Some("3"));
-            }
+            // Unsupported HTTP method returns 405; write methods on read-only routes return 405.
+            let trace = handle(ctx, &req("TRACE", "/api/users/0/items", &[]), true).unwrap();
+            assert_eq!(trace.status, 405);
+            assert_eq!(json_body(&trace)["error"], json!("Method not allowed"));
+            assert_eq!(hdr(&trace, "X-Zotero-Version"), Some("10.0.0"));
+            assert_eq!(hdr(&trace, "Zotero-API-Version"), Some("3"));
+
+            let ro_post = handle(ctx, &req("POST", "/api/users/0/items/top", &[]), true).unwrap();
+            assert_eq!(ro_post.status, 405);
+            assert_eq!(hdr(&ro_post, "Zotero-API-Version"), Some("3"));
 
             // HEAD returns same headers with empty body.
             let head = handle(ctx, &req("HEAD", "/api/users/0/items/top", &[]), true).unwrap();
@@ -2620,5 +4152,488 @@ mod tests {
         });
 
         let _ = std::fs::remove_file(&tmp_pdf);
+    }
+
+    fn req_with(
+        method: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> ApiRequest {
+        let mut r = req(method, path, query);
+        for (k, v) in headers {
+            r.headers.insert((*k).to_owned(), (*v).to_owned());
+        }
+        if let Some(b) = body {
+            r.headers
+                .entry("Content-Type".to_owned())
+                .or_insert_with(|| "application/json".to_owned());
+            r.body = Some(serde_json::to_vec(b).unwrap());
+        }
+        r
+    }
+
+    #[test]
+    fn write_items_batch_put_patch_delete_and_concurrency() {
+        let db = seed_db();
+        with_ctx(&db, |ctx| {
+            // POST batch with one valid client-supplied key, one auto key, and one invalid key.
+            let payload = json!([
+                {
+                    "key": "CUSTOM01",
+                    "itemType": "journalArticle",
+                    "title": "Deep Learning Survey",
+                    "abstractNote": "Initial abstract",
+                    "DOI": "10.1000/dls"
+                },
+                {
+                    "itemType": "book",
+                    "title": "Auto Key Book"
+                },
+                {
+                    "key": "bad!",
+                    "itemType": "book",
+                    "title": "Should Fail"
+                }
+            ]);
+            let post_res = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/items",
+                    &[],
+                    &[
+                        ("Zotero-API-Version", "3"),
+                        ("Zotero-Write-Token", "tok-items-1"),
+                        ("Zotero-Client-Version", "10.0.4"),
+                    ],
+                    Some(&payload),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(post_res.status, 200);
+            assert_eq!(hdr(&post_res, "Last-Modified-Version"), Some("8"));
+            assert_eq!(hdr(&post_res, "Zotero-Write-Token"), Some("tok-items-1"));
+            assert_eq!(hdr(&post_res, "X-Zinc-Client-Version"), Some("10.0.4"));
+            let post_j = json_body(&post_res);
+            assert_eq!(post_j["successful"]["0"]["key"], json!("CUSTOM01"));
+            assert_eq!(post_j["successful"]["0"]["version"], json!(8));
+            assert!(post_j["successful"]["1"]["key"].is_string());
+            assert_eq!(post_j["failed"]["2"]["code"], json!(400));
+            assert_eq!(post_j["unchanged"], json!({}));
+
+            // Idempotent replay with same Zotero-Write-Token returns exact cached response.
+            let replay = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/items",
+                    &[],
+                    &[("Zotero-Write-Token", "tok-items-1")],
+                    Some(&payload),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(replay.status, 200);
+            assert_eq!(json_body(&replay), post_j);
+            assert_eq!(hdr(&replay, "Last-Modified-Version"), Some("8"));
+
+            // Duplicate key fails per-index without failing valid sibling.
+            let dup = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/items",
+                    &[],
+                    &[],
+                    Some(&json!([{ "key": "CUSTOM01", "itemType": "book", "title": "Dup" }])),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(dup.status, 200);
+            assert_eq!(json_body(&dup)["failed"]["0"]["code"], json!(409));
+
+            // PATCH with stale If-Unmodified-Since-Version -> 412.
+            let stale_patch = handle(
+                ctx,
+                &req_with(
+                    "PATCH",
+                    "/api/users/0/items/CUSTOM01",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "7")],
+                    Some(&json!({ "title": "Stale" })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_patch.status, 412);
+
+            // PATCH with matching version -> 204 and merges fields.
+            let ok_patch = handle(
+                ctx,
+                &req_with(
+                    "PATCH",
+                    "/api/users/0/items/CUSTOM01",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "8")],
+                    Some(&json!({ "title": "Updated Deep Learning" })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_patch.status, 204);
+            assert_eq!(hdr(&ok_patch, "Last-Modified-Version"), Some("9"));
+            let after_patch =
+                json_body(&handle(ctx, &req("GET", "/api/users/0/items/CUSTOM01", &[]), true).unwrap());
+            assert_eq!(after_patch["data"]["title"], json!("Updated Deep Learning"));
+            assert_eq!(after_patch["data"]["abstractNote"], json!("Initial abstract"));
+            assert_eq!(after_patch["version"], json!(9));
+
+            // PUT replaces item completely (omitted abstractNote/DOI cleared).
+            let ok_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/items/CUSTOM01",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "9")],
+                    Some(&json!({ "itemType": "journalArticle", "title": "Replaced Title" })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_put.status, 204);
+            assert_eq!(hdr(&ok_put, "Last-Modified-Version"), Some("10"));
+            let after_put =
+                json_body(&handle(ctx, &req("GET", "/api/users/0/items/CUSTOM01", &[]), true).unwrap());
+            assert_eq!(after_put["data"]["title"], json!("Replaced Title"));
+            assert!(after_put["data"].get("abstractNote").is_none());
+            assert!(after_put["data"].get("DOI").is_none());
+
+            // DELETE single with stale version -> 412, then valid -> 204.
+            let stale_del = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/items/CUSTOM01",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "9")],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_del.status, 412);
+            let ok_del = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/items/CUSTOM01",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "10")],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_del.status, 204);
+            let trash = json_body(&handle(ctx, &req("GET", "/api/users/0/items/trash", &[]), true).unwrap());
+            assert!(trash.as_array().unwrap().iter().any(|x| x["key"] == json!("CUSTOM01")));
+
+            // Batch DELETE ?itemKey=ITEM0001,ITEM0002 -> 204.
+            let batch_del = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/items",
+                    &[("itemKey", "ITEM0001,ITEM0002")],
+                    &[],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(batch_del.status, 204);
+            let remaining = json_body(&handle(ctx, &req("GET", "/api/users/0/items/top", &[]), true).unwrap());
+            assert_eq!(remaining.as_array().unwrap().len(), 1); // only auto-key book remains
+        });
+    }
+
+    #[test]
+    fn write_collections_and_delete_tags() {
+        let db = seed_db();
+        with_ctx(&db, |ctx| {
+            let create_res = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/collections",
+                    &[],
+                    &[],
+                    Some(&json!([
+                        { "key": "NEWCOL01", "name": "Reading List" },
+                        { "key": "NEWCOL02", "name": "Child List", "parentCollection": "NEWCOL01" },
+                        { "key": "bad", "name": "Invalid Key" }
+                    ])),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(create_res.status, 200);
+            let cj = json_body(&create_res);
+            assert_eq!(cj["successful"]["0"]["key"], json!("NEWCOL01"));
+            assert_eq!(cj["successful"]["1"]["data"]["parentCollection"], json!("NEWCOL01"));
+            assert_eq!(cj["failed"]["2"]["code"], json!(400));
+
+            let patch_res = handle(
+                ctx,
+                &req_with(
+                    "PATCH",
+                    "/api/users/0/collections/NEWCOL02",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "8")],
+                    Some(&json!({ "name": "Renamed Child", "parentCollection": false })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(patch_res.status, 204);
+            let got = json_body(&handle(ctx, &req("GET", "/api/users/0/collections/NEWCOL02", &[]), true).unwrap());
+            assert_eq!(got["data"]["name"], json!("Renamed Child"));
+            assert_eq!(got["data"]["parentCollection"], json!(false));
+
+            let stale = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/collections/NEWCOL02",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "8")],
+                    Some(&json!({ "name": "Should Fail" })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale.status, 412);
+
+            let del_batch = handle(
+                ctx,
+                &req_with(
+                    "DELETE",
+                    "/api/users/0/collections",
+                    &[("collectionKey", "NEWCOL01,NEWCOL02")],
+                    &[],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(del_batch.status, 204);
+            assert_eq!(
+                handle(ctx, &req("GET", "/api/users/0/collections/NEWCOL01", &[]), true)
+                    .unwrap()
+                    .status,
+                404
+            );
+
+            // DELETE tags removes tag from all items in the library.
+            let del_tag = handle(
+                ctx,
+                &req_with("DELETE", "/api/users/0/tags", &[("tag", "ml")], &[], None),
+                true,
+            )
+            .unwrap();
+            assert_eq!(del_tag.status, 204);
+            let tags_after = json_body(&handle(ctx, &req("GET", "/api/users/0/tags", &[]), true).unwrap());
+            let tag_names: Vec<&str> = tags_after
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["tag"].as_str().unwrap())
+                .collect();
+            assert!(!tag_names.contains(&"ml"));
+            assert!(tag_names.contains(&"scaling"));
+        });
+    }
+
+    #[test]
+    fn settings_round_trip_and_group_isolation() {
+        let db = seed_db();
+        with_ctx(&db, |ctx| {
+            // POST settings
+            let post_s = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/settings",
+                    &[],
+                    &[],
+                    Some(&json!({
+                        "theme": { "value": "dark" },
+                        "fontSize": 14
+                    })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(post_s.status, 204);
+            assert_eq!(hdr(&post_s, "Last-Modified-Version"), Some("8"));
+
+            // GET all & single
+            let all_s = json_body(&handle(ctx, &req("GET", "/api/users/0/settings", &[]), true).unwrap());
+            assert_eq!(all_s["theme"], json!({ "value": "dark", "version": 8 }));
+            assert_eq!(all_s["fontSize"], json!({ "value": 14, "version": 8 }));
+
+            let one_s = json_body(&handle(ctx, &req("GET", "/api/users/0/settings/theme", &[]), true).unwrap());
+            assert_eq!(one_s, json!({ "value": "dark", "version": 8 }));
+
+            // PUT stale -> 412, matching -> 204
+            let stale_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/theme",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "7")],
+                    Some(&json!({ "value": "light" })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(stale_put.status, 412);
+
+            let ok_put = handle(
+                ctx,
+                &req_with(
+                    "PUT",
+                    "/api/users/0/settings/theme",
+                    &[],
+                    &[("If-Unmodified-Since-Version", "8")],
+                    Some(&json!({ "value": "light" })),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ok_put.status, 204);
+            assert_eq!(hdr(&ok_put, "Last-Modified-Version"), Some("9"));
+            let one_after =
+                json_body(&handle(ctx, &req("GET", "/api/users/0/settings/theme", &[]), true).unwrap());
+            assert_eq!(one_after, json!({ "value": "light", "version": 9 }));
+
+            // DELETE -> 204, subsequent GET -> 404
+            let del_s = handle(ctx, &req("DELETE", "/api/users/0/settings/theme", &[]), true).unwrap();
+            assert_eq!(del_s.status, 204);
+            assert_eq!(
+                handle(ctx, &req("GET", "/api/users/0/settings/theme", &[]), true)
+                    .unwrap()
+                    .status,
+                404
+            );
+        });
+    }
+
+    #[test]
+    fn form_encoded_plus_decoding_and_csrf_and_client_version() {
+        assert_eq!(decode_query_value("deep+learning"), "deep learning");
+        assert_eq!(decode_query_value("C%2B%2B"), "C++");
+        assert_eq!(decode_query_value("a+b%2Bc%20d"), "a b+c d");
+        assert_eq!(decode_segment("C+plus%2B"), "C+plus+");
+
+        let db = seed_db();
+        create_item(
+            &db,
+            &obj(json!({
+                "itemType": "journalArticle",
+                "title": "Deep Learning in C++"
+            })),
+            None,
+            CreateItemOptions {
+                key: Some("PLUS0001".into()),
+                now_iso: Some("2024-04-01T00:00:00Z".into()),
+            },
+        )
+        .unwrap();
+
+        with_ctx(&db, |ctx| {
+            // Raw query string in path: `?q=deep+learning` matches space, `?q=C%2B%2B` matches literal `++`.
+            let plus_space = handle(
+                ctx,
+                &req("GET", "/api/users/0/items?q=deep+learning", &[]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(plus_space.status, 200);
+            assert_eq!(hdr(&plus_space, "Total-Results"), Some("1"));
+            assert_eq!(json_body(&plus_space)[0]["key"], json!("PLUS0001"));
+
+            let pct_plus = handle(
+                ctx,
+                &req("GET", "/api/users/0/items?q=C%2B%2B", &[]),
+                true,
+            )
+            .unwrap();
+            assert_eq!(pct_plus.status, 200);
+            assert_eq!(hdr(&pct_plus, "Total-Results"), Some("1"));
+            assert_eq!(json_body(&pct_plus)[0]["key"], json!("PLUS0001"));
+
+            // Cross-origin CSRF write rejected with 403.
+            let csrf = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/items",
+                    &[],
+                    &[("Origin", "https://evil.example")],
+                    Some(&json!([{ "itemType": "book", "title": "Evil" }])),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(csrf.status, 403);
+
+            // Localhost and extension origins are allowed.
+            let ext_ok = handle(
+                ctx,
+                &req_with(
+                    "POST",
+                    "/api/users/0/items",
+                    &[],
+                    &[
+                        ("Origin", "chrome-extension://abcdefghijklmnop"),
+                        ("X-Zinc-Client-Version", "2.1.0"),
+                    ],
+                    Some(&json!([{ "itemType": "book", "title": "From Ext" }])),
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(ext_ok.status, 200);
+            assert_eq!(hdr(&ext_ok, "X-Zinc-Client-Version"), Some("2.1.0"));
+
+            // Persisted clientVersion is exposed on subsequent GET responses too.
+            let get_after = handle(ctx, &req("GET", "/api/users/0/items/top", &[]), true).unwrap();
+            assert_eq!(get_after.status, 200);
+            assert_eq!(hdr(&get_after, "X-Zinc-Client-Version"), Some("2.1.0"));
+            assert_eq!(hdr(&get_after, "Zotero-API-Version"), Some("3"));
+
+            // Unsupported Zotero-API-Version rejected with 400.
+            let bad_ver = handle(
+                ctx,
+                &req_with(
+                    "GET",
+                    "/api/users/0/items",
+                    &[],
+                    &[("Zotero-API-Version", "2")],
+                    None,
+                ),
+                true,
+            )
+            .unwrap();
+            assert_eq!(bad_ver.status, 400);
+        });
     }
 }

@@ -12,8 +12,8 @@ use serde_json::{Map, Value};
 
 use zn_db::db::keys::{format_iso_utc, resolve_now_iso};
 use zn_db::db::libraries::{
-    Library, USER_LIBRARY, get_library, list_libraries, mark_groups_removed, upsert_group_library,
-    GroupInfo,
+    GroupInfo, GroupOwner, Library, USER_LIBRARY, get_library, get_library_owner, list_libraries,
+    mark_groups_removed, set_library_owner, upsert_group_library,
 };
 use zn_base::error::{CoreError, CoreResult};
 use zn_db::files::storage::{
@@ -23,14 +23,18 @@ use zn_db::files::storage::{
 use crate::import::resolve_files::md5_bytes;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
 use crate::websync::client::{
-    ClientOptions, RequestInitEx, ZoteroWebClient, api_base, default_now_ms, default_sleep_ms,
-    failure, form_urlencode, header_ci, is_ok_status, is_precondition_failed, resolve_url,
+    ClientOptions, RequestInitEx, STORAGE_QUOTA_ERROR_CODE, ZoteroWebClient, api_base,
+    default_now_ms, default_sleep_ms, failure, form_urlencode, format_storage_quota_message,
+    header_ci, is_ok_status, is_precondition_failed, is_storage_quota_error,
+    is_storage_quota_status_or_body, resolve_url,
 };
 use crate::websync::keystore::{KeyStore, get_default_key_store};
 use crate::websync::library::{LibraryRef, group_ref, user_ref, web_versions};
 use crate::websync::pull::{PullContext, pull_once};
 use crate::websync::push::{PushContext, PushResult, pending_count, push_once};
-use crate::websync::state::{FilesMode, SyncModeName, files_mode, get_state, set_state, sync_mode};
+use crate::websync::state::{
+    FilesMode, STORAGE_QUOTA_STATE_KEY, SyncModeName, files_mode, get_state, set_state, sync_mode,
+};
 use crate::websync::zip::{entry_target, is_zip, read_zip};
 
 pub const BROWSER_DB_FILE: &str = "/opfs/zinc/library.sqlite";
@@ -90,6 +94,8 @@ pub struct ReconcileResult {
     pub uploaded: usize,
     pub conflicts: usize,
     pub failed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_quota_exceeded: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -576,6 +582,15 @@ fn upload_file(
             .client
             .external(ctx.http, "POST", &upload_url, ext_headers, Some(payload))?;
         if !is_ok_status(put.status) {
+            if is_storage_quota_status_or_body(put.status, &put.body) {
+                let lossy = String::from_utf8_lossy(&put.body);
+                let text = lossy.trim();
+                return Err(CoreError::http_code(
+                    put.status,
+                    STORAGE_QUOTA_ERROR_CODE,
+                    format_storage_quota_message((!text.is_empty()).then_some(text)),
+                ));
+            }
             return Err(CoreError::Io(format!(
                 "file upload answered {}",
                 put.status
@@ -648,7 +663,16 @@ pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
     for a in &todo {
         match upload_file(ctx, a, None) {
             Ok(()) => uploaded += 1,
-            Err(_) => failed += 1,
+            Err(err) => {
+                failed += 1;
+                if is_storage_quota_error(&err) {
+                    let msg = match err {
+                        CoreError::Http { message, .. } => message,
+                        other => format_storage_quota_message(Some(&other.to_string())),
+                    };
+                    let _ = set_state(ctx.db, STORAGE_QUOTA_STATE_KEY, Some(&msg));
+                }
+            }
         }
     }
     Ok((uploaded, failed))
@@ -789,8 +813,18 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
             }
             Ok(())
         })();
-        if res.is_err() {
+        if let Err(err) = res {
             out.failed += 1;
+            if is_storage_quota_error(&err) {
+                let msg = match err {
+                    CoreError::Http { message, .. } => message,
+                    other => format_storage_quota_message(Some(&other.to_string())),
+                };
+                let _ = set_state(ctx.db, STORAGE_QUOTA_STATE_KEY, Some(&msg));
+                if out.storage_quota_exceeded.is_none() {
+                    out.storage_quota_exceeded = Some(msg);
+                }
+            }
             let part = format!(
                 "{}.part",
                 join_rel(&join_rel(ctx.storage_dir, &a.key), &a.filename)
@@ -864,6 +898,10 @@ pub struct GroupStatus {
     pub last_pull_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -883,6 +921,8 @@ pub struct WebSyncStatus {
     pub last_push_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_quota_exceeded: Option<String>,
     pub busy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backoff_until: Option<String>,
@@ -1009,10 +1049,22 @@ struct UserAccess {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct GroupMeta {
+    #[serde(default)]
+    owner: Option<Value>,
+    #[serde(default, alias = "owner_name", rename = "ownerName")]
+    owner_name: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct GroupListEntry {
     id: Option<i64>,
     version: Option<i64>,
     data: Option<GroupRecordWithVersion>,
+    #[serde(default)]
+    meta: Option<GroupMeta>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1021,11 +1073,66 @@ struct GroupRecordWithVersion {
     pub id: Option<i64>,
     pub name: Option<String>,
     pub owner: Option<i64>,
+    #[serde(default, alias = "owner_name")]
+    pub owner_name: Option<String>,
     pub admins: Option<Vec<i64>>,
     pub members: Option<Vec<i64>>,
     pub library_editing: Option<String>,
     pub file_editing: Option<String>,
     pub version: Option<i64>,
+}
+
+fn non_empty_owned(s: Option<&str>) -> Option<String> {
+    s.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+fn parse_group_owner(
+    data: Option<&GroupRecordWithVersion>,
+    meta: Option<&GroupMeta>,
+) -> Option<GroupOwner> {
+    let mut owner_id = data.and_then(|d| d.owner).filter(|&id| id > 0);
+    let mut owner_name = non_empty_owned(data.and_then(|d| d.owner_name.as_deref()));
+
+    if let Some(m) = meta {
+        if owner_name.is_none() {
+            owner_name = non_empty_owned(m.owner_name.as_deref())
+                .or_else(|| non_empty_owned(m.username.as_deref()));
+        }
+        if let Some(ref raw_owner) = m.owner {
+            match raw_owner {
+                Value::String(s) if owner_name.is_none() => {
+                    owner_name = non_empty_owned(Some(s));
+                }
+                Value::Number(n) if owner_id.is_none() => {
+                    owner_id = n.as_i64().filter(|&id| id > 0);
+                }
+                Value::Object(map) => {
+                    if owner_id.is_none() {
+                        owner_id = map.get("id").and_then(Value::as_i64).filter(|&id| id > 0);
+                    }
+                    if owner_name.is_none() {
+                        owner_name = non_empty_owned(
+                            map.get("username")
+                                .or_else(|| map.get("name"))
+                                .and_then(Value::as_str),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    owner_id.map(|id| GroupOwner {
+        owner_id: id,
+        owner_name,
+    })
+}
+
+/// Parses group owner metadata (`data.owner` plus optional `data.ownerName` / `meta.owner`) from a Zotero group JSON object.
+pub fn parse_group_owner_json(val: &Value) -> Option<GroupOwner> {
+    let entry: GroupListEntry = serde_json::from_value(val.clone()).ok()?;
+    parse_group_owner(entry.data.as_ref(), entry.meta.as_ref())
 }
 
 fn format_iso_ms(ms: i64) -> String {
@@ -1271,6 +1378,7 @@ impl WebSyncService {
                 "web_files_access",
                 "web_groups_access",
                 "web_error",
+                STORAGE_QUOTA_STATE_KEY,
                 "web_library_version",
                 "web_write_version",
                 "web_retry",
@@ -1306,6 +1414,7 @@ impl WebSyncService {
             "web_files_access",
             "web_groups_access",
             "web_error",
+            STORAGE_QUOTA_STATE_KEY,
         ] {
             set_state(db, n, None)?;
         }
@@ -1403,6 +1512,7 @@ impl WebSyncService {
                 let page: Vec<GroupListEntry> = serde_json::from_slice(&res.body)?;
                 let len = page.len();
                 for g in page {
+                    let owner = parse_group_owner(g.data.as_ref(), g.meta.as_ref());
                     let Some(rec) = g.data else {
                         continue;
                     };
@@ -1425,7 +1535,7 @@ impl WebSyncService {
                         .or(rec.version)
                         .or_else(|| versions.get(&id.to_string()).copied())
                         .unwrap_or(0);
-                    upsert_group_library(
+                    let lib = upsert_group_library(
                         db,
                         &GroupInfo {
                             group_id: id,
@@ -1438,6 +1548,9 @@ impl WebSyncService {
                             version: ver,
                         },
                     )?;
+                    if let Some(owner) = owner {
+                        set_library_owner(db, lib.id, &owner)?;
+                    }
                 }
                 if len < 100 {
                     break;
@@ -1582,8 +1695,18 @@ impl WebSyncService {
                         Ok(r) => {
                             let _ = set_state(db, "web_last_push_at", Some(&self.now_stamp(db)));
                             let _ = set_state(db, "web_error", r.error.as_deref());
+                            if let Some(ref msg) = r.storage_quota_exceeded {
+                                let _ = set_state(db, STORAGE_QUOTA_STATE_KEY, Some(msg));
+                            }
                         }
                         Err(e) => {
+                            if is_storage_quota_error(&e) {
+                                let msg = match &e {
+                                    CoreError::Http { message, .. } => message.clone(),
+                                    other => format_storage_quota_message(Some(&other.to_string())),
+                                };
+                                let _ = set_state(db, STORAGE_QUOTA_STATE_KEY, Some(&msg));
+                            }
                             let _ = set_state(db, "web_error", Some(&e.to_string()));
                         }
                     }
@@ -1614,8 +1737,18 @@ impl WebSyncService {
                             );
                             let _ =
                                 set_state(db, &self.state_name("web_error", g.id), r.error.as_deref());
+                            if let Some(ref msg) = r.storage_quota_exceeded {
+                                let _ = set_state(db, STORAGE_QUOTA_STATE_KEY, Some(msg));
+                            }
                         }
                         Err(e) => {
+                            if is_storage_quota_error(&e) {
+                                let msg = match &e {
+                                    CoreError::Http { message, .. } => message.clone(),
+                                    other => format_storage_quota_message(Some(&other.to_string())),
+                                };
+                                let _ = set_state(db, STORAGE_QUOTA_STATE_KEY, Some(&msg));
+                            }
                             let _ = set_state(
                                 db,
                                 &self.state_name("web_error", g.id),
@@ -1738,6 +1871,7 @@ impl WebSyncService {
         fs: &dyn FsBackend,
         http: &dyn HttpBackend,
     ) -> CoreResult<WebSyncStatus> {
+        let _ = set_state(db, STORAGE_QUOTA_STATE_KEY, None);
         self.pull(db, fs, http);
         self.push(db, fs, http);
         self.files(db, fs, http);
@@ -1872,6 +2006,7 @@ impl WebSyncService {
                     continue;
                 };
                 let gv = web_versions(db, g.id)?.pull;
+                let owner = get_library_owner(db, g.id)?;
                 groups.push(GroupStatus {
                     library_id: g.id,
                     group_id: gid,
@@ -1884,6 +2019,8 @@ impl WebSyncService {
                         .filter(|s| !s.is_empty()),
                     last_error: get_state(db, &self.state_name("web_error", g.id))?
                         .filter(|s| !s.is_empty()),
+                    owner_id: owner.as_ref().map(|o| o.owner_id),
+                    owner_name: owner.and_then(|o| o.owner_name),
                 });
             }
         }
@@ -1899,6 +2036,8 @@ impl WebSyncService {
             last_pull_at: get_state(db, "web_last_pull_at")?.filter(|s| !s.is_empty()),
             last_push_at: get_state(db, "web_last_push_at")?.filter(|s| !s.is_empty()),
             last_error: get_state(db, "web_error")?.filter(|s| !s.is_empty()),
+            storage_quota_exceeded: get_state(db, STORAGE_QUOTA_STATE_KEY)?
+                .filter(|s| !s.is_empty()),
             busy: self.active.load(Ordering::Relaxed) > 0,
             backoff_until,
             file_job,
@@ -2890,6 +3029,385 @@ mod tests {
         assert_eq!(copies.len(), 1);
         assert_eq!(std::fs::read_to_string(copies[0].path()).unwrap(), "server edit");
         assert_eq!(svc.status(&db).unwrap().conflicts, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn group_owner_json_parsing_and_discovery_persistence() {
+        assert_eq!(
+            parse_group_owner_json(&json!({
+                "id": 100,
+                "version": 1,
+                "data": {"id": 100, "name": "Lab", "owner": 42}
+            })),
+            Some(GroupOwner {
+                owner_id: 42,
+                owner_name: None,
+            })
+        );
+        assert_eq!(
+            parse_group_owner_json(&json!({
+                "id": 101,
+                "data": {"id": 101, "owner": 42},
+                "meta": {"owner": "alice"}
+            })),
+            Some(GroupOwner {
+                owner_id: 42,
+                owner_name: Some("alice".into()),
+            })
+        );
+        assert_eq!(
+            parse_group_owner_json(&json!({
+                "id": 102,
+                "data": {"id": 102},
+                "meta": {"owner": {"id": 77, "username": "carol"}}
+            })),
+            Some(GroupOwner {
+                owner_id: 77,
+                owner_name: Some("carol".into()),
+            })
+        );
+        assert_eq!(
+            parse_group_owner_json(&json!({
+                "id": 103,
+                "data": {"id": 103, "owner": 12, "ownerName": "dave"}
+            })),
+            Some(GroupOwner {
+                owner_id: 12,
+                owner_name: Some("dave".into()),
+            })
+        );
+        assert_eq!(
+            parse_group_owner_json(&json!({"id": 104, "data": {"id": 104}})),
+            None
+        );
+
+        struct OwnerHttp {
+            group_version: Mutex<i64>,
+            owner_name: Mutex<String>,
+        }
+        impl HttpBackend for OwnerHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.url.ends_with("/keys/current") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "userID": 42,
+                            "username": "tester",
+                            "access": {"user": {"library": true, "write": true, "files": true}, "groups": {"all": {"library": true, "write": true}}}
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if req.url.contains("/groups?format=versions") {
+                    let gv = *self.group_version.lock().unwrap();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({"555": gv})).unwrap(),
+                    });
+                }
+                if req.url.contains("/groups?") {
+                    let gv = *self.group_version.lock().unwrap();
+                    let name = self.owner_name.lock().unwrap().clone();
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!([{
+                            "id": 555,
+                            "version": gv,
+                            "data": {"id": 555, "name": "Owners Lab", "owner": 77, "libraryEditing": "members", "fileEditing": "members", "version": gv},
+                            "meta": {"owner": name}
+                        }]))
+                        .unwrap(),
+                    });
+                }
+                let mut h = BTreeMap::new();
+                h.insert("Last-Modified-Version".into(), "1".into());
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: h,
+                    body: if req.url.contains("format=versions") {
+                        b"{}".to_vec()
+                    } else if req.url.contains("/deleted") {
+                        br#"{"collections":[],"items":[]}"#.to_vec()
+                    } else {
+                        b"[]".to_vec()
+                    },
+                })
+            }
+        }
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let ks = Arc::new(MemoryKeyStore::new(None));
+        let http = OwnerHttp {
+            group_version: Mutex::new(1),
+            owner_name: Mutex::new("alice".into()),
+        };
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(ks),
+                ..Default::default()
+            },
+        );
+        svc.set_key(&db, &http, "k").unwrap();
+        svc.pull(&db, &NativeFs, &http);
+
+        let st = svc.status(&db).unwrap();
+        assert_eq!(st.groups.len(), 1);
+        assert_eq!(st.groups[0].owner_id, Some(77));
+        assert_eq!(st.groups[0].owner_name.as_deref(), Some("alice"));
+        assert_eq!(
+            get_library_owner(&db, st.groups[0].library_id).unwrap(),
+            Some(GroupOwner {
+                owner_id: 77,
+                owner_name: Some("alice".into()),
+            })
+        );
+
+        *http.group_version.lock().unwrap() = 2;
+        *http.owner_name.lock().unwrap() = "alice-renamed".into();
+        svc.pull(&db, &NativeFs, &http);
+        let st2 = svc.status(&db).unwrap();
+        assert_eq!(st2.groups[0].owner_name.as_deref(), Some("alice-renamed"));
+    }
+
+    #[test]
+    fn upload_413_sets_storage_quota_exceeded_without_breaking_metadata_sync() {
+        let tmp = std::env::temp_dir().join(format!("zn-websync-quota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("storage/ATT00001")).unwrap();
+        std::fs::write(tmp.join("storage/ATT00001/paper.pdf"), b"%PDF-1.4 fake").unwrap();
+
+        struct QuotaHttp {
+            quota_status: Mutex<Option<(u16, String)>>,
+            pushed_titles: Mutex<Vec<String>>,
+            ext_upload_413: Mutex<bool>,
+        }
+        impl HttpBackend for QuotaHttp {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.url.ends_with("/keys/current") {
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({
+                            "userID": 42,
+                            "username": "tester",
+                            "access": {"user": {"library": true, "write": true, "files": true}, "groups": {"all": {"library": true, "write": true}}}
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if req.url.contains("/groups") || req.url.contains("/collections") {
+                    let mut h = BTreeMap::new();
+                    h.insert("Last-Modified-Version".into(), "3".into());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: if req.url.contains("format=versions") {
+                            b"{}".to_vec()
+                        } else {
+                            b"[]".to_vec()
+                        },
+                    });
+                }
+                if req.url.contains("/deleted") {
+                    let mut h = BTreeMap::new();
+                    h.insert("Last-Modified-Version".into(), "3".into());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: br#"{"collections":[],"items":[]}"#.to_vec(),
+                    });
+                }
+                if req.method == "POST" && req.url.ends_with("/items/ATT00001/file") {
+                    if let Some((status, msg)) = self.quota_status.lock().unwrap().clone() {
+                        return Ok(HttpResponse {
+                            status,
+                            headers: BTreeMap::new(),
+                            body: msg.into_bytes(),
+                        });
+                    }
+                    if *self.ext_upload_413.lock().unwrap() {
+                        return Ok(HttpResponse {
+                            status: 200,
+                            headers: BTreeMap::new(),
+                            body: serde_json::to_vec(&json!({
+                                "url": "https://files.example/upload/ATT00001",
+                                "contentType": "application/octet-stream",
+                                "prefix": "",
+                                "suffix": "",
+                                "uploadKey": "UP1"
+                            }))
+                            .unwrap(),
+                        });
+                    }
+                    let body_s = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+                    if body_s.contains("upload=") {
+                        let mut h = BTreeMap::new();
+                        h.insert("Last-Modified-Version".into(), "5".into());
+                        return Ok(HttpResponse {
+                            status: 204,
+                            headers: h,
+                            body: Vec::new(),
+                        });
+                    }
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body: serde_json::to_vec(&json!({"exists": 1})).unwrap(),
+                    });
+                }
+                if req.url == "https://files.example/upload/ATT00001" {
+                    return Ok(HttpResponse {
+                        status: 413,
+                        headers: BTreeMap::new(),
+                        body: b"Request Entity Too Large".to_vec(),
+                    });
+                }
+                if req.method == "GET" && req.url.contains("/items") && req.url.contains("format=versions") {
+                    let mut h = BTreeMap::new();
+                    h.insert("Last-Modified-Version".into(), "3".into());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: br#"{"PARENT01":2,"ATT00001":3}"#.to_vec(),
+                    });
+                }
+                if req.method == "GET" && req.url.contains("itemKey=") {
+                    let mut h = BTreeMap::new();
+                    h.insert("Last-Modified-Version".into(), "3".into());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: serde_json::to_vec(&json!([
+                            {"key": "PARENT01", "version": 2, "data": {"key": "PARENT01", "version": 2, "itemType": "journalArticle", "title": "Remote Parent"}},
+                            {"key": "ATT00001", "version": 3, "data": {"key": "ATT00001", "version": 3, "itemType": "attachment", "parentItem": "PARENT01", "linkMode": "imported_file", "contentType": "application/pdf", "filename": "paper.pdf"}}
+                        ]))
+                        .unwrap(),
+                    });
+                }
+                if req.method == "POST" && req.url.ends_with("/items") {
+                    let objs: Vec<Value> = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+                    let mut succ = Map::new();
+                    for (i, o) in objs.iter().enumerate() {
+                        if let Some(t) = o.get("title").and_then(Value::as_str) {
+                            self.pushed_titles.lock().unwrap().push(t.to_owned());
+                        }
+                        succ.insert(i.to_string(), json!({"key": o["key"], "version": 4, "data": o}));
+                    }
+                    let mut h = BTreeMap::new();
+                    h.insert("Last-Modified-Version".into(), "4".into());
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: h,
+                        body: serde_json::to_vec(&json!({"successful": succ, "unchanged": {}, "failed": {}})).unwrap(),
+                    });
+                }
+                Ok(HttpResponse {
+                    status: 404,
+                    headers: BTreeMap::new(),
+                    body: Vec::new(),
+                })
+            }
+        }
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let ks = Arc::new(MemoryKeyStore::new(None));
+        let http = QuotaHttp {
+            quota_status: Mutex::new(Some((413, "File storage quota exceeded".into()))),
+            pushed_titles: Mutex::new(Vec::new()),
+            ext_upload_413: Mutex::new(false),
+        };
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(ks),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+
+        let mut local = Map::new();
+        local.insert("itemType".into(), json!("journalArticle"));
+        local.insert("title".into(), json!("Local Push OK"));
+        zn_db::db::items::create_item(&db, &local, None, Default::default()).unwrap();
+
+        svc.set_key(&db, &http, "k").unwrap();
+        svc.set_options(&db, Some(true), Some(FilesMode::Sync)).unwrap();
+
+        // 413 on upload auth: metadata pull + push still succeed, quota warning populated.
+        let st = svc.sync_now(&db, &NativeFs, &http).unwrap();
+        assert_eq!(st.last_error, None);
+        assert_eq!(*http.pushed_titles.lock().unwrap(), vec!["Local Push OK"]);
+        let quota_msg = st
+            .storage_quota_exceeded
+            .as_deref()
+            .expect("413 must populate storage_quota_exceeded");
+        assert!(quota_msg.contains(crate::websync::client::STORAGE_SETTINGS_URL));
+        let st_json = serde_json::to_value(&st).unwrap();
+        assert_eq!(st_json["storageQuotaExceeded"], json!(quota_msg));
+
+        // Non-413 response with quota-exceeded message body is also detected.
+        *http.quota_status.lock().unwrap() = Some((403, "Storage quota exceeded".into()));
+        let st_body = svc.sync_now(&db, &NativeFs, &http).unwrap();
+        assert!(
+            st_body
+                .storage_quota_exceeded
+                .as_deref()
+                .is_some_and(|m| m.contains(crate::websync::client::STORAGE_SETTINGS_URL))
+        );
+
+        // External upload returning 413 in reconcile_files populates ReconcileResult + status.
+        *http.quota_status.lock().unwrap() = None;
+        *http.ext_upload_413.lock().unwrap() = true;
+        db.execute(
+            "UPDATE items SET data = json_set(data, '$.md5', '00000000000000000000000000000000') WHERE key = 'ATT00001'",
+            &[],
+        )
+        .unwrap();
+        set_state(
+            &db,
+            "web_file_md5:ATT00001",
+            Some(r#"{"md5":"00000000000000000000000000000000","mtime":1,"size":1}"#),
+        )
+        .unwrap();
+        set_state(&db, STORAGE_QUOTA_STATE_KEY, None).unwrap();
+        let rec = reconcile_files(
+            &FilesContext {
+                db: &db,
+                fs: &NativeFs,
+                http: &http,
+                client: &svc.client,
+                user_id: 42,
+                ref_lib: None,
+                storage_dir: svc.storage_dir(),
+                file_redirect: FileRedirect::Manual,
+                should_stop: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(rec.failed, 1);
+        assert!(
+            rec.storage_quota_exceeded
+                .as_deref()
+                .is_some_and(|m| m.contains(crate::websync::client::STORAGE_SETTINGS_URL))
+        );
+        assert!(
+            svc.status(&db)
+                .unwrap()
+                .storage_quota_exceeded
+                .is_some()
+        );
+
+        // Once server stops returning 413, next sync_now clears storage_quota_exceeded.
+        *http.ext_upload_413.lock().unwrap() = false;
+        let st_ok = svc.sync_now(&db, &NativeFs, &http).unwrap();
+        assert_eq!(st_ok.storage_quota_exceeded, None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

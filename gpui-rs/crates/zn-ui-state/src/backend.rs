@@ -173,6 +173,9 @@ pub use whats_new::{
 /// Most PDF thumbnail pre-warms waiting for the item list (the list drains them on its next update).
 const MAX_PENDING_THUMB_PREWARMS: usize = 64;
 
+/// Maximum number of recently used collections retained in MRU order.
+pub const MAX_RECENT_COLLECTIONS: usize = 5;
+
 #[cfg(target_arch = "wasm32")]
 static WASM_CLOCK_SEQ: AtomicI64 = AtomicI64::new(1);
 
@@ -261,6 +264,8 @@ pub struct AppState {
     pub library_id: i64,
     pub view: LibraryView,
     pub collections: Vec<Collection>,
+    /// Recently selected, added-to, or dropped-on collection keys (MRU at index 0, max 5).
+    pub recent_collection_keys: Vec<String>,
     pub expanded_collections: HashSet<String>,
     pub collection_styles: CollectionStyleStore,
     pub saved_searches: Vec<SavedSearchInfo>,
@@ -596,6 +601,10 @@ pub struct AppState {
     pub last_seen_version: Option<String>,
     /// Whether an existing `prefs.json` was loaded when this `AppState` started.
     pub had_existing_prefs_on_load: bool,
+    /// Pending confirmation before launching a non-executable external attachment from a group library.
+    pub pending_group_attachment_confirm: Option<PendingExternalAttachment>,
+    /// Active storage-quota error message (e.g. HTTP 413 during sync) for banner rendering.
+    pub storage_quota_exceeded: Option<String>,
 }
 
 /// Stand-in for opening a file with the operating system's default app (tests only).
@@ -1264,6 +1273,7 @@ impl AppState {
             library_id: USER_LIBRARY,
             view: LibraryView::MyLibrary,
             collections: Vec::new(),
+            recent_collection_keys: Vec::new(),
             expanded_collections: HashSet::new(),
             collection_styles,
             saved_searches: Vec::new(),
@@ -1526,6 +1536,8 @@ impl AppState {
             watched_folders_rt: Default::default(),
             last_seen_version: prefs.last_seen_version,
             had_existing_prefs_on_load,
+            pending_group_attachment_confirm: None,
+            storage_quota_exceeded: None,
         };
         let initial_theme_json = state.build_theme_tokens().to_extension_theme_json();
         state.services.set_ui_theme(initial_theme_json);
@@ -3713,6 +3725,9 @@ impl AppState {
     }
 
     pub fn set_view(&mut self, view: LibraryView, cx: &mut Context<Self>) {
+        if let LibraryView::Collection(ref key) = view {
+            self.record_recent_collection(key);
+        }
         self.view = view;
         self.active_tab = ActiveTab::Library;
         if matches!(self.view, LibraryView::Duplicates) {
@@ -3763,6 +3778,9 @@ impl AppState {
             return;
         }
         self.library_id = library_id;
+        if let LibraryView::Collection(ref key) = view {
+            self.record_recent_collection(key);
+        }
         self.view = view;
         self.active_tab = ActiveTab::Library;
         self.tag_filter.clear();
@@ -5742,6 +5760,151 @@ impl AppState {
         }
     }
 
+    /// Record a collection key as recently used (MRU at index 0, deduplicated, capped at 5).
+    pub fn record_recent_collection(&mut self, key: &str) {
+        let key = key.trim();
+        if key.is_empty() {
+            return;
+        }
+        self.recent_collection_keys.retain(|k| k != key);
+        self.recent_collection_keys.insert(0, key.to_owned());
+        self.recent_collection_keys
+            .truncate(MAX_RECENT_COLLECTIONS);
+    }
+
+    /// Return up to 5 recently used collections that exist in the active library as
+    /// `(key, "Parent / Child / Name")` full-path entries in most-recent-first order.
+    pub fn recent_collections_with_paths(&self) -> Vec<(String, String)> {
+        let by_key: HashMap<&str, &Collection> = self
+            .collections
+            .iter()
+            .map(|c| (c.key.as_str(), c))
+            .collect();
+        let mut out = Vec::with_capacity(MAX_RECENT_COLLECTIONS);
+        for key in &self.recent_collection_keys {
+            if out.len() >= MAX_RECENT_COLLECTIONS {
+                break;
+            }
+            let Some(col) = by_key.get(key.as_str()) else {
+                continue;
+            };
+            let mut parts = vec![col.name.as_str()];
+            let mut cursor = col.parent_key.as_deref();
+            let mut visited = HashSet::new();
+            visited.insert(col.key.as_str());
+            while let Some(parent_key) = cursor {
+                if !visited.insert(parent_key) {
+                    break;
+                }
+                let Some(parent) = by_key.get(parent_key) else {
+                    break;
+                };
+                parts.push(parent.name.as_str());
+                cursor = parent.parent_key.as_deref();
+            }
+            parts.reverse();
+            out.push((col.key.clone(), parts.join(" / ")));
+        }
+        out
+    }
+
+    /// Record a storage-quota error message (e.g. HTTP 413 during file sync) for banner display.
+    pub fn set_storage_quota_exceeded(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        let next = message.and_then(|m| {
+            let trimmed = m.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        if self.storage_quota_exceeded != next {
+            self.storage_quota_exceeded = next;
+            cx.notify();
+        }
+    }
+
+    /// Dismiss the active storage-quota banner.
+    pub fn dismiss_storage_quota_banner(&mut self, cx: &mut Context<Self>) {
+        if self.storage_quota_exceeded.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn group_library_name_for_id(&self, library_id: i64) -> Option<String> {
+        if library_id == USER_LIBRARY {
+            return None;
+        }
+        if let Some(lib) = self.libraries.iter().find(|l| l.id == library_id) {
+            if lib.library_type == zn_db::db::libraries::LibraryType::Group {
+                let name = lib.name.trim();
+                return Some(if name.is_empty() {
+                    "Shared group library".to_owned()
+                } else {
+                    name.to_owned()
+                });
+            }
+            return None;
+        }
+        Some("Shared group library".to_owned())
+    }
+
+    fn attachment_library_id(&self, att_key: &str) -> i64 {
+        self.db
+            .query_rows(
+                "SELECT library_id FROM items WHERE key = ?",
+                &[zn_base::traits::SqlValue::Text(att_key.to_owned())],
+            )
+            .ok()
+            .and_then(|rows| rows.first().and_then(|r| r.get_i64("library_id")))
+            .unwrap_or(self.library_id)
+    }
+
+    /// Open a non-executable external attachment with the default app, gating files from shared
+    /// group libraries behind `pending_group_attachment_confirm`. Executables/scripts/installers
+    /// are always refused immediately by `open_with_default_app`.
+    pub fn confirm_or_open_external_attachment(
+        &mut self,
+        path: &Path,
+        att_key: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if zn_ui_theme::platform::is_executable_or_installer_path(path) {
+            return self.open_with_default_app(path, cx);
+        }
+        let library_id = att_key
+            .map(|k| self.attachment_library_id(k))
+            .unwrap_or(self.library_id);
+        if let Some(library_name) = self.group_library_name_for_id(library_id) {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_owned();
+            self.pending_group_attachment_confirm = Some(PendingExternalAttachment {
+                path: path.to_string_lossy().into_owned(),
+                filename,
+                library_name,
+            });
+            cx.notify();
+            return false;
+        }
+        self.open_with_default_app(path, cx)
+    }
+
+    /// Launch the pending shared-group external attachment after the user confirms.
+    pub fn confirm_pending_external_attachment(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pending) = self.pending_group_attachment_confirm.take() else {
+            return false;
+        };
+        cx.notify();
+        self.open_with_default_app(Path::new(&pending.path), cx)
+    }
+
+    /// Dismiss the pending shared-group external attachment confirmation without launching it.
+    pub fn cancel_pending_external_attachment(&mut self, cx: &mut Context<Self>) {
+        if self.pending_group_attachment_confirm.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Open a file with the computer's default app. Programs, scripts and installers are never
     /// launched from here. Shows a plain-language message when the file cannot be opened.
     pub fn open_with_default_app(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
@@ -5992,7 +6155,7 @@ impl AppState {
         }
         if kind == crate::attachment_kind::AttachmentKind::External {
             if let Some(path) = file_path.as_deref() {
-                self.open_with_default_app(Path::new(path), cx);
+                self.confirm_or_open_external_attachment(Path::new(path), Some(att_key), cx);
             }
             return;
         }
@@ -8489,6 +8652,8 @@ impl AppState {
                 ActiveTab::NewTab(id) => self.close_new_tab(&id, cx),
                 ActiveTab::Settings => self.close_settings(cx),
             },
+            MenuAction::RelateSelectedItems => self.relate_selected_items(cx),
+            MenuAction::UnrelateSelectedItems => self.unrelate_selected_items(cx),
             MenuAction::Extra(extra_action) => self.run_extra_action(extra_action, previous_menu, cx),
             MenuAction::Noop => {
                 cx.notify();
@@ -8529,6 +8694,9 @@ impl AppState {
                 }
             }
         }
+        if added > 0 || self.collections.iter().any(|c| c.key == col_key) {
+            self.record_recent_collection(col_key);
+        }
         self.services.acknowledge_db_self_write();
         self.reload_all_sync();
         self.load_selected_detail_sync();
@@ -8538,6 +8706,78 @@ impl AppState {
             ToastKind::Success,
             cx,
         );
+    }
+
+    /// Relate every pair of currently selected items symmetrically.
+    pub fn relate_selected_items(&mut self, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let keys: Vec<String> = dedup_keys(&self.selected_keys);
+        if keys.len() < 2 {
+            self.toast(
+                "Select at least 2 items to relate",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        let (updated, errors) = relate_item_keys_in_db(&*self.db, &keys, true);
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        if errors > 0 && updated == 0 {
+            self.toast(
+                "Couldn't relate selected items",
+                Some("One or more items could not be updated.".to_owned()),
+                ToastKind::Error,
+                cx,
+            );
+        } else {
+            self.toast(
+                format!("Related {} items", keys.len()),
+                (errors > 0).then(|| format!("{errors} item group(s) could not be updated.")),
+                ToastKind::Success,
+                cx,
+            );
+        }
+    }
+
+    /// Remove symmetric relations between every pair of currently selected items.
+    pub fn unrelate_selected_items(&mut self, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let keys: Vec<String> = dedup_keys(&self.selected_keys);
+        if keys.len() < 2 {
+            self.toast(
+                "Select at least 2 items to unrelate",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        }
+        let (updated, errors) = relate_item_keys_in_db(&*self.db, &keys, false);
+        self.services.acknowledge_db_self_write();
+        self.reload_all_sync();
+        self.load_selected_detail_sync();
+        if errors > 0 && updated == 0 {
+            self.toast(
+                "Couldn't unrelate selected items",
+                Some("One or more items could not be updated.".to_owned()),
+                ToastKind::Error,
+                cx,
+            );
+        } else {
+            self.toast(
+                format!("Unrelated {} items", keys.len()),
+                (errors > 0).then(|| format!("{errors} item group(s) could not be updated.")),
+                ToastKind::Success,
+                cx,
+            );
+        }
     }
 
     pub fn add_tag_to_items(&mut self, keys: &[String], tag: &str, cx: &mut Context<Self>) {
@@ -9404,21 +9644,101 @@ pub fn locate_stored_attachment_file(
     None
 }
 
+fn dedup_keys(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    raw.iter()
+        .filter(|k| !k.is_empty() && seen.insert((*k).clone()))
+        .cloned()
+        .collect()
+}
+
+/// Apply symmetric add (`add = true`) or remove (`add = false`) relations across every pair in
+/// `keys`. Returns `(succeeded_calls, failed_calls)`.
+fn relate_item_keys_in_db(db: &dyn SqlBackend, keys: &[String], add: bool) -> (usize, usize) {
+    if keys.len() < 2 {
+        return (0, 0);
+    }
+    let mut ok = 0usize;
+    let mut err = 0usize;
+    for i in 0..keys.len() - 1 {
+        let res = if add {
+            zn_db::db::items::add_related(db, &keys[i], &keys[i + 1..])
+        } else {
+            zn_db::db::items::remove_related(db, &keys[i], &keys[i + 1..])
+        };
+        match res {
+            Ok(_) => ok += 1,
+            Err(_) => err += 1,
+        }
+    }
+    (ok, err)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_safe_storage_key(key: &str) -> bool {
+    !key.is_empty()
+        && key != "."
+        && key != ".."
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_safe_storage_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | '\0' | ':'))
+    {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn locate_file_in_storage_dir(
     storage_dir: &Path,
     key: &str,
     filename: Option<&str>,
 ) -> Option<String> {
+    if !is_safe_storage_key(key) {
+        return None;
+    }
     let dir = storage_dir.join(key);
+    if !dir.starts_with(storage_dir) {
+        return None;
+    }
+    let canon_storage = std::fs::canonicalize(storage_dir).ok()?;
+    let canon_dir = std::fs::canonicalize(&dir).ok()?;
+    if !canon_dir.starts_with(&canon_storage) {
+        return None;
+    }
     if let Some(name) = filename
         .map(str::trim)
         .map(|n| n.strip_prefix("storage:").unwrap_or(n).trim())
         .filter(|n| !n.is_empty())
     {
+        if !is_safe_storage_filename(name) {
+            return None;
+        }
         let candidate = dir.join(name);
+        if !candidate.starts_with(&dir) {
+            return None;
+        }
         if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
+            let canon_candidate = std::fs::canonicalize(&candidate).ok()?;
+            if canon_candidate.starts_with(&canon_dir)
+                && canon_candidate.starts_with(&canon_storage)
+            {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
         }
     }
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -9431,6 +9751,8 @@ fn locate_file_in_storage_dir(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with('.'))
+                && std::fs::canonicalize(p)
+                    .is_ok_and(|c| c.starts_with(&canon_dir) && c.starts_with(&canon_storage))
         })
         .collect();
     files.sort();
@@ -11878,5 +12200,253 @@ mod tests {
         let encoded = serde_json::to_string(&custom).expect("serialize prefs");
         let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
         assert!(!decoded.pdf_gpu_rendering);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn storage_file_lookup_rejects_path_traversal_and_bad_keys() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "zinc-storage-traversal-{}-{nanos}",
+            std::process::id()
+        ));
+        let storage = root.join("storage");
+        let item_dir = storage.join("ABCD1234");
+        std::fs::create_dir_all(&item_dir).expect("create storage dir");
+        let secret = storage.join("secret.txt");
+        let outside_secret = root.join("outside.txt");
+        let valid = item_dir.join("paper.pdf");
+        std::fs::write(&secret, b"secret").expect("write secret");
+        std::fs::write(&outside_secret, b"outside").expect("write outside secret");
+        std::fs::write(&valid, b"%PDF-1.4").expect("write valid pdf");
+
+        assert!(is_safe_storage_key("ABCD1234"));
+        assert!(is_safe_storage_key("key_1-2"));
+        for bad_key in [
+            "",
+            ".",
+            "..",
+            "../other",
+            "a/b",
+            "a\\b",
+            "C:ABCD",
+            "key\0id",
+            "bad key",
+        ] {
+            assert!(!is_safe_storage_key(bad_key), "expected unsafe key {bad_key:?}");
+            assert_eq!(
+                locate_file_in_storage_dir(&storage, bad_key, Some("paper.pdf")),
+                None,
+                "unsafe key {bad_key:?} must be rejected"
+            );
+        }
+
+        for bad_name in [
+            ".",
+            "..",
+            "../secret.txt",
+            "storage:../secret.txt",
+            "../../outside.txt",
+            "..\\secret.txt",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "C:secret.txt",
+            "\\\\server\\share\\file.pdf",
+            "sub/paper.pdf",
+            "paper\0.pdf",
+        ] {
+            assert!(
+                !is_safe_storage_filename(bad_name.strip_prefix("storage:").unwrap_or(bad_name)),
+                "expected unsafe filename {bad_name:?}"
+            );
+            assert_eq!(
+                locate_file_in_storage_dir(&storage, "ABCD1234", Some(bad_name)),
+                None,
+                "unsafe filename {bad_name:?} must be rejected"
+            );
+        }
+
+        let found = locate_file_in_storage_dir(&storage, "ABCD1234", Some("storage:paper.pdf"));
+        assert_eq!(found, Some(valid.to_string_lossy().into_owned()));
+        let found_plain = locate_file_in_storage_dir(&storage, "ABCD1234", Some("paper.pdf"));
+        assert_eq!(found_plain, Some(valid.to_string_lossy().into_owned()));
+
+        #[cfg(unix)]
+        {
+            let link_dir = storage.join("LINKED01");
+            std::fs::create_dir_all(&link_dir).expect("create symlink test dir");
+            let escape_link = link_dir.join("escape.pdf");
+            std::os::unix::fs::symlink(&outside_secret, &escape_link).expect("create symlink");
+            assert_eq!(
+                locate_file_in_storage_dir(&storage, "LINKED01", Some("escape.pdf")),
+                None,
+                "symlink escaping storage_dir must be rejected"
+            );
+            assert_eq!(
+                locate_file_in_storage_dir(&storage, "LINKED01", None),
+                None,
+                "fallback scan must ignore symlink escaping storage_dir"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recent_collections_dedup_mru_cap_and_full_paths() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        st.collections = vec![
+            Collection {
+                key: "ROOT1".into(),
+                name: "Medicine".into(),
+                parent_key: None,
+                item_count: 0,
+                library_id: None,
+            },
+            Collection {
+                key: "CHILD1".into(),
+                name: "Surgery".into(),
+                parent_key: Some("ROOT1".into()),
+                item_count: 0,
+                library_id: None,
+            },
+            Collection {
+                key: "GRAND1".into(),
+                name: "Transplant".into(),
+                parent_key: Some("CHILD1".into()),
+                item_count: 0,
+                library_id: None,
+            },
+            Collection {
+                key: "C4".into(),
+                name: "Four".into(),
+                parent_key: None,
+                item_count: 0,
+                library_id: None,
+            },
+            Collection {
+                key: "C5".into(),
+                name: "Five".into(),
+                parent_key: None,
+                item_count: 0,
+                library_id: None,
+            },
+            Collection {
+                key: "C6".into(),
+                name: "Six".into(),
+                parent_key: None,
+                item_count: 0,
+                library_id: None,
+            },
+        ];
+
+        for k in ["ROOT1", "CHILD1", "GRAND1", "C4", "C5", "C6", "GRAND1", "  "] {
+            st.record_recent_collection(k);
+        }
+        assert_eq!(
+            st.recent_collection_keys,
+            vec!["GRAND1", "C6", "C5", "C4", "CHILD1"]
+        );
+        assert_eq!(
+            st.recent_collections_with_paths(),
+            vec![
+                ("GRAND1".into(), "Medicine / Surgery / Transplant".into()),
+                ("C6".into(), "Six".into()),
+                ("C5".into(), "Five".into()),
+                ("C4".into(), "Four".into()),
+                ("CHILD1".into(), "Medicine / Surgery".into()),
+            ]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn group_library_gate_and_quota_banner_defaults() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        assert!(st.pending_group_attachment_confirm.is_none());
+        assert!(st.storage_quota_exceeded.is_none());
+        assert_eq!(st.group_library_name_for_id(USER_LIBRARY), None);
+
+        st.libraries.push(Library {
+            id: 7,
+            library_type: zn_db::db::libraries::LibraryType::Group,
+            group_id: Some(42),
+            name: "Lab Group".into(),
+            editable: true,
+            files_editable: true,
+            removed: false,
+        });
+        assert_eq!(
+            st.group_library_name_for_id(7).as_deref(),
+            Some("Lab Group")
+        );
+        assert_eq!(
+            st.group_library_name_for_id(99).as_deref(),
+            Some("Shared group library")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn relate_and_unrelate_multiple_items_symmetrically() {
+        let db = RusqliteBackend::open_library(":memory:").expect("memory db");
+        let a = create_item(
+            &db,
+            json!({ "itemType": "journalArticle", "title": "Paper A" })
+                .as_object()
+                .unwrap(),
+            Some(USER_LIBRARY),
+            CreateItemOptions::default(),
+        )
+        .unwrap();
+        let b = create_item(
+            &db,
+            json!({ "itemType": "journalArticle", "title": "Paper B" })
+                .as_object()
+                .unwrap(),
+            Some(USER_LIBRARY),
+            CreateItemOptions::default(),
+        )
+        .unwrap();
+        let c = create_item(
+            &db,
+            json!({ "itemType": "journalArticle", "title": "Paper C" })
+                .as_object()
+                .unwrap(),
+            Some(USER_LIBRARY),
+            CreateItemOptions::default(),
+        )
+        .unwrap();
+        let ka = a.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let kb = b.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let kc = c.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let keys = vec![ka.clone(), kb.clone(), kc.clone()];
+
+        assert_eq!(relate_item_keys_in_db(&db, &keys, true), (2, 0));
+        for k in &keys {
+            let det = get_item_detail(&db, k).unwrap().unwrap();
+            let rel: HashSet<String> = det
+                .related
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.key)
+                .collect();
+            let expected: HashSet<String> = keys.iter().filter(|x| *x != k).cloned().collect();
+            assert_eq!(rel, expected, "item {k} should relate to all other selected items");
+        }
+
+        assert_eq!(relate_item_keys_in_db(&db, &keys, false), (2, 0));
+        for k in &keys {
+            let det = get_item_detail(&db, k).unwrap().unwrap();
+            assert!(
+                det.related.unwrap_or_default().is_empty(),
+                "item {k} should have no remaining relations"
+            );
+        }
+        assert_eq!(relate_item_keys_in_db(&db, std::slice::from_ref(&ka), true), (0, 0));
     }
 }

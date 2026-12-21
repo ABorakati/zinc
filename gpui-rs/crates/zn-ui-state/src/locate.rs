@@ -62,6 +62,7 @@ pub struct LocateItem {
     pub issn: String,
     pub isbn: String,
     pub pmid: String,
+    pub pmcid: String,
     pub extra: String,
     pub creators: Vec<LocateCreator>,
 }
@@ -107,7 +108,22 @@ impl LocateItem {
             pages: data_text(data, "pages"),
             issn: data_text(data, "ISSN"),
             isbn: data_text(data, "ISBN"),
-            pmid: data_text(data, "PMID"),
+            pmid: {
+                let v = data_text(data, "PMID");
+                if v.is_empty() {
+                    data_text(data, "pmid")
+                } else {
+                    v
+                }
+            },
+            pmcid: {
+                let v = data_text(data, "PMCID");
+                if v.is_empty() {
+                    data_text(data, "pmcid")
+                } else {
+                    v
+                }
+            },
             extra: data_text(data, "extra"),
             creators,
         }
@@ -132,6 +148,7 @@ impl LocateItem {
             "ISSN" => &self.issn,
             "ISBN" => &self.isbn,
             "PMID" => &self.pmid,
+            "PMCID" => &self.pmcid,
             "extra" => &self.extra,
             _ => return None,
         };
@@ -279,19 +296,112 @@ pub fn doi_of(item: &LocateItem) -> String {
         .unwrap_or_default()
 }
 
+/// Validate and normalize a PubMed ID to pure ASCII digits (e.g. `"PMID: 12345678"` -> `"12345678"`).
+/// Rejects empty values, non-digit characters (preventing URL injection), and implausibly long strings.
+pub fn normalize_pmid(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let stripped = if s.len() >= 5 && s.is_char_boundary(5) && s[..5].eq_ignore_ascii_case("pmid:") {
+        s[5..].trim()
+    } else {
+        s
+    };
+    if !stripped.is_empty()
+        && stripped.len() <= 20
+        && stripped.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(stripped.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Validate and normalize a PubMed Central ID to `"PMC<digits>"`
+/// (e.g. `"1234567"`, `"pmc1234567"`, or `"PMCID: PMC1234567"` -> `"PMC1234567"`).
+/// Rejects empty values, non-digit characters (preventing URL injection), and implausibly long strings.
+pub fn normalize_pmcid(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let s = if s.len() >= 6 && s.is_char_boundary(6) && s[..6].eq_ignore_ascii_case("pmcid:") {
+        s[6..].trim()
+    } else {
+        s
+    };
+    let digits = if s.len() >= 3 && s.is_char_boundary(3) && s[..3].eq_ignore_ascii_case("pmc") {
+        s[3..].trim()
+    } else {
+        s
+    };
+    if !digits.is_empty()
+        && digits.len() <= 20
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(format!("PMC{digits}"))
+    } else {
+        None
+    }
+}
+
+/// Extract a validated PMID from an item JSON map (`PMID`/`pmid` field, else a `PMID:` line in `extra`).
+pub fn extract_pmid_from_data(data: &Map<String, Value>) -> Option<String> {
+    for field in ["PMID", "pmid"] {
+        if let Some(norm) = normalize_pmid(&data_text(data, field)) {
+            return Some(norm);
+        }
+    }
+    let extra = data_text(data, "extra");
+    extra_value(&extra, "PMID").and_then(|v| normalize_pmid(&v))
+}
+
+/// Extract a validated PMCID from an item JSON map (`PMCID`/`pmcid` field, else a `PMCID:` line in `extra`).
+pub fn extract_pmcid_from_data(data: &Map<String, Value>) -> Option<String> {
+    for field in ["PMCID", "pmcid"] {
+        if let Some(norm) = normalize_pmcid(&data_text(data, field)) {
+            return Some(norm);
+        }
+    }
+    let extra = data_text(data, "extra");
+    extra_value(&extra, "PMCID").and_then(|v| normalize_pmcid(&v))
+}
+
+/// Extract a validated PMID from an [`zn_db::db::items::ItemDetail`].
+pub fn extract_pmid(detail: &zn_db::db::items::ItemDetail) -> Option<String> {
+    extract_pmid_from_data(&detail.data)
+}
+
+/// Extract a validated PMCID from an [`zn_db::db::items::ItemDetail`].
+pub fn extract_pmcid(detail: &zn_db::db::items::ItemDetail) -> Option<String> {
+    extract_pmcid_from_data(&detail.data)
+}
+
 /// PMID from the field, else from a `PMID: 1234` line of Extra.
 pub fn pmid_of(item: &LocateItem) -> String {
-    let direct = item.pmid.trim();
-    if !direct.is_empty() {
-        return direct.to_owned();
-    }
-    extra_value(&item.extra, "PMID")
-        .map(|v| {
-            v.chars()
-                .take_while(char::is_ascii_digit)
-                .collect::<String>()
-        })
+    normalize_pmid(&item.pmid)
+        .or_else(|| extra_value(&item.extra, "PMID").and_then(|v| normalize_pmid(&v)))
         .unwrap_or_default()
+}
+
+/// PMCID from the field, else from a `PMCID: PMC1234` line of Extra.
+pub fn pmcid_of(item: &LocateItem) -> String {
+    normalize_pmcid(&item.pmcid)
+        .or_else(|| extra_value(&item.extra, "PMCID").and_then(|v| normalize_pmcid(&v)))
+        .unwrap_or_default()
+}
+
+/// PubMed article URL for the item, when it carries a valid PMID.
+pub fn pubmed_url(item: &LocateItem) -> Option<String> {
+    let pmid = pmid_of(item);
+    (!pmid.is_empty()).then(|| format!("https://pubmed.ncbi.nlm.nih.gov/{pmid}/"))
+}
+
+/// PubMed Central article URL for the item, when it carries a valid PMCID.
+pub fn pmc_url(item: &LocateItem) -> Option<String> {
+    let pmcid = pmcid_of(item);
+    (!pmcid.is_empty()).then(|| format!("https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/"))
 }
 
 /// "123-145", "123–145", "123--145" and "123 to 145" split; a single page stays as the start page.
@@ -1136,6 +1246,30 @@ pub fn locate_entries(
             hint: None,
         });
     }
+    if !enabled
+        .iter()
+        .any(|e| e.name.eq_ignore_ascii_case("view on pubmed"))
+        && let Some(url) = pubmed_url(item)
+    {
+        out.push(LocateEntry {
+            label: "View on PubMed".into(),
+            icon: "globe",
+            target: Some(LocateTarget::Url(url)),
+            hint: None,
+        });
+    }
+    if !enabled
+        .iter()
+        .any(|e| e.name.eq_ignore_ascii_case("view on pubmed central"))
+        && let Some(url) = pmc_url(item)
+    {
+        out.push(LocateEntry {
+            label: "View on PubMed Central".into(),
+            icon: "globe",
+            target: Some(LocateTarget::Url(url)),
+            hint: None,
+        });
+    }
     out.push(LocateEntry {
         label: "Show File".into(),
         icon: "folder-open",
@@ -1372,22 +1506,30 @@ mod tests {
         let (entries, separator) = locate_entries(&item, Some("ATT1"), "", &engines);
         let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
         // Google Scholar the engine stands in for the built-in row, so the row is not repeated.
+        // `article()` has a PMID in Extra, so "View on PubMed" appears alongside the built-in rows.
         assert_eq!(
             labels,
             [
                 "View Online",
                 "Library Lookup",
+                "View on PubMed",
                 "Show File",
                 "Google Scholar"
             ]
         );
-        assert_eq!(separator, 3);
+        assert_eq!(separator, 4);
         assert!(
             entries[1].target.is_none(),
             "no resolver: Library Lookup is greyed out"
         );
         assert_eq!(
             entries[2].target,
+            Some(LocateTarget::Url(
+                "https://pubmed.ncbi.nlm.nih.gov/123456/".into()
+            ))
+        );
+        assert_eq!(
+            entries[3].target,
             Some(LocateTarget::ShowFile("ATT1".into()))
         );
 
@@ -1399,12 +1541,13 @@ mod tests {
                 "View Online",
                 "Library Lookup",
                 "Search Google Scholar",
+                "View on PubMed",
                 "Show File"
             ]
         );
         assert_eq!(separator, entries.len());
         assert!(
-            entries[3].target.is_none(),
+            entries[4].target.is_none(),
             "no file: Show File is greyed out"
         );
         assert_eq!(
@@ -1412,6 +1555,96 @@ mod tests {
             Some(LocateTarget::Url(
                 "https://doi.org/10.1056/NEJMoa2400123".into()
             ))
+        );
+    }
+
+    #[test]
+    fn pmid_and_pmcid_extraction_normalization_and_urls() {
+        // Direct uppercase and lowercase fields.
+        let d_upper = json!({ "PMID": "34567890", "PMCID": "PMC7654321" });
+        let map_upper = d_upper.as_object().unwrap();
+        assert_eq!(extract_pmid_from_data(map_upper).as_deref(), Some("34567890"));
+        assert_eq!(
+            extract_pmcid_from_data(map_upper).as_deref(),
+            Some("PMC7654321")
+        );
+
+        let d_lower = json!({ "pmid": "pmid: 12345", "pmcid": "987654" });
+        let map_lower = d_lower.as_object().unwrap();
+        assert_eq!(extract_pmid_from_data(map_lower).as_deref(), Some("12345"));
+        assert_eq!(
+            extract_pmcid_from_data(map_lower).as_deref(),
+            Some("PMC987654")
+        );
+
+        // Multiline Extra field (case-insensitive labels and optional PMC prefix).
+        let detail = zn_db::db::items::ItemDetail {
+            data: json!({
+                "itemType": "journalArticle",
+                "title": "Extra IDs",
+                "extra": "Citation Key: foo2024\npmid: 42424242\npmcid: pmc1122334\nother: value"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+            children: Vec::new(),
+            collections: Vec::new(),
+            tags: Vec::new(),
+            related: None,
+        };
+        assert_eq!(extract_pmid(&detail).as_deref(), Some("42424242"));
+        assert_eq!(extract_pmcid(&detail).as_deref(), Some("PMC1122334"));
+
+        let item = LocateItem::from_data(&detail.data);
+        assert_eq!(
+            pubmed_url(&item).as_deref(),
+            Some("https://pubmed.ncbi.nlm.nih.gov/42424242/")
+        );
+        assert_eq!(
+            pmc_url(&item).as_deref(),
+            Some("https://pmc.ncbi.nlm.nih.gov/articles/PMC1122334/")
+        );
+        let (entries, _) = locate_entries(&item, None, "", &default_engines());
+        let labels: Vec<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+        assert!(labels.contains(&"View on PubMed"));
+        assert!(labels.contains(&"View on PubMed Central"));
+
+        // Invalid / URL-injection values are strictly rejected.
+        for bad_pmid in [
+            "",
+            "   ",
+            "abc",
+            "12345/evil",
+            "12345?x=1",
+            "12345#frag",
+            "12345 67890",
+            "123456789012345678901",
+        ] {
+            assert_eq!(normalize_pmid(bad_pmid), None, "expected reject for {bad_pmid:?}");
+        }
+        for bad_pmcid in [
+            "",
+            "PMC",
+            "PMCabc",
+            "PMC1234/../../evil",
+            "PMC1234?x=1",
+            "PMC1234 567",
+            "PMC123456789012345678901",
+        ] {
+            assert_eq!(normalize_pmcid(bad_pmcid), None, "expected reject for {bad_pmcid:?}");
+        }
+
+        // Invalid direct field falls back to valid Extra entry.
+        let fallback = json!({
+            "PMID": "not-valid/evil",
+            "PMCID": "PMCbad",
+            "extra": "PMID: 999888\nPMCID: PMCID: 777666"
+        });
+        let fb_map = fallback.as_object().unwrap();
+        assert_eq!(extract_pmid_from_data(fb_map).as_deref(), Some("999888"));
+        assert_eq!(
+            extract_pmcid_from_data(fb_map).as_deref(),
+            Some("PMC777666")
         );
     }
 

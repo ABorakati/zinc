@@ -20,7 +20,7 @@ pub struct FieldDef {
     pub kind: FieldKind,
 }
 
-/// The 14 base fields, in Zotero's order.
+/// The base fields offered first by the editor, in Zotero's order.
 pub const BASE_FIELDS: &[(&str, &str)] = &[
     ("title", "Title"),
     ("creator", "Creator"),
@@ -36,6 +36,30 @@ pub const BASE_FIELDS: &[(&str, &str)] = &[
     ("attachmentFileType", "Attachment File Type"),
     ("fulltextContent", "Attachment Content"),
     ("anyField", "All Fields & Tags"),
+    ("annotationType", "Annotation Type"),
+    ("annotationColor", "Annotation Color"),
+    ("annotationAuthor", "Annotation Author"),
+    ("attachmentStorageType", "Attachment Storage Type"),
+    ("attachmentLastRead", "Attachment Last Read"),
+    ("annotationCount", "# of Annotations"),
+    ("attachmentCount", "# of Attachments"),
+    ("noteCount", "# of Notes"),
+    ("tagCount", "# of Tags"),
+];
+
+/// Values of the `annotationType` field.
+pub const ANNOTATION_TYPES: &[(&str, &str)] = &[
+    ("highlight", "Highlight"),
+    ("note", "Note"),
+    ("image", "Image"),
+    ("ink", "Ink"),
+    ("underline", "Underline"),
+];
+
+/// Values of the `attachmentStorageType` field.
+pub const STORAGE_TYPES: &[(&str, &str)] = &[
+    ("stored", "Stored file"),
+    ("linked", "Linked file"),
 ];
 
 /// Values of the `attachmentFileType` field.
@@ -135,6 +159,10 @@ pub fn operator_label(op: &str) -> &'static str {
         "isBefore" | "lessThan" => "is before",
         "isAfter" | "greaterThan" => "is after",
         "isInTheLast" => "is in the last",
+        "isEmpty" => "is empty",
+        "isNotEmpty" => "is not empty",
+        "isGreaterThan" => "is greater than",
+        "isLessThan" => "is less than",
         _ => "contains",
     }
 }
@@ -168,6 +196,9 @@ pub fn blank_condition(field: &str) -> SearchCondition {
 
 /// The hint shown in the value box for a kind of field.
 pub fn value_placeholder(kind: FieldKind, operator: Operator) -> &'static str {
+    if operator.is_valueless() {
+        return "";
+    }
     if operator == Operator::IsInTheLast {
         return "3 months";
     }
@@ -175,12 +206,27 @@ pub fn value_placeholder(kind: FieldKind, operator: Operator) -> &'static str {
         FieldKind::ItemType => "Choose an item type",
         FieldKind::Collection => "Choose a collection",
         FieldKind::FileType => "Choose a file type",
-        FieldKind::Date | FieldKind::Datetime => "YYYY-MM-DD",
+        FieldKind::AnnotationType => "Choose an annotation type",
+        FieldKind::AnnotationColor => "#ffd400",
+        FieldKind::AnnotationAuthor => "Author name",
+        FieldKind::AttachmentStorageType => "stored or linked",
+        FieldKind::Date | FieldKind::Datetime | FieldKind::AttachmentLastRead => "YYYY-MM-DD",
         FieldKind::Year => "2020",
+        FieldKind::Count => "0",
         FieldKind::Note | FieldKind::Fulltext => "words, \"phrases\", prefix*",
         FieldKind::Tag => "tag name",
         _ => "Match value…",
     }
+}
+
+/// Annotation types the `annotationType` field offers.
+pub fn annotation_types() -> &'static [(&'static str, &'static str)] {
+    ANNOTATION_TYPES
+}
+
+/// Attachment storage types the `attachmentStorageType` field offers.
+pub fn storage_types() -> &'static [(&'static str, &'static str)] {
+    STORAGE_TYPES
 }
 
 /// Item types the `itemType` field offers, as (id, label).
@@ -225,10 +271,19 @@ mod tests {
 
     #[test]
     fn base_fields_cover_every_kind_the_editor_had() {
-        assert_eq!(base_fields().len(), 14);
+        assert_eq!(base_fields().len(), 23);
         assert_eq!(field_kind("dateAdded"), FieldKind::Datetime);
         assert_eq!(field_kind("creator"), FieldKind::Creator);
         assert_eq!(field_kind("attachmentFileType"), FieldKind::FileType);
+        assert_eq!(field_kind("annotationType"), FieldKind::AnnotationType);
+        assert_eq!(field_kind("annotationColor"), FieldKind::AnnotationColor);
+        assert_eq!(field_kind("annotationAuthor"), FieldKind::AnnotationAuthor);
+        assert_eq!(field_kind("attachmentStorageType"), FieldKind::AttachmentStorageType);
+        assert_eq!(field_kind("attachmentLastRead"), FieldKind::AttachmentLastRead);
+        assert_eq!(field_kind("annotationCount"), FieldKind::Count);
+        assert_eq!(field_kind("attachmentCount"), FieldKind::Count);
+        assert_eq!(field_kind("noteCount"), FieldKind::Count);
+        assert_eq!(field_kind("tagCount"), FieldKind::Count);
     }
 
     #[test]
@@ -243,11 +298,31 @@ mod tests {
     fn operators_follow_the_field_kind() {
         assert_eq!(
             operators_for("collection"),
-            &[Operator::Is, Operator::IsNot]
+            &[
+                Operator::Is,
+                Operator::IsNot,
+                Operator::IsEmpty,
+                Operator::IsNotEmpty,
+            ]
+        );
+        assert_eq!(
+            operators_for("annotationCount"),
+            &[
+                Operator::Is,
+                Operator::IsNot,
+                Operator::IsGreaterThan,
+                Operator::IsLessThan,
+            ]
         );
         assert!(operators_for("date").contains(&Operator::IsInTheLast));
+        assert!(operators_for("attachmentLastRead").contains(&Operator::IsInTheLast));
+        assert!(operators_for("attachmentLastRead").contains(&Operator::IsEmpty));
         assert!(operators_for("title").contains(&Operator::Contains));
+        assert!(operators_for("title").contains(&Operator::IsEmpty));
+        assert!(operators_for("title").contains(&Operator::IsNotEmpty));
         assert!(!operators_for("title").contains(&Operator::IsBefore));
+        assert_eq!(operator_label("isEmpty"), "is empty");
+        assert_eq!(operator_label("isNotEmpty"), "is not empty");
     }
 
     #[test]

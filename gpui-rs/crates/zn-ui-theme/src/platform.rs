@@ -468,13 +468,36 @@ pub fn is_executable_or_installer_path(path: &Path) -> bool {
     false
 }
 
-/// Open a local file or folder with the operating system's default application.
+#[inline]
+fn path_has_nul_byte(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        path.as_os_str().encode_wide().any(|u| u == 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.as_bytes().contains(&0))
+    }
+}
+
+/// Validate a local file or folder path before passing it to the OS default launcher.
 ///
-/// Refuses to silently launch executables, scripts, or installers; users should open
-/// those manually from their file manager.
-pub fn open_file_with_default_app(path: &Path) -> Result<(), String> {
+/// Rejects empty paths, embedded NUL bytes (which truncate C/Win32 API strings), and
+/// executable, script, or installer paths.
+pub fn validate_open_file_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("Empty path".to_owned());
+    }
+    if path_has_nul_byte(path) {
+        return Err("Path contains invalid NUL byte".to_owned());
     }
     if is_executable_or_installer_path(path) {
         let display_name = path
@@ -485,15 +508,59 @@ pub fn open_file_with_default_app(path: &Path) -> Result<(), String> {
             "For your safety, Zinc won't open \"{display_name}\" automatically because it is a program, script, or installer. Reveal it in your file manager if you want to run it."
         ));
     }
+    Ok(())
+}
+
+/// Open a local file or folder with the operating system's default application.
+///
+/// Refuses to silently launch executables, scripts, or installers; users should open
+/// those manually from their file manager.
+pub fn open_file_with_default_app(path: &Path) -> Result<(), String> {
+    validate_open_file_path(path)?;
 
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Failed to open file: {e}"))
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt as _;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const SW_SHOWNORMAL: i32 = 1;
+        const OPEN_VERB: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+
+        let wide_path: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: `OPEN_VERB` and `wide_path` are valid, NUL-terminated UTF-16 buffers that
+        // outlive `ShellExecuteW`. `validate_open_file_path` already rejected interior NUL code
+        // units. Optional pointers (`hwnd`, `lp_parameters`, `lp_directory`) are passed as null.
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                OPEN_VERB.as_ptr(),
+                wide_path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if result <= 32 {
+            return Err(format!("Failed to open file (ShellExecuteW error {result})"));
+        }
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -868,6 +935,36 @@ mod tests {
     fn file_helpers_reject_empty_paths() {
         assert!(reveal_in_file_manager(Path::new("")).is_err());
         assert!(open_file_with_default_app(Path::new("")).is_err());
+    }
+
+    #[test]
+    fn open_file_path_validation_allows_shell_metachars_and_unicode_and_rejects_nul() {
+        for safe in [
+            r"C:\Papers\A & B | C ^ D %TEMP%\über 論文.pdf",
+            "/tmp/A & B | C ^ D %TEMP%/über 論文.pdf",
+            "notes (1) & draft^2.docx",
+            "report | final.txt",
+        ] {
+            assert_eq!(
+                validate_open_file_path(Path::new(safe)),
+                Ok(()),
+                "expected validate_open_file_path to allow {safe:?}"
+            );
+        }
+
+        for bad in [
+            "",
+            "paper.pdf\0.txt",
+            "paper\0.pdf",
+            "\0",
+            "evil & calc.exe",
+            "run.bat",
+        ] {
+            assert!(
+                validate_open_file_path(Path::new(bad)).is_err(),
+                "expected validate_open_file_path to reject {bad:?}"
+            );
+        }
     }
 
     #[test]

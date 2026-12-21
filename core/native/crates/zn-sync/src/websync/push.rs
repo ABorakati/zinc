@@ -13,7 +13,8 @@ use zn_db::files::storage::{
 };
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
 use crate::websync::client::{
-    RequestInitEx, ZoteroWebClient, failure, is_ok_status, library_version,
+    RequestInitEx, ZoteroWebClient, failure, format_storage_quota_message, is_ok_status,
+    is_storage_quota_body, library_version,
 };
 use crate::websync::convert::annotation_to_remote;
 use crate::websync::library::{LibraryRef, set_web_versions, user_ref, web_versions};
@@ -125,6 +126,8 @@ pub struct PushResult {
     pub conflicted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_quota_exceeded: Option<String>,
 }
 
 pub struct PushContext<'a> {
@@ -1049,6 +1052,13 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                             Some(code) => format!("write failed ({code})"),
                             None => "write failed".to_owned(),
                         });
+                    if (err.and_then(|e| e.code) == Some(413)
+                        || err.and_then(|e| e.code) == Some(507)
+                        || is_storage_quota_body(msg.as_bytes()))
+                        && out.storage_quota_exceeded.is_none()
+                    {
+                        out.storage_quota_exceeded = Some(format_storage_quota_message(Some(&msg)));
+                    }
                     failed_map.insert((p.entity_type, p.key.clone()), msg);
                 }
             }
@@ -1338,5 +1348,53 @@ mod tests {
         assert_eq!(groups.len(), 1, "only the rejected item stays queued: {groups:?}");
         assert_eq!(groups[0].entity_type, EntityType::Item);
         assert_eq!(groups[0].key, "SAMEKEY1");
+    }
+
+    #[test]
+    fn push_surfaces_storage_quota_exceeded_from_failed_entry() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        set_web_versions(&db, 1, Some(1), Some(1)).unwrap();
+        let mut m = Map::new();
+        m.insert("itemType".into(), json!("journalArticle"));
+        m.insert("title".into(), json!("Quota item"));
+        create_item(&db, &m, None, CreateItemOptions::default()).unwrap();
+
+        let client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let http = TestHttp {
+            handler: Box::new(|_| {
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".into(), "2".to_owned());
+                HttpResponse {
+                    status: 200,
+                    headers,
+                    body: serde_json::to_vec(&json!({
+                        "successful": {},
+                        "unchanged": {},
+                        "failed": {"0": {"code": 413, "message": "Storage quota exceeded"}}
+                    }))
+                    .unwrap(),
+                }
+            }),
+        };
+        let ctx = PushContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: "/tmp",
+            own_storage_dir: None,
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+
+        let res = push_once(&ctx).unwrap();
+        assert_eq!(res.failed, 1);
+        let quota = res.storage_quota_exceeded.expect("quota error populated");
+        assert!(quota.contains(crate::websync::client::STORAGE_SETTINGS_URL));
     }
 }

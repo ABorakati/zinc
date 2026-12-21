@@ -256,6 +256,27 @@ fn move_file_to_freedesktop_trash(src: &Path, trash_base: &Path) -> std::io::Res
     Ok("Moved original to Trash".to_owned())
 }
 
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", test)))]
+const WINDOWS_TRASH_PATH_ENV: &str = "ZN_TRASH_PATH";
+
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", test)))]
+const WINDOWS_TRASH_POWERSHELL_SCRIPT: &str = "\
+Add-Type -AssemblyName Microsoft.VisualBasic; \
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(\
+$env:ZN_TRASH_PATH, \
+[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, \
+[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)";
+
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", test)))]
+fn build_windows_trash_command(src: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("powershell");
+    // Pass the path via an environment variable so PowerShell 5.1 never parses
+    // path characters (including Unicode smart quotes U+2018/U+2019) as script syntax.
+    cmd.args(["-NoProfile", "-Command", WINDOWS_TRASH_POWERSHELL_SCRIPT])
+        .env(WINDOWS_TRASH_PATH_ENV, src);
+    cmd
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn move_file_to_os_trash(src: &Path, fallback_root: &Path) -> std::io::Result<String> {
     #[cfg(target_os = "macos")]
@@ -278,18 +299,9 @@ fn move_file_to_os_trash(src: &Path, fallback_root: &Path) -> std::io::Result<St
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let escaped = src.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName Microsoft.VisualBasic; \
-             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile(\
-             '{escaped}', \
-             [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs, \
-             [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)"
-        );
-        let status = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
+        let status = build_windows_trash_command(src)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1250,5 +1262,29 @@ mod tests {
         assert!(info.contains("DeletionDate="));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn windows_trash_command_uses_env_var_without_interpolating_smart_quotes() {
+        let tricky = Path::new("C:\\Users\\Alice\\\u{2018}O\u{2019}Connor's $(calc).pdf");
+        let cmd = build_windows_trash_command(tricky);
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args.len(), 3);
+        assert_eq!(args[0], "-NoProfile");
+        assert_eq!(args[1], "-Command");
+        let script = args[2].to_string_lossy();
+        assert_eq!(script, WINDOWS_TRASH_POWERSHELL_SCRIPT);
+        assert!(script.contains("$env:ZN_TRASH_PATH"));
+        assert!(!script.contains('\u{2018}'));
+        assert!(!script.contains('\u{2019}'));
+        assert!(!script.contains("O'Connor"));
+        assert!(!script.contains("$(calc)"));
+        assert!(!script.contains("Alice"));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == WINDOWS_TRASH_PATH_ENV && v == Some(tricky.as_os_str())),
+            "path must be passed verbatim via {WINDOWS_TRASH_PATH_ENV} env var"
+        );
     }
 }

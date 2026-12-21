@@ -193,6 +193,20 @@ pub fn to_storage(
     }
     Value::Object(data)
 }
+const DEFAULT_ANNOTATION_COLOR: &str = "#ffd400";
+
+/// Validate an annotation color as strict `#RRGGBB` hex, falling back to
+/// [`DEFAULT_ANNOTATION_COLOR`] so untrusted values cannot inject CSS into note HTML.
+#[inline]
+pub fn sanitize_annotation_hex_color(raw: &str) -> &str {
+    let b = raw.as_bytes();
+    if b.len() == 7 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_hexdigit) {
+        raw
+    } else {
+        DEFAULT_ANNOTATION_COLOR
+    }
+}
+
 /// Render Zotero's child-note format for an explicit "Add note from annotations" action.
 pub fn notes_html(annotations: &[ReaderAnnotation]) -> String {
     let mut ordered: Vec<&ReaderAnnotation> = annotations.iter().collect();
@@ -226,7 +240,7 @@ pub fn notes_html(annotations: &[ReaderAnnotation]) -> String {
             };
             parts.push_str(&format!(
                 "<p><span style=\"background-color: {}80\">“{}”</span>{page}{comment}</p>",
-                escape_html(&annotation.color),
+                sanitize_annotation_hex_color(&annotation.color),
                 text,
             ));
         } else if !annotation.comment.is_empty() {
@@ -245,4 +259,60 @@ fn escape_html(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_highlight(color: &str) -> ReaderAnnotation {
+        ReaderAnnotation {
+            id: "A1".into(),
+            annotation_type: "highlight".into(),
+            text: Some("Quoted text".into()),
+            comment: String::new(),
+            color: color.into(),
+            page_index: 0,
+            rects: Vec::new(),
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sanitize_annotation_hex_color_validates_strict_rrggbb() {
+        assert_eq!(sanitize_annotation_hex_color("#ffd400"), "#ffd400");
+        assert_eq!(sanitize_annotation_hex_color("#A1B2c3"), "#A1B2c3");
+        assert_eq!(sanitize_annotation_hex_color("#000000"), "#000000");
+        assert_eq!(sanitize_annotation_hex_color("#FFFFFF"), "#FFFFFF");
+
+        for bad in [
+            "#ffd400; background-image: url(evil)",
+            "red",
+            "#fff",
+            "#ffd40080",
+            "ffd400",
+            "#zzzzzz",
+            "",
+            "#ffd400\" onclick=\"alert(1)",
+        ] {
+            assert_eq!(
+                sanitize_annotation_hex_color(bad),
+                DEFAULT_ANNOTATION_COLOR,
+                "expected invalid color {bad:?} to fall back to default"
+            );
+        }
+    }
+
+    #[test]
+    fn notes_html_sanitizes_annotation_color_against_css_injection() {
+        let valid = notes_html(&[sample_highlight("#A1B2c3")]);
+        assert!(valid.contains("style=\"background-color: #A1B2c380\""));
+
+        let evil = notes_html(&[sample_highlight("#ffd400; background-image: url(evil)")]);
+        assert!(evil.contains("style=\"background-color: #ffd40080\""));
+        assert!(!evil.contains("background-image"));
+        assert!(!evil.contains("evil"));
+    }
 }

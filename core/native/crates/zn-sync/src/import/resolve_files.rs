@@ -296,6 +296,38 @@ pub fn zotero_raw_path_filename(raw_path: Option<&str>) -> Option<String> {
     Some(path_basename(&raw.replace('\\', "/")).to_owned())
 }
 
+#[inline]
+fn is_safe_storage_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[inline]
+fn is_safe_storage_subpath(rel: &str) -> bool {
+    let bytes = rel.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut seg_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\\' | b'\0' | b':' => return false,
+            b'/' => {
+                let seg = &bytes[seg_start..i];
+                if seg.is_empty() || seg == b"." || seg == b".." {
+                    return false;
+                }
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = &bytes[seg_start..];
+    !tail.is_empty() && tail != b"." && tail != b".."
+}
+
 pub fn canonical_path(
     raw_path: Option<&str>,
     key: &str,
@@ -304,7 +336,21 @@ pub fn canonical_path(
 ) -> Option<String> {
     let raw = raw_path.filter(|s| !s.is_empty())?;
     if let Some(rest) = raw.strip_prefix("storage:") {
-        return Some(join_path(storage_dir, &[key, rest]));
+        if !is_safe_storage_key(key) || !is_safe_storage_subpath(rest) {
+            return None;
+        }
+        let joined = join_path(storage_dir, &[key, rest]);
+        if !storage_dir.is_empty() {
+            let norm_storage = storage_dir.trim_end_matches(['/', '\\']);
+            if !joined.starts_with(norm_storage) {
+                return None;
+            }
+            let next = joined.as_bytes().get(norm_storage.len()).copied();
+            if !norm_storage.is_empty() && !matches!(next, Some(b'/' | b'\\')) {
+                return None;
+            }
+        }
+        return Some(joined);
     }
     if let Some(rest) = raw.strip_prefix("attachments:") {
         return base_attach
@@ -987,6 +1033,66 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn canonical_path_rejects_traversal_and_bad_keys() {
+        let storage = "/tmp/zinc/storage";
+
+        // Valid flat and nested relative storage paths stay inside storage/<key>.
+        let ok = canonical_path(Some("storage:paper.pdf"), "ABCD1234", storage, None)
+            .expect("valid storage:paper.pdf must resolve");
+        assert!(ok.replace('\\', "/").ends_with("/tmp/zinc/storage/ABCD1234/paper.pdf"));
+
+        let ok_trailing = canonical_path(Some("storage:paper.pdf"), "key_1-a", "/tmp/zinc/storage/", None)
+            .expect("trailing slash on storage_dir must resolve");
+        assert!(ok_trailing.replace('\\', "/").ends_with("/tmp/zinc/storage/key_1-a/paper.pdf"));
+
+        let ok_nested = canonical_path(Some("storage:sub/index.html"), "ABCD1234", storage, None)
+            .expect("valid nested relative snapshot path must resolve");
+        assert!(ok_nested.replace('\\', "/").ends_with("/tmp/zinc/storage/ABCD1234/sub/index.html"));
+
+        let ok_double_dot_in_name = canonical_path(Some("storage:a..b.pdf"), "ABCD1234", storage, None)
+            .expect("filename containing '..' substring (not a segment) is valid");
+        assert!(ok_double_dot_in_name.replace('\\', "/").ends_with("/tmp/zinc/storage/ABCD1234/a..b.pdf"));
+
+        // Traversal, absolute, UNC, drive-letter, ADS, backslash, and NUL paths must be rejected.
+        for bad_rest in [
+            "../evil.pdf",
+            "..\\evil.pdf",
+            "/etc/passwd",
+            r"C:\Windows\win.ini",
+            "C:/Windows/win.ini",
+            "C:evil.pdf",
+            r"\\server\share\a.pdf",
+            r"foo\..\bar.pdf",
+            "sub/../evil.pdf",
+            "./evil.pdf",
+            "sub/./evil.pdf",
+            ".",
+            "..",
+            "",
+            "sub/",
+            "a//b.pdf",
+            "evil\0.pdf",
+            "paper.pdf:stream",
+        ] {
+            let raw = format!("storage:{bad_rest}");
+            assert_eq!(
+                canonical_path(Some(&raw), "ABCD1234", storage, None),
+                None,
+                "expected canonical_path to reject {raw:?}"
+            );
+        }
+
+        // Unsafe item keys must be rejected.
+        for bad_key in ["../X", "..", ".", "A/B", r"A\B", "A:B", "A\0B", "", "AB CD"] {
+            assert_eq!(
+                canonical_path(Some("storage:paper.pdf"), bad_key, storage, None),
+                None,
+                "expected canonical_path to reject key {bad_key:?}"
+            );
+        }
     }
 
     include!("resolve_files_parity_tests.rs");
