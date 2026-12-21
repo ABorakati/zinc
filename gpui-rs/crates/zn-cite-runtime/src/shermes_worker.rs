@@ -586,16 +586,25 @@ fn transport_failure(health: &WorkerHealth, timed_out: bool, msg: String) -> any
 
 /// Handle one request on the worker thread. Returns `false` if the worker transport died or timed
 /// out and the worker thread should tear down and exit.
+///
+/// Marks `health` dead *before* sending a fatal error reply so callers observing the error always
+/// see `!worker.is_alive()` without racing the worker loop's teardown.
 fn serve(req: Request, transport: &mut Transport, health: &WorkerHealth) -> bool {
     health.begin();
     match req {
         Request::FormatItems { args, reply } => {
             let (out, ok) = handle_format(transport, health, "format_items", &args);
+            if !ok {
+                health.mark_dead();
+            }
             let _ = reply.send(out);
             ok
         }
         Request::FormatDocument { args, reply } => {
             let (out, ok) = handle_format(transport, health, "format_document", &args);
+            if !ok {
+                health.mark_dead();
+            }
             let _ = reply.send(out);
             ok
         }
@@ -605,6 +614,9 @@ fn serve(req: Request, transport: &mut Transport, health: &WorkerHealth) -> bool
             reply,
         } => {
             let (out, ok) = handle_session(transport, health, &op, &args_json);
+            if !ok {
+                health.mark_dead();
+            }
             let _ = reply.send(out);
             ok
         }
@@ -619,6 +631,7 @@ fn serve(req: Request, transport: &mut Transport, health: &WorkerHealth) -> bool
                     true
                 }
                 Ok(_) => {
+                    health.mark_dead();
                     let _ = reply.send(Err(EngineFailure::timed_out(health.timeout())));
                     false
                 }
@@ -627,10 +640,12 @@ fn serve(req: Request, transport: &mut Transport, health: &WorkerHealth) -> bool
                     true
                 }
                 Err(RequestError::Remote(_)) => {
+                    health.mark_dead();
                     let _ = reply.send(Err(EngineFailure::timed_out(health.timeout())));
                     false
                 }
                 Err(RequestError::Transport(msg)) => {
+                    health.mark_dead();
                     let _ = reply.send(Err(transport_failure(health, timed_out, msg)));
                     false
                 }
@@ -664,6 +679,7 @@ fn serve(req: Request, transport: &mut Transport, health: &WorkerHealth) -> bool
                     true
                 }
                 Ok(_) => {
+                    health.mark_dead();
                     let _ = reply.send(Err(EngineFailure::timed_out(health.timeout())));
                     false
                 }
@@ -672,10 +688,12 @@ fn serve(req: Request, transport: &mut Transport, health: &WorkerHealth) -> bool
                     true
                 }
                 Err(RequestError::Remote(_)) => {
+                    health.mark_dead();
                     let _ = reply.send(Err(EngineFailure::timed_out(health.timeout())));
                     false
                 }
                 Err(RequestError::Transport(msg)) => {
+                    health.mark_dead();
                     let _ = reply.send(Err(transport_failure(health, timed_out, msg)));
                     false
                 }
@@ -683,6 +701,7 @@ fn serve(req: Request, transport: &mut Transport, health: &WorkerHealth) -> bool
         }
         Request::Shutdown => {
             let _ = health.end();
+            health.mark_dead();
             false
         }
     }
@@ -1134,6 +1153,12 @@ mod tests {
         assert_eq!(worker.locale_compare("z", "a", None, None).unwrap(), 1);
 
         drop(worker);
+        // The mock child thread runs independently of the host worker thread (mock `wait_fn` is a
+        // no-op), so allow it a brief window to read the queued `shutdown` line from the pipe.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !shutdown_seen.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert!(shutdown_seen.load(Ordering::SeqCst));
     }
 
