@@ -14,7 +14,7 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 - [Adding items](adding-items.md): drag and paste, add from URL, identifiers, the Zinc Web extension and browser connector
 - [The PDF reader](reader.md): GPU-accelerated rendering, high-zoom tiles, dark mode photo preservation, annotations, OCR & page tools, reading view, Read Aloud, cards, print
 - [Read Aloud](read-aloud.md): listen in PDF view and Reading view; cross-platform system, local and cloud voices; mathematics and chemistry
-- [Notes and web tabs](notes-and-web-tabs.md)
+- [Notes and web tabs](notes-and-web-tabs.md): child and standalone notes, full-screen note editor & reader tabs, web snapshots and EPUBs
 - [Find Full Text](find-full-text.md)
 - [Locate engines](locate-engines.md)
 - [Attachment storage](zotmoov-storage.md): ZotMoov-style file management

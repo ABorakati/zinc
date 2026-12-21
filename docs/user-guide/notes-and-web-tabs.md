@@ -32,6 +32,16 @@ Links inside a note work as follows:
 
 **Markdown fallback.** If the rich editor cannot be used (for example when the web view is not available, or the note editor files are missing), the app falls back to a simpler editor. It shows the note formatted, with an **Edit** / **Preview** toggle, and you write in Markdown (`# heading`, `**bold**`, `*italic*`, `- list`, `[text](url)`). It saves as you type and shows "Saving…" then "Saved". Notes that use formatting Markdown cannot hold (tables, images, citations, annotation highlights, superscripts) are edited there as raw HTML.
 
+### Full-screen note tab
+
+Any child or standalone note can also open in its own dedicated **full-screen note tab** for distraction-free writing and reading:
+
+- Click **Open in tab** on a note in the Item Pane, or open a **New Tab** (`+` in the tab bar or `Ctrl+T`) and pick **New Note** or a recent note from your library.
+- Switch between **Edit**, **Read**, and **Source** modes in the tab toolbar, with rich formatting controls and a live word count; edits save automatically back to your library database.
+- Drag the tab left or right in the tab bar to reorder it beside your open PDFs and web tabs, and close it with `Ctrl+W`.
+
+![Full-screen Note Editor tab with Edit, Read, and Source modes](../screenshots/note-editor-tab-light.png)
+
 ### Deleting notes
 
 **Move note to Trash** sends the note to the Trash like any other item; restore it from the **Trash** view (see [Library basics](library.md#trash)).

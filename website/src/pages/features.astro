@@ -13,7 +13,7 @@ interface Shot { src: string; dark?: string; w?: number; h?: number; n: string; 
 const SHOTS: Record<string, Shot> = {
 	library: { src: "library-cards-light.png", dark: "library-cards-dark.png", n: "I", alt: "The library in Cards view: coloured collections, papers grouped by year, and the item pane", caption: "The library in Cards view." },
 	"pdf-reader": { src: "pdf-reader-annotations-light.png", dark: "pdf-reader-annotations-dark.png", h: 881, n: "III", alt: "The PDF reader with highlights and the annotations panel", caption: "The PDF reader with the annotations panel." },
-	"notes-and-web": { src: "reading-view-table.png", n: "IV", alt: "The reading view, showing an article's table as a card", caption: "The reading view, with a table set as a card." },
+	"notes-and-web": { src: "note-editor-tab-light.png", dark: "note-editor-tab-dark.png", n: "IV", alt: "The full-screen Note Editor tab with Edit, Read, and Source modes and rich formatting toolbar", caption: "Full-screen Note Editor & Reader tab." },
 	"around-the-app": { src: "settings-reader-dark.png", n: "V", alt: "Settings, on the reader page, in the dark theme", caption: "Settings, reader page, dark theme." },
 	"browser-connector": { src: "web-library-item-dark.png", w: 1374, h: 744, n: "VIII", alt: "Your library in a browser tab, opened from the Zinc Connector: collections, the item list and an item's details", caption: "Your library in a browser tab, opened from the connector." },
 	"word-add-in": { src: "word-citation-popup.png", w: 1170, h: 839, n: "VII", alt: "Word with the cursor in citation (2): the Zinc popup under it shows the cited article, its formatted reference, and Open in Zinc, DOI, Edit citation and Delete citation", caption: "The citation popup: rest the cursor on a citation." },
@@ -40,9 +40,14 @@ const groups = [
 				items.push("**Standard embedded annotations, ligature search, OCR & page tools.** Written-back highlights, notes, and smooth curved ink strokes render consistently in external PDF viewers (including encrypted PDFs and signature-preserving saves). Search works across ligatures and line-break hyphens; scanned-page OCR and split/merge/extract/crop/rotate/delete page operations are built in (rotate and delete in the reader, all page and OCR operations via MCP).");
 			}
 		}
+		if (id === "notes-and-web") {
+			if (!items.some((b) => /full-screen note/i.test(b))) {
+				items.push("**Full-screen note editor & reader tab.** Open any child or standalone note in its own dedicated tab — from the Item Pane or the `+` New Tab launcher (`Ctrl+T`) — with Edit, Read, and Source modes, rich formatting controls, and automatic saving.");
+			}
+		}
 		if (id === "around-the-app") {
 			if (!items.some((b) => /themed window title bar/i.test(b))) {
-				items.push("**Themed window title bar.** Integrated light/dark window controls on Windows (preserving Windows 11 Snap Layouts and Aero Snap), macOS (traffic lights and double-click zoom), and Linux (Wayland/X11 controls and resize edges), with a **Themed window title bar** toggle under **Settings > General > Window**.");
+				items.push("**Themed window title bar & flexible tabs.** Integrated light/dark window controls on Windows (preserving Windows 11 Snap Layouts and Aero Snap), macOS (traffic lights and double-click zoom), and Linux (Wayland/X11 controls and resize edges), drag-to-reorder tabs, a `+` New Tab launcher (`Ctrl+T`) for jumping straight into PDFs or full-screen notes, floating dropdowns and cascading context submenus, and a **Themed window title bar** toggle under **Settings > General > Window**.");
 			}
 			if (!items.some((b) => /update notification|restart to update/i.test(b))) {
 				items.push("**Actionable update notifications.** Update toasts and the notification bell tray include **Download**, a live progress bar, **Restart to Update**, **Release notes**, and **Ignore for now**.");

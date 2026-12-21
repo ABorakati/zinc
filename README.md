@@ -54,7 +54,7 @@ Start-up is **5.5× faster** to a window (0.33 s warm median, 0.29 to 0.37 s) an
 
 ### Light
 
-- **One native Rust process, zero Bun/Node runtime.** Zinc runs as a single native executable (`zinc-gpui.exe`, 129.2 MB; standalone folder 139 MB, or 156 MB full installed folder with `zinc-host` and the Word add-in; 70 MB portable `.zip` — vs 241 MB for Zotero 10.0.7), bundling `citeproc-rs`, 63 CSL locales, ICU4X Unicode collation, a pure-Rust JavaScript engine (no 44 MB V8 binary by default), neural scanned-PDF OCR, GPU PDF shaders, `hayro 0.10`, and `wasmtime` in one executable where Zotero 10 ran three processes. The library window is drawn directly on the GPU through Zed's GPUI instead of a web view.
+- **One native Rust process, zero Bun/Node runtime.** Zinc runs as a single native executable (`zinc-gpui.exe`, 121.7 MiB in v0.7.0 — down from 129.2 MiB in v0.6.5 after removing Brimstone; 148.1 MiB full installed folder with `zinc-host` and the Word add-in; 67.6 MiB portable `.zip` — vs 241 MB for Zotero 10.0.7), bundling `citeproc-rs`, 63 CSL locales, ICU4X Unicode collation, neural scanned-PDF OCR, GPU PDF shaders, `hayro 0.10`, and `wasmtime` in one executable where Zotero 10 ran three processes (with optional `citeproc-js` running in a standalone Static Hermes sidecar downloaded on demand — no embedded V8 or Brimstone engine). The library window is drawn directly on the GPU through Zed's GPUI instead of a web view.
 - **One-quarter of Zotero's working memory.** Working set is 193 MB (144 MB private RAM) against 783 MB for Zotero with a 12,454-item library open — and 5.5× lower private RAM than Zinc's earlier Bun AOT build (791 MB).
 - **Smaller program folder, larger index database.** The standalone program folder is 139 MB (156 MB full installed with `zinc-host` and the Word add-in) against 241 MB for Zotero. The real library SQLite file is larger (399 MB against 175 MB) because it maintains precomputed FTS5 full-text tables and a different schema layout.
 
@@ -104,9 +104,9 @@ Zinc cannot replace Zotero for everyone yet. In-app Zotero XPI plugins have to b
 
 Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations) in a local SQLite file and runs as a single pure-Rust application on desktop and in the browser.
 
-- **The pure-Rust app** is `gpui-rs/`. It is a Cargo workspace built directly on [Zed's GPUI](https://www.gpui.rs) (`gpui` 1.30), with no Bun or Node runtime required at runtime. The same Rust UI codebase compiles to a native desktop executable (`zn-gpui-app` -> `zinc-gpui`) and to the browser WebAssembly edition (`zn-gpui-web` over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`).
+- **The pure-Rust app** is `gpui-rs/`. It is a Cargo workspace built directly on [Zed's GPUI](https://www.gpui.rs) (`gpui` 1.32), with no Bun or Node runtime required at runtime. The same Rust UI codebase compiles to a native desktop executable (`zn-gpui-app` -> `zinc-gpui`) and to the browser WebAssembly edition (`zn-gpui-web` over `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`).
 - **The shared Rust core** is `core/native/`. Its crates (`zn-db`, `zn-search`, `zn-ops`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`) are linked directly into `zinc-gpui` with zero-copy in-process calls, while `zn-services` serves the local HTTP API, MCP endpoint, Zotero Connector port, and background sync.
-- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.10` rasterizes PDFs with hardware-accelerated GPU rendering (and automatic CPU SIMD fallback), high-zoom tiling, and built-in scanned-PDF OCR (no PDFium DLL); citations and bibliographies come by default from [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs), a pure-Rust rewrite of `citeproc-js` (the CSL engine Zotero itself uses) kept in [ABorakati/citeproc-rs](https://github.com/ABorakati/citeproc-rs), and chosen in Settings > Citations; Zotero's own `citeproc-js` and the pure-Rust `hayagriva` engine are the other two choices. Default desktop builds run `citeproc-rs` natively and use pure-Rust Brimstone / QuickJS-NG when `citeproc-js` is user-supplied (V8 is an optional compile-time feature, saving ~44 MB in release binaries), and in the browser edition it runs on the page's own JavaScript engine. The Zotero web translators run in an embedded QuickJS-NG runtime (`rquickjs`); and an embedded **Wasmtime** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
+- **PDF, citations, translators and plugins** all live in Rust: pure-Rust `hayro 0.10` rasterizes PDFs with hardware-accelerated GPU rendering (`vello 0.12`, with automatic CPU SIMD fallback), high-zoom tiling, and built-in scanned-PDF OCR (no PDFium DLL); citations and bibliographies come by default from [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs), a pure-Rust rewrite of `citeproc-js` (the CSL engine Zotero itself uses) kept in [ABorakati/citeproc-rs](https://github.com/ABorakati/citeproc-rs), and chosen in Settings > Citations; Zotero's own `citeproc-js` and the pure-Rust `hayagriva` engine are the other two choices. When `citeproc-js` is selected on desktop, Zinc downloads and verifies the standalone ahead-of-time compiled Static Hermes sidecar (`zinc-citeproc-worker`, no embedded V8 or Brimstone engine inside Zinc), and in the browser edition it runs on the page's own JavaScript engine. Optional Zotero web translators run inside a sandboxed WebAssembly Lumen guest (`zn-translator-guest`); and an embedded **Wasmtime 51** host (`zn-wasm-runtime`) runs sandboxed `zinc:plugin@0.1.0` WebAssembly components with Install/Uninstall in Settings.
 - **Legacy frontend**: `gpui-ui/` is the earlier Bun/SolidJS/GPUIX desktop frontend, kept in the repository alongside the TypeScript `core/` reference implementation and test suites.
 
 ## Features
@@ -134,7 +134,8 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 
 ### Notes and web
 
-- A rich note editor (child notes and standalone notes), and "add note from annotations".
+- A rich note editor (child notes and standalone notes), a dedicated **full-screen note editor & reader tab** (with Edit, Read, and Source modes), and "add note from annotations".
+- A **`+` New Tab launcher (`Ctrl+T`)** for opening PDFs, creating or opening full-screen notes, and jumping back to recent documents, plus **drag-to-reorder tabs**, floating dropdowns, and cascading popout context submenus.
 - Saved web pages and EPUB books open in tabs.
 
 ### Sync and storage
@@ -189,6 +190,8 @@ Built in, no plugin to install:
 | PDF reader with the annotations panel | The same, dark page tint |
 | ![Reading view showing a table](docs/screenshots/reading-view-table.png) | ![Reader settings](docs/screenshots/settings-reader-dark.png) |
 | Reading view with a table as a card | Settings, Reader section |
+| ![New Tab launcher](docs/screenshots/new-tab-launcher-light.png) | ![Full-screen Note Editor tab](docs/screenshots/note-editor-tab-dark.png) |
+| New Tab launcher (`+` / `Ctrl+T`) for PDFs & notes | Full-screen Note Editor & Reader tab (Edit / Read / Source) |
 | ![Floating Add Citation picker over WordCraft](docs/screenshots/citation-picker-expanded.png) | ![Floating Document Preferences over WordCraft](docs/screenshots/document-preferences-floating.png) |
 | Standalone floating citation picker (LibreOffice / WordCraft) | Floating Document Preferences dialog |
 
@@ -270,6 +273,24 @@ Zinc formats citations and bibliographies by default with **[`ABorakati/citeproc
 | Word end-to-end: Vancouver open & refresh (200 citations) | **4.7 s** | 6.2 s | |
 | Word end-to-end: Vancouver insert one citation at start | **9.0 s** | 12.8 s | Renumbers and rewrites all 200 Word fields |
 
+#### Optional `citeproc-js` sidecar: Static Hermes vs removed embedded JS engines
+
+In `v0.7.0`, Zinc removed **all** embedded JavaScript engines (`v8` and `brimstone_core`, `-4,527` net lines) from `zinc-gpui` and moved optional `citeproc-js` execution to an ahead-of-time compiled **[Static Hermes](https://github.com/ABorakati/zinc-citeproc-worker)** sidecar (`zinc-citeproc-worker`, Lean Hermes VM + Rust ICU4X 2.2.0 collation over NDJSON v1, `2.7–2.8 MB` on-demand download, `0 MB` inside `zinc-gpui`). Measured running Zinc's real `citeproc-js` 2.4.63 bundle + `apa.csl` + `vancouver.csl` + `locales-en-US.xml`:
+
+| `citeproc-js` runtime | Binary / added to `zinc-gpui` | First APA | Warm 3-item APA | 50-item APA bib | 50-cite session open | Peak RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Static Hermes worker `-O3` (`v0.7.0`, Lean + ICU4X, Lin)** | **0 MB in Zinc** (`7.19 MB` / `2.80 MB` gz) | **913 ms** | **24.9 ms** | **477 ms** | **1,839 ms** | **265 MiB** |
+| Static Hermes standalone (`52d6dce7`, Lin) | `9.7 MB` (`3.9 MB` gz) | 798 ms | 23.0 ms | 452 ms | 1,272 ms | 256 MiB |
+| V8 150.4.0 (+ICU4X, removed in `v0.7.0`, Win) | +40.7 MB | 735 ms | 19.7 ms | 368 ms | 1,052 ms | 247 MB |
+| Bun 1.5 `--aot --trim` (Win, evaluated) | 79.4 MB (`33.7 MB` gz) | 550–746 ms | 13–16.5 ms | 286–315 ms | 577–658 ms | 411 MB |
+| Porffor alpha-28 (Lin, evaluated) | 9.9 MiB | 1,299 ms | 25.0 ms | 571 ms | 1,708 ms | 232 MiB |
+| Hermes interpreter (`52d6dce7`, Lin) | — | 4,022 ms | 78.0 ms | 1,325 ms | 2,507 ms | — |
+| Perry v0.5.1665 (Win, evaluated) | 35.9 MB | 5,430 ms | 93.0 ms | 2,231 ms | 7,497 ms | 475 MB |
+| Brimstone `d756f875` (removed in `v0.7.0`, Win) | +8.2 MB | 6,898 ms | 110.4 ms | 4,569 ms | 10,137 ms | 1,040 MB |
+| Lumen v0.1.8 JIT (Win, evaluated) | 10.7 MB | 9,815 ms | 177.4 ms | 4,226 ms | 13,594 ms | 1,415 MB |
+
+On the shipped Lean `-O3` Static Hermes worker (`4.32 ms` cold spawn+ping; `1.99 ms` incremental cluster update with `wantBibliography=false`; `4/4` FNV byte-identical parity, `8/8` golden, `2/2` collation golden, and `5/5` `localeCompare` via ICU4X 2.2.0), optional `citeproc-js` runs **4.4–9.6× faster** than the removed Brimstone engine at **3.9× lower peak RAM** (`265 MiB` vs `1,040 MB`) and stays within **1.24–1.30× of V8** on formatting while adding **0 MB** to `zinc-gpui` (and default citations stay on built-in `citeproc-rs`, which is still ~8× faster than `citeproc-js`). Windows x64 `v0.1.0` worker binary is `7.52 MB` (`2.73 MB` zip).
+
 Full benchmarks, API examples, and parity documentation live in **[ABorakati/citeproc-rs](https://github.com/ABorakati/citeproc-rs)**.
 
 ## Feature comparison with Zotero 10
@@ -325,7 +346,7 @@ Updating is the same: run a newer installer over the top, or let the app's signe
 
 ### Linux
 
-Download `Zinc-linux-x64.AppImage` (or `Zinc-0.6.5-linux-x64.tar.gz`), make it executable (`chmod +x`) and run it. It runs natively on Wayland and X11. Snapshots, EPUBs and web views use WebKitGTK when installed; without it those open in their default app. To update, replace the file with a newer one.
+Download `Zinc-linux-x64.AppImage` (or `Zinc-0.7.0-linux-x64.tar.gz`), make it executable (`chmod +x`) and run it. It runs natively on Wayland and X11. Snapshots, EPUBs and web views use WebKitGTK when installed; without it those open in their default app. To update, replace the file with a newer one.
 
 ### macOS
 
@@ -339,7 +360,7 @@ An agent with a shell, such as Claude Code, can install Zinc on any of the three
 
 ### The browser edition
 
-Each release also ships the pure-Rust browser edition compiled from the exact same GPUI codebase (`gpui-rs/crates/zn-gpui-web` using `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`): a `61.3 MB` raw / `19.9 MB` gzip WebAssembly bundle (`Zinc-Web-Chrome-0.6.5.zip` / `Zinc-Web-Firefox-0.6.5.xpi`) containing its fonts (4 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew), 266 Lucide icons, `hayro 0.10`, `hayagriva`, SQLite WASM and the full desktop UI, plus a `citeproc-web.js` file (about 1 MB, `citeproc-js` with the shared formatting glue) that the page loads before the app starts. Like the desktop edition, the browser edition formats citations with `citeproc-rs` by default (the engine is built into the bundle); `citeproc-js` runs from `citeproc-web.js` when chosen in Settings, and `hayagriva` is the fallback if that file is missing or fails. It runs in a recent Chrome, Edge, Firefox or Safari on Linux, macOS or Windows. Unzip it, serve the folder over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080`; browsers do not run WebAssembly from a file opened on disk. On its own, as a plain web page, it runs a read-only demo library. To use your own library in a browser, use the Zinc Connector (see [The browser connector](#the-browser-connector)). Build it with `gpui-rs/scripts/build-wasm-app.ps1 -Release` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --release` (Linux/macOS).
+Each release also ships the pure-Rust browser edition compiled from the exact same GPUI codebase (`gpui-rs/crates/zn-gpui-web` using `gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`): a `61.3 MB` raw / `19.9 MB` gzip WebAssembly bundle (`Zinc-Web-Chrome-0.7.0.zip` / `Zinc-Web-Firefox-0.7.0.xpi`) containing its fonts (4 variable fonts, static Bold and Italic faces, and Noto Sans Arabic and Hebrew), 266 Lucide icons, `hayro 0.10`, `hayagriva`, SQLite WASM and the full desktop UI, plus a `citeproc-web.js` file (about 1 MB, `citeproc-js` with the shared formatting glue) that the page loads before the app starts. Like the desktop edition, the browser edition formats citations with `citeproc-rs` by default (the engine is built into the bundle); `citeproc-js` runs from `citeproc-web.js` when chosen in Settings, and `hayagriva` is the fallback if that file is missing or fails. It runs in a recent Chrome, Edge, Firefox or Safari on Linux, macOS or Windows. Unzip it, serve the folder over HTTP (for example `python3 -m http.server 8080`) and open `http://localhost:8080`; browsers do not run WebAssembly from a file opened on disk. On its own, as a plain web page, it runs a read-only demo library. To use your own library in a browser, use the Zinc Connector (see [The browser connector](#the-browser-connector)). Build it with `gpui-rs/scripts/build-wasm-app.ps1 -Release` (Windows) or `gpui-rs/scripts/build-wasm-app.sh --release` (Linux/macOS).
 
 ## First run
 
@@ -461,7 +482,7 @@ Zinc stands on other people's work.
 - **[Zed](https://zed.dev) GPUI** (`gpui-unofficial`, `gpui_web`, `gpui_wgpu`): the pure-Rust GPU UI framework powering both the desktop app and the WebAssembly browser edition.
 - **[hayro](https://github.com/LaurenzV/hayro)**: pure-Rust PDF parsing, text extraction and 2× HiDPI page rendering.
 - **[citeproc-rs](https://github.com/cormacrelf/citeproc-rs)** (Zinc uses its own fork, [ABorakati/citeproc-rs](https://github.com/ABorakati/citeproc-rs)): the pure-Rust CSL citation engine that formats citations by default.
-- **[citeproc-js](https://github.com/Juris-M/citeproc-js)** (on V8, or on QuickJS-NG through **[rquickjs](https://github.com/DelSkayn/rquickjs)**) and **[hayagriva](https://github.com/typst/hayagriva)**: Zotero's own CSL formatter and a pure-Rust formatter, both selectable in Settings. rquickjs also runs the Zotero translators.
+- **[citeproc-js](https://github.com/Juris-M/citeproc-js)** (via the optional standalone **[Static Hermes](https://github.com/facebook/hermes)** `zinc-citeproc-worker` sidecar) and **[hayagriva](https://github.com/typst/hayagriva)**: Zotero's own CSL formatter and a pure-Rust formatter, both selectable in Settings. Optional Zotero translators run inside a sandboxed **[Lumen](https://github.com/lucid-softworks/lumen)** WebAssembly guest.
 - **[Wasmtime](https://wasmtime.dev)**: WebAssembly component runtime powering sandboxed `zinc:plugin@0.1.0` plugins.
 - **[wry](https://github.com/tauri-apps/wry)** and **[rusqlite](https://github.com/rusqlite/rusqlite)**: native OS web views and embedded SQLite with FTS5.
 - **[Better BibTeX](https://retorque.re/zotero-better-bibtex/)** and **[ZotMoov](https://github.com/wileyyugioh/zotmoov)**: the concepts behind citation keys, auto-export and file moving.

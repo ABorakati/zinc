@@ -11,10 +11,10 @@ This page is the map. Details are in [Building](building.md), [Testing](testing.
 ```mermaid
 flowchart LR
   subgraph proc["zinc-gpui : one native Rust process (zero Bun/Node)"]
-    subgraph ui["gpui-rs UI crates (Zed GPUI 1.30)"]
+    subgraph ui["gpui-rs UI crates (Zed GPUI 1.32)"]
       app["zn-gpui-app + zn-ui-chrome + zn-ui-theme"]
       views["zn-ui-list + zn-ui-itempane + zn-ui-settings"]
-      reader["zn-ui-reader : hayro 0.8 PDF + 0.46 ms Reading View"]
+      reader["zn-ui-reader : hayro 0.10 + vello 0.12 PDF & Reading View"]
       state["zn-ui-state : reactive AppState"]
     end
     subgraph core["core/native shared Rust crates (zero-copy in-process)"]
@@ -24,8 +24,8 @@ flowchart LR
     end
     subgraph rt["gpui-rs runtime & service crates"]
       svc["zn-services : HTTP/MCP, Zotero port, sync, Full Text, updater"]
-      cite["zn-cite-runtime : citeproc-rs (default) + citeproc-js (V8 / QuickJS) + Hayagriva"]
-      wasm["zn-wasm-runtime : Wasmtime 50 plugins + QuickJS translators"]
+      cite["zn-cite-runtime : citeproc-rs (default) + Hayagriva + Static Hermes sidecar"]
+      wasm["zn-wasm-runtime : Wasmtime 51 plugins + Lumen WASM translators"]
     end
     app --- state
     views --- state
@@ -98,12 +98,12 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 | `zn-ui-chrome` | Toolbar, collection sidebar, tabs, modals (including the Plugin Manager), command palette, and toast notifications |
 | `zn-ui-list` | Virtualised Cards view and sortable Classic table, multi-level sorting, grouping, inline child rows, drag-and-drop |
 | `zn-ui-itempane` | Right-hand metadata inspector, tags, collections, attachments, child notes, and plugin item-pane sections |
-| `zn-ui-reader` | Native PDF reader (`hayro 0.8`), annotation overlays, hover reference/figure cards, document intelligence, and pure-Rust continuous Reading View (`0.46 ms` reflow) |
+| `zn-ui-reader` | Native PDF reader (`hayro 0.10` + GPU `vello 0.12` with CPU SIMD fallback), high-zoom tiling, scanned-PDF OCR, annotation overlays, hover reference/figure cards, document intelligence, and pure-Rust continuous Reading View |
 | `zn-ui-webview` | Lazy cross-platform embedded native web views via `wry` (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) for HTML snapshots, EPUBs, and institutional sign-in |
 | `zn-ui-settings` | Settings window covering Appearance, Library, Sync, Better BibTeX, ZotMoov, Reader, Citations, Integrations, and Plugins (Install/Uninstall UI) |
 | `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero 10 HTTP port (23119: Connector, BBT, Local Web API v3), Word Processor TCP server (23116: LibreOffice & WordCraft), daemon handoff & OS login autostart, zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
-| `zn-cite-runtime` | Three CSL formatting engines behind `CiteRuntimeEngine`, chosen in Settings > Cite (the saved preference defaults to `CiteprocRs` in `zn-ui-state`): **citeproc-rs** (default; a Rust rewrite of citeproc-js, the `citeproc` git dependency in `gpui-rs/Cargo.toml`, also built for `wasm32`), **citeproc-js** (Zotero's own engine) on a warm V8 worker when built with the `v8` feature or on QuickJS-NG (`rquickjs`) otherwise or as the fallback, and pure-Rust **Hayagriva** (`zn-cite`, "Quick preview"). On `wasm32` citeproc-js runs on the page's JavaScript engine through wasm-bindgen (`web_citeproc.rs`, loaded from `citeproc-web.js`). Hayagriva also takes over per call when citeproc-js is missing or fails. Shipped JS is precompiled to keyed QuickJS bytecode at packaging (`zinc-gpui --precompile-js`). See [Citation engines](#citation-engines) |
-| `zn-wasm-runtime` | Embedded **Wasmtime 50** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus QuickJS-NG runner for Zotero web translators |
+| `zn-cite-runtime` | Three CSL formatting engines behind `CiteRuntimeEngine`, chosen in Settings > Cite (the saved preference defaults to `CiteprocRs` in `zn-ui-state`): **citeproc-rs** (default; a Rust rewrite of citeproc-js, the `citeproc` git dependency in `gpui-rs/Cargo.toml`, also built for `wasm32`), optional **citeproc-js** (Zotero's own engine) executed out-of-process by the standalone ahead-of-time compiled **Static Hermes** sidecar (`zinc-citeproc-worker`, NDJSON v1 over stdin/stdout, downloaded & SHA-256 verified on demand — zero V8 or Brimstone JS engine embedded in Zinc), and pure-Rust **Hayagriva** (`zn-cite`, "Quick preview"). On `wasm32` citeproc-js runs on the page's JavaScript engine through wasm-bindgen (`web_citeproc.rs`, loaded from `citeproc-web.js`). Hayagriva also takes over per call when citeproc-js is missing or fails. See [Citation engines](#citation-engines) |
+| `zn-wasm-runtime` | Embedded **Wasmtime 51** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus sandboxed **Lumen** WebAssembly guest (`zn-translator-guest`) for optional Zotero web translators |
 | `zn-ui-tests` | Headless GPUI end-to-end and integration tests |
 | `zn-bench` | Automated Rust benchmark harness measuring DB/FTS5 search, citations, PDF rendering, Reading View reflow, startup, and RAM; its `zinc-cite-bench` binary compares the citation engines and `zinc-cite-api` serves the document API for the real-Word tests (see [Building](building.md#running-benchmarks-zn-bench)) |
 
@@ -112,7 +112,7 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 `zn-cite-runtime` formats citations and reference lists with one of three engines. Settings > Cite picks the engine and the choice is saved with the other preferences. citeproc-rs is the default.
 
 - **citeproc-rs** comes from the `citeproc` and `citeproc-locales` crates, a git dependency on a fork (`ABorakati/citeproc-rs`, branch `main`) in `gpui-rs/Cargo.toml`. `zn-cite-runtime` uses it two ways. One-shot formatting goes through `CiteRuntime::format_items_citeproc_rs_for`. Documents keep one persistent session per document (`citeproc::ZincDocSession`, `cite_session.rs`), the same session model as citeproc-js. If a citeproc-rs session fails, the runtime falls back to a session that re-formats the whole document.
-- **citeproc-js** is the engine Zotero uses. Documents round-trip with Zotero without citations changing. It is slower and uses more memory.
+- **citeproc-js** is the engine Zotero uses. On desktop it runs in an optional standalone ahead-of-time compiled **Lean Static Hermes** sidecar (`ABorakati/zinc-citeproc-worker`, `shermes_worker.rs`, NDJSON v1 over `stdin`/`stdout` with Rust ICU4X 2.2.0 collation, watchdog kill on timeout, and 320 MiB session heap eviction), eliminating both embedded V8 (40.7 MB) and Brimstone (8.2 MB) from Zinc itself while running **4.4–9.6× faster** than Brimstone at **3.9× lower peak RSS** (`4.32 ms` cold spawn+ping; `913 ms` vs `6,898 ms` first APA; `24.9 ms` vs `110.4 ms` warm APA3; `477 ms` vs `4,569 ms` 50-item bibliography; `1.99 ms` incremental cluster update; `265 MiB` vs `1,040 MB` peak RSS; `2.7–2.8 MB` on-demand archive). Documents round-trip with Zotero without citations changing.
 - **Hayagriva** (`zn-cite`) reads the same style files but is a separate implementation, so details can differ from Zotero. It does not return per-entry bibliography data, so the Word sidebar would show the bibliography as one block.
 
 Everything that formats a document follows the engine chosen in Settings: the Word add-ins (COM and Office.js, through `POST /api/cite/document*` in `zn-services`) and the browser connector. Both local servers (ports 23120 and 23119) share the one `CiteRuntime` the app hands over (test `both_servers_share_the_apps_citation_engine` in `zn-services`). If Hayagriva is chosen, documents use citeproc-rs instead (`CiteRuntime::set_document_engine`). A request that names an engine (`engine`: `citeproc-rs`, `citeproc-js` or `hayagriva`) overrides that. The sidebar's `citeEngine` setting and the tests use this.
@@ -155,7 +155,7 @@ The PDF reader (`zn-ui-reader`) uses pure-Rust **`hayro` 0.8** for both page ras
 
 ## Sandboxed WebAssembly plugins
 
-`zn-wasm-runtime` embeds **Wasmtime 50** (with Cranelift and the WebAssembly Component Model) directly inside `zinc-gpui` — no separate sidecar process is needed.
+`zn-wasm-runtime` embeds **Wasmtime 51** (with Cranelift and the WebAssembly Component Model) directly inside `zinc-gpui` — no separate sidecar process is needed.
 
 - Plugins target the `zinc:plugin@0.1.0` WIT world and can be installed directly from `.znplugin`, `.zplugin`, or `.zip` archives, a `manifest.json` file, or an unpacked folder via Settings > Plugins or the Plugin Manager modal.
 - Compiled components are cached locally for fast startup, capability grants are enforced on every host call, and two-step **Uninstall** cleanly stops the component and removes its installed files, preferences, grants, and data directory without touching the library.

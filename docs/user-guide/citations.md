@@ -26,14 +26,14 @@ Zinc has three formatters that turn a style and your items into citations and re
 | Card | Formatter | Badge | What it is |
 | --- | --- | --- | --- |
 | **Recommended** | citeproc-rs | Default | A rewrite in Rust of citeproc-js, built into Zinc. Fast, and gives the same result as Zotero for almost every style. It works the same on desktop and in the browser. |
-| **Zotero's formatter** | citeproc-js (optional) | Optional · Download | The formatter Zotero itself uses, supported as an optional unbundled script (CPAL-1.0 / AGPL-3.0; not bundled in Zinc's Apache-2.0 release). Click **Download citeproc-js** in **Settings > Cite > Formatting mode** on Windows, macOS, or Linux to install and activate it automatically with no restart (or place `citeproc_commonjs.js` in `<data_dir>/vendor/` or set `ZN_CITEPROC_JS`). |
+| **Zotero's formatter** | citeproc-js (optional) | Optional · Download | The formatter Zotero itself uses, supported as an optional standalone ahead-of-time compiled Static Hermes worker (CPAL-1.0 / AGPL-3.0; not bundled in Zinc's Apache-2.0 release). Click **Download citeproc-js** in **Settings > Cite > Formatting mode** on Windows, macOS, or Linux to download, SHA-256 verify, and activate it automatically with no restart (or place `zinc-citeproc-worker[.exe]` in `<data_dir>/vendor/` or set `ZN_CITEPROC_WORKER`). |
 | **Quick preview** | Hayagriva | Basic | A separate formatter, written for the Typst typesetting system. It is the fastest, but it handles fewer style details. It suits very large libraries. |
 
 Click **How do these differ?** under the cards for the longer description.
 
 **How close to Zotero is each one?**
 
-- **Zotero's formatter (citeproc-js)** is Zotero's own code, so a document goes back and forth with Zotero without its citations changing.
+- **Zotero's formatter (citeproc-js)** is Zotero's own code, compiled ahead of time into a lightweight standalone Lean Static Hermes sidecar (`zinc-citeproc-worker`, `2.7–2.8 MB` on-demand download with zero embedded JavaScript runtime in Zinc, running **4.4–9.6× faster** than the previous embedded Brimstone engine at **3.9× lower peak memory** and within `1.24–1.30×` of V8), so a document goes back and forth with Zotero without its citations changing.
 - **Recommended (citeproc-rs)** matched Zotero's own formatter on all 84 citations and reference-list entries we checked in real Word, in six common styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature). Across all 2,867 official styles, 97.8% of 5,728 test citations and reference lists came out exactly as Zotero's formatter makes them. The rest are known mistakes in Zotero's formatter that Recommended does not copy. For exactly what Zotero prints, mistakes included, switch to Zotero's formatter.
 - **Quick preview (Hayagriva)** was written independently, so details can differ from Zotero: the letters that tell apart works by the same author in the same year (2020a, 2020b), name parts such as "van" or "de", when "et al." starts, capitals in titles, and punctuation next to quotation marks.
 

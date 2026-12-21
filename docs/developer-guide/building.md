@@ -21,7 +21,7 @@ This page covers building, testing, benchmarking and packaging the pure-Rust **Z
 
 ## Building and testing the pure-Rust workspace
 
-Run the full pure-Rust workspace tests (including the headless GPUI UI tests, Wasmtime plugin install/uninstall tests, `hayro` PDF tests, and the citation engine tests for citeproc-rs, citeproc-js on QuickJS, and Hayagriva). The UI tests are one test program, so `cargo test` links the app once; [Testing](testing.md) shows how to run a single file's tests:
+Run the full pure-Rust workspace tests (including the headless GPUI UI tests, Wasmtime plugin install/uninstall tests, `hayro` PDF tests, and the citation engine tests for `citeproc-rs`, the Static Hermes `citeproc-js` sidecar, and Hayagriva). The UI tests are one test program, so `cargo test` links the app once; [Testing](testing.md) shows how to run a single file's tests:
 
 ```bash
 cd gpui-rs && cargo test
@@ -90,7 +90,7 @@ In PowerShell, quote `'--'` when forwarding flags to the binary or test runner (
 **Known limits:**
 
 - Requires the `nightly` toolchain (`rustc-codegen-cranelift-preview` component); never add `codegen-backend` to any `Cargo.toml` (stable Cargo rejects it).
-- On `x86_64-pc-windows-msvc`, Cranelift does not emit SEH unwind tables: panics crossing Cranelift frames abort the process (`0xE06D7363` / `0xC0000409`) instead of unwinding, so `std::panic::catch_unwind`, failing tests, and `#[should_panic]` tests abort instead of recovering. For that reason, `zn-cite-runtime` (whose QuickJS/V8 worker crash recovery and tests rely on `catch_unwind`) is pinned to LLVM in `.cargo/cranelift.toml`.
+- On `x86_64-pc-windows-msvc`, Cranelift does not emit SEH unwind tables: panics crossing Cranelift frames abort the process (`0xE06D7363` / `0xC0000409`) instead of unwinding, so `std::panic::catch_unwind`, failing tests, and `#[should_panic]` tests abort instead of recovering. For that reason, `zn-cite-runtime` (whose worker crash recovery and tests rely on `catch_unwind`) is pinned to LLVM in `.cargo/cranelift.toml`.
 - Debug info (`debug = 0` in `[profile.dev]`) and SIMD/inline-asm support are narrower than LLVM; any crate that hits a Cranelift limitation can be pinned back to LLVM in `.cargo/cranelift.toml`.
 
 ## Running from source
@@ -136,16 +136,16 @@ Use `--synthetic 5000` to benchmark against a generated synthetic library when y
 Two more binaries in the same crate (release builds only; debug timings mean nothing):
 
 - **`zinc-cite-bench`** compares the citation engines (citeproc-js and citeproc-rs by default, Hayagriva with `--engines js,rs,hayagriva`) per style: cold start, opening a document of 1, 100 and 1,000 citations, bibliographies of 100 and 1,000 items, and a Word-style refresh of `--doc-clusters` citations (default 200). `--quick` runs fewer iterations and `--json <path>` saves the results.
-- **`zinc-cite-api`** serves Zinc's HTTP API, including the document API the Word add-ins format through, on an empty in-memory library. The real-Word tests in `word/sidebar` use it (see [Testing](testing.md#word-with-real-word)). Build it with `--features zn-cite-runtime/v8` so citeproc-js runs on V8 as in the app.
+- **`zinc-cite-api`** serves Zinc's HTTP API, including the document API the Word add-ins format through, on an empty in-memory library. The real-Word tests in `word/sidebar` use it (see [Testing](testing.md#word-with-real-word)). When testing optional `citeproc-js`, point `ZN_CITEPROC_WORKER` at `zinc-citeproc-worker[.exe]` (or run `bash gpui-rs/scripts/fetch-citeproc-worker.sh`).
 
 ```bash
 cargo run --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-cite-bench -- --quick
-cargo run --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features zn-cite-runtime/v8 --bin zinc-cite-api -- --port 0
+cargo run --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-cite-api -- --port 0
 ```
 
 ## Packaging standalone desktop releases
 
-All packaging scripts stage a 100% self-contained, Bun-free and Node-free bundle under `gpui-rs/dist/zinc/` (containing the `zinc-gpui` binary plus `vendor/` assets: 8 variable TTF fonts, 233 Lucide SVG icons, `citeproc_commonjs.js`, CSL styles, and Zotero translators) and write release artifacts plus `.sha256` and `.version` files into `gpui-rs/dist/release/`.
+All packaging scripts stage a 100% self-contained, Bun-free and Node-free bundle under `gpui-rs/dist/zinc/` (containing the `zinc-gpui` binary plus `vendor/` assets: bundled variable fonts and 266 Lucide SVG icons; `citeproc-rs`, 63 CSL locales, and native HTML metadata extraction are compiled in, while optional `zinc-citeproc-worker` and Zotero translators are downloaded on demand in Settings) and write release artifacts plus `.sha256` and `.version` files into `gpui-rs/dist/release/`.
 
 ### Windows
 

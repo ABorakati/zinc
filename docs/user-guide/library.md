@@ -96,9 +96,19 @@ Press `Ctrl+F` to search the library. For multi-condition searches use [Advanced
 
 A small accent dot marks items you have not opened. Turn it off with **Settings > General > Show unread dots**. Use **Mark as Read** or **Mark as Unread** in the item menu. This state is stored only on this computer (in `read-state.json` in the settings folder, see [Folders](first-run.md#folders)) and is not synced.
 
+### Tabs and the New Tab launcher
+
+The top tab bar keeps **Library** pinned on the left and opens PDFs, full-screen notes, web views, and Settings as tabs beside it:
+
+- Click **`+`** (or press `Ctrl+T`) to open a **New Tab** launcher with quick actions to open a PDF in the reader, create or open a full-screen note, or jump straight back into recent papers and notes.
+- **Drag any closable tab** left or right along the tab bar to reorder it while keeping **Library** pinned first.
+- Close the current tab with `Ctrl+W`, or jump between tabs with `Ctrl+Tab`, `Ctrl+Shift+Tab`, and `Ctrl+1`–`Ctrl+9`.
+
+![The New Tab launcher showing quick actions for PDF Reader, Note Editor, and recent documents and notes](../screenshots/new-tab-launcher-light.png)
+
 ### The item menu
 
-Right-click an item (or a selection) for the menu:
+Right-click an item (or a selection) for the menu — nested entries such as **Add to collection** and **Locate** open as cascading popout submenus:
 
 - **Open**, and **Locate** (see [Locate engines](locate-engines.md));
 - **Find Full Text** and **Find Full Text (open access only)** (see [Find Full Text](find-full-text.md));
@@ -129,6 +139,7 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 | `Ctrl+Shift+T` | Show or hide the tag selector |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+PageDown` / `Ctrl+PageUp` | Next / previous tab |
 | `Ctrl+1` to `Ctrl+8`, `Ctrl+9` | That tab; the last tab |
+| `Ctrl+T` | Open a New Tab launcher |
 | `Ctrl+W` | Close the current tab |
 | `Ctrl+,` | Settings |
 | `Ctrl+/` | Keyboard Shortcuts |

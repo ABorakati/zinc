@@ -6,6 +6,22 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-21
+
+### Added
+- **New Tab Page (`+` / `Ctrl+T`) & Drag-to-Reorder Tabs:** added a `+` button in the top tab bar (and `Ctrl+T` shortcut) that opens a clean New Tab launcher with quick actions for opening a PDF in the reader, creating or opening a full-screen note, or jumping straight back into recent papers and notes. All closable tabs (PDFs, notes, web views, settings, and new tabs) can now be reordered by dragging while keeping the Library tab pinned first.
+- **Full-Screen Note Editor & Reader Tab:** open any child or standalone note in its own full-screen tab (from the New Tab page or the Item Pane) with Edit, Read, and Source modes, rich formatting controls, word count, and automatic saving.
+- **Floating Dropdowns & Cascading Context Submenus:** toolbar and inline dropdowns now float cleanly above surrounding panels without clipping, and nested context-menu submenus (such as **Add to collection** and **Locate**) open as cascading popout submenus.
+
+### Changed
+- **Standalone Static Hermes `citeproc-js` Sidecar (No Embedded V8 or Brimstone):** replaced the embedded V8 (40.7 MB) and Brimstone (8.2 MB) JavaScript engines with a lightweight, ahead-of-time compiled Lean Static Hermes sidecar (`zinc-citeproc-worker`, `2.73 MB` Windows zip / `2.80 MB` Linux `.tar.gz`, SHA-256 verified on-demand download in **Settings > Cite > Formatting mode** with zero restart, `0 MB` embedded in Zinc), cutting 4,527 net lines while running optional `citeproc-js` **4.4–9.6× faster** than Brimstone at **3.9× lower peak RAM** (`913 ms` vs `6,898 ms` first APA; `24.9 ms` vs `110.4 ms` warm 3-item APA; `477 ms` vs `4,569 ms` 50-item bibliography; `1.99 ms` incremental cluster update; `265 MiB` vs `1,040 MB` peak RSS; within `1.24–1.30×` of V8) with full ICU4X 2.2.0 collation parity, timeout recovery, and automatic fallback to built-in `citeproc-rs`.
+- **Faster Filtered Library Searches & Web Translators:** enabled the SQLite sort index on filtered item queries outside Trash (~2.2× faster `All Fields` searches on large libraries) and upgraded the sandboxed WebAssembly translator runtime to Lumen `v0.1.8` with static snapshot loading (~1.5× faster BibTeX/RIS translator runs).
+- **Platform & Runtime Upgrades:** upgraded GPUI to `1.32.0`, Vello to `0.12.1`, Wasmtime to `51`, SQLite (`rusqlite`) to `0.44`, `html5ever` to `0.40`, and Bun tooling to `1.5.0`, and added formal Verus verification for the live document citation session state machine.
+
+### Fixed
+- **Reliable Tab Hover Highlights on Windows:** fixed tab hover states dropping when moving the pointer from the themed window title bar onto tab buttons on Windows (`WM_NCMOUSELEAVE` / `WM_MOUSELEAVE` handling and stable tab state IDs).
+- **Linux PDF Reader Teardown Crash:** resolved a segmentation fault during PDF reader tab teardown on Linux.
+
 ## [0.6.5] - 2026-12-19
 
 ### Added
@@ -837,7 +853,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.6.5...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/ABorakati/zinc/compare/v0.6.5...v0.7.0
 [0.6.5]: https://github.com/ABorakati/zinc/compare/v0.6.0...v0.6.5
 [0.6.0]: https://github.com/ABorakati/zinc/compare/v0.5.5...v0.6.0
 [0.5.5]: https://github.com/ABorakati/zinc/compare/v0.5.4...v0.5.5

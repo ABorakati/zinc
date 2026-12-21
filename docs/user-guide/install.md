@@ -161,7 +161,7 @@ All desktop packages, `Zinc-Extension-<version>.zip`, and `Zinc-Web-v<version>.z
 
 ```bash
 gh attestation verify Zinc-linux-x64.AppImage -R ABorakati/zinc
-gh attestation verify Zinc-Web-Chrome-0.6.5.zip -R ABorakati/zinc
+gh attestation verify Zinc-Web-Chrome-0.7.0.zip -R ABorakati/zinc
 ```
 
 ## Notes
