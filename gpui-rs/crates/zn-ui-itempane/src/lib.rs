@@ -23,7 +23,10 @@ pub use previews::{
 pub use sections::{CitekeyRowWidths, citekey_row_widths, meta_value_width};
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -34,8 +37,8 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
 use zn_ui_state::{
-    AppState, ItemPaneHeaderMode, ItemSection, MenuAction, PopupMenuItem, SectionDestination,
-    ToastKind,
+    AppState, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction, PopupMenuItem,
+    SectionDestination, ToastKind,
 };
 use zn_ui_theme::{
     ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, ZnTextInput,
@@ -194,6 +197,7 @@ pub struct ItemPaneView {
     /// Per-pane cache of parsed note title/backlinks (`note_key -> (cache_stamp, preview)`).
     pub(crate) note_preview_cache: RefCell<HashMap<String, (String, sections::CachedNotePreview)>>,
     last_item_key: Option<String>,
+    last_observe_snapshot: ItemPaneObserveSnapshot,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -289,9 +293,22 @@ impl ItemPaneView {
             hot_call(|| this.on_bulk_tag_input_event(input.clone(), event, cx))
         });
 
-        let (initial_key, init_mode) = {
+        let (initial_key, init_mode, init_pane_w, initial_observe_snapshot) = {
             let s = state.read(cx);
-            (s.primary_selected.clone(), s.itempane_header_mode)
+            let snap = ItemPaneObserveSnapshot::from_state(
+                s,
+                cx.try_global::<ThemeTokens>(),
+                only_section.is_some(),
+            );
+            let w = if only_section.is_none()
+                && s.itempane_width.is_finite()
+                && s.itempane_width >= 1.0
+            {
+                s.itempane_width
+            } else {
+                390.0
+            };
+            (s.primary_selected.clone(), s.itempane_header_mode, w, snap)
         };
         let (init_header_h, init_header_expanded) = match init_mode {
             ItemPaneHeaderMode::Expanded => (previews::HEADER_DEFAULT_EXPANDED_H, true),
@@ -331,7 +348,7 @@ impl ItemPaneView {
             last_header_mode: init_mode,
             header_scroll: ScrollHandle::new(),
             header_scrollbar_bounds: Rc::new(RefCell::new(None)),
-            pane_size: Rc::new(Cell::new((390.0, 760.0))),
+            pane_size: Rc::new(Cell::new((init_pane_w, 760.0))),
             header_splitter_drag: Rc::new(Cell::new(None)),
             header_preview_page: 0,
             header_preview_expanded: init_header_expanded,
@@ -375,6 +392,7 @@ impl ItemPaneView {
             note_html_cache: RefCell::new(HashMap::new()),
             note_preview_cache: RefCell::new(HashMap::new()),
             last_item_key: initial_key,
+            last_observe_snapshot: initial_observe_snapshot,
             _subscriptions: vec![
                 sub_creator_first,
                 sub_state,
@@ -397,7 +415,7 @@ impl ItemPaneView {
     }
 
     fn on_state_changed(&mut self, state: Entity<AppState>, cx: &mut Context<Self>) {
-        let (cur_key, cur_editing_field, editing_note, multi_select, cur_mode) = {
+        let (cur_key, cur_editing_field, editing_note, multi_select, cur_mode, cur_itempane_w) = {
             let s = state.read(cx);
             (
                 s.primary_selected.clone(),
@@ -405,10 +423,12 @@ impl ItemPaneView {
                 s.editing_note_key.clone(),
                 s.selected_keys.len() > 1,
                 s.itempane_header_mode,
+                s.itempane_width,
             )
         };
 
         let switching_item = cur_key != self.last_item_key || multi_select;
+        let mut should_notify = switching_item;
         if switching_item {
             let prev_key = self.last_item_key.clone();
             // Auto-save any pending field or creator edit for `self.last_item_key` BEFORE switching items.
@@ -471,6 +491,7 @@ impl ItemPaneView {
             }
         } else {
             if cur_editing_field.is_none() && self.active_edit.is_some() {
+                should_notify = true;
                 if let Some((edit_item_key, edit_field, initial_val)) = self.active_edit.take() {
                     let typed = self.edit_snapshot(&edit_field, cx);
                     if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
@@ -479,6 +500,7 @@ impl ItemPaneView {
                 }
             }
             if cur_mode != self.last_header_mode {
+                should_notify = true;
                 self.last_header_mode = cur_mode;
                 let (def_h, def_exp) = self.default_header_state(cx);
                 self.header_height = def_h;
@@ -496,6 +518,7 @@ impl ItemPaneView {
         };
         if let Some(nk) = editing_note.filter(|_| shows_notes && !multi_select) {
             if self.open_note_key.as_deref() != Some(nk.as_str()) {
+                should_notify = true;
                 let dm = self.note_date_modified_for(&nk, cx);
                 let html = self.load_note_html_cached(&nk, &dm, cx);
                 let src = Self::note_editable_source(&html);
@@ -513,6 +536,32 @@ impl ItemPaneView {
             }
         }
 
+        let next_snapshot = ItemPaneObserveSnapshot::from_state(
+            state.read(cx),
+            cx.try_global::<ThemeTokens>(),
+            self.only_section.is_some(),
+        );
+        // Keep `pane_size.0` in sync with `st.itempane_width` whenever the configured width
+        // changes, so Frame 1 uses the exact width without waiting for `size_probe` to defer a
+        // second-frame reflow.
+        if self.only_section.is_none()
+            && next_snapshot.itempane_width_px != self.last_observe_snapshot.itempane_width_px
+            && cur_itempane_w.is_finite()
+            && cur_itempane_w >= 1.0
+        {
+            self.pane_size
+                .set((cur_itempane_w, self.pane_size.get().1));
+        }
+        let is_visible = self.only_section.is_some() || next_snapshot.right_open;
+        let snapshot_changed = next_snapshot != self.last_observe_snapshot;
+        self.last_observe_snapshot = next_snapshot;
+
+        if !is_visible {
+            return;
+        }
+        if !should_notify && !snapshot_changed {
+            return;
+        }
         cx.notify();
     }
 
@@ -2529,6 +2578,325 @@ fn load_note_preview_from_cache(
     }
     map.insert(note_key.to_owned(), (stamp.to_owned(), preview.clone()));
     preview
+}
+
+/// Compact equality snapshot of every `AppState` and `ThemeTokens` field rendered by
+/// `ItemPaneView` (across `lib.rs`, `header.rs`, `sections.rs`, `views.rs`, `previews.rs`,
+/// `plugin_view.rs`, and `native_note.rs`). Used in `on_state_changed` to skip repaints when
+/// unrelated state changes (such as toggling or resizing the left sidebar, list scroll, or toasts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ItemPaneObserveSnapshot {
+    right_open: bool,
+    itempane_width_px: i32,
+    elastic_scrolling: bool,
+    layout_editing: bool,
+    dragging_section: Option<ItemSection>,
+    detached_sections: Vec<ItemSection>,
+    item_section_order: Vec<ItemSection>,
+    itempane_header_mode: ItemPaneHeaderMode,
+    active_itempane_section: String,
+    collapsed_sections_len: usize,
+    collapsed_sections_hash: u64,
+    primary_selected: Option<String>,
+    selected_keys_len: usize,
+    selected_keys_ptr: usize,
+    selected_keys_hash: u64,
+    selected_detail_present: bool,
+    selected_detail_hash: u64,
+    items_revision: u64,
+    is_trash: bool,
+    read_keys_len: usize,
+    selected_unread_mask: u16,
+    multi_select_read_count: usize,
+    editing_field: Option<String>,
+    editing_note_key: Option<String>,
+    pending_title_edit: Option<String>,
+    pending_attach_form: Option<(String, bool)>,
+    pending_section_jump: Option<(String, String)>,
+    native_note_editor: bool,
+    library_id: i64,
+    active_library_name: Option<String>,
+    collections_len: usize,
+    collections_ptr: usize,
+    collections_hash: u64,
+    tag_colors_len: usize,
+    tag_colors_hash: u64,
+    plugins_hash: u64,
+    has_institutional_access: bool,
+    card_fetch_site_icons: bool,
+    cite_style: String,
+    is_demo: bool,
+    db_path: String,
+    theme_sig: u64,
+}
+
+impl ItemPaneObserveSnapshot {
+    fn from_state(st: &AppState, theme: Option<&ThemeTokens>, is_detached_panel: bool) -> Self {
+        let selected_keys_hash = {
+            let mut h = DefaultHasher::new();
+            let len = st.selected_keys.len();
+            len.hash(&mut h);
+            if len <= 16 {
+                for k in &st.selected_keys {
+                    k.hash(&mut h);
+                }
+            } else {
+                st.selected_keys[0].hash(&mut h);
+                st.selected_keys[len / 2].hash(&mut h);
+                st.selected_keys[len - 1].hash(&mut h);
+            }
+            h.finish()
+        };
+
+        let mut selected_unread_mask = 0u16;
+        let pk_unread = st
+            .primary_selected
+            .as_deref()
+            .map(|pk| (pk, st.is_key_unread_in_list(pk)));
+        if matches!(pk_unread, Some((_, true))) {
+            selected_unread_mask |= 1;
+        }
+        for (idx, key) in st.selected_keys.iter().take(15).enumerate() {
+            let unread = if let Some((pk, val)) = pk_unread
+                && pk == key.as_str()
+            {
+                val
+            } else {
+                st.is_key_unread_in_list(key)
+            };
+            if unread {
+                selected_unread_mask |= 1u16 << (idx + 1);
+            }
+        }
+        let multi_select_read_count = if st.selected_keys.len() > 1 && st.selected_keys.len() <= 256
+        {
+            st.selected_keys
+                .iter()
+                .filter(|k| !st.is_key_unread_in_list(k))
+                .count()
+        } else {
+            0
+        };
+
+        let collections_hash = {
+            let mut h = DefaultHasher::new();
+            st.collections.len().hash(&mut h);
+            for c in &st.collections {
+                c.key.hash(&mut h);
+                c.name.hash(&mut h);
+                c.parent_key.hash(&mut h);
+                c.item_count.hash(&mut h);
+                c.library_id.hash(&mut h);
+            }
+            h.finish()
+        };
+
+        let tag_colors_hash = {
+            let mut acc = 0u64;
+            for (k, tc) in &st.tag_colors {
+                let mut h = DefaultHasher::new();
+                k.hash(&mut h);
+                tc.name.hash(&mut h);
+                tc.color.hash(&mut h);
+                tc.position.hash(&mut h);
+                acc ^= h.finish();
+            }
+            acc
+        };
+
+        let plugins_hash = {
+            let mut h = DefaultHasher::new();
+            st.plugins.sections.len().hash(&mut h);
+            for sec in &st.plugins.sections {
+                sec.plugin_id.hash(&mut h);
+                sec.id.hash(&mut h);
+                sec.title.hash(&mut h);
+                sec.body.hash(&mut h);
+            }
+            st.plugins.plugins.len().hash(&mut h);
+            for p in &st.plugins.plugins {
+                p.id.hash(&mut h);
+                p.enabled.hash(&mut h);
+            }
+            h.finish()
+        };
+
+        let active_library_name = st
+            .libraries
+            .iter()
+            .find(|l| l.id == st.library_id)
+            .map(|l| l.name.clone());
+
+        Self {
+            right_open: st.right_open,
+            itempane_width_px: if is_detached_panel {
+                0
+            } else {
+                st.itempane_width.round() as i32
+            },
+            elastic_scrolling: st.elastic_scrolling,
+            layout_editing: st.layout_editing,
+            dragging_section: st.dragging_section,
+            detached_sections: st.detached_sections.clone(),
+            item_section_order: st.item_section_order.clone(),
+            itempane_header_mode: st.itempane_header_mode,
+            active_itempane_section: st.active_itempane_section.clone(),
+            collapsed_sections_len: st.collapsed_itempane_sections.len(),
+            collapsed_sections_hash: hash_str_set_xor(&st.collapsed_itempane_sections),
+            primary_selected: st.primary_selected.clone(),
+            selected_keys_len: st.selected_keys.len(),
+            selected_keys_ptr: st.selected_keys.as_ptr() as usize,
+            selected_keys_hash,
+            selected_detail_present: st.selected_detail.is_some(),
+            selected_detail_hash: st
+                .selected_detail
+                .as_ref()
+                .map_or(0, hash_item_detail),
+            items_revision: st.items_revision,
+            is_trash: st.view == LibraryView::Trash,
+            read_keys_len: st.read_keys.len(),
+            selected_unread_mask,
+            multi_select_read_count,
+            editing_field: st.editing_field.clone(),
+            editing_note_key: st.editing_note_key.clone(),
+            pending_title_edit: st.pending_title_edit.clone(),
+            pending_attach_form: st.pending_attach_form.clone(),
+            pending_section_jump: st.pending_section_jump.clone(),
+            native_note_editor: st.native_note_editor,
+            library_id: st.library_id,
+            active_library_name,
+            collections_len: st.collections.len(),
+            collections_ptr: st.collections.as_ptr() as usize,
+            collections_hash,
+            tag_colors_len: st.tag_colors.len(),
+            tag_colors_hash,
+            plugins_hash,
+            has_institutional_access: st.has_institutional_access(),
+            card_fetch_site_icons: st.card_fetch_site_icons,
+            cite_style: st.cite_style.clone(),
+            is_demo: st.is_demo,
+            db_path: st.db_path.clone(),
+            theme_sig: hash_theme_sig(st, theme),
+        }
+    }
+}
+
+fn hash_str_set_xor(set: &HashSet<String>) -> u64 {
+    let mut acc = 0u64;
+    for s in set {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        acc ^= h.finish();
+    }
+    acc
+}
+
+fn hash_json_value(v: &Value, h: &mut DefaultHasher) {
+    discriminant(v).hash(h);
+    match v {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(h),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                0u8.hash(h);
+                u.hash(h);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(h);
+                i.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                f.to_bits().hash(h);
+            }
+        }
+        Value::String(s) => s.hash(h),
+        Value::Array(arr) => {
+            arr.len().hash(h);
+            for item in arr {
+                hash_json_value(item, h);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(h);
+            for (k, val) in map {
+                k.hash(h);
+                hash_json_value(val, h);
+            }
+        }
+    }
+}
+
+fn hash_item_detail(det: &zn_ui_state::ItemDetail) -> u64 {
+    let mut h = DefaultHasher::new();
+    det.data.len().hash(&mut h);
+    for (k, v) in &det.data {
+        k.hash(&mut h);
+        hash_json_value(v, &mut h);
+    }
+    det.children.len().hash(&mut h);
+    for c in &det.children {
+        c.key.hash(&mut h);
+        c.item_type.hash(&mut h);
+        c.title.hash(&mut h);
+        c.content_type.hash(&mut h);
+        c.link_mode.hash(&mut h);
+        c.has_file.hash(&mut h);
+        c.annotation_count.hash(&mut h);
+    }
+    det.collections.hash(&mut h);
+    det.tags.len().hash(&mut h);
+    for t in &det.tags {
+        t.tag.hash(&mut h);
+        t.tag_type.hash(&mut h);
+    }
+    det.related.as_ref().map_or(0, |r| r.len()).hash(&mut h);
+    if let Some(related) = det.related.as_ref() {
+        for r in related {
+            r.key.hash(&mut h);
+            r.item_type.hash(&mut h);
+            r.title.hash(&mut h);
+            r.creators_summary.hash(&mut h);
+            r.year.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 {
+    let mut h = DefaultHasher::new();
+    discriminant(&st.theme_mode).hash(&mut h);
+    st.system_dark.hash(&mut h);
+    discriminant(&st.color_scheme).hash(&mut h);
+    st.custom_accent.hash(&mut h);
+    discriminant(&st.font_choice).hash(&mut h);
+    st.base_font_size.to_bits().hash(&mut h);
+    discriminant(&st.title_font).hash(&mut h);
+    discriminant(&st.card_surface).hash(&mut h);
+    discriminant(&st.section_header).hash(&mut h);
+    discriminant(&st.base_palette).hash(&mut h);
+    discriminant(&st.contrast_level).hash(&mut h);
+    discriminant(&st.corner_style).hash(&mut h);
+    discriminant(&st.item_header_style).hash(&mut h);
+    discriminant(&st.journal_color_style).hash(&mut h);
+    st.custom_journal.hash(&mut h);
+    st.custom_theme.is_some().hash(&mut h);
+    if let Some(t) = theme {
+        t.dark.hash(&mut h);
+        t.scale.to_bits().hash(&mut h);
+        t.base_size.to_bits().hash(&mut h);
+        t.primary.h.to_bits().hash(&mut h);
+        t.primary.s.to_bits().hash(&mut h);
+        t.primary.l.to_bits().hash(&mut h);
+        t.background.l.to_bits().hash(&mut h);
+        t.card.l.to_bits().hash(&mut h);
+        t.foreground.l.to_bits().hash(&mut h);
+        t.border.l.to_bits().hash(&mut h);
+        t.accent.l.to_bits().hash(&mut h);
+        t.muted_foreground.l.to_bits().hash(&mut h);
+        t.radius_lg.to_bits().hash(&mut h);
+        t.font_sans.hash(&mut h);
+        t.font_title.hash(&mut h);
+    }
+    h.finish()
 }
 
 #[cfg(test)]

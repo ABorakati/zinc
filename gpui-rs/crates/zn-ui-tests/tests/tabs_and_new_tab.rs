@@ -1,6 +1,7 @@
-//! Headless GPUI UI tests for tab hover/layout stability, drag-to-reorder across all closable
-//! tabs, the `+` New Tab button & `Ctrl+T` shortcut, the ChatGPT-style New Tab start page, and
-//! the Full-Screen Note Editor / Reader tab.
+//! Headless GPUI UI tests for tab hover/layout stability, drag-to-reorder across all tabs
+//! (including moving the Library tab), 2-pane vertical/horizontal Split Tab View, the `+` New Tab
+//! button & `Ctrl+T` shortcut, the simplified Library Card View New Tab page with library search
+//! options, and the Full-Screen Note Editor / Reader tab.
 
 use gpui::{
     AppContext as _, Entity, Focusable, Keystroke, Modifiers, MouseButton, TestAppContext,
@@ -9,7 +10,9 @@ use gpui::{
 use serde_json::{Map, json};
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_gpui_app::ZincApp;
-use zn_ui_state::{ActiveTab, AppState, ReaderTabInfo};
+use zn_ui_state::{
+    ActiveTab, AppState, QuickSearchMode, ReaderTabInfo, SplitTabOrientation, SplitTabPane,
+};
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 
 const WINDOW_W: f32 = 1280.0;
@@ -86,7 +89,7 @@ fn dummy_reader(id: &str, title: &str) -> ReaderTabInfo {
 }
 
 #[gpui::test]
-fn tab_reordering_preserves_pinned_library_and_updates_cycle_order(cx: &mut TestAppContext) {
+fn tab_reordering_moves_library_tab_and_updates_cycle_order(cx: &mut TestAppContext) {
     let mut r = open_tabs_rig(cx, "tabs-reorder-state");
 
     let nt_id = r.state.update(r.cx, |st, cx| {
@@ -153,24 +156,47 @@ fn tab_reordering_preserves_pinned_library_and_updates_cycle_order(cx: &mut Test
         ]
     );
 
-    // Library stays pinned first and cannot be dragged or targeted.
+    // Library tab CAN be moved anywhere in the tab strip (and remains non-closable).
     r.state.update(r.cx, |st, cx| {
-        st.reorder_tab(&ActiveTab::Library, &ActiveTab::Settings, true, cx);
-        st.reorder_tab(&ActiveTab::Settings, &ActiveTab::Library, false, cx);
+        st.reorder_tab(&ActiveTab::Library, &ActiveTab::Note("NOTE1".into()), true, cx);
     });
     assert_eq!(
-        r.state.read_with(r.cx, |st, _| st.tab_order()[0].clone()),
-        ActiveTab::Library
+        r.state.read_with(r.cx, |st, _| st.tab_order()),
+        vec![
+            ActiveTab::Settings,
+            ActiveTab::Reader("DOC2".into()),
+            ActiveTab::Note("NOTE1".into()),
+            ActiveTab::Library,
+            ActiveTab::Reader("DOC1".into()),
+            ActiveTab::NewTab(nt_id.clone()),
+        ]
     );
 
-    // Ctrl+1..9 and Ctrl+Tab follow the new reordered order.
+    // Another tab can also be dropped before Library.
     r.state.update(r.cx, |st, cx| {
-        st.go_to_tab(2, cx);
+        st.reorder_tab(&ActiveTab::Reader("DOC1".into()), &ActiveTab::Library, false, cx);
+    });
+    assert_eq!(
+        r.state.read_with(r.cx, |st, _| st.tab_order()),
+        vec![
+            ActiveTab::Settings,
+            ActiveTab::Reader("DOC2".into()),
+            ActiveTab::Note("NOTE1".into()),
+            ActiveTab::Reader("DOC1".into()),
+            ActiveTab::Library,
+            ActiveTab::NewTab(nt_id.clone()),
+        ]
+    );
+
+    // Ctrl+1..9 and Ctrl+Tab follow the new reordered order including the moved Library tab.
+    r.state.update(r.cx, |st, cx| {
+        st.go_to_tab(1, cx);
         assert_eq!(st.active_tab, ActiveTab::Settings);
-        st.step_tab(1, cx);
-        assert_eq!(st.active_tab, ActiveTab::Reader("DOC2".into()));
-        st.step_tab(1, cx);
-        assert_eq!(st.active_tab, ActiveTab::Note("NOTE1".into()));
+        st.go_to_tab(5, cx);
+        assert_eq!(st.active_tab, ActiveTab::Library);
+        assert!(!st.close_active_tab(cx), "Library tab stays non-closable even after moving");
+        st.step_tab(-1, cx);
+        assert_eq!(st.active_tab, ActiveTab::Reader("DOC1".into()));
     });
 
     r.draw_frame();
@@ -277,9 +303,26 @@ fn new_tab_button_and_shortcut_open_launcher_and_create_fullscreen_note(cx: &mut
         other => panic!("expected ActiveTab::NewTab after clicking `+`, got {other:?}"),
     };
     assert!(r.cx.debug_bounds("new-tab-page").is_some());
+    assert!(r.cx.debug_bounds("new-tab-qmode-btn").is_some());
     assert!(r.cx.debug_bounds("new-tab-card-pdf").is_some());
     assert!(r.cx.debug_bounds("new-tab-card-note").is_some());
     assert!(r.cx.debug_bounds("new-tab-create-note").is_some());
+
+    // Verify regular library search options work on the New Tab page.
+    r.state.update(r.cx, |st, cx| {
+        st.set_qmode(QuickSearchMode::Everything, cx);
+        st.set_filter_query("Cardiac".into(), cx);
+    });
+    r.draw_frame();
+    assert_eq!(
+        r.state.read_with(r.cx, |st, _| st.qmode),
+        QuickSearchMode::Everything
+    );
+    r.state.update(r.cx, |st, cx| {
+        st.set_filter_query(String::new(), cx);
+        st.set_qmode(QuickSearchMode::TitleCreatorYear, cx);
+    });
+    r.draw_frame();
 
     // 2. Click "New Note" on the New Tab page -> replaces NewTab slot with a full-screen Note tab.
     r.click_selector("new-tab-create-note");
@@ -371,4 +414,106 @@ fn new_tab_button_and_shortcut_open_launcher_and_create_fullscreen_note(cx: &mut
         assert_eq!(st.active_tab, ActiveTab::Library);
     });
     r.draw_frame();
+}
+
+#[gpui::test]
+fn split_tab_view_supports_vertical_horizontal_resize_swap_and_close_max_two_panes(
+    cx: &mut TestAppContext,
+) {
+    let mut r = open_tabs_rig(cx, "tabs-split-view");
+
+    // TopBar exposes both vertical and horizontal split buttons.
+    assert!(r.cx.debug_bounds("topbar-split-vertical").is_some());
+    assert!(r.cx.debug_bounds("topbar-split-horizontal").is_some());
+
+    // Starting a vertical split with only Library open opens a companion NewTab (2 panes total).
+    r.click_selector("topbar-split-vertical");
+    let split = r
+        .state
+        .read_with(r.cx, |st, _| st.tab_split.clone())
+        .expect("vertical split should activate");
+    assert_eq!(split.orientation, SplitTabOrientation::Vertical);
+    assert_eq!(split.primary, ActiveTab::Library);
+    assert!(matches!(split.secondary, ActiveTab::NewTab(_)));
+    assert_eq!(split.focused, SplitTabPane::Secondary);
+    assert!(r.cx.debug_bounds("split-tab-container").is_some());
+    assert!(r.cx.debug_bounds("split-pane-primary").is_some());
+    assert!(r.cx.debug_bounds("split-pane-secondary").is_some());
+    assert!(r.cx.debug_bounds("split-tab-divider").is_some());
+
+    // Vertical split lays out Primary to the left of Secondary.
+    let p_bounds = r.cx.debug_bounds("split-pane-primary").unwrap();
+    let s_bounds = r.cx.debug_bounds("split-pane-secondary").unwrap();
+    assert!(
+        p_bounds.right() <= s_bounds.left() + px(8.0),
+        "vertical split must place primary left of secondary"
+    );
+
+    // Clicking horizontal split flips the SAME 2 panes to top/bottom (never creates a 3rd pane).
+    r.click_selector("topbar-split-horizontal");
+    let split_h = r
+        .state
+        .read_with(r.cx, |st, _| st.tab_split.clone())
+        .expect("split should stay active when switching orientation");
+    assert_eq!(split_h.orientation, SplitTabOrientation::Horizontal);
+    let p_bounds_h = r.cx.debug_bounds("split-pane-primary").unwrap();
+    let s_bounds_h = r.cx.debug_bounds("split-pane-secondary").unwrap();
+    assert!(
+        p_bounds_h.bottom() <= s_bounds_h.top() + px(8.0),
+        "horizontal split must place primary above secondary"
+    );
+
+    // Resize ratio clamps cleanly to 0.20..=0.80.
+    r.state.update(r.cx, |st, cx| {
+        st.set_split_ratio(0.95, cx);
+    });
+    assert!(
+        (r.state.read_with(r.cx, |st, _| st.tab_split.as_ref().unwrap().ratio) - 0.80).abs()
+            < 0.001
+    );
+    r.state.update(r.cx, |st, cx| {
+        st.set_split_ratio(0.05, cx);
+    });
+    assert!(
+        (r.state.read_with(r.cx, |st, _| st.tab_split.as_ref().unwrap().ratio) - 0.20).abs()
+            < 0.001
+    );
+    r.state.update(r.cx, |st, cx| {
+        st.set_split_ratio(0.5, cx);
+    });
+
+    // Swap panes preserves focus on the same tab.
+    let before_swap = r.state.read_with(r.cx, |st, _| st.tab_split.clone().unwrap());
+    r.state.update(r.cx, |st, cx| st.swap_split_panes(cx));
+    r.draw_frame();
+    let after_swap = r.state.read_with(r.cx, |st, _| st.tab_split.clone().unwrap());
+    assert_eq!(after_swap.primary, before_swap.secondary);
+    assert_eq!(after_swap.secondary, before_swap.primary);
+    assert_eq!(after_swap.focused, SplitTabPane::Primary);
+
+    // Creating a note from the NewTab in Primary replaces Primary in place while keeping Secondary (Library) open!
+    r.state.update(r.cx, |st, cx| {
+        let nt_id = match &st.tab_split.as_ref().unwrap().primary {
+            ActiveTab::NewTab(id) => id.clone(),
+            other => panic!("expected NewTab in primary after swap, got {other:?}"),
+        };
+        st.create_and_open_note_tab(Some("Split Note"), Some(&nt_id), cx);
+    });
+    r.draw_frame();
+    let after_replace = r.state.read_with(r.cx, |st, _| st.tab_split.clone().unwrap());
+    assert!(matches!(after_replace.primary, ActiveTab::Note(_)));
+    assert_eq!(after_replace.secondary, ActiveTab::Library);
+
+    // Closing the Note tab exits split cleanly and returns to the surviving pane (Library).
+    let note_id = match after_replace.primary {
+        ActiveTab::Note(id) => id,
+        _ => unreachable!(),
+    };
+    r.state.update(r.cx, |st, cx| st.close_note_tab(&note_id, cx));
+    r.draw_frame();
+    assert!(r.state.read_with(r.cx, |st, _| st.tab_split.is_none()));
+    assert_eq!(
+        r.state.read_with(r.cx, |st, _| st.active_tab.clone()),
+        ActiveTab::Library
+    );
 }

@@ -22,6 +22,33 @@ pub enum ActiveTab {
     Settings,
 }
 
+/// Split direction for a 2-pane split tab view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitTabOrientation {
+    /// Side-by-side (left | right) with a vertical divider.
+    Vertical,
+    /// Top-and-bottom (top / bottom) with a horizontal divider.
+    Horizontal,
+}
+
+/// Which pane has focus in a 2-pane split tab view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitTabPane {
+    Primary,
+    Secondary,
+}
+
+/// Active 2-pane split tab view state. Strictly two distinct open tabs at a time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabSplitState {
+    pub orientation: SplitTabOrientation,
+    pub primary: ActiveTab,
+    pub secondary: ActiveTab,
+    pub focused: SplitTabPane,
+    /// Fraction of available width (Vertical) or height (Horizontal) for `primary`, clamped to `0.20..=0.80`.
+    pub ratio: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ReaderTabInfo {
     pub id: String,
@@ -840,6 +867,14 @@ pub enum MenuAction {
     OpenSyncStatus,
     OpenUniversalCitePicker,
     OpenDocumentScanner,
+
+    // Split tab view & tab closing actions
+    SplitTabVertical(Option<ActiveTab>),
+    SplitTabHorizontal(Option<ActiveTab>),
+    SwapSplitPanes,
+    CloseTabSplit,
+    /// Close the specified tab (ignores `ActiveTab::Library`).
+    CloseTab(ActiveTab),
 }
 
 #[derive(Debug, Clone)]

@@ -3240,6 +3240,7 @@ dependencies = [
  "gpui-macos-gpui-unofficial",
  "gpui-unofficial",
  "gpui-web-gpui-unofficial",
+ "gpui-wgpu-gpui-unofficial",
  "gpui-windows-gpui-unofficial",
 ]
 
@@ -3382,6 +3383,7 @@ dependencies = [
  "etagere",
  "gpui-unofficial",
  "gpui-util-gpui-unofficial",
+ "image",
  "itertools",
  "js-sys",
  "log",
@@ -11212,6 +11214,7 @@ dependencies = [
  "gpui-platform-gpui-unofficial",
  "gpui-unofficial",
  "hayro",
+ "image",
  "serde_json",
  "tiny_http",
  "ureq",

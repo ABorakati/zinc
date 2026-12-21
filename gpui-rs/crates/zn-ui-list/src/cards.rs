@@ -841,12 +841,157 @@ pub(crate) fn card_item_height_of(
     card_item_height_of_with_metrics(item, cfg, tier, &m)
 }
 
-/// Hash of everything a card's height depends on besides the item: the card options, the
-/// layout tier and the UI scale.
+/// Snapshot of sidebar/inspector visibility, widths, and viewport width used to eagerly predict
+/// the center pane width on Frame 1 before `on_children_prepainted` measures it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PaneLayoutSnapshot {
+    pub(crate) left_open: bool,
+    pub(crate) right_open: bool,
+    pub(crate) sidebar_width_px: i32,
+    pub(crate) itempane_width_px: i32,
+    pub(crate) viewport_width_px: i32,
+}
+
+impl PaneLayoutSnapshot {
+    pub(crate) fn from_state(st: &AppState, viewport_w: f32) -> Self {
+        Self {
+            left_open: st.left_open,
+            right_open: st.right_open,
+            sidebar_width_px: st.sidebar_width.round() as i32,
+            itempane_width_px: st.itempane_width.round() as i32,
+            viewport_width_px: viewport_w.round() as i32,
+        }
+    }
+}
+
+/// Mirror `ZincApp::compute_responsive_library_panes_with_override` for viewports `>= 760px`
+/// (where `narrow_override` is unused) and return the width consumed by side panes and handles
+/// relative to a closed-sidebars baseline.
+fn responsive_side_consumption(
+    viewport_w: f32,
+    left_open: bool,
+    right_open: bool,
+    sidebar_w: f32,
+    itempane_w: f32,
+) -> Option<f32> {
+    const DESKTOP_FULL_W: f32 = 1050.0;
+    const NARROW_COLLAPSE_W: f32 = 760.0;
+    const MIN_CENTER_W: f32 = 460.0;
+    const MIN_SIDEBAR_W: f32 = 170.0;
+    const MIN_INSPECTOR_W: f32 = 240.0;
+    const CHROME_OVERHEAD_3COL: f32 = 36.0;
+    const CHROME_OVERHEAD_2COL: f32 = 24.0;
+    const HANDLE_W: f32 = 12.0;
+
+    if !viewport_w.is_finite() || viewport_w < NARROW_COLLAPSE_W {
+        return None;
+    }
+
+    let mut eff_left = left_open;
+    let mut eff_right = right_open;
+    let mut eff_sw = sidebar_w.max(0.0);
+    let mut eff_iw = itempane_w.max(0.0);
+
+    if viewport_w < DESKTOP_FULL_W {
+        if eff_left && eff_right {
+            let avail_for_sides = (viewport_w - CHROME_OVERHEAD_3COL - MIN_CENTER_W).max(0.0);
+            if eff_sw + eff_iw > avail_for_sides {
+                if avail_for_sides >= MIN_SIDEBAR_W + MIN_INSPECTOR_W {
+                    let total = (eff_sw + eff_iw).max(1.0);
+                    let ratio = avail_for_sides / total;
+                    eff_sw = (eff_sw * ratio).max(MIN_SIDEBAR_W);
+                    eff_iw = (avail_for_sides - eff_sw).max(MIN_INSPECTOR_W);
+                    eff_sw = (avail_for_sides - eff_iw).max(MIN_SIDEBAR_W);
+                } else {
+                    eff_right = false;
+                }
+            }
+        }
+        if eff_left && !eff_right {
+            let avail_for_left = (viewport_w - CHROME_OVERHEAD_2COL - MIN_CENTER_W).max(0.0);
+            if avail_for_left < MIN_SIDEBAR_W {
+                eff_left = false;
+            } else if eff_sw > avail_for_left {
+                eff_sw = avail_for_left.max(MIN_SIDEBAR_W);
+            }
+        } else if !eff_left && eff_right {
+            let avail_for_right = (viewport_w - CHROME_OVERHEAD_2COL - MIN_CENTER_W).max(0.0);
+            if avail_for_right < MIN_INSPECTOR_W {
+                eff_right = false;
+            } else if eff_iw > avail_for_right {
+                eff_iw = avail_for_right.max(MIN_INSPECTOR_W);
+            }
+        }
+    }
+
+    // In the default dock layout the left sidebar sits flush against the window edge (`pl = 0`
+    // instead of `12`), so opening it adds `eff_sw + 12 handle - 12 outer_pad = eff_sw`. The
+    // right inspector keeps `pr = 12`, so opening it adds `eff_iw + 12 handle`.
+    let left_cost = if eff_left { eff_sw } else { 0.0 };
+    let right_cost = if eff_right { eff_iw + HANDLE_W } else { 0.0 };
+    Some(left_cost + right_cost)
+}
+
+/// Predict the new center pane width from a previously measured width and the change in sidebar /
+/// inspector / viewport layout. Returns `None` when unmeasured, unchanged, or in narrow mode
+/// (`< 760px`) where `ZincApp` owns a session-local single-pane override.
+pub(crate) fn estimate_center_pane_width(
+    prev_measured_w: f32,
+    prev: PaneLayoutSnapshot,
+    next: PaneLayoutSnapshot,
+) -> Option<f32> {
+    if !prev_measured_w.is_finite() || prev_measured_w <= 0.0 || prev == next {
+        return None;
+    }
+    let prev_vp = prev.viewport_width_px as f32;
+    let next_vp = next.viewport_width_px as f32;
+    if prev_vp <= 0.0 || next_vp <= 0.0 {
+        return None;
+    }
+    let prev_side = responsive_side_consumption(
+        prev_vp,
+        prev.left_open,
+        prev.right_open,
+        prev.sidebar_width_px as f32,
+        prev.itempane_width_px as f32,
+    )?;
+    let next_side = responsive_side_consumption(
+        next_vp,
+        next.left_open,
+        next.right_open,
+        next.sidebar_width_px as f32,
+        next.itempane_width_px as f32,
+    )?;
+    let delta = (next_vp - prev_vp) - (next_side - prev_side);
+    if delta.abs() < 0.5 {
+        return None;
+    }
+    Some((prev_measured_w + delta).max(160.0))
+}
+
+/// Whether a newly measured card list width should update the cached width and schedule a
+/// reconciliation render. Ignores zero/invalid widths and sub-threshold rounding jitter when the
+/// `CardTier` is unchanged.
+fn should_notify_card_width_change(prev: f32, next: f32, scale: f32) -> bool {
+    if !next.is_finite() || next <= 0.0 {
+        return false;
+    }
+    if !prev.is_finite() || prev <= 0.0 {
+        return true;
+    }
+    if CardTier::of(prev, scale) != CardTier::of(next, scale) {
+        return true;
+    }
+    (next - prev).abs() > crate::WIDTH_NOTIFY_THRESHOLD_PX
+}
+
+/// Hash of everything a card's height depends on besides the item: the card options, whether
+/// actions sit in the right rail (`Medium`/`Wide`/`Spacious` share identical row heights; only
+/// `Narrow` adds a footer), and the UI scale.
 fn card_layout_key(cfg: &CardViewConfig, tier: CardTier, scale: f32) -> u64 {
     let mut hasher = DefaultHasher::new();
     cfg.hash(&mut hasher);
-    tier.hash(&mut hasher);
+    tier.actions_in_rail().hash(&mut hasher);
     scale.to_bits().hash(&mut hasher);
     hasher.finish()
 }
@@ -1848,9 +1993,10 @@ pub(crate) fn render_cards_view(
             .into_any_element();
     }
 
-    // A card's height follows its content, the card options, the layout tier and the UI scale.
-    // When any of the last three change, every row is measured again (the list keeps its scroll
-    // position) and the scrollbar's model of the row heights is rebuilt.
+    // A card's height follows its content, the card options, whether actions sit in the right rail
+    // (`Medium`/`Wide`/`Spacious` are height-invariant), and the UI scale. Only when one of those
+    // changes is every row measured again (keeping scroll position) and the scrollbar's height
+    // model rebuilt.
     let tier = CardTier::of(this.card_pane_width.get(), theme.scale);
     let cfg = this.state.read(cx).card_view_config();
     let layout_key = card_layout_key(&cfg, tier, theme.scale);
@@ -1977,6 +2123,7 @@ pub(crate) fn render_cards_view(
     // button mid-word.
     let measured_width = this.card_pane_width.clone();
     let entity_for_width = cx.entity().clone();
+    let scale = theme.scale;
 
     div()
         .relative()
@@ -1992,7 +2139,7 @@ pub(crate) fn render_cards_view(
                 .iter()
                 .map(|b| f32::from(b.size.width))
                 .fold(0.0, f32::max);
-            if (width - measured_width.get()).abs() > 0.5 {
+            if should_notify_card_width_change(measured_width.get(), width, scale) {
                 measured_width.set(width);
                 entity_for_width.update(cx, |_, cx| cx.notify());
             }
@@ -4490,5 +4637,127 @@ mod tests {
             !can_defer_non_structural_reload(true, true, &prev, 42, 7, &items[..1]),
             "shrinking items must never defer"
         );
+    }
+
+    #[test]
+    fn height_invariant_tiers_share_layout_key_and_heights() {
+        let mut pdf_item = with_tags(
+            with_abstract(sample_item("PDF", "PDF Paper", Some(2025), 2, 1), "Summary."),
+            &["ml", "rust"],
+        );
+        pdf_item.primary_attachment = Some(
+            serde_json::from_value(serde_json::json!({
+                "key": "ATT1",
+                "contentType": "application/pdf"
+            }))
+            .expect("primary attachment"),
+        );
+        let mut web_item = sample_item("WEB", "Web Paper", Some(2024), 0, 2);
+        let mut fields = serde_json::Map::new();
+        fields.insert("url".into(), Value::String("https://example.org/paper".into()));
+        fields.insert("DOI".into(), Value::String("10.1000/xyz".into()));
+        fields.insert("extra".into(), Value::String("Citation Key: web2024".into()));
+        web_item.fields = Some(fields);
+
+        let mut bare_item = sample_item("BARE", "Title only", None, 0, 0);
+        bare_item.creators_summary.clear();
+        bare_item.publication = None;
+
+        for density in [CardDensity::Comfortable, CardDensity::Compact] {
+            for scale in [0.85_f32, 1.0, 1.25] {
+                let mut cfg = config(density);
+                cfg.tile = CardTileMode::PdfOrSite;
+                cfg.show_doi = true;
+                cfg.show_citekey = true;
+                cfg.show_checkbox = true;
+
+                let k_narrow = card_layout_key(&cfg, CardTier::Narrow, scale);
+                let k_med = card_layout_key(&cfg, CardTier::Medium, scale);
+                let k_wide = card_layout_key(&cfg, CardTier::Wide, scale);
+                let k_spacious = card_layout_key(&cfg, CardTier::Spacious, scale);
+                assert_eq!(k_med, k_wide);
+                assert_eq!(k_wide, k_spacious);
+                assert_ne!(k_narrow, k_wide);
+
+                for item in [&pdf_item, &web_item, &bare_item] {
+                    let h_med = card_item_height_of(item, &cfg, CardTier::Medium, scale);
+                    let h_wide = card_item_height_of(item, &cfg, CardTier::Wide, scale);
+                    let h_spacious = card_item_height_of(item, &cfg, CardTier::Spacious, scale);
+                    assert_eq!(h_med, h_wide, "{} @ {density:?}/{scale}", item.key);
+                    assert_eq!(h_wide, h_spacious, "{} @ {density:?}/{scale}", item.key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_center_pane_width_tracks_sidebar_toggles_and_resizes() {
+        let base = PaneLayoutSnapshot {
+            left_open: true,
+            right_open: true,
+            sidebar_width_px: 240,
+            itempane_width_px: 360,
+            viewport_width_px: 1400,
+        };
+        // Closing flush left sidebar returns exactly `sidebar_width` (`+240`).
+        let no_left = PaneLayoutSnapshot {
+            left_open: false,
+            ..base
+        };
+        assert_eq!(estimate_center_pane_width(764.0, base, no_left), Some(1004.0));
+        assert_eq!(estimate_center_pane_width(1004.0, no_left, base), Some(764.0));
+
+        // Closing right inspector returns `itempane_width + 12px handle` (`+372`).
+        let no_right = PaneLayoutSnapshot {
+            right_open: false,
+            ..base
+        };
+        assert_eq!(estimate_center_pane_width(764.0, base, no_right), Some(1136.0));
+        assert_eq!(estimate_center_pane_width(1136.0, no_right, base), Some(764.0));
+
+        // Dragging the left sidebar wider by 60px narrows the center pane by 60px.
+        let wider_left = PaneLayoutSnapshot {
+            sidebar_width_px: 300,
+            ..base
+        };
+        assert_eq!(estimate_center_pane_width(764.0, base, wider_left), Some(704.0));
+
+        // Window resize shifts the center pane directly on desktop.
+        let wider_win = PaneLayoutSnapshot {
+            viewport_width_px: 1520,
+            ..base
+        };
+        assert_eq!(estimate_center_pane_width(764.0, base, wider_win), Some(884.0));
+
+        // Medium-narrow (900px) clamps away the right inspector when sides don't fit.
+        let med_both = PaneLayoutSnapshot {
+            viewport_width_px: 900,
+            ..base
+        };
+        let med_no_right = PaneLayoutSnapshot {
+            right_open: false,
+            ..med_both
+        };
+        assert_eq!(estimate_center_pane_width(636.0, med_both, med_no_right), None);
+
+        // Unmeasured, unchanged, or narrow `< 760px` layouts return `None`.
+        assert_eq!(estimate_center_pane_width(0.0, base, no_left), None);
+        assert_eq!(estimate_center_pane_width(764.0, base, base), None);
+        let narrow = PaneLayoutSnapshot {
+            viewport_width_px: 620,
+            ..base
+        };
+        assert_eq!(estimate_center_pane_width(764.0, base, narrow), None);
+    }
+
+    #[test]
+    fn should_notify_card_width_change_filters_jitter_and_zero_widths() {
+        assert!(!should_notify_card_width_change(764.0, 0.0, 1.0));
+        assert!(!should_notify_card_width_change(764.0, f32::NAN, 1.0));
+        assert!(should_notify_card_width_change(0.0, 764.0, 1.0));
+        assert!(!should_notify_card_width_change(764.0, 765.0, 1.0));
+        assert!(should_notify_card_width_change(764.0, 766.0, 1.0));
+        // Even a sub-threshold delta crossing a CardTier boundary must notify.
+        assert!(should_notify_card_width_change(719.4, 720.4, 1.0));
     }
 }

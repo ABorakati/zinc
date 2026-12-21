@@ -4,11 +4,13 @@ mod drag;
 mod fulltext;
 mod groups;
 mod menus;
+mod new_tab;
 mod scrollbar;
 mod table;
 mod trash_keys;
 
 pub use crate::menus::{item_context_menu, quick_search_mode_menu, tools_menu};
+pub use crate::new_tab::NewTabView;
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
@@ -86,6 +88,9 @@ pub fn group_header_padding(scale: f32) -> (f32, f32) {
 }
 
 const PAGE_STEP: usize = 15;
+/// Minimum width delta (px) before `on_children_prepainted` triggers a reconciliation re-render
+/// when no responsive layout tier boundary changed.
+pub(crate) const WIDTH_NOTIFY_THRESHOLD_PX: f32 = 1.5;
 
 /// Cache key guarding `card_rows`, `table_rows` and the scrollbar model. It changes only when
 /// the rows can change (see `AppState::list_rows_revision`), so scrolling, selection, detail
@@ -150,6 +155,10 @@ struct ListObserveSnapshot {
     tag_filter: Vec<String>,
     sort_levels: Vec<SortLevel>,
     card_cfg: CardViewConfig,
+    left_open: bool,
+    right_open: bool,
+    sidebar_width_px: i32,
+    itempane_width_px: i32,
     elastic_scrolling: bool,
     visible_columns: Vec<String>,
     column_widths_hash: u64,
@@ -340,6 +349,10 @@ impl ListObserveSnapshot {
             tag_filter: st.tag_filter.clone(),
             sort_levels: st.sort_levels.clone(),
             card_cfg: st.card_view_config(),
+            left_open: st.left_open,
+            right_open: st.right_open,
+            sidebar_width_px: st.sidebar_width.round() as i32,
+            itempane_width_px: st.itempane_width.round() as i32,
             elastic_scrolling: st.elastic_scrolling,
             visible_columns: st.visible_columns.clone(),
             column_widths_hash,
@@ -376,6 +389,7 @@ pub struct ItemsPaneView {
     pub(crate) card_pane_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) toolbar_width: std::rc::Rc<std::cell::Cell<f32>>,
     pub(crate) tag_bar_width: std::rc::Rc<std::cell::Cell<f32>>,
+    last_pane_layout: Option<crate::cards::PaneLayoutSnapshot>,
     pub(crate) table_scroll_handle: UniformListScrollHandle,
     pub(crate) table_rows: Vec<TableRow>,
     pub(crate) table_rows_key: Option<RowCacheKey>,
@@ -388,9 +402,10 @@ pub struct ItemsPaneView {
     pub(crate) resizing_col: Option<(String, f32, f32)>,
     pub(crate) scrollbar: crate::scrollbar::ScrollbarState,
     pub(crate) scrollbar_model_key: Option<(RowCacheKey, ViewMode, u32)>,
-    /// Hash of the card options, layout tier and UI scale the card rows were last measured with
-    /// (see `cards::card_layout_key`). A change re-measures every card row (keeping the scroll
-    /// position) and rebuilds the card scrollbar model alongside `scrollbar_model_key`.
+    /// Hash of the card options, height-affecting tier (`actions_in_rail`) and UI scale the card
+    /// rows were last measured with (see `cards::card_layout_key`). A change re-measures every
+    /// card row (keeping the scroll position) and rebuilds the card scrollbar model alongside
+    /// `scrollbar_model_key`.
     pub(crate) card_layout_key: Option<u64>,
     /// PDF first-page thumbnails and site favicons for the cards' tiles.
     pub(crate) card_thumbs: crate::card_thumbs::CardThumbs,
@@ -558,6 +573,7 @@ impl ItemsPaneView {
             card_pane_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             toolbar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
             tag_bar_width: std::rc::Rc::new(std::cell::Cell::new(0.0)),
+            last_pane_layout: None,
             table_scroll_handle,
             table_rows: Vec::new(),
             table_rows_key: None,
@@ -1272,6 +1288,66 @@ impl ItemsPaneView {
     }
 
 
+    /// Eagerly predict the new center pane width when sidebars toggle, resize, or the viewport
+    /// changes so Frame 1 already renders the right `CardTier`, `ToolbarMode`, `SortBarMode`, and
+    /// tag fit instead of flashing stale layout until `on_children_prepainted` fires.
+    fn sync_pane_width_for_layout(
+        &mut self,
+        window: &Window,
+        theme_scale: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let viewport_w = f32::from(window.viewport_size().width);
+        let (next_layout, is_ft) = {
+            let st = self.state.read(cx);
+            (
+                crate::cards::PaneLayoutSnapshot::from_state(st, viewport_w),
+                st.qmode == QuickSearchMode::Fulltext,
+            )
+        };
+        let Some(prev_layout) = self.last_pane_layout.replace(next_layout) else {
+            return;
+        };
+        let prev_card = self.card_pane_width.get();
+        let prev_tb = self.toolbar_width.get();
+        let prev_ref = if prev_card > 0.0 { prev_card } else { prev_tb };
+        let Some(next_ref) =
+            crate::cards::estimate_center_pane_width(prev_ref, prev_layout, next_layout)
+        else {
+            return;
+        };
+        let delta = next_ref - prev_ref;
+        let prev_toolbar_ref = if prev_tb > 0.0 { prev_tb } else { prev_card };
+        if prev_card > 0.0 {
+            self.card_pane_width.set((prev_card + delta).max(160.0));
+        }
+        if prev_tb > 0.0 {
+            self.toolbar_width.set((prev_tb + delta).max(160.0));
+        }
+        let prev_tag = self.tag_bar_width.get();
+        if prev_tag > 0.0 {
+            self.tag_bar_width.set((prev_tag + delta).max(160.0));
+        }
+        let next_toolbar_ref = if self.toolbar_width.get() > 0.0 {
+            self.toolbar_width.get()
+        } else {
+            self.card_pane_width.get()
+        };
+        let prev_narrow = crate::toolbar::is_narrow_toolbar_mode(toolbar_mode_for_width(
+            prev_toolbar_ref,
+            theme_scale,
+        ));
+        let next_narrow = crate::toolbar::is_narrow_toolbar_mode(toolbar_mode_for_width(
+            next_toolbar_ref,
+            theme_scale,
+        ));
+        if prev_narrow != next_narrow {
+            let ph = crate::toolbar::search_placeholder(is_ft, next_narrow);
+            self.search_input
+                .update(cx, |inp, cx| inp.set_placeholder(ph, cx));
+        }
+    }
+
     fn render_inner(
         &mut self,
         window: &mut Window,
@@ -1280,6 +1356,7 @@ impl ItemsPaneView {
         #[cfg(not(target_arch = "wasm32"))]
         let render_started = std::time::Instant::now();
         let theme = cx.global::<ThemeTokens>().clone();
+        self.sync_pane_width_for_layout(window, theme.scale, cx);
         let (in_fulltext, view_mode, cur_rows_key) = {
             let st = self.state.read(cx);
             (

@@ -411,7 +411,7 @@ impl OverlayHostView {
                             this.needs_input_focus = false;
                         }
                         Some(ActiveDialog::WhatsNew) => {
-                            this.whats_new_selected_idx = 0;
+                            this.whats_new_selected_idx = whats_new::default_whats_new_selected_idx();
                             this.needs_input_focus = false;
                         }
                         Some(ActiveDialog::IntegrationDialog(pending_dlg)) => {

@@ -257,6 +257,30 @@ pub fn current_installed_release_version() -> Option<String> {
     }
 }
 
+/// Choose which release entry to select by default in the "What's New" modal.
+///
+/// If `installed` matches a non-`Unreleased` entry in `releases` (after normalizing), returns
+/// that entry's index so an active `## [Unreleased]` section does not hide the running release's
+/// notes. Otherwise returns `0`.
+pub fn default_selected_release_index(
+    releases: &[ReleaseNotesEntry],
+    installed: Option<&str>,
+) -> usize {
+    let Some(cur) = installed
+        .map(normalize_release_version)
+        .filter(|v| !v.is_empty())
+    else {
+        return 0;
+    };
+    releases
+        .iter()
+        .position(|entry| {
+            !entry.version.eq_ignore_ascii_case("unreleased")
+                && normalize_release_version(&entry.version) == cur
+        })
+        .unwrap_or(0)
+}
+
 /// Returns `true` when Zinc should automatically display the "What's New" modal on startup.
 ///
 /// - Never shows during first-run onboarding (`is_first_run == true`), on a brand-new install
@@ -379,6 +403,51 @@ mod tests {
         );
 
         let all_releases = parse_changelog_releases(CHANGELOG_MD, usize::MAX);
+        let v070 = releases
+            .iter()
+            .find(|r| r.version == "0.7.0")
+            .expect("recent_release_notes() must include 0.7.0");
+        assert!(
+            all_releases.iter().any(|r| r.version == "0.7.0"),
+            "embedded CHANGELOG.md must include 0.7.0"
+        );
+        assert_eq!(v070.date.as_deref(), Some("2026-12-21"));
+        let v070_added = v070
+            .groups
+            .iter()
+            .find(|g| g.heading == "Added")
+            .expect("0.7.0 must include an Added group");
+        assert!(
+            !v070_added.items.is_empty()
+                && v070_added
+                    .items
+                    .iter()
+                    .any(|item| item.title.contains("New Tab Page")),
+            "0.7.0 Added highlights should include New Tab Page"
+        );
+        let v070_changed = v070
+            .groups
+            .iter()
+            .find(|g| g.heading == "Changed")
+            .expect("0.7.0 must include a Changed group");
+        assert!(
+            !v070_changed.items.is_empty()
+                && v070_changed
+                    .items
+                    .iter()
+                    .any(|item| item.title.contains("Static Hermes")),
+            "0.7.0 Changed highlights should include Static Hermes"
+        );
+        let v070_fixed = v070
+            .groups
+            .iter()
+            .find(|g| g.heading == "Fixed")
+            .expect("0.7.0 must include a Fixed group");
+        assert!(
+            !v070_fixed.items.is_empty(),
+            "0.7.0 Fixed group must not be empty"
+        );
+
         let v050 = all_releases
             .iter()
             .find(|r| r.version == "0.5.0")
@@ -483,6 +552,41 @@ mod tests {
         );
         assert_eq!(normalize_release_version("0.4.11"), "0.4.11");
         assert_eq!(normalize_release_version("   "), "");
+    }
+
+    #[test]
+    fn default_selected_release_index_handles_unreleased_and_matching_versions() {
+        let with_unreleased = vec![
+            ReleaseNotesEntry {
+                version: "Unreleased".to_owned(),
+                date: None,
+                groups: Vec::new(),
+            },
+            ReleaseNotesEntry {
+                version: "0.7.0".to_owned(),
+                date: Some("2026-12-21".to_owned()),
+                groups: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            default_selected_release_index(&with_unreleased, Some("0.7.0")),
+            1
+        );
+        assert_eq!(default_selected_release_index(&with_unreleased, None), 0);
+        assert_eq!(
+            default_selected_release_index(&with_unreleased, Some("0.8.0")),
+            0
+        );
+
+        let released_first = vec![ReleaseNotesEntry {
+            version: "0.7.0".to_owned(),
+            date: Some("2026-12-21".to_owned()),
+            groups: Vec::new(),
+        }];
+        assert_eq!(
+            default_selected_release_index(&released_first, Some("v0.7.0+abc1234-20261221")),
+            0
+        );
     }
 
     #[test]

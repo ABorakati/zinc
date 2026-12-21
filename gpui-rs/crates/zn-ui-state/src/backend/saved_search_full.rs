@@ -484,7 +484,9 @@ impl AppState {
             conditions: active,
             options,
         });
-        self.active_tab = ActiveTab::Library;
+        if !matches!(self.active_tab, ActiveTab::NewTab(_)) {
+            self.select_tab(ActiveTab::Library, cx);
+        }
         if self.view == LibraryView::Duplicates {
             self.view = LibraryView::MyLibrary;
         }

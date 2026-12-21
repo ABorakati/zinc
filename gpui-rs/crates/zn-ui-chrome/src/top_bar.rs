@@ -1,10 +1,11 @@
 use gpui::{
-    div, point, px, App, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    div, point, px, AnyView, App, AppContext, Context, Entity, FontWeight, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
-    ActiveTab, AppState, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo, ViewMode,
+    ActiveTab, AppState, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
+    SplitTabOrientation, TabSplitState, ViewMode,
 };
 use zn_ui_theme::{
     hot_call, icon, icon_button, is_web_snapshot_content_type, resolve_top_chrome,
@@ -13,16 +14,16 @@ use zn_ui_theme::{
 };
 
 #[derive(Clone)]
-struct DragTabPayload {
-    tab: ActiveTab,
-    title: SharedString,
-    icon: &'static str,
-    index: usize,
+pub struct DragTabPayload {
+    pub tab: ActiveTab,
+    pub title: SharedString,
+    pub icon: &'static str,
+    pub index: usize,
 }
 
-struct DragTabGhost {
-    title: SharedString,
-    icon: &'static str,
+pub struct DragTabGhost {
+    pub title: SharedString,
+    pub icon: &'static str,
 }
 
 impl Render for DragTabGhost {
@@ -87,7 +88,9 @@ impl TopBarView {
         let (
             show_menubar,
             active_tab,
-            closable_tabs,
+            all_tabs,
+            tab_split,
+            library_visible,
             reader_tabs,
             note_tabs,
             left_open,
@@ -99,7 +102,9 @@ impl TopBarView {
             (
                 st.show_menubar,
                 st.active_tab.clone(),
-                st.closable_tabs_in_order(),
+                st.all_tabs_in_order(),
+                st.tab_split.clone(),
+                st.is_tab_visible(&ActiveTab::Library),
                 st.reader_tabs.clone(),
                 st.note_tabs.clone(),
                 st.left_open,
@@ -124,8 +129,7 @@ impl TopBarView {
         let main_win_buttons = !show_menubar && matches!(chrome, TopChromePlatform::Windows);
         let main_linux_buttons = !show_menubar && matches!(chrome, TopChromePlatform::LinuxClient);
         let side_pad = if is_narrow { 6. } else { 12. };
-
-        let on_library = active_tab == ActiveTab::Library;
+        let split_orientation = tab_split.as_ref().map(|s| s.orientation);
 
         let mut root = div()
             .flex()
@@ -177,7 +181,7 @@ impl TopBarView {
                 .child(
                     div()
                         .flex_none()
-                        .when(!on_library, |d| d.opacity(0.3))
+                        .when(!library_visible, |d| d.opacity(0.3))
                         .child(
                             icon_button(
                                 "topbar-left-toggle",
@@ -191,7 +195,7 @@ impl TopBarView {
                             .debug_selector(|| "topbar-left-toggle".into())
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    if !on_library {
+                                    if !library_visible {
                                         return;
                                     }
                                     this.state.update(cx, |st, cx| {
@@ -206,7 +210,8 @@ impl TopBarView {
                 // Tab strip (fills remaining space and shrinks tabs gracefully instead of overlapping right controls)
                 .child(self.render_tab_strip(
                     &active_tab,
-                    &closable_tabs,
+                    &all_tabs,
+                    tab_split.as_ref(),
                     &reader_tabs,
                     &note_tabs,
                     eff_w,
@@ -216,9 +221,10 @@ impl TopBarView {
                 ))
                 // Right controls
                 .child(self.render_right_controls(
-                    on_library,
+                    library_visible,
                     right_open,
                     active_tab == ActiveTab::Settings,
+                    split_orientation,
                     is_narrow,
                     main_win_buttons,
                     &theme,
@@ -828,7 +834,8 @@ impl TopBarView {
     fn render_tab_strip(
         &self,
         active_tab: &ActiveTab,
-        closable_tabs: &[ActiveTab],
+        all_tabs: &[ActiveTab],
+        tab_split: Option<&TabSplitState>,
         reader_tabs: &[ReaderTabInfo],
         note_tabs: &[NoteTabInfo],
         eff_w: f32,
@@ -841,13 +848,7 @@ impl TopBarView {
         let hover_fg = theme.foreground;
         let drop_bg = with_alpha(theme.primary, 0.10);
         let drop_border = theme.primary;
-        let lib_active = *active_tab == ActiveTab::Library;
-        let lib_fg = if lib_active {
-            theme.foreground
-        } else {
-            theme.muted_foreground
-        };
-        let extra_tabs = closable_tabs.len();
+        let extra_tabs = all_tabs.len().saturating_sub(1);
         let narrow = eff_w < 500.0;
         let compact_library_tab = narrow && extra_tabs > 0;
         let tab_max_w = if eff_w < 440.0 {
@@ -871,64 +872,19 @@ impl TopBarView {
             .pr(px(4.))
             .pl(px(2.));
 
-        // Library tab chip (pinned first, not draggable, not closable)
-        let lib_group = SharedString::from("topbar-tab-library");
-        let mut lib_chip = div()
-            .id("topbar-tab-library")
-            .debug_selector(|| "topbar-tab-library".into())
-            .group(lib_group.clone())
-            .flex()
-            .h(px(30.))
-            .flex_none()
-            .items_center()
-            .gap(px(6.))
-            .rounded(px(6.))
-            .border_1()
-            .px(px(if compact_library_tab { 8. } else { 12. }))
-            .cursor_pointer()
-            .when(lib_active, |d| {
-                d.bg(theme.background)
-                    .border_color(theme.border)
-                    .shadow(theme.sm_shadow())
-            })
-            .when(!lib_active, |d| {
-                d.border_color(Hsla::transparent_black())
-                    .hover(move |s| s.bg(tab_hover_bg))
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.update(cx, |st, cx| {
-                    st.active_tab = ActiveTab::Library;
-                    cx.notify();
-                });
-            }))
-            .child(
-                icon("library", 14., lib_fg).when(!lib_active, |el| {
-                    el.group_hover(lib_group.clone(), move |s| s.text_color(hover_fg))
-                }),
-            );
-        if !compact_library_tab {
-            lib_chip = lib_chip.child(
-                div()
-                    .text_size(px(13. * theme.scale))
-                    .font_weight(if lib_active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(lib_fg)
-                    .whitespace_nowrap()
-                    .when(!lib_active, |d| {
-                        d.group_hover(lib_group, move |s| s.text_color(hover_fg))
-                    })
-                    .child("Library"),
-            );
-        }
-        strip = strip.child(lib_chip);
-
-        // Closable tabs in user-reordered order (drag-to-reorder enabled)
-        for (target_index, tab) in closable_tabs.iter().enumerate() {
-            let (chip_id, inner_id, close_id, tab_icon, title, is_settings) = match tab {
-                ActiveTab::Library => continue,
+        // All open tabs (including Library) in user-reordered order (drag-to-reorder enabled)
+        for (target_index, tab) in all_tabs.iter().enumerate() {
+            let (chip_id, inner_id, close_id, tab_icon, title, is_library, is_settings) = match tab
+            {
+                ActiveTab::Library => (
+                    SharedString::from("topbar-tab-library"),
+                    SharedString::from("topbar-library-tab"),
+                    None,
+                    "library",
+                    SharedString::from("Library"),
+                    true,
+                    false,
+                ),
                 ActiveTab::Reader(id) => {
                     let info = reader_tabs.iter().find(|t| t.id == *id);
                     let tab_icon = info
@@ -942,9 +898,10 @@ impl TopBarView {
                     (
                         SharedString::from(format!("topbar-tab-reader-{id}")),
                         SharedString::from(format!("topbar-reader-tab-{id}")),
-                        SharedString::from(format!("topbar-reader-close-{id}")),
+                        Some(SharedString::from(format!("topbar-reader-close-{id}"))),
                         tab_icon,
                         title,
+                        false,
                         false,
                     )
                 }
@@ -958,32 +915,37 @@ impl TopBarView {
                     (
                         SharedString::from(format!("topbar-tab-note-{id}")),
                         SharedString::from(format!("topbar-note-tab-{id}")),
-                        SharedString::from(format!("topbar-note-close-{id}")),
+                        Some(SharedString::from(format!("topbar-note-close-{id}"))),
                         "file-pen",
                         title,
+                        false,
                         false,
                     )
                 }
                 ActiveTab::NewTab(id) => (
                     SharedString::from(format!("topbar-tab-new-{id}")),
                     SharedString::from(format!("topbar-new-tab-inner-{id}")),
-                    SharedString::from(format!("topbar-new-close-{id}")),
+                    Some(SharedString::from(format!("topbar-new-close-{id}"))),
                     "sparkles",
                     SharedString::from("New Tab"),
+                    false,
                     false,
                 ),
                 ActiveTab::Settings => (
                     SharedString::from("topbar-settings-tab-chip"),
                     SharedString::from("topbar-settings-tab"),
-                    SharedString::from("topbar-settings-close"),
+                    Some(SharedString::from("topbar-settings-close")),
                     "settings",
                     SharedString::from("Settings"),
+                    false,
                     true,
                 ),
             };
 
             let is_active = active_tab == tab;
-            let fg = if is_active {
+            let is_split_companion = !is_active
+                && tab_split.is_some_and(|s| s.primary == *tab || s.secondary == *tab);
+            let fg = if is_active || is_split_companion {
                 theme.foreground
             } else {
                 theme.muted_foreground
@@ -992,6 +954,7 @@ impl TopBarView {
             let tab_for_select = tab.clone();
             let tab_for_mid = tab.clone();
             let tab_for_close = tab.clone();
+            let tab_for_menu = tab.clone();
             let target_for_drag_over = tab.clone();
             let target_for_drop = tab.clone();
             let drag_payload = DragTabPayload {
@@ -1005,147 +968,228 @@ impl TopBarView {
                 .id(inner_id)
                 .flex()
                 .h_full()
-                .min_w_0()
-                .flex_1()
                 .items_center()
-                .gap(px(if narrow { 5. } else { 6. }))
-                .pl(px(if narrow { 8. } else { 12. }))
-                .pr(px(4.))
+                .gap(px(if narrow && !is_library { 5. } else { 6. }))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let target = tab_for_select.clone();
                     this.state.update(cx, |st, cx| {
-                        st.active_tab = target;
-                        cx.notify();
+                        st.select_tab(target, cx);
                     });
-                }))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, _, cx| {
-                        let target = tab_for_mid.clone();
-                        this.state.update(cx, |st, cx| {
-                            close_tab(st, &target, cx);
-                        });
-                    }),
-                )
-                .child(
-                    icon(tab_icon, 14., fg).when(!is_active, |el| {
-                        el.group_hover(chip_group.clone(), move |s| s.text_color(hover_fg))
-                    }),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(13. * theme.scale))
-                        .font_weight(if is_active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(fg)
-                        .when(!is_active, |d| {
-                            d.group_hover(chip_group.clone(), move |s| s.text_color(hover_fg))
-                        })
-                        .child(title),
-                );
+                }));
+
+            if is_library {
+                inner = inner.px(px(if compact_library_tab { 8. } else { 12. }));
+            } else {
+                inner = inner
+                    .min_w_0()
+                    .flex_1()
+                    .pl(px(if narrow { 8. } else { 12. }))
+                    .pr(px(4.))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            let target = tab_for_mid.clone();
+                            this.state.update(cx, |st, cx| {
+                                close_tab(st, &target, cx);
+                            });
+                        }),
+                    );
+            }
+
+            let show_label = !(is_library && compact_library_tab);
+            inner = inner.child(
+                icon(tab_icon, 14., fg).when(!is_active && !is_split_companion, |el| {
+                    el.group_hover(chip_group.clone(), move |s| s.text_color(hover_fg))
+                }),
+            );
+            if show_label {
+                let mut label = div()
+                    .whitespace_nowrap()
+                    .text_size(px(13. * theme.scale))
+                    .font_weight(if is_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(fg)
+                    .when(!is_active && !is_split_companion, |d| {
+                        d.group_hover(chip_group.clone(), move |s| s.text_color(hover_fg))
+                    });
+                if !is_library {
+                    label = label.min_w_0().flex_1().overflow_hidden().text_ellipsis();
+                }
+                inner = inner.child(label.child(title));
+            }
             if is_settings {
                 inner = inner.debug_selector(|| "topbar-settings-tab".into());
             }
 
-            let mut close_btn = div()
-                .id(close_id)
+            let mut chip = div()
+                .id(chip_id)
+                .group(chip_group)
                 .flex()
-                .size(px(22.))
-                .flex_none()
+                .h(px(30.))
                 .items_center()
-                .justify_center()
-                .rounded(px(4.))
+                .rounded(px(6.))
+                .border_1()
                 .cursor_pointer()
-                .hover(move |s| s.bg(close_hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let target = tab_for_close.clone();
-                    this.state.update(cx, |st, cx| {
-                        close_tab(st, &target, cx);
-                    });
-                }))
-                .child(icon("x", 12., theme.muted_foreground));
-            if is_settings {
-                close_btn = close_btn.debug_selector(|| "topbar-settings-close".into());
+                .when(is_library, |d| {
+                    d.flex_none()
+                        .debug_selector(|| "topbar-tab-library".into())
+                })
+                .when(!is_library, |d| {
+                    d.min_w(px(56.))
+                        .max_w(px(tab_max_w))
+                        .flex_shrink(1.0)
+                        .overflow_hidden()
+                        .pr(px(3.))
+                })
+                .when(is_active, |d| {
+                    d.bg(theme.background)
+                        .border_color(theme.border)
+                        .shadow(theme.sm_shadow())
+                })
+                .when(is_split_companion, |d| {
+                    d.bg(theme.primary_soft).border_color(theme.primary_line)
+                })
+                .when(!is_active && !is_split_companion, |d| {
+                    d.border_color(Hsla::transparent_black())
+                        .hover(move |s| s.bg(tab_hover_bg))
+                })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                        cx.stop_propagation();
+                        let tab = tab_for_menu.clone();
+                        let pos = ev.position;
+                        this.state.update(cx, |st, cx| {
+                            let mut items = vec![
+                                menu_action(
+                                    "Split Side by Side",
+                                    Some("columns-2"),
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    MenuAction::SplitTabVertical(Some(tab.clone())),
+                                ),
+                                menu_action(
+                                    "Split Top & Bottom",
+                                    Some("rows"),
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    MenuAction::SplitTabHorizontal(Some(tab.clone())),
+                                ),
+                            ];
+                            if st.tab_split.is_some() {
+                                items.push(PopupMenuItem::Separator);
+                                items.push(menu_action(
+                                    "Swap Split Panes",
+                                    Some("arrow-left-right"),
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    MenuAction::SwapSplitPanes,
+                                ));
+                                items.push(menu_action(
+                                    "Close Split View",
+                                    Some("x"),
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    MenuAction::CloseTabSplit,
+                                ));
+                            }
+                            if tab != ActiveTab::Library {
+                                items.push(PopupMenuItem::Separator);
+                                items.push(menu_action(
+                                    "Close Tab",
+                                    Some("x"),
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    MenuAction::CloseTab(tab),
+                                ));
+                            }
+                            st.open_popup_menu(pos, 224., items, cx);
+                        });
+                    }),
+                )
+                .on_drag(
+                    drag_payload,
+                    |payload: &DragTabPayload,
+                     _pos: Point<Pixels>,
+                     _window: &mut Window,
+                     cx: &mut App| {
+                        cx.new(|_| DragTabGhost {
+                            title: payload.title.clone(),
+                            icon: payload.icon,
+                        })
+                    },
+                )
+                .drag_over::<DragTabPayload>(
+                    move |style, payload: &DragTabPayload, _window, _cx| {
+                        if payload.tab == target_for_drag_over {
+                            return style;
+                        }
+                        let s = style.bg(drop_bg).border_color(drop_border);
+                        if payload.index < target_index {
+                            s.border_r_2()
+                        } else {
+                            s.border_l_2()
+                        }
+                    },
+                )
+                .on_drop::<DragTabPayload>(cx.listener(
+                    move |this, payload: &DragTabPayload, _window, cx| {
+                        if payload.tab != target_for_drop {
+                            let dragged = payload.tab.clone();
+                            let target = target_for_drop.clone();
+                            let place_after = payload.index < target_index;
+                            this.state.update(cx, |st, cx| {
+                                st.reorder_tab(&dragged, &target, place_after, cx);
+                            });
+                        }
+                    },
+                ))
+                .child(inner);
+
+            if let Some(close_id) = close_id {
+                let mut close_btn = div()
+                    .id(close_id)
+                    .flex()
+                    .size(px(22.))
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(close_hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let target = tab_for_close.clone();
+                        this.state.update(cx, |st, cx| {
+                            close_tab(st, &target, cx);
+                        });
+                    }))
+                    .child(icon("x", 12., theme.muted_foreground));
+                if is_settings {
+                    close_btn = close_btn.debug_selector(|| "topbar-settings-close".into());
+                }
+                chip = chip.child(close_btn);
             }
 
-            strip = strip.child(
-                div()
-                    .id(chip_id)
-                    .group(chip_group)
-                    .flex()
-                    .h(px(30.))
-                    .min_w(px(56.))
-                    .max_w(px(tab_max_w))
-                    .flex_shrink(1.0)
-                    .overflow_hidden()
-                    .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .pr(px(3.))
-                    .cursor_pointer()
-                    .when(is_active, |d| {
-                        d.bg(theme.background)
-                            .border_color(theme.border)
-                            .shadow(theme.sm_shadow())
-                    })
-                    .when(!is_active, |d| {
-                        d.border_color(Hsla::transparent_black())
-                            .hover(move |s| s.bg(tab_hover_bg))
-                    })
-                    .on_drag(
-                        drag_payload,
-                        |payload: &DragTabPayload,
-                         _pos: Point<Pixels>,
-                         _window: &mut Window,
-                         cx: &mut App| {
-                            cx.new(|_| DragTabGhost {
-                                title: payload.title.clone(),
-                                icon: payload.icon,
-                            })
-                        },
-                    )
-                    .drag_over::<DragTabPayload>(
-                        move |style, payload: &DragTabPayload, _window, _cx| {
-                            if payload.tab == target_for_drag_over {
-                                return style;
-                            }
-                            let s = style.bg(drop_bg).border_color(drop_border);
-                            if payload.index < target_index {
-                                s.border_r_2()
-                            } else {
-                                s.border_l_2()
-                            }
-                        },
-                    )
-                    .on_drop::<DragTabPayload>(cx.listener(
-                        move |this, payload: &DragTabPayload, _window, cx| {
-                            if payload.tab != target_for_drop {
-                                let dragged = payload.tab.clone();
-                                let target = target_for_drop.clone();
-                                let place_after = payload.index < target_index;
-                                this.state.update(cx, |st, cx| {
-                                    st.reorder_tab(&dragged, &target, place_after, cx);
-                                });
-                            }
-                        },
-                    ))
-                    .child(inner)
-                    .child(close_btn),
-            );
+            strip = strip.child(chip);
         }
 
-        // `+` New Tab button (also accepts drops to move a tab to the end)
-        let last_closable_tab = closable_tabs.last().cloned();
+        // `+` New Tab button (also accepts drops to move any tab, including Library, to the end)
+        let last_tab = all_tabs.last().cloned();
         let mut new_tab_btn = div()
             .id("topbar-new-tab")
             .debug_selector(|| "topbar-new-tab".into())
@@ -1169,7 +1213,7 @@ impl TopBarView {
                 icon("plus", 14., theme.muted_foreground)
                     .group_hover("topbar-new-tab", move |s| s.text_color(hover_fg)),
             );
-        if let Some(last_tab) = last_closable_tab {
+        if let Some(last_tab) = last_tab {
             let last_for_over = last_tab.clone();
             new_tab_btn = new_tab_btn
                 .drag_over::<DragTabPayload>(
@@ -1209,16 +1253,20 @@ impl TopBarView {
         strip
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_right_controls(
         &self,
-        on_library: bool,
+        library_visible: bool,
         right_open: bool,
         settings_active: bool,
+        split_orientation: Option<SplitTabOrientation>,
         is_narrow: bool,
         win_caption_gap: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let split_btn_size = if is_narrow { 24. } else { 28. };
+        let split_icon_size = if is_narrow { 14. } else { 16. };
         div()
             .id("topbar-right-controls")
             .debug_selector(|| "topbar-right-controls".into())
@@ -1233,7 +1281,7 @@ impl TopBarView {
             .child(
                 div()
                     .flex_none()
-                    .when(!on_library, |d| d.opacity(0.3))
+                    .when(!library_visible, |d| d.opacity(0.3))
                     .child(
                         icon_button(
                             "topbar-right-toggle",
@@ -1245,7 +1293,7 @@ impl TopBarView {
                             theme,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if !on_library {
+                            if !library_visible {
                                 return;
                             }
                             this.state.update(cx, |st, cx| {
@@ -1255,6 +1303,44 @@ impl TopBarView {
                             });
                         })),
                     ),
+            )
+            // Split side by side
+            .child(
+                icon_button(
+                    "topbar-split-vertical",
+                    "columns-2",
+                    split_btn_size,
+                    split_icon_size,
+                    split_orientation == Some(SplitTabOrientation::Vertical),
+                    false,
+                    theme,
+                )
+                .debug_selector(|| "topbar-split-vertical".into())
+                .tooltip(topbar_tooltip("Split side by side"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.toggle_or_set_split(SplitTabOrientation::Vertical, None, cx);
+                    });
+                })),
+            )
+            // Split top & bottom
+            .child(
+                icon_button(
+                    "topbar-split-horizontal",
+                    "rows",
+                    split_btn_size,
+                    split_icon_size,
+                    split_orientation == Some(SplitTabOrientation::Horizontal),
+                    false,
+                    theme,
+                )
+                .debug_selector(|| "topbar-split-horizontal".into())
+                .tooltip(topbar_tooltip("Split top & bottom"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.toggle_or_set_split(SplitTabOrientation::Horizontal, None, cx);
+                    });
+                })),
             )
             // Settings gear
             .child(
@@ -1331,4 +1417,32 @@ fn menu_action(
         disabled,
         action,
     }
+}
+
+struct TopBarTooltip(SharedString);
+
+impl Render for TopBarTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .max_w(px(240.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .text_size(px(11.5 * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(self.0.clone())
+    }
+}
+
+fn topbar_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_window, cx| cx.new(|_| TopBarTooltip(text.clone())).into()
 }

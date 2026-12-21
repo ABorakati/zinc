@@ -229,7 +229,8 @@ pub struct AppState {
     pub note_tabs: Vec<NoteTabInfo>,
     pub new_tabs: Vec<String>,
     next_new_tab_seq: u64,
-    pub closable_tab_order: Vec<ActiveTab>,
+    pub tab_strip_order: Vec<ActiveTab>,
+    pub tab_split: Option<TabSplitState>,
     #[cfg(not(target_arch = "wasm32"))]
     institutional_pdf: fulltext_attach::InstitutionalPdfState,
     pub settings_open: bool,
@@ -1238,7 +1239,8 @@ impl AppState {
             note_tabs: Vec::new(),
             new_tabs: Vec::new(),
             next_new_tab_seq: 1,
-            closable_tab_order: Vec::new(),
+            tab_strip_order: vec![ActiveTab::Library],
+            tab_split: None,
             #[cfg(not(target_arch = "wasm32"))]
             institutional_pdf: Default::default(),
             settings_open: false,
@@ -5887,7 +5889,7 @@ impl AppState {
         zn_ui_theme::ensure_font_family_loaded(cx, "Literata");
         zn_ui_theme::ensure_font_family_loaded(cx, "Source Serif 4");
         if self.reader_tabs.iter().any(|t| t.id == att_key) {
-            self.active_tab = ActiveTab::Reader(att_key.to_owned());
+            self.route_activated_tab_in_split(&ActiveTab::Reader(att_key.to_owned()));
             cx.notify();
             return;
         }
@@ -6024,10 +6026,11 @@ impl AppState {
             content_type,
         });
         let tab_ref = ActiveTab::Reader(att_key.to_owned());
-        if !self.closable_tab_order.contains(&tab_ref) {
-            self.closable_tab_order.push(tab_ref.clone());
+        self.sync_tab_strip_order();
+        if !self.tab_strip_order.contains(&tab_ref) {
+            self.tab_strip_order.push(tab_ref.clone());
         }
-        self.active_tab = tab_ref;
+        self.route_activated_tab_in_split(&tab_ref);
         if let Ok(ph) = self.plugin_host.lock() {
             if let Some(ctx) = ph.host_context() {
                 ctx.set_reader_active(
@@ -6045,11 +6048,15 @@ impl AppState {
     pub fn close_reader_tab(&mut self, att_key: &str, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         self.institutional_pdf.remove_tab(att_key);
+        let closed = ActiveTab::Reader(att_key.to_owned());
+        let was_active = self.active_tab == closed;
         self.reader_tabs.retain(|t| t.id != att_key);
-        self.closable_tab_order
+        self.tab_strip_order
             .retain(|t| !matches!(t, ActiveTab::Reader(id) if id == att_key));
-        if self.active_tab == ActiveTab::Reader(att_key.to_owned()) {
+        if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
+        }
+        if was_active {
             if let Ok(ph) = self.plugin_host.lock() {
                 if let Some(ctx) = ph.host_context() {
                     ctx.set_reader_active(None, None, 0, 1.0, None);
@@ -6059,14 +6066,13 @@ impl AppState {
         cx.notify();
     }
 
-    /// Reconciles `closable_tab_order` with live `reader_tabs`, `note_tabs`, `new_tabs`, and
-    /// `settings_open` so tabs appear in user-reordered order even if a caller pushed directly to
-    /// `reader_tabs` or toggled `settings_open`.
-    pub fn closable_tabs_in_order(&self) -> Vec<ActiveTab> {
+    /// Reconciles `tab_strip_order` with live tabs (`ActiveTab::Library` is always live, along
+    /// with `reader_tabs`, `note_tabs`, `new_tabs`, and `settings_open`) in user-reordered order.
+    pub fn all_tabs_in_order(&self) -> Vec<ActiveTab> {
         let mut live: Vec<ActiveTab> = Vec::new();
-        for tab in &self.closable_tab_order {
+        for tab in &self.tab_strip_order {
             let exists = match tab {
-                ActiveTab::Library => false,
+                ActiveTab::Library => true,
                 ActiveTab::Reader(id) => self.reader_tabs.iter().any(|t| t.id == *id),
                 ActiveTab::Note(id) => self.note_tabs.iter().any(|t| t.id == *id),
                 ActiveTab::NewTab(id) => self.new_tabs.iter().any(|t| t == id),
@@ -6075,6 +6081,9 @@ impl AppState {
             if exists && !live.contains(tab) {
                 live.push(tab.clone());
             }
+        }
+        if !live.contains(&ActiveTab::Library) {
+            live.insert(0, ActiveTab::Library);
         }
         for t in &self.reader_tabs {
             let tab = ActiveTab::Reader(t.id.clone());
@@ -6100,12 +6109,20 @@ impl AppState {
         live
     }
 
-    fn sync_closable_tab_order(&mut self) {
-        self.closable_tab_order = self.closable_tabs_in_order();
+    /// Reconciles live closable tabs (`reader_tabs`, `note_tabs`, `new_tabs`, and `settings_open`)
+    /// in user-reordered order, excluding `ActiveTab::Library`.
+    pub fn closable_tabs_in_order(&self) -> Vec<ActiveTab> {
+        self.all_tabs_in_order()
+            .into_iter()
+            .filter(|t| *t != ActiveTab::Library)
+            .collect()
     }
 
-    /// Reorder a closable tab before or after `target` in the top tab strip.
-    /// `ActiveTab::Library` stays pinned first and cannot be moved or displaced.
+    fn sync_tab_strip_order(&mut self) {
+        self.tab_strip_order = self.all_tabs_in_order();
+    }
+
+    /// Reorder any open tab (including `ActiveTab::Library`) before or after `target` in the top tab strip.
     pub fn reorder_tab(
         &mut self,
         dragged: &ActiveTab,
@@ -6113,19 +6130,19 @@ impl AppState {
         place_after: bool,
         cx: &mut Context<Self>,
     ) {
-        if *dragged == ActiveTab::Library || *target == ActiveTab::Library || dragged == target {
+        if dragged == target {
             return;
         }
-        self.sync_closable_tab_order();
-        let Some(from_idx) = self.closable_tab_order.iter().position(|t| t == dragged) else {
+        self.sync_tab_strip_order();
+        let Some(from_idx) = self.tab_strip_order.iter().position(|t| t == dragged) else {
             return;
         };
-        if !self.closable_tab_order.iter().any(|t| t == target) {
+        if !self.tab_strip_order.iter().any(|t| t == target) {
             return;
         }
-        let item = self.closable_tab_order.remove(from_idx);
-        let Some(target_idx) = self.closable_tab_order.iter().position(|t| t == target) else {
-            self.closable_tab_order.push(item);
+        let item = self.tab_strip_order.remove(from_idx);
+        let Some(target_idx) = self.tab_strip_order.iter().position(|t| t == target) else {
+            self.tab_strip_order.push(item);
             return;
         };
         let insert_idx = if place_after {
@@ -6133,11 +6150,11 @@ impl AppState {
         } else {
             target_idx
         };
-        self.closable_tab_order.insert(insert_idx, item);
+        self.tab_strip_order.insert(insert_idx, item);
 
         // Keep `reader_tabs` and `note_tabs` in matching relative order for any consumers iterating them.
         let mut new_readers = Vec::with_capacity(self.reader_tabs.len());
-        for tab in &self.closable_tab_order {
+        for tab in &self.tab_strip_order {
             if let ActiveTab::Reader(id) = tab {
                 if let Some(pos) = self.reader_tabs.iter().position(|r| r.id == *id) {
                     new_readers.push(self.reader_tabs.remove(pos));
@@ -6148,7 +6165,7 @@ impl AppState {
         self.reader_tabs = new_readers;
 
         let mut new_notes = Vec::with_capacity(self.note_tabs.len());
-        for tab in &self.closable_tab_order {
+        for tab in &self.tab_strip_order {
             if let ActiveTab::Note(id) = tab {
                 if let Some(pos) = self.note_tabs.iter().position(|n| n.id == *id) {
                     new_notes.push(self.note_tabs.remove(pos));
@@ -6161,24 +6178,222 @@ impl AppState {
         cx.notify();
     }
 
+    /// True if `tab` is currently visible (either the active tab or one of the two split panes).
+    pub fn is_tab_visible(&self, tab: &ActiveTab) -> bool {
+        self.active_tab == *tab
+            || self
+                .tab_split
+                .as_ref()
+                .is_some_and(|s| s.primary == *tab || s.secondary == *tab)
+    }
+
+    /// Activate `tab`, updating split pane focus or replacing the focused pane when split is active.
+    pub fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
+        self.route_activated_tab_in_split(&tab);
+        cx.notify();
+    }
+
+    /// Move focus to `pane` within the active 2-pane split tab view.
+    pub fn focus_split_pane(&mut self, pane: SplitTabPane, cx: &mut Context<Self>) {
+        if let Some(ref mut split) = self.tab_split {
+            split.focused = pane;
+            self.active_tab = match pane {
+                SplitTabPane::Primary => split.primary.clone(),
+                SplitTabPane::Secondary => split.secondary.clone(),
+            };
+            cx.notify();
+        }
+    }
+
+    /// Enter, update, or toggle a 2-pane split tab view (strictly two distinct open tabs max).
+    pub fn toggle_or_set_split(
+        &mut self,
+        orientation: SplitTabOrientation,
+        companion: Option<ActiveTab>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(comp) = companion {
+            let primary = self.active_tab.clone();
+            if comp == primary {
+                self.toggle_or_set_split(orientation, None, cx);
+                return;
+            }
+            let ratio = self.tab_split.as_ref().map(|s| s.ratio).unwrap_or(0.5);
+            self.tab_split = Some(TabSplitState {
+                orientation,
+                primary,
+                secondary: comp.clone(),
+                focused: SplitTabPane::Secondary,
+                ratio,
+            });
+            self.active_tab = comp;
+            cx.notify();
+            return;
+        }
+        if let Some(current_orientation) = self.tab_split.as_ref().map(|s| s.orientation) {
+            if current_orientation == orientation {
+                self.close_tab_split(cx);
+            } else if let Some(ref mut split) = self.tab_split {
+                split.orientation = orientation;
+                cx.notify();
+            }
+            return;
+        }
+        let primary = self.active_tab.clone();
+        let secondary = match self
+            .all_tabs_in_order()
+            .into_iter()
+            .rev()
+            .find(|t| *t != primary)
+        {
+            Some(t) => t,
+            None => {
+                let id = format!("newtab-{}", self.next_new_tab_seq);
+                self.next_new_tab_seq = self.next_new_tab_seq.saturating_add(1);
+                self.sync_tab_strip_order();
+                self.new_tabs.push(id.clone());
+                let nt = ActiveTab::NewTab(id);
+                self.tab_strip_order.push(nt.clone());
+                nt
+            }
+        };
+        self.tab_split = Some(TabSplitState {
+            orientation,
+            primary,
+            secondary: secondary.clone(),
+            focused: SplitTabPane::Secondary,
+            ratio: 0.5,
+        });
+        self.active_tab = secondary;
+        cx.notify();
+    }
+
+    /// Update the primary pane size fraction in the active split view (clamped to `0.20..=0.80`).
+    pub fn set_split_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        if !ratio.is_finite() {
+            return;
+        }
+        let clamped = ratio.clamp(0.20, 0.80);
+        if let Some(ref mut split) = self.tab_split {
+            if (split.ratio - clamped).abs() > 0.001 {
+                split.ratio = clamped;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Swap the primary and secondary panes while keeping the same tab focused.
+    pub fn swap_split_panes(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref mut split) = self.tab_split {
+            std::mem::swap(&mut split.primary, &mut split.secondary);
+            split.focused = match split.focused {
+                SplitTabPane::Primary => SplitTabPane::Secondary,
+                SplitTabPane::Secondary => SplitTabPane::Primary,
+            };
+            cx.notify();
+        }
+    }
+
+    /// Exit split tab view, keeping the focused pane's tab active.
+    pub fn close_tab_split(&mut self, cx: &mut Context<Self>) {
+        if let Some(split) = self.tab_split.take() {
+            self.active_tab = match split.focused {
+                SplitTabPane::Primary => split.primary,
+                SplitTabPane::Secondary => split.secondary,
+            };
+            cx.notify();
+        }
+    }
+
+    /// Exit split tab view by dismissing `pane`, keeping the surviving pane active.
+    pub fn close_split_pane(&mut self, pane: SplitTabPane, cx: &mut Context<Self>) {
+        if let Some(split) = self.tab_split.take() {
+            self.active_tab = match pane {
+                SplitTabPane::Primary => split.secondary,
+                SplitTabPane::Secondary => split.primary,
+            };
+            cx.notify();
+        }
+    }
+
+    fn reconcile_tab_split_after_close(&mut self, closed: &ActiveTab) -> bool {
+        let Some(split) = self.tab_split.take() else {
+            return false;
+        };
+        if split.primary == *closed {
+            self.active_tab = split.secondary;
+            true
+        } else if split.secondary == *closed {
+            self.active_tab = split.primary;
+            true
+        } else {
+            self.tab_split = Some(split);
+            false
+        }
+    }
+
+    fn replace_tab_in_split(&mut self, old: &ActiveTab, new: &ActiveTab) {
+        let Some(mut split) = self.tab_split.take() else {
+            return;
+        };
+        if split.primary == *old {
+            if split.secondary == *new {
+                self.active_tab = new.clone();
+                return;
+            }
+            split.primary = new.clone();
+            if split.focused == SplitTabPane::Primary {
+                self.active_tab = new.clone();
+            }
+        } else if split.secondary == *old {
+            if split.primary == *new {
+                self.active_tab = new.clone();
+                return;
+            }
+            split.secondary = new.clone();
+            if split.focused == SplitTabPane::Secondary {
+                self.active_tab = new.clone();
+            }
+        }
+        self.tab_split = Some(split);
+    }
+
+    fn route_activated_tab_in_split(&mut self, tab: &ActiveTab) {
+        if let Some(ref mut split) = self.tab_split {
+            if split.primary == *tab {
+                split.focused = SplitTabPane::Primary;
+            } else if split.secondary == *tab {
+                split.focused = SplitTabPane::Secondary;
+            } else {
+                match split.focused {
+                    SplitTabPane::Primary => split.primary = tab.clone(),
+                    SplitTabPane::Secondary => split.secondary = tab.clone(),
+                }
+            }
+        }
+        self.active_tab = tab.clone();
+    }
+
     /// Open a fresh New Tab start page (PDF Reader / Full-Screen Note Editor launcher).
     pub fn open_new_tab(&mut self, cx: &mut Context<Self>) -> String {
         let id = format!("newtab-{}", self.next_new_tab_seq);
         self.next_new_tab_seq = self.next_new_tab_seq.saturating_add(1);
-        self.sync_closable_tab_order();
+        self.sync_tab_strip_order();
         self.new_tabs.push(id.clone());
         let tab = ActiveTab::NewTab(id.clone());
-        self.closable_tab_order.push(tab.clone());
-        self.active_tab = tab;
+        self.tab_strip_order.push(tab.clone());
+        self.route_activated_tab_in_split(&tab);
         cx.notify();
         id
     }
 
     pub fn close_new_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        let closed = ActiveTab::NewTab(id.to_owned());
+        let was_active = self.active_tab == closed;
         self.new_tabs.retain(|t| t != id);
-        self.closable_tab_order
+        self.tab_strip_order
             .retain(|t| !matches!(t, ActiveTab::NewTab(tid) if tid == id));
-        if self.active_tab == ActiveTab::NewTab(id.to_owned()) {
+        if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
         }
         cx.notify();
@@ -6194,7 +6409,7 @@ impl AppState {
         replace_new_tab: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        self.sync_closable_tab_order();
+        self.sync_tab_strip_order();
         let tab = ActiveTab::Note(note_key.to_owned());
         let clean_title = if title.trim().is_empty() {
             "Untitled Note".to_owned()
@@ -6207,11 +6422,12 @@ impl AppState {
                 existing.parent_key = parent_key;
             }
             if let Some(nt_id) = replace_new_tab {
+                let old_nt = ActiveTab::NewTab(nt_id.to_owned());
                 self.new_tabs.retain(|t| t != nt_id);
-                self.closable_tab_order
-                    .retain(|t| !matches!(t, ActiveTab::NewTab(tid) if tid == nt_id));
+                self.tab_strip_order.retain(|t| *t != old_nt);
+                self.replace_tab_in_split(&old_nt, &tab);
             }
-            self.active_tab = tab;
+            self.route_activated_tab_in_split(&tab);
             cx.notify();
             return;
         }
@@ -6221,20 +6437,18 @@ impl AppState {
             title: clean_title,
         });
         if let Some(nt_id) = replace_new_tab {
+            let old_nt = ActiveTab::NewTab(nt_id.to_owned());
             self.new_tabs.retain(|t| t != nt_id);
-            if let Some(slot) = self
-                .closable_tab_order
-                .iter_mut()
-                .find(|t| matches!(t, ActiveTab::NewTab(tid) if tid == nt_id))
-            {
+            if let Some(slot) = self.tab_strip_order.iter_mut().find(|t| **t == old_nt) {
                 *slot = tab.clone();
             } else {
-                self.closable_tab_order.push(tab.clone());
+                self.tab_strip_order.push(tab.clone());
             }
+            self.replace_tab_in_split(&old_nt, &tab);
         } else {
-            self.closable_tab_order.push(tab.clone());
+            self.tab_strip_order.push(tab.clone());
         }
-        self.active_tab = tab;
+        self.route_activated_tab_in_split(&tab);
         cx.notify();
     }
 
@@ -6253,10 +6467,12 @@ impl AppState {
     }
 
     pub fn close_note_tab(&mut self, note_key: &str, cx: &mut Context<Self>) {
+        let closed = ActiveTab::Note(note_key.to_owned());
+        let was_active = self.active_tab == closed;
         self.note_tabs.retain(|t| t.id != note_key);
-        self.closable_tab_order
+        self.tab_strip_order
             .retain(|t| !matches!(t, ActiveTab::Note(id) if id == note_key));
-        if self.active_tab == ActiveTab::Note(note_key.to_owned()) {
+        if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
         }
         cx.notify();
@@ -6313,30 +6529,30 @@ impl AppState {
         replace_new_tab: &str,
         cx: &mut Context<Self>,
     ) {
-        self.sync_closable_tab_order();
+        self.sync_tab_strip_order();
+        let old_nt = ActiveTab::NewTab(replace_new_tab.to_owned());
+        let new_tab = ActiveTab::Reader(att_key.to_owned());
         let already_open = self.reader_tabs.iter().any(|t| t.id == att_key);
-        let new_tab_pos = self
-            .closable_tab_order
-            .iter()
-            .position(|t| matches!(t, ActiveTab::NewTab(id) if id == replace_new_tab));
+        let new_tab_pos = self.tab_strip_order.iter().position(|t| *t == old_nt);
+        let prev_split = self.tab_split.clone();
         self.open_attachment_tab(att_key, title, item_key, cx);
         // Only remove/replace the NewTab if the attachment actually opened as a reader tab
         // (external attachments open in the OS app and leave `reader_tabs` unchanged).
         if self.reader_tabs.iter().any(|t| t.id == att_key) {
             self.new_tabs.retain(|t| t != replace_new_tab);
             if already_open {
-                self.closable_tab_order
-                    .retain(|t| !matches!(t, ActiveTab::NewTab(id) if id == replace_new_tab));
+                self.tab_strip_order.retain(|t| *t != old_nt);
             } else if let Some(pos) = new_tab_pos {
-                self.closable_tab_order
-                    .retain(|t| !matches!(t, ActiveTab::Reader(id) if id == att_key));
-                if let Some(slot) = self.closable_tab_order.get_mut(pos) {
-                    *slot = ActiveTab::Reader(att_key.to_owned());
+                self.tab_strip_order.retain(|t| *t != new_tab);
+                if let Some(slot) = self.tab_strip_order.get_mut(pos) {
+                    *slot = new_tab.clone();
                 } else {
-                    self.closable_tab_order
-                        .push(ActiveTab::Reader(att_key.to_owned()));
+                    self.tab_strip_order.push(new_tab.clone());
                 }
             }
+            self.tab_split = prev_split;
+            self.replace_tab_in_split(&old_nt, &new_tab);
+            self.route_activated_tab_in_split(&new_tab);
             cx.notify();
         }
     }
@@ -6514,19 +6730,19 @@ impl AppState {
         if is_cite_section(&self.settings_section) {
             self.ensure_cite_preview(cx);
         }
-        self.sync_closable_tab_order();
-        if !self.closable_tab_order.contains(&ActiveTab::Settings) {
-            self.closable_tab_order.push(ActiveTab::Settings);
+        self.sync_tab_strip_order();
+        if !self.tab_strip_order.contains(&ActiveTab::Settings) {
+            self.tab_strip_order.push(ActiveTab::Settings);
         }
-        self.active_tab = ActiveTab::Settings;
+        self.route_activated_tab_in_split(&ActiveTab::Settings);
         cx.notify();
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        let was_active = self.active_tab == ActiveTab::Settings;
         self.settings_open = false;
-        self.closable_tab_order
-            .retain(|t| *t != ActiveTab::Settings);
-        if self.active_tab == ActiveTab::Settings {
+        self.tab_strip_order.retain(|t| *t != ActiveTab::Settings);
+        if !self.reconcile_tab_split_after_close(&ActiveTab::Settings) && was_active {
             self.active_tab = ActiveTab::Library;
         }
         cx.notify();
@@ -8254,6 +8470,25 @@ impl AppState {
             MenuAction::MoveItemSection { section, how } => {
                 self.apply_section_move(section, how, cx);
             }
+            MenuAction::SplitTabVertical(companion) => {
+                self.toggle_or_set_split(SplitTabOrientation::Vertical, companion, cx);
+            }
+            MenuAction::SplitTabHorizontal(companion) => {
+                self.toggle_or_set_split(SplitTabOrientation::Horizontal, companion, cx);
+            }
+            MenuAction::SwapSplitPanes => {
+                self.swap_split_panes(cx);
+            }
+            MenuAction::CloseTabSplit => {
+                self.close_tab_split(cx);
+            }
+            MenuAction::CloseTab(tab) => match tab {
+                ActiveTab::Library => {}
+                ActiveTab::Reader(id) => self.close_reader_tab(&id, cx),
+                ActiveTab::Note(id) => self.close_note_tab(&id, cx),
+                ActiveTab::NewTab(id) => self.close_new_tab(&id, cx),
+                ActiveTab::Settings => self.close_settings(cx),
+            },
             MenuAction::Extra(extra_action) => self.run_extra_action(extra_action, previous_menu, cx),
             MenuAction::Noop => {
                 cx.notify();

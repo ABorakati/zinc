@@ -70,6 +70,21 @@ fn menu_action_opens_whats_new_modal_and_got_it_closes_it(cx: &mut TestAppContex
     ));
 
     draw_view(vcx, &overlay, 1200., 860.);
+    let releases = zn_ui_state::recent_release_notes();
+    let v070 = releases
+        .iter()
+        .find(|r| r.version == "0.7.0")
+        .expect("recent_release_notes() must contain 0.7.0");
+    assert_eq!(v070.date.as_deref(), Some("2026-12-21"));
+    for heading in ["Added", "Changed", "Fixed"] {
+        assert!(
+            v070.groups
+                .iter()
+                .any(|g| g.heading == heading && !g.items.is_empty()),
+            "0.7.0 must include non-empty `{heading}` group"
+        );
+    }
+
     for sel in [
         "whats-new-modal",
         "whats-new-close-btn",

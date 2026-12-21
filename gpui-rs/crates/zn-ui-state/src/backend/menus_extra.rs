@@ -1394,12 +1394,9 @@ pub enum GlobalKey {
 }
 
 impl AppState {
-    /// The tabs of the top bar, left to right: the pinned library tab followed by all open
-    /// closable tabs (documents, full-screen notes, new-tab pages, and Settings) in user order.
+    /// The tabs of the top bar, left to right, in user order (including `ActiveTab::Library`).
     pub fn tab_order(&self) -> Vec<ActiveTab> {
-        let mut order = vec![ActiveTab::Library];
-        order.extend(self.closable_tabs_in_order());
-        order
+        self.all_tabs_in_order()
     }
 
     /// Go `delta` tabs along, wrapping around (Ctrl+Tab and Ctrl+Shift+Tab).
@@ -1410,8 +1407,7 @@ impl AppState {
             .position(|t| *t == self.active_tab)
             .unwrap_or(0) as isize;
         let next = (at + delta).rem_euclid(order.len() as isize) as usize;
-        self.active_tab = order[next].clone();
-        cx.notify();
+        self.select_tab(order[next].clone(), cx);
     }
 
     /// The n-th tab (1 to 9); 9 is always the last tab, as in browsers and Zotero.
@@ -1422,9 +1418,8 @@ impl AppState {
         } else {
             n.saturating_sub(1)
         };
-        if let Some(tab) = order.get(index) {
-            self.active_tab = tab.clone();
-            cx.notify();
+        if let Some(tab) = order.get(index).cloned() {
+            self.select_tab(tab, cx);
         }
     }
 

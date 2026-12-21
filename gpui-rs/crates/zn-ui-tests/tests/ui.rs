@@ -32,6 +32,7 @@ mod fulltext_attach;
 mod fulltext_index;
 mod fulltext_proxy;
 mod grouped_list_full_library;
+mod headless_visual_showcase;
 mod import_wiring_ui;
 mod item_layout_overflow;
 mod item_list_and_scroll_ui;

@@ -1,4 +1,8 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
+use std::rc::Rc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
@@ -46,6 +50,8 @@ pub struct SidebarView {
     tags_scroll: ScrollHandle,
     tags_elastic: ElasticScroll,
     tags_inertia: ScrollInertia,
+    /// Cached filtered/sorted top `TAG_LIMIT` tags so renders avoid cloning `st.tags`.
+    tags_cache: Option<CachedVisibleTags>,
 }
 
 impl Focusable for SidebarView {
@@ -87,7 +93,24 @@ impl Render for DragCollectionGhost {
 
 impl SidebarView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        let mut last_snapshot =
+            SidebarObserveSnapshot::from_state(state.read(cx), cx.try_global::<ThemeTokens>());
+        cx.observe(&state, move |_, st, cx| {
+            let next =
+                SidebarObserveSnapshot::from_state(st.read(cx), cx.try_global::<ThemeTokens>());
+            let was_open = last_snapshot.left_open;
+            if !next.left_open && !was_open {
+                return;
+            }
+            if next == last_snapshot {
+                return;
+            }
+            last_snapshot = next;
+            if last_snapshot.left_open {
+                cx.notify();
+            }
+        })
+        .detach();
 
         let tag_filter_input = cx.new(|cx| {
             ZnTextInput::new("Filter tags…", cx)
@@ -134,6 +157,7 @@ impl SidebarView {
             tags_scroll: ScrollHandle::new(),
             tags_elastic: ElasticScroll::new(),
             tags_inertia: ScrollInertia::new(),
+            tags_cache: None,
         }
     }
 
@@ -301,9 +325,32 @@ impl SidebarView {
         let stretch = self.elastic.frame(elastic_on, window, cx);
         let tags_stretch = self.tags_elastic.frame(elastic_on, window, cx);
 
-        let snap = {
+        let (snap, has_visible_tags, total_filtered_tags, shown_tags) = {
             let st = self.state.read(cx);
-            SidebarSnapshot {
+            let (has_vis, total_filt, shown) = if st.tags_section_open {
+                let query_lower = st.tag_search_query.trim().to_ascii_lowercase();
+                let key = TagsCacheKey::from_state(st, query_lower);
+                let cache_hit = self.tags_cache.as_ref().is_some_and(|c| c.key == key);
+                if !cache_hit {
+                    let (has_vis, total_filt, shown) =
+                        compute_visible_tags_top(st, &key.query_lower);
+                    self.tags_cache = Some(CachedVisibleTags {
+                        key,
+                        has_visible_tags: has_vis,
+                        total_filtered: total_filt,
+                        shown,
+                    });
+                }
+                let cached = self.tags_cache.as_ref().expect("tags_cache populated");
+                (
+                    cached.has_visible_tags,
+                    cached.total_filtered,
+                    Rc::clone(&cached.shown),
+                )
+            } else {
+                (false, 0, Rc::from([]))
+            };
+            let snap = SidebarSnapshot {
                 library_id: st.library_id,
                 view: st.view.clone(),
                 library_section_open: st.library_section_open,
@@ -318,15 +365,11 @@ impl SidebarView {
                 expanded_collections: st.expanded_collections.clone(),
                 collection_styles: st.collection_styles.clone(),
                 libraries: st.libraries.clone(),
-                tags: if st.tags_section_open {
-                    st.visible_tags()
-                } else {
-                    Vec::new()
-                },
                 tag_colors: st.tag_colors.clone(),
                 tag_filter: st.tag_filter.clone(),
                 tag_search_query: st.tag_search_query.clone(),
-            }
+            };
+            (snap, has_vis, total_filt, shown)
         };
 
         let group_libs: Vec<Library> = snap
@@ -450,7 +493,16 @@ impl SidebarView {
                     ),
             )
             // Bottom TAGS pane
-            .child(self.render_tags_pane(&snap, tags_fraction, tags_stretch, &theme, cx))
+            .child(self.render_tags_pane(
+                &snap,
+                has_visible_tags,
+                total_filtered_tags,
+                &shown_tags,
+                tags_fraction,
+                tags_stretch,
+                &theme,
+                cx,
+            ))
     }
 
     fn render_library_section(
@@ -1623,9 +1675,13 @@ impl SidebarView {
         sec
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_tags_pane(
         &self,
         snap: &SidebarSnapshot,
+        has_visible_tags: bool,
+        total_filtered: usize,
+        shown_tags: &[TagCount],
         tags_fraction: f32,
         tags_stretch: f32,
         theme: &ThemeTokens,
@@ -1765,43 +1821,24 @@ impl SidebarView {
 
         pane = pane.child(search_bar);
 
-        // Filter & sort tags: colored tags first in position order, then alphabetical
-        let query = snap.tag_search_query.trim().to_ascii_lowercase();
-        let mut filtered: Vec<&TagCount> = snap
-            .tags
-            .iter()
-            .filter(|t| query.is_empty() || t.tag.to_ascii_lowercase().contains(&query))
-            .collect();
-        // The lower-case name is built once per tag, not once per comparison (a library can
-        // have tens of thousands of tags and this runs on every frame).
-        filtered.sort_by_cached_key(|t| {
-            let position = snap
-                .tag_colors
-                .get(&t.tag)
-                .map(|c| c.position)
-                .unwrap_or(usize::MAX);
-            (position, t.tag.to_ascii_lowercase())
-        });
-
-        let total_filtered = filtered.len();
-        let mut shown: Vec<TagCount> = filtered.into_iter().take(TAG_LIMIT).cloned().collect();
-        let shown_set: HashSet<String> = shown.iter().map(|t| t.tag.clone()).collect();
-        for active_tag in &snap.tag_filter {
-            if !shown_set.contains(active_tag) {
-                shown.insert(
-                    0,
-                    TagCount {
+        // Active filter tags that aren't in the top `TAG_LIMIT` slice stay visible at the front.
+        let mut extra_active: Vec<TagCount> = Vec::new();
+        if !snap.tag_filter.is_empty() {
+            let shown_set: HashSet<&str> = shown_tags.iter().map(|t| t.tag.as_str()).collect();
+            for active_tag in &snap.tag_filter {
+                if !shown_set.contains(active_tag.as_str()) {
+                    extra_active.push(TagCount {
                         tag: active_tag.clone(),
                         count: 0,
-                    },
-                );
+                    });
+                }
             }
         }
 
         let hover_ring = with_alpha(theme.primary, 0.5);
         let mut wrap = div().flex().flex_wrap().items_start().gap(px(4.)).w_full();
 
-        if shown.is_empty() {
+        if extra_active.is_empty() && shown_tags.is_empty() {
             wrap = wrap.child(
                 div()
                     .px(px(4.))
@@ -1810,14 +1847,19 @@ impl SidebarView {
                     .text_color(theme.muted_foreground)
                     .child(if snap.tags_loading {
                         "Loading tags…"
-                    } else if snap.tags.is_empty() {
+                    } else if !has_visible_tags {
                         "No tags"
                     } else {
                         "No matching tags"
                     }),
             );
         } else {
-            for (idx, tag) in shown.iter().enumerate() {
+            for (idx, tag) in extra_active
+                .iter()
+                .rev()
+                .chain(shown_tags.iter())
+                .enumerate()
+            {
                 let active = snap.tag_filter.iter().any(|t| t == &tag.tag);
                 let color_info = snap.tag_colors.get(&tag.tag);
                 let dot_color = color_info.and_then(|c| parse_hex_color(&c.color));
@@ -2123,10 +2165,342 @@ struct SidebarSnapshot {
     expanded_collections: HashSet<String>,
     collection_styles: CollectionStyleStore,
     libraries: Vec<Library>,
-    tags: Vec<TagCount>,
     tag_colors: HashMap<String, TagColor>,
     tag_filter: Vec<String>,
     tag_search_query: String,
+}
+
+/// Compact equality snapshot of every `AppState` and `ThemeTokens` field read by `SidebarView`.
+/// Used in `cx.observe(&state, ...)` to skip re-renders when unrelated state changes (such as
+/// toggling or resizing the right inspector, selecting items, searching, or toasts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SidebarObserveSnapshot {
+    left_open: bool,
+    library_id: i64,
+    view: LibraryView,
+    library_section_open: bool,
+    collections_section_open: bool,
+    tags_section_open: bool,
+    tags_loading: bool,
+    tags_loaded: bool,
+    elastic_scrolling: bool,
+    collections_fraction_bits: u32,
+    show_auto_tags: bool,
+    duplicate_count: i64,
+    saved_searches_len: usize,
+    saved_searches_ptr: usize,
+    saved_searches_hash: u64,
+    collections_len: usize,
+    collections_ptr: usize,
+    collections_hash: u64,
+    expanded_collections_len: usize,
+    expanded_collections_hash: u64,
+    collection_styles_hash: u64,
+    libraries_len: usize,
+    libraries_ptr: usize,
+    libraries_hash: u64,
+    tags_len: usize,
+    tags_ptr: usize,
+    tags_sample_hash: u64,
+    auto_only_tags_len: usize,
+    auto_only_tags_hash: u64,
+    tag_colors_len: usize,
+    tag_colors_hash: u64,
+    tag_filter: Vec<String>,
+    tag_search_query: String,
+    theme_sig: u64,
+}
+
+impl SidebarObserveSnapshot {
+    fn from_state(st: &AppState, theme: Option<&ThemeTokens>) -> Self {
+        let saved_searches_hash = {
+            let mut h = DefaultHasher::new();
+            st.saved_searches.len().hash(&mut h);
+            for s in &st.saved_searches {
+                s.key.hash(&mut h);
+                s.name.hash(&mut h);
+            }
+            h.finish()
+        };
+        let collections_hash = {
+            let mut h = DefaultHasher::new();
+            st.collections.len().hash(&mut h);
+            for c in &st.collections {
+                c.key.hash(&mut h);
+                c.name.hash(&mut h);
+                c.parent_key.hash(&mut h);
+                c.item_count.hash(&mut h);
+                c.library_id.hash(&mut h);
+            }
+            h.finish()
+        };
+        let libraries_hash = {
+            let mut h = DefaultHasher::new();
+            st.libraries.len().hash(&mut h);
+            for l in &st.libraries {
+                l.id.hash(&mut h);
+                discriminant(&l.library_type).hash(&mut h);
+                l.name.hash(&mut h);
+                l.editable.hash(&mut h);
+                l.files_editable.hash(&mut h);
+                l.removed.hash(&mut h);
+            }
+            h.finish()
+        };
+        Self {
+            left_open: st.left_open,
+            library_id: st.library_id,
+            view: st.view.clone(),
+            library_section_open: st.library_section_open,
+            collections_section_open: st.collections_section_open,
+            tags_section_open: st.tags_section_open,
+            tags_loading: st.tags_loading,
+            tags_loaded: st.tags_loaded,
+            elastic_scrolling: st.elastic_scrolling,
+            collections_fraction_bits: st.collections_fraction.to_bits(),
+            show_auto_tags: st.show_auto_tags,
+            duplicate_count: st.duplicate_count,
+            saved_searches_len: st.saved_searches.len(),
+            saved_searches_ptr: st.saved_searches.as_ptr() as usize,
+            saved_searches_hash,
+            collections_len: st.collections.len(),
+            collections_ptr: st.collections.as_ptr() as usize,
+            collections_hash,
+            expanded_collections_len: st.expanded_collections.len(),
+            expanded_collections_hash: hash_str_set_xor(&st.expanded_collections),
+            collection_styles_hash: hash_collection_styles(&st.collection_styles),
+            libraries_len: st.libraries.len(),
+            libraries_ptr: st.libraries.as_ptr() as usize,
+            libraries_hash,
+            tags_len: st.tags.len(),
+            tags_ptr: st.tags.as_ptr() as usize,
+            tags_sample_hash: hash_tags_sample(&st.tags),
+            auto_only_tags_len: st.auto_only_tags.len(),
+            auto_only_tags_hash: hash_auto_only_tags(&st.auto_only_tags),
+            tag_colors_len: st.tag_colors.len(),
+            tag_colors_hash: hash_tag_colors(&st.tag_colors),
+            tag_filter: st.tag_filter.clone(),
+            tag_search_query: st.tag_search_query.clone(),
+            theme_sig: hash_theme_sig(st, theme),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TagsCacheKey {
+    tags_len: usize,
+    tags_ptr: usize,
+    tags_sample_hash: u64,
+    show_auto_tags: bool,
+    auto_only_tags_len: usize,
+    auto_only_tags_hash: u64,
+    tag_colors_len: usize,
+    tag_colors_hash: u64,
+    query_lower: String,
+}
+
+impl TagsCacheKey {
+    fn from_state(st: &AppState, query_lower: String) -> Self {
+        Self {
+            tags_len: st.tags.len(),
+            tags_ptr: st.tags.as_ptr() as usize,
+            tags_sample_hash: hash_tags_sample(&st.tags),
+            show_auto_tags: st.show_auto_tags,
+            auto_only_tags_len: st.auto_only_tags.len(),
+            auto_only_tags_hash: hash_auto_only_tags(&st.auto_only_tags),
+            tag_colors_len: st.tag_colors.len(),
+            tag_colors_hash: hash_tag_colors(&st.tag_colors),
+            query_lower,
+        }
+    }
+}
+
+struct CachedVisibleTags {
+    key: TagsCacheKey,
+    has_visible_tags: bool,
+    total_filtered: usize,
+    shown: Rc<[TagCount]>,
+}
+
+fn hash_str_set_xor(set: &HashSet<String>) -> u64 {
+    let mut acc = 0u64;
+    for s in set {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        acc ^= h.finish();
+    }
+    acc
+}
+
+fn hash_auto_only_tags(set: &HashSet<String>) -> u64 {
+    if set.len() <= 64 {
+        hash_str_set_xor(set)
+    } else {
+        set.len() as u64
+    }
+}
+
+fn hash_tags_sample(tags: &[TagCount]) -> u64 {
+    let mut h = DefaultHasher::new();
+    let len = tags.len();
+    len.hash(&mut h);
+    if len <= 64 {
+        for t in tags {
+            t.tag.hash(&mut h);
+            t.count.hash(&mut h);
+        }
+    } else {
+        for idx in [0, len / 4, len / 2, (len * 3) / 4, len - 1] {
+            let t = &tags[idx];
+            t.tag.hash(&mut h);
+            t.count.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_tag_colors(tag_colors: &HashMap<String, TagColor>) -> u64 {
+    let mut acc = 0u64;
+    for (k, tc) in tag_colors {
+        let mut h = DefaultHasher::new();
+        k.hash(&mut h);
+        tc.name.hash(&mut h);
+        tc.color.hash(&mut h);
+        tc.position.hash(&mut h);
+        acc ^= h.finish();
+    }
+    acc
+}
+
+fn hash_collection_styles(store: &CollectionStyleStore) -> u64 {
+    let mut h = DefaultHasher::new();
+    store.sort.hash(&mut h);
+    store.group.hash(&mut h);
+    store.sections.hash(&mut h);
+    store.pins.hash(&mut h);
+    store.stamps_seeded.hash(&mut h);
+    store.collapsed.len().hash(&mut h);
+    hash_str_set_xor(&store.collapsed).hash(&mut h);
+    store.styles.len().hash(&mut h);
+    let mut styles_acc = 0u64;
+    for (k, s) in &store.styles {
+        let mut sh = DefaultHasher::new();
+        k.hash(&mut sh);
+        s.color.hash(&mut sh);
+        s.icon.hash(&mut sh);
+        s.section.hash(&mut sh);
+        styles_acc ^= sh.finish();
+    }
+    styles_acc.hash(&mut h);
+    store.stamps.len().hash(&mut h);
+    let mut stamps_acc = 0u64;
+    for (k, st) in &store.stamps {
+        let mut sh = DefaultHasher::new();
+        k.hash(&mut sh);
+        st.c.hash(&mut sh);
+        st.m.hash(&mut sh);
+        st.sig.hash(&mut sh);
+        stamps_acc ^= sh.finish();
+    }
+    stamps_acc.hash(&mut h);
+    h.finish()
+}
+
+fn hash_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 {
+    let mut h = DefaultHasher::new();
+    discriminant(&st.theme_mode).hash(&mut h);
+    st.system_dark.hash(&mut h);
+    discriminant(&st.color_scheme).hash(&mut h);
+    st.custom_accent.hash(&mut h);
+    discriminant(&st.font_choice).hash(&mut h);
+    st.base_font_size.to_bits().hash(&mut h);
+    discriminant(&st.title_font).hash(&mut h);
+    discriminant(&st.card_surface).hash(&mut h);
+    discriminant(&st.section_header).hash(&mut h);
+    discriminant(&st.base_palette).hash(&mut h);
+    discriminant(&st.contrast_level).hash(&mut h);
+    discriminant(&st.corner_style).hash(&mut h);
+    discriminant(&st.item_header_style).hash(&mut h);
+    discriminant(&st.journal_color_style).hash(&mut h);
+    st.custom_journal.hash(&mut h);
+    st.custom_theme.is_some().hash(&mut h);
+    if let Some(t) = theme {
+        t.dark.hash(&mut h);
+        t.scale.to_bits().hash(&mut h);
+        t.base_size.to_bits().hash(&mut h);
+        t.primary.h.to_bits().hash(&mut h);
+        t.primary.s.to_bits().hash(&mut h);
+        t.primary.l.to_bits().hash(&mut h);
+        t.background.l.to_bits().hash(&mut h);
+        t.card.l.to_bits().hash(&mut h);
+        t.foreground.l.to_bits().hash(&mut h);
+        t.border.l.to_bits().hash(&mut h);
+        t.accent.l.to_bits().hash(&mut h);
+        t.muted_foreground.l.to_bits().hash(&mut h);
+        t.radius_lg.to_bits().hash(&mut h);
+        t.font_sans.hash(&mut h);
+        t.font_title.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_ascii_lower: &str) -> bool {
+    let q = needle_ascii_lower.as_bytes();
+    if q.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if q.len() > h.len() {
+        return false;
+    }
+    h.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q))
+}
+
+fn cmp_ascii_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|x| x.to_ascii_lowercase())
+        .cmp(b.bytes().map(|y| y.to_ascii_lowercase()))
+}
+
+fn compute_visible_tags_top(st: &AppState, query_lower: &str) -> (bool, usize, Rc<[TagCount]>) {
+    let filter_auto = !st.show_auto_tags && !st.auto_only_tags.is_empty();
+    let has_query = !query_lower.is_empty();
+    let mut has_visible_tags = false;
+    let mut matching: Vec<(&TagCount, usize)> = Vec::new();
+    for t in &st.tags {
+        if filter_auto
+            && st.auto_only_tags.contains(&t.tag)
+            && !st.tag_colors.contains_key(&t.tag)
+        {
+            continue;
+        }
+        has_visible_tags = true;
+        if has_query && !contains_ascii_ignore_case(&t.tag, query_lower) {
+            continue;
+        }
+        let pos = st
+            .tag_colors
+            .get(&t.tag)
+            .map(|c| c.position)
+            .unwrap_or(usize::MAX);
+        matching.push((t, pos));
+    }
+    let total_filtered = matching.len();
+    let cmp = |a: &(&TagCount, usize), b: &(&TagCount, usize)| {
+        a.1.cmp(&b.1)
+            .then_with(|| cmp_ascii_lowercase(&a.0.tag, &b.0.tag))
+    };
+    if matching.len() > TAG_LIMIT {
+        matching.select_nth_unstable_by(TAG_LIMIT, cmp);
+        matching.truncate(TAG_LIMIT);
+    }
+    matching.sort_unstable_by(cmp);
+    let shown: Rc<[TagCount]> = matching
+        .into_iter()
+        .map(|(t, _)| t.clone())
+        .collect::<Vec<_>>()
+        .into();
+    (has_visible_tags, total_filtered, shown)
 }
 
 fn step_nav_target(

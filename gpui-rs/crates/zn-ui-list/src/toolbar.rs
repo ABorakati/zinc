@@ -82,6 +82,20 @@ pub fn sort_bar_mode_for_width(pane_width: f32, scale: f32) -> SortBarMode {
     }
 }
 
+pub(crate) fn is_narrow_toolbar_mode(mode: ToolbarMode) -> bool {
+    matches!(mode, ToolbarMode::Narrow | ToolbarMode::UltraNarrow)
+}
+
+pub(crate) fn search_placeholder(is_ft: bool, narrow: bool) -> &'static str {
+    if narrow {
+        if is_ft { "Full text…" } else { "Search…" }
+    } else if is_ft {
+        "Search full text…"
+    } else {
+        "Search titles, authors, year…"
+    }
+}
+
 fn compact_qmode_label(mode: QuickSearchMode) -> &'static str {
     match mode {
         QuickSearchMode::TitleCreatorYear => "Title…",
@@ -511,25 +525,24 @@ pub fn render_toolbar(
         .on_children_prepainted(move |bounds, _window, cx| {
             if let Some(first) = bounds.first() {
                 let width = f32::from(first.size.width);
-                if width > 0.0 && (width - measured_width.get()).abs() > 0.5 {
-                    let prev_narrow = matches!(
-                        toolbar_mode_for_width(measured_width.get(), scale),
-                        ToolbarMode::Narrow | ToolbarMode::UltraNarrow
-                    );
-                    let next_narrow = matches!(
-                        toolbar_mode_for_width(width, scale),
-                        ToolbarMode::Narrow | ToolbarMode::UltraNarrow
-                    );
+                let prev = measured_width.get();
+                let prev_mode = toolbar_mode_for_width(prev, scale);
+                let next_mode = toolbar_mode_for_width(width, scale);
+                let mode_changed = prev_mode != next_mode;
+                let sort_changed = sort_bar_mode_for_width(prev, scale)
+                    != sort_bar_mode_for_width(width, scale);
+                if width > 0.0
+                    && (prev <= 0.0
+                        || mode_changed
+                        || sort_changed
+                        || (width - prev).abs() > crate::WIDTH_NOTIFY_THRESHOLD_PX)
+                {
+                    let prev_narrow = is_narrow_toolbar_mode(prev_mode);
+                    let next_narrow = is_narrow_toolbar_mode(next_mode);
                     measured_width.set(width);
                     if prev_narrow != next_narrow {
                         let is_ft = state_for_width.read(cx).qmode == QuickSearchMode::Fulltext;
-                        let ph = if next_narrow {
-                            if is_ft { "Full text…" } else { "Search…" }
-                        } else if is_ft {
-                            "Search full text…"
-                        } else {
-                            "Search titles, authors, year…"
-                        };
+                        let ph = search_placeholder(is_ft, next_narrow);
                         search_for_width.update(cx, |inp, cx| inp.set_placeholder(ph, cx));
                     }
                     entity_for_width.update(cx, |_, cx| cx.notify());
@@ -1580,7 +1593,10 @@ pub fn render_tag_filter_bar(
         .on_children_prepainted(move |bounds, _window, cx| {
             if let Some(first) = bounds.first() {
                 let width = f32::from(first.size.width);
-                if width > 0.0 && (width - measured_width.get()).abs() > 0.5 {
+                let prev = measured_width.get();
+                if width > 0.0
+                    && (prev <= 0.0 || (width - prev).abs() > crate::WIDTH_NOTIFY_THRESHOLD_PX)
+                {
                     measured_width.set(width);
                     entity_for_width.update(cx, |_, cx| cx.notify());
                 }

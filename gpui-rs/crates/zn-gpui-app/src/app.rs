@@ -7,23 +7,25 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    actions, div, prelude::*, px, rgba, Action, App, ClickEvent, Context, CursorStyle, Entity,
-    FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString, Window,
+    actions, div, prelude::*, px, relative, rgba, Action, AnyElement, App, ClickEvent, Context,
+    CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyBinding,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString,
+    Window,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_chrome::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EdgeCiteHandleView, EdgeCiteSidebarView,
     IntegrationDialogView, integration_dialog_window_spec,
 };
-use zn_ui_chrome::{NewTabView, OverlayHostView, SidebarView, TopBarView};
+use zn_ui_chrome::{DragTabGhost, DragTabPayload, OverlayHostView, SidebarView, TopBarView};
 use zn_ui_itempane::{ItemPaneView, NoteTabView};
-use zn_ui_list::ItemsPaneView;
+use zn_ui_list::{ItemsPaneView, NewTabView};
 use zn_ui_reader::ReaderView;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, DragSectionPayload, GlobalKey, ItemSection, MenuAction,
-    SectionDestination, ShortcutRegistry, StandaloneBibStatus, SyncState, ToastKind,
+    SectionDestination, ShortcutRegistry, SplitTabOrientation, SplitTabPane, StandaloneBibStatus,
+    SyncState, TabSplitState, ToastKind,
 };
 use zn_ui_theme::{
     ButtonVariant, CloseWindow, ThemeTokens, button, format_number, hot_call, icon, mix_hsla,
@@ -137,11 +139,29 @@ enum DragTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct DragSplit {
-    target: DragTarget,
-    sign: f32,
-    start_x: f32,
-    start_w: f32,
+enum DragSplit {
+    LibraryColumn {
+        target: DragTarget,
+        sign: f32,
+        start_x: f32,
+        start_w: f32,
+    },
+    TabSplit {
+        orientation: SplitTabOrientation,
+        start_pos: f32,
+        start_ratio: f32,
+        span: f32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReaderSyncKey {
+    active_tab: ActiveTab,
+    tab_split_pair: Option<(ActiveTab, ActiveTab)>,
+    reader_tabs_len: usize,
+    reader_tabs_hash: u64,
+    connector_port: u16,
+    overlay_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +258,47 @@ fn is_epub_attachment(content_type: &str, file_path: Option<&str>) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("epub"))
 }
 
+fn tab_icon_and_title(tab: &ActiveTab, st: &AppState) -> (&'static str, SharedString) {
+    match tab {
+        ActiveTab::Library => ("library", SharedString::from("Library")),
+        ActiveTab::Reader(id) => {
+            let info = st.reader_tabs.iter().find(|t| t.id == *id);
+            let tab_icon = info
+                .map(|t| {
+                    if is_epub_attachment(&t.content_type, t.file_path.as_deref()) {
+                        "book-open"
+                    } else if is_web_tab_content_type(&t.content_type, t.file_path.as_deref()) {
+                        "globe"
+                    } else if is_image_tab_content_type(&t.content_type, t.file_path.as_deref()) {
+                        "image"
+                    } else {
+                        "file-text"
+                    }
+                })
+                .unwrap_or("file-text");
+            let title = info
+                .map(|t| t.title.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| SharedString::from(s.to_owned()))
+                .unwrap_or_else(|| SharedString::from("Reader"));
+            (tab_icon, title)
+        }
+        ActiveTab::Note(id) => {
+            let title = st
+                .note_tabs
+                .iter()
+                .find(|n| n.id == *id)
+                .map(|n| n.title.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| SharedString::from(s.to_owned()))
+                .unwrap_or_else(|| SharedString::from("Untitled Note"));
+            ("file-pen", title)
+        }
+        ActiveTab::NewTab(_) => ("sparkles", SharedString::from("New Tab")),
+        ActiveTab::Settings => ("settings", SharedString::from("Settings")),
+    }
+}
+
 /// A window's should-close checks: `true` lets the window close.
 pub type CloseRequest = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
@@ -281,6 +342,8 @@ pub struct ZincApp {
     narrow_open_pane: Option<PaneSlot>,
     /// `AppState::shortcuts_revision` the key bindings were last built for.
     applied_shortcuts_revision: u64,
+    /// Cached key skipping `sync_reader_views` when unrelated state (e.g. sidebar toggles) changes.
+    last_reader_sync_key: Option<ReaderSyncKey>,
     /// Last `(dark, canvas, foreground, border)` tuple pushed to `sync_native_window_theme`,
     /// so unrelated `AppState` notifications skip `EnumThreadWindows` and DWM LPC calls.
     last_synced_theme_key: Option<(bool, gpui::Hsla, gpui::Hsla, gpui::Hsla)>,
@@ -943,6 +1006,7 @@ impl ZincApp {
             last_viewport_narrow: false,
             narrow_open_pane: None,
             applied_shortcuts_revision: shortcuts_revision,
+            last_reader_sync_key: None,
             last_synced_theme_key: None,
             #[cfg(not(target_arch = "wasm32"))]
             tray: None,
@@ -1060,23 +1124,55 @@ impl ZincApp {
     }
 
     fn sync_reader_views(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
-        let (active_tab, tabs, connector_port, overlay_open) = {
+        let sync_key = {
+            use std::hash::{DefaultHasher, Hash, Hasher};
             let st = state.read(cx);
-            // 0 = the local server has not bound a port yet. Web tabs then wait ("Loading")
-            // and pick up the real port when it is known; never guess a default port.
-            let port = st.service_status.connector_port;
-            (
-                st.active_tab.clone(),
-                st.reader_tabs.clone(),
-                port,
-                st.open_dialog.is_some() || st.open_menu.is_some(),
-            )
+            let mut hasher = DefaultHasher::new();
+            for tab in &st.reader_tabs {
+                tab.id.hash(&mut hasher);
+                tab.file_path.hash(&mut hasher);
+                tab.content_type.hash(&mut hasher);
+                #[cfg(not(target_arch = "wasm32"))]
+                st.institutional_sign_in_url(&tab.id).hash(&mut hasher);
+            }
+            ReaderSyncKey {
+                active_tab: st.active_tab.clone(),
+                tab_split_pair: st
+                    .tab_split
+                    .as_ref()
+                    .map(|s| (s.primary.clone(), s.secondary.clone())),
+                reader_tabs_len: st.reader_tabs.len(),
+                reader_tabs_hash: hasher.finish(),
+                connector_port: st.service_status.connector_port,
+                overlay_open: st.open_dialog.is_some() || st.open_menu.is_some(),
+            }
         };
+        if self.last_reader_sync_key.as_ref() == Some(&sync_key) {
+            return;
+        }
+        self.last_reader_sync_key = Some(sync_key.clone());
 
-        let active_reader_id = match &active_tab {
-            ActiveTab::Reader(id) => Some(id.as_str()),
-            _ => None,
-        };
+        let tabs = state.read(cx).reader_tabs.clone();
+        let active_tab = sync_key.active_tab;
+        let tab_split_pair = sync_key.tab_split_pair;
+        let connector_port = sync_key.connector_port;
+        let overlay_open = sync_key.overlay_open;
+
+        // Collect all currently visible reader IDs (active tab plus both split panes when split)
+        // so neither split pane's view is hidden, evicted to LRU, or trimmed while on screen.
+        let mut visible_reader_ids: Vec<String> = Vec::with_capacity(3);
+        if let ActiveTab::Reader(id) = &active_tab {
+            visible_reader_ids.push(id.clone());
+        }
+        if let Some((primary, secondary)) = &tab_split_pair {
+            for tab in [primary, secondary] {
+                if let ActiveTab::Reader(id) = tab
+                    && !visible_reader_ids.iter().any(|existing| existing == id)
+                {
+                    visible_reader_ids.push(id.clone());
+                }
+            }
+        }
 
         // Sync embedded views for saved pages, e-books and library sign-in.
         let mut open_web_ids: HashSet<String> = HashSet::new();
@@ -1146,9 +1242,10 @@ impl ZincApp {
         }
         self.image_views.retain(|k, _| open_image_ids.contains(k));
 
-        // Ensure native child WebViews are ONLY visible when their tab is active AND no popup/dialog is open.
+        // Ensure native child WebViews are ONLY visible when their tab is visible AND no popup/dialog is open.
         for (id, wv) in &self.web_views {
-            let is_this_active = active_reader_id == Some(id.as_str()) && !overlay_open;
+            let is_this_active =
+                visible_reader_ids.iter().any(|vid| vid == id) && !overlay_open;
             wv.update(cx, |view, _cx| {
                 view.set_active(is_this_active);
             });
@@ -1176,12 +1273,14 @@ impl ZincApp {
         }
         self.inactive_reader_lru = kept_lru;
 
-        let active_pdf_id = active_reader_id
-            .filter(|id| !open_web_ids.contains(*id) && !open_image_ids.contains(*id));
+        let visible_pdf_ids: Vec<String> = visible_reader_ids
+            .into_iter()
+            .filter(|id| !open_web_ids.contains(id) && !open_image_ids.contains(id))
+            .collect();
         let retired_ids: Vec<String> = self
             .reader_views
             .keys()
-            .filter(|k| active_pdf_id != Some(k.as_str()))
+            .filter(|k| !visible_pdf_ids.iter().any(|vid| vid == *k))
             .cloned()
             .collect();
         for retired_id in retired_ids {
@@ -1201,7 +1300,7 @@ impl ZincApp {
             }
         }
 
-        if let Some(active_id) = active_pdf_id {
+        for active_id in &visible_pdf_ids {
             if !self.reader_views.contains_key(active_id) {
                 if let Some(pos) = self
                     .inactive_reader_lru
@@ -1211,7 +1310,7 @@ impl ZincApp {
                     let (id, rv) = self.inactive_reader_lru.remove(pos);
                     zn_ui_theme::telemetry::trace_mark("pdf_tab_switch", &format!("warm {id}"));
                     self.reader_views.insert(id, rv);
-                } else if let Some(tab) = tabs.into_iter().find(|t| t.id == active_id) {
+                } else if let Some(tab) = tabs.iter().find(|t| t.id == *active_id) {
                     zn_ui_theme::telemetry::trace_mark(
                         "pdf_tab_switch",
                         &format!("cold {}", tab.id),
@@ -1221,7 +1320,7 @@ impl ZincApp {
                     let title = tab.title.clone();
                     let path = tab.file_path.clone();
                     let rv = cx.new(|cx| ReaderView::new(id.clone(), title, path, st, cx));
-                    self.reader_views.insert(tab.id, rv);
+                    self.reader_views.insert(tab.id.clone(), rv);
                 }
             }
         }
@@ -1249,7 +1348,7 @@ impl ZincApp {
     }
 
     fn cycle_pane_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (is_library, has_overlay, left_open, right_open, sidebar_w, itempane_w) = {
+        let (is_library, has_overlay, left_open, right_open, sidebar_w, itempane_w, tab_split) = {
             let st = self.state.read(cx);
             (
                 st.active_tab == ActiveTab::Library,
@@ -1258,14 +1357,28 @@ impl ZincApp {
                 st.right_open,
                 st.sidebar_width,
                 st.itempane_width,
+                st.tab_split.clone(),
             )
         };
         if !is_library || has_overlay {
             return;
         }
         let viewport_w: f32 = window.viewport_size().width.into();
+        let library_viewport_w = match &tab_split {
+            Some(split) if split.orientation == SplitTabOrientation::Vertical => {
+                let pane_fraction = if split.primary == ActiveTab::Library {
+                    split.ratio
+                } else if split.secondary == ActiveTab::Library {
+                    1.0 - split.ratio
+                } else {
+                    1.0
+                };
+                viewport_w * pane_fraction
+            }
+            _ => viewport_w,
+        };
         let responsive = compute_responsive_library_panes_with_override(
-            viewport_w,
+            library_viewport_w,
             left_open,
             right_open,
             sidebar_w,
@@ -1585,7 +1698,7 @@ impl ZincApp {
                 DragTarget::Inspector => st.itempane_width,
             }
         };
-        self.drag_split = Some(DragSplit {
+        self.drag_split = Some(DragSplit::LibraryColumn {
             target,
             sign,
             start_x: f32::from(ev.position.x),
@@ -1594,32 +1707,87 @@ impl ZincApp {
         cx.notify();
     }
 
+    fn start_tab_split_drag(
+        &mut self,
+        orientation: SplitTabOrientation,
+        start_ratio: f32,
+        span: f32,
+        ev: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if ev.click_count >= 2 {
+            self.state.update(cx, |s, cx| s.set_split_ratio(0.5, cx));
+            return;
+        }
+        let start_pos = match orientation {
+            SplitTabOrientation::Vertical => f32::from(ev.position.x),
+            SplitTabOrientation::Horizontal => f32::from(ev.position.y),
+        };
+        self.drag_split = Some(DragSplit::TabSplit {
+            orientation,
+            start_pos,
+            start_ratio,
+            span: span.max(1.0),
+        });
+        cx.notify();
+    }
+
     fn on_drag_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag_split else {
             return;
         };
-        let dx = (f32::from(ev.position.x) - drag.start_x) * drag.sign;
-        match drag.target {
-            DragTarget::Sidebar => {
-                let next = (drag.start_w + dx).clamp(170.0, 440.0);
-                self.state.update(cx, |s, cx| {
-                    s.sidebar_width = next;
-                    cx.notify();
-                });
+        match drag {
+            DragSplit::LibraryColumn {
+                target,
+                sign,
+                start_x,
+                start_w,
+            } => {
+                let dx = (f32::from(ev.position.x) - start_x) * sign;
+                match target {
+                    DragTarget::Sidebar => {
+                        let next = (start_w + dx).clamp(170.0, 440.0);
+                        self.state.update(cx, |s, cx| {
+                            if (s.sidebar_width - next).abs() > 0.1 {
+                                s.sidebar_width = next;
+                                cx.notify();
+                            }
+                        });
+                    }
+                    DragTarget::Inspector => {
+                        let next = (start_w + dx).clamp(260.0, 620.0);
+                        self.state.update(cx, |s, cx| {
+                            if (s.itempane_width - next).abs() > 0.1 {
+                                s.itempane_width = next;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
             }
-            DragTarget::Inspector => {
-                let next = (drag.start_w + dx).clamp(260.0, 620.0);
+            DragSplit::TabSplit {
+                orientation,
+                start_pos,
+                start_ratio,
+                span,
+            } => {
+                let cur = match orientation {
+                    SplitTabOrientation::Vertical => f32::from(ev.position.x),
+                    SplitTabOrientation::Horizontal => f32::from(ev.position.y),
+                };
+                let next_ratio = start_ratio + (cur - start_pos) / span;
                 self.state.update(cx, |s, cx| {
-                    s.itempane_width = next;
-                    cx.notify();
+                    s.set_split_ratio(next_ratio, cx);
                 });
             }
         }
     }
 
     fn on_drag_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.drag_split.take().is_some() {
-            self.state.update(cx, |s, _cx| s.save_prefs_now());
+        if let Some(drag) = self.drag_split.take() {
+            if matches!(drag, DragSplit::LibraryColumn { .. }) {
+                self.state.update(cx, |s, _cx| s.save_prefs_now());
+            }
             cx.notify();
         }
     }
@@ -2915,6 +3083,703 @@ impl ZincApp {
             )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_pane_header(
+        &self,
+        pane: SplitTabPane,
+        tab: ActiveTab,
+        orientation: SplitTabOrientation,
+        is_focused: bool,
+        tab_icon: &'static str,
+        tab_title: SharedString,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_primary = pane == SplitTabPane::Primary;
+        let fg = if is_focused {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        };
+        let hover_bg = with_alpha(theme.foreground, 0.08);
+        let muted_fg = theme.muted_foreground;
+        let accent = if is_focused {
+            theme.primary
+        } else {
+            Hsla::transparent_black()
+        };
+        let other_orientation = match orientation {
+            SplitTabOrientation::Vertical => SplitTabOrientation::Horizontal,
+            SplitTabOrientation::Horizontal => SplitTabOrientation::Vertical,
+        };
+        let swap_icon = match orientation {
+            SplitTabOrientation::Vertical => "arrow-left-right",
+            SplitTabOrientation::Horizontal => "arrow-up-down",
+        };
+        let flip_icon = match orientation {
+            SplitTabOrientation::Vertical => "rows",
+            SplitTabOrientation::Horizontal => "columns-2",
+        };
+        let close_selector: &'static str = if is_primary {
+            "split-pane-close-primary"
+        } else {
+            "split-pane-close-secondary"
+        };
+
+        let mut actions = div().flex().flex_none().flex_row().items_center().gap(px(2.));
+        if !is_primary {
+            actions = actions
+                .child(
+                    div()
+                        .id("split-pane-swap")
+                        .debug_selector(|| "split-pane-swap".into())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.state.update(cx, |st, cx| st.swap_split_panes(cx));
+                        }))
+                        .child(icon(swap_icon, 12., muted_fg)),
+                )
+                .child(
+                    div()
+                        .id("split-pane-flip")
+                        .debug_selector(|| "split-pane-flip".into())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .w(px(20.))
+                        .h(px(20.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.state.update(cx, |st, cx| {
+                                st.toggle_or_set_split(other_orientation, None, cx);
+                            });
+                        }))
+                        .child(icon(flip_icon, 12., muted_fg)),
+                );
+        }
+        actions = actions.child(
+            div()
+                .id(close_selector)
+                .debug_selector(move || close_selector.into())
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(20.))
+                .h(px(20.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.state
+                        .update(cx, |st, cx| st.close_split_pane(pane, cx));
+                }))
+                .child(icon("x", 12., muted_fg)),
+        );
+
+        let header_id: &'static str = if is_primary {
+            "split-pane-header-primary"
+        } else {
+            "split-pane-header-secondary"
+        };
+        let drag_payload = DragTabPayload {
+            tab,
+            title: tab_title.clone(),
+            icon: tab_icon,
+            index: 0,
+        };
+
+        div()
+            .id(header_id)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .h(px(28.))
+            .bg(theme.topbar)
+            .border_b_1()
+            .border_color(theme.border)
+            .cursor(CursorStyle::OpenHand)
+            .on_drag(
+                drag_payload,
+                |payload: &DragTabPayload, _pos, _window, cx| {
+                    cx.new(|_| DragTabGhost {
+                        title: payload.title.clone(),
+                        icon: payload.icon,
+                    })
+                },
+            )
+            .child(div().w_full().h(px(2.)).flex_none().bg(accent))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .px(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(tab_icon, 13., fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .font_weight(if is_focused {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(fg)
+                                    .child(tab_title),
+                            ),
+                    )
+                    .child(actions),
+            )
+    }
+
+    fn render_unsplit_tab_drop_zones(
+        &self,
+        active_tab: &ActiveTab,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover_bg = with_alpha(theme.primary, 0.16);
+        let hover_border = theme.primary;
+        let badge_bg = with_alpha(theme.primary, 0.92);
+        let badge_fg = theme.primary_foreground;
+        let active_for_left = active_tab.clone();
+        let active_for_right = active_tab.clone();
+        let active_for_top = active_tab.clone();
+        let active_for_bottom = active_tab.clone();
+
+        let make_pill = |label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(999.))
+                .bg(badge_bg)
+                .px(px(12.))
+                .py(px(5.))
+                .text_size(px(12. * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(badge_fg)
+                .shadow(theme.raised_shadow())
+                .child(label)
+        };
+
+        let left_zone = div()
+            .id("split-drop-left")
+            .debug_selector(|| "split-drop-left".into())
+            .absolute()
+            .left_0()
+            .top_0()
+            .w(relative(0.28))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .drag_over::<DragTabPayload>(move |style, payload: &DragTabPayload, _w, _cx| {
+                if payload.tab == active_for_left {
+                    style
+                } else {
+                    style
+                        .opacity(1.0)
+                        .bg(hover_bg)
+                        .border_2()
+                        .border_color(hover_border)
+                }
+            })
+            .on_drop::<DragTabPayload>(cx.listener(
+                move |this, payload: &DragTabPayload, _w, cx| {
+                    this.state.update(cx, |st, cx| {
+                        if payload.tab == st.active_tab {
+                            return;
+                        }
+                        st.toggle_or_set_split(
+                            SplitTabOrientation::Vertical,
+                            Some(payload.tab.clone()),
+                            cx,
+                        );
+                        st.swap_split_panes(cx);
+                    });
+                },
+            ))
+            .child(make_pill("Split Left"));
+
+        let right_zone = div()
+            .id("split-drop-right")
+            .debug_selector(|| "split-drop-right".into())
+            .absolute()
+            .right_0()
+            .top_0()
+            .w(relative(0.28))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .drag_over::<DragTabPayload>(move |style, payload: &DragTabPayload, _w, _cx| {
+                if payload.tab == active_for_right {
+                    style
+                } else {
+                    style
+                        .opacity(1.0)
+                        .bg(hover_bg)
+                        .border_2()
+                        .border_color(hover_border)
+                }
+            })
+            .on_drop::<DragTabPayload>(cx.listener(
+                move |this, payload: &DragTabPayload, _w, cx| {
+                    this.state.update(cx, |st, cx| {
+                        if payload.tab == st.active_tab {
+                            return;
+                        }
+                        st.toggle_or_set_split(
+                            SplitTabOrientation::Vertical,
+                            Some(payload.tab.clone()),
+                            cx,
+                        );
+                    });
+                },
+            ))
+            .child(make_pill("Split Right"));
+
+        let top_zone = div()
+            .id("split-drop-top")
+            .debug_selector(|| "split-drop-top".into())
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h(relative(0.24))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .drag_over::<DragTabPayload>(move |style, payload: &DragTabPayload, _w, _cx| {
+                if payload.tab == active_for_top {
+                    style
+                } else {
+                    style
+                        .opacity(1.0)
+                        .bg(hover_bg)
+                        .border_2()
+                        .border_color(hover_border)
+                }
+            })
+            .on_drop::<DragTabPayload>(cx.listener(
+                move |this, payload: &DragTabPayload, _w, cx| {
+                    this.state.update(cx, |st, cx| {
+                        if payload.tab == st.active_tab {
+                            return;
+                        }
+                        st.toggle_or_set_split(
+                            SplitTabOrientation::Horizontal,
+                            Some(payload.tab.clone()),
+                            cx,
+                        );
+                        st.swap_split_panes(cx);
+                    });
+                },
+            ))
+            .child(make_pill("Split Top"));
+
+        let bottom_zone = div()
+            .id("split-drop-bottom")
+            .debug_selector(|| "split-drop-bottom".into())
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .w_full()
+            .h(relative(0.24))
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .drag_over::<DragTabPayload>(move |style, payload: &DragTabPayload, _w, _cx| {
+                if payload.tab == active_for_bottom {
+                    style
+                } else {
+                    style
+                        .opacity(1.0)
+                        .bg(hover_bg)
+                        .border_2()
+                        .border_color(hover_border)
+                }
+            })
+            .on_drop::<DragTabPayload>(cx.listener(
+                move |this, payload: &DragTabPayload, _w, cx| {
+                    this.state.update(cx, |st, cx| {
+                        if payload.tab == st.active_tab {
+                            return;
+                        }
+                        st.toggle_or_set_split(
+                            SplitTabOrientation::Horizontal,
+                            Some(payload.tab.clone()),
+                            cx,
+                        );
+                    });
+                },
+            ))
+            .child(make_pill("Split Bottom"));
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(left_zone)
+            .child(right_zone)
+            .child(top_zone)
+            .child(bottom_zone)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_pane_drop_overlay(
+        &self,
+        pane: SplitTabPane,
+        this_tab: ActiveTab,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let hover_bg = with_alpha(theme.primary, 0.16);
+        let hover_border = theme.primary;
+        let badge_bg = with_alpha(theme.primary, 0.92);
+        let badge_fg = theme.primary_foreground;
+        let selector: &'static str = match pane {
+            SplitTabPane::Primary => "split-drop-primary",
+            SplitTabPane::Secondary => "split-drop-secondary",
+        };
+
+        div()
+            .id(selector)
+            .debug_selector(move || selector.into())
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .opacity(0.0)
+            .drag_over::<DragTabPayload>(move |style, payload: &DragTabPayload, _w, _cx| {
+                if payload.tab == this_tab {
+                    style
+                } else {
+                    style
+                        .opacity(1.0)
+                        .bg(hover_bg)
+                        .border_2()
+                        .border_color(hover_border)
+                }
+            })
+            .on_drop::<DragTabPayload>(cx.listener(
+                move |this, payload: &DragTabPayload, _w, cx| {
+                    this.state.update(cx, |st, cx| {
+                        let Some((primary, secondary)) = st
+                            .tab_split
+                            .as_ref()
+                            .map(|s| (s.primary.clone(), s.secondary.clone()))
+                        else {
+                            return;
+                        };
+                        match pane {
+                            SplitTabPane::Primary => {
+                                if payload.tab == secondary {
+                                    st.swap_split_panes(cx);
+                                } else if payload.tab != primary {
+                                    st.focus_split_pane(SplitTabPane::Primary, cx);
+                                    st.select_tab(payload.tab.clone(), cx);
+                                }
+                            }
+                            SplitTabPane::Secondary => {
+                                if payload.tab == primary {
+                                    st.swap_split_panes(cx);
+                                } else if payload.tab != secondary {
+                                    st.focus_split_pane(SplitTabPane::Secondary, cx);
+                                    st.select_tab(payload.tab.clone(), cx);
+                                }
+                            }
+                        }
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .rounded(px(999.))
+                    .bg(badge_bg)
+                    .px(px(12.))
+                    .py(px(5.))
+                    .text_size(px(12. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(badge_fg)
+                    .shadow(theme.raised_shadow())
+                    .child("Swap or Replace"),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_split_container(
+        &self,
+        split: &TabSplitState,
+        split_headers: Option<((&'static str, SharedString), (&'static str, SharedString))>,
+        primary_el: AnyElement,
+        secondary_el: AnyElement,
+        viewport_w: f32,
+        show_menubar: bool,
+        show_tab_drop_zones: bool,
+        window: &Window,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let orientation = split.orientation;
+        let ratio = split.ratio.clamp(0.20, 0.80);
+        let divider_px = 6.0;
+        let usable_span = match orientation {
+            SplitTabOrientation::Vertical => (viewport_w - divider_px).max(200.0),
+            SplitTabOrientation::Horizontal => {
+                let viewport_h: f32 = window.viewport_size().height.into();
+                let topbar_h = if show_menubar { 68.0 } else { 40.0 };
+                let status_h = 24.0;
+                (viewport_h - topbar_h - status_h - divider_px).max(160.0)
+            }
+        };
+
+        let ((primary_icon, primary_title), (secondary_icon, secondary_title)) =
+            split_headers.unwrap_or_else(|| {
+                (
+                    ("file-text", SharedString::from("Tab")),
+                    ("file-text", SharedString::from("Tab")),
+                )
+            });
+
+        let primary_header = self.render_split_pane_header(
+            SplitTabPane::Primary,
+            split.primary.clone(),
+            orientation,
+            split.focused == SplitTabPane::Primary,
+            primary_icon,
+            primary_title,
+            theme,
+            cx,
+        );
+        let secondary_header = self.render_split_pane_header(
+            SplitTabPane::Secondary,
+            split.secondary.clone(),
+            orientation,
+            split.focused == SplitTabPane::Secondary,
+            secondary_icon,
+            secondary_title,
+            theme,
+            cx,
+        );
+        let primary_drop = show_tab_drop_zones.then(|| {
+            self.render_split_pane_drop_overlay(
+                SplitTabPane::Primary,
+                split.primary.clone(),
+                theme,
+                cx,
+            )
+        });
+        let secondary_drop = show_tab_drop_zones.then(|| {
+            self.render_split_pane_drop_overlay(
+                SplitTabPane::Secondary,
+                split.secondary.clone(),
+                theme,
+                cx,
+            )
+        });
+
+        let primary_base = div()
+            .id("split-pane-primary")
+            .debug_selector(|| "split-pane-primary".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |st, cx| st.focus_split_pane(SplitTabPane::Primary, cx));
+                }),
+            );
+        let primary_pane = match orientation {
+            SplitTabOrientation::Vertical => primary_base
+                .flex_none()
+                .w(px(usable_span * ratio))
+                .h_full()
+                .min_w_0()
+                .min_h_0(),
+            SplitTabOrientation::Horizontal => primary_base
+                .flex_none()
+                .h(px(usable_span * ratio))
+                .w_full()
+                .min_w_0()
+                .min_h_0(),
+        }
+        .child(primary_header)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(primary_el),
+        )
+        .when_some(primary_drop, |pane, overlay| pane.child(overlay));
+
+        let secondary_base = div()
+            .id("split-pane-secondary")
+            .debug_selector(|| "split-pane-secondary".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |st, cx| st.focus_split_pane(SplitTabPane::Secondary, cx));
+                }),
+            );
+        let secondary_pane = match orientation {
+            SplitTabOrientation::Vertical => secondary_base.flex_1().h_full().min_w_0().min_h_0(),
+            SplitTabOrientation::Horizontal => secondary_base.flex_1().w_full().min_w_0().min_h_0(),
+        }
+        .child(secondary_header)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(secondary_el),
+        )
+        .when_some(secondary_drop, |pane, overlay| pane.child(overlay));
+
+        let divider_border = theme.border;
+        let divider_primary = theme.primary;
+        let divider = match orientation {
+            SplitTabOrientation::Vertical => div()
+                .id("split-tab-divider")
+                .debug_selector(|| "split-tab-divider".into())
+                .group("split-tab-divider")
+                .flex()
+                .flex_none()
+                .w(px(divider_px))
+                .h_full()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.start_tab_split_drag(
+                            SplitTabOrientation::Vertical,
+                            ratio,
+                            usable_span,
+                            ev,
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h_full()
+                        .bg(divider_border)
+                        .group_hover("split-tab-divider", move |s| {
+                            s.w(px(2.)).bg(divider_primary)
+                        }),
+                ),
+            SplitTabOrientation::Horizontal => div()
+                .id("split-tab-divider")
+                .debug_selector(|| "split-tab-divider".into())
+                .group("split-tab-divider")
+                .flex()
+                .flex_none()
+                .h(px(divider_px))
+                .w_full()
+                .items_center()
+                .justify_center()
+                .cursor(CursorStyle::ResizeUpDown)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        this.start_tab_split_drag(
+                            SplitTabOrientation::Horizontal,
+                            ratio,
+                            usable_span,
+                            ev,
+                            cx,
+                        );
+                    }),
+                )
+                .child(
+                    div()
+                        .h(px(1.))
+                        .w_full()
+                        .bg(divider_border)
+                        .group_hover("split-tab-divider", move |s| {
+                            s.h(px(2.)).bg(divider_primary)
+                        }),
+                ),
+        };
+
+        let container = div()
+            .id("split-tab-container")
+            .debug_selector(|| "split-tab-container".into())
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .overflow_hidden();
+        let container = match orientation {
+            SplitTabOrientation::Vertical => container.flex_row(),
+            SplitTabOrientation::Horizontal => container.flex_col(),
+        };
+        container
+            .child(primary_pane)
+            .child(divider)
+            .child(secondary_pane)
+            .into_any_element()
+    }
+
     fn render_inner(
         &mut self,
         window: &mut Window,
@@ -2960,6 +3825,9 @@ impl ZincApp {
         let theme = cx.global::<ThemeTokens>().clone();
         let (
             active_tab,
+            tab_split,
+            split_headers,
+            show_menubar,
             has_overlay,
             left_open,
             right_open,
@@ -2972,8 +3840,17 @@ impl ZincApp {
             standalone_bib,
         ) = {
             let st = self.state.read(cx);
+            let split_headers = st.tab_split.as_ref().map(|s| {
+                (
+                    tab_icon_and_title(&s.primary, st),
+                    tab_icon_and_title(&s.secondary, st),
+                )
+            });
             (
                 st.active_tab.clone(),
+                st.tab_split.clone(),
+                split_headers,
+                st.show_menubar,
                 st.open_dialog.is_some() || st.open_menu.is_some(),
                 st.left_open,
                 st.right_open,
@@ -2987,9 +3864,29 @@ impl ZincApp {
             )
         };
 
+        let visible_tabs: Vec<ActiveTab> = match &tab_split {
+            Some(split) => vec![split.primary.clone(), split.secondary.clone()],
+            None => vec![active_tab.clone()],
+        };
+        let library_visible = visible_tabs.iter().any(|t| *t == ActiveTab::Library);
+
         let viewport_w: f32 = window.viewport_size().width.into();
-        let is_narrow =
-            viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < NARROW_COLLAPSE_W;
+        let library_viewport_w = match &tab_split {
+            Some(split) if split.orientation == SplitTabOrientation::Vertical => {
+                let pane_fraction = if split.primary == ActiveTab::Library {
+                    split.ratio
+                } else if split.secondary == ActiveTab::Library {
+                    1.0 - split.ratio
+                } else {
+                    1.0
+                };
+                viewport_w * pane_fraction
+            }
+            _ => viewport_w,
+        };
+        let is_narrow = library_viewport_w.is_finite()
+            && library_viewport_w > 0.0
+            && library_viewport_w < NARROW_COLLAPSE_W;
 
         if is_narrow != self.last_viewport_narrow {
             self.last_viewport_narrow = is_narrow;
@@ -3018,7 +3915,7 @@ impl ZincApp {
         }
 
         let responsive = compute_responsive_library_panes_with_override(
-            viewport_w,
+            library_viewport_w,
             left_open,
             right_open,
             sidebar_w,
@@ -3031,7 +3928,8 @@ impl ZincApp {
         let eff_itempane_w = responsive.inspector_w;
         let center_min_w = responsive.center_min_w;
 
-        let is_mobile = viewport_w.is_finite() && viewport_w > 0.0 && viewport_w < 540.0;
+        let is_mobile =
+            library_viewport_w.is_finite() && library_viewport_w > 0.0 && library_viewport_w < 540.0;
         let edit_mode = self.dock_layout.edit_mode;
         // On phone-width viewports, show an explicitly toggled Sidebar or Inspector as a
         // full-height overlay drawer instead of crushing the item list to ~180px beside a 140px pane.
@@ -3050,9 +3948,8 @@ impl ZincApp {
         let inline_right_open = eff_right_open && mobile_drawer_slot != Some(PaneSlot::Inspector);
 
         let is_library = active_tab == ActiveTab::Library;
-        let is_settings = active_tab == ActiveTab::Settings;
 
-        // Sync New Tab and Full-Screen Note Tab views (lazy-create on activation, flush note edits on close).
+        // Sync New Tab and Full-Screen Note Tab views (lazy-create for ALL visible tabs, flush note edits on close).
         {
             let (open_new_ids, open_note_ids): (HashSet<String>, HashSet<String>) = {
                 let st = self.state.read(cx);
@@ -3073,45 +3970,33 @@ impl ZincApp {
                     nv.update(cx, |v, cx| v.flush_pending_edits(cx));
                 }
             }
-            match &active_tab {
-                ActiveTab::NewTab(id) if !self.new_tab_views.contains_key(id) => {
-                    let st = self.state.clone();
-                    let tab_id = id.clone();
-                    let view = cx.new(|cx| NewTabView::new(tab_id, st, window, cx));
-                    self.new_tab_views.insert(id.clone(), view);
+            for vtab in &visible_tabs {
+                match vtab {
+                    ActiveTab::NewTab(id) if !self.new_tab_views.contains_key(id) => {
+                        let st = self.state.clone();
+                        let tab_id = id.clone();
+                        let view = cx.new(|cx| NewTabView::new(tab_id, st, window, cx));
+                        self.new_tab_views.insert(id.clone(), view);
+                    }
+                    ActiveTab::Note(id) if !self.note_tab_views.contains_key(id) => {
+                        let st = self.state.clone();
+                        let note_id = id.clone();
+                        let view = cx.new(|cx| NoteTabView::new(note_id, st, window, cx));
+                        self.note_tab_views.insert(id.clone(), view);
+                    }
+                    _ => {}
                 }
-                ActiveTab::Note(id) if !self.note_tab_views.contains_key(id) => {
-                    let st = self.state.clone();
-                    let note_id = id.clone();
-                    let view = cx.new(|cx| NoteTabView::new(note_id, st, window, cx));
-                    self.note_tab_views.insert(id.clone(), view);
-                }
-                _ => {}
             }
         }
-        let active_new_tab = match &active_tab {
-            ActiveTab::NewTab(id) => self.new_tab_views.get(id).cloned(),
-            _ => None,
-        };
-        let active_note_tab = match &active_tab {
-            ActiveTab::Note(id) => self.note_tab_views.get(id).cloned(),
-            _ => None,
-        };
-        let active_web_view = match &active_tab {
-            ActiveTab::Reader(id) => self.web_views.get(id).cloned(),
-            _ => None,
-        };
-        let active_image_view = match &active_tab {
-            ActiveTab::Reader(id) => self.image_views.get(id).cloned(),
-            _ => None,
-        };
-        let active_reader = match &active_tab {
-            ActiveTab::Reader(id) if active_web_view.is_none() && active_image_view.is_none() => {
+        let focused_reader = match &active_tab {
+            ActiveTab::Reader(id)
+                if !self.web_views.contains_key(id) && !self.image_views.contains_key(id) =>
+            {
                 self.reader_views.get(id).cloned()
             }
             _ => None,
         };
-        match (&active_tab, active_reader.as_ref()) {
+        match (&active_tab, focused_reader.as_ref()) {
             (ActiveTab::Reader(id), Some(rv)) => {
                 if !has_overlay && self.last_focused_reader_tab.as_deref() != Some(id.as_str()) {
                     rv.update(cx, |r, cx| r.focus_reader(window, cx));
@@ -3125,270 +4010,280 @@ impl ZincApp {
 
         let handle_hover = with_alpha(theme.primary, 0.55);
 
-        // Collect all visible columns and their visible vertical stacks.
-        struct VisibleStack {
-            stack_idx: usize,
-            stack: PaneStack,
-            visible_panes: Vec<PaneSlot>,
-            active_slot: PaneSlot,
-        }
-        struct VisibleColumn {
-            col_idx: usize,
-            width_kind: ColumnWidthKind,
-            is_pure_sidebar: bool,
-            stacks: Vec<VisibleStack>,
-        }
+        let mut library_row_opt: Option<AnyElement> = if library_visible {
+            // Collect all visible columns and their visible vertical stacks.
+            struct VisibleStack {
+                stack_idx: usize,
+                stack: PaneStack,
+                visible_panes: Vec<PaneSlot>,
+                active_slot: PaneSlot,
+            }
+            struct VisibleColumn {
+                col_idx: usize,
+                width_kind: ColumnWidthKind,
+                is_pure_sidebar: bool,
+                stacks: Vec<VisibleStack>,
+            }
 
-        let mut visible_cols: Vec<VisibleColumn> =
-            Vec::with_capacity(self.dock_layout.columns.len());
-        for (col_idx, col) in self.dock_layout.columns.iter().enumerate() {
-            let mut stacks = Vec::new();
-            let mut has_item_list = false;
-            let mut has_inspector = false;
-            let mut has_sidebar = false;
-            let mut has_section = false;
-            for (stack_idx, st) in col.iter().enumerate() {
-                let vis = st.visible_panes(inline_left_open, inline_right_open);
-                if let Some(active_slot) = st.active_visible(inline_left_open, inline_right_open) {
-                    for &s in &vis {
-                        match s {
-                            PaneSlot::ItemList => has_item_list = true,
-                            PaneSlot::Inspector => has_inspector = true,
-                            PaneSlot::Sidebar => has_sidebar = true,
-                            PaneSlot::Section(_) => has_section = true,
+            let mut visible_cols: Vec<VisibleColumn> =
+                Vec::with_capacity(self.dock_layout.columns.len());
+            for (col_idx, col) in self.dock_layout.columns.iter().enumerate() {
+                let mut stacks = Vec::new();
+                let mut has_item_list = false;
+                let mut has_inspector = false;
+                let mut has_sidebar = false;
+                let mut has_section = false;
+                for (stack_idx, st) in col.iter().enumerate() {
+                    let vis = st.visible_panes(inline_left_open, inline_right_open);
+                    if let Some(active_slot) =
+                        st.active_visible(inline_left_open, inline_right_open)
+                    {
+                        for &s in &vis {
+                            match s {
+                                PaneSlot::ItemList => has_item_list = true,
+                                PaneSlot::Inspector => has_inspector = true,
+                                PaneSlot::Sidebar => has_sidebar = true,
+                                PaneSlot::Section(_) => has_section = true,
+                            }
                         }
+                        stacks.push(VisibleStack {
+                            stack_idx,
+                            stack: st.clone(),
+                            visible_panes: vis,
+                            active_slot,
+                        });
                     }
-                    stacks.push(VisibleStack {
-                        stack_idx,
-                        stack: st.clone(),
-                        visible_panes: vis,
-                        active_slot,
+                }
+                if !stacks.is_empty() {
+                    let width_kind = if has_item_list {
+                        ColumnWidthKind::Flex
+                    } else if has_inspector || has_section {
+                        ColumnWidthKind::Inspector
+                    } else {
+                        ColumnWidthKind::Sidebar
+                    };
+                    let is_pure_sidebar = has_sidebar
+                        && !has_item_list
+                        && !has_inspector
+                        && stacks.len() == 1
+                        && stacks[0].visible_panes.len() == 1;
+                    visible_cols.push(VisibleColumn {
+                        col_idx,
+                        width_kind,
+                        is_pure_sidebar,
+                        stacks,
                     });
                 }
             }
-            if !stacks.is_empty() {
-                let width_kind = if has_item_list {
-                    ColumnWidthKind::Flex
-                } else if has_inspector || has_section {
-                    ColumnWidthKind::Inspector
-                } else {
-                    ColumnWidthKind::Sidebar
-                };
-                let is_pure_sidebar = has_sidebar
-                    && !has_item_list
-                    && !has_inspector
-                    && stacks.len() == 1
-                    && stacks[0].visible_panes.len() == 1;
-                visible_cols.push(VisibleColumn {
-                    col_idx,
-                    width_kind,
-                    is_pure_sidebar,
-                    stacks,
-                });
-            }
-        }
 
-        let first_is_flush_sidebar =
-            !edit_mode && visible_cols.first().is_some_and(|c| c.is_pure_sidebar);
-        let last_is_flush_sidebar =
-            !edit_mode && visible_cols.last().is_some_and(|c| c.is_pure_sidebar);
+            let first_is_flush_sidebar =
+                !edit_mode && visible_cols.first().is_some_and(|c| c.is_pure_sidebar);
+            let last_is_flush_sidebar =
+                !edit_mode && visible_cols.last().is_some_and(|c| c.is_pure_sidebar);
 
-        let outer_pad = if is_mobile { 6. } else { 12. };
-        let mut library_row = div()
-            .relative()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .pt(px(outer_pad))
-            .pb(px(outer_pad))
-            .pl(px(if first_is_flush_sidebar { 0. } else { outer_pad }))
-            .pr(px(if last_is_flush_sidebar { 0. } else { outer_pad }));
-
-        for (v_idx, vcol) in visible_cols.iter().enumerate() {
-            if v_idx > 0 {
-                let prev_kind = visible_cols[v_idx - 1].width_kind;
-                let (target, sign) = match (prev_kind, vcol.width_kind) {
-                    (ColumnWidthKind::Sidebar, _) => (DragTarget::Sidebar, 1.0),
-                    (_, ColumnWidthKind::Sidebar) => (DragTarget::Sidebar, -1.0),
-                    (ColumnWidthKind::Inspector, _) => (DragTarget::Inspector, 1.0),
-                    (_, ColumnWidthKind::Inspector) => (DragTarget::Inspector, -1.0),
-                    (ColumnWidthKind::Flex, ColumnWidthKind::Flex) => (DragTarget::Sidebar, 1.0),
-                };
-                library_row = library_row.child(
-                    div()
-                        .id(("split-handle", v_idx))
-                        .flex()
-                        .flex_none()
-                        .w(px(12.))
-                        .h_full()
-                        .items_center()
-                        .justify_center()
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
-                                this.start_split_drag(target, sign, ev, cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .w(px(2.))
-                                .h(px(36.))
-                                .rounded_full()
-                                .hover(move |s| s.bg(handle_hover)),
-                        ),
-                );
-            }
-
-            let mut col_div = match vcol.width_kind {
-                ColumnWidthKind::Flex => div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(center_min_w))
-                    .min_h_0()
-                    .h_full(),
-                ColumnWidthKind::Sidebar => div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .h_full()
-                    .min_h_0()
-                    .w(px(eff_sidebar_w))
-                    .min_w(px(eff_sidebar_w.min(170.))),
-                ColumnWidthKind::Inspector => div()
-                    .flex()
-                    .flex_col()
-                    .flex_none()
-                    .h_full()
-                    .min_h_0()
-                    .w(px(eff_itempane_w))
-                    .min_w(px(eff_itempane_w.min(260.))),
-            };
-
-            for (vs_idx, vstack) in vcol.stacks.iter().enumerate() {
-                if vs_idx > 0 {
-                    col_div = col_div.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .w_full()
-                            .h(px(10.))
-                            .items_center()
-                            .px(px(6.))
-                            .child(div().w_full().h(px(1.)).bg(theme.border_soft)),
-                    );
-                }
-                col_div = col_div.child(self.render_pane_stack(
-                    vcol.col_idx,
-                    vstack.stack_idx,
-                    &vstack.stack,
-                    &vstack.visible_panes,
-                    vstack.active_slot,
-                    edit_mode,
-                    dragging_pane,
-                    &theme,
-                    cx,
-                ));
-            }
-
-            library_row = library_row.child(col_div);
-        }
-
-        // Mobile drawer overlay for Sidebar / Inspector when toggled open at < 540px.
-        if let Some(drawer_slot) = mobile_drawer_slot {
-            let is_left_drawer = drawer_slot == PaneSlot::Sidebar;
-            let drawer_w = if is_left_drawer {
-                (viewport_w * 0.84).min(300.0).max(200.0)
-            } else {
-                (viewport_w * 0.90).min(360.0).max(240.0)
-            };
-            let drawer_pane = match drawer_slot {
-                PaneSlot::Sidebar => div()
-                    .id("mobile-drawer-sidebar")
-                    .occlude()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .h_full()
-                    .w(px(drawer_w))
-                    .bg(theme.card)
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .shadow(theme.raised_shadow())
-                    .child(self.sidebar.clone()),
-                _ => div()
-                    .id("mobile-drawer-inspector")
-                    .occlude()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .h_full()
-                    .w(px(drawer_w))
-                    .bg(theme.card)
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .shadow(theme.raised_shadow())
-                    .child(self.item_pane.clone()),
-            };
-            let drawer_layer = div()
-                .id("mobile-pane-drawer-layer")
-                .absolute()
-                .inset_0()
+            let outer_pad = if is_mobile { 6. } else { 12. };
+            let mut library_row = div()
+                .relative()
                 .flex()
                 .flex_row()
-                .when(!is_left_drawer, |d| d.justify_end())
-                .child(
-                    div()
-                        .id("mobile-pane-drawer-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(gpui::rgba(0x00000044))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.narrow_open_pane = None;
-                                cx.notify();
-                            }),
-                        ),
-                )
-                .child(drawer_pane);
-            library_row = library_row.child(drawer_layer);
-        }
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pt(px(outer_pad))
+                .pb(px(outer_pad))
+                .pl(px(if first_is_flush_sidebar { 0. } else { outer_pad }))
+                .pr(px(if last_is_flush_sidebar { 0. } else { outer_pad }));
 
-        // Files dragged in from the desktop land anywhere in the library view. The selected
-        // collection receives them, or the library root for any other view. Drop targets
-        // inside (sidebar rows, the item list) take the files first. The ring is a light
-        // highlight so it does not stack up with theirs.
-        #[cfg(not(target_arch = "wasm32"))]
-        let library_row = {
-            let ring = theme.primary_line;
-            library_row
-                .relative()
-                .on_drop::<gpui::ExternalPaths>(cx.listener(
-                    |this, paths: &gpui::ExternalPaths, _window, cx| {
-                        let files = paths.paths().to_vec();
-                        this.state.update(cx, |st, cx| {
-                            let collection = match &st.view {
-                                zn_ui_state::LibraryView::Collection(key) => Some(key.clone()),
-                                _ => None,
-                            };
-                            st.add_dropped_files(files, collection, cx);
-                        });
-                    },
-                ))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(px(12.))
-                        .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
-                            style.border_2().border_color(ring)
-                        }),
-                )
+            for (v_idx, vcol) in visible_cols.iter().enumerate() {
+                if v_idx > 0 {
+                    let prev_kind = visible_cols[v_idx - 1].width_kind;
+                    let (target, sign) = match (prev_kind, vcol.width_kind) {
+                        (ColumnWidthKind::Sidebar, _) => (DragTarget::Sidebar, 1.0),
+                        (_, ColumnWidthKind::Sidebar) => (DragTarget::Sidebar, -1.0),
+                        (ColumnWidthKind::Inspector, _) => (DragTarget::Inspector, 1.0),
+                        (_, ColumnWidthKind::Inspector) => (DragTarget::Inspector, -1.0),
+                        (ColumnWidthKind::Flex, ColumnWidthKind::Flex) => {
+                            (DragTarget::Sidebar, 1.0)
+                        }
+                    };
+                    library_row = library_row.child(
+                        div()
+                            .id(("split-handle", v_idx))
+                            .flex()
+                            .flex_none()
+                            .w(px(12.))
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    this.start_split_drag(target, sign, ev, cx);
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(px(2.))
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .hover(move |s| s.bg(handle_hover)),
+                            ),
+                    );
+                }
+
+                let mut col_div = match vcol.width_kind {
+                    ColumnWidthKind::Flex => div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(center_min_w))
+                        .min_h_0()
+                        .h_full(),
+                    ColumnWidthKind::Sidebar => div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .h_full()
+                        .min_h_0()
+                        .w(px(eff_sidebar_w))
+                        .min_w(px(eff_sidebar_w.min(170.))),
+                    ColumnWidthKind::Inspector => div()
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .h_full()
+                        .min_h_0()
+                        .w(px(eff_itempane_w))
+                        .min_w(px(eff_itempane_w.min(260.))),
+                };
+
+                for (vs_idx, vstack) in vcol.stacks.iter().enumerate() {
+                    if vs_idx > 0 {
+                        col_div = col_div.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .w_full()
+                                .h(px(10.))
+                                .items_center()
+                                .px(px(6.))
+                                .child(div().w_full().h(px(1.)).bg(theme.border_soft)),
+                        );
+                    }
+                    col_div = col_div.child(self.render_pane_stack(
+                        vcol.col_idx,
+                        vstack.stack_idx,
+                        &vstack.stack,
+                        &vstack.visible_panes,
+                        vstack.active_slot,
+                        edit_mode,
+                        dragging_pane,
+                        &theme,
+                        cx,
+                    ));
+                }
+
+                library_row = library_row.child(col_div);
+            }
+
+            // Mobile drawer overlay for Sidebar / Inspector when toggled open at < 540px.
+            if let Some(drawer_slot) = mobile_drawer_slot {
+                let is_left_drawer = drawer_slot == PaneSlot::Sidebar;
+                let drawer_w = if is_left_drawer {
+                    (library_viewport_w * 0.84).min(300.0).max(200.0)
+                } else {
+                    (library_viewport_w * 0.90).min(360.0).max(240.0)
+                };
+                let drawer_pane = match drawer_slot {
+                    PaneSlot::Sidebar => div()
+                        .id("mobile-drawer-sidebar")
+                        .occlude()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .h_full()
+                        .w(px(drawer_w))
+                        .bg(theme.card)
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .shadow(theme.raised_shadow())
+                        .child(self.sidebar.clone()),
+                    _ => div()
+                        .id("mobile-drawer-inspector")
+                        .occlude()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .h_full()
+                        .w(px(drawer_w))
+                        .bg(theme.card)
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .shadow(theme.raised_shadow())
+                        .child(self.item_pane.clone()),
+                };
+                let drawer_layer = div()
+                    .id("mobile-pane-drawer-layer")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_row()
+                    .when(!is_left_drawer, |d| d.justify_end())
+                    .child(
+                        div()
+                            .id("mobile-pane-drawer-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(gpui::rgba(0x00000044))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.narrow_open_pane = None;
+                                    cx.notify();
+                                }),
+                            ),
+                    )
+                    .child(drawer_pane);
+                library_row = library_row.child(drawer_layer);
+            }
+
+            // Files dragged in from the desktop land anywhere in the library view. The selected
+            // collection receives them, or the library root for any other view. Drop targets
+            // inside (sidebar rows, the item list) take the files first. The ring is a light
+            // highlight so it does not stack up with theirs.
+            #[cfg(not(target_arch = "wasm32"))]
+            let library_row = {
+                let ring = theme.primary_line;
+                library_row
+                    .relative()
+                    .on_drop::<gpui::ExternalPaths>(cx.listener(
+                        |this, paths: &gpui::ExternalPaths, _window, cx| {
+                            let files = paths.paths().to_vec();
+                            this.state.update(cx, |st, cx| {
+                                let collection = match &st.view {
+                                    zn_ui_state::LibraryView::Collection(key) => Some(key.clone()),
+                                    _ => None,
+                                };
+                                st.add_dropped_files(files, collection, cx);
+                            });
+                        },
+                    ))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(12.))
+                            .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
+                                style.border_2().border_color(ring)
+                            }),
+                    )
+            };
+
+            Some(library_row.into_any_element())
+        } else {
+            None
         };
 
         let standalone_bib_banner = if is_library {
@@ -3414,6 +4309,108 @@ impl ZincApp {
             &theme,
             cx,
         );
+
+        let tab_drag_possible = cx.has_active_drag() && dragging_pane.is_none();
+
+        let main_content: AnyElement = {
+            let mut build_tab_body = |tab: &ActiveTab| -> AnyElement {
+                match tab {
+                    ActiveTab::Library => library_row_opt
+                        .take()
+                        .unwrap_or_else(|| div().flex_1().min_w_0().min_h_0().into_any_element()),
+                    ActiveTab::Reader(id) => {
+                        let mut d = div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .bg(theme.canvas);
+                        if let Some(wv) = self.web_views.get(id).cloned() {
+                            d = d.child(wv);
+                        } else if let Some(iv) = self.image_views.get(id).cloned() {
+                            d = d.child(iv);
+                        } else if let Some(rv) = self.reader_views.get(id).cloned() {
+                            d = d.child(rv);
+                        }
+                        d.into_any_element()
+                    }
+                    ActiveTab::NewTab(id) => {
+                        let mut d = div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .bg(theme.canvas);
+                        if let Some(ntv) = self.new_tab_views.get(id).cloned() {
+                            d = d.child(ntv);
+                        }
+                        d.into_any_element()
+                    }
+                    ActiveTab::Note(id) => {
+                        let mut d = div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .w_full()
+                            .bg(theme.background);
+                        if let Some(nv) = self.note_tab_views.get(id).cloned() {
+                            d = d.child(nv);
+                        }
+                        d.into_any_element()
+                    }
+                    ActiveTab::Settings => div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .w_full()
+                        .bg(theme.background)
+                        .child(self.settings_view.clone())
+                        .into_any_element(),
+                }
+            };
+
+            if let Some(split) = tab_split.as_ref() {
+                let primary_el = build_tab_body(&split.primary);
+                let secondary_el = build_tab_body(&split.secondary);
+                drop(build_tab_body);
+                self.render_split_container(
+                    split,
+                    split_headers,
+                    primary_el,
+                    secondary_el,
+                    viewport_w,
+                    show_menubar,
+                    tab_drag_possible,
+                    window,
+                    &theme,
+                    cx,
+                )
+            } else {
+                build_tab_body(&active_tab)
+            }
+        };
+
+        let main_area = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(main_content)
+            .when(tab_drag_possible && tab_split.is_none(), |area| {
+                area.child(self.render_unsplit_tab_drop_zones(&active_tab, &theme, cx))
+            });
 
         let close_request = self.close_request.clone();
         let root = div()
@@ -3457,96 +4454,25 @@ impl ZincApp {
             .when_some(standalone_bib_banner, |root, bar| root.child(bar))
             // Floating Edit Layout banner when edit_mode is active
             .when_some(edit_bar, |root, bar| root.child(bar))
-            // Library multi-column / vertical-split / stacked-tab canvas
-            .when(is_library, |root| root.child(library_row))
-            // Active Embedded Web Tab (HTML snapshot / EPUB)
-            .when_some(active_web_view, |root, wv| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .bg(theme.canvas)
-                        .child(wv),
-                )
-            })
-            // Active image viewer tab
-            .when_some(active_image_view, |root, iv| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .bg(theme.canvas)
-                        .child(iv),
-                )
-            })
-            // Active PDF Reader tab
-            .when_some(active_reader, |root, rv| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .bg(theme.canvas)
-                        .child(rv),
-                )
-            })
-            // Active ChatGPT-style New Tab start page
-            .when_some(active_new_tab, |root, ntv| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .bg(theme.canvas)
-                        .child(ntv),
-                )
-            })
-            // Active Full-Screen Note Editor / Reader tab
-            .when_some(active_note_tab, |root, nv| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .bg(theme.background)
-                        .child(nv),
-                )
-            })
-            // Settings tab
-            .when(is_settings, |root| {
-                root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .bg(theme.background)
-                        .child(self.settings_view.clone()),
-                )
-            })
+            // Active tab canvas (full-bleed single tab or 2-pane split tab view, with drag-to-split drop zones)
+            .child(main_area)
             // Bottom 24px Quiet Paper Status & Activity Bar
             .child(status_bar)
-            // Full-window transparent overlay layer when dragging a column splitter
-            .when(self.drag_split.is_some(), |root| {
+            // Full-window transparent overlay layer when dragging a column or tab splitter
+            .when_some(self.drag_split, |root, drag| {
+                let cursor = match drag {
+                    DragSplit::TabSplit {
+                        orientation: SplitTabOrientation::Horizontal,
+                        ..
+                    } => CursorStyle::ResizeUpDown,
+                    _ => CursorStyle::ResizeLeftRight,
+                };
                 root.child(
                     div()
                         .absolute()
                         .inset_0()
                         .bg(rgba(0x00000001))
-                        .cursor(CursorStyle::ResizeLeftRight),
+                        .cursor(cursor),
                 )
             })
             // Global overlays: popup menus, modal dialogs, toasts

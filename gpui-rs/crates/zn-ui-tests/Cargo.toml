@@ -46,6 +46,8 @@ zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 zn-ui-richtext = { path = "../zn-ui-richtext" }
 zn-richtext.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+image.workspace = true
 
 [[test]]
 name = "ui"

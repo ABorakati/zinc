@@ -14,7 +14,17 @@ use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, icon_button
 use super::{OverlayHostView, open_browser_url};
 
 const ZINC_RELEASES_URL: &str = "https://github.com/ABorakati/zinc/releases";
-const MAX_VERSION_PILLS: usize = 4;
+const MAX_VERSION_PILLS: usize = 6;
+
+pub(crate) fn default_whats_new_selected_idx() -> usize {
+    let all_releases = recent_release_notes();
+    let visible_releases = &all_releases[..all_releases.len().min(MAX_VERSION_PILLS)];
+    let installed = current_installed_release_version();
+    zn_ui_state::backend::whats_new::default_selected_release_index(
+        visible_releases,
+        installed.as_deref(),
+    )
+}
 
 fn release_version_label(
     entry: &ReleaseNotesEntry,
@@ -336,7 +346,66 @@ impl OverlayHostView {
         }
 
         // Scrollable release highlights body.
+        let active_is_unreleased = active_release
+            .is_some_and(|entry| entry.version.eq_ignore_ascii_case("unreleased"));
         let mut body_content = div().flex().flex_col().gap(px(14.)).w_full();
+        if !installed_matches_named
+            && !active_is_unreleased
+            && let Some(ver) = installed.as_deref()
+        {
+            let tag_url = format!("{ZINC_RELEASES_URL}/tag/v{ver}");
+            body_content = body_content.child(
+                div()
+                    .debug_selector(|| "whats-new-unbundled-callout".into())
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .w_full()
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_soft)
+                    .px(px(11.))
+                    .py(px(9.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(icon("info", 14., theme.primary))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .child(SharedString::from(format!(
+                                        "Release notes for v{ver} aren't bundled in this build."
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "whats-new-tag-release-btn",
+                            format!("View v{ver} notes"),
+                            Some("external-link"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .debug_selector(|| "whats-new-tag-release-btn".into())
+                        .on_click(move |_, _, cx| {
+                            let _ = open_browser_url(&tag_url, cx);
+                        }),
+                    ),
+            );
+        }
         if let Some(release) = active_release {
             for group in &release.groups {
                 body_content = body_content.child(render_note_group(group, theme));
