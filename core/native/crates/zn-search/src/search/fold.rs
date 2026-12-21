@@ -39,42 +39,45 @@ pub(crate) fn classify_ascii_scalar(bytes: &[u8]) -> AsciiClass {
     }
 }
 
-/// Check a single 8-byte word with SWAR:
-/// returns `(has_non_ascii, has_upper)` with zero inter-lane carries.
+/// Classify a single 8-byte word with SWAR:
+/// returns `None` if any byte is non-ASCII (`>= 0x80`), or `Some(upper_mask)` where bit 7 of each
+/// byte lane is set iff that byte is in `'A'..='Z'` (with zero inter-lane carries).
 ///
 /// Proof for bytes guaranteed `< 0x80`:
 /// - `b.wrapping_add(0x3F)` sets bit 7 iff `b >= 0x41` (`'A'`); max is `0x7F + 0x3F = 0xBE` (no carry).
 /// - `b.wrapping_add(0x25)` sets bit 7 iff `b >= 0x5B` (`'['`); max is `0x7F + 0x25 = 0xA4` (no carry).
 /// - Therefore `((w + 0x3F..) & !(w + 0x25..)) & 0x80..` has bit 7 set iff `'A' <= b <= 'Z'`.
+/// - Because bitwise OR distributes over `& HIGH`, callers may OR raw `ge_a & !gt_z` words across
+///   chunks and mask `& HIGH` once after the loop.
 #[inline]
-fn swar_classify_u64(w: u64) -> (bool, bool) {
+fn swar_upper_bits_u64(w: u64) -> Option<u64> {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const ADD_A: u64 = 0x3F3F_3F3F_3F3F_3F3F;
     const ADD_Z: u64 = 0x2525_2525_2525_2525;
 
     if (w & HIGH) != 0 {
-        return (true, false);
+        return None;
     }
     let ge_a = w.wrapping_add(ADD_A);
     let gt_z = w.wrapping_add(ADD_Z);
-    let upper = (ge_a & !gt_z) & HIGH;
-    (false, upper != 0)
+    Some(ge_a & !gt_z)
 }
 
 /// Portable `u64` SWAR classifier (used on `wasm32`, fallback targets, and tails).
 #[inline]
 pub(crate) fn classify_ascii_swar(bytes: &[u8]) -> AsciiClass {
-    let mut has_upper = false;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut upper_acc = 0u64;
     let mut chunks = bytes.chunks_exact(8);
     for chunk in &mut chunks {
         let mut arr = [0u8; 8];
         arr.copy_from_slice(chunk);
-        let (non_ascii, upper) = swar_classify_u64(u64::from_ne_bytes(arr));
-        if non_ascii {
-            return AsciiClass::NonAscii;
+        match swar_upper_bits_u64(u64::from_ne_bytes(arr)) {
+            Some(bits) => upper_acc |= bits,
+            None => return AsciiClass::NonAscii,
         }
-        has_upper |= upper;
     }
+    let has_upper = (upper_acc & HIGH) != 0;
     match classify_ascii_scalar(chunks.remainder()) {
         AsciiClass::NonAscii => AsciiClass::NonAscii,
         AsciiClass::HasUpper => AsciiClass::HasUpper,
@@ -92,40 +95,45 @@ pub(crate) fn classify_ascii_swar(bytes: &[u8]) -> AsciiClass {
 #[inline]
 pub(crate) fn classify_ascii_fast(bytes: &[u8]) -> AsciiClass {
     use core::arch::x86_64::{
-        _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8,
+        _mm_and_si128, _mm_cmpgt_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_set1_epi8, _mm_setzero_si128,
     };
 
     let mut has_upper = false;
     let mut chunks = bytes.chunks_exact(16);
     if chunks.len() > 0 {
-        let at = {
-            // SAFETY: SSE2 is a baseline feature of x86_64.
-            unsafe { _mm_set1_epi8(b'@' as i8) }
-        };
-        let bracket = {
-            // SAFETY: SSE2 is a baseline feature of x86_64.
-            unsafe { _mm_set1_epi8(b'[' as i8) }
+        // SAFETY: Compiled only under `#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]`,
+        // so SSE2 is statically enabled; these register-only intrinsics perform no memory access.
+        let (at, bracket, mut any_upper) = unsafe {
+            (
+                _mm_set1_epi8(b'@' as i8),
+                _mm_set1_epi8(b'[' as i8),
+                _mm_setzero_si128(),
+            )
         };
         for chunk in &mut chunks {
-            // SAFETY: SSE2 is a baseline feature of x86_64. `chunk` has length 16,
-            // so `chunk.as_ptr()` is valid for reading 16 bytes, and `_mm_loadu_si128`
-            // permits arbitrary alignment.
+            // SAFETY: SSE2 is statically enabled by the enclosing `#[cfg(target_feature = "sse2")]`
+            // gate. `chunks_exact(16)` guarantees `chunk.len() == 16`, so `chunk.as_ptr()` is valid
+            // for reading 16 initialized bytes, and `_mm_loadu_si128` permits arbitrary alignment.
             let v = unsafe { _mm_loadu_si128(chunk.as_ptr().cast()) };
-            // SAFETY: SSE2 is a baseline feature of x86_64; register-only intrinsics.
+            // SAFETY: Enclosing `#[cfg(target_feature = "sse2")]` guarantees SSE2; register-only op.
             let non_ascii_mask = unsafe { _mm_movemask_epi8(v) };
             if non_ascii_mask != 0 {
                 return AsciiClass::NonAscii;
             }
             // All bytes in `v` are guaranteed in `0x00..=0x7F`, so signed `epi8` comparisons
-            // match unsigned byte order exactly.
-            // SAFETY: SSE2 is a baseline feature of x86_64; register-only intrinsics.
-            let upper_mask = unsafe {
+            // match unsigned byte order exactly. Each lane of `ge_a & le_z` is `0xFF` iff `'A'..='Z'`
+            // and `0x00` otherwise, so OR-accumulating across chunks preserves the exact per-lane
+            // uppercase presence for a single `_mm_movemask_epi8` reduction after the loop.
+            // SAFETY: Enclosing `#[cfg(target_feature = "sse2")]` guarantees SSE2; register-only ops.
+            unsafe {
                 let ge_a = _mm_cmpgt_epi8(v, at);
                 let le_z = _mm_cmpgt_epi8(bracket, v);
-                _mm_movemask_epi8(_mm_and_si128(ge_a, le_z))
-            };
-            has_upper |= upper_mask != 0;
+                any_upper = _mm_or_si128(any_upper, _mm_and_si128(ge_a, le_z));
+            }
         }
+        // SAFETY: Enclosing `#[cfg(target_feature = "sse2")]` guarantees SSE2; register-only op.
+        has_upper = unsafe { _mm_movemask_epi8(any_upper) } != 0;
     }
     match classify_ascii_swar(chunks.remainder()) {
         AsciiClass::NonAscii => AsciiClass::NonAscii,
@@ -144,27 +152,42 @@ pub(crate) fn classify_ascii_fast(bytes: &[u8]) -> AsciiClass {
 #[inline]
 pub(crate) fn classify_ascii_fast(bytes: &[u8]) -> AsciiClass {
     use core::arch::aarch64::{
-        vandq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8,
+        vandq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
     };
 
     let mut has_upper = false;
     let mut chunks = bytes.chunks_exact(16);
     if chunks.len() > 0 {
-        // SAFETY: NEON (`asimd`) is mandatory on aarch64.
-        let (hi, ch_a, ch_z) = unsafe { (vdupq_n_u8(0x80), vdupq_n_u8(b'A'), vdupq_n_u8(b'Z')) };
+        // SAFETY: Compiled only under `#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]`,
+        // so NEON is statically enabled; these register-only intrinsics perform no memory access.
+        let (hi, ch_a, ch_z, mut any_upper) = unsafe {
+            (
+                vdupq_n_u8(0x80),
+                vdupq_n_u8(b'A'),
+                vdupq_n_u8(b'Z'),
+                vdupq_n_u8(0),
+            )
+        };
         for chunk in &mut chunks {
-            // SAFETY: NEON (`asimd`) is mandatory on aarch64. `chunk` has length 16,
-            // so `vld1q_u8` reads strictly within bounds and permits unaligned addresses.
+            // SAFETY: NEON is statically enabled by the enclosing `#[cfg(target_feature = "neon")]`
+            // gate. `chunks_exact(16)` guarantees `chunk.len() == 16`, so `vld1q_u8` reads strictly
+            // 16 initialized bytes with 1-byte (arbitrary) alignment.
             let v = unsafe { vld1q_u8(chunk.as_ptr()) };
-            // SAFETY: NEON (`asimd`) is mandatory on aarch64; register-only intrinsics.
+            // SAFETY: Enclosing `#[cfg(target_feature = "neon")]` guarantees NEON; register-only ops.
             let non_ascii = unsafe { vmaxvq_u8(vcgeq_u8(v, hi)) };
             if non_ascii != 0 {
                 return AsciiClass::NonAscii;
             }
-            // SAFETY: NEON (`asimd`) is mandatory on aarch64; register-only intrinsics.
-            let upper = unsafe { vmaxvq_u8(vandq_u8(vcgeq_u8(v, ch_a), vcleq_u8(v, ch_z))) };
-            has_upper |= upper != 0;
+            // Accumulate per-lane uppercase masks (`0xFF` iff `'A'..='Z'`) with 1-cycle `vorrq_u8`
+            // and pay for a single horizontal `vmaxvq_u8` reduction after the loop.
+            // SAFETY: Enclosing `#[cfg(target_feature = "neon")]` guarantees NEON; register-only ops.
+            unsafe {
+                let upper = vandq_u8(vcgeq_u8(v, ch_a), vcleq_u8(v, ch_z));
+                any_upper = vorrq_u8(any_upper, upper);
+            }
         }
+        // SAFETY: Enclosing `#[cfg(target_feature = "neon")]` guarantees NEON; register-only op.
+        has_upper = unsafe { vmaxvq_u8(any_upper) } != 0;
     }
     match classify_ascii_swar(chunks.remainder()) {
         AsciiClass::NonAscii => AsciiClass::NonAscii,
@@ -563,6 +586,68 @@ mod tests {
                 fold_search_text_scalar_ref(s),
                 "equivalence mismatch for {s:?}"
             );
+        }
+    }
+
+    #[test]
+    fn proof_adjacent_lane_carry_isolation_and_unaligned_offsets() {
+        // Pairwise adjacent-lane carry stress test across 8-byte (SWAR) and 16-byte (SIMD)
+        // boundaries using boundary background fills (`0x40` '@', `0x5A` 'Z', `0x7F` DEL) where
+        // any stray inter-lane +1 carry would immediately misclassify a neighbor.
+        let critical = [
+            0x00u8, 0x3F, 0x40, 0x41, 0x5A, 0x5B, 0x7E, 0x7F, 0x80, 0xFF,
+        ];
+        for &bg in &[0x40u8, 0x5A, 0x7F] {
+            for pos in 0..31usize {
+                for &a in &critical {
+                    for &b in &critical {
+                        let mut buf = [bg; 32];
+                        buf[pos] = a;
+                        buf[pos + 1] = b;
+                        let expected = classify_ascii_scalar(&buf);
+                        assert_eq!(
+                            classify_ascii_swar(&buf),
+                            expected,
+                            "SWAR adjacent-lane mismatch bg=0x{bg:02x} pos={pos} pair=(0x{a:02x}, 0x{b:02x})"
+                        );
+                        assert_eq!(
+                            classify_ascii_fast(&buf),
+                            expected,
+                            "fast adjacent-lane mismatch bg=0x{bg:02x} pos={pos} pair=(0x{a:02x}, 0x{b:02x})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Explicitly exercise every unaligned pointer offset 0..16 for SIMD/SWAR loads,
+        // including hoisted-upper precedence when a later chunk or tail contains non-ASCII.
+        let mut backing = [b'a'; 96];
+        for offset in 0..16usize {
+            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64] {
+                backing.fill(b'a');
+                let slice = &mut backing[offset..offset + len];
+                assert_eq!(classify_ascii_swar(slice), AsciiClass::LowerSafe);
+                assert_eq!(classify_ascii_fast(slice), AsciiClass::LowerSafe);
+
+                if len > 0 {
+                    // Uppercase in first chunk / byte
+                    slice[0] = b'Z';
+                    assert_eq!(classify_ascii_swar(slice), AsciiClass::HasUpper);
+                    assert_eq!(classify_ascii_fast(slice), AsciiClass::HasUpper);
+
+                    // Non-ASCII at end must override earlier hoisted HasUpper
+                    slice[len - 1] = 0xC3;
+                    assert_eq!(classify_ascii_swar(slice), AsciiClass::NonAscii);
+                    assert_eq!(classify_ascii_fast(slice), AsciiClass::NonAscii);
+
+                    // Uppercase only at end
+                    slice[0] = b'a';
+                    slice[len - 1] = b'A';
+                    assert_eq!(classify_ascii_swar(slice), AsciiClass::HasUpper);
+                    assert_eq!(classify_ascii_fast(slice), AsciiClass::HasUpper);
+                }
+            }
         }
     }
 }
