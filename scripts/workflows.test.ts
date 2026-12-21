@@ -318,4 +318,45 @@ describe("workflows", () => {
 		expect(raw).not.toContain("Run gpui-rs doctests");
 		expect(raw).not.toContain("--doc");
 	});
+
+	test("gpui-rs.yml and verify.yml fetch SHA-256 verified zinc-citeproc-worker matching citeproc_install.rs", () => {
+		const gpui = parse("gpui-rs.yml");
+		const verify = parse("verify.yml");
+		const gpuiRaw = text("gpui-rs.yml");
+
+		for (const jobId of ["test", "no-default-features", "macos"] as const) {
+			const stepsText = JSON.stringify(gpui.jobs[jobId]!.steps ?? []);
+			expect(stepsText, `gpui-rs.yml ${jobId} missing fetch-citeproc-worker.sh`).toContain(
+				"gpui-rs/scripts/fetch-citeproc-worker.sh",
+			);
+			expect(stepsText, `gpui-rs.yml ${jobId} missing ZN_CITEPROC_WORKER`).toContain("ZN_CITEPROC_WORKER");
+		}
+		expect(gpuiRaw).toContain('ZN_CITEPROC_WORKER: ""');
+		expect(gpuiRaw).toContain("test ! -f gpui-rs/dist/zinc/vendor/zinc-citeproc-worker");
+
+		for (const jobId of ["mutants-pr", "mutants-nightly-cite-runtime"] as const) {
+			const stepsText = JSON.stringify(verify.jobs[jobId]!.steps ?? []);
+			expect(stepsText, `verify.yml ${jobId} missing fetch-citeproc-worker.sh`).toContain(
+				"gpui-rs/scripts/fetch-citeproc-worker.sh",
+			);
+			expect(stepsText, `verify.yml ${jobId} missing ZN_CITEPROC_WORKER`).toContain("ZN_CITEPROC_WORKER");
+		}
+
+		// Every pinned SHA-256 digest in citeproc_install.rs must appear in fetch-citeproc-worker.sh.
+		const installRs = readFileSync(
+			join(import.meta.dir, "..", "gpui-rs", "crates", "zn-cite-runtime", "src", "citeproc_install.rs"),
+			"utf8",
+		);
+		const fetchSh = readFileSync(
+			join(import.meta.dir, "..", "gpui-rs", "scripts", "fetch-citeproc-worker.sh"),
+			"utf8",
+		);
+		const rustDigests = [...installRs.matchAll(/CITEPROC_JS_TARBALL_SHA256:\s*&str\s*=\s*"([0-9a-f]{64})"/g)].map(
+			(m) => m[1]!,
+		);
+		expect(rustDigests.length).toBeGreaterThanOrEqual(4);
+		for (const digest of rustDigests) {
+			expect(fetchSh, `fetch-citeproc-worker.sh missing digest ${digest}`).toContain(digest);
+		}
+	});
 });

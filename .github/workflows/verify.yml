@@ -296,8 +296,17 @@ jobs:
           restore-keys: |
             cargo-registry-verify-gpui-${{ runner.os }}-
 
+      - name: Fetch optional zinc-citeproc-worker (for zn-cite-runtime tests)
+        if: steps.diff-cite-runtime.outputs.has_diff == 'true'
+        id: citeproc-worker
+        run: |
+          worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
+          echo "path=$worker" >> "$GITHUB_OUTPUT"
+
       - name: Run diff-scoped cargo-mutants on zn-cite-runtime
         if: steps.diff-cite-runtime.outputs.has_diff == 'true'
+        env:
+          ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
         run: |
           cargo mutants \
             --manifest-path gpui-rs/Cargo.toml \
@@ -409,7 +418,15 @@ jobs:
           tool: cargo-mutants
           fallback: none
 
+      - name: Fetch optional zinc-citeproc-worker (for zn-cite-runtime tests)
+        id: citeproc-worker
+        run: |
+          worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
+          echo "path=$worker" >> "$GITHUB_OUTPUT"
+
       - name: Run nightly cargo-mutants on zn-cite-runtime
+        env:
+          ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
         run: |
           cargo mutants \
             --manifest-path gpui-rs/Cargo.toml \

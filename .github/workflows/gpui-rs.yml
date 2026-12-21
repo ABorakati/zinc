@@ -474,7 +474,7 @@ jobs:
           # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
           if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
             && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Citation/workspace files changed — running full zn-cite-runtime suite."
               echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
             else
@@ -494,6 +494,14 @@ jobs:
             echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Fetch optional zinc-citeproc-worker (for citeproc-js tests)
+        if: steps.cite-scope.outputs.run_cite_runtime != 'false'
+        id: citeproc-worker
+        shell: bash
+        run: |
+          worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
+          echo "path=$worker" >> "$GITHUB_OUTPUT"
+
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         id: workspace-tests
         shell: bash
@@ -501,6 +509,7 @@ jobs:
         # app's 30 s per-request limit; give the tests room so they test output, not speed.
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
+          ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
           RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
           RUN_FUZZ_RUST: ${{ steps.cite-scope.outputs.run_fuzz_rust }}
         # On Linux, macOS, and Windows, `forge test --fast` does what nextest's `ci` profile does (each test in its own
@@ -564,10 +573,18 @@ jobs:
       - *cache-forge-native
       - *install-forge
 
+      - name: Fetch optional zinc-citeproc-worker (for citeproc-js tests)
+        id: citeproc-worker
+        shell: bash
+        run: |
+          worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
+          echo "path=$worker" >> "$GITHUB_OUTPUT"
+
       - name: Check & test --no-default-features (zn-cite-runtime, zn-services, zn-ui-settings)
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
+          ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
         run: |
           forge check --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
             -p zn-cite-runtime -p zn-services -p zn-ui-settings --tests --target-dir gpui-rs/target
@@ -772,10 +789,10 @@ jobs:
           fi
           bash gpui-rs/scripts/package-velopack-unix.sh "${PACK_ARGS[@]}"
 
-      - name: Verify no AGPL Zotero translators were bundled by default
+      - name: Verify no AGPL Zotero translators or citeproc-js worker were bundled by default
         if: env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'
         shell: bash
-        run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators
+        run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators && test ! -f gpui-rs/dist/zinc/vendor/zinc-citeproc-worker && test ! -f gpui-rs/dist/zinc/vendor/zinc-citeproc-worker.exe
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -859,7 +876,7 @@ jobs:
           # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
           if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
             && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Citation/workspace files changed — running full zn-cite-runtime suite."
               echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
             else
@@ -879,12 +896,21 @@ jobs:
             echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Fetch optional zinc-citeproc-worker (for citeproc-js tests)
+        if: needs.gate.outputs.macos_test == 'true' && steps.cite-scope.outputs.run_cite_runtime != 'false'
+        id: citeproc-worker
+        shell: bash
+        run: |
+          worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
+          echo "path=$worker" >> "$GITHUB_OUTPUT"
+
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         if: needs.gate.outputs.macos_test == 'true'
         id: workspace-tests
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
+          ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
           RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
           RUN_FUZZ_RUST: ${{ steps.cite-scope.outputs.run_fuzz_rust }}
         run: |
@@ -939,6 +965,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ZN_CITEPROC_JS: ""
+          ZN_CITEPROC_WORKER: ""
         run: |
           PACK_ARGS=()
           if [ -n "$PACK_VERSION" ]; then
@@ -950,7 +977,7 @@ jobs:
       - name: Verify no AGPL Zotero translators or citeproc-js were bundled by default
         if: needs.gate.outputs.macos_package == 'true' && env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'
         shell: bash
-        run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators && test ! -f gpui-rs/dist/zinc/vendor/citeproc_commonjs.js
+        run: test -d gpui-rs/dist/zinc/vendor && test ! -d gpui-rs/dist/zinc/vendor/translators && test ! -f gpui-rs/dist/zinc/vendor/citeproc_commonjs.js && test ! -f gpui-rs/dist/zinc/vendor/zinc-citeproc-worker
 
       - name: Upload release artifacts
         if: needs.gate.outputs.macos_package == 'true'
