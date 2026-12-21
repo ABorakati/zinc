@@ -11,10 +11,10 @@ const base = import.meta.env.BASE_URL;
 // yet shows its list across the full width.
 interface Shot { src: string; dark?: string; w?: number; h?: number; n: string; alt: string; caption: string }
 const SHOTS: Record<string, Shot> = {
-	library: { src: "library-cards-light.png", dark: "library-cards-dark.png", n: "I", alt: "The library in Cards view: coloured collections, papers grouped by year, and the item pane", caption: "The library in Cards view." },
+	library: { src: "semantic-hybrid-search-light.png", dark: "semantic-hybrid-search-dark.png", n: "I", alt: "Semantic & Hybrid Search in the Library view with relevance bars, match badges, and the item pane", caption: "Semantic & Hybrid Search with relevance bars and match badges." },
 	"pdf-reader": { src: "pdf-reader-annotations-light.png", dark: "pdf-reader-annotations-dark.png", h: 881, n: "III", alt: "The PDF reader with highlights and the annotations panel", caption: "The PDF reader with the annotations panel." },
-	"notes-and-web": { src: "note-editor-tab-light.png", dark: "note-editor-tab-dark.png", n: "IV", alt: "The full-screen Note Editor tab with Edit, Read, and Source modes and rich formatting toolbar", caption: "Full-screen Note Editor & Reader tab." },
-	"around-the-app": { src: "settings-reader-dark.png", n: "V", alt: "Settings, on the reader page, in the dark theme", caption: "Settings, reader page, dark theme." },
+	"notes-and-web": { src: "split-tab-view-light.png", dark: "split-tab-view-dark.png", n: "IV", alt: "Two-pane Split Tab View showing the Library beside a PDF reader tab", caption: "2-Pane Split Tab View: read PDFs or notes beside your library." },
+	"around-the-app": { src: "settings-semantic-general-light.png", dark: "settings-semantic-general-dark.png", n: "V", alt: "Settings > General showing Semantic & Hybrid Search enabled by default", caption: "Settings > General with Semantic & Hybrid Search." },
 	"browser-connector": { src: "web-library-item-dark.png", w: 1374, h: 744, n: "VIII", alt: "Your library in a browser tab, opened from the Zinc Connector: collections, the item list and an item's details", caption: "Your library in a browser tab, opened from the connector." },
 	"word-add-in": { src: "word-citation-popup.png", w: 1170, h: 839, n: "VII", alt: "Word with the cursor in citation (2): the Zinc popup under it shows the cited article, its formatted reference, and Open in Zinc, DOI, Edit citation and Delete citation", caption: "The citation popup: rest the cursor on a citation." },
 };

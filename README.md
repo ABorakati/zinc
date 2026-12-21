@@ -116,13 +116,15 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 - Two views: **Folio Split Cards** (variable per-item heights with zero empty rows, responsive 4-tier reflow across Narrow/Medium/Wide/Spacious panes, always-visible controls, aligned tabular publication years, lazy PDF page-1 thumbnails and frameless website/publisher favicons pre-warmed on add) and a **Classic** sortable table. In both, an item with attachments or notes has a twisty that opens them as child rows under it, as in Zotero.
 - **Make the list yours**: open **Customise Cards** (or **Settings > Layout**) to pick **Comfortable** or **Compact** density, right-side preview mode (**PDF & Site**, **PDF only**, **Off**), website favicon fetching, selection checkboxes, individual fields and individual action buttons (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**); pick the table's columns from Zotero's full list, group the list by year, item type or publication, sort on up to four levels, and drag or stack panes in Edit layout mode. The **Item Pane** is resizable with a hover-glow splitter, full-width inline PDF preview stage, auto-compact/expand, and responsive section tabs, and the **themed window title bar** matches active light/dark surfaces while keeping native OS window controls. Under Settings, Appearance, Sidebars, show, hide and reorder the sidebar groups and the item pane's sections. Unread items get a dot.
 - **Organise collections your way**: give each collection a **colour** and an **icon** (book, star, flask, microscope and more), **pin** favourites to the top, and **group collections into your own named sections**, or group them by colour.
-- Quick search (title/creator/year, all fields, or full text), Advanced Search and saved searches, coloured tags, duplicate detection and merging, trash, and **My Publications**.
+- **Semantic & Hybrid search (Zotero `#6012` compatible)**: search by meaning even with zero overlapping keywords, find similar papers locally in the Item Pane (**Similar**), import existing Zotero `embeddings.sqlite` vectors without re-indexing, and run optional local ONNX neural inference asynchronously off the UI thread with GPU/NPU acceleration where available (DirectML on Windows, CoreML on macOS, WebGPU/Vulkan on Linux) plus sub-millisecond SIMD vector scanning. Toggleable on/off (on by default) at the top of **Settings > General**.
+- **Quick search, structured syntax & nested Advanced Search**: quick search across title/creator/year, all fields, full text (jumping straight to the exact matching PDF and page), or Semantic & Hybrid — with structured shorthands (`by:`, `after:`, `before:`, `tag:`, boolean operators), accent- and typographic-insensitive matching, and redesigned Advanced Search with nested `ALL`/`ANY` groups and result levels (Top-Level Items, Attachments, Annotations, Notes).
+- **Batch editing, auto-suggest & discovery**: inline frequency-ranked auto-suggest for authors, journals, publishers, and places; multi-item batch metadata editing; **Cited By** and **Related** discovery alongside local **Similar** papers in the Item Pane; **View on PubMed** / **View on PMC** quick links; Recently Used collections; multi-item Relate/Unrelate; coloured tags, duplicate detection and merging, trash, and **My Publications**.
 
 ### PDF reader
 
 - Fit to width or page, two-page spreads, rotation, search across the whole document, thumbnails and outline, dark and sepia page tints, and printing.
 - **Fast GPU rendering, high-zoom tiling and built-in OCR**: hardware-accelerated GPU page rendering (`vello`) with automatic CPU SIMD fallback, a **512×512 high-zoom tiled viewport** for crisp zooming, and **built-in scanned-PDF OCR**.
-- **Annotations**: highlight, underline, note, ink, image and eraser, with colours, tags and comments. They are stored in the library, so they sync.
+- **Annotations & Cite Quote**: highlight, underline, note, ink, image and eraser, with colours, tags, comments, global undo/redo (`Ctrl+Z` / `Ctrl+Y`), and **Cite Quote** to copy or insert a highlighted passage paired with its live citation. They are stored in the library, so they sync.
 - **Hover a citation** such as `[3]` or "Vaswani et al., 2017" to see the reference: title, details and abstract, with **Add to library** (or **Open in library**) and a full-text lookup. Click to pin the card.
 - **Hover "Figure 2" or "Table 3"** to see the figure itself, its caption and its page, with **Go to figure**.
 - **Right-click any other internal link**, such as a reference to a theorem, equation or section, to open a pinned preview card onto the page it points to (in both PDF view and Reading view), at reading size and scrolled to the destination. Scroll in the card to read on, and past its edge to bring in the page before or after, or click **Go to** to jump. Left-click any internal or external link to follow it straight away; right-click an external link to inspect or copy its address.
@@ -135,7 +137,7 @@ Zinc keeps a Zotero-format library (items, collections, tags, notes, annotations
 ### Notes and web
 
 - A rich note editor (child notes and standalone notes), a dedicated **full-screen note editor & reader tab** (with Edit, Read, and Source modes), and "add note from annotations".
-- A **`+` New Tab launcher (`Ctrl+T`)** for opening PDFs, creating or opening full-screen notes, and jumping back to recent documents, plus **drag-to-reorder tabs**, floating dropdowns, and cascading popout context submenus.
+- A **simplified Card-view `+` New Tab page (`Ctrl+T`)** with full library search options, scope filters (`All`, `PDFs & Docs`, `Notes`), grouping and sorting; **2-pane vertical or horizontal Split Tab View** (drag any tab to the edge or use the tab menu); **movable Library tab**, tab pinning, multiple Library tabs, **Multi-Window (`Ctrl+N`)**, reopen closed tabs (`Ctrl+Shift+T`), searchable **Tabs Switcher (`Ctrl+;`)**, and **Global Undo/Redo (`Ctrl+Z` / `Ctrl+Y`)**.
 - Saved web pages and EPUB books open in tabs.
 
 ### Sync and storage
@@ -173,7 +175,7 @@ Built in, no plugin to install:
 
 ### Around the app
 
-- **Existing Zotero plugins & tools**: listens on Zotero's own ports (`23119` for the official Zotero Connector, Better BibTeX and Zotero 10's read-only Local Web API v3; `23116` for the official LibreOffice Zotero plugin and WordCraft), with automatic port takeover when Zotero closes and an optional **Background daemon** / **System tray** + start-at-login mode across Windows, Linux and macOS ([Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)).
+- **Existing Zotero plugins & tools**: listens on Zotero's own ports (`23119` for the official Zotero Connector, Better BibTeX and Zotero's Local Web API v3 with read/write and synced `/settings` support; `23116` for the official LibreOffice Zotero plugin and WordCraft), with automatic port takeover when Zotero closes and an optional **Background daemon** / **System tray** + start-at-login mode across Windows, Linux and macOS ([Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)).
 - **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it.
 - **Word add-in** with a sidebar and its own MCP server.
 - **Browser connector & Zinc Web extension**: the official Zotero Connector works on port 23119, and the unified **Zinc Web** extension (Chrome, Edge, Brave, Vivaldi and Firefox on Windows, Linux and macOS) saves with the app closed via the bundled, auto-updating `zinc-host` native-messaging host, offers **Open in Zinc** and **Open in Web**, and runs a standalone offline WASM library in a browser tab.
@@ -190,10 +192,12 @@ Built in, no plugin to install:
 | PDF reader with the annotations panel | The same, dark page tint |
 | ![Reading view showing a table](docs/screenshots/reading-view-table.png) | ![Reader settings](docs/screenshots/settings-reader-dark.png) |
 | Reading view with a table as a card | Settings, Reader section |
-| ![New Tab launcher](docs/screenshots/new-tab-launcher-light.png) | ![Full-screen Note Editor tab](docs/screenshots/note-editor-tab-dark.png) |
-| New Tab launcher (`+` / `Ctrl+T`) for PDFs & notes | Full-screen Note Editor & Reader tab (Edit / Read / Source) |
-| ![Floating Add Citation picker over WordCraft](docs/screenshots/citation-picker-expanded.png) | ![Floating Document Preferences over WordCraft](docs/screenshots/document-preferences-floating.png) |
-| Standalone floating citation picker (LibreOffice / WordCraft) | Floating Document Preferences dialog |
+| ![Semantic & Hybrid Search](docs/screenshots/semantic-hybrid-search-light.png) | ![2-Pane Split Tab View](docs/screenshots/split-tab-view-dark.png) |
+| Semantic & Hybrid Search with relevance bars and match badges | 2-Pane Split Tab View (Library + PDF Reader side-by-side) |
+| ![New Tab card view](docs/screenshots/new-tab-launcher-light.png) | ![Full-screen Note Editor tab](docs/screenshots/note-editor-tab-dark.png) |
+| Simplified Card-view New Tab (`+` / `Ctrl+T`) with full search options | Full-screen Note Editor & Reader tab (Edit / Read / Source) |
+| ![Settings General Semantic Search](docs/screenshots/settings-semantic-general-dark.png) | ![Floating Add Citation picker over WordCraft](docs/screenshots/citation-picker-expanded.png) |
+| Settings > General: Semantic & Hybrid Search (ON by default, GPU/NPU ONNX) | Standalone floating citation picker (LibreOffice / WordCraft) |
 
 The sidebar in the first screenshot shows coloured collections with icons, a pinned group and user-made sections.
 

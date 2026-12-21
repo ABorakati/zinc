@@ -82,29 +82,38 @@ If you close an item while one of its child rows is selected, the item becomes t
 
 ### Searching
 
-The search box filters the current view. The box on its left sets what it searches (also under **Settings > General > Quick search mode**):
+The search box filters the current view with accent- and typographic-insensitive matching (diacritics, curly quotes, and ligatures match plain ASCII). The mode button on its left sets what it searches (also under **Settings > General > Quick search mode**):
 
 | Mode | Matches |
 |---|---|
 | Title, Creator, Year | Words in the title, creators or year |
 | All Fields & Tags | Any field, creator or tag |
-| Everything | Also notes and attachment full text |
+| Everything | Also notes and attachment full text — clicking a full-text hit opens the exact matching PDF directly to the matching page |
+| **Semantic & Hybrid** | Combines keyword search with local 256-dim vector similarity (Zotero `#6012` compatible) to find papers by meaning even with zero overlapping keywords. Enabled by default and toggleable at the top of **Settings > General**. |
 
-Press `Ctrl+F` to search the library. For multi-condition searches use [Advanced Search](#saved-searches).
+You can also type structured quick-search shorthands directly in the search box (`by:`, `author:`, `after:`, `before:`, `year:`, `tag:`, `title:`, `type:`, `venue:`, `collection:`, plus `AND`, `OR`, `NOT`, `-`, and parentheses); a syntax-highlighted strip appears below the toolbar with an **Open in Advanced Search** shortcut.
+
+![Semantic & Hybrid Search results showing relevance bars, match badges, and highlighted snippets](../screenshots/semantic-hybrid-search-light.png)
+
+Press `Ctrl+F` to search the library. For multi-condition or nested searches use [Advanced Search](#saved-searches).
 
 ### Unread dots
 
 A small accent dot marks items you have not opened. Turn it off with **Settings > General > Show unread dots**. Use **Mark as Read** or **Mark as Unread** in the item menu. This state is stored only on this computer (in `read-state.json` in the settings folder, see [Folders](first-run.md#folders)) and is not synced.
 
-### Tabs and the New Tab launcher
+### Tabs, Split View, Multi-Window & the New Tab page
 
-The top tab bar keeps **Library** pinned on the left and opens PDFs, full-screen notes, web views, and Settings as tabs beside it:
+The top tab bar opens PDFs, full-screen notes, web views, additional Library tabs, and Settings alongside the main **Library** tab:
 
-- Click **`+`** (or press `Ctrl+T`) to open a **New Tab** launcher with quick actions to open a PDF in the reader, create or open a full-screen note, or jump straight back into recent papers and notes.
-- **Drag any closable tab** left or right along the tab bar to reorder it while keeping **Library** pinned first.
-- Close the current tab with `Ctrl+W`, or jump between tabs with `Ctrl+Tab`, `Ctrl+Shift+Tab`, and `Ctrl+1`–`Ctrl+9`.
+- **Simplified Card-view New Tab (`+` / `Ctrl+T`):** opens a fast, smooth Card view with full library search modes (including **Semantic & Hybrid**), scope filters (**All**, **PDFs & Docs**, **Notes**), active Advanced Search/tag chips, grouping/sorting, and quick actions to create a note or open a PDF.
+- **2-Pane Split Tab View:** drag any tab to the left, right, top, or bottom edge of the workspace (or right-click a tab and choose **Split Vertically** / **Split Horizontally**) to view two tabs side-by-side or stacked with a resizable divider, swap/flip controls, and per-pane close buttons.
+- **Movable Library Tab, Pinning & Tabs Switcher:** drag any tab — including **Library** — anywhere in the tab bar to reorder it, right-click to **Pin Tab** (protecting it from closing), open extra Library tabs (**File > New Library Tab**), open independent secondary windows (**File > New Window** / `Ctrl+N`), reopen recently closed tabs (`Ctrl+Shift+T`), or jump across open and recently closed tabs with the searchable **Tabs Switcher** (`Ctrl+;` or the `⌄` button next to `+`).
+- **Global Undo & Redo (`Ctrl+Z` / `Ctrl+Y`):** undo and redo metadata edits, collection and tag changes, related-item links, trash actions, and PDF reader annotations from the **Edit** menu or keyboard.
+- Close the current tab with `Ctrl+W`, or switch tabs with `Ctrl+Tab`, `Ctrl+Shift+Tab`, and `Ctrl+1`–`Ctrl+9`.
 
-![The New Tab launcher showing quick actions for PDF Reader, Note Editor, and recent documents and notes](../screenshots/new-tab-launcher-light.png)
+![Simplified Card-view New Tab page with search options, scope filters, and quick actions](../screenshots/new-tab-launcher-light.png)
+
+![Two-pane vertical Split Tab View showing the Library beside a PDF open in the reader](../screenshots/split-tab-view-dark.png)
 
 ### The item menu
 
@@ -113,7 +122,7 @@ Right-click an item (or a selection) for the menu — nested entries such as **A
 - **Open**, and **Locate** (see [Locate engines](locate-engines.md));
 - **Find Full Text** and **Find Full Text (open access only)** (see [Find Full Text](find-full-text.md));
 - **Mark as Read** and **Mark as Unread**;
-- **Show in collection…**, **Add to collection**, **Copy DOI**;
+- **Show in collection…**, **Add to collection** (prepends up to 5 **Recently Used** collections with full folder paths), **Relate Items** / **Unrelate Items** (with two or more items selected), **Copy DOI**;
 - **Show in My Publications** or **Remove from My Publications**;
 - entries for adding notes and attachments, **Duplicate Item**, **Merge Items…** (with two or more items selected), **Copy Bibliography**, **Copy Citation**, **Retrieve Metadata for PDF**, **Create Parent Item…** and **Rename File from Parent Metadata** where they apply;
 - **Move to Trash**.
@@ -251,7 +260,7 @@ The palette is Zotero's tag palette. Colours are stored in the library database.
 
 ## Saved searches
 
-**Tools > Advanced Search…** (`Ctrl+Shift+F`) opens a condition editor. Each condition is a field, an operator and a value. Fields include Title, Creator, Year, Date, Date Added, Date Modified, Publication, Item Type, Tag, Collection, Note, Attachment File Type, Attachment Content, All Fields & Tags, and any other item field under **More fields**. Operators depend on the field: is, is not, contains, does not contain, begins with, is before, is after, is in the last. The **Match** control sets whether all or any conditions must hold. Options let you search subcollections, include items in the Trash, include parent and child items of matches, and show only top-level items.
+**Tools > Advanced Search…** (`Ctrl+Shift+F`) opens a redesigned condition builder supporting **nested `ALL`/`ANY` condition groups**, **result levels** (**Top-Level Items**, **Attachments**, **Annotations**, **Notes**), and valueless **`is empty` / `is not empty`** operators alongside standard text, date, tag, collection, annotation, and attachment conditions. Clicking **Open in Advanced Search** from a structured quick search pre-fills the equivalent conditions automatically. Options let you search subcollections, include items in the Trash, include parent and child items of matches, and show only top-level items.
 
 Give the search a name and click **Save** to keep it. Saved searches appear in the **Saved Searches** group of the sidebar (the **+** in its header opens a new search). It is a group of its own, not part of **Library**, so it shows whether or not **Library** is open. The group reads "No saved searches" until you save one. You can hide or move it under [Settings > Appearance > Sidebars](settings.md#sidebars). Right-click one for **Edit Search…**, **Rename** or **Delete…**. Deleting a saved search never deletes items.
 
@@ -268,15 +277,15 @@ Below the splitter, a tab row jumps between sections of the scrolling metadata p
 
 | Tab | Section |
 |---|---|
-| **Details** | Editable fields of the item (click a field to edit it). Changing the item type changes the available fields. |
+| **Details** | Editable fields of the item (click a field to edit it) with inline frequency-ranked **auto-suggest** for authors, journals, publishers, and places, plus **View on PubMed** / **View on PMC** chips when a PMID or PMCID is present. Changing the item type changes the available fields. |
 | **Abstract** | The abstract. |
 | **Notes** | Child notes of the item; see [Notes and web tabs](notes-and-web-tabs.md). |
 | **Files** | Attachments (PDFs, snapshots, links), with a preview of the PDF's pages at the top. |
 | **Collections** | The collections the item belongs to. |
 | **Tags** | The item's tags. |
-| **Related** | Items related to this one. |
+| **Related** | Segmented **Linked**, **Similar** (instant local vector similarity), **Cited By**, and **Related** (OpenAlex discovery with citation counts, **In Library** badges, and one-click **+ Add**) sub-tabs. |
 
-Selecting several items shows a summary instead. Edits are saved as you make them and picked up by the next [sync](sync.md).
+Selecting several items opens a **Batch Edit Metadata** card in the item pane where you can **Set**, **Append**, or **Clear** shared fields (Publication, Date, Publisher, Language, Place, Rights, Extra) across all selected items at once (undoable with `Ctrl+Z`). Edits are saved as you make them and picked up by the next [sync](sync.md).
 
 ### PDF preview
 

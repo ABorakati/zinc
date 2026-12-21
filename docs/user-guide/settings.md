@@ -77,6 +77,19 @@ For finer per-card controls — including venue/publication, abstract snippet, D
 
 ## General
 
+### Semantic & Hybrid Search
+
+Shown at the top of **Settings > General**. Compatible with Zotero `#6012` (`bekko-embedding-v1-a8m`, 256-dim int8) — existing Zotero `embeddings.sqlite` indices are imported automatically without re-indexing.
+
+![Semantic & Hybrid Search settings at the top of General](../screenshots/settings-semantic-general-dark.png)
+
+| Setting | What it does | Default / options |
+| --- | --- | --- |
+| Enable semantic & hybrid search | Combine keyword matching with local vector similarity to find papers by meaning in the Library, New Tab page, and the Item Pane's **Similar** tab. Turning it off hides Semantic mode while preserving stored vectors on disk so re-enabling resumes immediately. | **On** |
+| Include PDF full-text chunks | Embed titles, abstracts, tags, and notes by default (~0.3 MB per 1,000 papers); turn on to also chunk and embed PDF full text. | Off |
+| Download ONNX Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` asynchronously in the background for local neural embeddings with automatic GPU/NPU acceleration (DirectML on Windows, CoreML on macOS Apple Silicon, WebGPU/Vulkan on Linux) and CPU fallback. | On demand (built-in fast local SIMD search works immediately before download) |
+| Rebuild Index (button) | Re-embeds new or changed items in the background without blocking the interface. | |
+
 ### Window
 
 | Setting | What it does | Default / options |
@@ -90,7 +103,7 @@ For finer per-card controls — including venue/publication, abstract snippet, D
 
 | Setting | What it does | Default / options |
 | --- | --- | --- |
-| Quick search mode | What the filter box above the item list searches. | **Title, Creator, Year**; All Fields & Tags; Everything (also notes and attachment full text) |
+| Quick search mode | What the filter box above the item list searches. | **Title, Creator, Year**; All Fields & Tags; Everything (also notes and attachment full text); Semantic & Hybrid |
 | Default view | Show items as cards or as a table. This is also the view the library opens in. | **Cards**, Table |
 | Group by | Show items grouped in the item list. | No grouping, **Year**, Item type, First creator, Publication, Date added |
 | Show unread dots | Show a small accent dot on items you have not opened yet. | On |

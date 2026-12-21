@@ -848,3 +848,136 @@ fn capture_semantic_search_showcase() {
 
     println!("Semantic showcase saved to {}", out_dir.display());
 }
+
+#[test]
+#[ignore]
+fn capture_v080_docs_screenshots() {
+    const DOC_W: f32 = 1400.0;
+    const DOC_H: f32 = 857.0;
+
+    let out_dir = std::env::var("ZN_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("../docs/screenshots"));
+    std::fs::create_dir_all(&out_dir).expect("create docs/screenshots dir");
+
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
+        Arc::new(ZincAssets::discover()),
+        || gpui_platform::current_headless_renderer(),
+    );
+    cx.update(|app| {
+        register_bundled_fonts(app);
+    });
+
+    for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        let mut app_state = AppState::open(None, true).expect("open demo library");
+        app_state.theme_mode = mode;
+        app_state.left_open = true;
+        app_state.right_open = true;
+        app_state.reload_items_sync();
+        app_state.init_semantic_index();
+
+        let tokens = app_state.build_theme_tokens();
+        cx.update(|app| app.set_global(tokens));
+        let state = cx.update(|app| app.new(|_| app_state));
+
+        let state_for_view = state.clone();
+        let window = cx
+            .open_window(size(px(DOC_W), px(DOC_H)), move |_, app| {
+                app.new(|cx| ZincApp::new(state_for_view, cx))
+            })
+            .expect("open offscreen docs window");
+        let win: AnyWindowHandle = window.into();
+
+        // Warmup frame
+        draw_and_save(&mut cx, win, &out_dir.join("_warmup_v080.png"));
+
+        // 1. Semantic & Hybrid Search results in the Library view
+        cx.update(|app| {
+            state.update(app, |st, cx| {
+                st.select_tab(ActiveTab::Library, cx);
+                st.set_qmode(QuickSearchMode::Semantic, cx);
+                st.set_filter_query("liver transplantation perioperative surgery".into(), cx);
+            });
+        });
+        draw_and_save(
+            &mut cx,
+            win,
+            &out_dir.join(format!("semantic-hybrid-search-{suffix}.png")),
+        );
+
+        // 2. Simplified Card-view New Tab page with full library search options
+        cx.update(|app| {
+            state.update(app, |st, cx| {
+                st.set_filter_query(String::new(), cx);
+                st.set_qmode(QuickSearchMode::TitleCreatorYear, cx);
+                st.open_new_tab(cx);
+            });
+        });
+        draw_and_save(
+            &mut cx,
+            win,
+            &out_dir.join(format!("new-tab-launcher-{suffix}.png")),
+        );
+
+        // 3. 2-Pane Split Tab View (Library + PDF Reader side-by-side)
+        let mut opened_att: Option<String> = None;
+        cx.update(|app| {
+            state.update(app, |st, cx| {
+                if let ActiveTab::NewTab(id) = st.active_tab.clone() {
+                    st.close_new_tab(&id, cx);
+                }
+                st.select_tab(ActiveTab::Library, cx);
+                if let Some(detail) = st.selected_detail.as_ref() {
+                    if let Some(att) = detail.children.iter().find(|c| c.item_type == "attachment") {
+                        let ak = att.key.clone();
+                        let title = detail
+                            .data
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Paper")
+                            .to_owned();
+                        let ik = st.primary_selected.clone().unwrap_or_default();
+                        st.open_attachment_tab(&ak, &title, &ik, cx);
+                        opened_att = Some(ak);
+                    }
+                }
+                let reader_tab = st.active_tab.clone();
+                st.select_tab(ActiveTab::Library, cx);
+                st.left_open = false;
+                st.right_open = false;
+                st.toggle_or_set_split(SplitTabOrientation::Vertical, Some(reader_tab), cx);
+                st.set_split_ratio(0.45, cx);
+                cx.notify();
+            });
+        });
+        draw_and_save(
+            &mut cx,
+            win,
+            &out_dir.join(format!("split-tab-view-{suffix}.png")),
+        );
+
+        // 4. Settings -> General showing Semantic & Hybrid Search ON by default
+        cx.update(|app| {
+            state.update(app, |st, cx| {
+                st.close_tab_split(cx);
+                if let Some(ak) = opened_att.as_deref() {
+                    st.close_reader_tab(ak, cx);
+                }
+                st.left_open = true;
+                st.right_open = true;
+                st.open_settings(Some("general"), cx);
+            });
+        });
+        draw_and_save(
+            &mut cx,
+            win,
+            &out_dir.join(format!("settings-semantic-general-{suffix}.png")),
+        );
+
+        let _ = std::fs::remove_file(out_dir.join("_warmup_v080.png"));
+    }
+
+    println!("v0.8.0 docs screenshots saved to {}", out_dir.display());
+}

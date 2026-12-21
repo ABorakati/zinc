@@ -56,7 +56,7 @@ These follow Zotero 7's reader, for the tools Zinc has:
 | `Ctrl+Alt+1`, `Ctrl+Alt+2` | Highlight or underline the selected text. |
 | `Delete`, `Backspace` | Delete the selected annotation. |
 
-Zotero's text and area tools, hand tool, undo/redo of annotation edits, select-all annotations and arrow-key moving or resizing of annotations have no counterpart in Zinc yet.
+Annotation edits (creating, commenting, recolouring, tagging, erasing, and deleting) support **Global Undo & Redo** (`Ctrl+Z` / `Ctrl+Y`). Zotero's text and area tools, hand tool, select-all annotations and arrow-key moving or resizing of annotations have no counterpart in Zinc yet.
 
 Click an internal link in the PDF (contents, cross-references) to jump within the document, or right-click it to preview the destination without losing your place. Click a web link to open it in your browser, or right-click it to inspect or copy its address.
 
@@ -110,7 +110,7 @@ Annotations are stored in the Zotero reader format, so Zotero and the other Zote
 
 ### Making annotations
 
-Select text to get a small popup with **Copy**, a row of colour swatches, **Highlight**, **Underline**, and a comment button (a highlight with a comment box ready to type in). Or pick a tool in the toolbar first:
+Select text to get a small popup with **Copy**, **Cite Quote** (copies or inserts the highlighted quotation paired with its formatted citation and page number), a row of colour swatches, **Highlight**, **Underline**, and a comment button (a highlight with a comment box ready to type in). Or pick a tool in the toolbar first:
 
 | Tool | What it does |
 |---|---|
