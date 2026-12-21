@@ -8,8 +8,9 @@ use std::collections::HashMap;
 
 use gpui::{
     div, point, px, rgba, AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton,
+    ParentElement, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Toggled, Window,
 };
 use serde_json::{json, Value};
 use zn_ui_state::backend::plugin_host_ui::{
@@ -19,7 +20,8 @@ use zn_ui_state::backend::plugin_host_ui::{
 };
 use zn_ui_state::AppState;
 use zn_ui_theme::{
-    button, icon, toggle_switch, ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput,
+    button, focus_ring_shadows, icon, icon_button, is_tab_key, toggle_switch, ButtonVariant,
+    TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
 };
 
 /// Width of alerts, questions and prompts.
@@ -210,6 +212,150 @@ fn menu_rows<'a>(entries: &'a [MenuEntry], depth: usize, out: &mut Vec<(usize, &
     for entry in entries {
         out.push((depth, entry));
         menu_rows(&entry.children, depth + 1, out);
+    }
+}
+
+/// Parses `#rgb`, `#rrggbb`, or `#rrggbbaa` into a packed `0xRRGGBBAA` `u32`.
+fn parse_hex_rgba(raw: &str) -> Option<u32> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(u32::from_be_bytes([r, g, b, 0xff]))
+        }
+        6 => {
+            let rgb = u32::from_str_radix(hex, 16).ok()?;
+            Some((rgb << 8) | 0xff)
+        }
+        8 => u32::from_str_radix(hex, 16).ok(),
+        _ => None,
+    }
+}
+
+/// Resolves a `ui-tree.schema.json` color value (hex string, theme token name, or `{token|hex}`
+/// object) to a GPUI `Hsla`.
+fn parse_ui_color(value: &Value, theme: &ThemeTokens) -> Option<Hsla> {
+    let token_or_hex = value
+        .as_str()
+        .or_else(|| value.get("hex").and_then(Value::as_str))
+        .or_else(|| value.get("token").and_then(Value::as_str))
+        .or_else(|| value.get("val").and_then(Value::as_str))?;
+    if let Some(packed) = parse_hex_rgba(token_or_hex) {
+        return Some(Hsla::from(rgba(packed)));
+    }
+    Some(match token_or_hex {
+        "background" => theme.background,
+        "foreground" => theme.foreground,
+        "card" => theme.card,
+        "muted" => theme.muted,
+        "muted-foreground" => theme.muted_foreground,
+        "popover" => theme.popover,
+        "popover-foreground" => theme.popover_foreground,
+        "border" => theme.border,
+        "input" => theme.input,
+        "ring" => theme.ring,
+        "primary" => theme.primary,
+        "primary-foreground" => theme.primary_foreground,
+        "primary-soft" => theme.primary_soft,
+        "primary-tint" => theme.primary_tint,
+        "primary-line" => theme.primary_line,
+        "primary-deep" => theme.primary_deep,
+        "secondary" => theme.secondary,
+        "secondary-foreground" => theme.secondary_foreground,
+        "accent" => theme.accent,
+        "accent-foreground" => theme.accent_foreground,
+        "destructive" | "error" => theme.destructive,
+        "destructive-foreground" | "error-foreground" => theme.destructive_foreground,
+        "success" => theme.success,
+        "success-foreground" => theme.success_foreground,
+        "warning" => theme.warning,
+        "warning-foreground" => theme.warning_foreground,
+        _ => return None,
+    })
+}
+
+/// Computes the next selection list when clicking `row_id` under `mode` (`"none"`, `"single"`, `"multiple"`).
+fn next_row_selection(current: &[String], row_id: &str, mode: &str) -> Vec<String> {
+    match mode {
+        "none" => Vec::new(),
+        "multiple" => {
+            let mut next = current.to_vec();
+            if let Some(pos) = next.iter().position(|id| id == row_id) {
+                next.remove(pos);
+            } else {
+                next.push(row_id.to_owned());
+            }
+            next
+        }
+        _ => vec![row_id.to_owned()],
+    }
+}
+
+/// Computes the next sort direction when clicking column `col` given current `(column, direction)`.
+fn next_sort_direction(current_col: Option<&str>, current_dir: Option<&str>, col: &str) -> &'static str {
+    if current_col == Some(col) && current_dir == Some("ascending") {
+        "descending"
+    } else {
+        "ascending"
+    }
+}
+
+/// Strips HTML tags and collapses whitespace for a safe, plain-text `web-view` HTML preview.
+fn strip_html_preview(html: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut last_ws = true;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !last_ws && out.chars().count() < max_chars {
+                    out.push(' ');
+                    last_ws = true;
+                }
+            }
+            c if !in_tag => {
+                if c.is_whitespace() {
+                    if !last_ws && out.chars().count() < max_chars {
+                        out.push(' ');
+                        last_ws = true;
+                    }
+                } else {
+                    if out.chars().count() >= max_chars {
+                        out.push('\u{2026}');
+                        break;
+                    }
+                    out.push(c);
+                    last_ws = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Plain-language title for a `ui-tree.schema.json` `embed.component` id.
+fn embed_component_title(component: &str) -> &'static str {
+    match component {
+        "note-editor" => "Note Editor",
+        "item-box" => "Item Details",
+        "abstract-box" => "Abstract",
+        "attachments-box" => "Attachments",
+        "notes-box" => "Notes",
+        "tags-box" => "Tags",
+        "related-box" => "Related Items",
+        "libraries-collections-box" => "Libraries and Collections",
+        "attachment-preview" => "Attachment Preview",
+        "attachment-annotations" => "Annotations",
+        "item-picker" => "Item Picker",
+        "collection-picker" => "Collection Picker",
+        "search-builder" => "Search Builder",
+        "style-picker" => "Citation Style Picker",
+        _ => "Embedded Component",
     }
 }
 
@@ -621,6 +767,206 @@ impl PluginHostDialogs {
             .unwrap_or(FormValue::None)
     }
 
+    fn selected_rows(&self, path: &str, node: &Value) -> Vec<String> {
+        if let Some(FormValue::Texts(ids)) = self.local.get(path) {
+            return ids.clone();
+        }
+        node.get("selected")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn current_sort(&self, path: &str, node: &Value) -> (Option<String>, Option<String>) {
+        if let Some(FormValue::Text(spec)) = self.local.get(&format!("{path}#sort")) {
+            if let Some((col, dir)) = spec.split_once(':') {
+                return (Some(col.to_owned()), Some(dir.to_owned()));
+            }
+        }
+        let col = node
+            .pointer("/sort/column")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let dir = node
+            .pointer("/sort/direction")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        (col, dir)
+    }
+
+    fn click_row(&mut self, path: &str, row_id: String, double_click: bool, cx: &mut Context<Self>) {
+        let Some(node) = self
+            .top_dialog()
+            .and_then(|d| node_at(&d.tree.root, path))
+            .cloned()
+        else {
+            return;
+        };
+        let mode = node
+            .get("selection")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                if handler(&node, "select").is_some() {
+                    "single"
+                } else {
+                    "none"
+                }
+            });
+        if mode != "none" {
+            let current = self.selected_rows(path, &node);
+            let next = next_row_selection(&current, &row_id, mode);
+            self.local
+                .insert(path.to_owned(), FormValue::Texts(next.clone()));
+            if let Some(h) = handler(&node, "select") {
+                self.emit(&node, h, "select", json!({ "tag": "selection", "val": next }), cx);
+            }
+            cx.notify();
+        }
+        if (double_click || mode == "none") && handler(&node, "activate").is_some() {
+            if let Some(h) = handler(&node, "activate") {
+                self.emit(&node, h, "activate", json!({ "tag": "row", "val": row_id }), cx);
+            }
+        }
+    }
+
+    fn sort_table(&mut self, path: &str, column: String, cx: &mut Context<Self>) {
+        let Some(node) = self
+            .top_dialog()
+            .and_then(|d| node_at(&d.tree.root, path))
+            .cloned()
+        else {
+            return;
+        };
+        let (cur_col, cur_dir) = self.current_sort(path, &node);
+        let next_dir = next_sort_direction(cur_col.as_deref(), cur_dir.as_deref(), &column);
+        self.local.insert(
+            format!("{path}#sort"),
+            FormValue::Text(format!("{column}:{next_dir}")),
+        );
+        if let Some(h) = handler(&node, "sort") {
+            self.emit(
+                &node,
+                h,
+                "sort",
+                json!({ "tag": "sort", "val": { "column": column, "direction": next_dir } }),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn hit_canvas(&mut self, path: &str, hit_id: String, cx: &mut Context<Self>) {
+        let Some(node) = self
+            .top_dialog()
+            .and_then(|d| node_at(&d.tree.root, path))
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(h) = handler(&node, "pointer-down") {
+            self.emit(&node, h, "pointer-down", json!({ "tag": "hit", "val": hit_id }), cx);
+        } else if let Some(h) = handler(&node, "press") {
+            self.emit(&node, h, "press", json!({ "tag": "hit", "val": hit_id }), cx);
+        }
+    }
+
+    fn handle_key(&mut self, ks: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(shown) = self.shown else {
+            return false;
+        };
+        if let Some(reverse) = is_tab_key(ks) {
+            super::trap_focus_in_container(&self.focus, reverse, window, cx);
+            return true;
+        }
+        let m = &ks.modifiers;
+        let is_menu = matches!(shown, Shown::Request(_))
+            && matches!(
+                self.surface.request.as_ref(),
+                Some(UiAction::PopupMenu { .. })
+            );
+        if is_menu && !m.modified() {
+            if ks.key.eq_ignore_ascii_case("down") {
+                super::trap_focus_in_container(&self.focus, false, window, cx);
+                return true;
+            }
+            if ks.key.eq_ignore_ascii_case("up") {
+                super::trap_focus_in_container(&self.focus, true, window, cx);
+                return true;
+            }
+        }
+        if !m.control && !m.platform && !m.alt && ks.key.eq_ignore_ascii_case("escape") {
+            match shown {
+                Shown::Request(request) => {
+                    let answer = match self.surface.request.as_ref() {
+                        Some(UiAction::Alert { .. }) => Some(UiAnswer::Ack),
+                        Some(UiAction::Confirm { .. }) => Some(UiAnswer::Confirm {
+                            accepted: false,
+                            checkbox: self.checkbox,
+                        }),
+                        Some(UiAction::Prompt { .. }) => Some(UiAnswer::Prompt(None)),
+                        Some(UiAction::PopupMenu { .. }) => Some(UiAnswer::Menu(None)),
+                        _ => None,
+                    };
+                    if let Some(ans) = answer {
+                        self.answer(request, ans, cx);
+                        return true;
+                    }
+                }
+                Shown::Dialog(instance) => {
+                    self.close_or_press(instance, None, true, cx);
+                    return true;
+                }
+            }
+        }
+        if !m.modified() && ks.key.eq_ignore_ascii_case("enter") && self.focus.is_focused(window) {
+            match shown {
+                Shown::Request(request) => {
+                    let answer = match self.surface.request.as_ref() {
+                        Some(UiAction::Alert { .. }) => Some(UiAnswer::Ack),
+                        Some(UiAction::Confirm { .. }) => Some(UiAnswer::Confirm {
+                            accepted: true,
+                            checkbox: self.checkbox,
+                        }),
+                        Some(UiAction::Prompt { .. }) => {
+                            let text = self
+                                .fields
+                                .get("")
+                                .map(|f| f.input.read(cx).text().to_owned());
+                            Some(UiAnswer::Prompt(text))
+                        }
+                        _ => None,
+                    };
+                    if let Some(ans) = answer {
+                        self.answer(request, ans, cx);
+                        return true;
+                    }
+                }
+                Shown::Dialog(_) => {
+                    if let Some(dialog) = self.top_dialog() {
+                        if let Some(b) = dialog.buttons.iter().find(|b| b.is_default && !b.disabled)
+                        {
+                            let (instance, id, closes) = (dialog.instance, b.id.clone(), b.closes);
+                            self.close_or_press(instance, Some(&id), closes, cx);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_key(&ev.keystroke, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
     // ---- drawing
 
     fn field_element(&self, key: &str, masked: bool, theme: &ThemeTokens, cx: &App) -> AnyElement {
@@ -638,7 +984,7 @@ impl PluginHostDialogs {
             .relative()
             .w_full()
             .h(px(crate::grow(theme.scale, 30.)))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.input)
             .bg(theme.background)
@@ -733,7 +1079,13 @@ impl PluginHostDialogs {
                     .iter()
                     .position(|t| t.get("key").and_then(Value::as_str) == selected)
                     .unwrap_or(0);
-                let mut row = div().flex().flex_row().flex_wrap().gap(px(4.));
+                let mut row = div()
+                    .id(SharedString::from(format!("plugin-tablist-{path}")))
+                    .role(Role::TabList)
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(4.));
                 for (index, tab) in tabs.iter().enumerate() {
                     let key = text_of(tab, "key");
                     let path = path.to_owned();
@@ -750,6 +1102,8 @@ impl PluginHostDialogs {
                             26.,
                             theme,
                         )
+                        .role(Role::Tab)
+                        .aria_selected(index == at)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose(&path, key.clone(), cx);
                         })),
@@ -796,7 +1150,7 @@ impl PluginHostDialogs {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .rounded(px(8.))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(theme.border_soft)
                 .p(px(8.))
@@ -848,7 +1202,8 @@ impl PluginHostDialogs {
             }
             "checkbox" | "switch" => {
                 let on = matches!(self.current(path, node), FormValue::Flag(true));
-                let mut toggle = toggle_switch(id, on, theme);
+                let label = text_of(node, "label");
+                let mut toggle = toggle_switch(id, on, theme).aria_label(label.clone());
                 if disabled {
                     toggle = toggle.opacity(0.45);
                 } else {
@@ -863,7 +1218,7 @@ impl PluginHostDialogs {
                     .justify_between()
                     .gap(px(8.))
                     .w_full()
-                    .child(line(text_of(node, "label"), 12.5, false))
+                    .child(line(label, 12.5, false))
                     .child(toggle)
                     .into_any_element()
             }
@@ -906,6 +1261,11 @@ impl PluginHostDialogs {
                 let masked = node.get("kind").and_then(Value::as_str) == Some("password");
                 self.field_element(&field_key(node, path), masked, theme, cx)
             }
+            "list-view" => self.render_list_view(node, path, disabled, theme, cx),
+            "table" => self.render_table(node, path, disabled, theme, cx),
+            "canvas" => self.render_canvas(node, path, disabled, theme, cx),
+            "web-view" => self.render_web_view(node, path, theme, cx),
+            "embed" => self.render_embed(node, theme, cx),
             _ => line(
                 "This part of the plugin's window cannot be shown.".to_owned(),
                 12.,
@@ -915,8 +1275,799 @@ impl PluginHostDialogs {
         }
     }
 
+    fn render_list_view(
+        &self,
+        node: &Value,
+        path: &str,
+        disabled: bool,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let selected = self.selected_rows(path, node);
+        let empty_text = {
+            let t = text_of(node, "empty");
+            if t.is_empty() {
+                "No items".to_owned()
+            } else {
+                t
+            }
+        };
+        let mut box_el = div()
+            .id(SharedString::from(format!("plugin-list-{path}")))
+            .role(Role::List)
+            .w_full()
+            .max_h(px(crate::grow(theme.scale, 260.)))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.background)
+            .p(px(4.));
+
+        match node.get("rows") {
+            Some(Value::Array(rows)) if !rows.is_empty() => {
+                for (index, row) in rows.iter().enumerate() {
+                    let row_id = row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let depth = row.get("depth").and_then(Value::as_u64).unwrap_or(0).min(8) as f32;
+                    let row_disabled = disabled || node_flag(row, "disabled");
+                    let is_selected = selected.iter().any(|s| s == &row_id);
+                    let mut row_el = div()
+                        .id(SharedString::from(format!("plugin-list-{path}-row-{index}")))
+                        .role(Role::ListItem)
+                        .aria_selected(is_selected)
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(8. + depth * 14.))
+                        .pr(px(8.))
+                        .py(px(5.))
+                        .rounded(px(theme.radius_sm))
+                        .text_size(px(12.5 * theme.scale))
+                        .text_color(if row_disabled {
+                            theme.muted_foreground
+                        } else {
+                            theme.popover_foreground
+                        });
+                    if is_selected {
+                        row_el = row_el.bg(theme.primary_soft);
+                    }
+                    if let Some(content) = row.get("content") {
+                        row_el = row_el.child(self.render_node(
+                            content,
+                            &format!("{path}/row-{index}"),
+                            theme,
+                            cx,
+                        ));
+                    } else if let Some(cells) = row.get("cells").and_then(Value::as_array) {
+                        for (ci, cell) in cells.iter().enumerate() {
+                            if let Some(cell_content) = cell.get("content") {
+                                row_el = row_el.child(self.render_node(
+                                    cell_content,
+                                    &format!("{path}/row-{index}/cell-{ci}"),
+                                    theme,
+                                    cx,
+                                ));
+                            } else {
+                                let label = text_of(cell, "text");
+                                let mut cell_el = div().child(label);
+                                if node_flag(cell, "bold") {
+                                    cell_el = cell_el.font_weight(FontWeight::SEMIBOLD);
+                                }
+                                if let Some(c) = cell.get("color").and_then(|v| parse_ui_color(v, theme)) {
+                                    cell_el = cell_el.text_color(c);
+                                }
+                                row_el = row_el.child(cell_el);
+                            }
+                        }
+                    } else {
+                        row_el = row_el.child(row_id.clone());
+                    }
+                    if !row_disabled {
+                        let path_owned = path.to_owned();
+                        let rid = row_id.clone();
+                        let ring = focus_ring_shadows(theme);
+                        row_el = row_el
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.muted))
+                            .focus_visible(move |s| s.shadow(ring))
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                this.click_row(
+                                    &path_owned,
+                                    rid.clone(),
+                                    ev.click_count() >= 2,
+                                    cx,
+                                );
+                            }));
+                    }
+                    box_el = box_el.child(row_el);
+                }
+            }
+            Some(Value::Object(virt)) => {
+                let count = virt.get("count").and_then(Value::as_u64).unwrap_or(0);
+                let msg = if count == 0 {
+                    empty_text
+                } else if count == 1 {
+                    "1 item".to_owned()
+                } else {
+                    format!("{count} items")
+                };
+                box_el = box_el.child(
+                    div()
+                        .p(px(10.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(msg),
+                );
+            }
+            _ => {
+                box_el = box_el.child(
+                    div()
+                        .p(px(10.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(empty_text),
+                );
+            }
+        }
+        box_el.into_any_element()
+    }
+
+    fn render_table(
+        &self,
+        node: &Value,
+        path: &str,
+        disabled: bool,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let all_columns = node
+            .get("columns")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let visible_cols: Vec<(usize, &Value)> = all_columns
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| !node_flag(col, "hidden"))
+            .collect();
+        let show_header = node.get("header").and_then(Value::as_bool).unwrap_or(true);
+        let striped = node_flag(node, "striped");
+        let selected = self.selected_rows(path, node);
+        let (sort_col, sort_dir) = self.current_sort(path, node);
+
+        let mut container = div()
+            .id(SharedString::from(format!("plugin-table-{path}")))
+            .role(Role::Table)
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.background)
+            .overflow_hidden();
+
+        if show_header && !visible_cols.is_empty() {
+            let mut header = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(6.))
+                .bg(theme.muted)
+                .border_b_1()
+                .border_color(theme.border_soft);
+            for (ci, (_, col)) in visible_cols.iter().enumerate() {
+                let key = col
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let mut label = text_of(col, "label");
+                if label.is_empty() {
+                    label = key.clone();
+                }
+                if sort_col.as_deref() == Some(key.as_str()) {
+                    let arrow = if sort_dir.as_deref() == Some("descending") {
+                        " \u{25BE}"
+                    } else {
+                        " \u{25B4}"
+                    };
+                    label.push_str(arrow);
+                }
+                let mut cell = div()
+                    .id(SharedString::from(format!("plugin-tbl-hdr-{path}-{ci}")))
+                    .role(Role::ColumnHeader)
+                    .aria_label(label.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted_foreground)
+                    .child(label);
+                if let Some(w) = col.get("width").and_then(Value::as_f64) {
+                    cell = cell.flex_none().w(px(w.clamp(36., 320.) as f32));
+                }
+                if node_flag(col, "sortable") && !disabled {
+                    let path_owned = path.to_owned();
+                    let col_key = key.clone();
+                    let ring = focus_ring_shadows(theme);
+                    cell = cell
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.foreground))
+                        .focus_visible(move |s| s.shadow(ring))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.sort_table(&path_owned, col_key.clone(), cx);
+                        }));
+                }
+                header = header.child(cell);
+            }
+            container = container.child(header);
+        }
+
+        let empty_text = {
+            let t = text_of(node, "empty");
+            if t.is_empty() {
+                "No rows".to_owned()
+            } else {
+                t
+            }
+        };
+        let mut body = div()
+            .id(SharedString::from(format!("plugin-tbl-body-{path}")))
+            .w_full()
+            .max_h(px(crate::grow(theme.scale, 240.)))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+
+        match node.get("rows") {
+            Some(Value::Array(rows)) if !rows.is_empty() => {
+                for (index, row) in rows.iter().enumerate() {
+                    let row_id = row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let depth = row.get("depth").and_then(Value::as_u64).unwrap_or(0).min(8) as f32;
+                    let row_disabled = disabled || node_flag(row, "disabled");
+                    let is_selected = selected.iter().any(|s| s == &row_id);
+                    let mut row_el = div()
+                        .id(SharedString::from(format!("plugin-tbl-{path}-row-{index}")))
+                        .role(Role::Row)
+                        .aria_selected(is_selected)
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(theme.border_soft)
+                        .text_size(px(12. * theme.scale))
+                        .text_color(if row_disabled {
+                            theme.muted_foreground
+                        } else {
+                            theme.popover_foreground
+                        });
+                    if is_selected {
+                        row_el = row_el.bg(theme.primary_soft);
+                    } else if striped && index % 2 == 1 {
+                        row_el = row_el.bg(theme.card);
+                    }
+
+                    let cells = row
+                        .get("cells")
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
+                    for (vis_idx, (col_idx, col)) in visible_cols.iter().enumerate() {
+                        let cell_val = cells.get(*col_idx);
+                        let mut cell_el = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.));
+                        if vis_idx == 0 && depth > 0.0 {
+                            cell_el = cell_el.pl(px(depth * 14.));
+                        }
+                        if let Some(w) = col.get("width").and_then(Value::as_f64) {
+                            cell_el = cell_el.flex_none().w(px(w.clamp(36., 320.) as f32));
+                        }
+                        if let Some(cv) = cell_val {
+                            if let Some(content) = cv.get("content") {
+                                cell_el = cell_el.child(self.render_node(
+                                    content,
+                                    &format!("{path}/row-{index}/cell-{col_idx}"),
+                                    theme,
+                                    cx,
+                                ));
+                            } else {
+                                if let Some(icon_name) = cv
+                                    .get("icon")
+                                    .and_then(|v| v.as_str().or_else(|| v.get("builtin")?.as_str()))
+                                {
+                                    cell_el = cell_el.child(icon(icon_name, 12., theme.muted_foreground));
+                                }
+                                let mut text_el = div().child(text_of(cv, "text"));
+                                if node_flag(cv, "bold") {
+                                    text_el = text_el.font_weight(FontWeight::SEMIBOLD);
+                                }
+                                if let Some(c) = cv.get("color").and_then(|v| parse_ui_color(v, theme)) {
+                                    text_el = text_el.text_color(c);
+                                }
+                                cell_el = cell_el.child(text_el);
+                            }
+                        }
+                        row_el = row_el.child(cell_el);
+                    }
+
+                    if !row_disabled {
+                        let path_owned = path.to_owned();
+                        let rid = row_id.clone();
+                        let ring = focus_ring_shadows(theme);
+                        row_el = row_el
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.muted))
+                            .focus_visible(move |s| s.shadow(ring))
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                this.click_row(
+                                    &path_owned,
+                                    rid.clone(),
+                                    ev.click_count() >= 2,
+                                    cx,
+                                );
+                            }));
+                    }
+                    body = body.child(row_el);
+                }
+            }
+            Some(Value::Object(virt)) => {
+                let count = virt.get("count").and_then(Value::as_u64).unwrap_or(0);
+                let msg = if count == 0 {
+                    empty_text
+                } else if count == 1 {
+                    "1 row".to_owned()
+                } else {
+                    format!("{count} rows")
+                };
+                body = body.child(
+                    div()
+                        .p(px(10.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(msg),
+                );
+            }
+            _ => {
+                body = body.child(
+                    div()
+                        .p(px(10.))
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(empty_text),
+                );
+            }
+        }
+        container.child(body).into_any_element()
+    }
+
+    fn render_canvas(
+        &self,
+        node: &Value,
+        path: &str,
+        disabled: bool,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let raw_w = node.get("width").and_then(Value::as_f64).unwrap_or(320.) as f32;
+        let raw_h = node.get("height").and_then(Value::as_f64).unwrap_or(180.) as f32;
+        let width = raw_w.clamp(60., 760.);
+        let height = raw_h.clamp(40., 420.);
+
+        let mut surface = div()
+            .id(SharedString::from(format!("plugin-canvas-{path}")))
+            .relative()
+            .w(px(width))
+            .h(px(height))
+            .overflow_hidden()
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(node
+                .get("background")
+                .and_then(|v| parse_ui_color(v, theme))
+                .unwrap_or(theme.card));
+
+        #[derive(Clone, Copy)]
+        struct Xform {
+            tx: f32,
+            ty: f32,
+            scale: f32,
+            opacity: f32,
+        }
+        let mut stack = vec![Xform {
+            tx: 0.,
+            ty: 0.,
+            scale: 1.,
+            opacity: 1.,
+        }];
+
+        let ops = node
+            .get("ops")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        for (idx, op) in ops.iter().enumerate() {
+            let cur = stack.last().copied().unwrap_or(Xform {
+                tx: 0.,
+                ty: 0.,
+                scale: 1.,
+                opacity: 1.,
+            });
+            let kind = op.get("op").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "push-group" => {
+                    let next = Xform {
+                        tx: cur.tx
+                            + op.get("translateX").and_then(Value::as_f64).unwrap_or(0.) as f32
+                                * cur.scale,
+                        ty: cur.ty
+                            + op.get("translateY").and_then(Value::as_f64).unwrap_or(0.) as f32
+                                * cur.scale,
+                        scale: cur.scale
+                            * op.get("scale").and_then(Value::as_f64).unwrap_or(1.) as f32,
+                        opacity: (cur.opacity
+                            * op.get("opacity").and_then(Value::as_f64).unwrap_or(1.) as f32)
+                            .clamp(0., 1.),
+                    };
+                    stack.push(next);
+                }
+                "pop-group" => {
+                    if stack.len() > 1 {
+                        stack.pop();
+                    }
+                }
+                "rect" => {
+                    let x = cur.tx + op.get("x").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let y = cur.ty + op.get("y").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let w = (op.get("width").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale).max(1.);
+                    let h = (op.get("height").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale).max(1.);
+                    let radius = op.get("cornerRadius").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let style = op.get("style");
+                    let opacity = (cur.opacity
+                        * style
+                            .and_then(|s| s.get("opacity"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(1.) as f32)
+                        .clamp(0., 1.);
+                    let mut shape = div()
+                        .id(SharedString::from(format!("plugin-canvas-{path}-op-{idx}")))
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(radius))
+                        .opacity(opacity);
+                    if let Some(fill) = style
+                        .and_then(|s| s.get("fill"))
+                        .and_then(|c| parse_ui_color(c, theme))
+                    {
+                        shape = shape.bg(fill);
+                    }
+                    if let Some(stroke_color) = style
+                        .and_then(|s| s.pointer("/stroke/color"))
+                        .and_then(|c| parse_ui_color(c, theme))
+                    {
+                        shape = shape.border_1().border_color(stroke_color);
+                    }
+                    if !disabled {
+                        if let Some(hit) = style.and_then(|s| s.get("hit")).and_then(Value::as_str) {
+                            let path_owned = path.to_owned();
+                            let hit_id = hit.to_owned();
+                            shape = shape.cursor_pointer().on_click(cx.listener(
+                                move |this, _, _, cx| this.hit_canvas(&path_owned, hit_id.clone(), cx),
+                            ));
+                        }
+                    }
+                    surface = surface.child(shape);
+                }
+                "ellipse" => {
+                    let cx_pos = cur.tx + op.get("cx").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let cy_pos = cur.ty + op.get("cy").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let rx = (op.get("rx").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale).max(1.);
+                    let ry = (op.get("ry").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale).max(1.);
+                    let style = op.get("style");
+                    let opacity = (cur.opacity
+                        * style
+                            .and_then(|s| s.get("opacity"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(1.) as f32)
+                        .clamp(0., 1.);
+                    let mut shape = div()
+                        .id(SharedString::from(format!("plugin-canvas-{path}-op-{idx}")))
+                        .absolute()
+                        .left(px(cx_pos - rx))
+                        .top(px(cy_pos - ry))
+                        .w(px(rx * 2.))
+                        .h(px(ry * 2.))
+                        .rounded_full()
+                        .opacity(opacity);
+                    if let Some(fill) = style
+                        .and_then(|s| s.get("fill"))
+                        .and_then(|c| parse_ui_color(c, theme))
+                    {
+                        shape = shape.bg(fill);
+                    }
+                    if let Some(stroke_color) = style
+                        .and_then(|s| s.pointer("/stroke/color"))
+                        .and_then(|c| parse_ui_color(c, theme))
+                    {
+                        shape = shape.border_1().border_color(stroke_color);
+                    }
+                    if !disabled {
+                        if let Some(hit) = style.and_then(|s| s.get("hit")).and_then(Value::as_str) {
+                            let path_owned = path.to_owned();
+                            let hit_id = hit.to_owned();
+                            shape = shape.cursor_pointer().on_click(cx.listener(
+                                move |this, _, _, cx| this.hit_canvas(&path_owned, hit_id.clone(), cx),
+                            ));
+                        }
+                    }
+                    surface = surface.child(shape);
+                }
+                "line" => {
+                    let x1 = cur.tx + op.get("x1").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let y1 = cur.ty + op.get("y1").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let x2 = cur.tx + op.get("x2").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let y2 = cur.ty + op.get("y2").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let stroke_w = op
+                        .pointer("/style/stroke/width")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(1.5) as f32;
+                    let color = op
+                        .pointer("/style/stroke/color")
+                        .and_then(|c| parse_ui_color(c, theme))
+                        .unwrap_or(theme.border);
+                    let min_x = x1.min(x2);
+                    let min_y = y1.min(y2);
+                    let w = (x2 - x1).abs().max(stroke_w);
+                    let h = (y2 - y1).abs().max(stroke_w);
+                    surface = surface.child(
+                        div()
+                            .absolute()
+                            .left(px(min_x))
+                            .top(px(min_y))
+                            .w(px(w))
+                            .h(px(h))
+                            .bg(color)
+                            .opacity(cur.opacity),
+                    );
+                }
+                "text" => {
+                    let x = cur.tx + op.get("x").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let y = cur.ty + op.get("y").and_then(Value::as_f64).unwrap_or(0.) as f32 * cur.scale;
+                    let size = match op.get("size").and_then(Value::as_str) {
+                        Some("xs") => 10.5,
+                        Some("sm") => 11.5,
+                        Some("lg") => 14.5,
+                        Some("xl") => 16.5,
+                        Some("xl2") => 19.,
+                        Some("xl3") => 22.,
+                        _ => 12.5,
+                    };
+                    let color = op
+                        .get("color")
+                        .and_then(|c| parse_ui_color(c, theme))
+                        .unwrap_or(theme.foreground);
+                    let mut label = div()
+                        .id(SharedString::from(format!("plugin-canvas-{path}-op-{idx}")))
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .text_size(px(size * theme.scale))
+                        .text_color(color)
+                        .opacity(cur.opacity)
+                        .child(text_of(op, "text"));
+                    if matches!(op.get("weight").and_then(Value::as_str), Some("semibold" | "bold")) {
+                        label = label.font_weight(FontWeight::SEMIBOLD);
+                    }
+                    if op.get("family").and_then(Value::as_str) == Some("mono") {
+                        label = label.font_family(theme.font_mono.clone());
+                    }
+                    if !disabled {
+                        if let Some(hit) = op.get("hit").and_then(Value::as_str) {
+                            let path_owned = path.to_owned();
+                            let hit_id = hit.to_owned();
+                            label = label.cursor_pointer().on_click(cx.listener(
+                                move |this, _, _, cx| this.hit_canvas(&path_owned, hit_id.clone(), cx),
+                            ));
+                        }
+                    }
+                    surface = surface.child(label);
+                }
+                _ => {}
+            }
+        }
+        surface.into_any_element()
+    }
+
+    fn render_web_view(
+        &self,
+        node: &Value,
+        path: &str,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let source = node.get("source");
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.card)
+            .p(px(10.));
+
+        if let Some(url) = source.and_then(|s| s.get("url")).and_then(Value::as_str) {
+            card = card.child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(url.to_owned()),
+            );
+            if super::mj_is_safe_http_url(url) {
+                let target = url.to_owned();
+                card = card.child(
+                    div().flex().child(
+                        button(
+                            SharedString::from(format!("plugin-webview-open-{path}")),
+                            "Open in Browser",
+                            Some("external-link"),
+                            ButtonVariant::Outline,
+                            26.,
+                            theme,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(err) = super::open_browser_url(&target, cx) {
+                                this.state.update(cx, |st, cx| {
+                                    st.toast(
+                                        "Could not open the link",
+                                        Some(err),
+                                        zn_ui_state::ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
+                        })),
+                    ),
+                );
+            }
+        } else if let Some(html) = source.and_then(|s| s.get("html")).and_then(Value::as_str) {
+            let preview = strip_html_preview(html, 600);
+            let text = if preview.is_empty() {
+                "Empty web content.".to_owned()
+            } else {
+                preview
+            };
+            card = card
+                .child(
+                    div()
+                        .id(SharedString::from(format!("plugin-webview-html-{path}")))
+                        .max_h(px(crate::grow(theme.scale, 180.)))
+                        .overflow_y_scroll()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.popover_foreground)
+                        .child(text),
+                )
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child("Shown as plain text inside this dialog."),
+                );
+        } else {
+            let asset = source
+                .and_then(|s| s.get("asset"))
+                .and_then(Value::as_str)
+                .unwrap_or("plugin content");
+            card = card.child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Web content ({asset}) cannot be embedded in this dialog.")),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn render_embed(&self, node: &Value, theme: &ThemeTokens, cx: &App) -> AnyElement {
+        let component = node
+            .get("component")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let title = embed_component_title(component);
+        let item_key = node
+            .pointer("/params/itemKey")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let detail_line = {
+            let st = self.state.read(cx);
+            match (component, item_key.as_deref()) {
+                (_, Some(key)) => st
+                    .items
+                    .iter()
+                    .find(|i| i.key == key)
+                    .map(|item| {
+                        if item.creators_summary.is_empty() {
+                            item.title.clone()
+                        } else {
+                            format!("{} — {}", item.title, item.creators_summary)
+                        }
+                    })
+                    .unwrap_or_else(|| format!("Selected item ({key})")),
+                ("collection-picker" | "libraries-collections-box", None) => {
+                    let count = st.collections.len();
+                    if count == 1 {
+                        "1 collection available".to_owned()
+                    } else {
+                        format!("{count} collections available")
+                    }
+                }
+                _ => "Embedded view is available in the main Zinc window.".to_owned(),
+            }
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(theme.card)
+            .p(px(10.))
+            .child(
+                div()
+                    .text_size(px(12.5 * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.popover_foreground)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(detail_line),
+            )
+            .into_any_element()
+    }
+
     /// The centred card over the window. `modal` dims and blocks what is behind.
-    fn card(&self, width: f32, modal: bool, theme: &ThemeTokens, body: AnyElement) -> AnyElement {
+    fn card(
+        &self,
+        width: f32,
+        modal: bool,
+        role: Role,
+        label: String,
+        theme: &ThemeTokens,
+        body: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut layer = div()
             .absolute()
             .inset_0()
@@ -939,6 +2090,10 @@ impl PluginHostDialogs {
                 div()
                     .id("plugin-host-card")
                     .track_focus(&self.focus)
+                    .tab_group()
+                    .role(role)
+                    .aria_label(label)
+                    .on_key_down(cx.listener(Self::on_key_down))
                     .occlude()
                     .relative()
                     .flex()
@@ -948,7 +2103,7 @@ impl PluginHostDialogs {
                     .max_w(px(crate::grow(theme.scale, width)))
                     .max_h_full()
                     .overflow_y_scroll()
-                    .rounded(px(12.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)
@@ -981,6 +2136,10 @@ impl PluginHostDialogs {
             .flex_1()
             .child(
                 div()
+                    .id(SharedString::from(format!("plugin-dialog-heading-{plugin_id}")))
+                    .role(Role::Heading)
+                    .aria_level(2)
+                    .aria_label(title.to_owned())
                     .text_size(px(15. * theme.scale))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.popover_foreground)
@@ -999,17 +2158,15 @@ impl PluginHostDialogs {
             return div().into_any_element();
         };
         let instance = dialog.instance;
+        let dialog_title = dialog.title.clone();
         let header = div()
             .flex()
             .items_start()
             .gap(px(8.))
             .child(self.heading(&dialog.title, &dialog.plugin_id, theme, cx))
             .child(
-                div()
-                    .id("plugin-dialog-dismiss")
-                    .cursor_pointer()
-                    .p(px(4.))
-                    .child(icon("x", 14., theme.muted_foreground))
+                icon_button("plugin-dialog-dismiss", "x", 24., 14., false, false, theme)
+                    .aria_label("Close dialog")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_or_press(instance, None, true, cx);
                     })),
@@ -1050,7 +2207,15 @@ impl PluginHostDialogs {
             .child(content)
             .child(footer)
             .into_any_element();
-        self.card(dialog.width.clamp(240., 800.), dialog.modal, theme, body)
+        self.card(
+            dialog.width.clamp(240., 800.),
+            dialog.modal,
+            Role::Dialog,
+            dialog_title,
+            theme,
+            body,
+            cx,
+        )
     }
 
     fn render_question(
@@ -1067,6 +2232,10 @@ impl PluginHostDialogs {
         };
         let actions = || div().flex().justify_end().gap(px(8.));
         let mut body = div().flex().flex_col().gap(px(12.)).w_full();
+        let (card_role, card_label) = match self.surface.request.as_ref() {
+            Some(action) => question_a11y_role_and_label(action),
+            None => (Role::Dialog, "Plugin dialog".to_owned()),
+        };
         match &self.surface.request {
             Some(UiAction::Alert {
                 plugin_id, alert, ..
@@ -1117,6 +2286,7 @@ impl PluginHostDialogs {
                             .gap(px(8.))
                             .child(
                                 toggle_switch("plugin-confirm-checkbox", self.checkbox, theme)
+                                    .aria_label(label.clone())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.checkbox = !this.checkbox;
                                         cx.notify();
@@ -1210,7 +2380,15 @@ impl PluginHostDialogs {
             }
             _ => {}
         }
-        self.card(QUESTION_WIDTH, true, theme, body.into_any_element())
+        self.card(
+            QUESTION_WIDTH,
+            true,
+            card_role,
+            card_label,
+            theme,
+            body.into_any_element(),
+            cx,
+        )
     }
 
     fn render_menu(
@@ -1239,6 +2417,10 @@ impl PluginHostDialogs {
         let mut panel = div()
             .id("plugin-menu")
             .track_focus(&self.focus)
+            .tab_group()
+            .role(Role::Menu)
+            .aria_label("Plugin menu")
+            .on_key_down(cx.listener(Self::on_key_down))
             .occlude()
             .absolute()
             .left(left)
@@ -1249,7 +2431,7 @@ impl PluginHostDialogs {
             .flex()
             .flex_col()
             .p(px(4.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_lg))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
@@ -1268,6 +2450,13 @@ impl PluginHostDialogs {
             };
             let mut row = div()
                 .id(("plugin-menu-row", index))
+                .role(if entry.checked {
+                    Role::MenuItemCheckBox
+                } else {
+                    Role::MenuItem
+                })
+                .aria_label(entry.label.clone())
+                .when(entry.checked, |d| d.aria_toggled(Toggled::True))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -1275,7 +2464,7 @@ impl PluginHostDialogs {
                 .h(px(row_height))
                 .pl(px(8. + depth as f32 * 12.))
                 .pr(px(8.))
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .text_size(px(12.5 * theme.scale))
                 .text_color(color)
                 .child(div().w(px(14.)).flex_none().child(if entry.checked {
@@ -1285,7 +2474,7 @@ impl PluginHostDialogs {
                 }))
                 .child(div().flex_1().min_w_0().child(entry.label.clone()));
             if let Some(shortcut) = &entry.shortcut {
-                row = row.child(
+                row = row.aria_keyshortcuts(shortcut.clone()).child(
                     div()
                         .text_color(theme.muted_foreground)
                         .child(shortcut.clone()),
@@ -1293,9 +2482,12 @@ impl PluginHostDialogs {
             }
             if entry.kind.is_selectable() && !entry.disabled {
                 let id = entry.id.clone();
+                let ring = focus_ring_shadows(theme);
                 row = row
+                    .tab_index(0)
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.muted))
+                    .focus_visible(move |s| s.shadow(ring))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.answer(request, UiAnswer::Menu(Some(id.clone())), cx);
                     }));
@@ -1324,6 +2516,16 @@ impl PluginHostDialogs {
     }
 }
 
+fn question_a11y_role_and_label(action: &UiAction) -> (Role, String) {
+    match action {
+        UiAction::Alert { alert, .. } => (Role::AlertDialog, alert.title.clone()),
+        UiAction::Confirm { confirm, .. } => (Role::AlertDialog, confirm.title.clone()),
+        UiAction::Prompt { prompt, .. } => (Role::Dialog, prompt.title.clone()),
+        UiAction::PopupMenu { .. } => (Role::Menu, "Plugin menu".to_owned()),
+        _ => (Role::Dialog, "Plugin dialog".to_owned()),
+    }
+}
+
 impl Render for PluginHostDialogs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<ThemeTokens>().clone();
@@ -1335,5 +2537,54 @@ impl Render for PluginHostDialogs {
             (Some(Shown::Dialog(_)), _) => self.render_dialog(&theme, cx),
             (None, _) => div().into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_and_table_selection_and_sort_helpers_behave_consistently() {
+        assert_eq!(next_row_selection(&[], "r1", "none"), Vec::<String>::new());
+        assert_eq!(next_row_selection(&["r1".into()], "r2", "single"), vec!["r2"]);
+        assert_eq!(
+            next_row_selection(&["r1".into()], "r2", "multiple"),
+            vec!["r1", "r2"]
+        );
+        assert_eq!(
+            next_row_selection(&["r1".into(), "r2".into()], "r1", "multiple"),
+            vec!["r2"]
+        );
+
+        assert_eq!(next_sort_direction(None, None, "title"), "ascending");
+        assert_eq!(
+            next_sort_direction(Some("title"), Some("ascending"), "title"),
+            "descending"
+        );
+        assert_eq!(
+            next_sort_direction(Some("title"), Some("descending"), "title"),
+            "ascending"
+        );
+        assert_eq!(
+            next_sort_direction(Some("title"), Some("ascending"), "year"),
+            "ascending"
+        );
+    }
+
+    #[test]
+    fn canvas_color_html_preview_and_embed_titles_parse_cleanly() {
+        assert_eq!(parse_hex_rgba("#fff"), Some(0xffff_ffff));
+        assert_eq!(parse_hex_rgba("#2f6fdc"), Some(0x2f6f_dcff));
+        assert_eq!(parse_hex_rgba("#2f6fdc80"), Some(0x2f6f_dc80));
+        assert_eq!(parse_hex_rgba("not-a-color"), None);
+
+        assert_eq!(
+            strip_html_preview("<h1>Title</h1><p>Hello   <b>world</b></p>", 100),
+            "Title Hello world"
+        );
+        assert_eq!(embed_component_title("note-editor"), "Note Editor");
+        assert_eq!(embed_component_title("style-picker"), "Citation Style Picker");
+        assert_eq!(embed_component_title("unknown-id"), "Embedded Component");
     }
 }

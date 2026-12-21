@@ -51,6 +51,7 @@ if (!libraryTool) {
 
 let zinc: Bun.Subprocess | null = null;
 let citeApi = process.env.ZN_CITE_API ?? "";
+let citeApiToken = process.env.ZN_API_TOKEN ?? "";
 if (!citeApi) {
 	const targets = [process.env.CARGO_TARGET_DIR, join(ROOT, "gpui-rs", "target")].filter((d): d is string => !!d);
 	// Debug first: this machine builds only debug locally (AGENTS.md); a release build is used if that is all there is.
@@ -61,7 +62,12 @@ if (!citeApi) {
 		console.error("Set ZN_CITE_API, or build zinc-cite-api (see the header of this file).");
 		process.exit(2);
 	}
-	const proc = Bun.spawn([exe, "--port", "0"], { stdout: "pipe", stderr: "inherit", stdin: "ignore" });
+	if (!citeApiToken && !process.env.ZN_API_TOKEN_FILE) {
+		citeApiToken = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+	}
+	const zincEnv: Record<string, string | undefined> = { ...process.env };
+	if (citeApiToken) zincEnv.ZN_API_TOKEN = citeApiToken;
+	const proc = Bun.spawn([exe, "--port", "0"], { env: zincEnv, stdout: "pipe", stderr: "inherit", stdin: "ignore" });
 	zinc = proc;
 	const reader = proc.stdout.getReader();
 	let seen = "";
@@ -104,6 +110,7 @@ const baseEnv: Record<string, string | undefined> = {
 	ZN_WORD_E2E: "1",
 	ZN_MCP_E2E: "1",
 	ZN_CITE_API: citeApi,
+	...(citeApiToken ? { ZN_API_TOKEN: citeApiToken } : {}),
 	ZN_TEST_LIBRARY_EXE: libraryTool,
 	// the other suites' harness Words are running too: each harness still closes only the Word it started
 	ZN_HARNESS_ALLOW_OTHER_WORD: "1",

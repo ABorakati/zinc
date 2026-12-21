@@ -95,7 +95,10 @@ pub fn task_pane_preflight_with(
     let mut headers = BTreeMap::new();
     headers.insert("Access-Control-Allow-Origin".into(), origin);
     headers.insert("Access-Control-Allow-Methods".into(), "GET, POST".into());
-    headers.insert("Access-Control-Allow-Headers".into(), "Content-Type".into());
+    headers.insert(
+        "Access-Control-Allow-Headers".into(),
+        "Content-Type, Authorization, X-Zinc-Token".into(),
+    );
     headers.insert("Access-Control-Max-Age".into(), "600".into());
     headers.insert("Vary".into(), "Origin".into());
     if header_ci(&req.headers, "access-control-request-private-network")
@@ -231,7 +234,10 @@ mod tests {
         assert_eq!(res.status, 204);
         assert_eq!(res.headers.get("Access-Control-Allow-Origin").map(String::as_str), Some(PANE));
         assert_eq!(res.headers.get("Access-Control-Allow-Methods").map(String::as_str), Some("GET, POST"));
-        assert_eq!(res.headers.get("Access-Control-Allow-Headers").map(String::as_str), Some("Content-Type"));
+        assert_eq!(
+            res.headers.get("Access-Control-Allow-Headers").map(String::as_str),
+            Some("Content-Type, Authorization, X-Zinc-Token")
+        );
         assert_eq!(res.headers.get("Access-Control-Max-Age").map(String::as_str), Some("600"));
         assert_eq!(res.headers.get("Access-Control-Allow-Private-Network").map(String::as_str), Some("true"));
         assert_eq!(res.headers.get("Vary").map(String::as_str), Some("Origin"));

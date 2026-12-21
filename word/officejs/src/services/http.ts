@@ -59,16 +59,27 @@ export async function readErrorMessage(res: Response): Promise<string> {
 	return `HTTP ${res.status}`;
 }
 
-export function createHttpClient(getApiBase: () => string, fetchImpl?: FetchLike): HttpClient {
+export function createHttpClient(
+	getApiBase: () => string,
+	fetchImpl?: FetchLike,
+	getApiToken?: () => string | null,
+): HttpClient {
 	const doFetch: FetchLike = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
 
 	async function request(path: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<Response> {
 		const base = getApiBase();
 		const url = `${base}${path.startsWith("/") ? path : `/${path}`}`;
-		const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...rest } = init;
+		const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, headers: callerHeaders, ...rest } = init;
+		const token = getApiToken?.()?.trim();
+		let headers: HeadersInit | undefined = callerHeaders;
+		if (token) {
+			const merged = new Headers(callerHeaders);
+			if (!merged.has("Authorization")) merged.set("Authorization", `Bearer ${token}`);
+			headers = merged;
+		}
 		const t = timeoutSignal(timeoutMs, callerSignal);
 		try {
-			return await doFetch(url, { ...rest, signal: t.signal });
+			return await doFetch(url, { ...rest, ...(headers !== undefined ? { headers } : {}), signal: t.signal });
 		} catch (e) {
 			throw new ZincUnavailableError(base, e);
 		} finally {

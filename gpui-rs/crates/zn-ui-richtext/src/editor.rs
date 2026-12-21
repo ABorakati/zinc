@@ -122,6 +122,8 @@ pub struct RichTheme {
     pub font_mono: SharedString,
     pub font_size: f32,
     pub line_height: f32,
+    pub radius_sm: f32,
+    pub radius_md: f32,
 }
 
 impl RichTheme {
@@ -140,6 +142,8 @@ impl RichTheme {
             // Notes read a little larger than the 13 px interface text.
             font_size: (t.base_size + 2.0) * t.scale,
             line_height: (t.base_size + 2.0) * 1.5 * t.scale,
+            radius_sm: t.radius_sm,
+            radius_md: t.radius_md,
         }
     }
 }

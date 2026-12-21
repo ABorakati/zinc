@@ -636,7 +636,7 @@ impl AppState {
             self.fulltext_hits.clear();
             self.fulltext_total = 0;
             self.search_pending = false;
-            self.search_generation = self.search_generation.wrapping_add(1);
+            self.list_load.begin_list_load();
         }
         self.reload_items_async_or_sync(cx);
         cx.notify();
@@ -659,7 +659,7 @@ impl AppState {
         self.active_advanced_search_tree = None;
         self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
         self.search_pending = false;
-        self.search_generation = self.search_generation.wrapping_add(1);
+        self.list_load.begin_list_load();
         self.reload_items_async_or_sync(cx);
         cx.notify();
     }

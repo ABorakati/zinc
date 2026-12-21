@@ -148,7 +148,7 @@ impl OverlayHostView {
             .gap(px(2.))
             .max_h(px(300.))
             .overflow_y_scroll()
-            .rounded(px(8.))
+            .rounded(px(theme.radius_lg))
             .border_1()
             .border_color(theme.border)
             .p(px(4.));
@@ -160,7 +160,7 @@ impl OverlayHostView {
                 .size(px(16.))
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .border_1();
             check = if ticked {
                 check
@@ -215,7 +215,7 @@ impl OverlayHostView {
                     .gap(px(10.))
                     .px(px(8.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -348,7 +348,7 @@ impl OverlayHostView {
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(10.))
                     .cursor_pointer()

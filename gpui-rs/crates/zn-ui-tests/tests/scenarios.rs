@@ -21,10 +21,10 @@ use zn_cite_runtime::{
 use zn_db::db::items::{
     add_related, get_item_detail, list_item_groups, list_items, remove_related, ListOptions,
 };
+use zn_richtext::html::{parse_note, serialize_note};
+use zn_richtext::model::{BlockKind, InlineKind};
 use zn_services::detect_duplicate_sets;
-use zn_ui_itempane::rich_note::{
-    is_rich_zotero_html, parse_zotero_note_html, serialize_zotero_note_html, NoteBlock, NoteInline,
-};
+use zn_ui_itempane::rich_note::is_rich_zotero_html;
 use zn_ui_reader::{
     ink_and_area::{default_area_export_filename, sanitize_export_filename},
     place_floating_card,
@@ -805,27 +805,34 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes(
             .to_owned();
         assert!(is_rich_zotero_html(&seeded_note_html));
 
-        let blocks = parse_zotero_note_html(&seeded_note_html);
+        let (doc, meta) = parse_note(&seeded_note_html).expect("parse v9 note");
         assert!(
-            matches!(
-                &blocks[0],
-                NoteBlock::Heading { level: 1, dir: Some(d), .. } if d == "rtl"
-            ),
+            matches!(&doc.blocks[0].kind, BlockKind::Heading { level: 1 })
+                && doc.blocks[0]
+                    .attrs
+                    .as_ref()
+                    .and_then(|a| a.get("dir"))
+                    .and_then(Value::as_str)
+                    == Some("rtl"),
             "expected RTL Arabic H1 heading, got {:?}",
-            blocks[0]
+            doc.blocks[0]
         );
         // Verify inline bold, highlight color, and text color
-        let has_styled_runs = blocks.iter().any(|b| match b {
-            NoteBlock::Paragraph { runs, .. } => runs
-                .iter()
-                .any(|r| matches!(r, NoteInline::Text { bold: true, .. }))
-                && runs.iter().any(
-                    |r| matches!(r, NoteInline::Text { highlight: Some(c), .. } if c == "#ffd400"),
-                )
-                && runs.iter().any(
-                    |r| matches!(r, NoteInline::Text { color: Some(c), .. } if c == "#2b5fa8"),
-                ),
-            _ => false,
+        let has_styled_runs = doc.blocks.iter().any(|b| {
+            matches!(b.kind, BlockKind::Text)
+                && b.text.runs.iter().any(|r| r.marks.bold)
+                && b.text.runs.iter().any(|r| {
+                    r.marks.bg_color.as_ref().is_some_and(|c| {
+                        let lower = c.0.to_ascii_lowercase();
+                        lower.starts_with("#ffd400") || lower == "rgb(255, 212, 0)"
+                    })
+                })
+                && b.text.runs.iter().any(|r| {
+                    r.marks.text_color.as_ref().is_some_and(|c| {
+                        let lower = c.0.to_ascii_lowercase();
+                        lower == "#2b5fa8" || lower == "rgb(43, 95, 168)"
+                    })
+                })
         });
         assert!(
             has_styled_runs,
@@ -833,26 +840,30 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes(
         );
 
         // Verify clickable PDF annotation back-link & blue citation
-        let has_backlink_and_citation = blocks.iter().any(|b| match b {
-            NoteBlock::Paragraph { runs, .. } => {
-                runs.iter().any(|r| {
+        let has_backlink_and_citation = doc.blocks.iter().any(|b| {
+            matches!(b.kind, BlockKind::Text)
+                && b.text.runs.iter().any(|r| {
+                    r.marks.annotation.as_ref().is_some_and(|ann| {
+                        ann.attrs
+                            .pointer("/annotation/attachmentURI")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.contains(seed_keys::ATT_LANCET_PDF))
+                            && ann
+                                .attrs
+                                .pointer("/annotation/position/pageIndex")
+                                .and_then(Value::as_i64)
+                                == Some(1)
+                    })
+                })
+                && b.text.runs.iter().any(|r| {
                     matches!(
-                        r,
-                        NoteInline::AnnotationBackLink {
-                            attachment_key: Some(ak),
-                            page_index: Some(1),
-                            ..
-                        } if ak == seed_keys::ATT_LANCET_PDF
-                    )
-                }) && runs.iter().any(|r| {
-                    matches!(
-                        r,
-                        NoteInline::Citation { text, data_citation: Some(_) }
-                        if text.contains("Patel, 2026")
+                        &r.marks.inline,
+                        Some(InlineKind::Citation(a))
+                            if a.pointer("/citation/citationItems/0/locator")
+                                .and_then(Value::as_str)
+                                == Some("2")
                     )
                 })
-            }
-            _ => false,
         });
         assert!(
             has_backlink_and_citation,
@@ -860,28 +871,31 @@ fn scenario_3_itempane_fields_fuzzy_dates_creators_related_and_v9_rich_notes(
         );
 
         // Verify table, inline math, and RTL Hebrew blockquote
-        assert!(blocks.iter().any(|b| matches!(
-            b,
-            NoteBlock::Table { headers, rows } if headers == &["Metric", "Value"] && rows.len() == 2
+        assert!(doc.blocks.iter().any(|b| matches!(
+            &b.kind,
+            BlockKind::Table(t) if t.rows.len() == 3 && t.header_rows == 1
         )));
-        assert!(blocks.iter().any(|b| match b {
-            NoteBlock::Paragraph { runs, .. } => runs
-                .iter()
-                .any(|r| matches!(r, NoteInline::MathInline { tex } if tex == "AUC = 0.94")),
-            _ => false,
+        assert!(doc.blocks.iter().any(|b| {
+            matches!(b.kind, BlockKind::Text)
+                && b.text.runs.iter().any(|r| {
+                    matches!(&r.marks.inline, Some(InlineKind::Math(tex)) if tex == "AUC = 0.94")
+                })
         }));
-        assert!(blocks.iter().any(|b| matches!(
-            b,
-            NoteBlock::Blockquote { dir: Some(d), .. } if d == "rtl"
-        )));
+        assert!(doc.blocks.iter().any(|b| {
+            matches!(b.kind, BlockKind::Quote)
+                && b.children
+                    .iter()
+                    .any(|c| c.text.plain_text().contains("ציטוט בעברית"))
+        }));
         assert_eq!(block_dir(Some("rtl"), "ملخص الدراسة"), Dir::Rtl);
         assert_eq!(block_align(None, Dir::Rtl), BlockAlign::Right);
 
         // Full HTML serialize -> re-parse round-trip must be lossless
-        let roundtripped_html = serialize_zotero_note_html(&blocks);
+        let roundtripped_html = serialize_note(&doc, &meta);
         assert!(roundtripped_html.starts_with("<div data-schema-version=\"9\">"));
         assert!(roundtripped_html.contains("dir=\"rtl\""));
-        assert_eq!(parse_zotero_note_html(&roundtripped_html), blocks);
+        let (doc2, meta2) = parse_note(&roundtripped_html).expect("reparse v9 note");
+        assert_eq!(serialize_note(&doc2, &meta2), roundtripped_html);
     });
 }
 

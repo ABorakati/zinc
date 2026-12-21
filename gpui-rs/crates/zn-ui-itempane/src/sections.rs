@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    Anchor, AnyElement, AsyncApp, Context, CursorStyle, Div, ElementId, Focusable, FontWeight,
-    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render, SharedString,
-    Stateful, WeakEntity, Window, anchored, deferred, div, point, prelude::*, px,
+    Anchor, AnyElement, App, AsyncApp, Context, CursorStyle, Div, ElementId, Entity, Focusable,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, Render,
+    SharedString, Stateful, WeakEntity, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use serde_json::Value;
 use zn_db::db::tags::TagCount;
@@ -15,8 +15,9 @@ use zn_ui_state::locate::{
     pmid_of, pubmed_url,
 };
 use zn_ui_state::{
-    ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView, MenuAction,
-    PluginSectionDef, PopupMenuItem, RelatedItem, SectionDestination, SectionMove, ToastKind,
+    AppState, ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView,
+    MenuAction, PluginSectionDef, PopupMenuItem, RelatedItem, SectionDestination, SectionMove,
+    ToastKind,
 };
 use zn_ui_theme::bidi::{
     Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
@@ -27,9 +28,9 @@ use zn_ui_theme::{
     with_alpha,
 };
 
+use crate::note_session::extract_annotation_backlinks;
 use crate::plugin_view::render_plugin_section;
 use crate::related_discovery::{self, RelatedSubTab};
-use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
     attachment_icon_and_color, collection_path,
     data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
@@ -162,7 +163,7 @@ fn render_section_frame(
                 .size(px(22.))
                 .items_center()
                 .justify_center()
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -252,7 +253,7 @@ impl Render for SectionDragGhost {
         div()
             .px(px(10.))
             .py(px(5.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .bg(theme.card)
             .border_1()
             .border_color(theme.primary)
@@ -279,7 +280,7 @@ fn section_drag_handle(
         .size(px(22.))
         .items_center()
         .justify_center()
-        .rounded(px(5.))
+        .rounded(px(theme.radius_sm))
         .cursor(CursorStyle::OpenHand)
         .hover(move |s| s.bg(hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -316,7 +317,7 @@ fn section_move_controls(
             .size(px(22.))
             .items_center()
             .justify_center()
-            .rounded(px(5.))
+            .rounded(px(theme.radius_sm))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .child(icon(icon_name, 13., theme.foreground))
@@ -402,7 +403,7 @@ fn render_small_action_btn(
         .h(px(theme.fixed_height(24.)))
         .items_center()
         .gap(px(4.))
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .px(px(8.))
@@ -565,7 +566,7 @@ impl Render for CreatorDragGhost {
             .gap(px(5.))
             .px(px(10.))
             .py(px(5.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .bg(theme.card)
             .border_1()
             .border_color(theme.primary)
@@ -600,7 +601,7 @@ fn creator_role_pill(
         .min_w_0()
         .items_center()
         .gap(px(3.))
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.background)
@@ -659,7 +660,7 @@ fn creator_name_cell(
         .id(id)
         .flex_1()
         .min_w_0()
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .px(px(6.))
         .py(px(3.))
         .cursor(CursorStyle::IBeam)
@@ -685,7 +686,7 @@ fn creator_input_box(input: impl IntoElement, theme: &ThemeTokens) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(theme.ring)
         .bg(theme.background)
@@ -710,7 +711,7 @@ fn render_field_suggestions(
         .flex_col()
         .w_full()
         .gap(px(1.))
-        .rounded(px(7.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
@@ -723,7 +724,7 @@ fn render_field_suggestions(
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .px(px(8.))
                 .py(px(4.))
                 .cursor_pointer()
@@ -780,7 +781,7 @@ fn render_creator_suggestions(
         .flex_col()
         .w_full()
         .gap(px(1.))
-        .rounded(px(7.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
@@ -800,7 +801,7 @@ fn render_creator_suggestions(
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .px(px(8.))
                 .py(px(4.))
                 .cursor_pointer()
@@ -1092,7 +1093,7 @@ fn render_external_chip(
         .h(px(theme.fixed_height(22.)))
         .items_center()
         .gap(px(4.))
-        .rounded(px(5.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.background)
@@ -1149,7 +1150,7 @@ fn render_info_field_row(
         let key_field = def.field.clone();
         let input_box = div()
             .w_full()
-            .rounded(px(4.))
+            .rounded(px(theme.radius_sm))
             .border_1()
             .border_color(theme.ring)
             .bg(theme.background)
@@ -1233,7 +1234,7 @@ fn render_info_field_row(
             .min_h(px(24.))
             .px(px(6.))
             .py(px(3.))
-            .rounded(px(4.))
+            .rounded(px(theme.radius_sm))
             .border_b_1()
             .border_color(theme.border_soft)
             .cursor(CursorStyle::IBeam)
@@ -1364,7 +1365,7 @@ fn render_type_change_warning(
         .flex_col()
         .w_full()
         .gap(px(6.))
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.warning_foreground)
         .bg(theme.warning)
@@ -1405,7 +1406,7 @@ fn render_type_change_warning(
                         .flex()
                         .h(px(theme.fixed_height(24.)))
                         .items_center()
-                        .rounded(px(6.))
+                        .rounded(px(theme.radius_md))
                         .bg(theme.primary)
                         .px(px(10.))
                         .cursor_pointer()
@@ -1587,7 +1588,7 @@ pub fn render_info_section(
                         .items_center()
                         .justify_between()
                         .gap(px(6.))
-                        .rounded(px(5.))
+                        .rounded(px(theme.radius_sm))
                         .border_1()
                         .border_color(if type_picker_open {
                             theme.primary_line
@@ -1625,7 +1626,7 @@ pub fn render_info_section(
                         .max_h(px(240.))
                         .overflow_y_scroll()
                         .track_scroll(&view.type_picker_scroll)
-                        .rounded(px(8.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .border_color(theme.border)
                         .bg(theme.popover)
@@ -1644,7 +1645,7 @@ pub fn render_info_section(
                                 .flex_none()
                                 .items_center()
                                 .gap(px(6.))
-                                .rounded(px(4.))
+                                .rounded(px(theme.radius_sm))
                                 .px(px(6.))
                                 .py(px(4.))
                                 .cursor_pointer()
@@ -1744,7 +1745,7 @@ pub fn render_info_section(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .opacity(0.)
                             .group_hover(group.clone(), |s| s.opacity(1.))
                             .cursor_pointer()
@@ -1767,7 +1768,7 @@ pub fn render_info_section(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .when(!is_citekey_pinned, |d| {
                                 d.opacity(0.).group_hover(group, |s| s.opacity(1.))
                             })
@@ -1853,7 +1854,7 @@ pub fn render_info_section(
                     .h(px(20.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(3.))
+                    .rounded(px(theme.radius_sm))
                     .cursor(CursorStyle::OpenHand)
                     .opacity(0.45)
                     .group_hover(row_group.clone(), |s| s.opacity(1.0))
@@ -1998,7 +1999,7 @@ pub fn render_info_section(
                                         .flex()
                                         .h(px(theme.fixed_height(22.)))
                                         .items_center()
-                                        .rounded(px(4.))
+                                        .rounded(px(theme.radius_sm))
                                         .bg(theme.primary)
                                         .px(px(8.))
                                         .cursor_pointer()
@@ -2019,7 +2020,7 @@ pub fn render_info_section(
                                         .flex()
                                         .h(px(theme.fixed_height(22.)))
                                         .items_center()
-                                        .rounded(px(4.))
+                                        .rounded(px(theme.radius_sm))
                                         .border_1()
                                         .border_color(theme.border)
                                         .px(px(7.))
@@ -2050,7 +2051,7 @@ pub fn render_info_section(
                         .items_center()
                         .gap(px(4.))
                         .w(px(theme.fixed_height(110.)))
-                        .rounded(px(5.))
+                        .rounded(px(theme.radius_sm))
                         .px(px(6.))
                         .py(px(3.))
                         .cursor_pointer()
@@ -2175,7 +2176,7 @@ pub fn render_abstract_section(
                     .child(
                         div()
                             .w_full()
-                            .rounded(px(6.))
+                            .rounded(px(theme.radius_md))
                             .border_1()
                             .border_color(theme.ring)
                             .bg(theme.background)
@@ -2194,7 +2195,7 @@ pub fn render_abstract_section(
                                     .flex()
                                     .h(px(theme.fixed_height(24.)))
                                     .items_center()
-                                    .rounded(px(5.))
+                                    .rounded(px(theme.radius_sm))
                                     .bg(theme.primary)
                                     .px(px(10.))
                                     .cursor_pointer()
@@ -2215,7 +2216,7 @@ pub fn render_abstract_section(
                                     .flex()
                                     .h(px(theme.fixed_height(24.)))
                                     .items_center()
-                                    .rounded(px(5.))
+                                    .rounded(px(theme.radius_sm))
                                     .border_1()
                                     .border_color(theme.border)
                                     .px(px(8.))
@@ -2256,7 +2257,7 @@ pub fn render_abstract_section(
                         .id("ip-abstract-block")
                         .w_full()
                         .min_h(px(28.))
-                        .rounded(px(5.))
+                        .rounded(px(theme.radius_sm))
                         .px(px(6.))
                         .py(px(4.))
                         .cursor(CursorStyle::IBeam)
@@ -2423,7 +2424,7 @@ pub fn render_notes_section(
                                 .flex_none()
                                 .items_center()
                                 .gap(px(4.))
-                                .rounded(px(5.))
+                                .rounded(px(theme.radius_sm))
                                 .bg(pill.bg)
                                 .border_1()
                                 .border_color(pill.border)
@@ -2453,7 +2454,7 @@ pub fn render_notes_section(
                                 .child(
                                     div()
                                         .flex_none()
-                                        .rounded(px(3.))
+                                        .rounded(px(theme.radius_sm))
                                         .bg(with_alpha(theme.background, 0.72))
                                         .px(px(4.))
                                         .py(px(1.))
@@ -2479,7 +2480,7 @@ pub fn render_notes_section(
                             .w_full()
                             .items_center()
                             .gap(px(6.))
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .px(px(6.))
                             .py(px(4.))
                             .bg(row_bg)
@@ -2612,14 +2613,14 @@ pub(crate) struct AttachmentTargets {
     by_key: HashMap<String, (Option<String>, Option<String>)>,
 }
 
-pub(crate) fn resolve_attachment_path_and_url(
-    view: &ItemPaneView,
+pub(crate) fn resolve_attachment_path_in_cache(
+    targets: &std::cell::RefCell<AttachmentTargets>,
+    stamp: (u64, u64),
+    state: &Entity<AppState>,
     att_key: &str,
-    cx: &Context<ItemPaneView>,
+    cx: &App,
 ) -> (Option<String>, Option<String>) {
-    let seen = &view.last_observe_snapshot;
-    let stamp = (seen.items_revision, seen.selected_detail_hash);
-    let mut targets = view.attachment_targets.borrow_mut();
+    let mut targets = targets.borrow_mut();
     if targets.stamp != stamp {
         targets.stamp = stamp;
         targets.by_key.clear();
@@ -2627,9 +2628,19 @@ pub(crate) fn resolve_attachment_path_and_url(
     if let Some(found) = targets.by_key.get(att_key) {
         return found.clone();
     }
-    let found = view.state.read(cx).resolve_attachment_path_and_url(att_key);
+    let found = state.read(cx).resolve_attachment_path_and_url(att_key);
     targets.by_key.insert(att_key.to_owned(), found.clone());
     found
+}
+
+pub(crate) fn resolve_attachment_path_and_url(
+    view: &ItemPaneView,
+    att_key: &str,
+    cx: &Context<ItemPaneView>,
+) -> (Option<String>, Option<String>) {
+    let seen = &view.last_observe_snapshot;
+    let stamp = (seen.items_revision, seen.selected_detail_hash);
+    resolve_attachment_path_in_cache(&view.attachment_targets, stamp, &view.state, att_key, cx)
 }
 
 pub fn render_attachments_section(
@@ -2784,7 +2795,7 @@ pub fn render_attachments_section(
                         .flex_col()
                         .w_full()
                         .gap(px(6.))
-                        .rounded(px(7.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .border_color(theme.primary_line)
                         .bg(theme.card)
@@ -2876,7 +2887,7 @@ pub fn render_attachments_section(
                                         .flex()
                                         .h(px(theme.fixed_height(24.)))
                                         .items_center()
-                                        .rounded(px(5.))
+                                        .rounded(px(theme.radius_sm))
                                         .bg(theme.primary)
                                         .px(px(10.))
                                         .cursor_pointer()
@@ -2901,7 +2912,7 @@ pub fn render_attachments_section(
                                         .flex()
                                         .h(px(theme.fixed_height(24.)))
                                         .items_center()
-                                        .rounded(px(5.))
+                                        .rounded(px(theme.radius_sm))
                                         .border_1()
                                         .border_color(theme.border)
                                         .px(px(8.))
@@ -3009,7 +3020,7 @@ pub fn render_attachments_section(
                         .flex()
                         .flex_col()
                         .w_full()
-                        .rounded(px(6.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .border_color(theme.border_soft)
                         .bg(theme.background)
@@ -3074,7 +3085,7 @@ pub fn render_attachments_section(
                                 .child(
                                     div()
                                         .flex_none()
-                                        .rounded(px(4.))
+                                        .rounded(px(theme.radius_sm))
                                         .bg(theme.muted)
                                         .px(px(5.))
                                         .py(px(1.))
@@ -3087,7 +3098,7 @@ pub fn render_attachments_section(
                                     row.child(
                                         div()
                                             .flex_none()
-                                            .rounded(px(4.))
+                                            .rounded(px(theme.radius_sm))
                                             .bg(theme.warning)
                                             .px(px(5.))
                                             .py(px(1.))
@@ -3305,7 +3316,7 @@ fn render_compact_att_action(
         .h(px(theme.fixed_height(20.)))
         .items_center()
         .gap(px(3.))
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.card)
@@ -3397,7 +3408,7 @@ pub fn render_collections_section(
                     .flex_col()
                     .w_full()
                     .gap(px(4.))
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.primary_line)
                     .bg(theme.card)
@@ -3429,7 +3440,7 @@ pub fn render_collections_section(
                                 .items_center()
                                 .w_full()
                                 .gap(px(6.))
-                                .rounded(px(5.))
+                                .rounded(px(theme.radius_sm))
                                 .px(px(6.))
                                 .py(px(4.))
                                 .cursor_pointer()
@@ -3479,7 +3490,7 @@ pub fn render_collections_section(
                         .w_full()
                         .items_center()
                         .gap(px(6.))
-                        .rounded(px(5.))
+                        .rounded(px(theme.radius_sm))
                         .pl(px(20.))
                         .pr(px(6.))
                         .py(px(3.))
@@ -3647,7 +3658,7 @@ fn render_tag_suggestions(
         .flex_col()
         .w_full()
         .gap(px(1.))
-        .rounded(px(7.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
@@ -3660,7 +3671,7 @@ fn render_tag_suggestions(
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .px(px(8.))
                 .py(px(4.))
                 .cursor_pointer()
@@ -3847,7 +3858,7 @@ fn render_related_sub_tab(
         .h(px(theme.fixed_height(24.)))
         .items_center()
         .gap(px(4.))
-        .rounded(px(5.))
+        .rounded(px(theme.radius_sm))
         .px(px(7.))
         .cursor_pointer()
         .when(active, |d| {
@@ -3959,7 +3970,7 @@ pub fn render_related_section(
                 .items_center()
                 .gap(px(2.))
                 .w_full()
-                .rounded(px(7.))
+                .rounded(px(theme.radius_md))
                 .bg(theme.muted)
                 .p(px(2.))
                 .child(render_related_sub_tab(
@@ -4072,7 +4083,7 @@ pub fn render_related_section(
                     .flex_col()
                     .w_full()
                     .gap(px(4.))
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.primary_line)
                     .bg(theme.card)
@@ -4094,7 +4105,7 @@ pub fn render_related_section(
                                 .items_center()
                                 .w_full()
                                 .gap(px(6.))
-                                .rounded(px(5.))
+                                .rounded(px(theme.radius_sm))
                                 .px(px(6.))
                                 .py(px(4.))
                                 .cursor_pointer()
@@ -4166,7 +4177,7 @@ pub fn render_related_section(
                         .w_full()
                         .items_center()
                         .gap(px(6.))
-                        .rounded(px(5.))
+                        .rounded(px(theme.radius_sm))
                         .px(px(6.))
                         .py(px(4.))
                         .cursor_pointer()
@@ -4245,55 +4256,33 @@ pub(crate) struct CachedNotePreview {
 }
 
 pub(crate) fn compute_note_preview(note_html: &str) -> CachedNotePreview {
+    let backlinks = zn_richtext::html::parse_note(note_html)
+        .map(|(doc, _)| {
+            extract_annotation_backlinks(&doc)
+                .into_iter()
+                .map(|ann| {
+                    let page_index = ann.page_index.unwrap_or_else(|| {
+                        ann.page_label
+                            .as_deref()
+                            .and_then(|s| s.trim().parse::<usize>().ok())
+                            .and_then(|n| n.checked_sub(1))
+                            .unwrap_or(0)
+                    });
+                    AnnotationBackLinkInfo {
+                        text: ann.text,
+                        color: ann.color,
+                        page_label: ann.page_label,
+                        attachment_key: ann.attachment_key,
+                        page_index,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     CachedNotePreview {
         fallback_title: first_note_title(note_html),
-        backlinks: collect_annotation_backlinks(&parse_zotero_note_html(note_html)),
+        backlinks,
     }
-}
-
-fn collect_annotation_backlinks(blocks: &[NoteBlock]) -> Vec<AnnotationBackLinkInfo> {
-    let mut out = Vec::new();
-    let mut scan_runs = |runs: &[NoteInline]| {
-        for run in runs {
-            if let NoteInline::AnnotationBackLink {
-                text,
-                color,
-                page_label,
-                attachment_key,
-                page_index,
-            } = run
-            {
-                let resolved_page_idx = page_index.unwrap_or_else(|| {
-                    page_label
-                        .as_deref()
-                        .and_then(|s| s.trim().parse::<usize>().ok())
-                        .and_then(|n| n.checked_sub(1))
-                        .unwrap_or(0)
-                });
-                out.push(AnnotationBackLinkInfo {
-                    text: text.clone(),
-                    color: color.clone(),
-                    page_label: page_label.clone(),
-                    attachment_key: attachment_key.clone(),
-                    page_index: resolved_page_idx,
-                });
-            }
-        }
-    };
-    for block in blocks {
-        match block {
-            NoteBlock::Heading { runs, .. }
-            | NoteBlock::Paragraph { runs, .. }
-            | NoteBlock::Blockquote { runs, .. } => scan_runs(runs),
-            NoteBlock::BulletList { items } | NoteBlock::OrderedList { items } => {
-                for item in items {
-                    scan_runs(&item.runs);
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------

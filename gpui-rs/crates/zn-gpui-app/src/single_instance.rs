@@ -162,8 +162,11 @@ pub fn request_show_window(port: u16) -> bool {
     if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
         return false;
     }
+    let auth_header = zn_services::local_auth::load_token()
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "POST /api/internal/show-window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "POST /api/internal/show-window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_header}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(request.as_bytes()).is_err() {
         return false;

@@ -18,6 +18,8 @@ export interface ExtensionSettings {
 	autoAttachPdf: boolean;
 	showPageToast: boolean;
 	autoDownloadTranslators: boolean;
+	/** Per-user Zinc Desktop access token (paired via native host, in-app pairing, or pasted). */
+	apiToken?: string;
 }
 
 export const DEFAULT_NATIVE_HOST_NAME = "org.zinc.connector_host";
@@ -305,6 +307,10 @@ export interface ClearTranslatorCacheMessage {
 	type: "zinc:clearTranslatorCache";
 }
 
+export interface PairDesktopMessage {
+	type: "zinc:pairDesktop";
+}
+
 export type ExtensionRpcRequest =
 	| GetStateMessage
 	| SaveCurrentTabMessage
@@ -322,7 +328,8 @@ export type ExtensionRpcRequest =
 	| SaveSettingsMessage
 	| GetTranslatorStatusMessage
 	| SyncTranslatorsMessage
-	| ClearTranslatorCacheMessage;
+	| ClearTranslatorCacheMessage
+	| PairDesktopMessage;
 
 export type GetStateResponse = PopupState | { ok: false; error: string };
 export type SaveCurrentTabResponse = SaveResult;
@@ -333,6 +340,9 @@ export type SettingsResponse =
 	| { ok: false; error: string };
 export type TranslatorStatusResponse =
 	| { ok: true; status: TranslatorCatalogStatus }
+	| { ok: false; error: string };
+export type PairDesktopResponse =
+	| { ok: true; source: "native" | "desktop"; paired: true }
 	| { ok: false; error: string };
 
 // ---------------------------------------------------------------------------

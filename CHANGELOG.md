@@ -10,6 +10,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Security
 - **Your files stay private from web pages:** web pages and other programs can no longer read files on your computer through Zinc's local services.
+- **Local access token and program confirmation:** local API writes, MCP, and browser library export require a per-user access token handed automatically to the Word add-in, LibreOffice, and browser native host, and opening an external program asks for confirmation inside Zinc.
 - **EPUB books:** scripts inside a book can no longer reach your library.
 - **Signed updates:** installed copies now accept only releases that are signed with the Zinc release key.
 - **AI assistants:** the citation scan tool can no longer create or overwrite files where it should not.
@@ -36,7 +37,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Shortcuts:** `Ctrl+Shift+C` copies the bibliography and `Ctrl+Shift+A` copies the citation, as in Zotero.
 - **Views and dragging:** a reload no longer shows the previous view's items, and Shift-dragging items out of Zinc on Windows no longer crashes.
 - **Buttons that did nothing:** the attachment buttons and the sync conflict choice now do what they say.
-- **Plugins:** plugins can save to the library, and their questions and menus appear without freezing Zinc.
+- **Plugins:** plugins can save to the library, run off the UI thread with time limits so slow calls cannot freeze Zinc, and render list views, tables, canvases, and menu updates in their dialogs.
+- **Keyboard and screen-reader access:** shared buttons, switches, dialogs, and menus are keyboard-focusable with visible focus rings, dialogs trap focus with `Tab`/`Enter`/`Escape`, `Menu` / `Shift+F10` opens item and sidebar menus, child rows can be selected with the keyboard, and controls expose accessibility roles and labels.
+- **Corner style everywhere:** changing Corner style (**Rounded**, **Subtle**, or **Sharp**) applies consistently across panels, sidebars, toolbars, dialogs, cards, and overlays.
 - **Search:** text in Chinese, Japanese and Korean is found correctly.
 
 ### Changed

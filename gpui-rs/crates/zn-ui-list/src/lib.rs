@@ -14,8 +14,10 @@ pub use crate::new_tab::NewTabView;
 pub use crate::scrollbar::ScrollbarGeometry;
 mod toolbar;
 
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::mem::discriminant;
+use std::rc::Rc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
@@ -23,17 +25,18 @@ use gpui::{
     App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
     HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
     ListState, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollStrategy, StatefulInteractiveElement, Styled, StyledText, Subscription,
-    UniformListScrollHandle, Window, div, px,
+    Role, ScrollStrategy, StatefulInteractiveElement, Styled, StyledText, Subscription,
+    UniformListScrollHandle, Window, div, point, px,
 };
 use zn_ui_state::{
     ActiveAdvancedSearch, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig,
-    CitationCopy, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, TableColumnAction,
-    ToastKind, ViewMode,
+    CitationCopy, GroupBy, LibraryView, MenuAction, PopupMenuItem, QuickSearchMode, SortLevel,
+    TableColumnAction, ToastKind, ViewMode,
 };
 use zn_ui_theme::{
     ElasticScroll, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, auto_bidi,
-    clamp_scroll_step, format_number, glass_panel, hot_call, icon, is_rtl, mix_hsla, with_alpha,
+    clamp_scroll_step, format_number, glass_panel, hot_call, icon, is_context_menu_key, is_rtl,
+    is_tab_key, mix_hsla, with_alpha,
 };
 
 use crate::cards::{CardListRow, render_cards_view};
@@ -438,6 +441,8 @@ pub struct ItemsPaneView {
     pub(crate) inertia: ScrollInertia,
     /// Last view mode that ran inertia, so switching between Cards/Table cancels active coasting.
     last_inertia_view_mode: Option<ViewMode>,
+    /// Selected child row `(parent_key, child_key)` under an expanded item, if any.
+    pub(crate) selected_child: Rc<RefCell<Option<(String, String)>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -471,6 +476,8 @@ impl ItemsPaneView {
                 .with_value(initial_query.clone())
                 .with_transparent_bg()
                 .with_font_size(13.0)
+                .with_search_role()
+                .with_aria_label("Search library")
         });
 
         let state_for_input = state.clone();
@@ -600,7 +607,32 @@ impl ItemsPaneView {
             elastic: ElasticScroll::new(),
             inertia: ScrollInertia::new(),
             last_inertia_view_mode: None,
+            selected_child: Rc::new(RefCell::new(None)),
             _subscriptions: vec![sub_input, sub_state],
+        }
+    }
+
+    /// Key of the currently selected child attachment or note row, if any.
+    pub fn selected_child_key(&self) -> Option<String> {
+        self.selected_child
+            .borrow()
+            .as_ref()
+            .map(|(_, child_key)| child_key.clone())
+    }
+
+    /// Drops any stale child selection when its parent collapsed, changed selection, or lost the child.
+    fn reconcile_selected_child(&self, st: &AppState) {
+        let mut slot = self.selected_child.borrow_mut();
+        let valid = slot.as_ref().is_some_and(|(parent_key, child_key)| {
+            st.primary_selected.as_deref() == Some(parent_key.as_str())
+                && st.expanded_items.contains(parent_key)
+                && st
+                    .item_children
+                    .get(parent_key)
+                    .is_some_and(|kids| kids.iter().any(|c| c.key == *child_key))
+        });
+        if !valid {
+            *slot = None;
         }
     }
 
@@ -803,11 +835,27 @@ impl ItemsPaneView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reverse) = is_tab_key(&ev.keystroke) {
+            cx.stop_propagation();
+            if reverse {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            return;
+        }
         let app: &App = cx;
         if self.search_input.read(app).focus_handle(app).is_focused(window) {
             return;
         }
         if self.state.read(cx).open_dialog.is_some() {
+            return;
+        }
+        self.reconcile_selected_child(self.state.read(cx));
+
+        if is_context_menu_key(&ev.keystroke) {
+            cx.stop_propagation();
+            self.open_context_menu_for_selection(window, cx);
             return;
         }
 
@@ -929,14 +977,15 @@ impl ItemsPaneView {
             }
             "left" | "right" if !mods.shift => {
                 cx.stop_propagation();
-                let open = key == "right";
-                self.state
-                    .update(cx, |st, cx| set_primary_item_open(st, open, cx));
+                self.handle_tree_arrow(key == "right", cx);
             }
             // `=` is the same key as `+` without Shift.
             "+" | "=" | "-" => {
                 cx.stop_propagation();
                 let open = key != "-";
+                if !open {
+                    *self.selected_child.borrow_mut() = None;
+                }
                 self.state
                     .update(cx, |st, cx| set_all_items_open(st, open, cx));
             }
@@ -954,7 +1003,7 @@ impl ItemsPaneView {
             }
             "enter" if !mods.shift => {
                 cx.stop_propagation();
-                self.open_selected_primary(cx);
+                self.activate_selected(cx);
             }
             "delete" | "backspace" => {
                 cx.stop_propagation();
@@ -1105,6 +1154,150 @@ impl ItemsPaneView {
         });
     }
 
+    fn open_context_menu_for_selection(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        let pos = point(
+            px((f32::from(vp.width) * 0.45).clamp(120., 520.)),
+            px((f32::from(vp.height) * 0.30).clamp(120., 360.)),
+        );
+        self.state.update(cx, |st, cx| {
+            let item = st
+                .primary_selected
+                .as_deref()
+                .and_then(|pk| st.items.iter().find(|it| it.key == pk))
+                .or_else(|| st.items.get(st.focus_index))
+                .cloned();
+            let Some(item) = item else {
+                return;
+            };
+            if !st.is_selected(&item.key) {
+                if let Some(idx) = st.items.iter().position(|it| it.key == item.key) {
+                    st.select_item(item.key.clone(), idx, false, false, cx);
+                }
+            }
+            let menu = item_context_menu(st, &item);
+            st.open_popup_menu(pos, 236., menu, cx);
+            if let Some(open) = st.open_menu.as_mut() {
+                open.highlight = open
+                    .items
+                    .iter()
+                    .position(|it| matches!(it, PopupMenuItem::Action { disabled: false, .. }));
+            }
+            cx.notify();
+        });
+    }
+
+    /// `Right`: open the primary item, or if already open, move to its first child row.
+    /// `Left`: on a child row, move to its parent item; otherwise close the open parent item.
+    fn handle_tree_arrow(&mut self, right: bool, cx: &mut Context<Self>) {
+        let current_child = self.selected_child.borrow().clone();
+        if !right {
+            if let Some((parent_key, _)) = current_child {
+                *self.selected_child.borrow_mut() = None;
+                let mut scroll_target: Option<(usize, ViewMode)> = None;
+                self.state.update(cx, |st, cx| {
+                    if let Some(idx) = st.items.iter().position(|it| it.key == parent_key) {
+                        let mode = st.view_mode;
+                        st.editing_note_key = None;
+                        st.select_item(parent_key.clone(), idx, false, false, cx);
+                        scroll_target = Some((idx, mode));
+                    }
+                });
+                if let Some((idx, mode)) = scroll_target {
+                    self.scroll_to_item(idx, ScrollStrategy::Center, mode);
+                }
+                cx.notify();
+                return;
+            }
+            self.state
+                .update(cx, |st, cx| set_primary_item_open(st, false, cx));
+            return;
+        }
+
+        if current_child.is_some() {
+            return;
+        }
+
+        let mut moved_child: Option<(String, String, ViewMode)> = None;
+        self.state.update(cx, |st, cx| {
+            let Some(parent_key) = st.primary_selected.clone() else {
+                return;
+            };
+            let Some(parent_idx) = st.items.iter().position(|it| it.key == parent_key) else {
+                return;
+            };
+            let has_children = st
+                .items
+                .get(parent_idx)
+                .is_some_and(|i| i.attachment_count + i.note_count > 0);
+            if !has_children {
+                return;
+            }
+            if !st.expanded_items.contains(&parent_key) {
+                st.toggle_item_children(&parent_key, cx);
+                return;
+            }
+            if let Some(first) = st
+                .item_children
+                .get(&parent_key)
+                .and_then(|kids| kids.first())
+                .cloned()
+            {
+                let mode = st.view_mode;
+                select_child_in_state(
+                    st,
+                    parent_idx,
+                    &parent_key,
+                    &first.key,
+                    &first.item_type,
+                    false,
+                    cx,
+                );
+                moved_child = Some((parent_key, first.key, mode));
+            }
+        });
+        if let Some((parent_key, child_key, mode)) = moved_child {
+            *self.selected_child.borrow_mut() = Some((parent_key.clone(), child_key.clone()));
+            self.scroll_to_child(&parent_key, &child_key, ScrollStrategy::Bottom, mode);
+            cx.notify();
+        }
+    }
+
+    /// `Enter`: on a selected child attachment, open it; on a selected child note, select its
+    /// parent item (`docs/user-guide/library.md`); otherwise open the primary item's attachment/link.
+    fn activate_selected(&mut self, cx: &mut Context<Self>) {
+        let current_child = self.selected_child.borrow().clone();
+        if let Some((parent_key, child_key)) = current_child {
+            let mut select_parent: Option<(usize, ViewMode)> = None;
+            self.state.update(cx, |st, cx| {
+                let child = st
+                    .item_children
+                    .get(&parent_key)
+                    .and_then(|kids| kids.iter().find(|c| c.key == child_key))
+                    .cloned();
+                let Some(child) = child else {
+                    return;
+                };
+                if child.item_type == "attachment" {
+                    let title = crate::groups::child_label(&child);
+                    st.open_attachment_tab(&child.key, &title, &parent_key, cx);
+                } else if let Some(idx) = st.items.iter().position(|it| it.key == parent_key) {
+                    let mode = st.view_mode;
+                    st.editing_note_key = None;
+                    st.select_item(parent_key.clone(), idx, false, false, cx);
+                    select_parent = Some((idx, mode));
+                }
+            });
+            if let Some((idx, mode)) = select_parent {
+                *self.selected_child.borrow_mut() = None;
+                self.scroll_to_item(idx, ScrollStrategy::Center, mode);
+                cx.notify();
+            }
+            return;
+        }
+        self.open_selected_primary(cx);
+    }
+
     fn navigate_relative(
         &mut self,
         delta: isize,
@@ -1112,76 +1305,259 @@ impl ItemsPaneView {
         strategy: ScrollStrategy,
         cx: &mut Context<Self>,
     ) {
-        let mut target: Option<(usize, ViewMode)> = None;
+        if shift {
+            *self.selected_child.borrow_mut() = None;
+            let mut target: Option<(usize, ViewMode)> = None;
+            self.state.update(cx, |st, cx| {
+                let order = visible_item_indices(st);
+                if order.is_empty() {
+                    return;
+                }
+                let current_pos = st
+                    .primary_selected
+                    .as_deref()
+                    .and_then(|pk| {
+                        order
+                            .iter()
+                            .position(|&i| st.items.get(i).is_some_and(|it| it.key == pk))
+                    })
+                    .or_else(|| order.iter().position(|&i| i == st.focus_index));
+
+                let next_pos = match current_pos {
+                    Some(pos) => {
+                        let raw = pos as isize + delta;
+                        raw.clamp(0, (order.len() - 1) as isize) as usize
+                    }
+                    None => {
+                        if delta < 0 {
+                            order.len() - 1
+                        } else {
+                            0
+                        }
+                    }
+                };
+                let item_idx = order[next_pos];
+                if let Some(item) = st.items.get(item_idx) {
+                    let key = item.key.clone();
+                    let mode = st.view_mode;
+                    st.select_item(key, item_idx, true, false, cx);
+                    target = Some((item_idx, mode));
+                }
+            });
+
+            if let Some((idx, mode)) = target {
+                self.scroll_to_item(idx, strategy, mode);
+            }
+            return;
+        }
+
+        let current_child = self.selected_child.borrow().clone();
+        let mut next_selected_child: Option<(String, String)> = None;
+        let mut scroll_item: Option<(usize, ViewMode)> = None;
+        let mut scroll_child: Option<(String, String, ViewMode)> = None;
+
         self.state.update(cx, |st, cx| {
-            let order = visible_item_indices(st);
-            if order.is_empty() {
+            let entries = visible_nav_entries(st);
+            if entries.is_empty() {
                 return;
             }
-            let current_pos = st
-                .primary_selected
-                .as_deref()
-                .and_then(|pk| {
-                    order
-                        .iter()
-                        .position(|&i| st.items.get(i).is_some_and(|it| it.key == pk))
+            let current_pos = if let Some((ref pk, ref ck)) = current_child {
+                entries.iter().position(|e| {
+                    matches!(
+                        e,
+                        ListNavEntry::Child {
+                            parent_key,
+                            child_key,
+                            ..
+                        } if parent_key == pk && child_key == ck
+                    )
                 })
-                .or_else(|| order.iter().position(|&i| i == st.focus_index));
+            } else {
+                st.primary_selected
+                    .as_deref()
+                    .and_then(|pk| {
+                        entries
+                            .iter()
+                            .position(|e| matches!(e, ListNavEntry::Item { key, .. } if key == pk))
+                    })
+                    .or_else(|| {
+                        entries.iter().position(
+                            |e| matches!(e, ListNavEntry::Item { item_index, .. } if *item_index == st.focus_index),
+                        )
+                    })
+            };
 
             let next_pos = match current_pos {
-                Some(pos) => {
-                    let raw = pos as isize + delta;
-                    raw.clamp(0, (order.len() - 1) as isize) as usize
-                }
+                Some(pos) => (pos as isize + delta).clamp(0, (entries.len() - 1) as isize) as usize,
                 None => {
                     if delta < 0 {
-                        order.len() - 1
+                        entries.len() - 1
                     } else {
                         0
                     }
                 }
             };
-            let item_idx = order[next_pos];
-            if let Some(item) = st.items.get(item_idx) {
-                let key = item.key.clone();
-                let mode = st.view_mode;
-                st.select_item(key, item_idx, shift, false, cx);
-                target = Some((item_idx, mode));
+            let mode = st.view_mode;
+            match &entries[next_pos] {
+                ListNavEntry::Item { item_index, key } => {
+                    st.select_item(key.clone(), *item_index, false, false, cx);
+                    scroll_item = Some((*item_index, mode));
+                }
+                ListNavEntry::Child {
+                    parent_index,
+                    parent_key,
+                    child_key,
+                    child_type,
+                } => {
+                    select_child_in_state(
+                        st,
+                        *parent_index,
+                        parent_key,
+                        child_key,
+                        child_type,
+                        false,
+                        cx,
+                    );
+                    next_selected_child = Some((parent_key.clone(), child_key.clone()));
+                    scroll_child = Some((parent_key.clone(), child_key.clone(), mode));
+                }
             }
         });
 
-        if let Some((idx, mode)) = target {
+        *self.selected_child.borrow_mut() = next_selected_child;
+        if let Some((idx, mode)) = scroll_item {
             self.scroll_to_item(idx, strategy, mode);
+        } else if let Some((pk, ck, mode)) = scroll_child {
+            self.scroll_to_child(&pk, &ck, strategy, mode);
         }
+        cx.notify();
     }
 
     fn navigate_edge(&mut self, to_start: bool, shift: bool, cx: &mut Context<Self>) {
-        let mut target: Option<(usize, ViewMode)> = None;
+        if shift {
+            *self.selected_child.borrow_mut() = None;
+            let mut target: Option<(usize, ViewMode)> = None;
+            self.state.update(cx, |st, cx| {
+                let order = visible_item_indices(st);
+                if order.is_empty() {
+                    return;
+                }
+                let item_idx = if to_start {
+                    order[0]
+                } else {
+                    order[order.len() - 1]
+                };
+                if let Some(item) = st.items.get(item_idx) {
+                    let key = item.key.clone();
+                    let mode = st.view_mode;
+                    st.select_item(key, item_idx, true, false, cx);
+                    target = Some((item_idx, mode));
+                }
+            });
+
+            if let Some((idx, mode)) = target {
+                let strategy = if to_start {
+                    ScrollStrategy::Top
+                } else {
+                    ScrollStrategy::Bottom
+                };
+                self.scroll_to_item(idx, strategy, mode);
+            }
+            return;
+        }
+
+        let strategy = if to_start {
+            ScrollStrategy::Top
+        } else {
+            ScrollStrategy::Bottom
+        };
+        let mut next_selected_child: Option<(String, String)> = None;
+        let mut scroll_item: Option<(usize, ViewMode)> = None;
+        let mut scroll_child: Option<(String, String, ViewMode)> = None;
+
         self.state.update(cx, |st, cx| {
-            let order = visible_item_indices(st);
-            if order.is_empty() {
+            let entries = visible_nav_entries(st);
+            if entries.is_empty() {
                 return;
             }
-            let item_idx = if to_start {
-                order[0]
+            let entry = if to_start {
+                &entries[0]
             } else {
-                order[order.len() - 1]
+                &entries[entries.len() - 1]
             };
-            if let Some(item) = st.items.get(item_idx) {
-                let key = item.key.clone();
-                let mode = st.view_mode;
-                st.select_item(key, item_idx, shift, false, cx);
-                target = Some((item_idx, mode));
+            let mode = st.view_mode;
+            match entry {
+                ListNavEntry::Item { item_index, key } => {
+                    st.select_item(key.clone(), *item_index, false, false, cx);
+                    scroll_item = Some((*item_index, mode));
+                }
+                ListNavEntry::Child {
+                    parent_index,
+                    parent_key,
+                    child_key,
+                    child_type,
+                } => {
+                    select_child_in_state(
+                        st,
+                        *parent_index,
+                        parent_key,
+                        child_key,
+                        child_type,
+                        false,
+                        cx,
+                    );
+                    next_selected_child = Some((parent_key.clone(), child_key.clone()));
+                    scroll_child = Some((parent_key.clone(), child_key.clone(), mode));
+                }
             }
         });
 
-        if let Some((idx, mode)) = target {
-            let strategy = if to_start {
-                ScrollStrategy::Top
-            } else {
-                ScrollStrategy::Bottom
-            };
+        *self.selected_child.borrow_mut() = next_selected_child;
+        if let Some((idx, mode)) = scroll_item {
             self.scroll_to_item(idx, strategy, mode);
+        } else if let Some((pk, ck, mode)) = scroll_child {
+            self.scroll_to_child(&pk, &ck, strategy, mode);
+        }
+        cx.notify();
+    }
+
+    fn scroll_to_child(
+        &self,
+        parent_key: &str,
+        child_key: &str,
+        strategy: ScrollStrategy,
+        mode: ViewMode,
+    ) {
+        self.inertia.cancel();
+        match mode {
+            ViewMode::Cards => {
+                if let Some(row_idx) = self.card_rows.iter().position(|r| {
+                    matches!(
+                        r,
+                        CardListRow::Child {
+                            parent_key: pk,
+                            child,
+                            ..
+                        } if pk == parent_key && child.key == child_key
+                    )
+                }) {
+                    self.card_list_state.scroll_to_reveal_item(row_idx);
+                }
+            }
+            ViewMode::Table => {
+                if let Some(row_idx) = self.table_rows.iter().position(|r| {
+                    matches!(
+                        r,
+                        TableRow::Child {
+                            parent_key: pk,
+                            child,
+                            ..
+                        } if pk == parent_key && child.key == child_key
+                    )
+                }) {
+                    self.table_scroll_handle.scroll_to_item(row_idx, strategy);
+                }
+            }
         }
     }
 
@@ -1376,6 +1752,7 @@ impl ItemsPaneView {
         #[cfg(not(target_arch = "wasm32"))]
         let render_started = std::time::Instant::now();
         let theme = cx.global::<ThemeTokens>().clone();
+        self.reconcile_selected_child(self.state.read(cx));
         self.sync_pane_width_for_layout(window, theme.scale, cx);
         let (in_fulltext, in_semantic, view_mode, cur_rows_key) = {
             let st = self.state.read(cx);
@@ -1459,6 +1836,9 @@ impl ItemsPaneView {
         }
 
         let mut root = glass_panel(&theme)
+            .id("items-pane-root")
+            .role(Role::Region)
+            .aria_label("Item list")
             .flex()
             .flex_col()
             .size_full()
@@ -1504,13 +1884,21 @@ impl ItemsPaneView {
             root = root.child(banner);
         }
 
+        let list_role = if view_mode == ViewMode::Table {
+            Role::Table
+        } else {
+            Role::List
+        };
         let list_area = div()
+            .id("items-list-container")
+            .role(list_role)
+            .aria_label("Library items")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded_b(px(zn_ui_theme::CARD_INNER_RADIUS))
+            .rounded_b(px(theme.radius_panel_inner()))
             .overflow_hidden()
             .key_context("ItemsPane")
             .track_focus(&self.focus_handle)
@@ -1547,7 +1935,7 @@ impl ItemsPaneView {
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded_b(px(zn_ui_theme::CARD_INNER_RADIUS))
+                        .rounded_b(px(theme.radius_panel_inner()))
                         .drag_over::<ExternalPaths>(move |style, _paths, _window, _cx| {
                             style.bg(drop_bg).border_2().border_color(drop_border)
                         }),
@@ -2075,21 +2463,78 @@ fn set_primary_item_open(st: &mut AppState, open: bool, cx: &mut Context<AppStat
 
 /// `+` and `-`: open every listed item that has attachments or notes, or close every item.
 fn set_all_items_open(st: &mut AppState, open: bool, cx: &mut Context<AppState>) {
-    if !open {
-        st.expanded_items.clear();
-        st.bump_items_revision();
-        cx.notify();
-        return;
+    st.set_all_items_expanded(open, cx);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ListNavEntry {
+    Item {
+        item_index: usize,
+        key: String,
+    },
+    Child {
+        parent_index: usize,
+        parent_key: String,
+        child_key: String,
+        child_type: String,
+    },
+}
+
+/// Flattened visible items and child rows of expanded items, in visual order.
+fn visible_nav_entries(st: &AppState) -> Vec<ListNavEntry> {
+    let order = visible_item_indices(st);
+    let mut out = Vec::with_capacity(order.len());
+    for item_index in order {
+        let Some(item) = st.items.get(item_index) else {
+            continue;
+        };
+        let key = item.key.clone();
+        out.push(ListNavEntry::Item {
+            item_index,
+            key: key.clone(),
+        });
+        if (item.attachment_count + item.note_count) > 0 && st.expanded_items.contains(&key) {
+            if let Some(children) = st.item_children.get(&key) {
+                for child in children {
+                    out.push(ListNavEntry::Child {
+                        parent_index: item_index,
+                        parent_key: key.clone(),
+                        child_key: child.key.clone(),
+                        child_type: child.item_type.clone(),
+                    });
+                }
+            }
+        }
     }
-    let closed: Vec<String> = st
-        .items
-        .iter()
-        .filter(|i| i.attachment_count + i.note_count > 0 && !st.expanded_items.contains(&i.key))
-        .map(|i| i.key.clone())
-        .collect();
-    for key in &closed {
-        st.toggle_item_children(key, cx);
+    out
+}
+
+/// Shared helper for selecting a child attachment or note row (mouse click or keyboard).
+pub(crate) fn select_child_in_state(
+    st: &mut AppState,
+    parent_index: usize,
+    parent_key: &str,
+    child_key: &str,
+    child_type: &str,
+    open_right_for_note: bool,
+    cx: &mut Context<AppState>,
+) {
+    st.select_item(parent_key.to_owned(), parent_index, false, false, cx);
+    if child_type == "note" {
+        if open_right_for_note {
+            st.right_open = true;
+        }
+        st.collapsed_itempane_sections.remove("notes");
+        st.editing_note_key = Some(child_key.to_owned());
+        st.pending_section_jump = Some((parent_key.to_owned(), "notes".into()));
+    } else {
+        st.editing_note_key = None;
+        if st.right_open {
+            st.collapsed_itempane_sections.remove("attachments");
+            st.pending_section_jump = Some((parent_key.to_owned(), "attachments".into()));
+        }
     }
+    cx.notify();
 }
 
 fn visible_item_indices(st: &AppState) -> Vec<usize> {
@@ -2108,10 +2553,13 @@ fn visible_item_indices(st: &AppState) -> Vec<usize> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tree_key_tests {
-    use gpui::{AppContext as _, TestAppContext};
-    use zn_ui_state::AppState;
+    use gpui::{
+        AppContext as _, Focusable as _, IntoElement, KeyDownEvent, Keystroke, TestAppContext,
+        point, px, size,
+    };
+    use zn_ui_state::{AppState, GroupBy, ViewMode};
 
-    use super::{set_all_items_open, set_primary_item_open};
+    use super::{ItemsPaneView, set_all_items_open, set_primary_item_open};
 
     #[gpui::test]
     fn arrow_and_plus_minus_keys_open_and_close_items_with_children(cx: &mut TestAppContext) {
@@ -2145,6 +2593,103 @@ mod tree_key_tests {
             set_all_items_open(st, false, cx);
             assert!(st.expanded_items.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn keyboard_navigates_and_selects_child_rows_and_opens_item_menu(cx: &mut TestAppContext) {
+        let mut app = AppState::open(None, true).expect("demo state");
+        app.reload_items_sync();
+        app.group_by = GroupBy::None;
+        app.view_mode = ViewMode::Cards;
+        let parent_idx = app
+            .items
+            .iter()
+            .position(|i| i.attachment_count + i.note_count > 0)
+            .expect("demo item with children");
+        let parent_key = app.items[parent_idx].key.clone();
+        cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app));
+        state.update(cx, |st, cx| {
+            st.select_item(parent_key.clone(), parent_idx, false, false, cx);
+        });
+
+        let list_state = state.clone();
+        let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(list_state, cx));
+
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            let v = list.clone();
+            vcx.draw(point(px(0.), px(0.)), size(px(900.), px(600.)), move |_, _| {
+                v.into_element()
+            });
+        };
+        let press_down = |vcx: &mut gpui::VisualTestContext, key: &'static str| {
+            let ks = Keystroke::parse(key).unwrap();
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: ks,
+                is_held: false,
+                prefer_character_input: false,
+            });
+            vcx.run_until_parked();
+        };
+
+        draw(vcx);
+        vcx.update(|window, cx| {
+            let fh = list.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        draw(vcx);
+
+        // First Right opens the parent; second Right moves selection to its first child.
+        press_down(vcx, "right");
+        assert!(vcx.read(|cx| state.read(cx).expanded_items.contains(&parent_key)));
+        assert_eq!(vcx.read(|cx| list.read(cx).selected_child_key()), None);
+
+        let first_child_key = vcx.read(|cx| {
+            state
+                .read(cx)
+                .item_children
+                .get(&parent_key)
+                .and_then(|kids| kids.first())
+                .map(|c| c.key.clone())
+                .expect("parent has child")
+        });
+
+        press_down(vcx, "right");
+        assert_eq!(
+            vcx.read(|cx| list.read(cx).selected_child_key()),
+            Some(first_child_key.clone())
+        );
+
+        // Left on a child row returns to the parent without closing it; a second Left closes it.
+        press_down(vcx, "left");
+        assert_eq!(vcx.read(|cx| list.read(cx).selected_child_key()), None);
+        assert!(vcx.read(|cx| state.read(cx).expanded_items.contains(&parent_key)));
+
+        // Down from an open parent steps into its first child row.
+        press_down(vcx, "down");
+        assert_eq!(
+            vcx.read(|cx| list.read(cx).selected_child_key()),
+            Some(first_child_key)
+        );
+
+        // Closing all items with `-` while a child is selected keeps the parent selected.
+        press_down(vcx, "-");
+        assert_eq!(vcx.read(|cx| list.read(cx).selected_child_key()), None);
+        assert_eq!(
+            vcx.read(|cx| state.read(cx).primary_selected.clone()),
+            Some(parent_key)
+        );
+        assert!(vcx.read(|cx| state.read(cx).expanded_items.is_empty()));
+
+        // Shift+F10 opens the item context menu with the first entry highlighted.
+        press_down(vcx, "shift-f10");
+        assert!(vcx.read(|cx| {
+            state
+                .read(cx)
+                .open_menu
+                .as_ref()
+                .is_some_and(|m| !m.items.is_empty() && m.highlight.is_some())
+        }));
     }
 }
 

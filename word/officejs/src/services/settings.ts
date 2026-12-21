@@ -28,6 +28,7 @@ export interface SettingsStore {
 	patchInternal(patch: Record<string, unknown>): Promise<Record<string, unknown>>;
 	getString(key: string): string | null;
 	apiBase(): string;
+	apiToken(): string | null;
 }
 
 function getOffice(): any {
@@ -136,9 +137,10 @@ function applyPatch(cur: Record<string, unknown>, patch: Record<string, unknown>
 	return next;
 }
 
-export function createSettingsStore(opts: { storage?: StorageBackend; defaultApiBase?: string } = {}): SettingsStore {
+export function createSettingsStore(opts: { storage?: StorageBackend; defaultApiBase?: string; defaultApiToken?: string } = {}): SettingsStore {
 	const backend = opts.storage ?? createDefaultStorageBackend();
 	const fallbackBase = (opts.defaultApiBase ?? DEFAULT_API_BASE).replace(/\/+$/, "");
+	const fallbackToken = opts.defaultApiToken?.trim() || null;
 
 	function load(): Record<string, unknown> {
 		return backend.read();
@@ -173,5 +175,10 @@ export function createSettingsStore(opts: { storage?: StorageBackend; defaultApi
 		return (configured ?? fallbackBase).replace(/\/+$/, "");
 	}
 
-	return { load, patchFromPage, patchInternal, getString, apiBase };
+	function apiToken(): string | null {
+		const configured = getString("apiToken")?.trim();
+		return configured || fallbackToken;
+	}
+
+	return { load, patchFromPage, patchInternal, getString, apiBase, apiToken };
 }

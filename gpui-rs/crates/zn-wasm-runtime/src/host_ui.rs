@@ -2128,13 +2128,14 @@ impl PluginUiHost {
         if !waiting {
             return kind.dismissed();
         }
-        let (mut st, _timed_out) = self
-            .shared
-            .answered
-            .wait_timeout_while(st, timeout, |s| {
-                s.pending.get(&request).is_some_and(|p| p.answer.is_none())
-            })
-            .unwrap_or_else(|e| e.into_inner());
+        let (mut st, _timed_out) = crate::sandbox::while_waiting_for_user(|| {
+            self.shared
+                .answered
+                .wait_timeout_while(st, timeout, |s| {
+                    s.pending.get(&request).is_some_and(|p| p.answer.is_none())
+                })
+                .unwrap_or_else(|e| e.into_inner())
+        });
         let answer = st.pending.remove(&request).and_then(|p| p.answer);
         match answer {
             Some(a) => a,

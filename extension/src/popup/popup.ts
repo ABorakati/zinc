@@ -62,6 +62,7 @@ export interface ExtensionSettings {
   autoAttachPdf: boolean;
   showPageToast: boolean;
   autoDownloadTranslators: boolean;
+  apiToken?: string;
 }
 
 export type GetStateResponse =

@@ -62,10 +62,35 @@ fn queue_job(key: String, job: impl FnOnce() + Send + 'static) {
 
 /// Wall-clock budget of one event callback (one `on-*` delivery).
 pub const EVENT_CALL_DEADLINE_MS: u64 = 5_000;
+/// Wall-clock budget of one declarative UI call (`ui-events.mount`, `update-context`, `on-event`, `resync`).
+pub const UI_CALL_DEADLINE_MS: u64 = 5_000;
 /// Wall-clock budget of one lifecycle hook.
 pub const LIFECYCLE_CALL_DEADLINE_MS: u64 = 10_000;
 /// Wall-clock budget of `shutdown` when the app quits (`lifecycle.wit`).
 pub const APP_SHUTDOWN_DEADLINE_MS: u64 = 5_000;
+
+/// Single persistent worker thread for non-blocking host plugin lifecycle/render/pump work.
+static PLUGIN_WORKER: LazyLock<std::sync::mpsc::Sender<Job>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    if let Err(err) = std::thread::Builder::new()
+        .name("zn-plugin-worker".to_owned())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        })
+    {
+        log::warn!("could not start the plugin worker thread: {err}");
+    }
+    tx
+});
+
+/// Queues a job onto the persistent `"zn-plugin-worker"` thread without blocking the caller.
+pub fn queue_worker_job(job: impl FnOnce() + Send + 'static) {
+    if let Err(err) = PLUGIN_WORKER.send(Box::new(job)) {
+        log::warn!("could not enqueue job on plugin worker thread: {err}");
+    }
+}
 
 /// The install reason when `new` replaces `previous`: an install, an upgrade or a downgrade.
 pub fn install_reason(previous: Option<&str>, new: &str) -> LifecycleReason {
@@ -522,18 +547,20 @@ impl PluginHostRuntime {
             st.reader_subscriptions.remove(plugin);
             st.ui_host.clear_plugin(plugin);
             st.extend_registry.clear_plugin(plugin);
+            if let Some(ctx) = st.host_context.as_ref() {
+                ctx.clear_plugin_state(plugin);
+            }
         }
     }
 
-    /// Runs `job` on the runtime off the caller's thread, after the jobs already queued for this runtime, so
-    /// plugins get the app's events in order and the caller never waits for the runtime's lock. Failures are
-    /// returned by the next [`Self::drain_queued_plugin_events`].
+    /// Runs `job` on the persistent plugin worker thread, so the caller never waits for the
+    /// runtime's lock. Failures are returned by the next [`Self::drain_queued_plugin_events`].
     pub fn queue_dispatch(
         host: &Arc<Mutex<Self>>,
         job: impl FnOnce(&mut Self) -> Vec<PluginEventReport> + Send + 'static,
     ) {
         let shared = Arc::clone(host);
-        queue_job(format!("{:p}", Arc::as_ptr(host)), move || {
+        queue_worker_job(move || {
             if let Ok(mut runtime) = shared.lock() {
                 let reports = job(&mut runtime);
                 runtime
@@ -541,6 +568,605 @@ impl PluginHostRuntime {
                     .extend(reports.into_iter().filter(|r| r.failure().is_some()));
             }
         });
+    }
+
+    /// Dispatches one event on the plugin worker thread without holding the runtime lock during
+    /// guest execution, so interactive `ui.confirm` / `ui.prompt` calls inside event handlers
+    /// can wait for the user without blocking the UI or other plugins.
+    pub fn queue_plugin_event(host: &Arc<Mutex<Self>>, event: PluginEvent) {
+        let shared = Arc::clone(host);
+        queue_worker_job(move || {
+            let reports = Self::dispatch_event_off_lock(&shared, event);
+            if reports.iter().any(|r| r.failure().is_some()) {
+                if let Ok(mut runtime) = shared.lock() {
+                    runtime
+                        .deferred_reports
+                        .extend(reports.into_iter().filter(|r| r.failure().is_some()));
+                }
+            }
+        });
+    }
+
+    /// Fires due timers and queued plugin events without holding `host`'s mutex while guest
+    /// bytecode runs. Each plugin delivery runs under [`EVENT_CALL_DEADLINE_MS`] and inside
+    /// [`PluginUiHost::interactive`], so timers and events may show `ui.confirm` / `ui.prompt`
+    /// without blocking the UI thread or other plugins.
+    pub fn pump_events_off_lock(
+        host: &Arc<Mutex<Self>>,
+        now_ms: u64,
+    ) -> (Vec<PluginEventReport>, Option<u64>) {
+        let (mut reports, deliveries) = {
+            let Ok(mut runtime) = host.lock() else {
+                return (Vec::new(), None);
+            };
+            let reports = std::mem::take(&mut runtime.deferred_reports);
+            let mut deliveries = std::mem::take(&mut runtime.deferred);
+            deliveries.extend(
+                runtime
+                    .with_event_bus(|bus| bus.tick(now_ms))
+                    .unwrap_or_default(),
+            );
+            let queued = runtime
+                .with_event_bus(|bus| bus.take_queued())
+                .unwrap_or_default();
+            for event in queued {
+                deliveries.extend(
+                    runtime
+                        .with_event_bus(|bus| bus.deliveries(&event))
+                        .unwrap_or_default(),
+                );
+            }
+            (reports, deliveries)
+        };
+        reports.extend(Self::run_deliveries_off_lock(host, deliveries));
+        let next_due = host
+            .lock()
+            .ok()
+            .and_then(|runtime| runtime.next_plugin_timer_due_ms());
+        (reports, next_due)
+    }
+
+    /// Dispatches one event without holding `host`'s mutex while guest callbacks run.
+    pub fn dispatch_event_off_lock(
+        host: &Arc<Mutex<Self>>,
+        event: PluginEvent,
+    ) -> Vec<PluginEventReport> {
+        let deliveries = {
+            let Ok(runtime) = host.lock() else {
+                return Vec::new();
+            };
+            runtime
+                .with_event_bus(|bus| bus.deliveries(&event))
+                .unwrap_or_default()
+        };
+        Self::run_deliveries_off_lock(host, deliveries)
+    }
+
+    fn run_deliveries_off_lock(
+        host: &Arc<Mutex<Self>>,
+        deliveries: Vec<Delivery>,
+    ) -> Vec<PluginEventReport> {
+        let mut reports = Vec::with_capacity(deliveries.len());
+        for delivery in deliveries {
+            let prepared = {
+                let Ok(mut runtime) = host.lock() else {
+                    break;
+                };
+                if let Some(reason) = runtime
+                    .with_event_bus(|bus| bus.failure(&delivery.plugin).map(str::to_owned))
+                    .flatten()
+                {
+                    Err(PluginEventReport::skipped(
+                        &delivery,
+                        format!("the plugin was turned off: {reason}"),
+                    ))
+                } else {
+                    let engine = runtime
+                        .sandbox
+                        .get()
+                        .and_then(|s| s.as_ref().ok())
+                        .map(|s| s.engine().clone());
+                    let ui_host = runtime.plugin_ui_host();
+                    let component = runtime
+                        .plugins
+                        .get(&delivery.plugin)
+                        .and_then(|r| r.component.clone());
+                    match (engine, component) {
+                        (None, _) => Err(PluginEventReport::skipped(
+                            &delivery,
+                            "the plugin sandbox is not running",
+                        )),
+                        (_, None) => {
+                            let msg = if runtime.plugins.contains_key(&delivery.plugin) {
+                                "the plugin is not running"
+                            } else {
+                                "the plugin is not installed"
+                            };
+                            Err(PluginEventReport::skipped(&delivery, msg))
+                        }
+                        (Some(engine), Some(component)) => {
+                            // If this plugin is currently blocked on another interactive call,
+                            // defer non-lifecycle deliveries instead of stalling the pump.
+                            if idle(&component).is_none() {
+                                if delivery.iface != "lifecycle"
+                                    && runtime.deferred.len() < MAX_DEFERRED_DELIVERIES
+                                {
+                                    runtime.deferred.push(delivery.clone());
+                                }
+                                Err(PluginEventReport::skipped(
+                                    &delivery,
+                                    "the plugin is waiting for the user",
+                                ))
+                            } else {
+                                Ok((engine, component, ui_host))
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (engine, component, ui_host) = match prepared {
+                Ok(v) => v,
+                Err(report) => {
+                    reports.push(report);
+                    continue;
+                }
+            };
+
+            let result = {
+                let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
+                if !handle.has_export(&delivery.iface, &delivery.func) {
+                    if let Some(timer) = delivery.timer {
+                        if let Ok(runtime) = host.lock() {
+                            runtime.with_event_bus(|bus| {
+                                bus.set_timer_busy(&delivery.plugin, timer, false);
+                            });
+                        }
+                    }
+                    reports.push(PluginEventReport::skipped(
+                        &delivery,
+                        format!("the plugin does not export {}", delivery.callback()),
+                    ));
+                    continue;
+                }
+                ui_host.interactive(&delivery.plugin, || {
+                    handle.call_export_within(
+                        &delivery.iface,
+                        &delivery.func,
+                        &delivery.args,
+                        &engine,
+                        EVENT_CALL_DEADLINE_MS,
+                    )
+                })
+            };
+
+            let report = match result {
+                WireResult::Ok(_) => PluginEventReport::new(&delivery, EventOutcome::Delivered),
+                WireResult::Err(WireError::NoSuchExport { iface, func }) => {
+                    PluginEventReport::skipped(&delivery, format!("no export {iface}.{func}"))
+                }
+                WireResult::Err(WireError::NotLoaded { .. } | WireError::Disabled { .. }) => {
+                    PluginEventReport::skipped(&delivery, "the plugin is not running")
+                }
+                WireResult::Err(WireError::Wit { payload }) => {
+                    PluginEventReport::skipped(&delivery, format!("the call returned {payload}"))
+                }
+                WireResult::Err(WireError::Trap { message, .. }) => {
+                    if let Ok(mut runtime) = host.lock() {
+                        runtime.fail_queued_call(
+                            &delivery.plugin,
+                            &component,
+                            &delivery.callback(),
+                            &message,
+                        );
+                    }
+                    PluginEventReport::new(&delivery, EventOutcome::Failed(message))
+                }
+                WireResult::Err(WireError::Timeout { ms, phase }) => {
+                    let message = format!(
+                        "It did not finish {} within {ms} ms ({phase}).",
+                        delivery.callback()
+                    );
+                    if let Ok(mut runtime) = host.lock() {
+                        runtime.fail_queued_call(
+                            &delivery.plugin,
+                            &component,
+                            &delivery.callback(),
+                            &message,
+                        );
+                    }
+                    PluginEventReport::new(&delivery, EventOutcome::Failed(message))
+                }
+                WireResult::Err(WireError::Reentrant { message, .. }) => {
+                    if let Ok(mut runtime) = host.lock() {
+                        runtime.fail_queued_call(
+                            &delivery.plugin,
+                            &component,
+                            &delivery.callback(),
+                            &message,
+                        );
+                    }
+                    PluginEventReport::new(&delivery, EventOutcome::Failed(message))
+                }
+                WireResult::Err(WireError::Internal { message }) => {
+                    log::warn!(
+                        "plugin '{}': could not call {}: {message}",
+                        delivery.plugin,
+                        delivery.callback()
+                    );
+                    PluginEventReport::skipped(
+                        &delivery,
+                        format!("the call was not made: {message}"),
+                    )
+                }
+                WireResult::Err(WireError::HostRestarting) => {
+                    PluginEventReport::skipped(&delivery, "the plugin host is restarting")
+                }
+            };
+
+            if let Ok(mut runtime) = host.lock() {
+                if let Some(timer) = delivery.timer {
+                    runtime.with_event_bus(|bus| {
+                        bus.set_timer_busy(&delivery.plugin, timer, false);
+                    });
+                }
+                runtime.sync_shared_runtime_contributions();
+            }
+            reports.push(report);
+        }
+        reports
+    }
+
+    /// Renders a plugin's declarative UI tree without holding `host`'s mutex while component
+    /// bytecode executes, applying [`UI_CALL_DEADLINE_MS`].
+    pub fn render_ui_tree_off_lock(
+        host: &Arc<Mutex<Self>>,
+        plugin_id: &str,
+        surface: &str,
+        context: Option<Value>,
+    ) -> Result<PluginUiTree, String> {
+        let surface_key = if surface.trim().is_empty() {
+            "preferences-pane"
+        } else {
+            surface.trim()
+        };
+
+        let component_prep = {
+            let mut runtime = host
+                .lock()
+                .map_err(|_| "plugin host lock poisoned".to_owned())?;
+            let engine = runtime
+                .sandbox
+                .get()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.engine().clone());
+            let component = runtime
+                .plugins
+                .get(plugin_id)
+                .and_then(|r| r.component.clone());
+            if let Some(component) = component {
+                if idle(&component).is_none() {
+                    if let Some(cached) = runtime
+                        .plugins
+                        .get(plugin_id)
+                        .and_then(|r| r.ui_trees.get(surface_key).cloned())
+                    {
+                        return Ok(cached);
+                    }
+                }
+                let existing = runtime
+                    .plugins
+                    .get(plugin_id)
+                    .ok_or_else(|| format!("unknown plugin id: {plugin_id}"))?
+                    .ui_instances
+                    .get(surface_key)
+                    .copied();
+                let (instance_id, is_mount) = if let Some(existing) = existing {
+                    (existing, false)
+                } else {
+                    let id = runtime.next_ui_instance_id;
+                    runtime.next_ui_instance_id = runtime.next_ui_instance_id.saturating_add(1);
+                    if let Some(rec) = runtime.plugins.get_mut(plugin_id) {
+                        rec.ui_instances.insert(surface_key.to_owned(), id);
+                    }
+                    (id, true)
+                };
+                Some((component, engine, instance_id, is_mount))
+            } else {
+                None
+            }
+        };
+
+        if let Some((component, engine, instance_id, is_mount)) = component_prep {
+            let fn_name = if is_mount { "mount" } else { "update-context" };
+            let params_str = context
+                .as_ref()
+                .map(Value::to_string)
+                .unwrap_or_else(|| "{}".to_owned());
+            let ctx_val = json!({
+                "view": surface_key,
+                "surface": surface_key,
+                "params": params_str,
+                "theme": "light",
+                "width": Value::Null,
+                "height": Value::Null,
+                "locale": "en-US",
+            });
+            let args = [json!({ "$big": instance_id.to_string() }), ctx_val];
+            let call_res = {
+                let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
+                if handle.has_export("ui-events", "mount") {
+                    Some(match &engine {
+                        Some(eng) => handle.call_export_within(
+                            "ui-events",
+                            fn_name,
+                            &args,
+                            eng,
+                            UI_CALL_DEADLINE_MS,
+                        ),
+                        None => handle.call_export("ui-events", fn_name, &args),
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = call_res {
+                if let Some(failure) = component_call_failure(&format!("ui-events.{fn_name}"), &res) {
+                    if let Ok(mut runtime) = host.lock() {
+                        runtime.fail_queued_call(
+                            plugin_id,
+                            &component,
+                            &format!("ui-events.{fn_name}"),
+                            &failure,
+                        );
+                    }
+                    return Err(failure);
+                }
+                if let Ok(mut runtime) = host.lock() {
+                    if let Some(rec) = runtime.plugins.get_mut(plugin_id) {
+                        if let Some(tree) = apply_component_render_result(
+                            rec,
+                            surface_key,
+                            instance_id,
+                            res,
+                            engine.as_ref(),
+                        ) {
+                            return Ok(tree);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut runtime = host
+            .lock()
+            .map_err(|_| "plugin host lock poisoned".to_owned())?;
+        runtime.render_ui_tree(plugin_id, surface_key, context)
+    }
+
+    /// Invokes a declarative UI section/view action without holding `host`'s mutex while the
+    /// component runs, with [`UI_CALL_DEADLINE_MS`] and [`PluginUiHost::interactive`] enabled so
+    /// section buttons can open `ui.confirm` / `ui.prompt` / `ui.alert` / `ui.popup-menu`.
+    pub fn invoke_ui_action_off_lock(
+        host: &Arc<Mutex<Self>>,
+        action: PluginUiAction,
+    ) -> Result<PluginUiTree, String> {
+        let plugin_id = action.plugin_id.clone();
+        let surface = action
+            .payload
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or("preferences-pane")
+            .to_owned();
+
+        let component_prep = {
+            let runtime = host
+                .lock()
+                .map_err(|_| "plugin host lock poisoned".to_owned())?;
+            let engine = runtime
+                .sandbox
+                .get()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.engine().clone());
+            let ui_host = runtime.plugin_ui_host();
+            let rec = runtime
+                .plugins
+                .get(&plugin_id)
+                .ok_or_else(|| format!("unknown plugin id: {plugin_id}"))?;
+            if let Some(component) = rec.component.clone() {
+                if idle(&component).is_none() {
+                    return Err("this plugin is still waiting for your answer".to_owned());
+                }
+                if let Some(&instance_id) = rec.ui_instances.get(&surface) {
+                    let rev = rec.wit_ui_trees.get(&surface).map_or(0, |t| t.rev);
+                    Some((component, engine, ui_host, instance_id, rev))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((component, engine, ui_host, instance_id, rev)) = component_prep {
+            let event_val = json!({
+                "handler": action.control_id,
+                "nodeKey": action.control_id,
+                "kind": "press",
+                "modifiers": {},
+                "payload": { "tag": "none" },
+                "rev": { "$big": rev.to_string() },
+            });
+            let args = [json!({ "$big": instance_id.to_string() }), event_val];
+            let call_res = {
+                let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
+                if handle.has_export("ui-events", "on-event") {
+                    Some(ui_host.interactive(&plugin_id, || match &engine {
+                        Some(eng) => handle.call_export_within(
+                            "ui-events",
+                            "on-event",
+                            &args,
+                            eng,
+                            UI_CALL_DEADLINE_MS,
+                        ),
+                        None => handle.call_export("ui-events", "on-event", &args),
+                    }))
+                } else {
+                    None
+                }
+            };
+            if let Some(res) = call_res {
+                if let Some(failure) = component_call_failure("ui-events.on-event", &res) {
+                    if let Ok(mut runtime) = host.lock() {
+                        runtime.fail_queued_call(
+                            &plugin_id,
+                            &component,
+                            "ui-events.on-event",
+                            &failure,
+                        );
+                    }
+                    return Err(failure);
+                }
+                if let Ok(mut runtime) = host.lock() {
+                    runtime.sync_shared_runtime_contributions();
+                    if let Some(rec) = runtime.plugins.get_mut(&plugin_id) {
+                        if let Some(tree) = apply_component_render_result(
+                            rec,
+                            &surface,
+                            instance_id,
+                            res,
+                            engine.as_ref(),
+                        ) {
+                            return Ok(tree);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut runtime = host
+            .lock()
+            .map_err(|_| "plugin host lock poisoned".to_owned())?;
+        runtime.invoke_ui_action(action)
+    }
+
+    /// Runs `extend-handlers.on-menu-showing` off the runtime lock for every registered menu on
+    /// `targets` that asked for the `showing` hook, waiting at most `budget_ms` total (120 ms per
+    /// `extend.wit`). Busy plugins are skipped immediately; results update `extend_registry`.
+    pub fn refresh_menu_showing_off_lock(
+        host: &Arc<Mutex<Self>>,
+        targets: &[crate::host_extend::MenuTarget],
+        context_for: impl Fn(&str) -> Value,
+        budget_ms: u64,
+    ) -> usize {
+        let (jobs, extend_registry, engine) = {
+            let Ok(runtime) = host.try_lock() else {
+                return 0;
+            };
+            let extend_registry = runtime.extend_registry();
+            let pairs: Vec<(String, String)> = {
+                let reg = extend_registry.lock();
+                let mut seen = HashSet::new();
+                let mut out = Vec::new();
+                for &target in targets {
+                    for pair in reg.showing_menus(target) {
+                        if seen.insert(pair.clone()) {
+                            out.push(pair);
+                        }
+                    }
+                }
+                out
+            };
+            if pairs.is_empty() {
+                return 0;
+            }
+            let engine = runtime
+                .sandbox
+                .get()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.engine().clone());
+            let mut jobs = Vec::new();
+            for (plugin_id, menu_id) in pairs {
+                let Some(component) = runtime
+                    .plugins
+                    .get(&plugin_id)
+                    .and_then(|r| r.component.clone())
+                else {
+                    continue;
+                };
+                if idle(&component).is_none() {
+                    continue;
+                }
+                let ctx = context_for(&plugin_id);
+                jobs.push((plugin_id, menu_id, component, ctx));
+            }
+            (jobs, extend_registry, engine)
+        };
+
+        if jobs.is_empty() {
+            return 0;
+        }
+
+        let total = jobs.len();
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String, Result<Value, String>)>();
+        for (plugin_id, menu_id, component, ctx) in jobs {
+            let tx = tx.clone();
+            let engine = engine.clone();
+            queue_worker_job(move || {
+                let outcome = {
+                    let Some(mut handle) = idle(&component) else {
+                        let _ = tx.send((
+                            plugin_id,
+                            menu_id,
+                            Err("plugin is busy".to_owned()),
+                        ));
+                        return;
+                    };
+                    if !handle.has_export("extend-handlers", "on-menu-showing") {
+                        return;
+                    }
+                    let args = [json!(menu_id), ctx];
+                    let res = match &engine {
+                        Some(eng) => handle.call_export_within(
+                            "extend-handlers",
+                            "on-menu-showing",
+                            &args,
+                            eng,
+                            budget_ms.max(1),
+                        ),
+                        None => handle.call_export("extend-handlers", "on-menu-showing", &args),
+                    };
+                    match res {
+                        WireResult::Ok(val) => Ok(val),
+                        WireResult::Err(err) => Err(format!("{err:?}")),
+                    }
+                };
+                let _ = tx.send((plugin_id, menu_id, outcome));
+            });
+        }
+        drop(tx);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+        let mut applied = 0usize;
+        for _ in 0..total {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(rem) {
+                Ok((plugin_id, menu_id, result)) => {
+                    let ok = result.is_ok();
+                    extend_registry
+                        .lock()
+                        .apply_showing_result(&plugin_id, &menu_id, result);
+                    if ok {
+                        applied += 1;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        applied
     }
 
     /// Calls `(interface, function, arguments)` exports of one plugin on another thread, after the calls already
@@ -559,7 +1185,8 @@ impl PluginHostRuntime {
         });
     }
 
-    /// The body of [`Self::queue_calls`]: blocks for as long as the user takes to answer.
+    /// The body of [`Self::queue_calls`]: runs with [`UI_CALL_DEADLINE_MS`] (paused while waiting
+    /// for the user to answer `ui.alert`/`confirm`/`prompt`/`popup-menu`).
     fn run_calls(
         host: &Mutex<Self>,
         plugin_id: &str,
@@ -568,9 +1195,14 @@ impl PluginHostRuntime {
     ) {
         let running = host.lock().ok().and_then(|runtime| {
             let component = runtime.plugins.get(plugin_id)?.component.clone()?;
-            Some((component, runtime.plugin_ui_host()))
+            let engine = runtime
+                .sandbox
+                .get()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| s.engine().clone());
+            Some((component, runtime.plugin_ui_host(), engine))
         });
-        let Some((component, ui_host)) = running else {
+        let Some((component, ui_host, engine)) = running else {
             return;
         };
         for (iface, func, args) in calls {
@@ -583,7 +1215,12 @@ impl PluginHostRuntime {
                 if !handle.has_export(iface, func) {
                     continue;
                 }
-                ui_host.interactive(plugin_id, || handle.call_export(iface, func, args))
+                ui_host.interactive(plugin_id, || match &engine {
+                    Some(eng) => {
+                        handle.call_export_within(iface, func, args, eng, UI_CALL_DEADLINE_MS)
+                    }
+                    None => handle.call_export(iface, func, args),
+                })
             };
             match result {
                 WireResult::Ok(value) => {
@@ -592,6 +1229,21 @@ impl PluginHostRuntime {
                     }
                 }
                 WireResult::Err(WireError::Trap { message, .. }) => {
+                    if let Ok(mut runtime) = host.lock() {
+                        let callback = format!("{iface}.{func}");
+                        runtime.fail_queued_call(plugin_id, &component, &callback, &message);
+                    }
+                    return;
+                }
+                WireResult::Err(WireError::Timeout { ms, phase }) => {
+                    let callback = format!("{iface}.{func}");
+                    let message = format!("It did not finish {callback} within {ms} ms ({phase}).");
+                    if let Ok(mut runtime) = host.lock() {
+                        runtime.fail_queued_call(plugin_id, &component, &callback, &message);
+                    }
+                    return;
+                }
+                WireResult::Err(WireError::Reentrant { message, .. }) => {
                     if let Ok(mut runtime) = host.lock() {
                         let callback = format!("{iface}.{func}");
                         runtime.fail_queued_call(plugin_id, &component, &callback, &message);
@@ -717,6 +1369,9 @@ impl PluginHostRuntime {
             st.reader_subscriptions.remove(id);
             st.ui_host.clear_plugin(id);
             st.extend_registry.clear_plugin(id);
+            if let Some(ctx) = st.host_context.as_ref() {
+                ctx.clear_plugin_state(id);
+            }
         }
         Ok(())
     }
@@ -974,5 +1629,34 @@ mod tests {
             let answered = answered.join().expect("thread");
             assert!(matches!(answered, WireResult::Ok(_)), "{answered:?}");
         });
+    }
+
+    #[test]
+    fn pump_events_off_lock_runs_timers_without_holding_host_lock() {
+        let host = Arc::new(Mutex::new(PluginHostRuntime::empty()));
+        {
+            let h = host.lock().unwrap();
+            let bus = h.event_bus();
+            let mut bus = bus.lock().unwrap();
+            bus.register_plugin("timer-demo@zinc.test");
+            bus.set_timer("timer-demo@zinc.test", TimerKind::Timeout, 10, 0)
+                .expect("timer");
+        }
+        let (reports, next_due) = PluginHostRuntime::pump_events_off_lock(&host, 10);
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].callback(), "events.on-timer");
+        assert_eq!(next_due, None);
+    }
+
+    #[test]
+    fn refresh_menu_showing_off_lock_returns_zero_when_no_menus_have_showing_hook() {
+        let host = Arc::new(Mutex::new(PluginHostRuntime::empty()));
+        let count = PluginHostRuntime::refresh_menu_showing_off_lock(
+            &host,
+            &[crate::host_extend::MenuTarget::LibraryItem],
+            |_| json!({}),
+            crate::host_extend::MENU_SHOWING_WAIT_MS,
+        );
+        assert_eq!(count, 0);
     }
 }

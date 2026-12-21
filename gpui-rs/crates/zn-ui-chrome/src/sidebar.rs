@@ -9,8 +9,8 @@ use gpui::ExternalPaths;
 use gpui::{
     App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px, relative,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, px, relative,
 };
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, AppState, Collection,
@@ -22,7 +22,7 @@ use zn_ui_theme::{
     ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput,
     bidi::{auto_bidi, is_rtl},
     collection_folder_color, count_badge, elastic_viewport_with_inertia, hot_call,
-    icon, parse_hex_color, sidebar_glow_layer, with_alpha,
+    icon, is_context_menu_key, is_tab_key, parse_hex_color, sidebar_glow_layer, with_alpha,
 };
 
 use crate::top_bar::topbar_tooltip;
@@ -73,7 +73,7 @@ impl Render for DragCollectionGhost {
             .flex()
             .items_center()
             .gap(px(6.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.primary_line)
             .bg(theme.popover)
@@ -224,6 +224,15 @@ impl SidebarView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(reverse) = is_tab_key(&ev.keystroke) {
+            cx.stop_propagation();
+            if reverse {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            return;
+        }
         if self
             .tag_filter_input
             .read(cx)
@@ -237,6 +246,11 @@ impl SidebarView {
             if st.open_dialog.is_some() || st.open_menu.is_some() {
                 return;
             }
+        }
+        if is_context_menu_key(&ev.keystroke) {
+            cx.stop_propagation();
+            self.open_context_menu_for_selected_row(window, cx);
+            return;
         }
 
         let mods = &ev.keystroke.modifiers;
@@ -386,6 +400,221 @@ impl SidebarView {
             self.show_nav_target(SidebarNavTarget::Collection(target), cx);
         }
         true
+    }
+
+    /// Keyboard context menu (`Shift+F10` / `Menu` key) for the currently selected sidebar row.
+    fn open_context_menu_for_selected_row(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let vp = window.viewport_size();
+        let pos = point(
+            px(160.),
+            px((f32::from(vp.height) * 0.28).clamp(96., 320.)),
+        );
+        self.state.update(cx, |st, cx| {
+            let (width, items) = match st.view.clone() {
+                LibraryView::Trash => (
+                    180.,
+                    vec![PopupMenuItem::Action {
+                        label: "Empty Trash…".into(),
+                        icon: Some("trash-2".into()),
+                        shortcut: None,
+                        checked: false,
+                        danger: true,
+                        disabled: false,
+                        action: MenuAction::ConfirmEmptyTrash,
+                    }],
+                ),
+                LibraryView::SavedSearch(k) => {
+                    let Some(search) = st.saved_searches.iter().find(|s| s.key == k) else {
+                        return;
+                    };
+                    let nm = search.name.clone();
+                    (
+                        190.,
+                        vec![
+                            PopupMenuItem::Action {
+                                label: "Edit Search…".into(),
+                                icon: Some("pencil".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::EditSavedSearch(k.clone()),
+                            },
+                            PopupMenuItem::Action {
+                                label: "Duplicate".into(),
+                                icon: Some("copy".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::DuplicateSavedSearch(k.clone()),
+                            },
+                            PopupMenuItem::Action {
+                                label: "Rename…".into(),
+                                icon: Some("pen-line".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::OpenRenameSavedSearchDialog {
+                                    key: k.clone(),
+                                    current: nm,
+                                },
+                            },
+                            PopupMenuItem::Separator,
+                            PopupMenuItem::Action {
+                                label: "Delete".into(),
+                                icon: Some("trash-2".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: true,
+                                disabled: false,
+                                action: MenuAction::DeleteSavedSearch(k),
+                            },
+                        ],
+                    )
+                }
+                LibraryView::Collection(k) => {
+                    let Some(col) = st.collections.iter().find(|c| c.key == k).cloned() else {
+                        return;
+                    };
+                    let is_pinned = st.collection_styles.is_pinned(&k);
+                    let is_nested = col.parent_key.is_some();
+                    let library_id = st.library_id;
+                    let n = col.name;
+                    let mut menu = vec![
+                        PopupMenuItem::Action {
+                            label: "Open in New Tab".into(),
+                            icon: Some("library".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::NewLibraryTab(Some((
+                                library_id,
+                                LibraryView::Collection(k.clone()),
+                            ))),
+                        },
+                        PopupMenuItem::Separator,
+                        PopupMenuItem::Action {
+                            label: if is_pinned { "Unpin" } else { "Pin to top" }.into(),
+                            icon: Some(if is_pinned { "pin-off" } else { "pin" }.into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::TogglePinCollection(k.clone()),
+                        },
+                        PopupMenuItem::Action {
+                            label: "New subcollection…".into(),
+                            icon: Some("folder-plus".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::OpenNewCollectionDialog(Some(k.clone())),
+                        },
+                        PopupMenuItem::Action {
+                            label: "Rename…".into(),
+                            icon: Some("pencil".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::OpenRenameCollectionDialog {
+                                key: k.clone(),
+                                current: n.clone(),
+                            },
+                        },
+                        PopupMenuItem::Action {
+                            label: "Export collection…".into(),
+                            icon: Some("download".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::ExportCollection {
+                                key: k.clone(),
+                                name: n.clone(),
+                            },
+                        },
+                    ];
+                    if is_nested {
+                        menu.push(PopupMenuItem::Action {
+                            label: "Move to top level".into(),
+                            icon: Some("corner-left-up".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::MoveCollectionToTopLevel(k.clone()),
+                        });
+                    }
+                    menu.push(PopupMenuItem::Separator);
+                    menu.push(PopupMenuItem::Action {
+                        label: "Delete collection…".into(),
+                        icon: Some("trash-2".into()),
+                        shortcut: None,
+                        checked: false,
+                        danger: true,
+                        disabled: false,
+                        action: MenuAction::ConfirmDeleteCollection {
+                            key: k.clone(),
+                            name: n.clone(),
+                        },
+                    });
+                    menu.push(PopupMenuItem::Action {
+                        label: "Delete collection and items…".into(),
+                        icon: Some("trash-2".into()),
+                        shortcut: None,
+                        checked: false,
+                        danger: true,
+                        disabled: false,
+                        action: MenuAction::ConfirmDeleteCollectionAndItems {
+                            key: k.clone(),
+                            name: n,
+                        },
+                    });
+                    #[cfg(not(target_arch = "wasm32"))]
+                    menu.extend(
+                        st.plugin_collection_menu_items(library_id, &LibraryView::Collection(k)),
+                    );
+                    (225., menu)
+                }
+                LibraryView::MyLibrary => (
+                    190.,
+                    vec![
+                        PopupMenuItem::Action {
+                            label: "New Collection…".into(),
+                            icon: Some("folder-plus".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::OpenNewCollectionDialog(None),
+                        },
+                        PopupMenuItem::Action {
+                            label: "New Saved Search…".into(),
+                            icon: Some("search".into()),
+                            shortcut: None,
+                            checked: false,
+                            danger: false,
+                            disabled: false,
+                            action: MenuAction::OpenSavedSearchBuilder,
+                        },
+                    ],
+                ),
+                _ => return,
+            };
+            st.open_popup_menu(pos, width, items, cx);
+            if let Some(open) = st.open_menu.as_mut() {
+                open.highlight = open
+                    .items
+                    .iter()
+                    .position(|it| matches!(it, PopupMenuItem::Action { disabled: false, .. }));
+            }
+            cx.notify();
+        });
     }
 
     /// F2 (rename) and Delete on the selected collection or saved search. Both send the action
@@ -572,6 +801,9 @@ impl SidebarView {
         // No card frame: like the old app the sidebar sits flush on the window background; the
         // gap between panes is the split handle in the library row.
         let mut root = div()
+            .id("sidebar-root")
+            .role(Role::Tree)
+            .aria_label("Libraries and collections")
             .min_w_0()
             .flex()
             .flex_col()
@@ -628,7 +860,7 @@ impl SidebarView {
                         div()
                             .w(px(36.))
                             .h(px(3.))
-                            .rounded(px(2.))
+                            .rounded_full()
                             .bg(if is_dragging_split {
                                 handle_hover
                             } else {
@@ -669,7 +901,7 @@ impl SidebarView {
             .mb(px(6.))
             .px(px(8.))
             .py(px(3.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .bg(theme.primary_tint)
             .border_1()
             .border_color(theme.primary_line)
@@ -696,7 +928,7 @@ impl SidebarView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .px(px(6.))
                     .py(px(2.))
                     .text_size(px(11.5 * theme.scale))
@@ -826,13 +1058,17 @@ impl SidebarView {
 
         let mut row = div()
             .id(id)
+            .role(Role::TreeItem)
+            .aria_label(label)
+            .aria_selected(selected)
+            .when(selected, |d| d.aria_active_descendant())
             .flex()
             .min_h(px(28.))
             .mb(px(1.))
             .w_full()
             .items_center()
             .gap(px(4.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .pl(px(24.))
             .pr(px(8.))
@@ -949,7 +1185,7 @@ impl SidebarView {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
             .tooltip(topbar_tooltip("New saved search"))
@@ -1017,7 +1253,7 @@ impl SidebarView {
                         .w_full()
                         .items_center()
                         .gap(px(6.))
-                        .rounded(px(8.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .pl(px(24.))
                         .pr(px(8.))
@@ -1160,7 +1396,7 @@ impl SidebarView {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
             .tooltip(topbar_tooltip("Sort collections"))
@@ -1202,7 +1438,7 @@ impl SidebarView {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
             .tooltip(topbar_tooltip("Group collections"))
@@ -1254,7 +1490,7 @@ impl SidebarView {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
             .tooltip(topbar_tooltip("New collection"))
@@ -1284,7 +1520,7 @@ impl SidebarView {
         sec = sec.child(
             div()
                 .id("sidebar-collections-root-drop")
-                .rounded(px(8.))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(Hsla::transparent_black())
                 .drag_over::<DragCollectionPayload>(move |style, _payload, _window, _cx| {
@@ -1388,7 +1624,7 @@ impl SidebarView {
             .w_full()
             .items_center()
             .gap(px(6.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .pl(px(6.))
             .pr(px(8.))
             .cursor_pointer()
@@ -1551,6 +1787,13 @@ impl SidebarView {
 
         if has_children {
             chevron_slot = chevron_slot
+                .role(Role::DisclosureTriangle)
+                .aria_label(if expanded {
+                    "Collapse subcollections"
+                } else {
+                    "Expand subcollections"
+                })
+                .aria_expanded(expanded)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let k = key_for_toggle.clone();
@@ -1638,7 +1881,7 @@ impl SidebarView {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .cursor_pointer()
                     .hover(move |s| s.bg(unpin_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1662,13 +1905,18 @@ impl SidebarView {
 
         let row_el = div()
             .id(("col-drop-row", idx))
+            .role(Role::TreeItem)
+            .aria_label(col.name.clone())
+            .aria_selected(selected)
+            .when(has_children, |d| d.aria_expanded(expanded))
+            .when(selected, |d| d.aria_active_descendant())
             .flex()
             .min_h(px(28.))
             .mb(px(1.))
             .w_full()
             .items_center()
             .gap(px(6.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .pl(px(6. + row.depth as f32 * 14.))
             .pr(px(8.))
@@ -1941,7 +2189,7 @@ impl SidebarView {
                     .w_full()
                     .items_center()
                     .gap(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .pl(px(24.))
                     .pr(px(8.))
@@ -2048,7 +2296,7 @@ impl SidebarView {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
             .tooltip(topbar_tooltip("Tag options"))
@@ -2132,7 +2380,7 @@ impl SidebarView {
             .w_full()
             .items_center()
             .gap(px(6.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .bg(theme.background)
             .border_1()
             .border_color(theme.border)
@@ -2476,7 +2724,7 @@ fn section_header(
         .items_center()
         .justify_between()
         .gap(px(4.))
-        .rounded(px(8.))
+        .rounded(px(theme.radius_md))
         .pr(px(4.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
@@ -2994,5 +3242,59 @@ mod tests {
             ),
             Some(SidebarNavTarget::Special(LibraryView::MyLibrary))
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn sidebar_shift_f10_opens_context_menu_for_trash_and_collection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{Keystroke, size};
+
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.update(|cx| {
+            cx.new(|_| {
+                let mut st = AppState::open(None, true).expect("demo state");
+                st.reload_items_sync();
+                st.view = LibraryView::Trash;
+                st
+            })
+        });
+        let (sidebar, vcx) = cx.add_window_view(|_, cx| SidebarView::new(state.clone(), cx));
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            let v = sidebar.clone();
+            vcx.draw(point(px(0.), px(0.)), size(px(260.), px(640.)), move |_, _| {
+                v.into_element()
+            });
+        };
+
+        draw(vcx);
+        vcx.update(|window, cx| {
+            let fh = sidebar.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        draw(vcx);
+
+        vcx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("shift-f10").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        vcx.run_until_parked();
+
+        assert!(vcx.read(|cx| {
+            state.read(cx).open_menu.as_ref().is_some_and(|m| {
+                m.highlight.is_some()
+                    && m.items.iter().any(|it| {
+                        matches!(
+                            it,
+                            PopupMenuItem::Action {
+                                action: MenuAction::ConfirmEmptyTrash,
+                                ..
+                            }
+                        )
+                    })
+            })
+        }));
     }
 }

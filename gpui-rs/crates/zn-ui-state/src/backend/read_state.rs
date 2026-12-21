@@ -271,15 +271,15 @@ impl AppState {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn read_state_snapshot(&self) -> ReadStateFile {
         let mut items = BTreeMap::new();
-        for k in &self.read_meta.unread_keys {
+        for k in &self.persistence_rt.read_meta.unread_keys {
             items.insert(k.clone(), false);
         }
         for k in &self.read_keys {
             items.insert(k.clone(), true);
         }
         ReadStateFile {
-            installed_at: self.read_meta.installed_at.clone(),
-            enabled: self.read_meta.enabled,
+            installed_at: self.persistence_rt.read_meta.installed_at.clone(),
+            enabled: self.persistence_rt.read_meta.enabled,
             items,
         }
     }
@@ -290,10 +290,10 @@ impl AppState {
         for k in keys {
             if read {
                 changed |= self.read_keys.insert(k.clone());
-                changed |= self.read_meta.unread_keys.remove(k);
+                changed |= self.persistence_rt.read_meta.unread_keys.remove(k);
             } else {
                 changed |= self.read_keys.remove(k);
-                changed |= self.read_meta.unread_keys.insert(k.clone());
+                changed |= self.persistence_rt.read_meta.unread_keys.insert(k.clone());
             }
         }
         changed
@@ -301,23 +301,23 @@ impl AppState {
 
     /// Does this item show an unread dot (ignoring the Settings switch)?
     pub fn key_is_unread(&self, key: &str, date_added: &str) -> bool {
-        if !self.read_meta.enabled || self.read_keys.contains(key) {
+        if !self.persistence_rt.read_meta.enabled || self.read_keys.contains(key) {
             return false;
         }
-        if self.read_meta.unread_keys.contains(key) {
+        if self.persistence_rt.read_meta.unread_keys.contains(key) {
             return true;
         }
         // Never marked: only an item added after the read state began counts as new.
         let added = parse_date_ms(date_added);
-        added > 0 && added > self.read_meta.installed_at_ms
+        added > 0 && added > self.persistence_rt.read_meta.installed_at_ms
     }
 
     /// The same as [`key_is_unread`](Self::key_is_unread) for an item shown in the list.
     pub fn is_key_unread_in_list(&self, key: &str) -> bool {
-        if !self.read_meta.enabled || self.read_keys.contains(key) {
+        if !self.persistence_rt.read_meta.enabled || self.read_keys.contains(key) {
             return false;
         }
-        if self.read_meta.unread_keys.contains(key) {
+        if self.persistence_rt.read_meta.unread_keys.contains(key) {
             return true;
         }
         let date = self
@@ -327,7 +327,7 @@ impl AppState {
             .map(|i| i.date_added.as_str())
             .unwrap_or("");
         let added = parse_date_ms(date);
-        added > 0 && added > self.read_meta.installed_at_ms
+        added > 0 && added > self.persistence_rt.read_meta.installed_at_ms
     }
 }
 

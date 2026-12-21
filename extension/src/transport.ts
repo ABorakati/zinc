@@ -37,6 +37,8 @@ export interface TransportDeps {
 	connectNative?: (hostName: string) => PortLike;
 	connectBrowserDb?: () => PortLike;
 	ensureBrowserDb?: () => Promise<void>;
+	/** Called when the transport acquires a Zinc Desktop access token (via native host or pairing). */
+	onApiToken?: (token: string) => void | Promise<void>;
 	desktopHealthTimeoutMs?: number;
 	helloTimeoutMs?: number;
 	portRequestTimeoutMs?: number;
@@ -637,6 +639,7 @@ export class ZincTransport {
 	private readonly connectNativeFn: (hostName: string) => PortLike;
 	private readonly connectBrowserDbFn: () => PortLike;
 	private readonly ensureBrowserDbFn: () => Promise<void>;
+	private readonly onApiTokenFn?: (token: string) => void | Promise<void>;
 	private readonly desktopHealthTimeoutMs: number;
 	private readonly helloTimeoutMs: number;
 	private readonly portRequestTimeoutMs: number;
@@ -644,6 +647,7 @@ export class ZincTransport {
 	private nativeClient: { hostName: string; client: FramedPortClient; version?: string } | null =
 		null;
 	private browserClient: { client: FramedPortClient; version?: string } | null = null;
+	private acquiredDesktopToken: string | null = null;
 	private desktopProbeCache: {
 		port: number;
 		ok: boolean;
@@ -687,6 +691,7 @@ export class ZincTransport {
 			});
 		this.desktopHealthTimeoutMs =
 			deps.desktopHealthTimeoutMs ?? DEFAULT_DESKTOP_HEALTH_TIMEOUT_MS;
+		this.onApiTokenFn = deps.onApiToken;
 		this.helloTimeoutMs = deps.helloTimeoutMs ?? DEFAULT_HELLO_TIMEOUT_MS;
 		this.portRequestTimeoutMs =
 			deps.portRequestTimeoutMs ?? DEFAULT_PORT_REQUEST_TIMEOUT_MS;
@@ -696,6 +701,7 @@ export class ZincTransport {
 
 	dispose(): void {
 		this.desktopProbeCache = null;
+		this.acquiredDesktopToken = null;
 		if (this.nativeClient) {
 			this.nativeClient.client.close();
 			this.nativeClient = null;
@@ -1950,7 +1956,7 @@ export class ZincTransport {
 
 		for (const tier of order) {
 			if (tier === "desktop") {
-				const result = await this.tryDesktop(settings.desktopPort);
+				const result = await this.tryDesktop(settings);
 				if (result.backend) return { backend: result.backend };
 				if (result.error) errors.push(`Desktop: ${result.error}`);
 			} else if (tier === "native") {
@@ -1972,9 +1978,95 @@ export class ZincTransport {
 		};
 	}
 
+	/**
+	 * Pair this browser extension with Zinc Desktop once: first tries reading the per-user token
+	 * from the registered native messaging host (zero-click), then falls back to `POST /api/auth/pair`
+	 * which prompts for confirmation inside Zinc Desktop.
+	 */
+	async pairWithDesktop(
+		settings: ExtensionSettings,
+	): Promise<{ ok: true; token: string; source: "native" | "desktop" } | { ok: false; error: string }> {
+		const fromNative = await this.tryAcquireTokenFromNative(settings.nativeHostName);
+		if (fromNative) {
+			return { ok: true, token: fromNative, source: "native" };
+		}
+		const baseUrl = `http://127.0.0.1:${settings.desktopPort}`;
+		try {
+			const res = await this.fetchFn(`${baseUrl}/api/auth/pair`, {
+				method: "POST",
+				headers: {
+					Accept: "application/json",
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({ client: "Zinc Browser Extension" }),
+			});
+			const data = await parseFetchBody(res);
+			if (
+				res.status >= 200 &&
+				res.status < 300 &&
+				data &&
+				typeof data === "object" &&
+				typeof (data as { token?: unknown }).token === "string"
+			) {
+				const token = ((data as { token: string }).token).trim();
+				if (token.length >= 32) {
+					this.rememberDesktopToken(token);
+					return { ok: true, token, source: "desktop" };
+				}
+			}
+			return {
+				ok: false,
+				error: extractErrorMessage(data, `Pairing failed (HTTP ${res.status})`),
+			};
+		} catch (err) {
+			return {
+				ok: false,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
+	}
+
+	private resolveDesktopToken(settings: ExtensionSettings): string | undefined {
+		const configured = settings.apiToken?.trim();
+		if (configured) return configured;
+		return this.acquiredDesktopToken ?? undefined;
+	}
+
+	private rememberDesktopToken(token: string): void {
+		this.acquiredDesktopToken = token;
+		if (this.onApiTokenFn) {
+			void Promise.resolve(this.onApiTokenFn(token)).catch(() => { });
+		}
+	}
+
+	private async tryAcquireTokenFromNative(nativeHostName: string): Promise<string | null> {
+		try {
+			const native = await this.tryNative(nativeHostName);
+			if (!native.backend?.callMethod) return null;
+			const res = await native.backend.callMethod("apiToken", "POST");
+			if (
+				res.status >= 200 &&
+				res.status < 300 &&
+				res.data &&
+				typeof res.data === "object" &&
+				typeof (res.data as { token?: unknown }).token === "string"
+			) {
+				const token = ((res.data as { token: string }).token).trim();
+				if (token.length >= 32) {
+					this.rememberDesktopToken(token);
+					return token;
+				}
+			}
+			return null;
+		} catch {
+			return null;
+		}
+	}
+
 	private async tryDesktop(
-		port: number,
+		settings: ExtensionSettings,
 	): Promise<{ backend?: ActiveBackend; error?: string }> {
+		const port = settings.desktopPort;
 		const baseUrl = `http://127.0.0.1:${port}`;
 		const now = Date.now();
 		if (
@@ -1986,7 +2078,7 @@ export class ZincTransport {
 			if (!this.desktopProbeCache.ok) {
 				return { error: this.desktopProbeCache.error || "unreachable" };
 			}
-			return { backend: this.makeDesktopBackend(baseUrl, this.desktopProbeCache.version) };
+			return { backend: this.makeDesktopBackend(baseUrl, settings, this.desktopProbeCache.version) };
 		}
 
 		let desktopVersion: string | undefined;
@@ -2059,10 +2151,14 @@ export class ZincTransport {
 			healthPath: winningPath,
 			checkedAt: Date.now(),
 		};
-		return { backend: this.makeDesktopBackend(baseUrl, desktopVersion) };
+		return { backend: this.makeDesktopBackend(baseUrl, settings, desktopVersion) };
 	}
 
-	private makeDesktopBackend(baseUrl: string, desktopVersion?: string): ActiveBackend {
+	private makeDesktopBackend(
+		baseUrl: string,
+		settings: ExtensionSettings,
+		desktopVersion?: string,
+	): ActiveBackend {
 		const invalidateOnNetworkError = async <T>(fn: () => Promise<T>): Promise<T> => {
 			try {
 				return await fn();
@@ -2071,29 +2167,57 @@ export class ZincTransport {
 				throw err;
 			}
 		};
+		const authHeaders = (token?: string): Record<string, string> =>
+			token ? { Authorization: `Bearer ${token}` } : {};
 		return {
 			mode: "desktop",
 			desktopVersion,
 			callApi: (method, path, body) =>
 				invalidateOnNetworkError(async () => {
-					const init: RequestInit = {
-						method,
-						headers: {
-							Accept: "application/json",
-							...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-						},
-						...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+					const send = async (token?: string): Promise<HttpCallResult> => {
+						const init: RequestInit = {
+							method,
+							headers: {
+								Accept: "application/json",
+								...authHeaders(token),
+								...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+							},
+							...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+						};
+						const res = await this.fetchFn(`${baseUrl}${path}`, init);
+						return {
+							status: res.status,
+							data: await parseFetchBody(res),
+						};
 					};
-					const res = await this.fetchFn(`${baseUrl}${path}`, init);
-					return {
-						status: res.status,
-						data: await parseFetchBody(res),
-					};
+					const initialToken = this.resolveDesktopToken(settings);
+					let result = await send(initialToken);
+					if (result.status === 401) {
+						const fresh = await this.tryAcquireTokenFromNative(settings.nativeHostName);
+						if (fresh && fresh !== initialToken) {
+							result = await send(fresh);
+						}
+					}
+					return result;
 				}),
 			callBinary: (path) =>
 				invalidateOnNetworkError(async () => {
-					const res = await this.fetchFn(`${baseUrl}${path}`, { method: "GET" });
-					return { status: res.status, body: new Uint8Array(await res.arrayBuffer()) };
+					const send = async (token?: string) => {
+						const res = await this.fetchFn(`${baseUrl}${path}`, {
+							method: "GET",
+							...(token ? { headers: authHeaders(token) } : {}),
+						});
+						return { status: res.status, body: new Uint8Array(await res.arrayBuffer()) };
+					};
+					const initialToken = this.resolveDesktopToken(settings);
+					let result = await send(initialToken);
+					if (result.status === 401) {
+						const fresh = await this.tryAcquireTokenFromNative(settings.nativeHostName);
+						if (fresh && fresh !== initialToken) {
+							result = await send(fresh);
+						}
+					}
+					return result;
 				}),
 			callMethod: (methodName, httpMethod, body) =>
 				invalidateOnNetworkError(async () => {

@@ -11,14 +11,15 @@
 //!   resolved addresses verified and pinned
 //! - `clipboard.*`, `shell.open-url`, `secrets.*` (sealed by [`crate::plugin_secrets`]), `l10n.*`
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 use zn_base::schema::{field_for, get_schema};
@@ -28,7 +29,8 @@ use zn_base::util::netguard::{
     resolve_public,
 };
 use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, resolve_style_xml, search_styles,
+    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
+    html_to_rtf, resolve_style_xml, search_styles,
 };
 use zn_connector::references::sources::parse_iso_ms;
 use zn_db::db::annotations::upsert_annotations;
@@ -49,12 +51,16 @@ use zn_ops::import::ImportFormat;
 use zn_plugin_sup::{
     Grants, PluginManifest, evaluate_permission_check, is_known_capability, match_net_host,
 };
+use zn_search::searches::eval::{compile_search_now, normalize_conditions, normalize_options};
+use zn_search::searches::store::{get_saved_search, list_saved_searches};
+use zn_search::searches::types::{MatchMode, OPERATORS, SavedSearch, SearchDefinition};
 use zn_search::search::fts::{SearchOpts, index_item, search_items};
 
-use crate::io_bridge::{Hop, export_items, send_pinned};
+use crate::io_bridge::{Hop, StreamedHop, export_items, send_pinned, send_pinned_streamed};
 use crate::plugin_secrets;
 use crate::sandbox::{
     ComponentImportError, MAX_COMPONENT_BYTES_LIST, base64_decode, base64_encode,
+    remaining_call_budget,
 };
 
 /// Ports always refused to plugin HTTP calls (Zinc/Zotero local connector & API listeners).
@@ -74,8 +80,65 @@ pub const EXTENDED_HOST_CAPABILITIES: &[&str] = &[
 const MAX_KEYS: usize = 1000;
 /// Most redirects `net.send` follows (`lifecycle.wit` `redirect-mode::follow`).
 const MAX_REDIRECTS: usize = 20;
+/// Most requests in one `net.send-many` call (`lifecycle.wit`).
+const MAX_SEND_MANY: usize = 16;
+/// Maximum combined bytes for one `clipboard.write` call (`lifecycle.wit`: 16 MiB).
+const MAX_CLIPBOARD_BYTES: usize = 16 << 20;
+/// Maximum `clipboard.write` calls per second per plugin (`lifecycle.wit`: 10/s).
+const MAX_CLIPBOARD_WRITES_PER_SEC: usize = 10;
+/// Maximum chunk size for one `body-reader.read` call (4 MiB).
+const MAX_STREAM_READ_CHUNK: usize = 4 << 20;
+/// Maximum open streamed body readers per plugin.
+const MAX_OPEN_STREAMS_PER_PLUGIN: usize = 16;
 
 type HostResult<T = Value> = Result<T, ComponentImportError>;
+
+/// Clipboard payload exchanged across `zinc:plugin/clipboard` (`lifecycle.wit`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardContent {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub image_png: Option<Vec<u8>>,
+}
+
+/// Host clipboard bridge plugged into [`PluginHostContext`] by the desktop UI or tests.
+pub trait PluginClipboardBackend: Send + Sync {
+    fn read(&self) -> Result<ClipboardContent, String>;
+    fn write(&self, content: &ClipboardContent) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone)]
+struct StoredCookie {
+    name: String,
+    value: String,
+    domain: String,
+    host_only: bool,
+    path: String,
+    secure: bool,
+    expires_at: Option<SystemTime>,
+}
+
+struct StreamBodyEntry {
+    plugin_id: String,
+    reader: Box<dyn Read + Send>,
+    remaining_bytes: u64,
+    cancelled: Arc<AtomicBool>,
+    cancel_key: Option<String>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct StreamRegistry {
+    next_id: AtomicU32,
+    streams: HashMap<u32, StreamBodyEntry>,
+    cancel_flags: HashMap<(String, String), Arc<AtomicBool>>,
+}
+
+impl StreamRegistry {
+    fn alloc_id(&self) -> u32 {
+        self.next_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1)
+    }
+}
 
 /// Returns `true` if `cap` is either a canonical `manifest.schema.json` capability ID
 /// or one of the extended host-bridge capability IDs.
@@ -105,6 +168,20 @@ pub struct PluginHostContext {
     memory_secrets: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     /// Optional override for `shell.open-url` (used in tests or custom host launchers).
     pub shell_open_handler: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
+    /// Optional clipboard bridge for `clipboard.read` / `clipboard.write`.
+    pub clipboard_backend: Option<Arc<dyn PluginClipboardBackend>>,
+    /// Optional confirmation gate called once per session on first `clipboard.read`.
+    pub clipboard_confirm_handler: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    /// Plugins that already had clipboard read confirmed in this session.
+    clipboard_read_confirmed: Arc<Mutex<HashSet<String>>>,
+    /// Recent `clipboard.write` timestamps per plugin for the 10 calls/sec cap.
+    clipboard_writes: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    /// Per-plugin HTTP cookie jars keyed by `(plugin_id, jar_name)`.
+    cookie_jars: Arc<Mutex<BTreeMap<(String, String), Vec<StoredCookie>>>>,
+    /// Active streamed `body-reader` resources and cancellable request flags.
+    streams: Arc<Mutex<StreamRegistry>>,
+    /// Default Quick Copy citation style id when `cite.format` leaves `style` empty.
+    pub default_cite_style: Arc<Mutex<String>>,
 }
 
 impl std::fmt::Debug for PluginHostContext {
@@ -145,6 +222,13 @@ impl PluginHostContext {
             memory_db: Arc::new(Mutex::new(None)),
             memory_secrets: Arc::new(Mutex::new(BTreeMap::new())),
             shell_open_handler: None,
+            clipboard_backend: None,
+            clipboard_confirm_handler: None,
+            clipboard_read_confirmed: Arc::new(Mutex::new(HashSet::new())),
+            clipboard_writes: Arc::new(Mutex::new(HashMap::new())),
+            cookie_jars: Arc::new(Mutex::new(BTreeMap::new())),
+            streams: Arc::new(Mutex::new(StreamRegistry::default())),
+            default_cite_style: Arc::new(Mutex::new("apa".to_owned())),
         }
     }
 
@@ -160,6 +244,64 @@ impl PluginHostContext {
     {
         self.shell_open_handler = Some(Arc::new(handler));
         self
+    }
+
+    /// Attaches a clipboard backend for `clipboard.read` and `clipboard.write`.
+    pub fn with_clipboard_backend(mut self, backend: Arc<dyn PluginClipboardBackend>) -> Self {
+        self.clipboard_backend = Some(backend);
+        self
+    }
+
+    /// Attaches a session-scoped confirmation handler for first `clipboard.read`.
+    pub fn with_clipboard_confirm_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.clipboard_confirm_handler = Some(Arc::new(handler));
+        self
+    }
+
+    /// Drops all transient network streams, cancel flags, cookie jars, and clipboard session state
+    /// belonging to `plugin_id` (called when the plugin stops or fails).
+    pub fn clear_plugin_state(&self, plugin_id: &str) {
+        if let Ok(mut jars) = self.cookie_jars.lock() {
+            jars.retain(|(p, _), _| p != plugin_id);
+        }
+        if let Ok(mut reg) = self.streams.lock() {
+            for entry in reg.streams.values() {
+                if entry.plugin_id == plugin_id {
+                    entry.cancelled.store(true, Ordering::SeqCst);
+                }
+            }
+            reg.streams.retain(|_, entry| entry.plugin_id != plugin_id);
+            for ((p, _), flag) in &reg.cancel_flags {
+                if p == plugin_id {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+            reg.cancel_flags.retain(|(p, _), _| p != plugin_id);
+        }
+        if let Ok(mut confirmed) = self.clipboard_read_confirmed.lock() {
+            confirmed.remove(plugin_id);
+        }
+        if let Ok(mut writes) = self.clipboard_writes.lock() {
+            writes.remove(plugin_id);
+        }
+    }
+
+    /// Drops one `net.body-reader` resource handle when the guest releases it.
+    pub fn drop_stream_resource(&self, plugin_id: &str, rep: u32) {
+        if let Ok(mut reg) = self.streams.lock() {
+            if let Some(entry) = reg.streams.get(&rep) {
+                if entry.plugin_id == plugin_id {
+                    entry.cancelled.store(true, Ordering::SeqCst);
+                    if let Some(key) = entry.cancel_key.clone() {
+                        reg.cancel_flags.remove(&(plugin_id.to_owned(), key));
+                    }
+                    reg.streams.remove(&rep);
+                }
+            }
+        }
     }
 
     /// Sets the active UI locale tag (e.g. `"en-US"`, `"fr"`).
@@ -291,8 +433,8 @@ pub fn dispatch_host_import(
         "cite" => handle_cite(ctx, meta, kebab_func, args),
         "translate" => handle_translate(ctx, meta, kebab_func, args),
         "annotations" => handle_annotations(ctx, meta, kebab_func, args),
-        "net" => handle_net(meta, kebab_func, args),
-        "clipboard" => handle_clipboard(meta, kebab_func),
+        "net" => handle_net(ctx, meta, kebab_func, args),
+        "clipboard" => handle_clipboard(ctx, meta, kebab_func, args),
         "shell" => handle_shell(ctx, meta, kebab_func, args),
         "secrets" => handle_secrets(ctx, meta, kebab_func, args),
         "l10n" => handle_l10n(ctx, meta, kebab_func, args),
@@ -506,11 +648,10 @@ fn handle_library(
             let count = uint(arg(args, 0), "count")?.min(MAX_KEYS as u64) as usize;
             ctx.with_db(false, |db| new_keys(db, count))
         }
-        // No result type, so this cannot report an error: no search conditions are supported.
-        "list-search-conditions" => Ok(json!([])),
+        "list-search-conditions" => Ok(standard_search_conditions()),
         "list-libraries" | "query-items" | "query-keys" | "count-items" | "get-items"
         | "get-summaries" | "get-children" | "list-collections" | "get-collection-items"
-        | "list-tags" => {
+        | "list-tags" | "list-saved-searches" | "get-saved-search" => {
             require_any_cap(meta.grants, &["library.read"])?;
             let paths = require_any_cap(meta.grants, &["library.files.paths"]).is_ok();
             let base = base_dir(ctx);
@@ -520,6 +661,102 @@ fn handle_library(
         }
         other => Err(unavailable(format_args!("library.{other}"))),
     }
+}
+
+fn standard_search_conditions() -> Value {
+    const CONDITIONS: &[(&str, &str)] = &[
+        ("title", "Title"),
+        ("creator", "Creator"),
+        ("year", "Year"),
+        ("date", "Date"),
+        ("dateAdded", "Date Added"),
+        ("dateModified", "Date Modified"),
+        ("publicationTitle", "Publication"),
+        ("itemType", "Item Type"),
+        ("tag", "Tag"),
+        ("collection", "Collection"),
+        ("note", "Note"),
+        ("attachmentFileType", "Attachment File Type"),
+        ("fulltextContent", "Attachment Content"),
+        ("anyField", "Any Field"),
+    ];
+    Value::Array(
+        CONDITIONS
+            .iter()
+            .map(|(name, label)| {
+                json!({
+                    "name": name,
+                    "operators": OPERATORS,
+                    "label": label,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn saved_search_to_wit(saved: SavedSearch, library: i64) -> Value {
+    let conditions: Vec<Value> = saved
+        .conditions
+        .into_iter()
+        .map(|c| {
+            json!({
+                "condition": c.field,
+                "operator": c.operator.as_str(),
+                "value": c.value,
+                "required": false,
+            })
+        })
+        .collect();
+    let join = match saved.options.match_mode {
+        MatchMode::All => "all",
+        MatchMode::Any => "any",
+    };
+    json!({
+        "key": saved.key,
+        "library": library,
+        "name": saved.name,
+        "definition": {
+            "conditions": conditions,
+            "options": {
+                "join": join,
+                "includeParentsAndChildren": saved.options.include_parents_and_children,
+                "searchSubcollections": saved.options.search_subcollections,
+                "topLevelOnly": saved.options.top_level_only,
+                "includeTrash": saved.options.include_trash,
+            },
+        },
+        "dateModified": saved.date_modified,
+    })
+}
+
+/// Translates a WIT `search-definition` record into `zn-search` / `zn-ops` `(conditions, options)`.
+fn wit_search_definition_to_core(def: &Value) -> HostResult<(Value, Value)> {
+    let raw_conds = list(field(def, "conditions"), "definition.conditions")?;
+    let mut conditions = Vec::with_capacity(raw_conds.len());
+    for cond in raw_conds {
+        let field_name = string(field(cond, "condition"), "condition.condition")?;
+        let operator = string(field(cond, "operator"), "condition.operator")?;
+        let value = string(field(cond, "value"), "condition.value")?;
+        conditions.push(json!({
+            "field": field_name,
+            "operator": operator,
+            "value": value,
+        }));
+    }
+    let opts = field(def, "options");
+    let join = match opt_string(field(opts, "join"), "options.join")?.unwrap_or("all") {
+        "all" => "all",
+        "any" => "any",
+        other => return Err(invalid(format!("unknown join mode {other}"))),
+    };
+    let core_opts = json!({
+        "match": join,
+        "includeParentsAndChildren": field(opts, "includeParentsAndChildren").as_bool().unwrap_or(false),
+        "searchSubcollections": field(opts, "searchSubcollections").as_bool().unwrap_or(false),
+        "topLevelOnly": field(opts, "topLevelOnly").as_bool().unwrap_or(false),
+        "includeTrash": field(opts, "includeTrash").as_bool().unwrap_or(false),
+    });
+    Ok((Value::Array(conditions), core_opts))
 }
 
 fn read_library(
@@ -677,6 +914,23 @@ fn read_library(
                     .collect(),
             ))
         }
+        "list-saved-searches" => {
+            let library = opt_library(arg(args, 0))?.unwrap_or(USER_LIBRARY);
+            let searches = list_saved_searches(db).map_err(core_err_to_import_err)?;
+            Ok(Value::Array(
+                searches
+                    .into_iter()
+                    .map(|s| saved_search_to_wit(s, library))
+                    .collect(),
+            ))
+        }
+        "get-saved-search" => {
+            let key = string(arg(args, 0), "key")?;
+            let saved = get_saved_search(db, key)
+                .map_err(core_err_to_import_err)?
+                .ok_or_else(|| ComponentImportError::not_found(format!("saved search {key}")))?;
+            Ok(saved_search_to_wit(saved, USER_LIBRARY))
+        }
         other => Err(unavailable(format_args!("library.{other}"))),
     }
 }
@@ -759,7 +1013,27 @@ fn parse_item_query(db: &dyn SqlBackend, query: &Value) -> HostResult<ItemQuery>
         "unfiled" => opts.unfiled = true,
         "trash" => opts.trash = true,
         "publications" => opts.publications = true,
-        "saved-search" => return Err(unavailable("a saved-search scope")),
+        "saved-search" => {
+            let key = string(val, "scope.saved-search")?;
+            let saved = get_saved_search(db, key)
+                .map_err(core_err_to_import_err)?
+                .ok_or_else(|| ComponentImportError::not_found(format!("saved search {key}")))?;
+            let def = SearchDefinition {
+                conditions: saved.conditions,
+                options: saved.options,
+            };
+            let compiled = compile_search_now(db, &def).map_err(core_err_to_import_err)?;
+            let sql_expr = if compiled.empty || compiled.sql.trim().is_empty() {
+                "0=1".to_owned()
+            } else {
+                compiled.sql
+            };
+            opts.extra_filter = Some(ExtraFilter {
+                sql: sql_expr,
+                params: compiled.params,
+                include_trash: compiled.include_trash,
+            });
+        }
         "children-of" => {
             return Err(unavailable("a children-of scope (use library.get-children)"));
         }
@@ -784,7 +1058,31 @@ fn parse_item_query(db: &dyn SqlBackend, query: &Value) -> HostResult<ItemQuery>
         opts.tags = Some(tags);
     }
     if !field(query, "search").is_null() {
-        return Err(unavailable("an advanced search inside a query"));
+        let (conds_val, opts_val) = wit_search_definition_to_core(field(query, "search"))?;
+        let def = SearchDefinition {
+            conditions: normalize_conditions(&conds_val).map_err(core_err_to_import_err)?,
+            options: normalize_options(&opts_val).map_err(core_err_to_import_err)?,
+        };
+        let compiled = compile_search_now(db, &def).map_err(core_err_to_import_err)?;
+        let sql_expr = if compiled.empty || compiled.sql.trim().is_empty() {
+            "0=1".to_owned()
+        } else {
+            compiled.sql
+        };
+        match opts.extra_filter.as_mut() {
+            Some(existing) => {
+                existing.sql = format!("({}) AND ({})", existing.sql, sql_expr);
+                existing.params.extend(compiled.params);
+                existing.include_trash = existing.include_trash || compiled.include_trash;
+            }
+            None => {
+                opts.extra_filter = Some(ExtraFilter {
+                    sql: sql_expr,
+                    params: compiled.params,
+                    include_trash: compiled.include_trash,
+                });
+            }
+        }
     }
     let mut then = Vec::new();
     for (i, level) in list(field(query, "sort"), "sort")?.iter().enumerate() {
@@ -1163,8 +1461,35 @@ fn batch_change(grants: Option<&Grants>, change: &Value) -> HostResult<BatchChan
         "restore-items" | "add-to-collection" | "remove-from-collection" | "add-tags"
         | "remove-tags" | "add-related" | "remove-related" | "add-to-publications"
         | "remove-from-publications" | "create-collection" => val.clone(),
-        "create-saved-search" | "update-saved-search" | "erase-saved-search" => {
-            return Err(unavailable("changing saved searches"));
+        "create-saved-search" => {
+            let (conditions, options) = wit_search_definition_to_core(field(val, "definition"))?;
+            let mut out = Map::new();
+            if !field(val, "key").is_null() {
+                out.insert("key".to_owned(), field(val, "key").clone());
+            }
+            out.insert("name".to_owned(), field(val, "name").clone());
+            out.insert("conditions".to_owned(), conditions);
+            out.insert("options".to_owned(), options);
+            Value::Object(out)
+        }
+        "update-saved-search" => {
+            let mut out = Map::new();
+            out.insert("key".to_owned(), field(val, "key").clone());
+            if !field(val, "name").is_null() {
+                out.insert("name".to_owned(), field(val, "name").clone());
+            }
+            if !field(val, "definition").is_null() {
+                let (conditions, options) =
+                    wit_search_definition_to_core(field(val, "definition"))?;
+                out.insert("conditions".to_owned(), conditions);
+                out.insert("options".to_owned(), options);
+            }
+            Value::Object(out)
+        }
+        "erase-saved-search" => {
+            need("library.erase")?;
+            let key = string(val, "erase-saved-search")?;
+            Value::String(key.to_owned())
         }
         other => return Err(invalid(format!("unknown change {other}"))),
     };
@@ -1519,24 +1844,28 @@ fn handle_cite(
 }
 
 fn cite_format(ctx: &PluginHostContext, request: &Value) -> HostResult {
-    let mut wanted = Vec::new();
-    for item in list(field(request, "items"), "items")? {
-        let extras = ["label", "locator", "prefix", "suffix"]
-            .iter()
-            .any(|name| !field(item, name).is_null())
-            || ["suppressAuthor", "authorOnly"]
-                .iter()
-                .any(|name| field(item, name).as_bool() == Some(true));
-        if extras {
-            return Err(unavailable("page numbers, prefixes and suffixes in plugin citations"));
-        }
-        wanted.push(string(field(item, "key"), "items.key")?.to_owned());
+    let raw_items = list(field(request, "items"), "items")?;
+    let mut specs = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        specs.push(CiteClusterItem {
+            id: string(field(item, "key"), "items.key")?.to_owned(),
+            label: opt_string(field(item, "label"), "items.label")?.map(str::to_owned),
+            locator: opt_string(field(item, "locator"), "items.locator")?.map(str::to_owned),
+            prefix: opt_string(field(item, "prefix"), "items.prefix")?.map(str::to_owned),
+            suffix: opt_string(field(item, "suffix"), "items.suffix")?.map(str::to_owned),
+            suppress_author: field(item, "suppressAuthor").as_bool().unwrap_or(false),
+            author_only: field(item, "authorOnly").as_bool().unwrap_or(false),
+        });
     }
-    if !field(request, "locale").is_null() {
-        return Err(unavailable("choosing the citation language"));
-    }
-    let style = opt_string(field(request, "style"), "style")?
-        .ok_or_else(|| unavailable("the Quick Copy style (name a style)"))?;
+    let locale = opt_string(field(request, "locale"), "locale")?.map(str::to_owned);
+    let style = match opt_string(field(request, "style"), "style")? {
+        Some(s) if !s.trim().is_empty() => s.to_owned(),
+        _ => ctx
+            .default_cite_style
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "apa".to_owned()),
+    };
     let bibliography = match string(field(request, "mode"), "mode")? {
         "bibliography" => true,
         "citation" => false,
@@ -1544,55 +1873,92 @@ fn cite_format(ctx: &PluginHostContext, request: &Value) -> HostResult {
     };
     let formats = field(request, "formats");
     let asked = |name: &str| field(formats, name).as_bool() == Some(true);
-    if asked("rtf") || asked("noteCitation") {
-        return Err(unavailable("RTF and note-citation output"));
+    if asked("noteCitation") {
+        return Err(unavailable("note-citation output"));
     }
 
-    let (keys, items) = ctx.with_db(false, |db| {
+    let (keys, items, cluster_items) = ctx.with_db(false, |db| {
         let mut keys: Vec<String> = Vec::new();
         let mut items = Vec::new();
+        let mut cluster_items = Vec::new();
         let mut seen = HashSet::new();
-        for key in &wanted {
+        for mut spec in specs {
             // A child stands for its parent.
             let found = rows(
                 db,
                 "SELECT p.key, p.data FROM items i JOIN items p ON p.key = COALESCE(i.parent_key, i.key) WHERE i.key = ?",
-                &[sql(key)],
+                &[sql(&spec.id)],
             )?;
             let Some(row) = found.first() else {
                 continue;
             };
-            let Some(key) = row.get_str("key").map(str::to_owned) else {
+            let Some(parent_key) = row.get_str("key").map(str::to_owned) else {
                 continue;
             };
-            if seen.insert(key.clone()) {
-                let data: Value = serde_json::from_str(row.get_str("data").unwrap_or("{}"))
+            if seen.insert(parent_key.clone()) {
+                let mut data: Value = serde_json::from_str(row.get_str("data").unwrap_or("{}"))
                     .map_err(internal)?;
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert("key".to_owned(), Value::String(parent_key.clone()));
+                }
                 items.push(data);
-                keys.push(key);
+                keys.push(parent_key.clone());
             }
+            spec.id = parent_key;
+            cluster_items.push(spec);
         }
-        Ok((keys, items))
+        Ok((keys, items, cluster_items))
     })?;
 
+    if cluster_items.is_empty() {
+        return Ok(json!({
+            "html": asked("html").then_some(""),
+            "text": asked("text").then_some(""),
+            "rtf": asked("rtf").then_some(""),
+            "noteCitation": null,
+            "keys": keys,
+        }));
+    }
+
+    let cluster = CiteCluster {
+        id: "plugin-0".to_owned(),
+        items: cluster_items,
+        note_index: None,
+        unsorted: false,
+    };
     let render = |format: CiteOutputFormat| -> HostResult<String> {
-        let formatted = ctx
+        let session_key = CiteSessionKey::new("plugin", &style, locale.as_deref(), format);
+        let update = ctx
             .cite_runtime
-            .format_items(CiteRuntimeEngine::CiteprocJs, style, &items, format)
+            .format_document_once(
+                &session_key,
+                CiteRuntimeEngine::CiteprocRs,
+                &items,
+                std::slice::from_ref(&cluster),
+                &[],
+                bibliography,
+            )
             .map_err(|e| internal(format_args!("cite.format failed: {e}")))?;
         Ok(if bibliography {
-            formatted.bibliography
+            update.bibliography.unwrap_or_default()
         } else {
-            formatted.citation
+            update
+                .citations
+                .and_then(|mut c| c.pop())
+                .or_else(|| update.changes.into_iter().next().map(|c| c.text))
+                .unwrap_or_default()
         })
     };
-    let html = asked("html")
-        .then(|| render(CiteOutputFormat::Html))
-        .transpose()?;
+    let need_html = asked("html") || asked("rtf");
+    let rendered_html = need_html.then(|| render(CiteOutputFormat::Html)).transpose()?;
     let text = asked("text")
         .then(|| render(CiteOutputFormat::Text))
         .transpose()?;
-    Ok(json!({ "html": html, "text": text, "rtf": null, "noteCitation": null, "keys": keys }))
+    let rtf = asked("rtf")
+        .then(|| rendered_html.as_deref().map(html_to_rtf))
+        .flatten();
+    let html = if asked("html") { rendered_html } else { None };
+    Ok(json!({ "html": html, "text": text, "rtf": rtf, "noteCitation": null, "keys": keys }))
 }
 
 // ============================================================================
@@ -2313,25 +2679,102 @@ fn transport_error(error: ureq::Error) -> ComponentImportError {
     }
 }
 
-/// `net-error` is its own type, so an unwired request call answers with its `other` case.
-fn handle_net(meta: &HostCallMeta<'_>, func: &str, args: &[Value]) -> HostResult {
+/// `net-error` is its own type, so every `net` failure uses a `net-error` variant.
+fn handle_net(
+    ctx: &PluginHostContext,
+    meta: &HostCallMeta<'_>,
+    func: &str,
+    args: &[Value],
+) -> HostResult {
     let offline = std::env::var("ZN_OFFLINE").as_deref() == Ok("1");
-    let unwired = || format!("net.{func} is not available in this version of Zinc");
+    let hosts = meta.grants.map(|g| g.net_hosts.as_slice()).unwrap_or_default();
     match func {
-        "send" => {
-            let hosts = meta.grants.map(|g| g.net_hosts.as_slice()).unwrap_or_default();
-            send_plugin_request(hosts, arg(args, 0), &SystemResolver::default(), offline)
+        "send" => send_plugin_request_with_ctx(
+            Some(ctx),
+            meta.plugin_id,
+            hosts,
+            arg(args, 0),
+            &SystemResolver::default(),
+            offline,
+        ),
+        "send-streamed" => send_plugin_streamed(
+            ctx,
+            meta.plugin_id,
+            hosts,
+            arg(args, 0),
+            &SystemResolver::default(),
+            offline,
+        ),
+        "[method]body-reader.read" | "body-reader.read" => {
+            stream_body_read(ctx, meta.plugin_id, arg(args, 0), arg(args, 1))
         }
-        "send-streamed" | "download" => Err(net_error("other", unwired())),
-        "send-many" => Ok(Value::Array(
-            list(arg(args, 0), "reqs")?
-                .iter()
-                .map(|_| json!({ "tag": "err", "val": { "tag": "other", "val": unwired() } }))
-                .collect(),
-        )),
-        // There are no cookie jars and no cancellable requests: nothing to list, stop or clear.
-        "list-cookies" => Ok(json!([])),
-        "cancel" | "clear-cookie-jar" => Ok(Value::Null),
+        "[method]body-reader.close" | "body-reader.close" => {
+            if let Some(rep) = unsigned(arg(args, 0)).and_then(|v| u32::try_from(v).ok()) {
+                ctx.drop_stream_resource(meta.plugin_id, rep);
+            }
+            Ok(Value::Null)
+        }
+        "send-many" => {
+            let reqs = list(arg(args, 0), "reqs")?;
+            if reqs.len() > MAX_SEND_MANY {
+                return Err(ComponentImportError::limit_exceeded(format!(
+                    "net.send-many accepts at most {MAX_SEND_MANY} requests per call"
+                )));
+            }
+            let mut out = Vec::with_capacity(reqs.len());
+            for req in reqs {
+                match send_plugin_request_with_ctx(
+                    Some(ctx),
+                    meta.plugin_id,
+                    hosts,
+                    req,
+                    &SystemResolver::default(),
+                    offline,
+                ) {
+                    Ok(resp) => out.push(json!({ "tag": "ok", "val": resp })),
+                    Err(ComponentImportError::Wit(err)) => {
+                        out.push(json!({ "tag": "err", "val": err }))
+                    }
+                    Err(ComponentImportError::Trap(msg)) => {
+                        out.push(json!({ "tag": "err", "val": { "tag": "other", "val": msg } }))
+                    }
+                }
+            }
+            Ok(Value::Array(out))
+        }
+        "download" => download_plugin_request(
+            ctx,
+            meta,
+            hosts,
+            arg(args, 0),
+            arg(args, 1),
+            arg(args, 2),
+            &SystemResolver::default(),
+            offline,
+        ),
+        "cancel" => {
+            if let Some(key) = arg(args, 0).as_str() {
+                if let Ok(reg) = ctx.streams.lock() {
+                    if let Some(flag) = reg.cancel_flags.get(&(meta.plugin_id.to_owned(), key.to_owned())) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "list-cookies" => {
+            let jar = arg(args, 0).as_str().unwrap_or("");
+            let host = normalize_host(arg(args, 1).as_str().unwrap_or(""));
+            Ok(Value::Array(list_jar_cookies(ctx, meta.plugin_id, jar, &host)))
+        }
+        "clear-cookie-jar" => {
+            if let Some(jar) = arg(args, 0).as_str() {
+                if let Ok(mut jars) = ctx.cookie_jars.lock() {
+                    jars.remove(&(meta.plugin_id.to_owned(), jar.to_owned()));
+                }
+            }
+            Ok(Value::Null)
+        }
         "is-online" => Ok(Value::Bool(!offline)),
         other => Err(unavailable(format_args!("net.{other}"))),
     }
@@ -2378,19 +2821,207 @@ fn check_hop(
     Ok((addresses, matched.private_host))
 }
 
-/// `net.send`: redirects are followed here, one checked and pinned request per hop.
-fn send_plugin_request(
-    hosts: &[String],
-    request: &Value,
-    resolver: &dyn NetResolver,
-    offline: bool,
-) -> HostResult {
+fn cookie_domain_matches(host: &str, cookie: &StoredCookie) -> bool {
+    if cookie.host_only {
+        host.eq_ignore_ascii_case(&cookie.domain)
+    } else {
+        host.eq_ignore_ascii_case(&cookie.domain)
+            || (host.len() > cookie.domain.len()
+                && host.ends_with(&cookie.domain)
+                && host.as_bytes()[host.len() - cookie.domain.len() - 1] == b'.')
+    }
+}
+
+fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return true;
+    }
+    req_path == cookie_path
+        || (req_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/')
+                || req_path.as_bytes().get(cookie_path.len()) == Some(&b'/')))
+}
+
+fn cookie_header_for(
+    ctx: &PluginHostContext,
+    plugin_id: &str,
+    jar: &str,
+    url: &ParsedUrl,
+) -> Option<String> {
+    let host = normalize_host(&url.hostname);
+    let path = if url.path.is_empty() { "/" } else { &url.path };
+    let is_https = url.scheme == "https";
+    let now = SystemTime::now();
+    let mut jars = ctx.cookie_jars.lock().ok()?;
+    let cookies = jars.get_mut(&(plugin_id.to_owned(), jar.to_owned()))?;
+    cookies.retain(|c| c.expires_at.is_none_or(|exp| exp > now));
+    let pairs: Vec<String> = cookies
+        .iter()
+        .filter(|c| (!c.secure || is_https) && cookie_domain_matches(&host, c) && cookie_path_matches(path, &c.path))
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+fn list_jar_cookies(ctx: &PluginHostContext, plugin_id: &str, jar: &str, host: &str) -> Vec<Value> {
+    let now = SystemTime::now();
+    let Ok(mut jars) = ctx.cookie_jars.lock() else {
+        return Vec::new();
+    };
+    let Some(cookies) = jars.get_mut(&(plugin_id.to_owned(), jar.to_owned())) else {
+        return Vec::new();
+    };
+    cookies.retain(|c| c.expires_at.is_none_or(|exp| exp > now));
+    cookies
+        .iter()
+        .filter(|c| host.is_empty() || cookie_domain_matches(host, c))
+        .map(|c| json!({ "name": c.name, "value": c.value }))
+        .collect()
+}
+
+fn store_response_cookies(
+    ctx: &PluginHostContext,
+    plugin_id: &str,
+    jar: &str,
+    url: &ParsedUrl,
+    headers: &[(String, String)],
+) {
+    const MAX_JARS_PER_PLUGIN: usize = 20;
+    const MAX_COOKIES_PER_JAR: usize = 100;
+    let host = normalize_host(&url.hostname);
+    let default_path = url
+        .path
+        .rfind('/')
+        .map(|i| &url.path[..=i])
+        .filter(|p| p.starts_with('/'))
+        .unwrap_or("/")
+        .to_owned();
+    let now = SystemTime::now();
+
+    let Ok(mut jars) = ctx.cookie_jars.lock() else {
+        return;
+    };
+    let key = (plugin_id.to_owned(), jar.to_owned());
+    if !jars.contains_key(&key)
+        && jars.keys().filter(|(p, _)| p == plugin_id).count() >= MAX_JARS_PER_PLUGIN
+    {
+        return;
+    }
+    let entry = jars.entry(key).or_default();
+    entry.retain(|c| c.expires_at.is_none_or(|exp| exp > now));
+
+    for (hname, hval) in headers {
+        if !hname.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let mut parts = hval.split(';');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Some((name, value)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = value.trim().to_owned();
+        let mut domain = host.clone();
+        let mut host_only = true;
+        let mut path = default_path.clone();
+        let mut secure = false;
+        let mut expires_at = None;
+        let mut delete = false;
+
+        for attr in parts {
+            let attr = attr.trim();
+            if attr.eq_ignore_ascii_case("secure") {
+                secure = true;
+                continue;
+            }
+            let Some((ak, av)) = attr.split_once('=') else {
+                continue;
+            };
+            let ak = ak.trim().to_ascii_lowercase();
+            let av = av.trim();
+            match ak.as_str() {
+                "path" if av.starts_with('/') => path = av.to_owned(),
+                "domain" => {
+                    let cand = normalize_host(av.trim_start_matches('.'));
+                    if !cand.is_empty()
+                        && (host == cand
+                            || (host.len() > cand.len()
+                                && host.ends_with(&cand)
+                                && host.as_bytes()[host.len() - cand.len() - 1] == b'.'))
+                    {
+                        domain = cand;
+                        host_only = false;
+                    }
+                }
+                "max-age" => {
+                    if let Ok(secs) = av.parse::<i64>() {
+                        if secs <= 0 {
+                            delete = true;
+                        } else {
+                            expires_at = Some(now + Duration::from_secs(secs as u64));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        entry.retain(|c| !(c.name == name && c.domain == domain && c.path == path));
+        if !delete {
+            if entry.len() >= MAX_COOKIES_PER_JAR {
+                entry.remove(0);
+            }
+            entry.push(StoredCookie {
+                name: name.to_owned(),
+                value,
+                domain,
+                host_only,
+                path,
+                secure,
+                expires_at,
+            });
+        }
+    }
+}
+
+/// Computes the remaining timeout for one HTTP hop, clamped to both the request's timeout
+/// and any active guest-call wall-clock deadline (`plugins-5`).
+fn effective_hop_timeout(total: Duration, started: Instant) -> HostResult<Duration> {
+    let mut rem = total.saturating_sub(started.elapsed());
+    if let Some(budget) = remaining_call_budget() {
+        rem = rem.min(budget);
+    }
+    if rem.is_zero() {
+        return Err(net_unit_error("timeout"));
+    }
+    Ok(rem)
+}
+
+struct PreparedNetRequest {
+    url: ParsedUrl,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    success: Option<Vec<u64>>,
+    follow: bool,
+    max_body: u64,
+    cookie_jar: Option<String>,
+    cancel_key: Option<String>,
+}
+
+fn prepare_net_request(request: &Value) -> HostResult<PreparedNetRequest> {
     let other = |message: &str| net_error("other", message);
     let url = field(request, "url")
         .as_str()
         .ok_or_else(|| other("the request has no url"))?;
-    let mut url = ParsedUrl::parse(url.trim()).map_err(|e| net_error("blocked", e))?;
-    let mut method = field(request, "method")
+    let url = ParsedUrl::parse(url.trim()).map_err(|e| net_error("blocked", e))?;
+    let method = field(request, "method")
         .as_str()
         .unwrap_or("GET")
         .to_ascii_uppercase();
@@ -2405,7 +3036,6 @@ fn send_plugin_request(
         ) else {
             return Err(other("a header needs a name and a value"));
         };
-        // The host owns these.
         let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
@@ -2429,16 +3059,14 @@ fn send_plugin_request(
             format!("Basic {}", base64_encode(pair.as_bytes())),
         ));
     }
-    if field(field(request, "cookies"), "tag").as_str() == Some("jar") {
-        return Err(other("cookie jars are not available in this version of Zinc"));
-    }
-    if field(field(request, "retry"), "delaysMs")
-        .as_array()
-        .is_some_and(|d| !d.is_empty())
-    {
-        return Err(other("automatic retries are not available in this version of Zinc"));
-    }
-    let mut body = match field(request, "body") {
+    let cookie_jar = match field(field(request, "cookies"), "tag").as_str() {
+        Some("jar") => field(field(request, "cookies"), "val")
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    };
+    let body = match field(request, "body") {
         Value::Null => None,
         body => Some(bytes_arg(body)?),
     };
@@ -2451,62 +3079,160 @@ fn send_plugin_request(
         .as_array()
         .map(|codes| codes.iter().filter_map(unsigned).collect());
     let follow = field(request, "redirect").as_str() != Some("manual");
-    // A larger body would not fit through the component boundary.
     let max_body = unsigned(field(request, "maxResponseBytes"))
         .unwrap_or(u64::MAX)
         .min(MAX_COMPONENT_BYTES_LIST as u64);
+    let cancel_key = field(request, "cancelKey")
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
-    let mut hops = 0;
-    loop {
-        let (addresses, private) = check_hop(hosts, &url, resolver)?;
-        if offline {
-            return Err(net_unit_error("offline"));
+    Ok(PreparedNetRequest {
+        url,
+        method,
+        headers,
+        body,
+        timeout,
+        success,
+        follow,
+        max_body,
+        cookie_jar,
+        cancel_key,
+    })
+}
+
+fn register_cancel_flag(
+    ctx: Option<&PluginHostContext>,
+    plugin_id: &str,
+    cancel_key: Option<&str>,
+) -> HostResult<Option<Arc<AtomicBool>>> {
+    let (Some(ctx), Some(key)) = (ctx, cancel_key) else {
+        return Ok(None);
+    };
+    let mut reg = ctx
+        .streams
+        .lock()
+        .map_err(|_| ComponentImportError::Trap("stream registry poisoned".to_owned()))?;
+    let map_key = (plugin_id.to_owned(), key.to_owned());
+    if reg.cancel_flags.contains_key(&map_key) {
+        return Err(net_error("other", format!("cancel-key '{key}' is already active")));
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    reg.cancel_flags.insert(map_key, Arc::clone(&flag));
+    Ok(Some(flag))
+}
+
+fn unregister_cancel_flag(
+    ctx: Option<&PluginHostContext>,
+    plugin_id: &str,
+    cancel_key: Option<&str>,
+) {
+    if let (Some(ctx), Some(key)) = (ctx, cancel_key) {
+        if let Ok(mut reg) = ctx.streams.lock() {
+            reg.cancel_flags.remove(&(plugin_id.to_owned(), key.to_owned()));
         }
-        url.fragment = None;
+    }
+}
+
+/// `net.send`: redirects are followed here, one checked and pinned request per hop.
+fn send_plugin_request(
+    hosts: &[String],
+    request: &Value,
+    resolver: &dyn NetResolver,
+    offline: bool,
+) -> HostResult {
+    send_plugin_request_with_ctx(None, "", hosts, request, resolver, offline)
+}
+
+fn send_plugin_request_with_ctx(
+    ctx: Option<&PluginHostContext>,
+    plugin_id: &str,
+    hosts: &[String],
+    request: &Value,
+    resolver: &dyn NetResolver,
+    offline: bool,
+) -> HostResult {
+    let other = |message: &str| net_error("other", message);
+    let mut prep = prepare_net_request(request)?;
+    let cancel_flag = register_cancel_flag(ctx, plugin_id, prep.cancel_key.as_deref())?;
+    let started = Instant::now();
+    let mut hops = 0;
+
+    let result = loop {
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            break Err(net_unit_error("cancelled"));
+        }
+        let (addresses, private) = match check_hop(hosts, &prep.url, resolver) {
+            Ok(v) => v,
+            Err(e) => break Err(e),
+        };
+        if offline {
+            break Err(net_unit_error("offline"));
+        }
+        let hop_timeout = match effective_hop_timeout(prep.timeout, started) {
+            Ok(t) => t,
+            Err(e) => break Err(e),
+        };
+        prep.url.fragment = None;
+        let mut hop_headers = prep.headers.clone();
+        if let (Some(ctx), Some(jar)) = (ctx, prep.cookie_jar.as_deref()) {
+            if let Some(cookie) = cookie_header_for(ctx, plugin_id, jar, &prep.url) {
+                hop_headers.push(("Cookie".to_owned(), cookie));
+            }
+        }
         let Hop {
             status,
             headers: received,
             body: received_body,
-        } = send_pinned(
-            &method,
-            &url.href(),
-            &headers,
-            body.as_deref(),
-            timeout,
+        } = match send_pinned(
+            &prep.method,
+            &prep.url.href(),
+            &hop_headers,
+            prep.body.as_deref(),
+            hop_timeout,
             addresses,
             private,
-            max_body,
-        )
-        .map_err(transport_error)?;
+            prep.max_body,
+        ) {
+            Ok(hop) => hop,
+            Err(err) => break Err(transport_error(err)),
+        };
+
+        if let (Some(ctx), Some(jar)) = (ctx, prep.cookie_jar.as_deref()) {
+            store_response_cookies(ctx, plugin_id, jar, &prep.url, &received);
+        }
 
         let location = received
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("location"))
             .map(|(_, value)| value.as_str());
-        if follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if prep.follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
             if let Some(location) = location {
                 if hops == MAX_REDIRECTS {
-                    return Err(other("too many redirects"));
+                    break Err(other("too many redirects"));
                 }
                 hops += 1;
-                let next = url
-                    .resolve(location)
-                    .map_err(|e| net_error("blocked", e))?;
-                if next.origin() != url.origin() {
-                    // Keys and tokens do not follow to another origin.
-                    headers.retain(|(name, _)| {
+                let next = match prep.url.resolve(location) {
+                    Ok(u) => u,
+                    Err(e) => break Err(net_error("blocked", e)),
+                };
+                if next.origin() != prep.url.origin() {
+                    prep.headers.retain(|(name, _)| {
                         ["accept", "accept-language", "user-agent", "content-type"]
                             .iter()
                             .any(|safe| name.eq_ignore_ascii_case(safe))
                     });
                 }
-                if (status == 303 && method != "HEAD")
-                    || (matches!(status, 301 | 302) && method == "POST")
+                if (status == 303 && prep.method != "HEAD")
+                    || (matches!(status, 301 | 302) && prep.method == "POST")
                 {
-                    method = "GET".to_owned();
-                    body = None;
+                    prep.method = "GET".to_owned();
+                    prep.body = None;
                 }
-                url = next;
+                prep.url = next;
                 continue;
             }
         }
@@ -2522,38 +3248,638 @@ fn send_plugin_request(
         let response = json!({
             "status": status,
             "statusText": status_text,
-            "url": url.href(),
+            "url": prep.url.href(),
             "headers": response_headers,
             "body": bytes_value(&received_body),
         });
-        let succeeded = match &success {
+        let succeeded = match &prep.success {
             None => (200..300).contains(&status),
             Some(codes) => codes.is_empty() || codes.contains(&u64::from(status)),
         };
-        return if succeeded {
+        break if succeeded {
             Ok(response)
         } else {
             Err(ComponentImportError::Wit(
                 json!({ "tag": "unexpected-status", "val": response }),
             ))
         };
+    };
+
+    unregister_cancel_flag(ctx, plugin_id, prep.cancel_key.as_deref());
+    result
+}
+
+/// Opens a streamed HTTP response after following checked redirects and returns a `body-reader`
+/// resource handle (`{ "$zinc-resource": "body-reader", "id": rep }`).
+fn send_plugin_streamed(
+    ctx: &PluginHostContext,
+    plugin_id: &str,
+    hosts: &[String],
+    request: &Value,
+    resolver: &dyn NetResolver,
+    offline: bool,
+) -> HostResult {
+    let other = |message: &str| net_error("other", message);
+    let mut prep = prepare_net_request(request)?;
+    {
+        let reg = ctx
+            .streams
+            .lock()
+            .map_err(|_| ComponentImportError::Trap("stream registry poisoned".to_owned()))?;
+        let active = reg
+            .streams
+            .values()
+            .filter(|s| s.plugin_id == plugin_id)
+            .count();
+        if active >= MAX_OPEN_STREAMS_PER_PLUGIN {
+            return Err(other("too many open streamed responses"));
+        }
     }
+    let cancel_flag = register_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref())?
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let started = Instant::now();
+    let mut hops = 0;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+            return Err(net_unit_error("cancelled"));
+        }
+        let (addresses, private) = match check_hop(hosts, &prep.url, resolver) {
+            Ok(v) => v,
+            Err(e) => {
+                unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+                return Err(e);
+            }
+        };
+        if offline {
+            unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+            return Err(net_unit_error("offline"));
+        }
+        let hop_timeout = match effective_hop_timeout(prep.timeout, started) {
+            Ok(t) => t,
+            Err(e) => {
+                unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+                return Err(e);
+            }
+        };
+        prep.url.fragment = None;
+        let mut hop_headers = prep.headers.clone();
+        if let Some(jar) = prep.cookie_jar.as_deref() {
+            if let Some(cookie) = cookie_header_for(ctx, plugin_id, jar, &prep.url) {
+                hop_headers.push(("Cookie".to_owned(), cookie));
+            }
+        }
+        let StreamedHop {
+            status,
+            headers: received,
+            reader,
+        } = match send_pinned_streamed(
+            &prep.method,
+            &prep.url.href(),
+            &hop_headers,
+            prep.body.as_deref(),
+            hop_timeout,
+            addresses,
+            private,
+        ) {
+            Ok(hop) => hop,
+            Err(err) => {
+                unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+                return Err(transport_error(err));
+            }
+        };
+
+        if let Some(jar) = prep.cookie_jar.as_deref() {
+            store_response_cookies(ctx, plugin_id, jar, &prep.url, &received);
+        }
+
+        let location = received
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            .map(|(_, value)| value.as_str());
+        if prep.follow && matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = location {
+                if hops == MAX_REDIRECTS {
+                    unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+                    return Err(other("too many redirects"));
+                }
+                hops += 1;
+                let next = match prep.url.resolve(location) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+                        return Err(net_error("blocked", e));
+                    }
+                };
+                if next.origin() != prep.url.origin() {
+                    prep.headers.retain(|(name, _)| {
+                        ["accept", "accept-language", "user-agent", "content-type"]
+                            .iter()
+                            .any(|safe| name.eq_ignore_ascii_case(safe))
+                    });
+                }
+                if (status == 303 && prep.method != "HEAD")
+                    || (matches!(status, 301 | 302) && prep.method == "POST")
+                {
+                    prep.method = "GET".to_owned();
+                    prep.body = None;
+                }
+                prep.url = next;
+                continue;
+            }
+        }
+
+        let status_text = ureq::http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("");
+        let response_headers: Vec<Value> = received
+            .iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect();
+        let succeeded = match &prep.success {
+            None => (200..300).contains(&status),
+            Some(codes) => codes.is_empty() || codes.contains(&u64::from(status)),
+        };
+        if !succeeded {
+            unregister_cancel_flag(Some(ctx), plugin_id, prep.cancel_key.as_deref());
+            return Err(ComponentImportError::Wit(json!({
+                "tag": "unexpected-status",
+                "val": {
+                    "status": status,
+                    "statusText": status_text,
+                    "url": prep.url.href(),
+                    "headers": response_headers,
+                    "body": bytes_value(&[]),
+                }
+            })));
+        }
+
+        let rep = {
+            let mut reg = ctx
+                .streams
+                .lock()
+                .map_err(|_| ComponentImportError::Trap("stream registry poisoned".to_owned()))?;
+            let rep = reg.alloc_id();
+            reg.streams.insert(
+                rep,
+                StreamBodyEntry {
+                    plugin_id: plugin_id.to_owned(),
+                    reader,
+                    remaining_bytes: prep.max_body,
+                    cancelled: cancel_flag,
+                    cancel_key: prep.cancel_key,
+                    closed: false,
+                },
+            );
+            rep
+        };
+        return Ok(json!({
+            "status": status,
+            "statusText": status_text,
+            "url": prep.url.href(),
+            "headers": response_headers,
+            "body": { "$zinc-resource": "body-reader", "id": rep },
+        }));
+    }
+}
+
+fn stream_body_read(
+    ctx: &PluginHostContext,
+    plugin_id: &str,
+    handle: &Value,
+    max_arg: &Value,
+) -> HostResult {
+    let rep = unsigned(handle)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| net_error("other", "invalid body-reader handle"))?;
+    let max = unsigned(max_arg)
+        .unwrap_or(64 * 1024)
+        .clamp(1, MAX_STREAM_READ_CHUNK as u64) as usize;
+    let mut reg = ctx
+        .streams
+        .lock()
+        .map_err(|_| ComponentImportError::Trap("stream registry poisoned".to_owned()))?;
+    let Some(entry) = reg.streams.get_mut(&rep).filter(|e| e.plugin_id == plugin_id) else {
+        return Ok(Value::Null);
+    };
+    if entry.closed {
+        return Ok(Value::Null);
+    }
+    if entry.cancelled.load(Ordering::SeqCst) {
+        entry.closed = true;
+        return Err(net_unit_error("cancelled"));
+    }
+    let ask = (max as u64).min(entry.remaining_bytes.saturating_add(1)) as usize;
+    let mut buf = vec![0u8; ask];
+    match entry.reader.read(&mut buf) {
+        Ok(0) => {
+            entry.closed = true;
+            Ok(Value::Null)
+        }
+        Ok(n) => {
+            if n as u64 > entry.remaining_bytes {
+                entry.closed = true;
+                return Err(net_unit_error("too-large"));
+            }
+            entry.remaining_bytes -= n as u64;
+            buf.truncate(n);
+            Ok(bytes_value(&buf))
+        }
+        Err(err) => {
+            entry.closed = true;
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                Err(net_unit_error("timeout"))
+            } else {
+                Err(net_error("connection", err.to_string()))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_plugin_request(
+    ctx: &PluginHostContext,
+    meta: &HostCallMeta<'_>,
+    hosts: &[String],
+    request: &Value,
+    dest: &Value,
+    options: &Value,
+    resolver: &dyn NetResolver,
+    offline: bool,
+) -> HostResult {
+    let other = |m: &str| net_error("other", m);
+    let root_tag = field(field(dest, "root"), "tag").as_str().unwrap_or("");
+    let rel_path = field(dest, "path")
+        .as_str()
+        .ok_or_else(|| other("download destination missing path"))?;
+    let base_root = match root_tag {
+        "data" => ctx
+            .secrets_dir
+            .as_deref()
+            .or(meta.fallback_secrets_dir)
+            .and_then(Path::parent)
+            .map(|p| p.join("data")),
+        "temp" => ctx
+            .secrets_dir
+            .as_deref()
+            .or(meta.fallback_secrets_dir)
+            .and_then(Path::parent)
+            .map(|p| p.join("temp")),
+        _ => return Err(other("download destination must be in the plugin's data or temp folder")),
+    }
+    .ok_or_else(|| other("plugin storage folder is not configured"))?;
+
+    let plugin_slug: String = meta
+        .plugin_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sandbox_root = base_root.join(plugin_slug);
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains(':')
+        || rel_path.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return Err(other("invalid download path"));
+    }
+    let mut target = sandbox_root.join(rel_path);
+    let mut final_rel = rel_path.to_owned();
+    let on_conflict = field(options, "onConflict").as_str().unwrap_or("fail");
+    let create_parents = field(options, "createParents").as_bool().unwrap_or(false);
+    if target.exists() {
+        match on_conflict {
+            "overwrite" => {}
+            "rename-unique" => {
+                let stem = target
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("download")
+                    .to_owned();
+                let ext = target
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| format!(".{e}"))
+                    .unwrap_or_default();
+                let parent_rel = rel_path
+                    .rsplit_once('/')
+                    .map(|(p, _)| format!("{p}/"))
+                    .unwrap_or_default();
+                let mut n = 2u32;
+                loop {
+                    let cand_rel = format!("{parent_rel}{stem} {n}{ext}");
+                    let cand = sandbox_root.join(&cand_rel);
+                    if !cand.exists() {
+                        target = cand;
+                        final_rel = cand_rel;
+                        break;
+                    }
+                    n = n.saturating_add(1);
+                    if n > 10_000 {
+                        return Err(other("could not pick a unique filename"));
+                    }
+                }
+            }
+            _ => return Err(other("destination file already exists")),
+        }
+    }
+
+    let streamed = send_plugin_streamed(ctx, meta.plugin_id, hosts, request, resolver, offline)?;
+    let rep = field(field(&streamed, "body"), "id")
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| other("missing stream handle"))?;
+    if create_parents {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| net_error("other", e.to_string()))?;
+        }
+    }
+    let tmp = target.with_extension("part");
+    let write_res = (|| -> HostResult<u64> {
+        use std::io::Write as _;
+        let mut file = fs::File::create(&tmp).map_err(|e| net_error("other", e.to_string()))?;
+        let mut total = 0u64;
+        loop {
+            let chunk = stream_body_read(ctx, meta.plugin_id, &json!(rep), &json!(65536))?;
+            if chunk.is_null() {
+                break;
+            }
+            let bytes = bytes_arg(&chunk)?;
+            file.write_all(&bytes)
+                .map_err(|e| net_error("other", e.to_string()))?;
+            total = total.saturating_add(bytes.len() as u64);
+        }
+        file.sync_all()
+            .map_err(|e| net_error("other", e.to_string()))?;
+        Ok(total)
+    })();
+    ctx.drop_stream_resource(meta.plugin_id, rep);
+    let bytes = match write_res {
+        Ok(n) => {
+            if let Err(err) = fs::rename(&tmp, &target) {
+                let _ = fs::remove_file(&tmp);
+                return Err(net_error("other", err.to_string()));
+            }
+            n
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+    };
+    Ok(json!({
+        "file": { "root": { "tag": root_tag }, "path": final_rel },
+        "status": streamed["status"],
+        "url": streamed["url"],
+        "headers": streamed["headers"],
+        "bytes": bytes,
+    }))
 }
 
 // ============================================================================
 // 9. clipboard.*
 // ============================================================================
 
-/// The system clipboard belongs to the app's window, which this host cannot reach: say so
-/// instead of keeping text nobody can paste.
-fn handle_clipboard(meta: &HostCallMeta<'_>, func: &str) -> HostResult {
-    let capability = match func {
-        "write" => "clipboard.write",
-        "read" => "clipboard.read",
-        other => return Err(unavailable(format_args!("clipboard.{other}"))),
+#[cfg(not(test))]
+fn native_clipboard_read() -> Result<ClipboardContent, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            .output()
+            .map_err(|e| format!("clipboard read failed: {e}"))?;
+        if !out.status.success() {
+            return Err("clipboard is not available".to_owned());
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let text = text.trim_end_matches(['\r', '\n']).to_owned();
+        return Ok(ClipboardContent {
+            text: (!text.is_empty()).then_some(text),
+            html: None,
+            image_png: None,
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("pbpaste")
+            .output()
+            .map_err(|e| format!("clipboard read failed: {e}"))?;
+        if !out.status.success() {
+            return Err("clipboard is not available".to_owned());
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        return Ok(ClipboardContent {
+            text: (!text.is_empty()).then_some(text),
+            html: None,
+            image_png: None,
+        });
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let out = std::process::Command::new("wl-paste")
+            .arg("--no-newline")
+            .output()
+            .or_else(|_| {
+                std::process::Command::new("xclip")
+                    .args(["-selection", "clipboard", "-o"])
+                    .output()
+            })
+            .map_err(|e| format!("clipboard read failed: {e}"))?;
+        if !out.status.success() {
+            return Err("clipboard is not available".to_owned());
+        }
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        Ok(ClipboardContent {
+            text: (!text.is_empty()).then_some(text),
+            html: None,
+            image_png: None,
+        })
+    }
+}
+
+#[cfg(not(test))]
+fn native_clipboard_write(content: &ClipboardContent) -> Result<(), String> {
+    use std::io::Write as _;
+    let Some(text) = content.text.as_deref().or(content.html.as_deref()) else {
+        return Err("writing image-only clipboard content requires a UI clipboard backend".to_owned());
     };
-    require_any_cap(meta.grants, &[capability])?;
-    Err(unavailable("the clipboard"))
+    #[cfg(target_os = "windows")]
+    {
+        let mut child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "$input | Set-Clipboard"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("clipboard write failed: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err("clipboard write failed".to_owned())
+        };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("clipboard write failed: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        return if status.success() {
+            Ok(())
+        } else {
+            Err("clipboard write failed".to_owned())
+        };
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let mut child = std::process::Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .or_else(|_| {
+                std::process::Command::new("xclip")
+                    .args(["-selection", "clipboard", "-i"])
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+            })
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("clipboard write failed: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("clipboard write failed: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("clipboard write failed".to_owned())
+        }
+    }
+}
+
+fn handle_clipboard(
+    ctx: &PluginHostContext,
+    meta: &HostCallMeta<'_>,
+    func: &str,
+    args: &[Value],
+) -> HostResult {
+    match func {
+        "write" => {
+            require_any_cap(meta.grants, &["clipboard.write"])?;
+            let raw = arg(args, 0);
+            let text = opt_string(field(raw, "text"), "content.text")?.map(str::to_owned);
+            let html = opt_string(field(raw, "html"), "content.html")?.map(str::to_owned);
+            let image_png = match field(raw, "imagePng") {
+                Value::Null => None,
+                val => Some(bytes_arg(val)?),
+            };
+            let total_bytes = text.as_ref().map_or(0, String::len)
+                + html.as_ref().map_or(0, String::len)
+                + image_png.as_ref().map_or(0, Vec::len);
+            if total_bytes > MAX_CLIPBOARD_BYTES {
+                return Err(ComponentImportError::limit_exceeded(format!(
+                    "clipboard content is limited to {MAX_CLIPBOARD_BYTES} bytes"
+                )));
+            }
+            {
+                let mut writes = ctx
+                    .clipboard_writes
+                    .lock()
+                    .map_err(|_| ComponentImportError::Trap("clipboard state poisoned".to_owned()))?;
+                let bucket = writes.entry(meta.plugin_id.to_owned()).or_default();
+                let now = Instant::now();
+                let cutoff = Duration::from_secs(1);
+                while bucket
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= cutoff)
+                {
+                    bucket.pop_front();
+                }
+                if bucket.len() >= MAX_CLIPBOARD_WRITES_PER_SEC {
+                    return Err(ComponentImportError::limit_exceeded(
+                        "at most 10 clipboard writes per second",
+                    ));
+                }
+                bucket.push_back(now);
+            }
+            let content = ClipboardContent {
+                text,
+                html,
+                image_png,
+            };
+            if let Some(backend) = &ctx.clipboard_backend {
+                backend.write(&content).map_err(internal)?;
+                return Ok(Value::Null);
+            }
+            #[cfg(not(test))]
+            {
+                native_clipboard_write(&content)
+                    .map_err(|e| ComponentImportError::unavailable(e))?;
+                return Ok(Value::Null);
+            }
+            #[cfg(test)]
+            Err(unavailable("the clipboard"))
+        }
+        "read" => {
+            require_any_cap(meta.grants, &["clipboard.read"])?;
+            if let Some(confirm) = &ctx.clipboard_confirm_handler {
+                let already_confirmed = ctx
+                    .clipboard_read_confirmed
+                    .lock()
+                    .map(|set| set.contains(meta.plugin_id))
+                    .unwrap_or(false);
+                if !already_confirmed {
+                    if !confirm(meta.plugin_id) {
+                        return Err(ComponentImportError::permission_denied("clipboard.read"));
+                    }
+                    if let Ok(mut set) = ctx.clipboard_read_confirmed.lock() {
+                        set.insert(meta.plugin_id.to_owned());
+                    }
+                }
+            }
+            let content = if let Some(backend) = &ctx.clipboard_backend {
+                backend.read().map_err(internal)?
+            } else {
+                #[cfg(not(test))]
+                {
+                    native_clipboard_read().map_err(ComponentImportError::unavailable)?
+                }
+                #[cfg(test)]
+                {
+                    return Err(unavailable("the clipboard"));
+                }
+            };
+            Ok(json!({
+                "text": content.text,
+                "html": content.html,
+                "imagePng": content.image_png.as_deref().map(bytes_value),
+            }))
+        }
+        other => Err(unavailable(format_args!("clipboard.{other}"))),
+    }
 }
 
 // ============================================================================
@@ -2991,6 +4317,41 @@ mod tests {
                         check(inner, item, at);
                     }
                 }
+                TypeDefKind::Result(result) => {
+                    let tag = value
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .unwrap_or_else(|| panic!("{at}: {value} has no result tag"));
+                    match tag {
+                        "ok" => {
+                            if let Some(ok) = &result.ok {
+                                check(
+                                    ok,
+                                    value.get("val").unwrap_or(&Value::Null),
+                                    &format!("{at}.ok"),
+                                );
+                            }
+                        }
+                        "err" => {
+                            if let Some(err) = &result.err {
+                                check(
+                                    err,
+                                    value.get("val").unwrap_or(&Value::Null),
+                                    &format!("{at}.err"),
+                                );
+                            }
+                        }
+                        other => panic!("{at}: unexpected result tag {other:?}"),
+                    }
+                }
+                TypeDefKind::Handle(_) => {
+                    assert!(
+                        value.is_u64()
+                            || (value.get("$zinc-resource").is_some()
+                                && value.get("id").is_some()),
+                        "{at}: {value} is not a resource handle"
+                    );
+                }
                 other => panic!("{at}: unexpected type {}", other.as_str()),
             }
         }
@@ -3330,6 +4691,7 @@ mod tests {
     fn calls_that_are_not_wired_say_so() {
         let mut host = Host::new("unwired");
         host.grant(&["clipboard.write", "library.read", "library.write"]);
+        // Without a clipboard backend attached in tests, clipboard answers `unavailable`.
         let reply = host
             .call("clipboard", "write", json!([{ "text": "copied" }]))
             .unwrap_err();
@@ -3338,14 +4700,14 @@ mod tests {
             .call("library", "find-duplicates", json!([null]))
             .unwrap_err();
         assert_eq!(reply["tag"], "unavailable");
-        // `net` calls fail with `net-error` values, which have no `unavailable` case.
+        // `net` calls check granted hosts and report `blocked` for ungranted destinations.
         let request = get("https://example.org/");
         let reply = host
             .call("net", "send-streamed", json!([request]))
             .unwrap_err();
-        assert_eq!(reply["tag"], "other");
+        assert_eq!(reply["tag"], "blocked");
         let reply = host.call("net", "send-many", json!([[request]])).unwrap();
-        assert_eq!(reply[0]["val"]["tag"], "other");
+        assert_eq!(reply[0]["val"]["tag"], "blocked");
         let meta = HostCallMeta {
             plugin_id: "tests@zinc.test",
             grants: Some(&host.grants),
@@ -3361,6 +4723,222 @@ mod tests {
                 "{iface}.{func}: {reply:?}"
             );
         }
+    }
+
+    #[test]
+    fn saved_searches_crud_and_query_scope_work_in_wit_shapes() {
+        let mut host = Host::new("saved-searches");
+        host.grant(&["library.read", "library.write"]);
+        host.apply(json!([
+            paper("AAAA1111", "Liver Perfusion Outcomes"),
+            paper("BBBB2222", "Quantum Error Correction"),
+        ]))
+        .unwrap();
+
+        let conditions = host
+            .call("library", "list-search-conditions", json!([]))
+            .unwrap();
+        assert!(conditions.as_array().is_some_and(|a| !a.is_empty()));
+
+        let def = json!({
+            "conditions": [{
+                "condition": "title",
+                "operator": "contains",
+                "value": "Perfusion",
+                "required": false,
+            }],
+            "options": {
+                "join": "all",
+                "includeParentsAndChildren": false,
+                "searchSubcollections": false,
+                "topLevelOnly": false,
+                "includeTrash": false,
+            }
+        });
+        let created = host
+            .apply(json!([{
+                "tag": "create-saved-search",
+                "val": { "key": "SRCH0001", "name": "Perfusion", "definition": def }
+            }]))
+            .unwrap();
+        assert_eq!(created["created"], json!(["SRCH0001"]));
+
+        let listed = host
+            .call("library", "list-saved-searches", json!([null]))
+            .unwrap();
+        assert_eq!(listed.as_array().map(Vec::len), Some(1));
+        assert_eq!(listed[0]["name"], "Perfusion");
+
+        let got = host
+            .call("library", "get-saved-search", json!(["SRCH0001"]))
+            .unwrap();
+        assert_eq!(got["key"], "SRCH0001");
+
+        let query = json!({
+            "scope": { "tag": "saved-search", "val": "SRCH0001" },
+            "tags": [], "textMode": "everything", "expand": {},
+            "fields": [], "sort": [], "limit": 0, "offset": 0,
+        });
+        let keys = host.call("library", "query-keys", json!([query])).unwrap();
+        assert_eq!(keys, json!(["AAAA1111"]));
+
+        // Erasing a saved search requires `library.erase`.
+        let denied = host
+            .apply(json!([{ "tag": "erase-saved-search", "val": "SRCH0001" }]))
+            .unwrap_err();
+        assert_eq!(denied["error"]["val"], "library.erase");
+
+        host.grant(&["library.read", "library.write", "library.erase"]);
+        host.apply(json!([{
+            "tag": "update-saved-search",
+            "val": { "key": "SRCH0001", "name": "Renamed Search" }
+        }]))
+        .unwrap();
+        assert_eq!(
+            host.call("library", "get-saved-search", json!(["SRCH0001"])).unwrap()["name"],
+            "Renamed Search"
+        );
+        host.apply(json!([{ "tag": "erase-saved-search", "val": "SRCH0001" }]))
+            .unwrap();
+        let after = host
+            .call("library", "list-saved-searches", json!([null]))
+            .unwrap();
+        assert_eq!(after, json!([]));
+    }
+
+    #[test]
+    fn citations_support_locators_affixes_locale_and_rtf() {
+        let mut host = Host::new("cite-locators");
+        host.grant(&["library.write", "library.cite"]);
+        let data = json!({
+            "itemType": "journalArticle", "title": "Attention Is All You Need", "date": "2017",
+            "creators": [{ "creatorType": "author", "firstName": "Ashish", "lastName": "Vaswani" }],
+        });
+        host.apply(json!([item("CITE0001", data)])).unwrap();
+
+        let request = json!({
+            "items": [{
+                "key": "CITE0001",
+                "label": "page",
+                "locator": "42",
+                "prefix": "see ",
+                "suffix": " for details",
+                "suppressAuthor": false,
+                "authorOnly": false,
+            }],
+            "style": "apa",
+            "locale": "en-US",
+            "mode": "citation",
+            "formats": { "text": true, "html": true, "rtf": true },
+        });
+        let formatted = host.call("cite", "format", json!([request])).unwrap();
+        let text = formatted["text"].as_str().unwrap();
+        assert!(text.contains("Vaswani"), "{text}");
+        assert!(text.contains("42"), "{text}");
+        assert!(text.contains("see "), "{text}");
+        assert!(text.contains("for details"), "{text}");
+        assert!(formatted["rtf"].as_str().is_some_and(|r| !r.is_empty()));
+    }
+
+    #[test]
+    fn clipboard_backend_enforces_permissions_size_and_rate_limits() {
+        struct MemClipboard(Mutex<ClipboardContent>);
+        impl PluginClipboardBackend for MemClipboard {
+            fn read(&self) -> Result<ClipboardContent, String> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn write(&self, content: &ClipboardContent) -> Result<(), String> {
+                *self.0.lock().unwrap() = content.clone();
+                Ok(())
+            }
+        }
+        let mut host = Host::new("clipboard");
+        let mem = Arc::new(MemClipboard(Mutex::new(ClipboardContent::default())));
+        host.ctx = host
+            .ctx
+            .clone()
+            .with_clipboard_backend(mem)
+            .with_clipboard_confirm_handler(|_| true);
+        host.grant(&["clipboard.read", "clipboard.write"]);
+
+        host.call(
+            "clipboard",
+            "write",
+            json!([{ "text": "hello", "html": "<b>hello</b>" }]),
+        )
+        .unwrap();
+        let read = host.call("clipboard", "read", json!([])).unwrap();
+        assert_eq!(read["text"], "hello");
+        assert_eq!(read["html"], "<b>hello</b>");
+
+        // Rate limit: 10 writes per second (we already made 1 above).
+        for _ in 0..9 {
+            host.call("clipboard", "write", json!([{ "text": "x" }]))
+                .unwrap();
+        }
+        let limited = host
+            .call("clipboard", "write", json!([{ "text": "overflow" }]))
+            .unwrap_err();
+        assert_eq!(limited["tag"], "limit-exceeded");
+    }
+
+    #[test]
+    fn cookie_jars_and_streaming_work_over_loopback() {
+        let port = serve(
+            "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc123; Path=/\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world".to_owned(),
+        );
+        let mut host = Host::new("net-stream");
+        host.grants.net_hosts = vec![format!("http://127.0.0.1:{port}")];
+
+        let req = json!({
+            "method": "GET",
+            "url": format!("http://127.0.0.1:{port}/data"),
+            "headers": [],
+            "redirect": "follow",
+            "cookies": { "tag": "jar", "val": "auth" },
+            "bypassCache": false,
+        });
+        let streamed = host.call("net", "send-streamed", json!([req.clone()])).unwrap();
+        assert_eq!(streamed["status"], 200);
+        let rep = streamed["body"]["id"].clone();
+
+        let meta = HostCallMeta {
+            plugin_id: "tests@zinc.test",
+            grants: Some(&host.grants),
+            manifest: None,
+            plugin_dir: Some(&host.dir),
+            fallback_secrets_dir: None,
+        };
+        let chunk1 = dispatch_host_import(&host.ctx, &meta, "net", "[method]body-reader.read", &[rep.clone(), json!(5)])
+            .unwrap()
+            .unwrap();
+        let chunk2 = dispatch_host_import(&host.ctx, &meta, "net", "[method]body-reader.read", &[rep.clone(), json!(64)])
+            .unwrap()
+            .unwrap();
+        let eof = dispatch_host_import(&host.ctx, &meta, "net", "[method]body-reader.read", &[rep.clone(), json!(64)])
+            .unwrap()
+            .unwrap();
+        let mut combined = bytes_arg(&chunk1).unwrap();
+        combined.extend(bytes_arg(&chunk2).unwrap());
+        assert_eq!(combined, b"hello world");
+        assert_eq!(eof, Value::Null);
+        dispatch_host_import(&host.ctx, &meta, "net", "[method]body-reader.close", &[rep])
+            .unwrap();
+
+        let cookies = host
+            .call("net", "list-cookies", json!(["auth", "127.0.0.1"]))
+            .unwrap();
+        assert_eq!(cookies, json!([{ "name": "sid", "value": "abc123" }]));
+        host.call("net", "clear-cookie-jar", json!(["auth"])).unwrap();
+        assert_eq!(
+            host.call("net", "list-cookies", json!(["auth", "127.0.0.1"]))
+                .unwrap(),
+            json!([])
+        );
+
+        let many = host.call("net", "send-many", json!([[req]])).unwrap();
+        assert_eq!(many[0]["tag"], "ok");
+        assert_eq!(many[0]["val"]["body"], bytes_value(b"hello world"));
     }
 
     #[test]

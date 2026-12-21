@@ -3,69 +3,37 @@
 //! Supports three modes switched from the top header bar:
 //! - **Edit** (default): built-in WYSIWYG [`RichTextEditor`] with a clean formatting toolbar and
 //!   full Zotero HTML metadata round-tripping via `zn_richtext::html::{parse_note, serialize_note}`.
-//! - **Read**: distraction-free editorial reader in a centered `760px` column with comfortable
-//!   typography, clickable citations, links, and PDF annotation back-links.
+//! - **Read**: distraction-free editorial reader in a centered `760px` column rendered directly
+//!   from `zn_richtext::model::Document` with clickable citations, links, and PDF annotation
+//!   back-links.
 //! - **Source**: the note's text in a multiline [`ZnTextInput`], as Markdown when that can hold
 //!   everything in it, else as its HTML ([`note_editable_source`]).
 //!
-//! If a note cannot be parsed by the rich editor, the tab opens cleanly in **Source** mode.
-//! Notes saved by a newer Zotero schema (`data-schema-version` above the editor's own) open
-//! read-only so unknown content is never overwritten.
-//!
-//! Persistence goes through [`write_note`]: `AppState::save_note_html`, or
-//! `AppState::save_note_copy` if the note changed elsewhere since it was opened, after which the
-//! tab moves to that copy. A tab without unsaved edits reloads a note changed elsewhere.
-
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::Read;
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
-use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
-use std::rc::Rc;
-use std::ops::Range;
-use std::time::Duration;
+//! Load, dirty tracking, debounce, flush, trash checks, conflict copies, and image resolution
+//! are shared with the item pane through [`NoteSession`].
 
 use gpui::{
-    AnyElement, AsyncApp, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontStyle,
-    FontWeight, HighlightStyle, Hsla, ObjectFit, Render, ScrollHandle, SharedString, Stateful,
-    StrikethroughStyle, StyledText, Subscription, UnderlineStyle, WeakEntity, Window, div, img,
-    prelude::*, px,
+    Context, Div, Entity, FocusHandle, Focusable, FontWeight, Render, ScrollHandle, SharedString,
+    Stateful, Subscription, Window, div, prelude::*, px,
 };
 use serde_json::{Value, json};
-use zn_richtext::html::{NoteMeta, parse_note, serialize_note};
-#[cfg(not(target_arch = "wasm32"))]
-use zn_richtext::model::InlineKind;
-use zn_richtext::model::Document;
-use zn_ui_richtext::{ImageResolver, RichTextEditor, RichTextEvent};
+use zn_ui_richtext::{RichTextEditor, RichTextEvent};
 use zn_ui_state::{ActiveTab, AppState, ToastKind};
-use zn_ui_theme::bidi::{BlockAlign, Dir, auto_bidi, bidi_isolate, block_align, block_dir, is_rtl};
+use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, hot_call, icon,
     parse_hex_color, with_alpha,
 };
 
-use crate::native_note::{
-    NoteSaveOutcome, NoteWrite, citation_labels, is_detail_deleted, stored_note_html, write_note,
+use crate::note_session::{
+    NoteFlush, NoteSaveOutcome, NoteSession, is_detail_deleted, note_html_from_source,
+    open_cited_item, open_note_link, stored_note_html,
 };
 use crate::note_toolbar::{
-    HIGHLIGHT_PALETTE, NotePanel, TEXT_PALETTE, ToolbarState, cited_item_key,
-    normalize_link_target,
+    HIGHLIGHT_PALETTE, NotePanel, TEXT_PALETTE, ToolbarState, normalize_link_target,
 };
-use crate::rich_note::{
-    NoteBlock, NoteInline, note_editable_source, note_html_from_source, parse_note_source,
-    parse_zotero_note_html, serialize_zotero_note_html,
-};
-use crate::util::{first_note_title, open_external_url_in_app, parse_css_color};
-
-/// How long after the last edit the note auto-saves.
-const NOTE_TAB_SAVE_DEBOUNCE: Duration = Duration::from_millis(450);
-
-/// Largest attachment file loaded as an inline image in the rich editor.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_NOTE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+use crate::rich_note::{NoteRenderStyle, render_note_document, render_note_html};
+use crate::util::first_note_title;
 
 /// Active view mode inside a full-screen Note tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,36 +45,19 @@ enum NoteTabMode {
 
 /// Full-screen distraction-free Note Editor & Reader tab view.
 pub struct NoteTabView {
-    note_key: String,
     state: Entity<AppState>,
     focus_handle: FocusHandle,
     mode: NoteTabMode,
-    editor: Option<Entity<RichTextEditor>>,
-    editor_sub: Option<Subscription>,
+    session: NoteSession,
     source_input: Entity<ZnTextInput>,
-    /// `source_input` holds the note's HTML rather than Markdown.
-    source_is_html: bool,
     /// What [`change_stamp`] returned when the stored note was last looked at.
     seen: (u64, bool),
     link_input: Entity<ZnTextInput>,
-    meta: Option<NoteMeta>,
-    loaded_html: String,
     title: String,
     parent_key: Option<String>,
     parent_title: Option<String>,
     word_count: usize,
-    missing: bool,
-    newer_schema: bool,
-    parse_failed: bool,
-    dirty: bool,
-    /// `true` when the latest unsaved edits live in `source_input`; `false` when in `editor`.
-    dirty_from_source: bool,
-    save_error: Option<String>,
-    save_gen: u64,
-    sel: Value,
     panel: NotePanel,
-    pending_link: Option<bool>,
-    pending_link_open: bool,
     reader_scroll: ScrollHandle,
     source_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
@@ -151,9 +102,8 @@ impl NoteTabView {
         let seen = change_stamp(state.read(cx), &note_key);
 
         // Load initial note HTML and optional parent item title from the database.
-        let (missing, loaded_html, parent_key, parent_title, is_readonly_lib) = {
+        let (missing, loaded_html, parent_key, parent_title) = {
             let st = state.read(cx);
-            let readonly = st.is_active_library_readonly();
             match zn_db::db::items::get_item_detail(st.db(), &note_key)
                 .ok()
                 .flatten()
@@ -184,9 +134,9 @@ impl NoteTabView {
                                     .map(str::to_owned)
                             })
                     });
-                    (false, html, pkey, ptitle, readonly)
+                    (false, html, pkey, ptitle)
                 }
-                _ => (true, String::new(), None, None, readonly),
+                _ => (true, String::new(), None, None),
             }
         };
 
@@ -201,41 +151,41 @@ impl NoteTabView {
             count_note_words(&loaded_html)
         };
 
+        let mut session = NoteSession {
+            note_key: Some(note_key),
+            loaded_html,
+            missing,
+            ..NoteSession::default()
+        };
+        if missing {
+            session.loaded_html.clear();
+        }
+
         let mut view = Self {
-            note_key: note_key.clone(),
             state,
             focus_handle,
             mode: NoteTabMode::Edit,
-            editor: None,
-            editor_sub: None,
+            session,
             source_input,
-            source_is_html: false,
             seen,
             link_input,
-            meta: None,
-            loaded_html,
             title,
             parent_key,
             parent_title,
             word_count,
-            missing,
-            newer_schema: false,
-            parse_failed: false,
-            dirty: false,
-            dirty_from_source: false,
-            save_error: None,
-            save_gen: 0,
-            sel: Value::Null,
             panel: NotePanel::None,
-            pending_link: None,
-            pending_link_open: false,
             reader_scroll: ScrollHandle::new(),
             source_scroll: ScrollHandle::new(),
             _subs: vec![sub_source, sub_link, sub_quit, sub_state],
         };
 
-        if !view.missing {
-            view.init_editor_from_loaded_html(is_readonly_lib, window, cx);
+        if !view.session.missing {
+            if !view.load_rich_editor(false, true, window, cx) {
+                view.mode = NoteTabMode::Source;
+                view.session.sync_source_input(&view.source_input, cx);
+                let fh = view.source_input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+            }
             view.sync_tab_title(cx);
         }
 
@@ -243,7 +193,7 @@ impl NoteTabView {
     }
 
     pub fn note_key(&self) -> &str {
-        &self.note_key
+        self.session.note_key.as_deref().unwrap_or("")
     }
 
     /// Save unsaved edits now. Called when the window closes, when Zinc quits and before this
@@ -255,172 +205,61 @@ impl NoteTabView {
     /// Show what the note holds now after it was changed elsewhere (sync, the item pane) while
     /// this tab had no unsaved edits.
     fn on_state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let seen = change_stamp(self.state.read(cx), &self.note_key);
+        let seen = change_stamp(self.state.read(cx), self.note_key());
         if seen == self.seen {
             return;
         }
         self.seen = seen;
-        if self.dirty || self.missing {
+        if self.session.dirty || self.session.missing {
             return;
         }
-        let Some(stored) = stored_note_html(self.state.read(cx), &self.note_key) else {
+        let Some(stored) = stored_note_html(self.state.read(cx), self.note_key()) else {
             return;
         };
-        if stored == self.loaded_html {
+        if stored == self.session.loaded_html {
             return;
         }
-        self.loaded_html = stored;
-        self.title = first_note_title(&self.loaded_html);
-        self.word_count = count_note_words(&self.loaded_html);
+        self.session.loaded_html = stored;
+        self.title = first_note_title(&self.session.loaded_html);
+        self.word_count = count_note_words(&self.session.loaded_html);
         self.sync_tab_title(cx);
-        if self.editor.is_some() {
-            let _ = self.reload_editor_doc(false, window, cx);
+        if self.session.editor.is_some() {
+            let _ = self.load_rich_editor(true, false, window, cx);
         }
-        if self.editor.is_none() || self.mode == NoteTabMode::Source {
-            self.fill_source(cx);
+        if self.session.editor.is_none() || self.mode == NoteTabMode::Source {
+            self.session.sync_source_input(&self.source_input, cx);
         }
         cx.notify();
     }
 
-    /// Show the stored note in the source box.
-    fn fill_source(&mut self, cx: &mut Context<Self>) {
-        let (source, is_html) = note_editable_source(&self.loaded_html);
-        self.source_is_html = is_html;
-        self.source_input.update(cx, |inp, cx| {
-            inp.set_text(source, cx);
-        });
-    }
-
-    fn init_editor_from_loaded_html(
+    fn load_rich_editor(
         &mut self,
-        is_readonly_lib: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match parse_note(&self.loaded_html) {
-            Ok((doc, meta)) => {
-                let newer = meta.is_newer_than_editor();
-                let labels = citation_labels(&doc, &meta);
-                let image_resolver = self.attachment_image_resolver(&doc, cx);
-                let read_only = newer || is_readonly_lib;
-
-                let editor = cx.new(|cx| {
-                    let mut ed = RichTextEditor::new(doc, window, cx);
-                    ed.set_placeholder(
-                        if read_only {
-                            "This note is empty."
-                        } else {
-                            "Start writing…"
-                        },
-                        cx,
-                    );
-                    ed.set_citation_labels(labels, cx);
-                    ed.set_image_resolver(image_resolver, cx);
-                    ed.set_read_only(read_only, cx);
-                    ed
-                });
-                let sub = cx.subscribe_in(
-                    &editor,
-                    window,
-                    |this, editor, event: &RichTextEvent, window, cx| {
-                        hot_call(|| this.on_editor_event(editor, event, window, cx))
-                    },
-                );
-                self.sel = editor.read(cx).selection_state();
-                self.meta = Some(meta);
-                self.newer_schema = newer;
-                self.parse_failed = false;
-                self.editor_sub = Some(sub);
-                let fh = editor.focus_handle(cx);
-                self.editor = Some(editor);
-                if !read_only {
-                    window.focus(&fh, cx);
-                }
-            }
-            Err(_) => {
-                // Fall back cleanly to plain Markdown/HTML source editing.
-                self.parse_failed = true;
-                self.editor = None;
-                self.editor_sub = None;
-                self.meta = None;
-                self.newer_schema = false;
-                self.mode = NoteTabMode::Source;
-                self.fill_source(cx);
-                let fh = self.source_input.read(cx).focus_handle(cx);
-                window.focus(&fh, cx);
-            }
-        }
-    }
-
-    fn reload_editor_doc(
-        &mut self,
+        reuse_editor: bool,
         focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let is_readonly_lib = self.state.read(cx).is_active_library_readonly();
-        match parse_note(&self.loaded_html) {
-            Ok((doc, meta)) => {
-                let newer = meta.is_newer_than_editor();
-                let labels = citation_labels(&doc, &meta);
-                let image_resolver = self.attachment_image_resolver(&doc, cx);
-                let read_only = newer || is_readonly_lib;
-                self.meta = Some(meta);
-                self.newer_schema = newer;
-                self.parse_failed = false;
-
-                if let Some(editor) = self.editor.clone() {
-                    editor.update(cx, |ed, cx| {
-                        ed.set_document(doc, cx);
-                        ed.set_citation_labels(labels, cx);
-                        ed.set_image_resolver(image_resolver, cx);
-                        ed.set_read_only(read_only, cx);
-                        ed.set_placeholder(
-                            if read_only {
-                                "This note is empty."
-                            } else {
-                                "Start writing…"
-                            },
-                            cx,
-                        );
-                    });
-                    self.sel = editor.read(cx).selection_state();
-                    if focus && !read_only {
-                        let fh = editor.focus_handle(cx);
-                        window.focus(&fh, cx);
-                    }
-                } else {
-                    self.init_editor_from_loaded_html(is_readonly_lib, window, cx);
-                }
-                true
-            }
-            Err(_) => {
-                self.parse_failed = true;
-                false
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn attachment_image_resolver(&self, doc: &Document, cx: &Context<Self>) -> Option<ImageResolver> {
-        let st = self.state.read(cx);
-        let files: HashMap<String, PathBuf> = image_attachment_keys(doc)
-            .into_iter()
-            .filter_map(|key| {
-                let (path, _url) = st.resolve_attachment_path_and_url(&key);
-                path.filter(|p| !p.is_empty()).map(|p| (key, PathBuf::from(p)))
-            })
-            .collect();
-        (!files.is_empty()).then(|| files_resolver(files, MAX_NOTE_IMAGE_BYTES))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn attachment_image_resolver(&self, _doc: &Document, _cx: &Context<Self>) -> Option<ImageResolver> {
-        None
+        let key = self.note_key().to_owned();
+        let html = self.session.loaded_html.clone();
+        let state_ref = &self.state;
+        self.session.load_rich(
+            key,
+            html,
+            is_readonly_lib,
+            focus,
+            reuse_editor,
+            |att_key, cx| state_ref.read(cx).resolve_attachment_path_and_url(att_key).0,
+            |this: &mut Self, editor, event, window, cx| {
+                this.on_editor_event(editor, event, window, cx)
+            },
+            window,
+            cx,
+        )
     }
 
     fn is_read_only(&self, cx: &Context<Self>) -> bool {
-        self.newer_schema || self.state.read(cx).is_active_library_readonly()
+        self.session.newer_schema || self.state.read(cx).is_active_library_readonly()
     }
 
     fn on_editor_event(
@@ -432,24 +271,23 @@ impl NoteTabView {
     ) {
         match event {
             RichTextEvent::Changed => {
-                self.dirty = true;
-                self.dirty_from_source = false;
-                self.save_error = None;
-                self.save_gen = self.save_gen.wrapping_add(1);
+                self.session.mark_editor_dirty();
                 self.refresh_metrics_from_editor(cx);
-                self.schedule_save(cx);
+                self.session.schedule_autosave(cx, Self::on_autosave_timer);
                 cx.notify();
             }
             RichTextEvent::SelectionChanged(v) => {
-                self.sel = v.clone();
+                self.session.sel = v.clone();
                 cx.notify();
             }
             RichTextEvent::LinkRequested => {
-                self.pending_link_open = true;
+                self.session.pending_link_open = true;
                 cx.notify();
             }
-            RichTextEvent::LinkClicked(url) => self.open_note_link(url, cx),
-            RichTextEvent::CitationClicked(attrs) => self.open_cited_item(attrs, cx),
+            RichTextEvent::LinkClicked(url) => open_note_link(&self.state, url, cx),
+            RichTextEvent::CitationClicked(attrs) => {
+                open_cited_item(&self.state, attrs, None, true, cx)
+            }
         }
     }
 
@@ -461,12 +299,9 @@ impl NoteTabView {
     ) {
         match event {
             TextInputEvent::Changed(text) => {
-                self.dirty = true;
-                self.dirty_from_source = true;
-                self.save_error = None;
-                self.save_gen = self.save_gen.wrapping_add(1);
+                self.session.mark_source_dirty();
                 self.refresh_metrics_from_source(text, cx);
-                self.schedule_save(cx);
+                self.session.schedule_autosave(cx, Self::on_autosave_timer);
                 cx.notify();
             }
             TextInputEvent::Submit(_) => {
@@ -487,15 +322,22 @@ impl NoteTabView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TextInputEvent::Submit(_) => self.pending_link = Some(true),
-            TextInputEvent::Cancel => self.pending_link = Some(false),
+            TextInputEvent::Submit(_) => self.session.pending_link = Some(true),
+            TextInputEvent::Cancel => self.session.pending_link = Some(false),
             TextInputEvent::Changed(_) => return,
         }
         cx.notify();
     }
 
+    fn on_autosave_timer(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if self.session.save_gen == generation {
+            let _ = self.flush_internal(false, cx);
+            cx.notify();
+        }
+    }
+
     fn refresh_metrics_from_editor(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_ref() else {
+        let Some(editor) = self.session.editor.as_ref() else {
             return;
         };
         let plain = editor.read(cx).document().plain_text();
@@ -508,12 +350,8 @@ impl NoteTabView {
     }
 
     fn refresh_metrics_from_source(&mut self, source: &str, cx: &mut Context<Self>) {
-        let (plain, extracted_title) = if self.source_is_html {
-            zn_notes::note_plain_text_and_title(source)
-        } else {
-            let html = serialize_zotero_note_html(&parse_note_source(source));
-            zn_notes::note_plain_text_and_title(&html)
-        };
+        let html = note_html_from_source(source, self.session.source_is_html);
+        let (plain, extracted_title) = zn_notes::note_plain_text_and_title(&html);
         self.word_count = count_plain_words(&plain);
         let new_title = if extracted_title.is_empty() {
             "Untitled note".to_owned()
@@ -527,100 +365,51 @@ impl NoteTabView {
     }
 
     fn sync_tab_title(&mut self, cx: &mut Context<Self>) {
-        let key = self.note_key.clone();
+        let key = self.note_key().to_owned();
         let title = self.title.clone();
         self.state.update(cx, |st, cx| {
             st.update_note_tab_title(&key, &title, cx);
         });
     }
 
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        let generation = self.save_gen;
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor().timer(NOTE_TAB_SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |view, cx| {
-                if view.save_gen == generation {
-                    let _ = view.flush_internal(false, cx);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn current_serialized_html(&self, cx: &Context<Self>) -> Option<String> {
-        if self.dirty_from_source || self.editor.is_none() {
-            let source = self.source_input.read(cx).text();
-            Some(note_html_from_source(source, self.source_is_html))
-        } else {
-            let editor = self.editor.as_ref()?;
-            let meta = self.meta.as_ref()?;
-            Some(serialize_note(editor.read(cx).document(), meta))
-        }
-    }
-
     fn flush_internal(&mut self, closing: bool, cx: &mut Context<Self>) -> NoteSaveOutcome {
-        if !self.dirty || self.missing || self.newer_schema {
-            return NoteSaveOutcome::Nothing;
-        }
-        let Some(html) = self.current_serialized_html(cx) else {
-            return NoteSaveOutcome::Nothing;
-        };
-
-        match write_note(&self.state, &self.note_key, &self.loaded_html, html, closing, cx) {
-            NoteWrite::Unchanged(stored) => {
-                self.dirty = false;
-                self.save_error = None;
-                self.loaded_html = stored;
-                NoteSaveOutcome::Nothing
-            }
-            NoteWrite::Saved(stored) => {
-                self.loaded_html = stored;
-                self.dirty = false;
-                self.save_error = None;
-                self.title = first_note_title(&self.loaded_html);
-                self.word_count = count_note_words(&self.loaded_html);
+        let flush = self
+            .session
+            .flush(&self.state, Some(&self.source_input), closing, cx);
+        let outcome = flush.outcome();
+        match flush {
+            NoteFlush::Saved { after_html, .. } => {
+                self.title = first_note_title(&after_html);
+                self.word_count = count_note_words(&after_html);
                 self.sync_tab_title(cx);
                 cx.notify();
-                NoteSaveOutcome::Saved
             }
-            NoteWrite::Copied { key, html } => {
-                self.loaded_html = html;
-                self.dirty = false;
-                self.save_error = None;
-                self.title = first_note_title(&self.loaded_html);
-                self.retarget(key, cx);
+            NoteFlush::SavedAsCopy {
+                original_key,
+                copy_key,
+                html,
+            } => {
+                self.title = first_note_title(&html);
+                self.word_count = count_note_words(&html);
+                self.retarget(original_key, copy_key, cx);
                 cx.notify();
-                NoteSaveOutcome::SavedAsCopy
             }
-            NoteWrite::Gone => {
-                self.dirty = false;
-                self.missing = true;
-                NoteSaveOutcome::Nothing
-            }
-            NoteWrite::Failed(reason) => {
-                self.save_error = Some(reason);
-                NoteSaveOutcome::Failed
-            }
+            NoteFlush::Nothing | NoteFlush::Gone | NoteFlush::Failed(_) => {}
         }
+        outcome
     }
 
-    /// The edits went into the separate note `copy`: point this view and its tab at it, so later
-    /// saves go there too and do not make another copy each time.
-    fn retarget(&mut self, copy: String, cx: &mut Context<Self>) {
-        let old = std::mem::replace(&mut self.note_key, copy);
-        let (key, title, parent) = (
-            self.note_key.clone(),
-            self.title.clone(),
-            self.parent_key.clone(),
-        );
+    /// The edits went into the separate note `copy`: point this view's tab at it, so later saves
+    /// go there too and do not make another copy each time.
+    fn retarget(&mut self, old: String, copy: String, cx: &mut Context<Self>) {
+        let (title, parent) = (self.title.clone(), self.parent_key.clone());
         self.state.update(cx, |st, cx| {
             // The tab is already gone when the save is the one made while closing it.
             if !st.note_tabs.iter().any(|t| t.id == old) {
                 return;
             }
             let active = st.active_tab.clone();
-            st.open_note_tab(&key, &title, parent, None, cx);
+            st.open_note_tab(&copy, &title, parent, None, cx);
             st.close_note_tab(&old, cx);
             if active != ActiveTab::Note(old) {
                 st.active_tab = active;
@@ -633,7 +422,7 @@ impl NoteTabView {
             return;
         }
         // Always persist pending edits before moving between modes.
-        if self.dirty {
+        if self.session.dirty {
             let outcome = self.flush_internal(false, cx);
             if outcome == NoteSaveOutcome::Failed {
                 cx.notify();
@@ -645,13 +434,12 @@ impl NoteTabView {
         let prev = self.mode;
         match next {
             NoteTabMode::Edit => {
-                if self.newer_schema {
+                if self.session.newer_schema {
                     self.mode = NoteTabMode::Edit;
-                    let _ = self.reload_editor_doc(true, window, cx);
-                } else if prev == NoteTabMode::Source || self.editor.is_none() {
-                    if self.reload_editor_doc(true, window, cx) {
+                    let _ = self.load_rich_editor(true, true, window, cx);
+                } else if prev == NoteTabMode::Source || self.session.editor.is_none() {
+                    if self.load_rich_editor(true, true, window, cx) {
                         self.mode = NoteTabMode::Edit;
-                        self.dirty_from_source = false;
                     } else {
                         self.state.update(cx, |st, cx| {
                             st.toast(
@@ -668,11 +456,11 @@ impl NoteTabView {
                     }
                 } else {
                     self.mode = NoteTabMode::Edit;
-                    self.dirty_from_source = false;
-                    if let Some(editor) = self.editor.clone() {
-                        let ro = self.is_read_only(cx);
-                        editor.update(cx, |ed, cx| ed.set_read_only(ro, cx));
-                        if !ro {
+                    self.session.dirty_from_source = false;
+                    let ro = self.is_read_only(cx);
+                    self.session.set_read_only(ro, true, window, cx);
+                    if !ro {
+                        if let Some(editor) = self.session.editor.clone() {
                             let fh = editor.focus_handle(cx);
                             window.focus(&fh, cx);
                         }
@@ -684,7 +472,7 @@ impl NoteTabView {
                 self.reader_scroll.set_offset(gpui::point(px(0.), px(0.)));
             }
             NoteTabMode::Source => {
-                self.fill_source(cx);
+                self.session.sync_source_input(&self.source_input, cx);
                 self.mode = NoteTabMode::Source;
                 if !self.is_read_only(cx) {
                     let fh = self.source_input.read(cx).focus_handle(cx);
@@ -702,29 +490,21 @@ impl NoteTabView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.editor.clone() else {
-            return;
-        };
-        editor.update(cx, |ed, cx| {
-            ed.run_command(name, &args, window, cx);
-        });
-        self.sel = editor.read(cx).selection_state();
-        let fh = editor.focus_handle(cx);
-        window.focus(&fh, cx);
+        self.session.run_command(name, &args, window, cx);
         cx.notify();
     }
 
     fn toggle_panel(&mut self, panel: NotePanel, window: &mut Window, cx: &mut Context<Self>) {
         if self.panel == panel {
             self.panel = NotePanel::None;
-            if let Some(ed) = self.editor.clone() {
+            if let Some(ed) = self.session.editor.clone() {
                 let fh = ed.focus_handle(cx);
                 window.focus(&fh, cx);
             }
         } else {
             self.panel = panel;
             if panel == NotePanel::Link {
-                let current = self.sel["marks"]["link"]
+                let current = self.session.sel["marks"]["link"]
                     .as_str()
                     .unwrap_or("")
                     .to_owned();
@@ -741,49 +521,11 @@ impl NoteTabView {
         self.panel = NotePanel::None;
         if let Some(href) = normalize_link_target(&raw) {
             self.run_command("setLink", json!({ "href": href }), window, cx);
-        } else if let Some(ed) = self.editor.clone() {
+        } else if let Some(ed) = self.session.editor.clone() {
             let fh = ed.focus_handle(cx);
             window.focus(&fh, cx);
         }
         cx.notify();
-    }
-
-    fn open_note_link(&mut self, url: &str, cx: &mut Context<Self>) {
-        match open_external_url_in_app(url, cx) {
-            Ok(()) => self.state.update(cx, |st, cx| {
-                st.toast("Opened link", Some(url.to_owned()), ToastKind::Info, cx);
-            }),
-            Err(err) => self.state.update(cx, |st, cx| {
-                st.toast("Could not open link", Some(err), ToastKind::Error, cx);
-            }),
-        }
-    }
-
-    fn open_cited_item(&mut self, attrs: &Value, cx: &mut Context<Self>) {
-        let Some(key) = cited_item_key(attrs) else {
-            self.state.update(cx, |st, cx| {
-                st.toast("This citation has no linked item", None, ToastKind::Info, cx);
-            });
-            return;
-        };
-        self.state.update(cx, |st, cx| {
-            let exists = zn_db::db::items::get_item_detail(st.db(), &key)
-                .ok()
-                .flatten()
-                .is_some();
-            if !exists {
-                st.toast(
-                    "Cited item not found in this library",
-                    None,
-                    ToastKind::Info,
-                    cx,
-                );
-                return;
-            }
-            st.active_tab = ActiveTab::Library;
-            let index = st.items.iter().position(|i| i.key == key).unwrap_or(0);
-            st.select_item(key, index, false, false, cx);
-        });
     }
 
     fn jump_to_parent_item(&mut self, cx: &mut Context<Self>) {
@@ -800,14 +542,19 @@ impl NoteTabView {
 
     fn close_tab(&mut self, cx: &mut Context<Self>) {
         self.flush_pending(cx);
-        let key = self.note_key.clone();
+        let key = self.note_key().to_owned();
         self.state.update(cx, |st, cx| {
             st.close_note_tab(&key, cx);
         });
     }
 
-    fn render_header(&self, read_only: bool, theme: &ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
-        let note_key = self.note_key.clone();
+    fn render_header(
+        &self,
+        read_only: bool,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let note_key = self.note_key().to_owned();
         let title_rtl = is_rtl(&self.title);
         let title_display = auto_bidi(&self.title);
         let words_label = format!("{} words", self.word_count);
@@ -872,7 +619,7 @@ impl NoteTabView {
             .flex()
             .flex_none()
             .items_center()
-            .rounded(px(7.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.border_soft)
             .bg(theme.muted)
@@ -907,7 +654,7 @@ impl NoteTabView {
             ));
 
         // Right: word count, save status (+ Save button when dirty), and Close button.
-        let status_el = if self.missing {
+        let status_el = if self.session.missing {
             None
         } else if read_only {
             Some(
@@ -925,8 +672,8 @@ impl NoteTabView {
                     .whitespace_nowrap()
                     .child("Read-only"),
             )
-        } else if self.dirty {
-            let fg = if self.save_error.is_some() {
+        } else if self.session.dirty {
+            let fg = if self.session.save_error.is_some() {
                 theme.error
             } else {
                 theme.amber
@@ -956,7 +703,7 @@ impl NoteTabView {
                             .h(px(theme.fixed_height(24.)))
                             .items_center()
                             .gap(px(4.))
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .bg(theme.primary)
                             .px(px(9.))
                             .cursor_pointer()
@@ -996,7 +743,7 @@ impl NoteTabView {
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .when(!self.missing, |d| {
+            .when(!self.session.missing, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -1015,7 +762,7 @@ impl NoteTabView {
                     .h(px(theme.fixed_height(24.)))
                     .items_center()
                     .gap(px(4.))
-                    .rounded(px(5.))
+                    .rounded(px(theme.radius_sm))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.background)
@@ -1036,7 +783,7 @@ impl NoteTabView {
             );
 
         div()
-            .id(SharedString::from(format!("note-tab-header-{}", self.note_key)))
+            .id(SharedString::from(format!("note-tab-header-{note_key}")))
             .debug_selector(|| "note-tab-header".into())
             .flex()
             .flex_none()
@@ -1068,13 +815,16 @@ impl NoteTabView {
         let active = self.mode == target;
         let hover_bg = with_alpha(theme.foreground, 0.05);
         div()
-            .id(SharedString::from(format!("note-tab-mode-{slug}-{}", self.note_key)))
+            .id(SharedString::from(format!(
+                "note-tab-mode-{slug}-{}",
+                self.note_key()
+            )))
             .debug_selector(move || selector.into())
             .flex()
             .h(px(theme.fixed_height(24.)))
             .items_center()
             .gap(px(5.))
-            .rounded(px(5.))
+            .rounded(px(theme.radius_sm))
             .px(px(9.))
             .cursor_pointer()
             .when(active, |d| d.bg(theme.background))
@@ -1110,16 +860,22 @@ impl NoteTabView {
     }
 
     fn render_formatting_toolbar(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let note_key = &self.note_key;
-        let st = ToolbarState::from_json(&self.sel);
+        let note_key = self.note_key();
+        let st = ToolbarState::from_json(&self.session.sel);
         let panel = self.panel;
 
         macro_rules! cmd_btn {
             ($slug:literal, $icon:literal, $pressed:expr, $cmd:literal) => {
-                tb_icon_btn(format!("nt-{}-{}", $slug, note_key), $icon, $pressed, true, theme)
-                    .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.run_command($cmd, json!({}), window, cx);
-                    }))
+                tb_icon_btn(
+                    format!("nt-{}-{}", $slug, note_key),
+                    $icon,
+                    $pressed,
+                    true,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _ev, window, cx| {
+                    this.run_command($cmd, json!({}), window, cx);
+                }))
             };
         }
 
@@ -1143,7 +899,7 @@ impl NoteTabView {
             theme,
         )
         .on_click(cx.listener(|this, _ev, window, cx| {
-            let target = if ToolbarState::from_json(&this.sel).block == "heading1" {
+            let target = if ToolbarState::from_json(&this.session.sel).block == "heading1" {
                 "paragraph"
             } else {
                 "heading1"
@@ -1157,7 +913,7 @@ impl NoteTabView {
             theme,
         )
         .on_click(cx.listener(|this, _ev, window, cx| {
-            let target = if ToolbarState::from_json(&this.sel).block == "heading2" {
+            let target = if ToolbarState::from_json(&this.session.sel).block == "heading2" {
                 "paragraph"
             } else {
                 "heading2"
@@ -1215,12 +971,22 @@ impl NoteTabView {
             .child(tb_sep(theme))
             .child(cmd_btn!("bold", "bold", st.bold, "toggleBold"))
             .child(cmd_btn!("italic", "italic", st.italic, "toggleItalic"))
-            .child(cmd_btn!("underline", "underline", st.underline, "toggleUnderline"))
+            .child(cmd_btn!(
+                "underline",
+                "underline",
+                st.underline,
+                "toggleUnderline"
+            ))
             .child(cmd_btn!("strike", "strikethrough", st.strike, "toggleStrike"))
             .child(cmd_btn!("code", "code", st.code, "toggleCode"))
             .child(tb_sep(theme))
             .child(cmd_btn!("ul", "list", st.block == "bullet", "toggleBulletList"))
-            .child(cmd_btn!("ol", "list-ordered", st.block == "ordered", "toggleOrderedList"))
+            .child(cmd_btn!(
+                "ol",
+                "list-ordered",
+                st.block == "ordered",
+                "toggleOrderedList"
+            ))
             .child(cmd_btn!("quote", "quote", st.block == "quote", "toggleQuote"))
             .child(tb_sep(theme))
             .child(tc_btn)
@@ -1340,7 +1106,7 @@ impl NoteTabView {
                         div()
                             .flex_1()
                             .min_w(px(180.))
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .border_1()
                             .border_color(theme.ring)
                             .bg(theme.card)
@@ -1431,7 +1197,7 @@ impl NoteTabView {
     }
 
     fn render_readonly_banner(&self, theme: &ThemeTokens) -> Div {
-        let message = if self.newer_schema {
+        let message = if self.session.newer_schema {
             "This note was saved by a newer version of Zotero. It is open in read-only mode so nothing in it is lost."
         } else {
             "This library is read-only. You can read this note, but changes can't be saved."
@@ -1463,12 +1229,15 @@ impl NoteTabView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let Some(editor) = self.editor.clone() else {
+        let Some(editor) = self.session.editor.clone() else {
             return self.render_source_body(read_only, theme, cx);
         };
 
         div()
-            .id(SharedString::from(format!("note-tab-edit-{}", self.note_key)))
+            .id(SharedString::from(format!(
+                "note-tab-edit-{}",
+                self.note_key()
+            )))
             .flex()
             .flex_col()
             .flex_1()
@@ -1492,30 +1261,57 @@ impl NoteTabView {
             )
     }
 
-    fn render_read_body(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
-        let blocks = if self.dirty && self.dirty_from_source {
-            let source = self.source_input.read(cx).text();
-            if self.source_is_html {
-                parse_zotero_note_html(source)
-            } else {
-                parse_note_source(source)
-            }
-        } else if let (true, Some(editor), Some(meta)) =
-            (self.dirty, self.editor.as_ref(), self.meta.as_ref())
-        {
-            let html = serialize_note(editor.read(cx).document(), meta);
-            parse_zotero_note_html(&html)
-        } else {
-            parse_zotero_note_html(&self.loaded_html)
-        };
+    fn render_read_body(&self, theme: &ThemeTokens, cx: &Context<Self>) -> Stateful<Div> {
         let parent_key = self
             .parent_key
             .as_deref()
-            .unwrap_or(&self.note_key)
+            .unwrap_or(self.note_key())
             .to_owned();
 
+        let rendered = if self.session.dirty && self.session.dirty_from_source {
+            let html = note_html_from_source(
+                self.source_input.read(cx).text(),
+                self.session.source_is_html,
+            );
+            render_note_html(
+                &html,
+                &parent_key,
+                &self.state,
+                NoteRenderStyle::Editorial,
+                true,
+                "nt-rn",
+                theme,
+            )
+        } else if let (Some(editor), Some(meta)) =
+            (self.session.editor.as_ref(), self.session.meta.as_ref())
+        {
+            render_note_document(
+                editor.read(cx).document(),
+                meta,
+                &parent_key,
+                &self.state,
+                NoteRenderStyle::Editorial,
+                true,
+                "nt-rn",
+                theme,
+            )
+        } else {
+            render_note_html(
+                &self.session.loaded_html,
+                &parent_key,
+                &self.state,
+                NoteRenderStyle::Editorial,
+                true,
+                "nt-rn",
+                theme,
+            )
+        };
+
         div()
-            .id(SharedString::from(format!("note-tab-read-{}", self.note_key)))
+            .id(SharedString::from(format!(
+                "note-tab-read-{}",
+                self.note_key()
+            )))
             .flex()
             .flex_col()
             .flex_1()
@@ -1539,7 +1335,7 @@ impl NoteTabView {
                             .w_full()
                             .max_w(px(760.))
                             .gap(px(14.))
-                            .child(self.render_reader_blocks(&blocks, &parent_key, theme, cx)),
+                            .child(rendered),
                     ),
             )
     }
@@ -1550,7 +1346,7 @@ impl NoteTabView {
         theme: &ThemeTokens,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let hint = if self.parse_failed {
+        let hint = if self.session.parse_failed.is_some() {
             "This note uses content the rich editor cannot display yet, so it is open as plain source."
         } else if read_only {
             "Read-only source preview."
@@ -1559,7 +1355,10 @@ impl NoteTabView {
         };
 
         div()
-            .id(SharedString::from(format!("note-tab-source-{}", self.note_key)))
+            .id(SharedString::from(format!(
+                "note-tab-source-{}",
+                self.note_key()
+            )))
             .flex()
             .flex_col()
             .flex_1()
@@ -1593,7 +1392,7 @@ impl NoteTabView {
                                 div()
                                     .w_full()
                                     .min_h(px(420.))
-                                    .rounded(px(8.))
+                                    .rounded(px(theme.radius_md))
                                     .border_1()
                                     .border_color(theme.border)
                                     .bg(theme.card)
@@ -1614,744 +1413,6 @@ impl NoteTabView {
                     ),
             )
     }
-
-    /// Renders `NoteBlock`s in a comfortable editorial reading column wired directly to
-    /// `NoteTabView`'s `AppState` (since `rich_note::render_rich_note_blocks` is currently typed
-    /// against `Context<ItemPaneView>`).
-    fn render_reader_blocks(
-        &self,
-        blocks: &[NoteBlock],
-        parent_item_key: &str,
-        theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        if blocks.is_empty() {
-            return div()
-                .text_size(px(15. * theme.scale))
-                .italic()
-                .text_color(theme.muted_foreground)
-                .child("This note is empty.");
-        }
-
-        let mut root = div().flex().flex_col().w_full().gap(px(14.));
-
-        for (b_idx, block) in blocks.iter().enumerate() {
-            match block {
-                NoteBlock::Heading {
-                    level,
-                    runs,
-                    dir,
-                    align,
-                } => {
-                    let (sz, lh, top_pad) = match level {
-                        1 => (26.0, 34.0, 8.0),
-                        2 => (21.0, 29.0, 10.0),
-                        _ => (17.5, 25.0, 6.0),
-                    };
-                    let plain = reader_runs_plain_text(runs);
-                    let resolved_dir = block_dir(dir.as_deref(), &plain);
-                    let resolved_align = block_align(align.as_deref(), resolved_dir);
-                    root = root.child(
-                        div()
-                            .w_full()
-                            .pt(px(top_pad))
-                            .when(*level == 1, |d| d.font_family(theme.font_title.clone()))
-                            .text_size(px(sz * theme.scale))
-                            .line_height(px(lh * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .when(resolved_align == BlockAlign::Right, |d| d.text_right())
-                            .when(resolved_align == BlockAlign::Center, |d| d.text_center())
-                            .child(self.render_reader_inlines(
-                                runs,
-                                parent_item_key,
-                                b_idx,
-                                sz,
-                                resolved_dir,
-                                resolved_align,
-                                theme,
-                                cx,
-                            )),
-                    );
-                }
-                NoteBlock::Paragraph { runs, dir, align } => {
-                    let plain = reader_runs_plain_text(runs);
-                    let resolved_dir = block_dir(dir.as_deref(), &plain);
-                    let resolved_align = block_align(align.as_deref(), resolved_dir);
-                    root = root.child(
-                        div()
-                            .w_full()
-                            .text_size(px(15.5 * theme.scale))
-                            .line_height(px(26. * theme.scale))
-                            .text_color(theme.foreground)
-                            .when(resolved_align == BlockAlign::Right, |d| d.text_right())
-                            .when(resolved_align == BlockAlign::Center, |d| d.text_center())
-                            .child(self.render_reader_inlines(
-                                runs,
-                                parent_item_key,
-                                b_idx,
-                                15.5,
-                                resolved_dir,
-                                resolved_align,
-                                theme,
-                                cx,
-                            )),
-                    );
-                }
-                NoteBlock::BulletList { items } => {
-                    let mut list = div().flex().flex_col().w_full().gap(px(6.)).pl(px(6.));
-                    for (i_idx, item) in items.iter().enumerate() {
-                        let plain = reader_runs_plain_text(&item.runs);
-                        let resolved_dir = block_dir(item.dir.as_deref(), &plain);
-                        let resolved_align = block_align(item.align.as_deref(), resolved_dir);
-                        let is_rtl_item = resolved_dir == Dir::Rtl;
-                        list = list.child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .w_full()
-                                .gap(px(10.))
-                                .when(is_rtl_item, |d| d.flex_row_reverse())
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .w(px(14.))
-                                        .text_size(px(15.5 * theme.scale))
-                                        .line_height(px(25. * theme.scale))
-                                        .text_color(theme.muted_foreground)
-                                        .when(is_rtl_item, |d| d.text_right())
-                                        .child("•"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(15.5 * theme.scale))
-                                        .line_height(px(25. * theme.scale))
-                                        .text_color(theme.foreground)
-                                        .when(resolved_align == BlockAlign::Right, |d| d.text_right())
-                                        .when(resolved_align == BlockAlign::Center, |d| d.text_center())
-                                        .child(self.render_reader_inlines(
-                                            &item.runs,
-                                            parent_item_key,
-                                            b_idx * 100 + i_idx,
-                                            15.5,
-                                            resolved_dir,
-                                            resolved_align,
-                                            theme,
-                                            cx,
-                                        )),
-                                ),
-                        );
-                    }
-                    root = root.child(list);
-                }
-                NoteBlock::OrderedList { items } => {
-                    let mut list = div().flex().flex_col().w_full().gap(px(6.)).pl(px(6.));
-                    for (i_idx, item) in items.iter().enumerate() {
-                        let plain = reader_runs_plain_text(&item.runs);
-                        let resolved_dir = block_dir(item.dir.as_deref(), &plain);
-                        let resolved_align = block_align(item.align.as_deref(), resolved_dir);
-                        let is_rtl_item = resolved_dir == Dir::Rtl;
-                        list = list.child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .w_full()
-                                .gap(px(10.))
-                                .when(is_rtl_item, |d| d.flex_row_reverse())
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .min_w(px(22.))
-                                        .text_size(px(14.5 * theme.scale))
-                                        .line_height(px(25. * theme.scale))
-                                        .text_color(theme.muted_foreground)
-                                        .when(is_rtl_item, |d| d.text_right())
-                                        .child(format!("{}.", i_idx + 1)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(15.5 * theme.scale))
-                                        .line_height(px(25. * theme.scale))
-                                        .text_color(theme.foreground)
-                                        .when(resolved_align == BlockAlign::Right, |d| d.text_right())
-                                        .when(resolved_align == BlockAlign::Center, |d| d.text_center())
-                                        .child(self.render_reader_inlines(
-                                            &item.runs,
-                                            parent_item_key,
-                                            b_idx * 100 + i_idx,
-                                            15.5,
-                                            resolved_dir,
-                                            resolved_align,
-                                            theme,
-                                            cx,
-                                        )),
-                                ),
-                        );
-                    }
-                    root = root.child(list);
-                }
-                NoteBlock::Blockquote { runs, dir, align } => {
-                    let plain = reader_runs_plain_text(runs);
-                    let resolved_dir = block_dir(dir.as_deref(), &plain);
-                    let resolved_align = block_align(align.as_deref(), resolved_dir);
-                    let is_rtl_quote = resolved_dir == Dir::Rtl;
-                    root = root.child(
-                        div()
-                            .w_full()
-                            .bg(with_alpha(theme.primary_soft, 0.55))
-                            .border_color(theme.primary_line)
-                            .when(is_rtl_quote, |d| {
-                                d.rounded_l(px(8.))
-                                    .border_r_2()
-                                    .pr(px(16.))
-                                    .pl(px(14.))
-                            })
-                            .when(!is_rtl_quote, |d| {
-                                d.rounded_r(px(8.))
-                                    .border_l_2()
-                                    .pl(px(16.))
-                                    .pr(px(14.))
-                            })
-                            .py(px(10.))
-                            .text_size(px(15. * theme.scale))
-                            .line_height(px(24. * theme.scale))
-                            .italic()
-                            .text_color(theme.secondary_foreground)
-                            .when(resolved_align == BlockAlign::Right, |d| d.text_right())
-                            .when(resolved_align == BlockAlign::Center, |d| d.text_center())
-                            .child(self.render_reader_inlines(
-                                runs,
-                                parent_item_key,
-                                b_idx,
-                                15.0,
-                                resolved_dir,
-                                resolved_align,
-                                theme,
-                                cx,
-                            )),
-                    );
-                }
-                NoteBlock::CodeBlock { lang, code } => {
-                    let mut card = div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .rounded(px(8.))
-                        .bg(theme.muted)
-                        .border_1()
-                        .border_color(theme.border_soft)
-                        .overflow_hidden();
-                    if let Some(l) = lang.as_deref().filter(|s| !s.is_empty()) {
-                        card = card.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .px(px(14.))
-                                .py(px(5.))
-                                .border_b_1()
-                                .border_color(theme.border_soft)
-                                .bg(with_alpha(theme.foreground, 0.03))
-                                .child(
-                                    div()
-                                        .font_family(theme.font_mono.clone())
-                                        .text_size(px(11. * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.muted_foreground)
-                                        .child(l.to_owned()),
-                                ),
-                        );
-                    }
-                    card = card.child(
-                        div()
-                            .px(px(14.))
-                            .py(px(12.))
-                            .font_family(theme.font_mono.clone())
-                            .text_size(px(13. * theme.scale))
-                            .line_height(px(20. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(code.clone()),
-                    );
-                    root = root.child(card);
-                }
-                NoteBlock::Table { headers, rows } => {
-                    let mut table = div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(theme.border)
-                        .overflow_hidden();
-                    if !headers.is_empty() {
-                        let mut hrow = div()
-                            .flex()
-                            .flex_row()
-                            .w_full()
-                            .bg(theme.muted)
-                            .border_b_1()
-                            .border_color(theme.border);
-                        for (ci, h) in headers.iter().enumerate() {
-                            hrow = hrow.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .when(ci > 0, |d| d.border_l_1().border_color(theme.border))
-                                    .px(px(12.))
-                                    .py(px(8.))
-                                    .text_size(px(13. * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(h.clone()),
-                            );
-                        }
-                        table = table.child(hrow);
-                    }
-                    for (ri, row) in rows.iter().enumerate() {
-                        let row_bg = if ri % 2 == 1 {
-                            with_alpha(theme.muted, 0.4)
-                        } else {
-                            theme.background
-                        };
-                        let mut rdiv = div()
-                            .flex()
-                            .flex_row()
-                            .w_full()
-                            .bg(row_bg)
-                            .when(ri > 0, |d| d.border_t_1().border_color(theme.border_soft));
-                        for (ci, cell) in row.iter().enumerate() {
-                            rdiv = rdiv.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .when(ci > 0, |d| d.border_l_1().border_color(theme.border_soft))
-                                    .px(px(12.))
-                                    .py(px(8.))
-                                    .text_size(px(13.5 * theme.scale))
-                                    .line_height(px(20. * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(cell.clone()),
-                            );
-                        }
-                        table = table.child(rdiv);
-                    }
-                    root = root.child(table);
-                }
-                NoteBlock::MathBlock { tex } => {
-                    root = root.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .gap(px(5.))
-                            .rounded(px(8.))
-                            .bg(theme.primary_soft)
-                            .border_1()
-                            .border_color(theme.primary_line)
-                            .px(px(16.))
-                            .py(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(icon("sigma", 12., theme.primary_deep))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5 * theme.scale))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.primary_deep)
-                                            .child("MATH"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .font_family(theme.font_mono.clone())
-                                    .text_size(px(14. * theme.scale))
-                                    .line_height(px(21. * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(tex.clone()),
-                            ),
-                    );
-                }
-                NoteBlock::Image { src, alt } => {
-                    let local_path = PathBuf::from(src);
-                    let caption = if !alt.trim().is_empty() {
-                        alt.clone()
-                    } else {
-                        "Embedded image".to_owned()
-                    };
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let has_local_file = !src.is_empty() && local_path.is_file();
-                    #[cfg(target_arch = "wasm32")]
-                    let has_local_file = false;
-                    if has_local_file {
-                        root = root.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .w_full()
-                                .gap(px(6.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(theme.border_soft)
-                                .bg(theme.card)
-                                .p(px(10.))
-                                .child(
-                                    img(local_path)
-                                        .w_full()
-                                        .max_h(px(420.))
-                                        .rounded(px(6.))
-                                        .object_fit(ObjectFit::Contain),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12. * theme.scale))
-                                        .text_color(theme.muted_foreground)
-                                        .child(caption),
-                                ),
-                        );
-                    } else {
-                        root = root.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .w_full()
-                                .rounded(px(8.))
-                                .bg(theme.muted)
-                                .border_1()
-                                .border_color(theme.border_soft)
-                                .px(px(14.))
-                                .py(px(12.))
-                                .child(icon("image", 16., theme.muted_foreground))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13. * theme.scale))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .child(caption),
-                                        )
-                                        .when(!src.is_empty() && !src.starts_with("data:"), |d| {
-                                            d.child(
-                                                div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_size(px(11. * theme.scale))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(src.clone()),
-                                            )
-                                        }),
-                                ),
-                        );
-                    }
-                }
-                NoteBlock::HorizontalRule => {
-                    root = root.child(div().my(px(8.)).h(px(1.)).w_full().bg(theme.border));
-                }
-            }
-        }
-
-        root
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_reader_inlines(
-        &self,
-        runs: &[NoteInline],
-        parent_item_key: &str,
-        block_idx: usize,
-        base_size: f32,
-        resolved_dir: Dir,
-        resolved_align: BlockAlign,
-        theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let has_rich_widgets = runs.iter().any(|r| {
-            matches!(
-                r,
-                NoteInline::Citation { .. }
-                    | NoteInline::AnnotationBackLink { .. }
-                    | NoteInline::Link { .. }
-                    | NoteInline::MathInline { .. }
-            )
-        });
-        if !has_rich_widgets {
-            return build_reader_styled_text(runs, resolved_dir, theme).into_any_element();
-        }
-
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .w_full()
-            .gap_x(px(4.))
-            .gap_y(px(4.))
-            .when(resolved_dir == Dir::Rtl, |d| d.flex_row_reverse())
-            .when(resolved_align == BlockAlign::Right, |d| d.justify_end())
-            .when(resolved_align == BlockAlign::Center, |d| d.justify_center());
-
-        let mut text_buf: Vec<NoteInline> = Vec::new();
-        let flush_text = |buf: &mut Vec<NoteInline>, row: Div, theme: &ThemeTokens| -> Div {
-            if buf.is_empty() {
-                return row;
-            }
-            let st = build_reader_styled_text(buf, resolved_dir, theme);
-            buf.clear();
-            row.child(div().child(st))
-        };
-
-        for (r_idx, run) in runs.iter().enumerate() {
-            match run {
-                NoteInline::Text { .. } => text_buf.push(run.clone()),
-                NoteInline::Link { text, href } => {
-                    row = flush_text(&mut text_buf, row, theme);
-                    let href_click = href.clone();
-                    let link_fg = theme.primary;
-                    let link_hover = theme.primary_deep;
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("nt-rn-link-{block_idx}-{r_idx}")))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .cursor_pointer()
-                            .underline()
-                            .text_size(px(base_size * theme.scale))
-                            .text_color(link_fg)
-                            .hover(move |s| s.text_color(link_hover))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.open_note_link(&href_click, cx);
-                            }))
-                            .child(text.clone()),
-                    );
-                }
-                NoteInline::MathInline { tex } => {
-                    row = flush_text(&mut text_buf, row, theme);
-                    row = row.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .rounded(px(4.))
-                            .bg(theme.muted)
-                            .border_1()
-                            .border_color(theme.border_soft)
-                            .px(px(6.))
-                            .py(px(1.))
-                            .font_family(theme.font_mono.clone())
-                            .text_size(px((base_size - 1.5).max(12.0) * theme.scale))
-                            .text_color(theme.primary_deep)
-                            .child(tex.clone()),
-                    );
-                }
-                NoteInline::Citation {
-                    text,
-                    data_citation,
-                } => {
-                    row = flush_text(&mut text_buf, row, theme);
-                    let cite_text = text.clone();
-                    let data_cite = data_citation.clone();
-                    let pill_hover = theme.primary_tint;
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("nt-rn-cite-{block_idx}-{r_idx}")))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(4.))
-                            .rounded_full()
-                            .bg(theme.primary_soft)
-                            .border_1()
-                            .border_color(theme.primary_line)
-                            .px(px(9.))
-                            .py(px(1.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(pill_hover))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                let linked_key = data_cite
-                                    .as_deref()
-                                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
-                                    .and_then(|v| cited_item_key(&v));
-                                if let Some(item_key) = linked_key {
-                                    let exists = {
-                                        let st = this.state.read(cx);
-                                        zn_db::db::items::get_item_detail(st.db(), &item_key)
-                                            .ok()
-                                            .flatten()
-                                            .is_some()
-                                    };
-                                    if exists {
-                                        this.state.update(cx, |st, cx| {
-                                            st.active_tab = ActiveTab::Library;
-                                            let index = st
-                                                .items
-                                                .iter()
-                                                .position(|i| i.key == item_key)
-                                                .unwrap_or(0);
-                                            st.select_item(item_key, index, false, false, cx);
-                                        });
-                                        return;
-                                    }
-                                }
-                                cx.write_to_clipboard(ClipboardItem::new_string(cite_text.clone()));
-                                this.state.update(cx, |st, cx| {
-                                    st.toast(
-                                        "Copied citation",
-                                        Some(cite_text.clone()),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                });
-                            }))
-                            .child(icon("quote", 10., theme.primary_deep))
-                            .child(
-                                div()
-                                    .text_size(px(12.5 * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.primary_deep)
-                                    .whitespace_nowrap()
-                                    .child(text.clone()),
-                            ),
-                    );
-                }
-                NoteInline::AnnotationBackLink {
-                    text,
-                    color,
-                    page_label,
-                    attachment_key,
-                    page_index,
-                } => {
-                    row = flush_text(&mut text_buf, row, theme);
-                    let accent = color
-                        .as_deref()
-                        .and_then(parse_css_color)
-                        .unwrap_or(theme.amber);
-                    let pill = theme.tinted_pill(accent);
-                    let pill_hover = pill.hover_bg;
-
-                    let att_key_opt = attachment_key.clone();
-                    let parent_key = parent_item_key.to_owned();
-                    let page_lbl = page_label.clone();
-                    let page_idx = *page_index;
-
-                    let page_badge = page_lbl
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(|p| format!("p. {p}"))
-                        .or_else(|| page_idx.map(|i| format!("p. {}", i + 1)));
-
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("nt-rn-annot-{block_idx}-{r_idx}")))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded(px(6.))
-                            .bg(pill.bg)
-                            .border_1()
-                            .border_color(pill.border)
-                            .px(px(8.))
-                            .py(px(2.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(pill_hover))
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.state.update(cx, |st, cx| {
-                                    let resolved_att = att_key_opt.clone().or_else(|| {
-                                        zn_db::db::items::get_item_detail(st.db(), &parent_key)
-                                            .ok()
-                                            .flatten()
-                                            .and_then(|d| {
-                                                d.children
-                                                    .iter()
-                                                    .find(|c| {
-                                                        c.item_type == "attachment"
-                                                            && c.link_mode.as_deref()
-                                                                != Some("linked_url")
-                                                    })
-                                                    .map(|c| c.key.clone())
-                                            })
-                                    });
-                                    let tab_title = zn_db::db::items::get_item_detail(
-                                        st.db(),
-                                        &parent_key,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|d| {
-                                        d.data
-                                            .get("title")
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|t| !t.is_empty())
-                                            .map(str::to_owned)
-                                    })
-                                    .unwrap_or_else(|| "PDF Reader".to_owned());
-
-                                    if let Some(ak) = resolved_att {
-                                        st.open_attachment_tab(&ak, &tab_title, &parent_key, cx);
-                                        if let Some(lbl) = page_lbl
-                                            .clone()
-                                            .or_else(|| page_idx.map(|i| (i + 1).to_string()))
-                                        {
-                                            st.toast(
-                                                format!("Opened PDF at page {lbl}"),
-                                                Some(tab_title),
-                                                ToastKind::Info,
-                                                cx,
-                                            );
-                                        }
-                                    } else {
-                                        st.toast(
-                                            "No linked PDF attachment found",
-                                            None,
-                                            ToastKind::Info,
-                                            cx,
-                                        );
-                                    }
-                                });
-                            }))
-                            .child(div().size(px(7.)).flex_none().rounded_full().bg(accent))
-                            .child(
-                                div()
-                                    .text_size(px(14. * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(text.clone()),
-                            )
-                            .when_some(page_badge, |d, badge| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .rounded(px(4.))
-                                        .bg(with_alpha(theme.background, 0.72))
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .text_size(px(10.5 * theme.scale))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.muted_foreground)
-                                        .whitespace_nowrap()
-                                        .child(badge),
-                                )
-                            }),
-                    );
-                }
-            }
-        }
-
-        row = flush_text(&mut text_buf, row, theme);
-        row.into_any_element()
-    }
 }
 
 impl Focusable for NoteTabView {
@@ -2362,18 +1423,18 @@ impl Focusable for NoteTabView {
 
 impl Render for NoteTabView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.pending_link_open)
-            && self.editor.is_some()
+        if std::mem::take(&mut self.session.pending_link_open)
+            && self.session.editor.is_some()
             && self.panel != NotePanel::Link
         {
             self.toggle_panel(NotePanel::Link, window, cx);
         }
-        if let Some(apply) = self.pending_link.take() {
+        if let Some(apply) = self.session.pending_link.take() {
             if apply {
                 self.apply_link(window, cx);
             } else {
                 self.panel = NotePanel::None;
-                if let Some(ed) = self.editor.clone() {
+                if let Some(ed) = self.session.editor.clone() {
                     let fh = ed.focus_handle(cx);
                     window.focus(&fh, cx);
                 }
@@ -2383,7 +1444,7 @@ impl Render for NoteTabView {
         let theme = cx.try_global::<ThemeTokens>().cloned().unwrap_or_default();
         let read_only = self.is_read_only(cx);
 
-        let body = if self.missing {
+        let body = if self.session.missing {
             self.render_missing_state(&theme, cx).into_any_element()
         } else {
             match self.mode {
@@ -2396,7 +1457,10 @@ impl Render for NoteTabView {
         };
 
         div()
-            .id(SharedString::from(format!("note-tab-view-{}", self.note_key)))
+            .id(SharedString::from(format!(
+                "note-tab-view-{}",
+                self.note_key()
+            )))
             .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
@@ -2404,7 +1468,7 @@ impl Render for NoteTabView {
             .overflow_hidden()
             .bg(theme.background)
             .child(self.render_header(read_only, &theme, cx))
-            .when(!self.missing && read_only, |d| {
+            .when(!self.session.missing && read_only, |d| {
                 d.child(self.render_readonly_banner(&theme))
             })
             .child(body)
@@ -2437,7 +1501,7 @@ fn tb_icon_btn(
         .size(px(26.))
         .items_center()
         .justify_center()
-        .rounded(px(5.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(if pressed {
             theme.primary_line
@@ -2468,7 +1532,7 @@ fn tb_text_btn(
         .min_w(px(28.))
         .items_center()
         .justify_center()
-        .rounded(px(5.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(if pressed {
             theme.primary_line
@@ -2513,7 +1577,7 @@ fn tb_wide_btn(
         .items_center()
         .gap(px(4.))
         .px(px(7.))
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(if pressed {
             theme.primary_line
@@ -2548,7 +1612,7 @@ fn tb_sep(theme: &ThemeTokens) -> Div {
 }
 
 // ---------------------------------------------------------------------------
-// Note text / HTML helpers
+// Note text / metrics helpers
 // ---------------------------------------------------------------------------
 
 /// What can change the stored note behind an open tab: a library reload, or a visit to another
@@ -2584,176 +1648,6 @@ fn title_from_plain_text(plain: &str) -> String {
             }
         })
         .unwrap_or_else(|| "Untitled note".to_owned())
-}
-
-fn reader_runs_plain_text(runs: &[NoteInline]) -> String {
-    let mut out = String::new();
-    for run in runs {
-        match run {
-            NoteInline::Text { text, .. }
-            | NoteInline::Link { text, .. }
-            | NoteInline::Citation { text, .. }
-            | NoteInline::AnnotationBackLink { text, .. } => out.push_str(text),
-            NoteInline::MathInline { tex } => out.push_str(tex),
-        }
-    }
-    out
-}
-
-fn build_reader_styled_text(
-    runs: &[NoteInline],
-    resolved_dir: Dir,
-    theme: &ThemeTokens,
-) -> StyledText {
-    let mut plain = String::new();
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-
-    for run in runs {
-        if let NoteInline::Text {
-            text,
-            bold,
-            italic,
-            underline,
-            strike,
-            code,
-            sup,
-            sub,
-            color,
-            highlight,
-        } = run
-        {
-            if text.is_empty() {
-                continue;
-            }
-            let start = plain.len();
-            if *sup {
-                plain.push('^');
-            } else if *sub {
-                plain.push('_');
-            }
-            plain.push_str(text);
-            let end = plain.len();
-
-            let parsed_fg: Option<Hsla> = color.as_deref().and_then(parse_css_color);
-            let parsed_bg: Option<Hsla> = highlight
-                .as_deref()
-                .and_then(parse_css_color)
-                .map(|c| with_alpha(c, if theme.dark { 0.35 } else { 0.45 }));
-
-            let mut hs = HighlightStyle::default();
-            let mut any = false;
-
-            if *bold {
-                hs.font_weight = Some(FontWeight::BOLD);
-                any = true;
-            }
-            if *italic {
-                hs.font_style = Some(FontStyle::Italic);
-                any = true;
-            }
-            if *underline {
-                hs.underline = Some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: parsed_fg.or(Some(theme.foreground)),
-                    wavy: false,
-                });
-                any = true;
-            }
-            if *strike {
-                hs.strikethrough = Some(StrikethroughStyle {
-                    thickness: px(1.0),
-                    color: parsed_fg.or(Some(theme.muted_foreground)),
-                });
-                any = true;
-            }
-            if *code {
-                hs.background_color = Some(theme.muted);
-                hs.color = Some(theme.primary_deep);
-                any = true;
-            }
-            if let Some(fg) = parsed_fg {
-                hs.color = Some(fg);
-                any = true;
-            }
-            if let Some(bg) = parsed_bg {
-                hs.background_color = Some(bg);
-                any = true;
-            }
-
-            if any {
-                highlights.push((start..end, hs));
-            }
-        }
-    }
-
-    let (final_text, final_highlights) = if resolved_dir == Dir::Rtl && !plain.is_empty() {
-        let isolated = bidi_isolate(&plain, Dir::Rtl);
-        let shift = '\u{2067}'.len_utf8();
-        let shifted = highlights
-            .into_iter()
-            .map(|(r, st)| ((r.start + shift)..(r.end + shift), st))
-            .collect();
-        (isolated, shifted)
-    } else {
-        (plain, highlights)
-    };
-
-    if final_highlights.is_empty() {
-        StyledText::new(final_text)
-    } else {
-        StyledText::new(final_text).with_highlights(final_highlights)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Attachment image resolver (native only; wasm32 has no local filesystem)
-// ---------------------------------------------------------------------------
-
-#[cfg(not(target_arch = "wasm32"))]
-fn image_attachment_keys(doc: &Document) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut keys = Vec::new();
-    doc.for_each_block(|b| {
-        for (_, marks) in b.text.spans() {
-            let Some(InlineKind::Image(attrs)) = &marks.inline else {
-                continue;
-            };
-            if attrs
-                .get("src")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.starts_with("data:"))
-            {
-                continue;
-            }
-            if let Some(key) = attrs
-                .get("attachmentKey")
-                .and_then(Value::as_str)
-                .filter(|k| !k.is_empty())
-            {
-                if seen.insert(key.to_owned()) {
-                    keys.push(key.to_owned());
-                }
-            }
-        }
-    });
-    keys
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn files_resolver(files: HashMap<String, PathBuf>, cap: u64) -> ImageResolver {
-    Rc::new(move |key| read_capped(files.get(key)?, cap))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > cap {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= cap).then_some(bytes)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -2795,11 +1689,10 @@ mod tests {
         });
         let mut type_and_save = |text: &str| {
             view.update(cx, |v, cx| {
-                v.source_is_html = false;
+                v.session.source_is_html = false;
                 v.source_input
                     .update(cx, |inp, cx| inp.set_text(text.to_owned(), cx));
-                v.dirty = true;
-                v.dirty_from_source = true;
+                v.session.mark_source_dirty();
                 v.flush_pending(cx);
                 v.note_key().to_owned()
             })
@@ -2818,5 +1711,49 @@ mod tests {
             let tabs: Vec<&str> = st.note_tabs.iter().map(|t| t.id.as_str()).collect();
             assert_eq!(tabs, [first.as_str()]);
         });
+    }
+
+    #[gpui::test]
+    fn clean_note_tab_reloads_when_stored_note_changes_elsewhere(cx: &mut TestAppContext) {
+        let wrap = |text: &str| format!("<div data-schema-version=\"9\"><p>{text}</p></div>");
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        let key = state.update(cx, |st, cx| {
+            let data = json!({"itemType": "note", "note": wrap("initial text")});
+            let key = create_item(
+                st.db(),
+                data.as_object().expect("note data"),
+                Some(st.library_id),
+                CreateItemOptions::default(),
+            )
+            .expect("create note")
+            .data["key"]
+                .as_str()
+                .expect("key")
+                .to_owned();
+            st.open_note_tab(&key, "initial text", None, None, cx);
+            key
+        });
+        let (st, k) = (state.clone(), key.clone());
+        let (view, cx) = cx.add_window_view(move |window, cx| NoteTabView::new(k, st, window, cx));
+
+        state.update(cx, |st, cx| {
+            st.save_note_html(&key, wrap("updated from item pane"), cx)
+                .expect("save externally");
+            st.reload_items_sync();
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let plain = cx.read(|cx| {
+            let ed = view
+                .read(cx)
+                .session
+                .editor
+                .as_ref()
+                .expect("editor")
+                .clone();
+            ed.read(cx).document().plain_text()
+        });
+        assert_eq!(plain, "updated from item pane");
     }
 }

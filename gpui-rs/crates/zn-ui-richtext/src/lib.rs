@@ -27,6 +27,7 @@ mod tests;
 
 use serde_json::Value;
 
+pub use color::parse as parse_css_color;
 pub use editor::{RichTextEditor, command_allowed};
 pub use images::ImageResolver;
 pub use keymap::{

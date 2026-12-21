@@ -33,6 +33,7 @@ use crate::io_bridge::import_text_auto;
 use crate::translators::TranslatorMeta;
 
 mod deadline;
+pub(crate) use deadline::{remaining_call_budget, while_waiting_for_user};
 
 /// Default hard linear-memory limit per sandboxed Wasm store (64 MiB).
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;

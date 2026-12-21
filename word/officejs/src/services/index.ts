@@ -27,6 +27,8 @@ export interface ServiceOptions {
 	storage?: StorageBackend;
 	/** Default Zinc API base URL when `apiBase` is not present in stored settings (default: http://127.0.0.1:23120). */
 	defaultApiBase?: string;
+	/** Default Zinc API access token when `apiToken` is not present in stored settings. */
+	defaultApiToken?: string;
 	/** Custom fetch implementation for tests. */
 	fetch?: FetchLike;
 	/** Custom URL opener for tests. */
@@ -36,8 +38,16 @@ export interface ServiceOptions {
 const LIGHT_META_TIMEOUT_MS = 800;
 
 export function createServiceMethods(_ctx: HostContext, opts: ServiceOptions = {}): Methods {
-	const settings = createSettingsStore({ storage: opts.storage, defaultApiBase: opts.defaultApiBase });
-	const http = createHttpClient(() => settings.apiBase(), opts.fetch);
+	const settings = createSettingsStore({
+		storage: opts.storage,
+		defaultApiBase: opts.defaultApiBase,
+		defaultApiToken: opts.defaultApiToken,
+	});
+	const http = createHttpClient(
+		() => settings.apiBase(),
+		opts.fetch,
+		() => settings.apiToken(),
+	);
 
 	return {
 		"host.info": async (params = {}) => {

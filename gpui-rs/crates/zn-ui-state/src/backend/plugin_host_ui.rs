@@ -5,15 +5,17 @@
 //! Every call into a plugin that follows from the user's clicks (dialog, toast and menu events) runs
 //! off the UI thread, where `ui.confirm` and friends can wait for an answer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::Context;
 use serde_json::{json, Value};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_wasm_runtime::host_extend::{
-    CondCtx, EntryKind, MenuTarget, ResolvedEntry, RowKind, TabRef, TreeRow,
+    CondCtx, EntryKind, MenuTarget, ResolvedEntry, RowKind, TabRef, TreeRow, MENU_SHOWING_WAIT_MS,
 };
-use zn_wasm_runtime::{dispatch_ui_import, PluginHostRuntime};
+use zn_wasm_runtime::{
+    dispatch_ui_import, PluginHostRuntime, PluginReaderHost, ReaderControlAction, ReaderSnapshot,
+};
 
 pub use zn_wasm_runtime::host_ui::{
     default_ui_text, initial_value, ButtonRole, DialogButton, FormValue, InstanceId, MenuAnchor,
@@ -63,6 +65,117 @@ impl AppState {
         if let Some(host) = self.try_plugin_ui_host() {
             self.run_plugin_ui_actions(&host, cx);
         }
+        self.sync_plugin_reader_state();
+        let _ = self.apply_plugin_reader_actions(cx);
+    }
+
+    /// Returns the shared `reader` host used by live plugin components.
+    pub fn plugin_reader_host(&self) -> Option<PluginReaderHost> {
+        self.plugin_host
+            .lock()
+            .ok()
+            .map(|host| host.plugin_reader_host())
+    }
+
+    /// Non-blocking variant of [`Self::plugin_reader_host`] for render/poll paths.
+    pub fn try_plugin_reader_host(&self) -> Option<PluginReaderHost> {
+        self.plugin_host
+            .try_lock()
+            .ok()
+            .map(|host| host.plugin_reader_host())
+    }
+
+    /// Pushes the current open reader tabs into [`PluginReaderHost`] so `reader.list-readers`,
+    /// `reader.selected-reader`, and `reader.get-state` answer with live data.
+    pub fn sync_plugin_reader_state(&self) {
+        let Some(reader_host) = self.try_plugin_reader_host() else {
+            return;
+        };
+        let lib_id = u32::try_from(self.library_id).unwrap_or(1);
+        let read_only = self.is_active_library_readonly();
+        let split_orient = self.tab_split.as_ref().map(|s| match s.orientation {
+            crate::types::SplitTabOrientation::Vertical => "vertical".to_owned(),
+            crate::types::SplitTabOrientation::Horizontal => "horizontal".to_owned(),
+        });
+        let snapshots: Vec<ReaderSnapshot> = self
+            .reader_tabs
+            .iter()
+            .map(|tab| {
+                let kind = reader_subtype(&tab.content_type).unwrap_or("pdf");
+                let selected = matches!(&self.active_tab, ActiveTab::Reader(id) if id == &tab.id);
+                let parent_item = (!tab.item_key.is_empty() && tab.item_key != tab.id)
+                    .then(|| tab.item_key.clone());
+                let mut snap = ReaderSnapshot::basic(
+                    tab.id.clone(),
+                    kind,
+                    tab.id.clone(),
+                    lib_id,
+                    parent_item,
+                    tab.title.clone(),
+                    read_only,
+                    selected,
+                );
+                if let Some(label) = self.open_reader_page_label_for_item(&tab.item_key) {
+                    snap.page_label = Some(label);
+                }
+                snap.split = split_orient.clone();
+                snap
+            })
+            .collect();
+        reader_host.sync_readers(snapshots);
+    }
+
+    /// Applies app-level plugin reader actions (`Open`, `Close`, `Focus`) and returns view-level
+    /// actions (`Navigate`, `SetTool`, `Find`, etc.) for the active reader view to consume.
+    pub fn apply_plugin_reader_actions(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Vec<ReaderControlAction> {
+        let Some(reader_host) = self.try_plugin_reader_host() else {
+            return Vec::new();
+        };
+        let mut remaining = Vec::new();
+        for action in reader_host.drain_actions() {
+            match action {
+                ReaderControlAction::Open {
+                    attachment_key: Some(att_key),
+                    title,
+                    ..
+                } => {
+                    let display_title = title.unwrap_or_else(|| att_key.clone());
+                    let parent_key = self
+                        .db
+                        .query_rows(
+                            "SELECT parent_key FROM items WHERE key = ?",
+                            &[zn_base::traits::SqlValue::Text(att_key.clone())],
+                        )
+                        .ok()
+                        .and_then(|rows| {
+                            rows.first()
+                                .and_then(|r| r.get_str("parent_key"))
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| att_key.clone());
+                    self.open_attachment_tab(&att_key, &display_title, &parent_key, cx);
+                }
+                ReaderControlAction::Close { reader_id, .. } => {
+                    self.close_reader_tab(&reader_id, cx);
+                }
+                ReaderControlAction::Focus { reader_id, .. } => {
+                    if let Some(tab) = self
+                        .reader_tabs
+                        .iter()
+                        .find(|t| t.id == reader_id)
+                        .cloned()
+                    {
+                        self.open_attachment_tab(&tab.id, &tab.title, &tab.item_key, cx);
+                    }
+                }
+                other => remaining.push(other),
+            }
+        }
+        remaining
     }
 
     fn run_plugin_ui_actions(
@@ -150,6 +263,8 @@ impl AppState {
             &[MenuTarget::LibraryItem],
             self.sidebar_tree_rows(),
             keys.to_vec(),
+            None,
+            None,
         )
     }
 
@@ -177,6 +292,8 @@ impl AppState {
             ],
             rows,
             items,
+            None,
+            None,
         )
     }
 
@@ -190,6 +307,124 @@ impl AppState {
             &[MenuTarget::LibraryCollection],
             tree_row(library_id, view).into_iter().collect(),
             Vec::new(),
+            None,
+            None,
+        )
+    }
+
+    /// The plugin entries of the toolbar "+" Add menu (`library-add`).
+    pub fn plugin_add_menu_items(&self) -> Vec<PopupMenuItem> {
+        self.plugin_menu_items(
+            &[MenuTarget::LibraryAdd],
+            self.sidebar_tree_rows(),
+            self.selected_keys.clone(),
+            None,
+            None,
+        )
+    }
+
+    /// The plugin entries of the "Add Attachment" menu (`library-add-attachment`).
+    pub fn plugin_add_attachment_menu_items(&self, keys: &[String]) -> Vec<PopupMenuItem> {
+        self.plugin_menu_items(
+            &[MenuTarget::LibraryAddAttachment],
+            self.sidebar_tree_rows(),
+            keys.to_vec(),
+            None,
+            None,
+        )
+    }
+
+    /// The plugin entries of the "Add Note" menu (`library-add-note`).
+    pub fn plugin_add_note_menu_items(&self, keys: &[String]) -> Vec<PopupMenuItem> {
+        self.plugin_menu_items(
+            &[MenuTarget::LibraryAddNote],
+            self.sidebar_tree_rows(),
+            keys.to_vec(),
+            None,
+            None,
+        )
+    }
+
+    /// The plugin entries of a tab right-click menu (`tab`).
+    pub fn plugin_tab_menu_items(&self, tab: &ActiveTab) -> Vec<PopupMenuItem> {
+        let items = match tab {
+            ActiveTab::Reader(id) => self
+                .reader_tabs
+                .iter()
+                .filter(|t| &t.id == id)
+                .map(|t| t.item_key.clone())
+                .collect(),
+            ActiveTab::Note(id) => vec![id.clone()],
+            _ => self.selected_keys.clone(),
+        };
+        self.plugin_menu_items(
+            &[MenuTarget::Tab],
+            self.sidebar_tree_rows(),
+            items,
+            Some(self.tab_ref_for(tab)),
+            None,
+        )
+    }
+
+    /// The plugin entries of an item pane Info row right-click menu (`item-info-row`).
+    pub fn plugin_info_row_menu_items(&self, item_key: &str, field: &str) -> Vec<PopupMenuItem> {
+        self.plugin_menu_items(
+            &[MenuTarget::ItemInfoRow],
+            self.sidebar_tree_rows(),
+            vec![item_key.to_owned()],
+            None,
+            Some(field),
+        )
+    }
+
+    /// The plugin entries of the Notes pane "Add Item Note" menu (`notes-add-item-note`).
+    pub fn plugin_notes_add_item_note_menu_items(&self, item_key: &str) -> Vec<PopupMenuItem> {
+        self.plugin_menu_items(
+            &[MenuTarget::NotesAddItemNote],
+            self.sidebar_tree_rows(),
+            vec![item_key.to_owned()],
+            None,
+            None,
+        )
+    }
+
+    /// The plugin entries of the Notes pane "Add Standalone Note" menu (`notes-add-standalone-note`).
+    pub fn plugin_notes_add_standalone_note_menu_items(&self) -> Vec<PopupMenuItem> {
+        self.plugin_menu_items(
+            &[MenuTarget::NotesAddStandaloneNote],
+            self.sidebar_tree_rows(),
+            self.selected_keys.clone(),
+            None,
+            None,
+        )
+    }
+
+    /// The plugin entries of the item pane side-nav "Locate" menu (`sidenav-locate`).
+    pub fn plugin_sidenav_locate_menu_items(&self, item_key: Option<&str>) -> Vec<PopupMenuItem> {
+        let items = item_key
+            .map(|k| vec![k.to_owned()])
+            .unwrap_or_else(|| self.selected_keys.clone());
+        self.plugin_menu_items(
+            &[MenuTarget::SidenavLocate],
+            self.sidebar_tree_rows(),
+            items,
+            None,
+            None,
+        )
+    }
+
+    /// Generic plugin menu items query for any [`MenuTarget`].
+    pub fn plugin_menu_items_for_target(
+        &self,
+        target: MenuTarget,
+        field: Option<&str>,
+    ) -> Vec<PopupMenuItem> {
+        self.plugin_menu_items(
+            &[target],
+            self.sidebar_tree_rows(),
+            self.selected_keys.clone(),
+            None,
+            field,
         )
     }
 
@@ -224,7 +459,11 @@ impl AppState {
     }
 
     fn plugin_tab_ref(&self) -> TabRef {
-        let (id, kind, subtype) = match &self.active_tab {
+        self.tab_ref_for(&self.active_tab)
+    }
+
+    fn tab_ref_for(&self, active_tab: &ActiveTab) -> TabRef {
+        let (id, kind, subtype) = match active_tab {
             ActiveTab::Reader(id) => {
                 let subtype = self
                     .reader_tabs
@@ -244,20 +483,58 @@ impl AppState {
         }
     }
 
-    /// The registered entries of `targets` that are shown for this selection. Empty while plugin code holds the
-    /// runtime: opening a menu never waits for a plugin.
+    /// The registered entries of `targets` that are shown for this selection. Runs any
+    /// `on-menu-showing` hooks off the runtime lock (bounded to 120 ms total per `extend.wit`)
+    /// before resolving. Empty while plugin code holds the runtime: opening a menu never waits.
     fn plugin_menu_items(
         &self,
         targets: &[MenuTarget],
         rows: Vec<TreeRow>,
         items: Vec<String>,
+        tab_override: Option<TabRef>,
+        field: Option<&str>,
     ) -> Vec<PopupMenuItem> {
+        let tab = tab_override.unwrap_or_else(|| self.plugin_tab_ref());
+        let editable = !self.is_active_library_readonly();
+        let library = u32::try_from(self.library_id).ok();
+
+        // Snapshot `library.read` permission for plugins with `showing` hooks before releasing the
+        // runtime lock, so `refresh_menu_showing_off_lock` never re-enters the lock.
+        let showing_readability: HashMap<String, bool> = {
+            let Ok(runtime) = self.plugin_host.try_lock() else {
+                return Vec::new();
+            };
+            let registry = runtime.extend_registry();
+            let reg = registry.lock();
+            let mut map = HashMap::new();
+            for &target in targets {
+                for (plugin_id, _) in reg.showing_menus(target) {
+                    map.entry(plugin_id.clone()).or_insert_with(|| {
+                        runtime
+                            .require_permission(&plugin_id, "library.read")
+                            .is_ok()
+                    });
+                }
+            }
+            map
+        };
+        if !showing_readability.is_empty() {
+            PluginHostRuntime::refresh_menu_showing_off_lock(
+                &self.plugin_host,
+                targets,
+                |plugin_id| {
+                    let readable = showing_readability.get(plugin_id).copied().unwrap_or(false);
+                    menu_context(&tab, library, &rows, &items, editable, readable, field)
+                },
+                MENU_SHOWING_WAIT_MS,
+            );
+        }
+
         let Ok(runtime) = self.plugin_host.try_lock() else {
             return Vec::new();
         };
         let registry = runtime.extend_registry();
         let registry = registry.lock();
-        let tab = self.plugin_tab_ref();
         let selected: HashSet<&str> = items.iter().map(String::as_str).collect();
         let conditions = CondCtx {
             tab: tab.clone(),
@@ -269,9 +546,8 @@ impl AppState {
                 .map(|i| i.item_type.clone())
                 .collect(),
             row_kinds: rows.iter().map(|r| r.kind).collect(),
-            editable: !self.is_active_library_readonly(),
+            editable,
         };
-        let library = u32::try_from(self.library_id).ok();
         let mut out = Vec::new();
         for &target in targets {
             let menu = match target {
@@ -293,6 +569,7 @@ impl AppState {
                     &items,
                     conditions.editable,
                     readable,
+                    field,
                 );
                 let mut item = popup_entry(&entry, &context);
                 if let (Some(menu), PopupMenuItem::Action { label, .. }) = (menu, &mut item) {
@@ -419,6 +696,7 @@ fn menu_context(
     items: &[String],
     editable: bool,
     readable: bool,
+    field: Option<&str>,
 ) -> Value {
     let (rows, items) = if readable {
         (rows, items)
@@ -434,6 +712,7 @@ fn menu_context(
         "itemCount": items.len(),
         "itemsTruncated": items.len() > MENU_CONTEXT_ITEMS_MAX,
         "editable": editable,
+        "field": field,
     })
 }
 
@@ -487,14 +766,16 @@ mod tests {
         };
         let keys: Vec<String> = (0..=MENU_CONTEXT_ITEMS_MAX).map(|i| format!("K{i}")).collect();
 
-        let read = menu_context(&tab, Some(1), &[], &keys, true, true);
+        let read = menu_context(&tab, Some(1), &[], &keys, true, true, Some("DOI"));
         assert_eq!(read["itemCount"], keys.len());
         assert_eq!(read["itemsTruncated"], true);
         assert_eq!(read["items"].as_array().map(Vec::len), Some(MENU_CONTEXT_ITEMS_MAX));
+        assert_eq!(read["field"], "DOI");
 
-        let unread = menu_context(&tab, Some(1), &[], &keys, true, false);
+        let unread = menu_context(&tab, Some(1), &[], &keys, true, false, None);
         assert_eq!(unread["items"], json!([]));
         assert_eq!(unread["itemCount"], 0);
+        assert_eq!(unread["field"], Value::Null);
     }
 }
 

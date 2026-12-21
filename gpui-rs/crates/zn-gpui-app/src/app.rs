@@ -193,7 +193,7 @@ impl Render for DragPaneGhost {
             .flex()
             .items_center()
             .gap(px(6.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.primary)
             .bg(theme.popover)
@@ -1750,9 +1750,16 @@ impl ZincApp {
         }
     }
 
-    /// An open popup menu takes the arrow keys, Home, End, Enter, Left and Right before anything
-    /// else in the window sees them.
-    fn on_capture_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// Open dialogs trap Tab/Enter/Escape and open popup menus take arrow keys, Home, End,
+    /// Enter, Left and Right before anything else in the window sees them.
+    fn on_capture_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .overlay_host
+            .update(cx, |overlay, cx| overlay.handle_dialog_key(&ev.keystroke, window, cx))
+        {
+            cx.stop_propagation();
+            return;
+        }
         if self.state.read(cx).open_menu.is_none() {
             return;
         }
@@ -1782,6 +1789,21 @@ impl ZincApp {
                 return;
             }
             GlobalKey::Ignored => {}
+        }
+        if let Some(reverse) = zn_ui_theme::is_tab_key(&ev.keystroke) {
+            let text_input_focused = window
+                .context_stack()
+                .iter()
+                .any(|c| c.contains("RichText"));
+            if !text_input_focused {
+                if reverse {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
         }
         let (next_pane, previous_pane, undo_layout) = {
             let shortcuts = &self.state.read(cx).shortcuts;
@@ -2295,7 +2317,7 @@ impl ZincApp {
                     .child(
                         div()
                             .flex_none()
-                            .rounded(px(4.))
+                            .rounded(px(theme.radius_sm))
                             .border_1()
                             .border_color(with_alpha(theme.primary, 0.28))
                             .bg(with_alpha(theme.primary, 0.14))
@@ -2485,7 +2507,7 @@ impl ZincApp {
                     .flex_col()
                     .w_full()
                     .gap(px(7.))
-                    .rounded(px(10.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(with_alpha(theme.primary, 0.28))
                     .bg(bar_bg)
@@ -2532,7 +2554,7 @@ impl ZincApp {
                                                 .h(px(26.))
                                                 .items_center()
                                                 .gap(px(4.))
-                                                .rounded(px(6.))
+                                                .rounded(px(theme.radius_md))
                                                 .border_1()
                                                 .border_color(with_alpha(theme.primary, 0.35))
                                                 .bg(theme.card)
@@ -2560,7 +2582,7 @@ impl ZincApp {
                                             .flex()
                                             .h(px(26.))
                                             .items_center()
-                                            .rounded(px(6.))
+                                            .rounded(px(theme.radius_md))
                                             .border_1()
                                             .border_color(theme.border)
                                             .bg(theme.card)
@@ -2588,7 +2610,7 @@ impl ZincApp {
                                             .flex()
                                             .h(px(26.))
                                             .items_center()
-                                            .rounded(px(6.))
+                                            .rounded(px(theme.radius_md))
                                             .bg(theme.primary)
                                             .px(px(12.))
                                             .cursor_pointer()
@@ -2700,7 +2722,7 @@ impl ZincApp {
             .size_full()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(base_border)
             .bg(base_bg)
@@ -2724,7 +2746,7 @@ impl ZincApp {
             ))
             .child(
                 div()
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .bg(badge_bg)
                     .px(px(8.))
                     .py(px(3.))
@@ -2795,7 +2817,7 @@ impl ZincApp {
                             .h_full()
                             .items_center()
                             .gap(px(5.))
-                            .rounded(px(6.))
+                            .rounded(px(theme.radius_md))
                             .px(px(6.))
                             .cursor(CursorStyle::OpenHand)
                             .hover(move |s| s.bg(tab_hover)),
@@ -2831,7 +2853,7 @@ impl ZincApp {
                                 .h(px(24.))
                                 .items_center()
                                 .gap(px(4.))
-                                .rounded(px(5.))
+                                .rounded(px(theme.radius_sm))
                                 .px(px(7.))
                                 .cursor(CursorStyle::OpenHand)
                                 .when(is_active, |d| {
@@ -2901,7 +2923,7 @@ impl ZincApp {
                         .size(px(20.))
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.))
+                        .rounded(px(theme.radius_sm))
                         .when(can_move_left, |d| {
                             d.cursor_pointer().hover(move |s| s.bg(btn_hover)).on_click(
                                 cx.listener(move |this, _: &ClickEvent, _w, cx| {
@@ -2927,7 +2949,7 @@ impl ZincApp {
                         .size(px(20.))
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.))
+                        .rounded(px(theme.radius_sm))
                         .when(can_move_right, |d| {
                             d.cursor_pointer().hover(move |s| s.bg(btn_hover)).on_click(
                                 cx.listener(move |this, _: &ClickEvent, _w, cx| {
@@ -2955,7 +2977,7 @@ impl ZincApp {
                         .flex()
                         .h(px(20.))
                         .items_center()
-                        .rounded(px(4.))
+                        .rounded(px(theme.radius_sm))
                         .px(px(6.))
                         .bg(with_alpha(theme.muted, 0.85))
                         .cursor_pointer()
@@ -3213,10 +3235,10 @@ impl ZincApp {
             .w_full()
             .overflow_hidden()
             .when(edit_mode, |d| {
-                d.rounded(px(12.)).border_1().border_color(edit_outline)
+                d.rounded(px(theme.radius_panel)).border_1().border_color(edit_outline)
             })
             .when(!edit_mode && show_normal_tabs, |d| {
-                d.rounded(px(12.))
+                d.rounded(px(theme.radius_panel))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.card)
@@ -3366,7 +3388,7 @@ impl ZincApp {
             .h(px(18.))
             .items_center()
             .gap(px(4.))
-            .rounded(px(4.))
+            .rounded(px(theme.radius_sm))
             .px(px(if show_layout_label { 6. } else { 5. }))
             .cursor_pointer()
             .when(edit_mode, |d| d.bg(with_alpha(theme.primary, 0.14)))
@@ -3448,7 +3470,7 @@ impl ZincApp {
                             .h(px(18.))
                             .items_center()
                             .gap(px(3.))
-                            .rounded(px(4.))
+                            .rounded(px(theme.radius_sm))
                             .px(px(5.))
                             .cursor_pointer()
                             .when(tray_open, |d| d.bg(with_alpha(theme.primary, 0.14)))
@@ -3568,7 +3590,7 @@ impl ZincApp {
                         .justify_center()
                         .w(px(20.))
                         .h(px(20.))
-                        .rounded(px(4.))
+                        .rounded(px(theme.radius_sm))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3587,7 +3609,7 @@ impl ZincApp {
                         .justify_center()
                         .w(px(20.))
                         .h(px(20.))
-                        .rounded(px(4.))
+                        .rounded(px(theme.radius_sm))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3609,7 +3631,7 @@ impl ZincApp {
                 .justify_center()
                 .w(px(20.))
                 .h(px(20.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -3712,7 +3734,7 @@ impl ZincApp {
                 .flex()
                 .items_center()
                 .gap(px(5.))
-                .rounded(px(999.))
+                .rounded_full()
                 .bg(badge_bg)
                 .px(px(12.))
                 .py(px(5.))
@@ -3962,7 +3984,7 @@ impl ZincApp {
                 div()
                     .flex()
                     .items_center()
-                    .rounded(px(999.))
+                    .rounded_full()
                     .bg(badge_bg)
                     .px(px(12.))
                     .py(px(5.))
@@ -4711,7 +4733,7 @@ impl ZincApp {
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded(px(12.))
+                            .rounded(px(theme.radius_panel))
                             .drag_over::<gpui::ExternalPaths>(move |style, _paths, _window, _cx| {
                                 style.border_2().border_color(ring)
                             }),

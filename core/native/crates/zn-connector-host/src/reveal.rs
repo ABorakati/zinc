@@ -46,6 +46,8 @@ pub struct RevealOptions<'a> {
     pub open: bool,
     /// Specific attachment key to open in the app's reader when `open` is true.
     pub open_attachment: Option<String>,
+    /// Explicit local API access token override (defaults to reading `<settings_dir>/api-token`).
+    pub api_token: Option<String>,
 }
 
 impl Default for RevealOptions<'_> {
@@ -57,6 +59,7 @@ impl Default for RevealOptions<'_> {
             exists: None,
             open: false,
             open_attachment: None,
+            api_token: None,
         }
     }
 }
@@ -274,6 +277,7 @@ fn post_reveal(
     key: &str,
     open: bool,
     open_attachment: Option<&str>,
+    api_token: Option<&str>,
 ) -> Result<HttpReply, String> {
     let timeout = Duration::from_millis(5000);
     let mut stream =
@@ -291,8 +295,16 @@ fn post_reveal(
         json!({ "key": key })
     };
     let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let loaded = api_token
+        .map(str::to_owned)
+        .or_else(crate::token::load_api_token);
+    let auth_header = loaded
+        .as_deref()
+        .filter(|t| crate::token::is_valid_token(t))
+        .map(|t| format!("Authorization: Bearer {}\r\n", t.trim()))
+        .unwrap_or_default();
     let req = format!(
-        "POST /api/ui/reveal HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /api/ui/reveal HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body_bytes.len()
     );
     stream
@@ -437,7 +449,13 @@ pub fn reveal_in_app(
         }
     }
 
-    match post_reveal(app_port, key_str, opts.open, opts.open_attachment.as_deref()) {
+    match post_reveal(
+        app_port,
+        key_str,
+        opts.open,
+        opts.open_attachment.as_deref(),
+        opts.api_token.as_deref(),
+    ) {
         Ok(reply) => {
             let parsed: Value = serde_json::from_slice(&reply.body).unwrap_or(Value::Null);
             if !(200..300).contains(&reply.status) {
@@ -741,6 +759,7 @@ mod tests {
                 wait_ms: Some(4000),
                 open: false,
                 open_attachment: None,
+                api_token: None,
             },
         );
         assert_eq!(r2.status, 200);
@@ -758,6 +777,7 @@ mod tests {
                 wait_ms: Some(300),
                 open: false,
                 open_attachment: None,
+                api_token: None,
             },
         );
         assert_eq!(r3.status, 504);
@@ -784,6 +804,7 @@ mod tests {
                     wait_ms: Some(300),
                     open: false,
                     open_attachment: None,
+                    api_token: None,
                 },
             );
             // The headless daemon never becomes a GUI, so the wait times out,
@@ -941,6 +962,76 @@ mod tests {
         assert_eq!(
             *launched_legacy.lock().unwrap(),
             vec!["C:/L/Programs/Zinc/zotero-next-gpui.exe".to_owned()]
+        );
+    }
+
+    #[test]
+    fn post_reveal_sends_bearer_token_header_when_configured() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen_bg = Arc::clone(&seen_auth);
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut cl = 0usize;
+                let mut auth = None;
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("authorization") {
+                            auth = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    let _ = reader.read_exact(&mut body);
+                }
+                let resp_json = if first.starts_with("GET /api/ui/selection ") {
+                    json!({"selection": {"kind": "library"}, "rev": 1})
+                } else if first.starts_with("GET /api/internal/role ") {
+                    json!({"role": "app"})
+                } else {
+                    *seen_bg.lock().unwrap() = auth;
+                    json!({"ok": true, "seq": 1})
+                };
+                let bytes = serde_json::to_vec(&resp_json).unwrap();
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(raw.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+
+        let tok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let r = reveal_in_app(
+            port,
+            Some("ABCD2345"),
+            RevealOptions {
+                api_token: Some(tok.to_owned()),
+                ..Default::default()
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            seen_auth.lock().unwrap().as_deref(),
+            Some("Bearer abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
         );
     }
 }

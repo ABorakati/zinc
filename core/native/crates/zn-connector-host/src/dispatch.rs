@@ -274,8 +274,11 @@ fn fetch_app_selection(app_port: u16) -> Option<Value> {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    let auth_header = crate::token::load_api_token()
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "GET /api/ui/selection HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\nConnection: close\r\n\r\n"
+        "GET /api/ui/selection HTTP/1.1\r\nHost: 127.0.0.1:{app_port}\r\n{auth_header}Connection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
     let _ = stream.flush();
@@ -771,6 +774,17 @@ pub fn handle_request(
         return done_json(r.status, &serde_json::to_value(r.body).unwrap_or(Value::Null));
     }
 
+    // 2b. Per-user local HTTP API access token for the paired Zinc browser extension.
+    if method == "apiToken" {
+        return match crate::token::load_api_token() {
+            Some(token) => done_json(200, &json!({ "token": token })),
+            None => done_json(
+                404,
+                &json!({ "error": "Zinc Desktop access token not found" }),
+            ),
+        };
+    }
+
     // 3. "Move your browser library into Zinc"
     if method == "importBrowserLibrary" {
         let zip = match &msg.body {
@@ -1237,5 +1251,27 @@ mod tests {
             .get_str("content")
             .unwrap()
             .contains("pangolin"));
+    }
+
+    #[test]
+    fn api_token_method_never_opens_db() {
+        struct PanicDb(bool);
+        impl DbSource for PanicDb {
+            fn get_db(&mut self) -> Result<&RusqliteBackend, String> {
+                self.0 = true;
+                Err("db must not be opened for apiToken".to_owned())
+            }
+        }
+        let mut pdb = PanicDb(false);
+        let mut env = HostEnv {
+            db: &mut pdb,
+            db_path: None,
+            app_port: 0,
+            extractions: None,
+        };
+        let mut uploads = HashMap::new();
+        let res = handle_request(&mut env, &req("apiToken"), &mut uploads);
+        assert!(res.status == 200 || res.status == 404, "status {}", res.status);
+        assert!(!pdb.0, "apiToken must not touch the SQLite database");
     }
 }

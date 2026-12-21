@@ -38,6 +38,7 @@ use crate::host_bridge::{
     dispatch_host_import, is_supported_host_capability, HostCallMeta, PluginHostContext,
 };
 use crate::host_extend::SharedExtendRegistry;
+use crate::host_reader::{dispatch_reader_import, PluginReaderHost};
 use crate::host_ui::{dispatch_ui_import, PluginUiHost};
 use crate::plugin_ui::{
     build_manifest_fallback_tree, default_mcp_input_schema, normalize_reader_event_kind,
@@ -46,9 +47,9 @@ use crate::plugin_ui::{
     WitMcpToolDef, WitPatchSet, WitRenderResult, WitUiTree, MAX_MCP_TOOLS_PER_PLUGIN,
 };
 use crate::sandbox::{
-    default_cwasm_cache_dir, kebab_case, short_iface_name, ComponentImportDispatcher,
-    ComponentImportError, ComponentInstanceHandle, SandboxPolicy, WasmArtifactKind,
-    WasmSandboxEngine, ZhwBridge,
+    base64_decode, base64_encode, default_cwasm_cache_dir, kebab_case, remaining_call_budget,
+    short_iface_name, ComponentImportDispatcher, ComponentImportError, ComponentInstanceHandle,
+    SandboxPolicy, WasmArtifactKind, WasmSandboxEngine, ZhwBridge,
 };
 
 use crate::document_format::{
@@ -68,8 +69,8 @@ use crate::web_extractor::{
 
 mod plugin_events;
 pub use plugin_events::{
-    install_reason, EventOutcome, PluginEventReport, APP_SHUTDOWN_DEADLINE_MS,
-    EVENT_CALL_DEADLINE_MS, LIFECYCLE_CALL_DEADLINE_MS,
+    install_reason, queue_worker_job, EventOutcome, PluginEventReport, APP_SHUTDOWN_DEADLINE_MS,
+    EVENT_CALL_DEADLINE_MS, LIFECYCLE_CALL_DEADLINE_MS, UI_CALL_DEADLINE_MS,
 };
 
 mod plugin_install;
@@ -206,6 +207,7 @@ struct SharedImportState {
     host_context: Option<PluginHostContext>,
     ui_host: PluginUiHost,
     extend_registry: SharedExtendRegistry,
+    reader_host: PluginReaderHost,
     runtime_contributions: Vec<PluginContribution>,
     runtime_mcp_tools: HashMap<String, BTreeMap<String, WitMcpToolDef>>,
     removed_static_mcp_tools: HashMap<String, HashSet<String>>,
@@ -280,6 +282,19 @@ impl ComponentImportDispatcher for InProcessHostDispatcher {
         }
         result
     }
+
+    fn drop_resource(&self, plugin_id: &str, iface: &str, resource: &str, rep: u32) {
+        if short_iface_name(iface) == "net" && resource == "body-reader" {
+            let ctx = self
+                .state
+                .lock()
+                .ok()
+                .and_then(|st| st.host_context.clone());
+            if let Some(ctx) = ctx {
+                ctx.drop_stream_resource(plugin_id, rep);
+            }
+        }
+    }
 }
 
 impl InProcessHostDispatcher {
@@ -293,14 +308,15 @@ impl InProcessHostDispatcher {
     ) -> std::result::Result<Value, ComponentImportError> {
         let sh = short_iface_name(iface);
         let fk = kebab_case(func);
-        if sh == "ui" || sh == "extend" {
-            let (ui_host, extend_registry, capabilities) = {
+        if sh == "ui" || sh == "extend" || sh == "reader" {
+            let (ui_host, extend_registry, reader_host, capabilities) = {
                 let st = self.state.lock().map_err(|_| {
                     ComponentImportError::Trap("host import state poisoned".to_owned())
                 })?;
                 (
                     st.ui_host.clone(),
                     st.extend_registry.clone(),
+                    st.reader_host.clone(),
                     st.grants
                         .get(plugin_id)
                         .map(flatten_grants)
@@ -315,9 +331,14 @@ impl InProcessHostDispatcher {
                 {
                     return Ok(value);
                 }
-            } else if let Some(result) = extend_registry.call(plugin_id, &fk, args, &has_permission)
+            } else if sh == "extend" {
+                if let Some(result) = extend_registry.call(plugin_id, &fk, args, &has_permission) {
+                    return result;
+                }
+            } else if let Some(value) =
+                dispatch_reader_import(&reader_host, plugin_id, &fk, args, &has_permission)?
             {
-                return result;
+                return Ok(value);
             }
         }
 
@@ -424,7 +445,21 @@ impl InProcessHostDispatcher {
             ("timers", "monotonic-ms") => {
                 Ok(json!({ "$big": crate::events::monotonic_now_ms().to_string() }))
             }
-            ("timers", "sleep") => Ok(Value::Null),
+            ("timers", "sleep") => {
+                let requested = args.first().and_then(Value::as_u64).unwrap_or(0).min(30_000);
+                if requested > 0 {
+                    // Release SharedImportState before sleeping and clamp to any active call budget.
+                    drop(st);
+                    let mut wait = std::time::Duration::from_millis(requested);
+                    if let Some(budget) = remaining_call_budget() {
+                        wait = wait.min(budget);
+                    }
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                }
+                Ok(Value::Null)
+            }
             ("timers", "set-timeout" | "set-interval" | "request-idle") => {
                 let kind = match fk.as_str() {
                     "set-timeout" => TimerKind::Timeout,
@@ -830,6 +865,85 @@ impl InProcessHostDispatcher {
                 Ok(path_ref.clone())
             }
 
+            // ---- util (free helpers) ----
+            ("util", "uuid-v4") => {
+                drop(st);
+                let mut bytes = [0u8; 16];
+                getrandom::fill(&mut bytes).map_err(|e| {
+                    ComponentImportError::Trap(format!("util.uuid-v4 failed: {e}"))
+                })?;
+                bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                Ok(Value::String(format!(
+                    "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    bytes[0], bytes[1], bytes[2], bytes[3],
+                    bytes[4], bytes[5],
+                    bytes[6], bytes[7],
+                    bytes[8], bytes[9],
+                    bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+                )))
+            }
+            ("util", "random-bytes") => {
+                drop(st);
+                const MAX_RANDOM_BYTES: u64 = 64 * 1024;
+                let count = args
+                    .first()
+                    .and_then(|v| {
+                        v.as_u64().or_else(|| v.get("$big")?.as_str()?.parse().ok())
+                    })
+                    .unwrap_or(0);
+                if count > MAX_RANDOM_BYTES {
+                    return Err(ComponentImportError::limit_exceeded(format!(
+                        "util.random-bytes is limited to {MAX_RANDOM_BYTES} bytes per call"
+                    )));
+                }
+                let mut buf = vec![0u8; count as usize];
+                if !buf.is_empty() {
+                    getrandom::fill(&mut buf).map_err(|e| {
+                        ComponentImportError::Trap(format!("util.random-bytes failed: {e}"))
+                    })?;
+                }
+                Ok(json!({ "$bytes": base64_encode(&buf) }))
+            }
+            ("util", "semver-compare") => {
+                drop(st);
+                let a = args.first().and_then(Value::as_str).unwrap_or("");
+                let b = args.get(1).and_then(Value::as_str).unwrap_or("");
+                let cmp = match zn_plugin_sup::semver_compare(a, b) {
+                    std::cmp::Ordering::Less => -1i32,
+                    std::cmp::Ordering::Equal => 0i32,
+                    std::cmp::Ordering::Greater => 1i32,
+                };
+                Ok(json!(cmp))
+            }
+            ("util", "hash") => {
+                drop(st);
+                use sha2::Digest as _;
+                let alg = args.first().and_then(Value::as_str).unwrap_or("");
+                let raw = match args.get(1) {
+                    Some(v) if v.get("$bytes").and_then(Value::as_str).is_some() => {
+                        let enc = v.get("$bytes").and_then(Value::as_str).unwrap_or("");
+                        base64_decode(enc)
+                            .map_err(|e| ComponentImportError::invalid_argument(e.to_string()))?
+                    }
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(|b| b.as_u64().and_then(|n| u8::try_from(n).ok()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let digest: Vec<u8> = match alg {
+                    "sha256" => sha2::Sha256::digest(&raw).to_vec(),
+                    "sha512" => sha2::Sha512::digest(&raw).to_vec(),
+                    other => {
+                        return Err(ComponentImportError::unavailable(format!(
+                            "util.hash algorithm '{other}' is not available in this version of Zinc"
+                        )));
+                    }
+                };
+                Ok(json!({ "$bytes": base64_encode(&digest) }))
+            }
+
             // ---- default ----
             _ => Err(ComponentImportError::unavailable(format!(
                 "unsupported: no handler for zinc:plugin/{sh}#{fk}"
@@ -1207,6 +1321,14 @@ impl PluginHostRuntime {
         self.shared_imports
             .lock()
             .map(|st| st.extend_registry.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the shared host for `reader` state reads and control actions.
+    pub fn plugin_reader_host(&self) -> PluginReaderHost {
+        self.shared_imports
+            .lock()
+            .map(|st| st.reader_host.clone())
             .unwrap_or_default()
     }
 
@@ -2006,6 +2128,11 @@ impl PluginHostRuntime {
         surface: &str,
         context: Option<&Value>,
     ) -> Option<PluginUiTree> {
+        let engine = self
+            .sandbox
+            .get()
+            .and_then(|s| s.as_ref().ok())
+            .map(|s| s.engine().clone());
         let component = self.plugins.get(plugin_id)?.component.clone()?;
         let Some(mut handle) = idle(&component) else {
             // It is waiting for the user: keep what is shown.
@@ -2042,14 +2169,19 @@ impl PluginHostRuntime {
             "height": Value::Null,
             "locale": "en-US",
         });
-        let res = handle.call_export(
-            "ui-events",
-            fn_name,
-            &[json!({ "$big": instance_id.0.to_string() }), ctx_val],
-        );
+        let args = [json!({ "$big": instance_id.0.to_string() }), ctx_val];
+        let res = match &engine {
+            Some(eng) => handle.call_export_within("ui-events", fn_name, &args, eng, UI_CALL_DEADLINE_MS),
+            None => handle.call_export("ui-events", fn_name, &args),
+        };
         drop(handle);
+        if let Some(failure) = component_call_failure(&format!("ui-events.{fn_name}"), &res) {
+            let report = self.record_plugin_failure(plugin_id, &failure);
+            self.deferred_reports.push(report);
+            return None;
+        }
         let rec = self.plugins.get_mut(plugin_id)?;
-        apply_component_render_result(rec, surface, instance_id.0, res)
+        apply_component_render_result(rec, surface, instance_id.0, res, engine.as_ref())
     }
 
     fn try_dispatch_component_ui_event(
@@ -2057,14 +2189,22 @@ impl PluginHostRuntime {
         action: &PluginUiAction,
         surface: &str,
     ) -> Option<PluginUiTree> {
-        let rec = self.plugins.get_mut(&action.plugin_id)?;
-        let &instance_id = rec.ui_instances.get(surface)?;
-        let component = rec.component.clone()?;
+        let engine = self
+            .sandbox
+            .get()
+            .and_then(|s| s.as_ref().ok())
+            .map(|s| s.engine().clone());
+        let (instance_id, component, rev) = {
+            let rec = self.plugins.get(&action.plugin_id)?;
+            let &instance_id = rec.ui_instances.get(surface)?;
+            let component = rec.component.clone()?;
+            let rev = rec.wit_ui_trees.get(surface).map_or(0, |t| t.rev);
+            (instance_id, component, rev)
+        };
         let mut handle = idle(&component)?;
         if !handle.has_export("ui-events", "on-event") {
             return None;
         }
-        let rev = rec.wit_ui_trees.get(surface).map_or(0, |t| t.rev);
         let event_val = json!({
             "handler": action.control_id,
             "nodeKey": action.control_id,
@@ -2073,13 +2213,19 @@ impl PluginHostRuntime {
             "payload": { "tag": "none" },
             "rev": { "$big": rev.to_string() },
         });
-        let res = handle.call_export(
-            "ui-events",
-            "on-event",
-            &[json!({ "$big": instance_id.to_string() }), event_val],
-        );
+        let args = [json!({ "$big": instance_id.to_string() }), event_val];
+        let res = match &engine {
+            Some(eng) => handle.call_export_within("ui-events", "on-event", &args, eng, UI_CALL_DEADLINE_MS),
+            None => handle.call_export("ui-events", "on-event", &args),
+        };
         drop(handle);
-        apply_component_render_result(rec, surface, instance_id, res)
+        if let Some(failure) = component_call_failure("ui-events.on-event", &res) {
+            let report = self.record_plugin_failure(&action.plugin_id, &failure);
+            self.deferred_reports.push(report);
+            return None;
+        }
+        let rec = self.plugins.get_mut(&action.plugin_id)?;
+        apply_component_render_result(rec, surface, instance_id, res, engine.as_ref())
     }
 
     // =========================================================================
@@ -3033,11 +3179,25 @@ impl LoadedPluginRecord {
 // Helpers: Manifest Loading, Prefs, Grants, Sandboxed FS, Net Host Rules
 // ============================================================================
 
+fn component_call_failure(callback: &str, res: &WireResult) -> Option<String> {
+    match res {
+        WireResult::Err(WireError::Trap { message, .. }) => {
+            Some(format!("It stopped in {callback}: {message}"))
+        }
+        WireResult::Err(WireError::Timeout { ms, phase }) => {
+            Some(format!("It did not finish {callback} within {ms} ms ({phase})."))
+        }
+        WireResult::Err(WireError::Reentrant { message, .. }) => Some(message.clone()),
+        _ => None,
+    }
+}
+
 fn apply_component_render_result(
     rec: &mut LoadedPluginRecord,
     surface: &str,
     instance_id: u64,
     res: WireResult,
+    engine: Option<&wasmtime::Engine>,
 ) -> Option<PluginUiTree> {
     let WireResult::Ok(val) = res else {
         return None;
@@ -3061,16 +3221,20 @@ fn apply_component_render_result(
                 None => true,
             };
             if needs_resync {
+                let args = [json!({ "$big": instance_id.to_string() })];
                 let resync = rec.component.as_ref().and_then(idle).and_then(|mut handle| {
-                    handle.has_export("ui-events", "resync").then(|| {
-                        handle.call_export(
+                    handle.has_export("ui-events", "resync").then(|| match engine {
+                        Some(eng) => handle.call_export_within(
                             "ui-events",
                             "resync",
-                            &[json!({ "$big": instance_id.to_string() })],
-                        )
+                            &args,
+                            eng,
+                            UI_CALL_DEADLINE_MS,
+                        ),
+                        None => handle.call_export("ui-events", "resync", &args),
                     })
                 });
-                return apply_component_render_result(rec, surface, instance_id, resync?);
+                return apply_component_render_result(rec, surface, instance_id, resync?, engine);
             }
             let wit_tree = rec.wit_ui_trees.get(surface)?;
             let lowered = wit_tree.to_plugin_ui_tree(&rec.summary.id, surface, &title)?;
@@ -5502,10 +5666,9 @@ mod tests {
         assert_eq!(call("net", "send-many", &[json!([])]), Ok(json!([])));
         assert_eq!(call("secrets", "list-names", &[]), Ok(json!([])));
         assert_eq!(call("l10n", "locale", &[]), Ok(json!("en-US")));
-        let reader = call("reader", "get-state", &[json!("reader-1")]);
-        assert!(
-            matches!(&reader, Err(ComponentImportError::Wit(e)) if e["tag"] == "unavailable"),
-            "{reader:?}"
+        assert_eq!(
+            call("reader", "get-state", &[json!("reader-1")]),
+            Err(ComponentImportError::permission_denied("reader.read"))
         );
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -6139,5 +6302,100 @@ mod tests {
             .contains("disabled"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn util_uuid_v4_random_bytes_and_hash_return_real_values() {
+        let host = PluginHostRuntime::empty();
+        let u1 = host
+            .call_host_import("demo@zinc.test", "util", "uuid-v4", &[])
+            .expect("uuid-v4");
+        let u2 = host
+            .call_host_import("demo@zinc.test", "util", "uuid-v4", &[])
+            .expect("uuid-v4");
+        let s1 = u1.as_str().expect("string uuid");
+        let s2 = u2.as_str().expect("string uuid");
+        assert_eq!(s1.len(), 36);
+        assert_eq!(s1.as_bytes()[14], b'4', "version nibble must be 4: {s1}");
+        assert!(
+            matches!(s1.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+            "variant nibble must be RFC 4122: {s1}"
+        );
+        assert_ne!(s1, s2, "uuid-v4 must generate distinct values");
+
+        let rand_val = host
+            .call_host_import("demo@zinc.test", "util", "random-bytes", &[json!(32)])
+            .expect("random-bytes");
+        let b64 = rand_val["$bytes"].as_str().expect("$bytes base64");
+        let bytes = base64_decode(b64).expect("valid base64");
+        assert_eq!(bytes.len(), 32);
+        assert!(bytes.iter().any(|&b| b != 0), "32 random bytes must not all be zero");
+
+        let too_big = host.call_host_import("demo@zinc.test", "util", "random-bytes", &[json!(65_537)]);
+        assert!(matches!(too_big, Err(ComponentImportError::Wit(_))));
+
+        let cmp = host
+            .call_host_import(
+                "demo@zinc.test",
+                "util",
+                "semver-compare",
+                &[json!("1.2.0"), json!("1.10.0")],
+            )
+            .expect("semver-compare");
+        assert_eq!(cmp, json!(-1));
+
+        let digest = host
+            .call_host_import(
+                "demo@zinc.test",
+                "util",
+                "hash",
+                &[json!("sha256"), json!({ "$bytes": base64_encode(b"zinc") })],
+            )
+            .expect("sha256");
+        let hash_bytes = base64_decode(digest["$bytes"].as_str().unwrap()).unwrap();
+        assert_eq!(hash_bytes.len(), 32);
+    }
+
+    #[test]
+    fn reader_imports_route_to_plugin_reader_host() {
+        let host = PluginHostRuntime::empty();
+        if let Ok(mut st) = host.shared_imports.lock() {
+            st.grants.insert(
+                "reader-demo@zinc.test".to_owned(),
+                Grants {
+                    capabilities: vec!["reader.read".to_owned(), "reader.control".to_owned()],
+                    net_hosts: Vec::new(),
+                },
+            );
+        }
+        host.plugin_reader_host()
+            .sync_readers(vec![crate::host_reader::ReaderSnapshot::basic(
+                "PDF00001",
+                "pdf",
+                "PDF00001",
+                1,
+                Some("ITEM0001".to_owned()),
+                "Demo.pdf",
+                false,
+                true,
+            )]);
+
+        let readers = host
+            .call_host_import("reader-demo@zinc.test", "reader", "list-readers", &[])
+            .expect("list-readers");
+        assert_eq!(readers.as_array().map(Vec::len), Some(1));
+        assert_eq!(readers[0]["id"], "PDF00001");
+
+        host.call_host_import(
+            "reader-demo@zinc.test",
+            "reader",
+            "navigate",
+            &[json!("PDF00001"), json!({ "pageIndex": 2 }), json!({ "skipHistory": false })],
+        )
+        .expect("navigate");
+        let state = host
+            .call_host_import("reader-demo@zinc.test", "reader", "get-state", &[json!("PDF00001")])
+            .expect("get-state");
+        assert_eq!(state["primary"]["pageIndex"], 2);
     }
 }

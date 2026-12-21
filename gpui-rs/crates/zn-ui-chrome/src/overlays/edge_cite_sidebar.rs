@@ -150,7 +150,7 @@ impl Render for CiteSettingsTooltip {
             .px(px(8.))
             .py(px(4.))
             .max_w(px(260.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)

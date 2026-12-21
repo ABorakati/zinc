@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use gpui::{
-    Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, ScrollHandle, SharedString,
-    Stateful, Styled, Svg, TimedTransformation, Transformation, div, px,
+    BoxShadow, Div, ElementId, FontWeight, Hsla, InteractiveElement, Keystroke, ParentElement,
+    Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Svg,
+    TimedTransformation, Toggled, Transformation, div, point, px,
 };
 
 use crate::assets::icon;
@@ -23,12 +24,13 @@ pub fn card_surface(theme: &ThemeTokens) -> Div {
         .shadow(theme.card_shadow())
 }
 
-/// Outer corner radius of a pane card.
+/// Default outer corner radius of a pane card (`CornerStyle::Rounded`).
+/// Use `theme.radius_panel` at runtime so Subtle and Sharp corner styles apply.
 pub const CARD_RADIUS: f32 = 14.;
 /// Border width of a pane card.
 pub const CARD_BORDER_WIDTH: f32 = 1.;
-/// Corner radius for a child that paints a background in a pane card's corner. GPUI clips
-/// to rectangles only, so such a child must follow the card's inner (inside the border) curve.
+/// Default inner corner radius for a child inside a 1px pane card border (`CornerStyle::Rounded`).
+/// Prefer `theme.radius_panel_inner()` at runtime so Subtle and Sharp corner styles match.
 pub const CARD_INNER_RADIUS: f32 = CARD_RADIUS - CARD_BORDER_WIDTH;
 
 /// 1px hairline divider (`border-soft`).
@@ -93,6 +95,99 @@ pub fn format_number(n: i64) -> String {
     out
 }
 
+/// Crisp 2px focus ring used by `:focus-visible` across shared interactive primitives.
+pub fn focus_ring_shadows(theme: &ThemeTokens) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: theme.ring,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: false,
+    }]
+}
+
+/// Returns `true` when `ks` is the platform keyboard context-menu shortcut (`Menu` / `ContextMenu`
+/// key without Ctrl/Cmd/Alt, or `Shift+F10`).
+pub fn is_context_menu_key(ks: &Keystroke) -> bool {
+    let m = &ks.modifiers;
+    if m.control || m.platform || m.alt {
+        return false;
+    }
+    matches!(ks.key.as_str(), "menu" | "contextmenu")
+        || (m.shift && ks.key.eq_ignore_ascii_case("f10"))
+}
+
+/// Returns `Some(true)` for `Shift+Tab` (focus previous), `Some(false)` for `Tab` (focus next),
+/// and `None` for any other key or modified Tab (`Ctrl+Tab` switches tabs).
+pub fn is_tab_key(ks: &Keystroke) -> Option<bool> {
+    let m = &ks.modifiers;
+    if m.control || m.platform || m.alt || m.function {
+        return None;
+    }
+    if ks.key.eq_ignore_ascii_case("tab") {
+        Some(m.shift)
+    } else {
+        None
+    }
+}
+
+/// Plain-language fallback accessible label for an icon-only button when the caller has not
+/// supplied a more specific `.aria_label(...)`.
+pub fn default_icon_label(icon_name: &str) -> SharedString {
+    let known = match icon_name {
+        "panel-left" => Some("Toggle sidebar"),
+        "panel-right" => Some("Toggle item pane"),
+        "x" => Some("Close"),
+        "plus" => Some("Add"),
+        "minus" => Some("Remove"),
+        "search" => Some("Search"),
+        "settings" => Some("Settings"),
+        "wrench" => Some("Tools"),
+        "chevron-down" => Some("Expand"),
+        "chevron-up" => Some("Collapse"),
+        "chevron-left" => Some("Previous"),
+        "chevron-right" => Some("Next"),
+        "refresh-cw" => Some("Refresh"),
+        "trash-2" => Some("Delete"),
+        "copy" => Some("Copy"),
+        "ellipsis" | "more-horizontal" | "more-vertical" => Some("More options"),
+        "sun" | "moon" => Some("Switch theme"),
+        "list" => Some("List view"),
+        "table" => Some("Classic table view"),
+        "bell" => Some("Notifications"),
+        "sliders-horizontal" => Some("Customize"),
+        "layout-grid" => Some("Edit layout"),
+        "pin" => Some("Pin tab"),
+        "columns-2" => Some("Split view"),
+        "undo-2" => Some("Undo"),
+        "redo-2" => Some("Redo"),
+        "star" => Some("Favorite"),
+        "globe" => Some("Open webpage"),
+        "book-open" => Some("Open document"),
+        "quote" => Some("Cite"),
+        "paperclip" => Some("Attachments"),
+        "sticky-note" => Some("Notes"),
+        "tag" => Some("Tags"),
+        "folder-plus" => Some("New collection"),
+        "keyboard" => Some("Keyboard shortcuts"),
+        _ => None,
+    };
+    if let Some(label) = known {
+        return SharedString::from(label);
+    }
+    let spaced = icon_name.replace(['-', '_'], " ");
+    let mut chars = spaced.chars();
+    let Some(first) = chars.next() else {
+        return SharedString::from("Button");
+    };
+    let mut out = String::with_capacity(spaced.len());
+    for ch in first.to_uppercase() {
+        out.push(ch);
+    }
+    out.push_str(chars.as_str());
+    SharedString::from(out)
+}
+
 /// Square ghost/toggle icon button (TopBar `PanelButton`, Reader toolbar `IconButton`, ItemPane `IconBtn`).
 pub fn icon_button(
     id: impl Into<ElementId>,
@@ -111,8 +206,12 @@ pub fn icon_button(
         theme.muted_foreground
     };
     let hover_bg = with_alpha(theme.foreground, 0.05);
+    let ring = focus_ring_shadows(theme);
     let el = div()
         .id(id)
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label(default_icon_label(icon_name))
         .flex()
         .flex_none()
         .size(px(box_px))
@@ -121,11 +220,12 @@ pub fn icon_button(
         .rounded(px(theme.radius_md))
         .cursor_pointer()
         .child(icon(icon_name, icon_px, fg));
-    if active {
+    let el = if active {
         pressable(el.bg(theme.border), theme, theme.border, false)
     } else {
         pressable(el, theme, hover_bg, false)
-    }
+    };
+    el.focus_visible(move |s| s.shadow(ring))
 }
 
 /// Toggle switch matching `ui/Switch` in Settings.
@@ -136,8 +236,12 @@ pub fn toggle_switch(
 ) -> Stateful<Div> {
     let track_bg = if checked { theme.primary } else { theme.switch_off };
     let thumb_bg = theme.background;
+    let ring = focus_ring_shadows(theme);
     div()
         .id(id)
+        .tab_index(0)
+        .role(Role::Switch)
+        .aria_toggled(if checked { Toggled::True } else { Toggled::False })
         .flex()
         .flex_none()
         .items_center()
@@ -147,6 +251,7 @@ pub fn toggle_switch(
         .p(px(2.))
         .bg(track_bg)
         .cursor_pointer()
+        .focus_visible(move |s| s.shadow(ring))
         .when(checked, |d| d.justify_end())
         .when(!checked, |d| d.justify_start())
         .child(
@@ -175,6 +280,7 @@ pub fn button(
     height_px: f32,
     theme: &ThemeTokens,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     let (bg, fg, border, hover_bg): (Hsla, Hsla, Option<Hsla>, Hsla) = match variant {
         ButtonVariant::Primary => (
             theme.primary,
@@ -201,9 +307,13 @@ pub fn button(
             with_alpha(theme.destructive, 0.90),
         ),
     };
+    let ring = focus_ring_shadows(theme);
 
     let mut d = div()
         .id(id)
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex()
         .flex_none()
         .h(px(theme.fixed_height(height_px)))
@@ -215,6 +325,7 @@ pub fn button(
         .bg(bg)
         .cursor_pointer();
     d = pressable(d, theme, hover_bg, variant != ButtonVariant::Ghost);
+    d = d.focus_visible(move |s| s.shadow(ring));
 
     if let Some(bc) = border {
         d = d.border_1().border_color(bc);
@@ -235,7 +346,7 @@ pub fn button(
             })
             .text_color(fg)
             .whitespace_nowrap()
-            .child(label.into()),
+            .child(label),
     )
 }
 
@@ -258,8 +369,20 @@ pub fn list_checkbox(
     } else {
         with_alpha(theme.primary, 0.10)
     };
+    let ring = focus_ring_shadows(theme);
+    let toggled = if indeterminate {
+        Toggled::Mixed
+    } else if checked {
+        Toggled::True
+    } else {
+        Toggled::False
+    };
     let mut box_el = div()
         .id(id)
+        .tab_index(0)
+        .role(Role::CheckBox)
+        .aria_label("Select item")
+        .aria_toggled(toggled)
         .flex()
         .flex_none()
         .size(px(16.))
@@ -274,7 +397,8 @@ pub fn list_checkbox(
             Hsla::transparent_black()
         })
         .cursor_pointer()
-        .hover(move |s| s.border_color(hover_border).bg(hover_bg));
+        .hover(move |s| s.border_color(hover_border).bg(hover_bg))
+        .focus_visible(move |s| s.shadow(ring));
     if checked {
         box_el = box_el.child(icon("check", 11., theme.primary_foreground));
     } else if indeterminate {
@@ -322,3 +446,161 @@ pub trait WhenExt: Sized {
 }
 
 impl<T> WhenExt for T {}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Element as _, Keystroke, Role, StatefulInteractiveElement as _, Toggled};
+
+    use super::{
+        ButtonVariant, button, default_icon_label, icon_button, is_context_menu_key, is_tab_key,
+        list_checkbox, toggle_switch,
+    };
+    use crate::tokens::ThemeTokens;
+
+    #[test]
+    fn shared_primitives_expose_accesskit_roles_and_labels() {
+        let theme = ThemeTokens::default();
+
+        let btn = button(
+            "test-delete",
+            "Delete",
+            Some("trash-2"),
+            ButtonVariant::Danger,
+            30.,
+            &theme,
+        );
+        assert_eq!(btn.a11y_role(), Some(Role::Button));
+        let mut node = gpui::accesskit::Node::new(Role::Button);
+        btn.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some("Delete"));
+
+        let ic = icon_button("test-close", "x", 28., 14., false, false, &theme);
+        assert_eq!(ic.a11y_role(), Some(Role::Button));
+        let mut ic_node = gpui::accesskit::Node::new(Role::Button);
+        ic.write_a11y_info(&mut ic_node);
+        assert_eq!(ic_node.label(), Some("Close"));
+        assert_eq!(default_icon_label("panel-left"), "Toggle sidebar");
+
+        let sw_on = toggle_switch("test-sw-on", true, &theme).aria_label("Auto sync");
+        assert_eq!(sw_on.a11y_role(), Some(Role::Switch));
+        let mut sw_node = gpui::accesskit::Node::new(Role::Switch);
+        sw_on.write_a11y_info(&mut sw_node);
+        assert_eq!(sw_node.label(), Some("Auto sync"));
+        assert_eq!(sw_node.toggled(), Some(Toggled::True));
+
+        let cb_mixed = list_checkbox("test-cb", false, true, &theme);
+        assert_eq!(cb_mixed.a11y_role(), Some(Role::CheckBox));
+        let mut cb_node = gpui::accesskit::Node::new(Role::CheckBox);
+        cb_mixed.write_a11y_info(&mut cb_node);
+        assert_eq!(cb_node.toggled(), Some(Toggled::Mixed));
+    }
+
+    #[test]
+    fn context_menu_and_tab_key_helpers_match_expected_keystrokes() {
+        assert!(is_context_menu_key(&Keystroke::parse("shift-f10").unwrap()));
+        assert!(is_context_menu_key(&Keystroke::parse("menu").unwrap()));
+        assert!(!is_context_menu_key(&Keystroke::parse("f10").unwrap()));
+        assert!(!is_context_menu_key(
+            &Keystroke::parse("ctrl-shift-f10").unwrap()
+        ));
+
+        assert_eq!(is_tab_key(&Keystroke::parse("tab").unwrap()), Some(false));
+        assert_eq!(
+            is_tab_key(&Keystroke::parse("shift-tab").unwrap()),
+            Some(true)
+        );
+        assert_eq!(is_tab_key(&Keystroke::parse("ctrl-tab").unwrap()), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn focusable_primitives_advance_with_tab_and_activate_with_enter_and_space(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gpui::{
+            Context, IntoElement, KeyDownEvent, KeyUpEvent, ParentElement as _, Render,
+            Styled as _, Window, div, point, px, size,
+        };
+
+        struct PrimitivesHarness {
+            clicks: Rc<RefCell<Vec<&'static str>>>,
+            theme: ThemeTokens,
+        }
+
+        impl Render for PrimitivesHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let c1 = self.clicks.clone();
+                let c2 = self.clicks.clone();
+                let c3 = self.clicks.clone();
+                let c4 = self.clicks.clone();
+                div()
+                    .size_full()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        button(
+                            "prim-btn",
+                            "Confirm",
+                            None,
+                            ButtonVariant::Primary,
+                            30.,
+                            &self.theme,
+                        )
+                        .on_click(move |_, _, _| c1.borrow_mut().push("button")),
+                    )
+                    .child(
+                        icon_button("prim-icon", "settings", 28., 14., false, false, &self.theme)
+                            .on_click(move |_, _, _| c2.borrow_mut().push("icon")),
+                    )
+                    .child(
+                        toggle_switch("prim-switch", false, &self.theme)
+                            .on_click(move |_, _, _| c3.borrow_mut().push("switch")),
+                    )
+                    .child(
+                        list_checkbox("prim-check", false, false, &self.theme)
+                            .on_click(move |_, _, _| c4.borrow_mut().push("checkbox")),
+                    )
+            }
+        }
+
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let clicks_view = clicks.clone();
+        let (view, vcx) = cx.add_window_view(move |_, _| PrimitivesHarness {
+            clicks: clicks_view,
+            theme: ThemeTokens::default(),
+        });
+
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            let v = view.clone();
+            vcx.draw(point(px(0.), px(0.)), size(px(400.), px(120.)), move |_, _| {
+                v.into_element()
+            });
+        };
+        let press = |vcx: &mut gpui::VisualTestContext, key: &'static str| {
+            let ks = Keystroke::parse(key).unwrap();
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: ks.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            vcx.simulate_event(KeyUpEvent { keystroke: ks });
+            vcx.run_until_parked();
+        };
+
+        draw(vcx);
+        for key in ["enter", "space", "space", "enter"] {
+            vcx.update(|window, cx| window.focus_next(cx));
+            vcx.run_until_parked();
+            draw(vcx);
+            press(vcx, key);
+        }
+
+        assert_eq!(
+            *clicks.borrow(),
+            vec!["button", "icon", "switch", "checkbox"]
+        );
+    }
+}

@@ -1385,7 +1385,7 @@ mod tests {
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         // Make attachment enumeration fail without blocking a regular metadata item.
         db.execute(
-            "ALTER TABLE attachments RENAME COLUMN link_mode TO unavailable_link_mode",
+            "ALTER TABLE attachments RENAME COLUMN content_type TO unavailable_content_type",
             &[],
         )
         .unwrap();

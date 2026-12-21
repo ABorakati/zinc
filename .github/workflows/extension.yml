@@ -56,7 +56,7 @@ defaults:
 
 jobs:
   extension:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Read-only token (the workflow's default): this job runs repository build and test code. Attaching the zip to a release,
     # which needs write access, is the job "release" below, and it only receives the finished zip artifact.

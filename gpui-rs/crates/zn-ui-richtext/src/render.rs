@@ -122,7 +122,7 @@ impl<'a> R<'a> {
             BlockKind::Quote => {
                 let env = Env { quote: true, ..env };
                 let rtl = Self::block_rtl(b);
-                let rule = div().absolute().top_0().bottom_0().w(px(3.)).rounded(px(1.5)).bg(self.s.theme.muted.opacity(0.5));
+                let rule = div().absolute().top_0().bottom_0().w(px(3.)).rounded_full().bg(self.s.theme.muted.opacity(0.5));
                 // The rule sits on the side the text starts from.
                 div()
                     .relative()
@@ -138,7 +138,7 @@ impl<'a> R<'a> {
                     .h(px(17.))
                     .flex()
                     .items_center()
-                    .when(ring, |d| d.border_2().border_color(self.s.theme.accent).rounded(px(4.)))
+                    .when(ring, |d| d.border_2().border_color(self.s.theme.accent).rounded(px(self.s.theme.radius_sm)))
                     .child(div().h(px(1.)).w_full().bg(self.s.theme.border))
                     .into_any_element()
             }
@@ -146,7 +146,7 @@ impl<'a> R<'a> {
             BlockKind::Raw(_) => div()
                 .px(px(12.))
                 .py(px(6.))
-                .rounded(px(6.))
+                .rounded(px(self.s.theme.radius_md))
                 .bg(self.s.theme.code_bg)
                 .text_size(px(13.))
                 .text_color(self.s.theme.muted)
@@ -161,7 +161,7 @@ impl<'a> R<'a> {
             .child(content)
             .child(record_bounds(b.id, self.s.block_bounds.clone()))
             .when(selected, |d| {
-                d.child(div().absolute().top_0().left(px(-2.)).right(px(-2.)).bottom_0().rounded(px(4.)).bg(self.s.theme.selection))
+                d.child(div().absolute().top_0().left(px(-2.)).right(px(-2.)).bottom_0().rounded(px(self.s.theme.radius_sm)).bg(self.s.theme.selection))
             })
             .into_any_element()
     }
@@ -289,7 +289,7 @@ impl<'a> R<'a> {
         // Code and LaTeX are always left to right.
         el.dir = Dir::Ltr;
         el.fit_content = !math;
-        let frame = div().w_full().rounded(px(6.)).bg(self.s.theme.code_bg).px(px(12.)).py(px(8.));
+        let frame = div().w_full().rounded(px(self.s.theme.radius_md)).bg(self.s.theme.code_bg).px(px(12.)).py(px(8.));
         if math {
             frame.child(el).into_any_element()
         } else {

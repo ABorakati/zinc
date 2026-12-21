@@ -86,9 +86,11 @@ impl Server {
     }
 
     fn post_raw(&self, path: &str, body: String) -> (u16, Value) {
+        let auth = format!("Bearer {}", self.mgr.access_token());
         let resp = http_agent()
             .post(&format!("{}{path}", self.base))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(body)
             .unwrap_or_else(|e| panic!("POST {path}: {e}"));
         let status = resp.status().as_u16();

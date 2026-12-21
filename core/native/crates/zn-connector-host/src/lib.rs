@@ -6,4 +6,5 @@ pub mod import_browser;
 pub mod reveal;
 pub use zn_core::connector::sessions;
 pub mod store;
+pub mod token;
 pub mod translators;

@@ -10,6 +10,9 @@
 //! - `set_plugin_permission` grants or revokes one permission of an installed plugin.
 
 use std::path::Path;
+use std::sync::Arc;
+
+use gpui::{AsyncApp, Context, WeakEntity};
 
 use super::*;
 use zn_wasm_runtime::PluginInstallPlan;
@@ -38,13 +41,20 @@ impl AppState {
     }
 
     /// Installs (or upgrades) a plugin with the permissions the user approved in the prompt.
+    /// Runs compilation and `lifecycle.install`/`startup` off the UI thread so the window never waits.
     pub fn approve_plugin_install(
         &mut self,
         path: &Path,
         approved: &[String],
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
+        let mut plan_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Plugin")
+            .to_owned();
         if let Ok(plan) = self.plan_plugin_install(path) {
+            plan_name = plan.name.clone();
             if let Some(entry) = self.plugin_blocklist.check_plugin(&plan.id, &plan.version) {
                 if entry.severity == zn_plugin_sup::BlockSeverity::Hard {
                     let err = format!(
@@ -61,92 +71,114 @@ impl AppState {
                 }
             }
         }
-        let install_res = self
-            .plugin_host
-            .lock()
-            .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())
-            .and_then(|mut ph| {
-                ph.install_plugin_with_approval(path, Some(approved))
-                    .map_err(|err| format!("{err:#}"))
+        let host = Arc::clone(&self.plugin_host);
+        let path_owned = path.to_path_buf();
+        let approved_owned = approved.to_vec();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let install_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ph = host.lock().map_err(|_| {
+                        "Plugin manager is currently busy. Please try again.".to_owned()
+                    })?;
+                    ph.install_plugin_with_approval(&path_owned, Some(&approved_owned))
+                        .map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                match install_res {
+                    Ok(summary) => {
+                        let name = summary.name.clone();
+                        let desc = if summary.version.is_empty() {
+                            None
+                        } else {
+                            Some(format!("Version {}", summary.version))
+                        };
+                        st.sync_plugins_ui();
+                        st.refresh_plugin_sections_off_lock(cx);
+                        st.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
+                    }
+                    Err(err) => {
+                        st.toast(
+                            "Could not install plugin",
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
             });
-
-        match install_res {
-            Ok(summary) => {
-                let name = summary.name.clone();
-                let desc = if summary.version.is_empty() {
-                    None
-                } else {
-                    Some(format!("Version {}", summary.version))
-                };
-                self.sync_plugins_ui();
-                self.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
-                Ok(name)
-            }
-            Err(err) => {
-                self.toast(
-                    "Could not install plugin",
-                    Some(err.clone()),
-                    ToastKind::Error,
-                    cx,
-                );
-                Err(err)
-            }
-        }
+        })
+        .detach();
+        Ok(plan_name)
     }
 
     /// Approves the permissions an update added for an installed plugin (a subset is fine) and turns
-    /// the plugin back on.
+    /// the plugin back on, running startup off the UI thread.
     pub fn approve_plugin_permissions(
         &mut self,
         plugin_id: &str,
         approved: &[String],
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let approved_res = self
-            .plugin_host
-            .lock()
-            .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())
-            .and_then(|mut ph| {
-                ph.approve_pending_plugin_permissions(plugin_id, approved)
-                    .map_err(|err| format!("{err:#}"))
-            });
-
-        match approved_res {
-            Ok(remaining) => {
-                self.sync_plugins_ui();
-                if remaining.is_empty() {
-                    self.toast(
-                        "Plugin permissions approved",
-                        Some(plugin_id.to_owned()),
-                        ToastKind::Success,
-                        cx,
-                    );
-                } else {
-                    self.toast(
-                        "Some permissions were not allowed",
-                        Some(format!(
-                            "{} permission(s) still need your approval",
-                            remaining.len()
-                        )),
-                        ToastKind::Info,
-                        cx,
-                    );
+        let host = Arc::clone(&self.plugin_host);
+        let id = plugin_id.to_owned();
+        let id_bg = id.clone();
+        let approved_owned = approved.to_vec();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let approved_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ph = host.lock().map_err(|_| {
+                        "Plugin manager is currently busy. Please try again.".to_owned()
+                    })?;
+                    ph.approve_pending_plugin_permissions(&id_bg, &approved_owned)
+                        .map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                match approved_res {
+                    Ok(remaining) => {
+                        st.sync_plugins_ui();
+                        st.refresh_plugin_sections_off_lock(cx);
+                        if remaining.is_empty() {
+                            st.toast(
+                                "Plugin permissions approved",
+                                Some(id.clone()),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        } else {
+                            st.toast(
+                                "Some permissions were not allowed",
+                                Some(format!(
+                                    "{} permission(s) still need your approval",
+                                    remaining.len()
+                                )),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        st.toast(
+                            "Could not approve plugin permissions",
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
                 }
-                Ok(())
-            }
-            Err(err) => {
-                self.toast(
-                    "Could not approve plugin permissions",
-                    Some(err.clone()),
-                    ToastKind::Error,
-                    cx,
-                );
-                Err(err)
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
     }
 
-    /// Grants or revokes one permission of an installed plugin (Settings > Plugins).
+    /// Grants or revokes one permission of an installed plugin (Settings > Plugins) off the UI
+    /// thread and notifies running plugins.
     pub fn set_plugin_permission(
         &mut self,
         plugin_id: &str,
@@ -154,33 +186,44 @@ impl AppState {
         granted: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let res = self
-            .plugin_host
-            .lock()
-            .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())
-            .and_then(|mut ph| {
-                let changed = if granted {
-                    ph.grant_permission(plugin_id, permission)
-                } else {
-                    ph.revoke_permission(plugin_id, permission)
-                };
-                changed.map_err(|err| format!("{err:#}"))
+        let host = Arc::clone(&self.plugin_host);
+        let id = plugin_id.to_owned();
+        let perm = permission.to_owned();
+        let perm_bg = perm.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ph = host.lock().map_err(|_| {
+                        "Plugin manager is currently busy. Please try again.".to_owned()
+                    })?;
+                    let changed = if granted {
+                        ph.grant_permission(&id, &perm_bg)
+                    } else {
+                        ph.revoke_permission(&id, &perm_bg)
+                    };
+                    changed.map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                match res {
+                    Ok(()) => {
+                        st.sync_plugins_ui();
+                        st.notify_plugin_permission_changed(&perm, granted);
+                    }
+                    Err(err) => {
+                        st.toast(
+                            "Could not change the plugin permission",
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
             });
-
-        match res {
-            Ok(()) => {
-                self.sync_plugins_ui();
-                Ok(())
-            }
-            Err(err) => {
-                self.toast(
-                    "Could not change the plugin permission",
-                    Some(err.clone()),
-                    ToastKind::Error,
-                    cx,
-                );
-                Err(err)
-            }
-        }
+        })
+        .detach();
+        Ok(())
     }
 }

@@ -702,6 +702,7 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
         .start_dual(0, 0, Some(fixture.db_path_str().unwrap().to_owned()))
         .expect("start dual server");
     let api_base = format!("http://127.0.0.1:{api_port}");
+    let auth = format!("Bearer {}", mgr.access_token());
     let uris_from_field: Vec<String> = parsed_item["citationItems"]
         .as_array()
         .unwrap()
@@ -712,6 +713,7 @@ fn test_1a_word_difficult_citations_disambiguation_unicode_and_legacy_fields() {
     let by_uri_body = http_agent()
         .post(&format!("{api_base}/api/items/by-uri"))
         .header("Content-Type", "application/json")
+        .header("Authorization", &auth)
         .send(json!({ "uris": uris_from_field }).to_string())
         .expect("POST /api/items/by-uri")
         .into_body()
@@ -1317,12 +1319,14 @@ fn test_1c_word_large_manuscript_160_references_stress_and_renumbering() {
         .start_dual(0, 0, Some(fixture.db_path_str().unwrap().to_owned()))
         .expect("start dual server for 160-ref HTTP test");
     let api_base = format!("http://127.0.0.1:{api_port}");
+    let auth = format!("Bearer {}", mgr.access_token());
     let all_keys: Vec<String> = (1..=TOTAL_ITEMS).map(|i| format!("MS{:06}", i)).collect();
 
     let t_http = Instant::now();
     let resp = http_agent()
         .post(&format!("{api_base}/api/cite/format"))
         .header("Content-Type", "application/json")
+        .header("Authorization", &auth)
         .send(
             json!({
                 "itemKeys": all_keys,
@@ -1410,6 +1414,7 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
 
     let conn_base = mgr.connector_base_url().expect("connector base");
     let api_base = mgr.api_base_url().expect("api base");
+    let auth = format!("Bearer {}", mgr.access_token());
     let agent = http_agent();
 
     // 1. GET & POST /api/ui/selection synced across BOTH ports
@@ -1442,6 +1447,7 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
     let post_sel = agent
         .post(&format!("{api_base}/api/ui/selection"))
         .header("Content-Type", "application/json")
+        .header("Authorization", &auth)
         .send(json!({ "kind": "unfiled", "libraryId": 1 }).to_string())
         .expect("POST /api/ui/selection");
     assert_eq!(post_sel.status().as_u16(), 200);
@@ -1531,6 +1537,7 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
         &agent
             .post(&format!("{api_base}/api/items/by-uri"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(
                 json!({
                     "uris": [
@@ -1620,6 +1627,7 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
         &agent
             .post(&format!("{api_base}/api/cite/format"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(
                 json!({
                     "itemKeys": [seed_keys::ITEM_LANCET, seed_keys::ITEM_NEJM],
@@ -1646,6 +1654,7 @@ fn test_2_live_word_com_and_officejs_dual_port_http_contract() {
         &agent
             .post(&format!("{api_base}/api/searches/run"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(
                 json!({
                     "conditions": [{
@@ -1778,12 +1787,13 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
 
     crate::run_test_app_with_fixture(cx, fixture, |fixture, cx| {
         let h = ZnTestHarness::from_fixture(fixture, cx).expect("mount ZnTestHarness");
-        let (running, port, initial_count) = {
+        let (running, port, initial_count, auth) = {
             let st = h.state.read(cx);
             (
                 st.service_status.connector_running,
                 st.service_status.connector_port,
                 st.items.len(),
+                format!("Bearer {}", st.local_api_access_token()),
             )
         };
         assert!(
@@ -1881,6 +1891,7 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
         let rev_resp = agent
             .post(&format!("{base}/api/ui/reveal"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "key": seed_keys::ITEM_LANCET, "open": true }).to_string())
             .expect("POST /api/ui/reveal");
         assert_eq!(rev_resp.status().as_u16(), 200);
@@ -2027,6 +2038,7 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
             &agent
                 .post(&format!("{base}/api/bbt/rpc"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(
                     json!({
                         "jsonrpc": "2.0",
@@ -2050,6 +2062,7 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
             &agent
                 .post(&format!("{base}/mcp"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(
                     json!({
                         "jsonrpc": "2.0",
@@ -2076,6 +2089,7 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
             &agent
                 .post(&format!("{base}/mcp"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }).to_string())
                 .expect("MCP tools/list")
                 .into_body()
@@ -2091,6 +2105,7 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
             &agent
                 .post(&format!("{base}/mcp"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(
                     json!({
                         "jsonrpc": "2.0",
@@ -2485,6 +2500,7 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
         .start_dual(0, 0, Some(fixture.db_path_str().unwrap().to_owned()))
         .expect("start dual server for tracked-changes test");
     let api_base = format!("http://127.0.0.1:{api_port}");
+    let auth = format!("Bearer {}", mgr.access_token());
     let agent = http_agent();
 
     // Verify live `zn-services` serves IEEE style XML and en-US locale XML over HTTP
@@ -2657,6 +2673,7 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
             let http_resp = agent
                 .post(&format!("{api_base}/api/cite/format"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(
                     json!({
                         "itemKeys": unique_order,
@@ -2918,6 +2935,7 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
     let bad_resp = agent
         .post(&format!("{api_base}/api/cite/format"))
         .header("Content-Type", "application/json")
+        .header("Authorization", &auth)
         .send(glued_http_body)
         .expect("POST glued JSON to /api/cite/format");
     assert_eq!(
@@ -2936,6 +2954,7 @@ fn word_tracked_changes_deleted_citations_renumber_and_preserve_clean_bibliograp
     let recovery_resp = agent
         .post(&format!("{api_base}/api/cite/format"))
         .header("Content-Type", "application/json")
+        .header("Authorization", &auth)
         .send(
             json!({
                 "itemKeys": ["TC000001", "TC000002"],

@@ -22,7 +22,6 @@ use gpui::{
 };
 use web_time::Instant;
 
-use crate::primitives::CARD_BORDER_WIDTH;
 use crate::tokens::{BasePalette, ThemeTokens, mix_hsla, with_alpha};
 
 /// How long the spotlight takes to appear once the pointer is over the element.
@@ -777,7 +776,7 @@ where
 pub fn glass_panel(theme: &ThemeTokens) -> Div {
     let glass = theme.glass;
     let outer_radius = theme.radius_panel;
-    let inner_radius = (outer_radius - CARD_BORDER_WIDTH).max(0.0);
+    let inner_radius = theme.radius_panel_inner();
     div()
         .relative()
         .min_w_0()

@@ -748,8 +748,11 @@ pub fn signal_daemon_handoff(api_port: u16) -> bool {
         let _ = handoff_stream.set_read_timeout(Some(io_timeout));
         let _ = handoff_stream.set_write_timeout(Some(io_timeout));
 
+        let auth_hdr = crate::local_auth::load_token()
+            .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+            .unwrap_or_default();
         let post_req = format!(
-            "POST /api/internal/handoff HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "POST /api/internal/handoff HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n{auth_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n"
         );
         if handoff_stream.write_all(post_req.as_bytes()).is_err() {
             return false;
@@ -838,7 +841,11 @@ pub fn request_running_app_open_cite_picker(api_port: u16) -> bool {
         }
         let agent = local_daemon_agent(Duration::from_millis(600));
         let url = format!("http://127.0.0.1:{api_port}/api/internal/open-cite-picker");
-        let Ok(resp) = agent.post(&url).send_empty() else {
+        let mut req = agent.post(&url);
+        if let Some(tok) = crate::local_auth::load_token() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let Ok(resp) = req.send_empty() else {
             return false;
         };
         if !(200..300).contains(&resp.status().as_u16()) {
@@ -881,7 +888,11 @@ pub fn poll_remote_daemon_dialog(api_port: u16) -> Option<crate::PendingIntegrat
         }
 
         let dialogs_url = format!("http://127.0.0.1:{api_port}/zotero-next/integration/dialogs");
-        let resp = agent.get(&dialogs_url).call().ok()?;
+        let mut dialogs_req = agent.get(&dialogs_url);
+        if let Some(tok) = crate::local_auth::load_token() {
+            dialogs_req = dialogs_req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let resp = dialogs_req.call().ok()?;
         if !(200..300).contains(&resp.status().as_u16()) {
             return None;
         }
@@ -952,6 +963,9 @@ pub fn answer_remote_daemon_dialog(
         let mut req = agent
             .post(&url)
             .header("Content-Type", "application/json");
+        if let Some(tok) = crate::local_auth::load_token() {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
         if !secret.is_empty() && secret.bytes().all(|b| b.is_ascii_graphic()) {
             req = req.header("X-Zinc-Dialog-Secret", secret);
         }

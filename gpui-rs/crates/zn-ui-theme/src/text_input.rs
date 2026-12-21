@@ -87,6 +87,8 @@ pub struct ZnTextInput {
     pub transparent_bg: bool,
     pub custom_bg: Option<Hsla>,
     pub bordered: bool,
+    aria_label: Option<SharedString>,
+    search_role: bool,
 }
 
 impl EventEmitter<TextInputEvent> for ZnTextInput {}
@@ -94,7 +96,7 @@ impl EventEmitter<TextInputEvent> for ZnTextInput {}
 impl ZnTextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: String::new(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
@@ -111,6 +113,8 @@ impl ZnTextInput {
             transparent_bg: false,
             custom_bg: None,
             bordered: false,
+            aria_label: None,
+            search_role: false,
         }
     }
 
@@ -154,6 +158,21 @@ impl ZnTextInput {
 
     pub fn with_font_size(mut self, px_size: f32) -> Self {
         self.font_size = px_size;
+        self
+    }
+
+    pub fn with_aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    pub fn set_aria_label(&mut self, label: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.aria_label = Some(label.into());
+        cx.notify();
+    }
+
+    pub fn with_search_role(mut self) -> Self {
+        self.search_role = true;
         self
     }
 
@@ -862,8 +881,27 @@ impl Render for ZnTextInput {
         let theme = cx.global::<ThemeTokens>().clone();
         let focused = self.focus_handle.is_focused(window);
         let line_h = (self.font_size * 1.4).round().max(18.0);
+        let ring = crate::primitives::focus_ring_shadows(&theme);
+        let a11y_role = if self.search_role {
+            gpui::Role::SearchInput
+        } else if self.multiline {
+            gpui::Role::MultilineTextInput
+        } else {
+            gpui::Role::TextInput
+        };
+        let a11y_label = self
+            .aria_label
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!self.placeholder.is_empty()).then(|| self.placeholder.clone()));
 
         let mut root = div()
+            .id(ElementId::NamedInteger(
+                SharedString::from("zn-text-input"),
+                cx.entity_id().as_non_zero_u64().get(),
+            ))
+            .role(a11y_role)
+            .aria_value(self.content.clone())
             .flex()
             .items_center()
             .w_full()
@@ -871,6 +909,7 @@ impl Render for ZnTextInput {
             .overflow_hidden()
             .key_context("ZnTextInput")
             .track_focus(&self.focus_handle)
+            .focus_visible(move |s| s.shadow(ring))
             .cursor(CursorStyle::IBeam)
             .font_family(theme.font_sans.clone())
             .text_size(px(self.font_size * theme.scale))
@@ -898,6 +937,13 @@ impl Render for ZnTextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move));
 
+        if let Some(label) = a11y_label {
+            root = root.aria_label(label);
+        }
+        if !self.placeholder.is_empty() {
+            root = root.aria_placeholder(self.placeholder.clone());
+        }
+
         if let Some(bg) = self.custom_bg {
             root = root.bg(bg);
         } else if !self.transparent_bg {
@@ -912,7 +958,7 @@ impl Render for ZnTextInput {
             };
             root = root
                 .px(px(8.0))
-                .rounded(px(6.0))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(if focused { theme.primary } else { theme.input });
         }

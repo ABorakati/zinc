@@ -9,14 +9,15 @@
 //! Wiring: [`AppState::wire_plugin_lifecycle`] is called once the main window exists. Tests
 //! pump by hand with [`AppState::pump_plugin_events`] so no test waits on wall-clock time.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{Context, WeakEntity};
-use serde_json::Value;
+use gpui::{AsyncApp, Context, WeakEntity};
+use serde_json::{Value, json};
 use zn_wasm_runtime::{
     EventOutcome, LifecycleReason, PluginEvent, PluginEventBus, PluginEventReport, PluginHook,
-    PluginHostRuntime, monotonic_now_ms,
+    PluginHostRuntime, PluginUiAction, monotonic_now_ms,
 };
 
 use super::*;
@@ -90,11 +91,10 @@ impl AppState {
         self.apply_plugin_event_reports(reports, cx);
     }
 
-    /// Sends one event to the plugins that subscribed to it, after the events sent before.
+    /// Sends one event to the plugins that subscribed to it, after the events sent before,
+    /// without holding the runtime lock during guest execution so `ui.confirm` works from events.
     pub fn dispatch_plugin_event(&self, event: PluginEvent) {
-        PluginHostRuntime::queue_dispatch(&self.plugin_host, move |host| {
-            host.dispatch_plugin_event(event)
-        });
+        PluginHostRuntime::queue_plugin_event(&self.plugin_host, event);
     }
 
     /// The user granted or revoked a permission in Settings > Plugins: tell every running
@@ -253,13 +253,7 @@ impl AppState {
                         .background_executor()
                         .spawn(async move {
                             let now_ms = monotonic_now_ms();
-                            let Ok(mut ph) = host.lock() else {
-                                return (Vec::new(), None);
-                            };
-                            let mut reports = ph.tick_plugin_timers(now_ms);
-                            reports.extend(ph.drain_queued_plugin_events());
-                            let next_due = ph.next_plugin_timer_due_ms();
-                            (reports, next_due)
+                            PluginHostRuntime::pump_events_off_lock(&host, now_ms)
                         })
                         .await;
                     next_due_ms = due_after;
@@ -291,5 +285,313 @@ impl AppState {
         if let Ok(mut ph) = self.plugin_host.lock() {
             ph.set_next_lifecycle_reason(plugin_id, reason, None);
         }
+    }
+
+    /// Renders plugin item-pane sections off the UI thread and without holding `plugin_host`'s
+    /// mutex while guest code executes (each call bounded by `UI_CALL_DEADLINE_MS`).
+    pub fn refresh_plugin_sections_off_lock(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_sections_rendering {
+            self.plugin_sections_stale = true;
+            return;
+        }
+        self.plugin_sections_stale = false;
+        if self.plugins.sections.is_empty() {
+            return;
+        }
+        self.plugin_sections_rendering = true;
+        let item_ctx = self.selected_item_plugin_context();
+        let wanted: Vec<(String, String)> = self
+            .plugins
+            .sections
+            .iter()
+            .map(|s| (s.plugin_id.clone(), s.id.clone()))
+            .collect();
+        let host = Arc::clone(&self.plugin_host);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let bodies = cx
+                .background_executor()
+                .spawn(async move {
+                    wanted
+                        .into_iter()
+                        .filter_map(|(plugin_id, id)| {
+                            let tree = PluginHostRuntime::render_ui_tree_off_lock(
+                                &host,
+                                &plugin_id,
+                                "item-pane-section",
+                                item_ctx.clone(),
+                            )
+                            .ok()?;
+                            Some((plugin_id, id, serialize_plugin_ui_tree(&tree)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                st.plugin_sections_rendering = false;
+                if st.plugin_sections_stale {
+                    st.refresh_plugin_sections_off_lock(cx);
+                    return;
+                }
+                let mut changed = false;
+                for (plugin_id, id, body) in bodies {
+                    if let Some(sec) = st
+                        .plugins
+                        .sections
+                        .iter_mut()
+                        .find(|s| s.plugin_id == plugin_id && s.id == id)
+                        && sec.body != body
+                    {
+                        sec.body = body;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Dispatches a section button or declarative plugin UI action off the UI thread and without
+    /// holding `plugin_host`'s mutex, so the plugin can open `ui.confirm` / `ui.prompt` / `ui.alert`
+    /// and never freezes the window.
+    pub fn run_plugin_ui_action_async(
+        &mut self,
+        plugin_id: &str,
+        action_id: &str,
+        payload: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let merged_payload = match payload {
+            Value::Object(mut map) => {
+                map.entry("surface".to_owned())
+                    .or_insert_with(|| Value::String("item-pane-section".into()));
+                if !map.contains_key("item") {
+                    if let Some(ctx_val) = self.selected_item_plugin_context() {
+                        map.insert("item".to_owned(), ctx_val);
+                    }
+                }
+                Value::Object(map)
+            }
+            Value::Null => json!({
+                "surface": "item-pane-section",
+                "item": self.selected_item_plugin_context(),
+            }),
+            other => json!({
+                "surface": "item-pane-section",
+                "value": other,
+                "item": self.selected_item_plugin_context(),
+            }),
+        };
+
+        let ui_action = PluginUiAction {
+            plugin_id: plugin_id.to_owned(),
+            control_id: action_id.to_owned(),
+            payload: merged_payload,
+        };
+        let plugin_id_owned = plugin_id.to_owned();
+        let action_id_owned = action_id.to_owned();
+        let host = Arc::clone(&self.plugin_host);
+
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let action_res = cx
+                .background_executor()
+                .spawn(async move { PluginHostRuntime::invoke_ui_action_off_lock(&host, ui_action) })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                match action_res {
+                    Ok(tree) => {
+                        let serialized = serialize_plugin_ui_tree(&tree);
+                        let mut updated = false;
+                        for sec in &mut st.plugins.sections {
+                            if sec.plugin_id == plugin_id_owned {
+                                sec.body = serialized.clone();
+                                updated = true;
+                            }
+                        }
+                        if !updated {
+                            st.plugins.sections.push(PluginSectionDef {
+                                plugin_id: plugin_id_owned.clone(),
+                                id: tree.surface.clone(),
+                                title: tree.title.clone(),
+                                body: serialized,
+                            });
+                        }
+                        st.toast(
+                            format!("Plugin action: {action_id_owned}"),
+                            Some(format!("Updated {}", tree.title)),
+                            ToastKind::Success,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        st.toast(
+                            format!("Plugin action failed: {action_id_owned}"),
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Toggles a plugin on or off on the background worker thread so Wasmtime compilation and
+    /// `lifecycle.startup`/`shutdown` never block the UI thread.
+    pub fn toggle_plugin_enabled_async(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let target = self
+            .plugins
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .map(|p| (p.enabled, p.name.clone(), p.version.clone()));
+        let Some((was_enabled, name, version)) = target else {
+            return;
+        };
+        let next_enabled = !was_enabled;
+        if next_enabled {
+            if let Some(entry) = self.plugin_blocklist.check_plugin(plugin_id, &version) {
+                if entry.severity == zn_plugin_sup::BlockSeverity::Hard {
+                    self.toast(
+                        "Plugin is blocked",
+                        Some(format!("{name} ({version}): {}", entry.reason)),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+        if let Some(p) = self.plugins.plugins.iter_mut().find(|p| p.id == plugin_id) {
+            p.enabled = next_enabled;
+        }
+        cx.notify();
+
+        let host = Arc::clone(&self.plugin_host);
+        let id = plugin_id.to_owned();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let outcome: Result<(), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ph = host
+                        .lock()
+                        .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())?;
+                    ph.set_enabled(&id, next_enabled)
+                        .map_err(|e| format!("{e:#}"))?;
+                    if next_enabled {
+                        let _ = ph.start_enabled_plugins();
+                    }
+                    Ok(())
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                st.sync_plugins_ui();
+                st.refresh_plugin_sections_off_lock(cx);
+                match outcome {
+                    Ok(()) => {
+                        let state_label = if next_enabled { "enabled" } else { "disabled" };
+                        st.toast(
+                            format!("Plugin {state_label}"),
+                            Some(name),
+                            ToastKind::Info,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        st.toast(
+                            "Could not update plugin state",
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Installs a plugin package from `path` on the background worker thread without blocking the UI.
+    pub fn install_plugin_from_path_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let host = Arc::clone(&self.plugin_host);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let install_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ph = host
+                        .lock()
+                        .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())?;
+                    ph.install_plugin_from_path(&path)
+                        .map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                match install_res {
+                    Ok(summary) => {
+                        let name = summary.name.clone();
+                        let desc = if summary.version.is_empty() {
+                            None
+                        } else {
+                            Some(format!("Version {}", summary.version))
+                        };
+                        st.sync_plugins_ui();
+                        st.refresh_plugin_sections_off_lock(cx);
+                        st.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
+                    }
+                    Err(err) => {
+                        st.toast(
+                            "Could not install plugin",
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Uninstalls a plugin on the background worker thread so `lifecycle.shutdown`/`uninstall`
+    /// and folder cleanup never block the UI thread.
+    pub fn uninstall_plugin_async(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let host = Arc::clone(&self.plugin_host);
+        let id = plugin_id.to_owned();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let uninstall_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ph = host
+                        .lock()
+                        .map_err(|_| "Plugin manager is currently busy. Please try again.".to_owned())?;
+                    ph.uninstall_plugin(&id).map_err(|err| format!("{err:#}"))
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                match uninstall_res {
+                    Ok(name) => {
+                        st.sync_plugins_ui();
+                        st.refresh_plugin_sections_off_lock(cx);
+                        st.toast(format!("Uninstalled {name}"), None, ToastKind::Success, cx);
+                    }
+                    Err(err) => {
+                        st.toast(
+                            "Could not uninstall plugin",
+                            Some(err),
+                            ToastKind::Error,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

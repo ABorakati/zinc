@@ -48,19 +48,19 @@ impl AppState {
     /// `NSPasteboard` on macOS, X11/Wayland on Linux). On `wasm32` or headless tests this
     /// stays `None` and GPUI's built-in plain-text clipboard is used.
     pub fn set_rich_clipboard_writer(&mut self, writer: RichClipboardWriter) {
-        self.rich_clipboard_writer = Some(writer);
+        self.cite_rt.rich_clipboard_writer = Some(writer);
     }
 
     /// Register the desktop native rich-HTML clipboard reader so Clipboard Format & Refresh
     /// can inspect `#zn-cite:` anchors copied from Google Docs, Word, LibreOffice, or email.
     pub fn set_rich_clipboard_reader(&mut self, reader: RichClipboardReader) {
-        self.rich_clipboard_reader = Some(reader);
+        self.cite_rt.rich_clipboard_reader = Some(reader);
     }
 
     /// Register the desktop native synthetic paste callback (`SendInput` on Windows, `osascript`
     /// on macOS, `wtype`/`ydotool`/`xdotool` on Linux) for direct citation insertion.
     pub fn set_system_paste_fn(&mut self, f: SystemPasteFn) {
-        self.system_paste_fn = Some(f);
+        self.cite_rt.system_paste_fn = Some(f);
     }
 
     /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
@@ -73,7 +73,7 @@ impl AppState {
         reopen_sidebar: bool,
         cx: &mut Context<Self>,
     ) {
-        let paste_fn = self.system_paste_fn.clone();
+        let paste_fn = self.cite_rt.system_paste_fn.clone();
         cx.spawn(async move |this, cx| {
             if delay_ms > 0 {
                 cx.background_executor()
@@ -268,8 +268,11 @@ impl AppState {
     /// Open the floating citation picker in Universal / Anywhere mode (not tied to a word-processor
     /// TCP socket). Never lifts the main Zinc library window when hosted in a standalone window.
     pub fn open_universal_cite_picker(&mut self, cx: &mut Context<Self>) {
-        self.universal_picker_seq = self.universal_picker_seq.saturating_add(1);
-        let id = format!("{UNIVERSAL_CITE_DIALOG_PREFIX}{}", self.universal_picker_seq);
+        self.cite_rt.universal_picker_seq = self.cite_rt.universal_picker_seq.saturating_add(1);
+        let id = format!(
+            "{UNIVERSAL_CITE_DIALOG_PREFIX}{}",
+            self.cite_rt.universal_picker_seq
+        );
         let format = self.effective_universal_picker_format();
         let payload = json!({
             "style": self.cite_style,
@@ -357,7 +360,7 @@ impl AppState {
         // On desktop, when rich HTML is available, write both plain text and rich HTML to the OS
         // clipboard so Google Docs, Notion, Word, Apple Pages, and email keep italics/superscripts.
         if let Some(ref html) = output.html
-            && let Some(ref writer) = self.rich_clipboard_writer
+            && let Some(ref writer) = self.cite_rt.rich_clipboard_writer
         {
             let _ = writer(&output.plain, html);
         }
@@ -383,6 +386,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Result<ClipboardRefreshResult> {
         let (native_plain, native_html) = self
+            .cite_rt
             .rich_clipboard_reader
             .as_ref()
             .map(|r| r())
@@ -443,7 +447,7 @@ impl AppState {
         }
 
         cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
-        if let Some(ref writer) = self.rich_clipboard_writer {
+        if let Some(ref writer) = self.cite_rt.rich_clipboard_writer {
             let _ = writer(&result.plain, &result.html);
         }
 
@@ -477,8 +481,8 @@ impl AppState {
         style_override: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let reader = self.rich_clipboard_reader.clone();
-        let writer = self.rich_clipboard_writer.clone();
+        let reader = self.cite_rt.rich_clipboard_reader.clone();
+        let writer = self.cite_rt.rich_clipboard_writer.clone();
         let gpui_plain = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
@@ -777,12 +781,12 @@ impl AppState {
             return false;
         }
         let now_inst = std::time::Instant::now();
-        if let Some(last) = self.doc_watch_last_poll
+        if let Some(last) = self.services_rt.doc_watch_last_poll
             && now_inst.duration_since(last) < std::time::Duration::from_millis(800)
         {
             return false;
         }
-        self.doc_watch_last_poll = Some(now_inst);
+        self.services_rt.doc_watch_last_poll = Some(now_inst);
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -803,7 +807,7 @@ impl AppState {
                     mode: _,
                     source_meta,
                 } => {
-                    if !self.doc_watch_in_flight.insert(source_path.clone()) {
+                    if !self.services_rt.doc_watch_in_flight.insert(source_path.clone()) {
                         continue;
                     }
                     let items = Arc::clone(
@@ -849,7 +853,7 @@ impl AppState {
                             .await;
 
                         let _ = this.update(cx, |st, cx| {
-                            st.doc_watch_in_flight.remove(&source_path);
+                            st.services_rt.doc_watch_in_flight.remove(&source_path);
                             match bg_res {
                                 Ok((written_hash, res)) => {
                                     st.doc_watch.record_scan_success(

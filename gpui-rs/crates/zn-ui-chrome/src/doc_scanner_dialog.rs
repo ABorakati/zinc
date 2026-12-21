@@ -274,7 +274,7 @@ impl Render for DocumentScannerDialog {
                     .flex()
                     .h(px(crate::grow(theme.scale, 25.)))
                     .items_center()
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(8.))
                     .cursor_pointer()
@@ -403,7 +403,7 @@ impl Render for DocumentScannerDialog {
         if let Some(ref err) = self.preview_error {
             col = col.child(
                 div()
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.destructive)
                     .bg(with_alpha(theme.destructive, 0.08))
@@ -431,7 +431,7 @@ impl Render for DocumentScannerDialog {
                     )
                     .child(
                         div()
-                            .rounded(px(8.))
+                            .rounded(px(theme.radius_lg))
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.background)
@@ -456,7 +456,7 @@ impl Render for DocumentScannerDialog {
                 .gap(px(4.))
                 .max_h(px(170.))
                 .overflow_y_scroll()
-                .rounded(px(8.))
+                .rounded(px(theme.radius_lg))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.background)
@@ -494,7 +494,7 @@ impl Render for DocumentScannerDialog {
                             .gap(px(8.))
                             .px(px(6.))
                             .py(px(4.))
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .bg(if all_matched {
                                 theme.muted
                             } else {
@@ -563,7 +563,7 @@ impl Render for DocumentScannerDialog {
         if let Some(dest) = out_preview {
             col = col.child(
                 div()
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.muted)
@@ -587,7 +587,7 @@ impl Render for DocumentScannerDialog {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
@@ -626,7 +626,7 @@ impl Render for DocumentScannerDialog {
                             .gap(px(6.))
                             .px(px(6.))
                             .py(px(4.))
-                            .rounded(px(6.))
+                            .rounded(px(theme.radius_md))
                             .bg(theme.muted)
                             .child(
                                 div()

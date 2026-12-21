@@ -7,9 +7,9 @@ use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity,
     FocusHandle, Font, FontFeatures, FontStyle, FontWeight, HitboxBehavior, Hsla,
     InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle, Window, canvas, div,
-    point, px, relative, size, uniform_list,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle, Window,
+    canvas, div, point, px, relative, size, uniform_list,
 };
 use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
@@ -17,7 +17,7 @@ use zn_ui_state::{
 };
 use zn_ui_theme::bidi::{Dir, bidi_isolate, field_direction};
 use zn_ui_theme::{
-    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener,
+    ScrollEdges, ThemeTokens, WhenExt, attachment_icon, elastic_listener, focus_ring_shadows,
     format_number, glow_layer_rounded, icon, inertia_listener, item_type_icon, item_type_label,
     list_checkbox, mix_hsla, parse_hex_color, stretch_layer, with_alpha,
 };
@@ -1527,6 +1527,7 @@ fn render_table_range(
                         &this.table_cols,
                         total_width,
                         &this.focus_handle,
+                        &this.selected_child,
                         &theme,
                     )
                     .into_any_element()
@@ -1551,6 +1552,7 @@ fn render_table_range(
                 total_width,
                 st.show_list_checkboxes,
                 &this.focus_handle,
+                &this.selected_child,
                 &theme,
             )
             .into_any_element(),
@@ -1621,6 +1623,8 @@ fn render_table_header(
 
         let mut cell = div()
             .id(("table-col-hdr", c_idx))
+            .role(Role::ColumnHeader)
+            .aria_label(col.label.clone())
             .relative()
             .flex()
             .flex_none()
@@ -2001,6 +2005,7 @@ fn render_table_row(
     cols: &[TableCol],
     total_width: f32,
     focus_handle: &FocusHandle,
+    selected_child: &Rc<RefCell<Option<(String, String)>>>,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let key = item.key.clone();
@@ -2022,6 +2027,9 @@ fn render_table_row(
     let key_click = key.clone();
     let focus_click = focus_handle.clone();
     let drag_arm_click = drag_arm.clone();
+    let sel_child_click = selected_child.clone();
+    let is_primary_active =
+        st.primary_selected.as_deref() == Some(key.as_str()) && selected_child.borrow().is_none();
 
     let state_ctx = state.clone();
     let key_ctx = key.clone();
@@ -2035,6 +2043,11 @@ fn render_table_row(
 
     let mut row = div()
         .id(("table-row", row_idx))
+        .role(Role::Row)
+        .aria_label(title_str.clone())
+        .aria_selected(selected)
+        .when(has_children, |d| d.aria_expanded(expanded))
+        .when(is_primary_active, |d| d.aria_active_descendant())
         .relative()
         .flex()
         .flex_none()
@@ -2095,6 +2108,7 @@ fn render_table_row(
         )
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             drag_arm_click.clear_pressed();
+            *sel_child_click.borrow_mut() = None;
             focus_click.focus(window, cx);
             let mods = ev.modifiers();
             let ctrl = mods.control || mods.platform;
@@ -2207,19 +2221,39 @@ fn render_table_row(
                 if has_children {
                     let state_tw = state.clone();
                     let key_tw = key.clone();
+                    let sel_child_tw = selected_child.clone();
+                    let tw_ring = focus_ring_shadows(theme);
                     twisty_slot = twisty_slot.child(
                         div()
                             .id(("table-twisty", row_idx))
+                            .tab_index(0)
+                            .role(Role::DisclosureTriangle)
+                            .aria_label(if expanded {
+                                "Collapse attachments and notes"
+                            } else {
+                                "Expand attachments and notes"
+                            })
+                            .aria_expanded(expanded)
                             .flex()
                             .size(px(14.))
                             .items_center()
                             .justify_center()
-                            .rounded(px(3.))
+                            .rounded(px(theme.radius_sm))
                             .cursor_pointer()
                             .hover(move |s| s.bg(twisty_hover))
+                            .focus_visible(move |s| s.shadow(tw_ring))
                             .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                                 cx.stop_propagation();
-                                state_tw.update(cx, |st, cx| st.toggle_item_children(&key_tw, cx));
+                                state_tw.update(cx, |st, cx| {
+                                    let closing = st.expanded_items.contains(&key_tw);
+                                    st.toggle_item_children(&key_tw, cx);
+                                    if closing {
+                                        let mut slot = sel_child_tw.borrow_mut();
+                                        if slot.as_ref().is_some_and(|(p, _)| p == &key_tw) {
+                                            *slot = None;
+                                        }
+                                    }
+                                });
                             })
                             .child(icon(
                                 if expanded {
@@ -2321,7 +2355,7 @@ fn render_table_row(
                         .items_center()
                         .justify_center()
                         .gap(px(3.))
-                        .rounded(px(4.))
+                        .rounded(px(theme.radius_sm))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_att))
                         .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -2496,11 +2530,18 @@ fn render_table_child_row(
     total_width: f32,
     show_checkboxes: bool,
     focus_handle: &FocusHandle,
+    selected_child: &Rc<RefCell<Option<(String, String)>>>,
     theme: &ThemeTokens,
 ) -> impl IntoElement + use<> {
     let (ic_name, ic_color) = child_look(child, theme);
     let label = child_label(child);
     let hover_bg = theme.glass.row_hover;
+    let selected_bg = theme.glass.row_selected;
+    let is_attachment = child.item_type == "attachment";
+    let child_selected = selected_child
+        .borrow()
+        .as_ref()
+        .is_some_and(|(pk, ck)| pk == parent_key && ck == &child.key);
 
     let state_c = state.clone();
     let child_key = child.key.clone();
@@ -2508,10 +2549,19 @@ fn render_table_child_row(
     let child_title = label.clone();
     let p_key = parent_key.to_owned();
     let focus_c = focus_handle.clone();
+    let sel_child_c = selected_child.clone();
 
     div()
         .id(("table-child-row", row_idx))
         .debug_selector(|| "table-child-row".into())
+        .role(Role::Row)
+        .aria_label(format!(
+            "{label}, {}",
+            if is_attachment { "Attachment" } else { "Note" }
+        ))
+        .aria_selected(child_selected)
+        .when(child_selected, |d| d.aria_active_descendant())
+        .relative()
         .flex()
         .flex_none()
         .h(px(row_height(theme)))
@@ -2524,16 +2574,33 @@ fn render_table_child_row(
         .border_b_1()
         .border_color(with_alpha(theme.border, 0.40))
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
+        .when(child_selected, |d| {
+            d.bg(selected_bg).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(theme.primary),
+            )
+        })
+        .when(!child_selected, |d| d.hover(move |s| s.bg(hover_bg)))
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             focus_c.focus(window, cx);
+            *sel_child_c.borrow_mut() = Some((p_key.clone(), child_key.clone()));
             state_c.update(cx, |st, cx| {
-                st.select_item(p_key.clone(), parent_index, false, false, cx);
+                crate::select_child_in_state(
+                    st,
+                    parent_index,
+                    &p_key,
+                    &child_key,
+                    &child_type,
+                    true,
+                    cx,
+                );
                 if ev.click_count() >= 2 && child_type == "attachment" {
                     st.open_attachment_tab(&child_key, &child_title, &p_key, cx);
-                } else if child_type == "note" {
-                    st.editing_note_key = Some(child_key.clone());
-                    cx.notify();
                 }
             });
         })

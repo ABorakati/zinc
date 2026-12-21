@@ -66,7 +66,7 @@ use zn_ui_theme::tokens::{
     ThemeTokens, TitleFontChoice, default_custom_journal,
 };
 use zn_wasm_runtime::{
-    ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiAction, PluginUiTree,
+    ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiTree,
     TranslatorCatalog,
 };
 
@@ -80,8 +80,24 @@ use crate::shortcuts::{Chord, CommandDef, ShortcutError, ShortcutRegistry};
 use crate::types::*;
 
 mod cite_jobs;
+mod collections_ops;
 mod filter_query;
 pub use filter_query::FILTER_QUERY_DEBOUNCE;
+mod list_load;
+pub use list_load::load_children_for_parents;
+mod notifications;
+mod persistence;
+pub use persistence::{
+    load_read_keys_from, platform_config_dir, prefs_path, read_state_path, save_read_keys_atomic,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use persistence::default_user_db_path;
+#[cfg(not(target_arch = "wasm32"))]
+use persistence::bg_persist;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use persistence::read_prefs_file;
+use persistence::{LoadedPrefs, PrefsProblem, load_prefs};
+mod tabs;
 pub mod semantic_search;
 pub use semantic_search::SemanticRuntimeState;
 #[cfg(not(target_arch = "wasm32"))]
@@ -241,7 +257,7 @@ pub struct AppState {
     pub reader_tabs: Vec<ReaderTabInfo>,
     pub note_tabs: Vec<NoteTabInfo>,
     pub new_tabs: Vec<String>,
-    next_new_tab_seq: u64,
+    tabs_rt: tabs::TabsRuntimeState,
     pub tab_strip_order: Vec<ActiveTab>,
     pub tab_split: Option<TabSplitState>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -286,9 +302,6 @@ pub struct AppState {
     pub auto_only_tags: HashSet<String>,
     pub tags_loaded: bool,
     pub tags_loading: bool,
-    tags_library_id: Option<i64>,
-    #[cfg(not(target_arch = "wasm32"))]
-    bg_tags_rx: Option<mpsc::Receiver<(i64, Vec<TagCount>, HashSet<String>)>>,
     pub tag_colors: HashMap<String, TagColor>,
     pub tag_filter: Vec<String>,
     pub tag_search_query: String,
@@ -306,9 +319,8 @@ pub struct AppState {
     pub saved_search_prompt_save: bool,
     /// `true` from a keystroke in the search box until its results are on screen.
     pub search_pending: bool,
-    search_generation: u64,
-    /// When `true`, the next finished list query selects the first returned row (view/library switch).
-    select_first_after_query: bool,
+    /// Unified list load, sidebar reload, hydration, tags, and duplicates coordination state.
+    list_load: list_load::ListLoadState,
     /// Searches the typing path has started (tests: several quick keystrokes must run one).
     #[doc(hidden)]
     pub filter_query_runs: u32,
@@ -360,9 +372,8 @@ pub struct AppState {
     pub item_children: HashMap<String, Vec<ChildSummary>>,
     pub selected_detail: Option<ItemDetail>,
     pub read_keys: HashSet<String>,
-    read_state_path: Option<PathBuf>,
-    /// Items marked unread, the read-state install time and the file's on/off switch.
-    read_meta: read_state::ReadMeta,
+    /// Preferences, read-state metadata, and quit-flush persistence state.
+    persistence_rt: persistence::PersistenceState,
     /// Item menu extras: the Locate engines and the hooks the tests use.
     pub extra: menus_extra::ExtraState,
 
@@ -429,15 +440,11 @@ pub struct AppState {
     pub edge_cite_sidebar_width: f32,
     pub edge_cite_sidebar_focus_on_open: bool,
     pub universal_hotkey_status: String,
-    universal_picker_seq: u64,
-    rich_clipboard_writer: Option<RichClipboardWriter>,
-    rich_clipboard_reader: Option<RichClipboardReader>,
-    system_paste_fn: Option<SystemPasteFn>,
+    /// Internal citation preview, warm-up, and universal citation picker runtime state.
+    cite_rt: CiteRuntimeState,
     pub doc_watch: zn_services::DocWatchManager,
-    #[cfg(not(target_arch = "wasm32"))]
-    doc_watch_last_poll: Option<std::time::Instant>,
-    #[cfg(not(target_arch = "wasm32"))]
-    doc_watch_in_flight: std::collections::HashSet<std::path::PathBuf>,
+    /// Internal background service, remote-daemon relay, OAuth, and pending reveal state.
+    services_rt: ServicesRuntimeState,
     pub reader_default_zoom: String,
     pub reader_appearance: String,
     pub reader_scroll_mode: String,
@@ -478,7 +485,6 @@ pub struct AppState {
     add_identifier_progress: Option<(usize, usize)>,
     pub oauth_callback_url: Option<String>,
     pub oauth_last_payload: Option<OAuthCallbackPayload>,
-    oauth_listener: Option<OAuthCallbackHandle>,
     pub plugins: PluginUiRegistry,
     pub service_status: ServiceStatus,
     /// Last probed Microsoft Word add-in & Browser connector installation status.
@@ -489,30 +495,8 @@ pub struct AppState {
     pub integrations_busy: Option<String>,
     /// Active startup reminder banner when Word add-in and/or Browser connector is not installed.
     pub connector_setup_notice: Option<zn_services::ConnectorSetupNotice>,
-    /// Ensures the automatic startup connector probe runs at most once per session.
-    connector_probe_started: bool,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
     pub pending_window_activate: bool,
-    /// Set by an "Open in Zinc" reveal so the main library window comes to the front.
-    /// Kept apart from `pending_window_activate`: a word-processor dialog has its own floating
-    /// window and must leave the main library window behind.
-    pending_reveal_activate: bool,
-    /// Item the list scrolls to and focuses on its next render (set by a successful reveal).
-    pending_scroll_to_item: Option<String>,
-    /// A reveal (item key, attachment to open) that arrived before the library had loaded the
-    /// item; retried by `replay_pending_reveal` once the list has loaded.
-    pending_reveal_after_load: Option<(String, Option<String>)>,
-    /// PDF attachments just added; the item list renders their card thumbnails even when off-screen.
-    pending_thumb_prewarms: Vec<String>,
-    /// Dialog ID currently being relayed from a `--serve` daemon still finishing an active
-    /// word-processor transaction on the preferred API port.
-    remote_daemon_dialog_id: Option<String>,
-    #[cfg(not(target_arch = "wasm32"))]
-    remote_daemon_poll_in_flight: Arc<AtomicBool>,
-    #[cfg(not(target_arch = "wasm32"))]
-    remote_daemon_next_poll_at: Option<std::time::Instant>,
-    #[cfg(not(target_arch = "wasm32"))]
-    remote_daemon_backoff_ms: u64,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
     /// True while background duplicate detection is running.
     pub duplicates_loading: bool,
@@ -521,21 +505,8 @@ pub struct AppState {
     /// Active "Find Reference Updates" review session (single or batch).
     pub reference_updates: Option<ReferenceUpdateSession>,
     reference_updates_generation: u64,
-    duplicates_loaded: bool,
-    duplicates_library_id: Option<i64>,
-    duplicates_generation: u64,
-    boot_generation: u64,
-    #[cfg(target_arch = "wasm32")]
-    wasm_hydration_gen: u64,
     pub import_in_progress: bool,
     pub export_in_progress: bool,
-    #[cfg(not(target_arch = "wasm32"))]
-    reload_generation: u64,
-    #[cfg(not(target_arch = "wasm32"))]
-    bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
-    /// Tells the running background load to stop (set when the view changes under it).
-    #[cfg(not(target_arch = "wasm32"))]
-    bg_hydrate_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Number of background pages applied since the last view change (tests and diagnostics).
     #[doc(hidden)]
     pub bg_hydrate_batches: u32,
@@ -550,12 +521,6 @@ pub struct AppState {
     #[doc(hidden)]
     pub fulltext_pdf_finder: Option<FullTextPdfFinder>,
     proxy_config: zn_services::proxies::ProxyConfig,
-    #[cfg(not(target_arch = "wasm32"))]
-    bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
-    /// Citation warm-up: `None` until the launch warm-up, then the style last warmed (`Some("")`
-    /// when nothing was warmed, e.g. with Hayagriva selected).
-    #[cfg(not(target_arch = "wasm32"))]
-    cite_prewarmed_style: Option<String>,
     pub cite_preview_text: String,
     pub cite_preview_citation: String,
     pub cite_preview_comparison: Option<ThreeEnginePreview>,
@@ -566,9 +531,6 @@ pub struct AppState {
     pub cite_preview_active: Option<EnginePreviewOutput>,
     /// A preview is being formatted in the background.
     pub cite_preview_pending: bool,
-    cite_preview_generation: u64,
-    /// Settings and item of the newest preview (finished or still running).
-    cite_preview_request: Option<CitePreviewRequest>,
     /// Settings > Citations: the style picked in the list for previewing beside it.
     pub style_preview: style_preview::StylePreviewState,
     pub pending_drag_out: Option<(String, String)>,
@@ -587,8 +549,8 @@ pub struct AppState {
     pub pending_update_action: Option<PendingUpdateNotificationAction>,
     /// Update version ignored for the current session so quiet checks do not re-notify.
     pub ignored_update_version: Option<String>,
-    next_toast_id: u64,
-    next_toast_hide_token: u64,
+    /// Internal sequence counters for toasts and auto-hide timers.
+    notifications_rt: notifications::NotificationRuntimeState,
     export_collection_key: Option<String>,
     /// Keeps the plugin lifecycle subscriptions (`app-shutdown`) alive.
     #[cfg(not(target_arch = "wasm32"))]
@@ -625,15 +587,6 @@ pub struct AppState {
     pub library_read_only: bool,
     /// Why, in words for people. Shown when a change is refused.
     pub library_read_only_reason: Option<String>,
-    /// `prefs.json` exists but could neither be read nor moved aside: saving would destroy it.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(dead_code, reason = "the browser edition keeps no preferences file")
-    )]
-    prefs_save_blocked: bool,
-    /// Writes queued preference and read-mark files before the process ends.
-    #[cfg(not(target_arch = "wasm32"))]
-    quit_flush: Option<Subscription>,
     /// Global bounded Undo / Redo history for library mutations.
     pub undo_stack: crate::undo::UndoStack,
     /// Raised when undo or redo changes stored reader annotations: an open reader that sees a
@@ -653,11 +606,86 @@ pub struct AppState {
     pub extra_library_tabs: Vec<LibraryTabInfo>,
     /// Currently active extra library tab id (`None` = primary `ActiveTab::Library`).
     pub active_library_tab_id: Option<String>,
-    next_library_tab_seq: u64,
     /// Multi-collection / multi-library union selection (`len >= 2` activates union queries).
     pub selected_views: Vec<(i64, LibraryView)>,
     /// Dynamic plugin blocklist enforcing hard/soft blocks on install and enable.
     pub plugin_blocklist: zn_plugin_sup::PluginBlocklist,
+}
+
+/// Internal citation preview, warm-up, and universal citation picker runtime state.
+pub(super) struct CiteRuntimeState {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) cite_prewarmed_style: Option<String>,
+    pub(super) cite_preview_generation: u64,
+    pub(super) cite_preview_request: Option<CitePreviewRequest>,
+    pub(super) universal_picker_seq: u64,
+    pub(super) rich_clipboard_writer: Option<RichClipboardWriter>,
+    pub(super) rich_clipboard_reader: Option<RichClipboardReader>,
+    pub(super) system_paste_fn: Option<SystemPasteFn>,
+}
+
+impl Default for CiteRuntimeState {
+    fn default() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            cite_prewarmed_style: None,
+            cite_preview_generation: 0,
+            cite_preview_request: None,
+            universal_picker_seq: 0,
+            rich_clipboard_writer: None,
+            rich_clipboard_reader: None,
+            system_paste_fn: None,
+        }
+    }
+}
+
+/// Internal background service, remote-daemon relay, OAuth, and pending reveal runtime state.
+pub(super) struct ServicesRuntimeState {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) doc_watch_last_poll: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) doc_watch_in_flight: HashSet<PathBuf>,
+    pub(super) oauth_listener: Option<OAuthCallbackHandle>,
+    pub(super) connector_probe_started: bool,
+    pub(super) remote_daemon_dialog_id: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) remote_daemon_poll_in_flight: Arc<AtomicBool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) remote_daemon_next_poll_at: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) remote_daemon_backoff_ms: u64,
+    pub(super) pending_reveal_activate: bool,
+    pub(super) pending_scroll_to_item: Option<String>,
+    pub(super) pending_reveal_after_load: Option<(String, Option<String>)>,
+    pub(super) pending_thumb_prewarms: Vec<String>,
+}
+
+impl Default for ServicesRuntimeState {
+    fn default() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            bg_services_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_watch_last_poll: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            doc_watch_in_flight: HashSet::new(),
+            oauth_listener: None,
+            connector_probe_started: false,
+            remote_daemon_dialog_id: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_daemon_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_daemon_next_poll_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_daemon_backoff_ms: 0,
+            pending_reveal_activate: false,
+            pending_scroll_to_item: None,
+            pending_reveal_after_load: None,
+            pending_thumb_prewarms: Vec::new(),
+        }
+    }
 }
 
 /// Stand-in for opening a file with the operating system's default app (tests only).
@@ -728,158 +756,6 @@ impl Drop for AtomicBoolResetGuard {
     }
 }
 
-/// Coalesced atomic background JSON writer for `prefs.json` and `read-state.json`.
-///
-/// Desktop users get zero UI-thread file I/O on rapid toggles and arrow-key navigation, while
-/// unit tests and `EnvIsolationGuard`-isolated UI tests persist synchronously for deterministic
-/// reload assertions. Dropping `AppState` flushes any queued writes cleanly before shutdown.
-#[cfg(not(target_arch = "wasm32"))]
-mod bg_persist {
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Condvar, Mutex, OnceLock};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-    const COALESCE_DELAY: Duration = Duration::from_millis(120);
-
-    struct State {
-        pending: HashMap<PathBuf, String>,
-        deadline: Option<Instant>,
-        flush_requested: bool,
-        writing: bool,
-    }
-
-    struct Writer {
-        state: Mutex<State>,
-        cv: Condvar,
-    }
-
-    static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
-
-    pub(super) fn should_persist_sync() -> bool {
-        cfg!(test)
-            || std::env::var_os("ZN_CONFIG_DIR").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("ZN_READ_STATE").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("ZN_SYNC_PERSIST_TEST").is_some_and(|v| !v.is_empty())
-    }
-
-    pub(super) fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let temp = path.with_file_name(format!(
-            "{}.{}.{}.tmp",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("zinc.json"),
-            std::process::id(),
-            nanos
-        ));
-        std::fs::write(&temp, content)?;
-        if let Err(err) = std::fs::rename(&temp, path) {
-            let _ = std::fs::remove_file(&temp);
-            if std::fs::write(path, content).is_err() {
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
-    fn writer() -> &'static Arc<Writer> {
-        WRITER.get_or_init(|| {
-            let w = Arc::new(Writer {
-                state: Mutex::new(State {
-                    pending: HashMap::new(),
-                    deadline: None,
-                    flush_requested: false,
-                    writing: false,
-                }),
-                cv: Condvar::new(),
-            });
-            let bg = Arc::clone(&w);
-            let _ = std::thread::Builder::new()
-                .name("zn-bg-persist".into())
-                .spawn(move || loop {
-                    let batch: HashMap<PathBuf, String> = {
-                        let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if st.pending.is_empty() {
-                                st.flush_requested = false;
-                                st.deadline = None;
-                                bg.cv.notify_all();
-                                st = bg.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                                continue;
-                            }
-                            if st.flush_requested {
-                                break;
-                            }
-                            let now = Instant::now();
-                            let deadline = st.deadline.unwrap_or(now);
-                            if now >= deadline {
-                                break;
-                            }
-                            let wait = deadline.saturating_duration_since(now);
-                            let (guard, _) = bg
-                                .cv
-                                .wait_timeout(st, wait)
-                                .unwrap_or_else(|e| e.into_inner());
-                            st = guard;
-                        }
-                        st.deadline = None;
-                        st.writing = true;
-                        std::mem::take(&mut st.pending)
-                    };
-                    for (path, content) in batch {
-                        let _ = write_file_atomic(&path, &content);
-                    }
-                    let mut st = bg.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.writing = false;
-                    if st.pending.is_empty() {
-                        st.flush_requested = false;
-                        bg.cv.notify_all();
-                    }
-                });
-            w
-        })
-    }
-
-    pub(super) fn enqueue(path: PathBuf, content: String) {
-        let w = writer();
-        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.pending.insert(path, content);
-        st.deadline = Some(Instant::now() + COALESCE_DELAY);
-        w.cv.notify_all();
-    }
-
-    pub(super) fn flush() {
-        let Some(w) = WRITER.get() else {
-            return;
-        };
-        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending.is_empty() && !st.writing {
-            return;
-        }
-        st.flush_requested = true;
-        w.cv.notify_all();
-        let timeout = Instant::now() + Duration::from_secs(2);
-        while !st.pending.is_empty() || st.writing {
-            let rem = timeout.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break;
-            }
-            let (guard, _) = w
-                .cv
-                .wait_timeout(st, rem)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-        }
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for AppState {
     fn drop(&mut self) {
@@ -889,52 +765,9 @@ impl Drop for AppState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-enum BgHydrateMsg {
-    /// Full collection list with exact per-collection item counts hydrated off the UI thread.
-    Collections {
-        library_id: i64,
-        boot_gen: u64,
-        collections: Vec<Collection>,
-    },
-    /// Exact group buckets of the view, sent first so group headers show correct counts while
-    /// the rows are still arriving.
-    Groups {
-        library_id: i64,
-        boot_gen: u64,
-        groups: Vec<ItemGroup>,
-    },
-    /// One page of rows of the view, starting at row `offset`.
-    Page {
-        library_id: i64,
-        boot_gen: u64,
-        offset: usize,
-        items: Vec<ItemSummary>,
-        total: i64,
-    },
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 struct BgServicesReady {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
     services: ServicesManager,
-}
-
-/// What reading the preferences at start-up gave.
-struct LoadedPrefs {
-    prefs: PersistedPrefs,
-    /// A preferences file is there, usable or not.
-    existed: bool,
-    problem: Option<PrefsProblem>,
-}
-
-/// Why the preferences file could not be used.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-#[derive(Debug, PartialEq)]
-enum PrefsProblem {
-    /// It did not parse, and was renamed to this path so nothing in it is lost.
-    MovedAside(PathBuf),
-    /// It could not be read or renamed: it must not be overwritten.
-    Unreadable,
 }
 
 fn build_plugin_host_context(
@@ -1322,7 +1155,7 @@ impl AppState {
             reader_tabs: Vec::new(),
             note_tabs: Vec::new(),
             new_tabs: Vec::new(),
-            next_new_tab_seq: 1,
+            tabs_rt: tabs::TabsRuntimeState::default(),
             tab_strip_order: vec![ActiveTab::Library],
             tab_split: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1357,9 +1190,6 @@ impl AppState {
             auto_only_tags: HashSet::new(),
             tags_loaded: false,
             tags_loading: false,
-            tags_library_id: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            bg_tags_rx: None,
             tag_colors: HashMap::new(),
             tag_filter: Vec::new(),
             tag_search_query: String::new(),
@@ -1370,8 +1200,7 @@ impl AppState {
             active_advanced_search_level: zn_search::searches::types::SearchResultLevel::TopLevelItems,
             saved_search_prompt_save: false,
             search_pending: false,
-            search_generation: 0,
-            select_first_after_query: false,
+            list_load: list_load::ListLoadState::default(),
             filter_query_runs: 0,
             qmode: prefs.qmode,
             view_mode: prefs.view_mode,
@@ -1425,8 +1254,13 @@ impl AppState {
             item_children: HashMap::new(),
             selected_detail: None,
             read_keys: initial_read_keys,
-            read_state_path: read_state_file,
-            read_meta,
+            persistence_rt: persistence::PersistenceState {
+                read_state_path: read_state_file,
+                read_meta,
+                prefs_save_blocked: matches!(prefs_problem, Some(PrefsProblem::Unreadable)),
+                #[cfg(not(target_arch = "wasm32"))]
+                quit_flush: None,
+            },
             extra: extra_state,
             active_itempane_section: "info".into(),
             collapsed_itempane_sections: HashSet::new(),
@@ -1483,19 +1317,13 @@ impl AppState {
             } else {
                 "Disabled".to_owned()
             },
-            universal_picker_seq: 0,
-            rich_clipboard_writer: None,
-            rich_clipboard_reader: None,
-            system_paste_fn: None,
+            cite_rt: CiteRuntimeState::default(),
             doc_watch: {
                 let mut mgr = zn_services::DocWatchManager::new();
                 mgr.restore_configs(prefs.watched_documents);
                 mgr
             },
-            #[cfg(not(target_arch = "wasm32"))]
-            doc_watch_last_poll: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            doc_watch_in_flight: std::collections::HashSet::new(),
+            services_rt: ServicesRuntimeState::default(),
             reader_default_zoom: prefs.reader_default_zoom,
             reader_appearance: prefs.reader_appearance,
             reader_scroll_mode: prefs.reader_scroll_mode,
@@ -1527,7 +1355,6 @@ impl AppState {
             add_identifier_progress: None,
             oauth_callback_url: None,
             oauth_last_payload: None,
-            oauth_listener: None,
             plugins: PluginUiRegistry::default(),
             service_status: ServiceStatus {
                 connector_running: svc_st.running,
@@ -1547,51 +1374,23 @@ impl AppState {
                 webdav_url: None,
             },
             pending_window_activate: false,
-            pending_reveal_activate: false,
-            pending_scroll_to_item: None,
-            pending_reveal_after_load: None,
-            pending_thumb_prewarms: Vec::new(),
             integrations_status: zn_services::IntegrationsStatus::default(),
             integrations_loaded: false,
             integrations_busy: None,
             connector_setup_notice: None,
-            connector_probe_started: false,
-            remote_daemon_dialog_id: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            remote_daemon_poll_in_flight: Arc::new(AtomicBool::new(false)),
-            #[cfg(not(target_arch = "wasm32"))]
-            remote_daemon_next_poll_at: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            remote_daemon_backoff_ms: 0,
             duplicate_groups: Vec::new(),
             duplicates_loading: false,
             duplicate_merge: None,
             reference_updates: None,
             reference_updates_generation: 0,
-            duplicates_loaded: false,
-            duplicates_library_id: None,
-            duplicates_generation: 0,
-            boot_generation: 0,
-            #[cfg(target_arch = "wasm32")]
-            wasm_hydration_gen: 0,
             import_in_progress: false,
             export_in_progress: false,
-            #[cfg(not(target_arch = "wasm32"))]
-            reload_generation: 0,
-            #[cfg(not(target_arch = "wasm32"))]
-            bg_hydrate_rx: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            bg_hydrate_cancel: None,
             bg_hydrate_batches: 0,
             external_open_hook: None,
             metadata_http_hook: None,
             #[cfg(not(target_arch = "wasm32"))]
             fulltext_pdf_finder: None,
             proxy_config,
-            #[cfg(not(target_arch = "wasm32"))]
-            bg_services_rx: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            cite_prewarmed_style: None,
             cite_preview_text: String::new(),
             cite_preview_citation: String::new(),
             cite_preview_comparison: None,
@@ -1599,8 +1398,6 @@ impl AppState {
             cite_preview_sample: CitePreviewSample::default(),
             cite_preview_active: None,
             cite_preview_pending: false,
-            cite_preview_generation: 0,
-            cite_preview_request: None,
             style_preview: style_preview::StylePreviewState::default(),
             pending_drag_out: None,
             open_menu: None,
@@ -1611,8 +1408,7 @@ impl AppState {
             notification_tray_open: false,
             pending_update_action: None,
             ignored_update_version: None,
-            next_toast_id: 1,
-            next_toast_hide_token: 1,
+            notifications_rt: notifications::NotificationRuntimeState::default(),
             export_collection_key: None,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_lifecycle_subs: Vec::new(),
@@ -1629,9 +1425,6 @@ impl AppState {
             storage_quota_exceeded: None,
             library_read_only: false,
             library_read_only_reason: None,
-            prefs_save_blocked: matches!(prefs_problem, Some(PrefsProblem::Unreadable)),
-            #[cfg(not(target_arch = "wasm32"))]
-            quit_flush: None,
             undo_stack: crate::undo::UndoStack::new(),
             annotations_revision: 0,
             reader_tab_page_labels: HashMap::new(),
@@ -1641,7 +1434,6 @@ impl AppState {
             pending_new_window_request: false,
             extra_library_tabs: Vec::new(),
             active_library_tab_id: None,
-            next_library_tab_seq: 1,
             selected_views: Vec::new(),
             plugin_blocklist: zn_plugin_sup::PluginBlocklist::default_empty(),
         };
@@ -1860,114 +1652,6 @@ impl AppState {
         self.apply_theme(cx);
     }
 
-    pub fn save_prefs_now(&self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if self.is_demo || self.prefs_save_blocked {
-                return;
-            }
-            let prefs = PersistedPrefs {
-                theme_mode: self.theme_mode,
-                color_scheme: self.color_scheme,
-                custom_accent: self.custom_accent.clone(),
-                font_choice: self.font_choice,
-                base_font_size: self.base_font_size,
-                title_font: self.title_font,
-                card_surface: self.card_surface,
-                section_header: self.section_header,
-                base_palette: self.base_palette,
-                contrast_level: self.contrast_level,
-                corner_style: self.corner_style,
-                item_header_style: self.item_header_style,
-                journal_color_style: self.journal_color_style,
-                custom_journal: self.custom_journal.clone(),
-                custom_theme: self.custom_theme.clone(),
-                view_mode: self.view_mode,
-                group_by: self.group_by,
-                sort_levels: self.sort_levels.clone(),
-                qmode: self.qmode,
-                left_open: self.left_open,
-                right_open: self.right_open,
-                sidebar_width: self.sidebar_width,
-                itempane_width: self.itempane_width,
-                itempane_header_mode: self.itempane_header_mode,
-                cite_engine: self.cite_engine,
-                cite_paper_article_urls: self.cite_paper_article_urls,
-                cite_style: self.cite_style.clone(),
-                card_density: self.card_density,
-                card_tile_mode: self.card_tile_mode,
-                card_fetch_site_icons: self.card_fetch_site_icons,
-                show_unread_dots: self.show_unread_dots,
-                show_card_tags: self.show_card_tags,
-                show_card_star: self.show_card_star,
-                show_card_icons: self.show_card_icons,
-                show_card_abstract: self.show_card_abstract,
-                show_card_venue: self.show_card_venue,
-                show_card_doi: self.show_card_doi,
-                show_card_citekey: self.show_card_citekey,
-                show_card_actions: self.show_card_actions,
-                show_card_action_primary: self.show_card_action_primary,
-                show_card_action_webpage: self.show_card_action_webpage,
-                show_card_action_cite: self.show_card_action_cite,
-                show_card_action_quick_copy: self.show_card_action_quick_copy,
-                show_list_checkboxes: self.show_list_checkboxes,
-                visible_columns: self.visible_columns.clone(),
-                column_widths: self.column_widths.clone(),
-                native_note_editor: self.native_note_editor,
-                shortcut_overrides: self.shortcuts.overrides().clone(),
-                item_section_order: crate::item_sections::section_order_to_ids(
-                    &self.item_section_order,
-                ),
-                show_menubar: self.show_menubar,
-                custom_titlebar: self.custom_titlebar,
-                library_section_open: self.library_section_open,
-                collections_section_open: self.collections_section_open,
-                tags_section_open: self.tags_section_open,
-                show_auto_tags: self.show_auto_tags,
-                elastic_scrolling: self.elastic_scrolling,
-                reader_default_zoom: self.reader_default_zoom.clone(),
-                reader_appearance: self.reader_appearance.clone(),
-                reader_scroll_mode: self.reader_scroll_mode.clone(),
-                reader_spread_mode: self.reader_spread_mode.clone(),
-                reader_open_reading_view: self.reader_open_reading_view,
-                pdf_gpu_rendering: self.pdf_gpu_rendering,
-                auto_attach_pdfs: self.auto_attach_pdfs,
-                auto_tag: self.auto_tag,
-                prefer_site_translators: self.prefer_site_translators,
-                auto_download_zotero_translators: self.auto_download_zotero_translators,
-                openurl_resolver: self.openurl_resolver.clone(),
-                fulltext_settings: Some(self.fulltext_settings.clone()),
-                item_menu_order: self.item_menu.to_prefs().0,
-                item_menu_switches: self.item_menu.to_prefs().1,
-                window_frame: self.window_frame.clone(),
-                watched_folders: self.watched_folders.clone(),
-                universal_picker_hotkey_enabled: self.universal_picker_hotkey_enabled,
-                universal_picker_hotkey: self.universal_picker_hotkey.clone(),
-                universal_picker_default_format: self.universal_picker_default_format,
-                universal_picker_last_format: self.universal_picker_last_format,
-                universal_picker_latex_command: self.universal_picker_latex_command.clone(),
-                universal_picker_pinned: self.universal_picker_pinned,
-                universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
-                edge_cite_sidebar_width: self.edge_cite_sidebar_width,
-                watched_documents: self.doc_watch.configs(),
-                read_aloud: self.read_aloud.clone(),
-                last_seen_version: self.last_seen_version.clone(),
-                semantic_search_enabled: self.semantic.enabled,
-                semantic_index_pdf_chunks: self.semantic.index_pdf_chunks,
-                semantic_endpoint_url: self.semantic.endpoint_url.clone(),
-            };
-            if let Some(path) = prefs_file_path() {
-                if let Ok(json) = serde_json::to_string_pretty(&prefs) {
-                    if bg_persist::should_persist_sync() {
-                        let _ = bg_persist::write_file_atomic(&path, &json);
-                    } else {
-                        bg_persist::enqueue(path, json);
-                    }
-                }
-            }
-        }
-    }
-
     /// Turn "Include URLs of paper articles in references" on or off, save it, and refresh the
     /// citation preview so it shows the change.
     pub fn set_cite_paper_article_urls(&mut self, include: bool, cx: &mut Context<Self>) {
@@ -1976,28 +1660,6 @@ impl AppState {
         self.refresh_cite_preview(cx);
         self.save_prefs_now();
         cx.notify();
-    }
-
-    /// Tell the user their settings file could not be used. The message stays until dismissed.
-    fn report_prefs_problem(&mut self, problem: &PrefsProblem) {
-        let detail = match problem {
-            PrefsProblem::MovedAside(kept) => format!(
-                "Zinc started with default settings. Your old file was kept as {}.",
-                kept.display()
-            ),
-            PrefsProblem::Unreadable => {
-                "Zinc started with default settings and will not save changes to them, so the old file stays as it is."
-                    .to_owned()
-            }
-        };
-        let id = self.next_toast_id;
-        self.next_toast_id += 1;
-        self.push_toast(
-            id,
-            "Your settings could not be read".to_owned(),
-            Some(detail),
-            ToastKind::Error,
-        );
     }
 
     /// Change the active citation formatting engine, sync it to document sessions (Word,
@@ -2502,941 +2164,13 @@ impl AppState {
         cx.notify();
     }
 
-    /// Show a temporary toast; errors remain visible a little longer.
-    pub fn toast(
-        &mut self,
-        title: impl Into<String>,
-        desc: Option<String>,
-        kind: ToastKind,
-        cx: &mut Context<Self>,
-    ) {
-        let id = self.next_toast_id;
-        self.next_toast_id += 1;
-        self.push_toast(id, title.into(), desc, kind);
-        if let Some(secs) = kind.auto_hide_secs() {
-            self.schedule_toast_hide(id, secs, cx);
-        }
-        cx.notify();
-    }
-
-    /// Show an update in the tray until dismissed or replaced by a newer update.
-    pub fn update_notification(
-        &mut self,
-        title: impl Into<String>,
-        desc: Option<String>,
-        kind: ToastKind,
-        cx: &mut Context<Self>,
-    ) {
-        self.update_notification_with_phase(title, desc, kind, None, cx);
-    }
-
-    /// Show an update notification with optional lifecycle phase driving action buttons in both
-    /// the live toast and the notification tray.
-    pub fn update_notification_with_phase(
-        &mut self,
-        title: impl Into<String>,
-        desc: Option<String>,
-        kind: ToastKind,
-        phase: Option<UpdateNotificationPhase>,
-        cx: &mut Context<Self>,
-    ) {
-        let mut old: Vec<u64> = self
-            .notifications
-            .iter()
-            .filter(|n| n.is_update)
-            .map(|n| n.id)
-            .collect();
-        for t in &self.toasts {
-            if t.update_phase.is_some() && !old.contains(&t.id) {
-                old.push(t.id);
-            }
-        }
-        for id in old {
-            self.dismiss_notification(id, cx);
-        }
-        let id = self.next_toast_id;
-        self.next_toast_id += 1;
-        let title = title.into();
-        let hide_secs = match &phase {
-            Some(
-                UpdateNotificationPhase::Available { .. }
-                | UpdateNotificationPhase::ReadyToRestart { .. },
-            ) => Some(TOAST_UPDATE_AUTO_HIDE_SECS),
-            Some(UpdateNotificationPhase::Downloading { .. }) => Some(TOAST_PROGRESS_AUTO_HIDE_SECS),
-            None => kind.auto_hide_secs(),
-        };
-        self.push_toast_with_phase(id, title.clone(), desc.clone(), kind, phase.clone());
-        if let Some(secs) = hide_secs {
-            self.schedule_toast_hide(id, secs, cx);
-        }
-        self.record_notification_with_phase(id, title, desc, kind, true, phase);
-        cx.notify();
-    }
-
-    /// Update download progress in place on any live update toast and tray entry without bumping
-    /// unread counts or creating duplicate entries.
-    pub fn set_update_notification_progress(
-        &mut self,
-        version: &str,
-        received: u64,
-        total: u64,
-        cx: &mut Context<Self>,
-    ) {
-        let new_phase = UpdateNotificationPhase::Downloading {
-            version: version.to_owned(),
-            received,
-            total,
-        };
-        let desc = if total > 0 {
-            let pct = ((received.min(total) as f64 / total as f64) * 100.0).round() as u32;
-            format!("Downloading update… {pct}%")
-        } else {
-            "Downloading update…".to_owned()
-        };
-        let mut changed = false;
-        let mut refreshed_toasts = Vec::new();
-        for entry in &mut self.notifications {
-            if entry.is_update {
-                entry.update_phase = Some(new_phase.clone());
-                entry.description = Some(desc.clone());
-                changed = true;
-            }
-        }
-        for toast in &mut self.toasts {
-            if toast.update_phase.is_some() {
-                toast.update_phase = Some(new_phase.clone());
-                toast.description = Some(desc.clone());
-                refreshed_toasts.push(toast.id);
-                changed = true;
-            }
-        }
-        for id in refreshed_toasts {
-            self.schedule_toast_hide(id, TOAST_PROGRESS_AUTO_HIDE_SECS, cx);
-        }
-        if changed {
-            cx.notify();
-        }
-    }
-
-    /// Handle clicking an action button on an update toast or notification tray entry.
-    pub fn trigger_update_notification_action(
-        &mut self,
-        id: u64,
-        action: PendingUpdateNotificationAction,
-        cx: &mut Context<Self>,
-    ) {
-        let version = self
-            .notifications
-            .iter()
-            .find(|n| n.id == id)
-            .and_then(|n| n.update_phase.as_ref())
-            .or_else(|| {
-                self.toasts
-                    .iter()
-                    .find(|t| t.id == id)
-                    .and_then(|t| t.update_phase.as_ref())
-            })
-            .map(|phase| match phase {
-                UpdateNotificationPhase::Available { version, .. }
-                | UpdateNotificationPhase::Downloading { version, .. }
-                | UpdateNotificationPhase::ReadyToRestart { version, .. } => version.clone(),
-            });
-
-        match action {
-            PendingUpdateNotificationAction::IgnoreForNow => {
-                if let Some(ver) = version {
-                    self.ignored_update_version = Some(ver);
-                }
-                let mut remove_ids = vec![id];
-                for n in &self.notifications {
-                    if n.is_update && !remove_ids.contains(&n.id) {
-                        remove_ids.push(n.id);
-                    }
-                }
-                for t in &self.toasts {
-                    if t.update_phase.is_some() && !remove_ids.contains(&t.id) {
-                        remove_ids.push(t.id);
-                    }
-                }
-                for rm_id in remove_ids {
-                    self.dismiss_notification(rm_id, cx);
-                }
-                self.pending_update_action = Some(PendingUpdateNotificationAction::IgnoreForNow);
-            }
-            PendingUpdateNotificationAction::Download => {
-                self.pending_update_action = Some(PendingUpdateNotificationAction::Download);
-            }
-            PendingUpdateNotificationAction::RestartToUpdate => {
-                self.notification_tray_open = false;
-                self.dismiss_toast(id, cx);
-                self.pending_update_action =
-                    Some(PendingUpdateNotificationAction::RestartToUpdate);
-            }
-            PendingUpdateNotificationAction::OpenUpdatesSettings => {
-                self.dismiss_toast(id, cx);
-                self.notification_tray_open = false;
-                self.open_settings(Some("updates"), cx);
-            }
-        }
-        cx.notify();
-    }
-
-    /// Update a toast in place (progress), keeping one tray entry and restarting its timer.
-    /// A non-error toast therefore lives `TOAST_PROGRESS_AUTO_HIDE_SECS` past its last update.
-    pub fn upsert_toast(
-        &mut self,
-        id: Option<u64>,
-        title: impl Into<String>,
-        desc: Option<String>,
-        kind: ToastKind,
-        cx: &mut Context<Self>,
-    ) -> u64 {
-        let title = title.into();
-        if let Some(existing_id) = id {
-            if let Some(t) = self.toasts.iter_mut().find(|t| t.id == existing_id) {
-                t.title = title;
-                t.description = desc;
-                t.kind = kind;
-                self.mirror_notification(existing_id);
-                if kind.auto_hide_secs().is_some() {
-                    self.schedule_toast_hide(existing_id, TOAST_PROGRESS_AUTO_HIDE_SECS, cx);
-                }
-                cx.notify();
-                return existing_id;
-            }
-        }
-        let new_id = if let Some(existing_id) = id.filter(|id| self.notifications.iter().any(|n| n.id == *id)) {
-            existing_id
-        } else {
-            let new_id = self.next_toast_id;
-            self.next_toast_id += 1;
-            self.record_notification(new_id, title.clone(), desc.clone(), kind, false);
-            new_id
-        };
-        self.push_toast(new_id, title, desc, kind);
-        self.mirror_notification(new_id);
-        if kind.auto_hide_secs().is_some() {
-            self.schedule_toast_hide(new_id, TOAST_PROGRESS_AUTO_HIDE_SECS, cx);
-        }
-        cx.notify();
-        new_id
-    }
-
-    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.plugin_toast_dismissed(id, cx);
-        self.toasts.retain(|t| t.id != id);
-        cx.notify();
-    }
-
-    /// Toasts the overlay draws, oldest first: the newest `TOAST_VISIBLE_LIMIT` still on screen.
-    /// Older ones stay in the tray only.
-    pub fn visible_toasts(&self) -> &[ToastMessage] {
-        let start = self.toasts.len().saturating_sub(TOAST_VISIBLE_LIMIT);
-        &self.toasts[start..]
-    }
-
-    /// Put a temporary toast on screen, dropping the oldest once the stack is full.
-    fn push_toast(&mut self, id: u64, title: String, desc: Option<String>, kind: ToastKind) {
-        self.push_toast_with_phase(id, title, desc, kind, None);
-    }
-
-    fn push_toast_with_phase(
-        &mut self,
-        id: u64,
-        title: String,
-        desc: Option<String>,
-        kind: ToastKind,
-        update_phase: Option<UpdateNotificationPhase>,
-    ) {
-        self.toasts.push(ToastMessage {
-            id,
-            title,
-            description: desc,
-            kind,
-            update_phase,
-            hide_token: 0,
-        });
-        if self.toasts.len() > TOAST_HISTORY_LIMIT {
-            self.toasts.remove(0);
-        }
-    }
-
-    /// Add a notification (newest first, capped) and count it unread unless the tray is open.
-    fn record_notification(
-        &mut self,
-        id: u64,
-        title: String,
-        desc: Option<String>,
-        kind: ToastKind,
-        is_update: bool,
-    ) {
-        self.record_notification_with_phase(id, title, desc, kind, is_update, None);
-    }
-
-    fn record_notification_with_phase(
-        &mut self,
-        id: u64,
-        title: String,
-        desc: Option<String>,
-        kind: ToastKind,
-        is_update: bool,
-        update_phase: Option<UpdateNotificationPhase>,
-    ) {
-        let unread = !self.notification_tray_open;
-        self.notifications.insert(
-            0,
-            NotificationEntry {
-                id,
-                is_update,
-                title,
-                description: desc,
-                kind,
-                update_phase,
-                created_at_ms: notifications_now_ms(),
-                unread,
-            },
-        );
-        self.notifications.truncate(TOAST_HISTORY_LIMIT);
-        self.refresh_unread_count();
-    }
-
-    /// Copy the toast's current text into its tray entry, without adding a second entry.
-    fn mirror_notification(&mut self, id: u64) {
-        let Some(toast) = self.toasts.iter().find(|t| t.id == id) else {
-            return;
-        };
-        let (title, desc, kind) = (toast.title.clone(), toast.description.clone(), toast.kind);
-        if let Some(entry) = self.notifications.iter_mut().find(|n| n.id == id) {
-            entry.title = title;
-            entry.description = desc;
-            entry.kind = kind;
-        }
-    }
-
-    fn refresh_unread_count(&mut self) {
-        self.unread_notifications = self.notifications.iter().filter(|n| n.unread).count();
-    }
-
-    pub fn open_notification_tray(&mut self, cx: &mut Context<Self>) {
-        self.notification_tray_open = true;
-        self.mark_notifications_read();
-        cx.notify();
-    }
-
-    pub fn close_notification_tray(&mut self, cx: &mut Context<Self>) {
-        if self.notification_tray_open {
-            self.notification_tray_open = false;
-            cx.notify();
-        }
-    }
-
-    pub fn toggle_notification_tray(&mut self, cx: &mut Context<Self>) {
-        if self.notification_tray_open {
-            self.close_notification_tray(cx);
-        } else {
-            self.open_notification_tray(cx);
-        }
-    }
-
-    /// Opening the tray clears the badge.
-    pub fn mark_notifications_read(&mut self) {
-        for entry in &mut self.notifications {
-            entry.unread = false;
-        }
-        self.unread_notifications = 0;
-    }
-
-    /// Drop one notification from the tray and its toast from the screen.
-    pub fn dismiss_notification(&mut self, id: u64, cx: &mut Context<Self>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.plugin_toast_dismissed(id, cx);
-        self.notifications.retain(|n| n.id != id);
-        self.toasts.retain(|t| t.id != id);
-        self.refresh_unread_count();
-        cx.notify();
-    }
-
-    /// Clear the tray history and the toasts still on screen.
-    pub fn clear_notifications(&mut self, cx: &mut Context<Self>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        for id in self.toasts.iter().map(|toast| toast.id).collect::<Vec<_>>() {
-            self.plugin_toast_dismissed(id, cx);
-        }
-        self.notifications.clear();
-        self.toasts.clear();
-        self.unread_notifications = 0;
-        cx.notify();
-    }
-
-    /// Hide toast `id` after `secs` unless a newer call for it replaces this timer.
-    fn schedule_toast_hide(&mut self, id: u64, secs: u64, cx: &mut Context<Self>) {
-        self.next_toast_hide_token = self.next_toast_hide_token.wrapping_add(1);
-        let token = self.next_toast_hide_token;
-        let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) else {
-            return;
-        };
-        toast.hide_token = token;
-        let delay = Duration::from_millis(secs.saturating_mul(1000));
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |st, cx| {
-                let current = st
-                    .toasts
-                    .iter()
-                    .any(|t| t.id == id && t.hide_token == token);
-                if !current {
-                    return;
-                }
-                st.toasts.retain(|t| t.id != id);
-                #[cfg(not(target_arch = "wasm32"))]
-                st.plugin_toast_expired(id);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Minimal first-paint load: fetches libraries, collections, saved searches, tag colors,
-    /// and the first 60 visible items without blocking on full tag enumeration (36k+ tags)
-    /// or group-bucket aggregation.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn reload_fast_first_paint_sync(&mut self) {
-        let _span = TraceSpan::start("first_paint_query", "")
-            .with_slow_warn(Duration::from_millis(50));
-        {
-            let _sidebar_span = TraceSpan::start("initial_sidebar_counts", "")
-                .with_slow_warn(Duration::from_millis(50));
-            self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
-            self.collections =
-                list_collections_without_counts(&*self.db, self.library_id).unwrap_or_default();
-            if self
-                .collection_styles
-                .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
-            {
-                let _ = self.collection_styles.save_atomic();
-            }
-            let db_searches: Vec<SavedSearchDef> = list_saved_searches(&*self.db)
-                .unwrap_or_default()
-                .into_iter()
-                .map(saved_search_from_db)
-                .collect();
-            self.saved_search_defs = db_searches;
-            self.saved_searches = self
-                .saved_search_defs
-                .iter()
-                .map(|s| SavedSearchInfo {
-                    key: s.key.clone(),
-                    name: s.name.clone(),
-                })
-                .collect();
-        }
-        {
-            let _tags_span = TraceSpan::start("initial_tags_collections", "")
-                .with_slow_warn(Duration::from_millis(50));
-            self.tag_colors = get_tag_colors(&*self.db)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| (c.name.clone(), c))
-                .collect();
-        }
-
-        {
-            let _items_span = TraceSpan::start("initial_items_fast", "")
-                .with_slow_warn(Duration::from_millis(50));
-            let opts = self.build_list_options(60, 0);
-            if let Ok(list) = list_items(&*self.db, &opts) {
-                self.total_items = list.total;
-                self.items = list.items;
-                self.groups = compute_groups_from_items(&self.items, self.group_by);
-                self.bump_items_revision();
-            }
-        }
-        self.duplicates_loaded = false;
-    }
-
-    pub fn reload_all_sync(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.reload_generation = self.reload_generation.wrapping_add(1);
-        }
-        self.libraries = list_libraries(&*self.db, false).unwrap_or_default();
-        self.collections = list_collections(&*self.db, self.library_id).unwrap_or_default();
-        if self
-            .collection_styles
-            .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
-        {
-            let _ = self.collection_styles.save_atomic();
-        }
-        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&*self.db)
-            .unwrap_or_default()
-            .into_iter()
-            .map(saved_search_from_db)
-            .collect();
-        // Preserve any in-memory-only fallback defs whose keys aren't in SQLite yet
-        let db_keys: HashSet<String> = db_searches.iter().map(|s| s.key.clone()).collect();
-        let mut merged = db_searches;
-        for existing in &self.saved_search_defs {
-            if !db_keys.contains(&existing.key) && existing.key.starts_with("MEM") {
-                merged.push(existing.clone());
-            }
-        }
-        self.saved_search_defs = merged;
-        self.saved_searches = self
-            .saved_search_defs
-            .iter()
-            .map(|s| SavedSearchInfo {
-                key: s.key.clone(),
-                name: s.name.clone(),
-            })
-            .collect();
-        if self.tags_section_open || self.tags_loaded {
-            (self.tags, self.auto_only_tags) =
-                tag_visibility::list_tags_with_automatic(&*self.db, self.library_id);
-            self.tags_loaded = true;
-            self.tags_loading = false;
-            self.tags_library_id = Some(self.library_id);
-        } else {
-            self.tags.clear();
-            self.auto_only_tags.clear();
-            self.tags_loaded = false;
-            self.tags_loading = false;
-            self.tags_library_id = None;
-        }
-        self.tag_colors = get_tag_colors(&*self.db)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| (c.name.clone(), c))
-            .collect();
-        let duplicates_active = matches!(self.view, LibraryView::Duplicates)
-            || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
-        if duplicates_active {
-            self.refresh_duplicates();
-        } else {
-            self.duplicates_loaded = false;
-        }
-        self.reload_items_sync();
-    }
-
-    /// Reload libraries, collections, saved searches, tags (if open), duplicates (if active),
-    /// items, and selected item detail off the UI thread for file-backed libraries so background
-    /// sync completion never stalls painting. Falls back to synchronous reload for in-memory,
-    /// demo, and browser libraries.
-    pub fn reload_all_async(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
-            self.spawn_wasm_hydration_if_needed(cx);
-            cx.notify();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if !self.background_reads_ok() {
-                self.reload_all_sync();
-                self.load_selected_detail_sync();
-                cx.notify();
-                return;
-            }
-            self.reload_generation = self.reload_generation.wrapping_add(1);
-            let generation = self.reload_generation;
-            let db_path = self.db_path.clone();
-            let library_id = self.library_id;
-            let want_tags = self.tags_section_open || self.tags_loaded;
-            let want_duplicates = matches!(self.view, LibraryView::Duplicates)
-                || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
-            if want_duplicates {
-                self.duplicates_loading = true;
-            }
-            let query = self.items_query();
-            let primary_selected = self.primary_selected.clone();
-            // The list may be queried again (view switch, search, sort) or edited in place while
-            // this load runs. Its rows are then older than what is on screen.
-            let list_state = (self.search_generation, self.items_revision);
-
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let loaded = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let ro_db = RusqliteBackend::open_readonly(&db_path).ok()?;
-                        let libraries = list_libraries(&ro_db, false).unwrap_or_default();
-                        let collections = list_collections(&ro_db, library_id).unwrap_or_default();
-                        let db_searches: Vec<SavedSearchDef> = list_saved_searches(&ro_db)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(saved_search_from_db)
-                            .collect();
-                        let tags = want_tags
-                            .then(|| tag_visibility::list_tags_with_automatic(&ro_db, library_id));
-                        let tag_colors: HashMap<String, TagColor> = get_tag_colors(&ro_db)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|c| (c.name.clone(), c))
-                            .collect();
-                        let duplicate_groups = want_duplicates.then(|| {
-                            zn_services::detect_duplicate_sets(&ro_db, Some(library_id))
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|d| DuplicateGroupUi {
-                                    id: d.id,
-                                    keys: d.keys,
-                                    title: d.title,
-                                    reason: d.reason,
-                                })
-                                .collect::<Vec<_>>()
-                        });
-                        let items_result = filter_query::run_items_query(&ro_db, query);
-                        let selected_detail = primary_selected
-                            .as_deref()
-                            .and_then(|key| get_item_detail(&ro_db, key).ok().flatten());
-                        Some((
-                            db_path,
-                            library_id,
-                            libraries,
-                            collections,
-                            db_searches,
-                            tags,
-                            tag_colors,
-                            duplicate_groups,
-                            items_result,
-                            primary_selected,
-                            selected_detail,
-                        ))
-                    })
-                    .await;
-
-                let Some((
-                    db_path,
-                    library_id,
-                    libraries,
-                    collections,
-                    db_searches,
-                    tags,
-                    tag_colors,
-                    duplicate_groups,
-                    items_result,
-                    primary_selected,
-                    selected_detail,
-                )) = loaded
-                else {
-                    let _ = this.update(cx, |st, cx| {
-                        if st.reload_generation != generation {
-                            return;
-                        }
-                        st.search_pending = false;
-                        st.duplicates_loading = false;
-                        st.select_first_after_query = false;
-                        st.reload_all_sync();
-                        st.load_selected_detail_sync();
-                        cx.notify();
-                    });
-                    return;
-                };
-
-                let _ = this.update(cx, |st, cx| {
-                    if st.reload_generation != generation || st.db_path != db_path {
-                        return;
-                    }
-                    st.libraries = libraries;
-                    if st.library_id == library_id {
-                        st.collections = collections;
-                        if st
-                            .collection_styles
-                            .sync_stamps(&st.collections, zn_ops::maintenance::now_ms())
-                        {
-                            let _ = st.collection_styles.save_atomic();
-                        }
-                    }
-                    let db_keys: HashSet<String> =
-                        db_searches.iter().map(|s| s.key.clone()).collect();
-                    let mut merged = db_searches;
-                    for existing in &st.saved_search_defs {
-                        if !db_keys.contains(&existing.key) && existing.key.starts_with("MEM") {
-                            merged.push(existing.clone());
-                        }
-                    }
-                    st.saved_search_defs = merged;
-                    st.saved_searches = st
-                        .saved_search_defs
-                        .iter()
-                        .map(|s| SavedSearchInfo {
-                            key: s.key.clone(),
-                            name: s.name.clone(),
-                        })
-                        .collect();
-                    st.tag_colors = tag_colors;
-                    if st.library_id == library_id {
-                        if let Some((tags, auto_only)) = tags {
-                            st.tags = tags;
-                            st.auto_only_tags = auto_only;
-                            st.tags_loaded = true;
-                            st.tags_loading = false;
-                            st.tags_library_id = Some(library_id);
-                        } else if !(st.tags_section_open || st.tags_loaded) {
-                            st.tags.clear();
-                            st.auto_only_tags.clear();
-                            st.tags_loaded = false;
-                            st.tags_loading = false;
-                            st.tags_library_id = None;
-                        }
-                        if let Some(groups) = duplicate_groups {
-                            st.duplicates_generation = st.duplicates_generation.wrapping_add(1);
-                            st.duplicates_loading = false;
-                            st.duplicate_count = groups.len() as i64;
-                            st.duplicate_groups = groups;
-                            st.duplicates_loaded = true;
-                            st.duplicates_library_id = Some(library_id);
-                        } else {
-                            st.duplicates_loading = false;
-                            st.duplicates_loaded = false;
-                        }
-                        if (st.search_generation, st.items_revision) == list_state {
-                            let selecting_first = st.select_first_after_query;
-                            st.apply_items_result(items_result);
-                            st.bump_items_revision();
-                            if !selecting_first {
-                                if st.primary_selected == primary_selected {
-                                    st.selected_detail = selected_detail;
-                                } else {
-                                    st.load_selected_detail_sync();
-                                }
-                            }
-                        } else {
-                            // Keep the sidebar data; query the list again for what it shows now.
-                            st.reload_items_async_or_sync(cx);
-                            if !st.select_first_after_query {
-                                st.load_selected_detail_sync();
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
-
-    /// Refresh the sidebar, the list and the open item after a write the user made. In the app
-    /// the open item is read at once and the rest off the UI thread; headless states reload in
-    /// place.
-    pub(super) fn reload_after_write(&mut self, cx: &mut Context<Self>) {
-        if cfg!(target_arch = "wasm32") || self.async_ui_ops_ok() {
-            self.load_selected_detail_sync();
-            self.reload_all_async(cx);
-        } else {
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
-        }
-        cx.notify();
-    }
-
-    /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
-    /// only when the user opens it (never at startup).
-    pub fn set_tags_section_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.tags_section_open = open;
-        self.save_prefs_now();
-        if open {
-            self.ensure_tags_loaded_async();
-        }
-        cx.notify();
-    }
-
-    /// Loads tags strictly on demand when the Tags section is opened.
-    /// Uses a 1-shot background read-only SQLite thread for disk libraries so expanding
-    /// Tags never freezes the UI thread even on 36k+ tag libraries.
-    pub fn ensure_tags_loaded_async(&mut self) {
-        if self.tags_loaded && self.tags_library_id == Some(self.library_id) {
-            return;
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            (self.tags, self.auto_only_tags) =
-                tag_visibility::list_tags_with_automatic(&*self.db, self.library_id);
-            self.tags_loaded = true;
-            self.tags_loading = false;
-            self.tags_library_id = Some(self.library_id);
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if self.tags_loading && self.bg_tags_rx.is_some() {
-                return;
-            }
-            if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
-                (self.tags, self.auto_only_tags) =
-                    tag_visibility::list_tags_with_automatic(&*self.db, self.library_id);
-                self.tags_loaded = true;
-                self.tags_loading = false;
-                self.tags_library_id = Some(self.library_id);
-                return;
-            }
-            let db_path = self.db_path.clone();
-            let lib_id = self.library_id;
-            let (tx, rx) = mpsc::channel();
-            let spawned = std::thread::Builder::new()
-                .name("zn-bg-tags".into())
-                .spawn(move || {
-                    let _span = TraceSpan::start("on_demand_tags", "");
-                    let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
-                        return;
-                    };
-                    if let Ok(tags) = list_tags(&ro_db, lib_id) {
-                        let auto_only = tag_visibility::automatic_only_tags(&ro_db, lib_id, &tags);
-                        let _ = tx.send((lib_id, tags, auto_only));
-                    }
-                });
-            if spawned.is_ok() {
-                self.tags_loading = true;
-                self.bg_tags_rx = Some(rx);
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn drain_bg_tags(&mut self) -> bool {
-        let Some(rx) = self.bg_tags_rx.as_ref() else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok((lib_id, tags, auto_only)) => {
-                self.bg_tags_rx = None;
-                self.tags_loading = false;
-                if lib_id == self.library_id {
-                    let count = tags.len();
-                    self.tags = tags;
-                    self.auto_only_tags = auto_only;
-                    self.tags_loaded = true;
-                    self.tags_library_id = Some(lib_id);
-                    trace_mark("on_demand_tags_ready", &format!("count={count}"));
-                    return true;
-                }
-                false
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.bg_tags_rx = None;
-                self.tags_loading = false;
-                false
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-        }
-    }
-
-    /// Synchronously recomputes duplicate groups and updates `duplicate_count` / `duplicate_groups`.
-    pub fn refresh_duplicates(&mut self) {
-        let _span = TraceSpan::start("on_demand_duplicates", "");
-        self.duplicates_generation = self.duplicates_generation.wrapping_add(1);
-        self.duplicates_loading = false;
-        let dup_sets = zn_services::detect_duplicate_sets(&*self.db, Some(self.library_id))
-            .unwrap_or_default();
-        self.duplicate_count = dup_sets.len() as i64;
-        self.duplicate_groups = dup_sets
-            .into_iter()
-            .map(|d| DuplicateGroupUi {
-                id: d.id,
-                keys: d.keys,
-                title: d.title,
-                reason: d.reason,
-            })
-            .collect();
-        self.duplicates_loaded = true;
-        self.duplicates_library_id = Some(self.library_id);
-        trace_mark(
-            "on_demand_duplicates_ready",
-            &format!("count={}", self.duplicate_count),
-        );
-    }
-
-    /// Recomputes duplicate groups off the UI thread on file-backed desktop libraries,
-    /// falling back to synchronous [`Self::refresh_duplicates`] on `:memory:`, demo, and browser
-    /// libraries.
-    pub fn refresh_duplicates_async(&mut self, cx: &mut Context<Self>) {
-        if !self.async_ui_ops_ok() {
-            self.refresh_duplicates();
-            cx.notify();
-            return;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.duplicates_generation = self.duplicates_generation.wrapping_add(1);
-            let generation = self.duplicates_generation;
-            let db_path = self.db_path.clone();
-            let library_id = self.library_id;
-            self.duplicates_loading = true;
-            self.duplicates_library_id = Some(library_id);
-            cx.notify();
-
-            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let loaded = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let _span = TraceSpan::start("on_demand_duplicates_async", "");
-                        let ro_db = RusqliteBackend::open_readonly(&db_path).ok()?;
-                        let dup_sets =
-                            zn_services::detect_duplicate_sets(&ro_db, Some(library_id))
-                                .unwrap_or_default();
-                        let groups: Vec<DuplicateGroupUi> = dup_sets
-                            .into_iter()
-                            .map(|d| DuplicateGroupUi {
-                                id: d.id,
-                                keys: d.keys,
-                                title: d.title,
-                                reason: d.reason,
-                            })
-                            .collect();
-                        Some((db_path, library_id, groups))
-                    })
-                    .await;
-
-                let _ = this.update(cx, |st, cx| {
-                    if st.duplicates_generation != generation {
-                        return;
-                    }
-                    st.duplicates_loading = false;
-                    if let Some((db_path, library_id, groups)) = loaded
-                        && st.db_path == db_path
-                        && st.library_id == library_id
-                    {
-                        st.duplicate_count = groups.len() as i64;
-                        st.duplicate_groups = groups;
-                        st.duplicates_loaded = true;
-                        st.duplicates_library_id = Some(library_id);
-                        trace_mark(
-                            "on_demand_duplicates_ready",
-                            &format!("count={}", st.duplicate_count),
-                        );
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
-    }
-
-    /// Ensures duplicate groups are populated for the current library strictly on demand
-    /// (called only when the user opens Duplicates or Duplicate Merge).
-    pub fn ensure_duplicates_loaded(&mut self) {
-        if !self.duplicates_loaded || self.duplicates_library_id != Some(self.library_id) {
-            self.refresh_duplicates();
-        }
-    }
-
-    /// Non-blocking variant of [`Self::ensure_duplicates_loaded`] for interactive UI entry points.
-    pub fn ensure_duplicates_loaded_async(&mut self, cx: &mut Context<Self>) {
-        if self.duplicates_loaded && self.duplicates_library_id == Some(self.library_id) {
-            return;
-        }
-        if self.duplicates_loading && self.duplicates_library_id == Some(self.library_id) {
-            return;
-        }
-        self.refresh_duplicates_async(cx);
-    }
-
     /// Returns true while any one-shot startup or on-demand background task is still running.
     pub fn has_pending_startup_work(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.bg_hydrate_rx.is_some()
-                || self.bg_services_rx.is_some()
-                || self.bg_tags_rx.is_some()
+            self.list_load.is_hydrating()
+                || self.services_rt.bg_services_rx.is_some()
+                || self.list_load.bg_tags_rx.is_some()
                 || !self.translators.is_ready()
         }
         #[cfg(target_arch = "wasm32")]
@@ -3487,189 +2221,18 @@ impl AppState {
                 });
             });
         if spawned.is_ok() {
-            self.bg_services_rx = Some(rx);
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    /// Stop the running background load (if any); its results would be for a view that is gone.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn cancel_background_hydration(&mut self) {
-        if let Some(flag) = self.bg_hydrate_cancel.take() {
-            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn spawn_background_hydration(&mut self) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
-            return;
-        }
-        // A newer load supersedes any load still running.
-        self.cancel_background_hydration();
-        self.bg_hydrate_batches = 0;
-        let db_path = self.db_path.clone();
-        let lib_id = self.library_id;
-        let boot_gen = self.boot_generation;
-        let mut list_opts = self.build_list_options(ITEM_PAGE_SIZE, 0);
-        let group_by_key = self.group_by.api_key();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_for_thread = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("zn-bg-hydrate".into())
-            .spawn(move || {
-                let cancelled = || cancel_for_thread.load(Ordering::Relaxed);
-                if cancelled() {
-                    return;
-                }
-                let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
-                    return;
-                };
-
-                {
-                    let _span = TraceSpan::start("bg_collections_counts", "");
-                    if let Ok(collections) = list_collections(&ro_db, lib_id) {
-                        if cancelled()
-                            || tx
-                                .send(BgHydrateMsg::Collections {
-                                    library_id: lib_id,
-                                    boot_gen,
-                                    collections,
-                                })
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-
-                // Hydrate the current view in two phases: a quick 500-item near-viewport buffer so
-                // an immediate flick scroll has rows right after first paint, then coalesced
-                // large batches (`BG_HYDRATE_BATCH_ITEMS`) read in 1,000-row SQL pages so a 12k+
-                // library triggers 1-2 UI list rebuilds instead of 13 consecutive rebuild stalls.
-                // Exact group buckets go first so grouped lists show correct counts from the start
-                // (tags & duplicates stay lazy until opened).
-                let _span = TraceSpan::start("bg_items_groups", "");
-                if let Some(by) = group_by_key {
-                    let groups = list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
-                        .map(|g| g.groups)
-                        .unwrap_or_default();
-                    if cancelled()
-                        || tx
-                            .send(BgHydrateMsg::Groups {
-                                library_id: lib_id,
-                                boot_gen,
-                                groups,
-                            })
-                            .is_err()
-                    {
-                        return;
-                    }
-                }
-                let mut offset = 0i64;
-                let mut first_batch = true;
-                let mut batch_offset = 0usize;
-                let mut batch: Vec<ItemSummary> = Vec::new();
-                let mut last_total = 0i64;
-                loop {
-                    if cancelled() {
-                        return;
-                    }
-                    list_opts.limit = Some(if first_batch {
-                        BG_HYDRATE_FIRST_BATCH_ITEMS
-                    } else {
-                        ITEM_PAGE_SIZE
-                    });
-                    list_opts.offset = Some(offset);
-                    let page = match list_items(&ro_db, &list_opts) {
-                        Ok(p) => p,
-                        Err(_) if offset > 0 => {
-                            if !batch.is_empty() && !cancelled() {
-                                let _ = tx.send(BgHydrateMsg::Page {
-                                    library_id: lib_id,
-                                    boot_gen,
-                                    offset: batch_offset,
-                                    items: std::mem::take(&mut batch),
-                                    total: last_total,
-                                });
-                            }
-                            return;
-                        }
-                        Err(_) => return,
-                    };
-                    if cancelled() {
-                        return;
-                    }
-                    let total = page.total;
-                    last_total = total;
-                    let n = page.items.len() as i64;
-                    if first_batch {
-                        first_batch = false;
-                        if tx
-                            .send(BgHydrateMsg::Page {
-                                library_id: lib_id,
-                                boot_gen,
-                                offset: 0,
-                                items: page.items,
-                                total,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        offset += n;
-                        if n == 0 || offset >= total {
-                            return;
-                        }
-                        batch_offset = offset as usize;
-                        continue;
-                    }
-                    if batch.is_empty() {
-                        batch_offset = offset as usize;
-                        let remaining = (total - offset).max(0) as usize;
-                        batch.reserve(remaining.min(BG_HYDRATE_BATCH_ITEMS));
-                    }
-                    batch.extend(page.items);
-                    offset += n;
-                    let done = n == 0 || offset >= total;
-                    if done || batch.len() >= BG_HYDRATE_BATCH_ITEMS {
-                        if !batch.is_empty()
-                            && (cancelled()
-                                || tx
-                                    .send(BgHydrateMsg::Page {
-                                        library_id: lib_id,
-                                        boot_gen,
-                                        offset: batch_offset,
-                                        items: std::mem::take(&mut batch),
-                                        total,
-                                    })
-                                    .is_err())
-                        {
-                            return;
-                        }
-                        if done {
-                            return;
-                        }
-                        batch_offset = offset as usize;
-                    }
-                }
-            });
-        if spawned.is_ok() {
-            self.bg_hydrate_rx = Some(rx);
-            self.bg_hydrate_cancel = Some(cancel);
+            self.services_rt.bg_services_rx = Some(rx);
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn drain_bg_services(&mut self) -> bool {
-        let Some(rx) = self.bg_services_rx.as_ref() else {
+        let Some(rx) = self.services_rt.bg_services_rx.as_ref() else {
             return false;
         };
         match rx.try_recv() {
             Ok(ready) => {
-                self.bg_services_rx = None;
+                self.services_rt.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
                 self.services = ready.services;
                 if self.services.plugin_mcp_bridge().is_none() {
@@ -3699,357 +2262,10 @@ impl AppState {
                 true
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.bg_services_rx = None;
+                self.services_rt.bg_services_rx = None;
                 false
             }
             Err(mpsc::TryRecvError::Empty) => false,
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn drain_bg_hydration(&mut self) -> bool {
-        let mut changed = false;
-        let mut groups_changed = false;
-        let mut items_changed = false;
-        let mut disconnected = false;
-        if let Some(rx) = self.bg_hydrate_rx.as_ref() {
-            loop {
-                match rx.try_recv() {
-                    Ok(BgHydrateMsg::Collections {
-                        library_id,
-                        boot_gen,
-                        collections,
-                    }) => {
-                        if library_id == self.library_id && boot_gen == self.boot_generation {
-                            self.collections = collections;
-                            changed = true;
-                        }
-                    }
-                    Ok(BgHydrateMsg::Groups {
-                        library_id,
-                        boot_gen,
-                        groups,
-                    }) => {
-                        if library_id == self.library_id && boot_gen == self.boot_generation {
-                            self.groups = groups;
-                            groups_changed = true;
-                            changed = true;
-                        }
-                    }
-                    Ok(BgHydrateMsg::Page {
-                        library_id,
-                        boot_gen,
-                        offset,
-                        items,
-                        total,
-                    }) => {
-                        if library_id == self.library_id && boot_gen == self.boot_generation {
-                            if offset == 0 {
-                                self.items = items;
-                            } else if offset == self.items.len() {
-                                self.items.extend(items);
-                            } else {
-                                // Out of step with what is shown; the next view change reloads.
-                                continue;
-                            }
-                            self.total_items = total;
-                            self.bg_hydrate_batches += 1;
-                            items_changed = true;
-                            changed = true;
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if changed {
-            self.items_revision = self.items_revision.wrapping_add(1);
-            if items_changed {
-                trace_mark(
-                    "bg_items_page",
-                    &format!(
-                        "loaded={} total={} batches={}",
-                        self.items.len(),
-                        self.total_items,
-                        self.bg_hydrate_batches
-                    ),
-                );
-            } else if groups_changed {
-                trace_mark("bg_groups_ready", &format!("groups={}", self.groups.len()));
-            }
-            // The last page is in: a selected item that the list does not hold is hidden.
-            self.reconcile_selection(false);
-        }
-        if disconnected {
-            self.bg_hydrate_rx = None;
-        }
-        changed
-    }
-
-    pub fn refresh_items(&mut self) {
-        self.reload_items_sync();
-    }
-
-    pub fn reload_items_sync(&mut self) {
-        let query = self.items_query();
-        let result = filter_query::run_items_query(&*self.db, query);
-        self.apply_items_result(result);
-        self.bump_items_revision();
-    }
-
-    /// Mark the item list's rows as changed (see [`AppState::items_revision`]).
-    pub fn bump_items_revision(&mut self) {
-        self.items_revision = self.items_revision.wrapping_add(1);
-    }
-
-    /// Changes whenever the item list's rows may have changed. Adds the load generation, which
-    /// every query result put on screen raises (including background search results), to
-    /// [`AppState::items_revision`]; both only grow, so any change to either changes the sum.
-    pub fn list_rows_revision(&self) -> u64 {
-        self.items_revision.wrapping_add(self.boot_generation)
-    }
-
-    fn build_list_options(&self, limit: i64, offset: i64) -> ListOptions {
-        self.build_list_options_for(self.library_id, &self.view, limit, offset)
-    }
-
-    pub(super) fn build_list_options_for(
-        &self,
-        library_id: i64,
-        view: &LibraryView,
-        limit: i64,
-        offset: i64,
-    ) -> ListOptions {
-        let mut opts = ListOptions {
-            library: Some(library_id),
-            limit: Some(limit),
-            offset: Some(offset),
-            fields: vec![
-                "DOI".into(),
-                "url".into(),
-                "volume".into(),
-                "issue".into(),
-                "pages".into(),
-                "dateModified".into(),
-                "citationKey".into(),
-                "language".into(),
-                "publisher".into(),
-                "abstractNote".into(),
-                "extra".into(),
-            ],
-            include: vec!["creators".into(), "tags".into()],
-            ..Default::default()
-        };
-
-        match view {
-            LibraryView::MyLibrary => {}
-            LibraryView::Unfiled => opts.unfiled = true,
-            LibraryView::Publications => opts.publications = true,
-            LibraryView::Trash => opts.trash = true,
-            LibraryView::Duplicates => {}
-            LibraryView::Collection(k) => opts.collection = Some(k.clone()),
-            // The full compiled search (collections, notes, full text, dates, options) so
-            // paging, sorting and totals come from SQL instead of a client-side filter.
-            LibraryView::SavedSearch(k) => {
-                let def = self.saved_search_defs.iter().find(|s| &s.key == k);
-                saved_search_full::apply_view_filter(&*self.db, def, &mut opts);
-            }
-        }
-
-        if let Some(ref tree) = self.active_advanced_search_tree {
-            let saved_opts = self
-                .active_advanced_search
-                .as_ref()
-                .map(|a| a.options)
-                .unwrap_or_default();
-            saved_search_full::apply_active_advanced_tree_filter(
-                &*self.db,
-                tree,
-                self.active_advanced_search_level,
-                saved_opts,
-                &mut opts,
-            );
-        } else if let Some(ref adv) = self.active_advanced_search {
-            saved_search_full::apply_active_advanced_filter(&*self.db, adv, &mut opts);
-        }
-
-        if !self.tag_filter.is_empty() {
-            opts.tags = Some(self.tag_filter.clone());
-        }
-        if !self.filter_query.trim().is_empty() && self.qmode != QuickSearchMode::Semantic {
-            let used_structured = filter_query::apply_structured_quick_query(
-                &*self.db,
-                &self.filter_query,
-                self.qmode,
-                &mut opts,
-            );
-            if !used_structured {
-                opts.q = Some(self.filter_query.trim().to_owned());
-                opts.qmode = self.qmode.db_qmode().map(str::to_owned);
-            }
-        }
-        if let Some(first) = self.sort_levels.first() {
-            opts.sort = Some(first.key.clone());
-            opts.dir = Some(first.dir.as_str().to_owned());
-        }
-        if self.sort_levels.len() > 1 {
-            let then = self.sort_levels[1..]
-                .iter()
-                .map(|l| format!("{}:{}", l.key, l.dir.as_str()))
-                .collect::<Vec<_>>()
-                .join(",");
-            opts.then = Some(then);
-        }
-        opts
-    }
-
-    pub fn load_selected_detail_sync(&mut self) {
-        if let Some(ref key) = self.primary_selected {
-            self.selected_detail = get_item_detail(&*self.db, key).ok().flatten();
-        } else {
-            self.selected_detail = None;
-        }
-    }
-
-    /// Push the active library/view/collection/item selection into `ServicesManager` so
-    /// `GET /api/ui/selection` and `/connector/getSelectedCollection` always reflect live UI state.
-    pub fn sync_services_selection(&self) {
-        let (kind, collection_key, view_key) = match &self.view {
-            LibraryView::MyLibrary => ("library", None, None),
-            LibraryView::Unfiled => ("unfiled", None, None),
-            LibraryView::Publications => ("publications", None, None),
-            LibraryView::Trash => ("trash", None, None),
-            LibraryView::Duplicates => ("duplicates", None, None),
-            LibraryView::Collection(k) => ("collection", Some(k.as_str()), Some(k.as_str())),
-            LibraryView::SavedSearch(k) => ("search", None, Some(k.as_str())),
-        };
-        let key = self.primary_selected.as_deref().or(view_key);
-        self.services
-            .set_ui_selection(kind, key, collection_key, self.library_id);
-    }
-
-    pub fn set_view(&mut self, view: LibraryView, cx: &mut Context<Self>) {
-        if let LibraryView::Collection(ref key) = view {
-            self.record_recent_collection(key);
-        }
-        self.selected_views.clear();
-        self.view = view;
-        self.active_tab = ActiveTab::Library;
-        if matches!(self.view, LibraryView::Duplicates) {
-            self.ensure_duplicates_loaded_async(cx);
-        }
-        if self.async_ui_ops_ok() {
-            self.items.clear();
-            self.groups.clear();
-            self.total_items = 0;
-            self.fulltext_hits.clear();
-            self.fulltext_total = 0;
-            self.hybrid_search_hits.clear();
-            self.bump_items_revision();
-            self.selected_keys.clear();
-            self.primary_selected = None;
-            self.focus_index = 0;
-            self.selected_detail = None;
-            self.editing_field = None;
-            self.editing_note_key = None;
-            self.invalidate_selection_cache();
-            self.sync_services_selection();
-            self.select_first_after_query = true;
-            self.reload_items_async_or_sync(cx);
-            cx.notify();
-            return;
-        }
-        self.reload_items_sync();
-        if let Some(first) = self.items.first().map(|i| i.key.clone()) {
-            self.selected_keys = vec![first.clone()];
-            self.primary_selected = Some(first);
-            self.focus_index = 0;
-        } else {
-            self.selected_keys.clear();
-            self.primary_selected = None;
-        }
-        self.invalidate_selection_cache();
-        self.load_selected_detail_sync();
-        self.sync_services_selection();
-        #[cfg(target_arch = "wasm32")]
-        self.spawn_wasm_hydration_if_needed(cx);
-        cx.notify();
-    }
-
-    /// Switch active library and view in one atomic transition, avoiding double reloads when
-    /// navigating between My Library and group libraries.
-    pub fn switch_library(&mut self, library_id: i64, view: LibraryView, cx: &mut Context<Self>) {
-        if self.library_id == library_id {
-            self.set_view(view, cx);
-            return;
-        }
-        self.library_id = library_id;
-        if let LibraryView::Collection(ref key) = view {
-            self.record_recent_collection(key);
-        }
-        self.selected_views.clear();
-        self.view = view;
-        self.active_tab = ActiveTab::Library;
-        self.tag_filter.clear();
-        self.filter_query.clear();
-        self.selected_views.clear();
-        self.active_advanced_search = None;
-        self.active_advanced_search_tree = None;
-        self.active_advanced_search_level = zn_search::searches::types::SearchResultLevel::TopLevelItems;
-        self.fulltext_hits.clear();
-        self.fulltext_total = 0;
-        self.hybrid_search_hits.clear();
-        self.expanded_items.clear();
-        self.item_children.clear();
-        self.selected_keys.clear();
-        self.primary_selected = None;
-        self.focus_index = 0;
-        self.selected_detail = None;
-        self.editing_field = None;
-        self.editing_note_key = None;
-        self.invalidate_selection_cache();
-        self.duplicates_loaded = false;
-        self.duplicates_library_id = None;
-        self.duplicates_loading = false;
-        self.tags_loaded = false;
-        self.tags_loading = false;
-        self.tags_library_id = None;
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.bg_tags_rx = None;
-            self.cancel_background_hydration();
-        }
-        self.sync_services_selection();
-        if self.async_ui_ops_ok() {
-            self.items.clear();
-            self.groups.clear();
-            self.total_items = 0;
-            self.collections.clear();
-            self.tags.clear();
-            self.auto_only_tags.clear();
-            self.bump_items_revision();
-            self.search_generation = self.search_generation.wrapping_add(1);
-            self.search_pending = true;
-            self.select_first_after_query = true;
-            self.reload_all_async(cx);
-            cx.notify();
-        } else {
-            self.reload_all_sync();
-            if let Some(first) = self.items.first().map(|i| i.key.clone()) {
-                self.selected_keys = vec![first.clone()];
-                self.primary_selected = Some(first);
-                self.focus_index = 0;
-            }
-            self.invalidate_selection_cache();
-            self.load_selected_detail_sync();
-            self.sync_services_selection();
-            #[cfg(target_arch = "wasm32")]
-            self.spawn_wasm_hydration_if_needed(cx);
-            cx.notify();
         }
     }
 
@@ -4171,27 +2387,6 @@ impl AppState {
             self.refresh_plugin_sections(cx);
         }
         cx.notify();
-    }
-
-    pub fn save_read_state_now(&self) {
-        if self.is_demo {
-            return;
-        }
-        if let Some(ref path) = self.read_state_path {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let snapshot = self.read_state_snapshot();
-                if bg_persist::should_persist_sync() {
-                    let _ = read_state::save_read_state(path, &snapshot);
-                } else {
-                    bg_persist::enqueue(path.clone(), read_state::render_read_state(&snapshot));
-                }
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = path;
-            }
-        }
     }
 
     pub fn mark_read(&mut self, key: &str, read: bool, cx: &mut Context<Self>) {
@@ -4325,7 +2520,7 @@ impl AppState {
         self.selected_keys = vec![key.to_owned()];
         self.invalidate_selection_cache();
         self.primary_selected = Some(key.to_owned());
-        self.pending_scroll_to_item = Some(key.to_owned());
+        self.services_rt.pending_scroll_to_item = Some(key.to_owned());
         self.focus_index = idx;
         self.editing_field = None;
         self.editing_note_key = None;
@@ -4344,18 +2539,6 @@ impl AppState {
         found
     }
 
-    /// Whether the item list is still being loaded in the background (startup hydration).
-    fn library_still_loading(&self) -> bool {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.bg_hydrate_rx.is_some()
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
-    }
-
     /// Reveal `key` and open `open_attachment` (`"primary"` = the best readable attachment).
     /// When the item is not loaded yet (startup hydration, or an empty list waiting for its
     /// database), the reveal is kept and replayed once the list has loaded.
@@ -4367,7 +2550,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.reveal_item(key, cx) {
-            self.pending_reveal_after_load = None;
+            self.services_rt.pending_reveal_after_load = None;
             if let Some(att) = open_attachment.as_deref() {
                 self.open_revealed_attachment(key, att, cx);
             }
@@ -4382,24 +2565,24 @@ impl AppState {
     /// Keep a reveal of `key` until the next load of the list (see `replay_pending_reveal`).
     /// A newer reveal replaces an older one.
     pub fn queue_reveal_when_loaded(&mut self, key: String, open_attachment: Option<String>) {
-        self.pending_reveal_after_load = Some((key, open_attachment));
+        self.services_rt.pending_reveal_after_load = Some((key, open_attachment));
     }
 
     pub fn has_pending_reveal_after_load(&self) -> bool {
-        self.pending_reveal_after_load.is_some()
+        self.services_rt.pending_reveal_after_load.is_some()
     }
 
     /// Retry a queued reveal. Returns the revealed key and the attachment to open.
     /// While the list is still loading without the item, the reveal stays queued. A finished
     /// load that is not empty and lacks the item drops it, so it never fires later by surprise.
     pub fn replay_pending_reveal_sync(&mut self) -> Option<(String, Option<String>)> {
-        let (key, open_attachment) = self.pending_reveal_after_load.take()?;
+        let (key, open_attachment) = self.services_rt.pending_reveal_after_load.take()?;
         let loaded = !self.library_still_loading() || self.items.iter().any(|i| i.key == key);
         if loaded && self.reveal_item_sync(&key) {
             return Some((key, open_attachment));
         }
         if !loaded || self.items.is_empty() {
-            self.pending_reveal_after_load = Some((key, open_attachment));
+            self.services_rt.pending_reveal_after_load = Some((key, open_attachment));
         }
         None
     }
@@ -4458,21 +2641,21 @@ impl AppState {
 
     /// Consume the item the list should scroll to and focus after a reveal.
     pub fn take_pending_scroll_to_item(&mut self) -> Option<String> {
-        self.pending_scroll_to_item.take()
+        self.services_rt.pending_scroll_to_item.take()
     }
 
     pub fn has_pending_scroll_to_item(&self) -> bool {
-        self.pending_scroll_to_item.is_some()
+        self.services_rt.pending_scroll_to_item.is_some()
     }
 
     /// The item the list should scroll to after a reveal, without consuming it.
     pub fn pending_scroll_to_item(&self) -> Option<&str> {
-        self.pending_scroll_to_item.as_deref()
+        self.services_rt.pending_scroll_to_item.as_deref()
     }
 
     /// Consume the request to bring the main library window to the front after a reveal.
     pub fn take_pending_reveal_activate(&mut self) -> bool {
-        std::mem::take(&mut self.pending_reveal_activate)
+        std::mem::take(&mut self.services_rt.pending_reveal_activate)
     }
 
     fn invalidate_selection_cache(&self) {
@@ -4517,21 +2700,6 @@ impl AppState {
 
     pub fn is_unread(&self, item: &ItemSummary) -> bool {
         self.show_unread_dots && self.key_is_unread(&item.key, &item.date_added)
-    }
-
-    pub fn toggle_item_children(&mut self, key: &str, cx: &mut Context<Self>) {
-        if self.expanded_items.contains(key) {
-            self.expanded_items.remove(key);
-        } else {
-            self.expanded_items.insert(key.to_owned());
-            if !self.item_children.contains_key(key) {
-                if let Ok(Some(det)) = get_item_detail(&*self.db, key) {
-                    self.item_children.insert(key.to_owned(), det.children);
-                }
-            }
-        }
-        self.bump_items_revision();
-        cx.notify();
     }
 
     pub fn set_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
@@ -5055,390 +3223,6 @@ impl AppState {
             self.services.acknowledge_db_self_write();
             self.reload_after_write(cx);
         }
-    }
-
-    pub fn create_new_collection(
-        &mut self,
-        name: &str,
-        parent_key: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        match create_collection(
-            &*self.db,
-            name,
-            parent_key,
-            Some(self.library_id),
-            CreateCollectionOptions::default(),
-        ) {
-            Ok(col) => {
-                self.services.acknowledge_db_self_write();
-                if let Some(pk) = parent_key {
-                    self.expanded_collections.insert(pk.to_owned());
-                }
-                self.reload_after_write(cx);
-                self.toast(
-                    format!("Created collection \"{}\"", col.name),
-                    None,
-                    ToastKind::Success,
-                    cx,
-                );
-            }
-            Err(e) => {
-                self.toast(
-                    "Could not create collection",
-                    Some(e.to_string()),
-                    ToastKind::Error,
-                    cx,
-                );
-            }
-        }
-    }
-
-    pub fn rename_collection(&mut self, key: &str, name: &str, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        let patch = UpdateCollectionPatch {
-            name: Some(name.to_owned()),
-            parent_key: None,
-        };
-        match update_collection(&*self.db, key, patch) {
-            Ok(_) => {
-                self.services.acknowledge_db_self_write();
-                self.reload_after_write(cx);
-            }
-            Err(e) => self.toast(
-                "Could not rename collection",
-                Some(e.to_string()),
-                ToastKind::Error,
-                cx,
-            ),
-        }
-    }
-
-    pub fn delete_collection(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        if let Err(e) = delete_collection(&*self.db, key) {
-            self.toast(
-                "Could not delete collection",
-                Some(e.to_string()),
-                ToastKind::Error,
-                cx,
-            );
-            return;
-        }
-        self.services.acknowledge_db_self_write();
-        self.collection_styles.forget(key);
-        let _ = self.collection_styles.save_atomic();
-        if self.view == LibraryView::Collection(key.to_owned()) {
-            self.view = LibraryView::MyLibrary;
-        }
-        self.reload_after_write(cx);
-        self.sync_services_selection();
-        self.toast("Deleted collection", None, ToastKind::Success, cx);
-    }
-
-    pub fn delete_collection_and_items(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        // Collect this collection and all its descendants
-        let mut target_cols = HashSet::new();
-        target_cols.insert(key.to_owned());
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for c in &self.collections {
-                if let Some(ref pk) = c.parent_key {
-                    if target_cols.contains(pk) && target_cols.insert(c.key.clone()) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        let mut item_keys = HashSet::new();
-        for ck in &target_cols {
-            let mut opts = ListOptions {
-                library: Some(self.library_id),
-                collection: Some(ck.clone()),
-                ..Default::default()
-            };
-            let Some(keys) = list_every_key(&*self.db, &mut opts) else {
-                self.toast(
-                    "Could not delete collection",
-                    Some("Its items could not be read, so nothing was changed.".to_owned()),
-                    ToastKind::Error,
-                    cx,
-                );
-                return;
-            };
-            item_keys.extend(keys);
-        }
-
-        let item_keys: Vec<String> = item_keys.into_iter().collect();
-        let changes = match self.write_items_deleted(&item_keys, true) {
-            Ok(changes) => changes,
-            Err(e) => {
-                self.toast(
-                    "Could not delete collection",
-                    Some(format!("Its items could not be moved to Trash: {e}")),
-                    ToastKind::Error,
-                    cx,
-                );
-                return;
-            }
-        };
-        self.apply_deleted_changes_in_memory(&changes, true);
-
-        if let Err(e) = delete_collection(&*self.db, key) {
-            self.reload_after_write(cx);
-            self.toast(
-                "Could not delete collection",
-                Some(format!("Its items are in Trash. {e}")),
-                ToastKind::Error,
-                cx,
-            );
-            return;
-        }
-        self.services.acknowledge_db_self_write();
-        for ck in &target_cols {
-            self.collection_styles.forget(ck);
-        }
-        let _ = self.collection_styles.save_atomic();
-        if let LibraryView::Collection(cur) = &self.view {
-            if target_cols.contains(cur) {
-                self.view = LibraryView::MyLibrary;
-            }
-        }
-        self.reload_after_write(cx);
-        self.sync_services_selection();
-        self.toast(
-            "Deleted collection and items",
-            Some(format!("Moved {} item(s) to Trash", changes.len())),
-            ToastKind::Success,
-            cx,
-        );
-    }
-
-    pub fn reparent_collection(
-        &mut self,
-        key: &str,
-        new_parent_key: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        let Some(col) = self.collections.iter().find(|c| c.key == key).cloned() else {
-            return;
-        };
-        if col.parent_key.as_deref() == new_parent_key {
-            return;
-        }
-        // Guard against self-parenting or cycles
-        if let Some(target_parent) = new_parent_key {
-            if target_parent == key || self.is_descendant_collection(key, target_parent) {
-                self.toast(
-                    "Cannot move collection into itself",
-                    None,
-                    ToastKind::Error,
-                    cx,
-                );
-                return;
-            }
-        }
-        let patch = UpdateCollectionPatch {
-            name: None,
-            parent_key: Some(new_parent_key.map(str::to_owned)),
-        };
-        match update_collection(&*self.db, key, patch) {
-            Ok(_) => {
-                self.services.acknowledge_db_self_write();
-                if let Some(pk) = new_parent_key {
-                    self.expanded_collections.insert(pk.to_owned());
-                }
-                let target_label = new_parent_key.and_then(|pk| {
-                    self.collections
-                        .iter()
-                        .find(|c| c.key == pk)
-                        .map(|c| c.name.clone())
-                });
-                self.reload_after_write(cx);
-                let msg = match target_label {
-                    Some(pname) => format!("Moved \"{}\" into \"{pname}\"", col.name),
-                    None => format!("Moved \"{}\" to top level", col.name),
-                };
-                self.toast(msg, None, ToastKind::Success, cx);
-            }
-            Err(e) => {
-                self.toast(
-                    "Could not move collection",
-                    Some(e.to_string()),
-                    ToastKind::Error,
-                    cx,
-                );
-            }
-        }
-    }
-
-    fn is_descendant_collection(&self, ancestor_key: &str, candidate_key: &str) -> bool {
-        let mut cur = Some(candidate_key);
-        for _ in 0..64 {
-            let Some(k) = cur else { return false };
-            if k == ancestor_key {
-                return true;
-            }
-            cur = self
-                .collections
-                .iter()
-                .find(|c| c.key == k)
-                .and_then(|c| c.parent_key.as_deref());
-        }
-        false
-    }
-
-    pub fn toggle_pin_collection(&mut self, key: &str, cx: &mut Context<Self>) {
-        let pinned = self.collection_styles.toggle_pin(key);
-        let _ = self.collection_styles.save_atomic();
-        let name = self
-            .collections
-            .iter()
-            .find(|c| c.key == key)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Collection".into());
-        self.toast(
-            if pinned {
-                format!("Pinned \"{name}\"")
-            } else {
-                format!("Unpinned \"{name}\"")
-            },
-            None,
-            ToastKind::Info,
-            cx,
-        );
-    }
-
-    pub fn set_collection_color(&mut self, key: &str, color: Option<&str>, cx: &mut Context<Self>) {
-        self.collection_styles.set_color(key, color);
-        let _ = self.collection_styles.save_atomic();
-        let label = color.and_then(palette_name).unwrap_or("Default");
-        self.toast(
-            format!("Collection colour: {label}"),
-            None,
-            ToastKind::Info,
-            cx,
-        );
-    }
-
-    pub fn set_collection_icon(&mut self, key: &str, icon: Option<&str>, cx: &mut Context<Self>) {
-        self.collection_styles.set_icon(key, icon);
-        let _ = self.collection_styles.save_atomic();
-        cx.notify();
-    }
-
-    pub fn set_collection_section(
-        &mut self,
-        key: &str,
-        section: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        self.collection_styles.set_section(key, section);
-        let _ = self.collection_styles.save_atomic();
-        if let Some(sec) = section {
-            if self.collection_styles.group != CollectionGroupKey::Section {
-                self.toast(
-                    format!("Moved to section \"{sec}\""),
-                    Some("Group collections \"By section\" to see it.".into()),
-                    ToastKind::Info,
-                    cx,
-                );
-                return;
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn create_collection_section(
-        &mut self,
-        name: &str,
-        assign_collection_key: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        let clean = name.trim();
-        if clean.is_empty() {
-            return;
-        }
-        self.collection_styles.add_section(clean);
-        if let Some(k) = assign_collection_key {
-            self.collection_styles.set_section(k, Some(clean));
-        }
-        self.collection_styles
-            .set_group(CollectionGroupKey::Section);
-        let _ = self.collection_styles.save_atomic();
-        self.toast(
-            format!("Created section \"{clean}\""),
-            None,
-            ToastKind::Success,
-            cx,
-        );
-    }
-
-    pub fn rename_collection_section(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        let clean = to.trim();
-        if clean.is_empty() || clean == from {
-            return;
-        }
-        if self.collection_styles.rename_section(from, clean) {
-            let _ = self.collection_styles.save_atomic();
-            self.toast(
-                format!("Renamed section to \"{clean}\""),
-                None,
-                ToastKind::Success,
-                cx,
-            );
-        } else {
-            self.toast(
-                format!("A section named \"{clean}\" already exists"),
-                None,
-                ToastKind::Error,
-                cx,
-            );
-        }
-    }
-
-    pub fn delete_collection_section(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.collection_styles.delete_section(name);
-        let _ = self.collection_styles.save_atomic();
-        self.toast(
-            format!("Deleted section \"{name}\""),
-            Some("Collections moved back to the default group.".into()),
-            ToastKind::Info,
-            cx,
-        );
-    }
-
-    pub fn set_collection_sort(&mut self, sort: CollectionSortKey, cx: &mut Context<Self>) {
-        self.collection_styles.set_sort(sort);
-        let _ = self.collection_styles.save_atomic();
-        cx.notify();
-    }
-
-    pub fn set_collection_group(&mut self, group: CollectionGroupKey, cx: &mut Context<Self>) {
-        self.collection_styles.set_group(group);
-        let _ = self.collection_styles.save_atomic();
-        cx.notify();
-    }
-
-    pub fn toggle_collection_group_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.collection_styles.toggle_collapsed(id);
-        let _ = self.collection_styles.save_atomic();
-        cx.notify();
     }
 
     // ---- Saved Search CRUD & live preview ----
@@ -6035,11 +3819,11 @@ impl AppState {
         let duplicates_active = matches!(self.view, LibraryView::Duplicates)
             || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
         if any_top_level && !duplicates_active {
-            self.duplicates_loaded = false;
+            self.list_load.duplicates_loaded = false;
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        let hydrating = self.bg_hydrate_rx.is_some();
+        let hydrating = self.list_load.is_hydrating();
         #[cfg(target_arch = "wasm32")]
         let hydrating = false;
 
@@ -6197,54 +3981,6 @@ impl AppState {
             }
             Err(e) => self.toast("Could not save tag colour", Some(e), ToastKind::Error, cx),
         }
-    }
-
-    /// Record a collection key as recently used (MRU at index 0, deduplicated, capped at 5).
-    pub fn record_recent_collection(&mut self, key: &str) {
-        let key = key.trim();
-        if key.is_empty() {
-            return;
-        }
-        self.recent_collection_keys.retain(|k| k != key);
-        self.recent_collection_keys.insert(0, key.to_owned());
-        self.recent_collection_keys
-            .truncate(MAX_RECENT_COLLECTIONS);
-    }
-
-    /// Return up to 5 recently used collections that exist in the active library as
-    /// `(key, "Parent / Child / Name")` full-path entries in most-recent-first order.
-    pub fn recent_collections_with_paths(&self) -> Vec<(String, String)> {
-        let by_key: HashMap<&str, &Collection> = self
-            .collections
-            .iter()
-            .map(|c| (c.key.as_str(), c))
-            .collect();
-        let mut out = Vec::with_capacity(MAX_RECENT_COLLECTIONS);
-        for key in &self.recent_collection_keys {
-            if out.len() >= MAX_RECENT_COLLECTIONS {
-                break;
-            }
-            let Some(col) = by_key.get(key.as_str()) else {
-                continue;
-            };
-            let mut parts = vec![col.name.as_str()];
-            let mut cursor = col.parent_key.as_deref();
-            let mut visited = HashSet::new();
-            visited.insert(col.key.as_str());
-            while let Some(parent_key) = cursor {
-                if !visited.insert(parent_key) {
-                    break;
-                }
-                let Some(parent) = by_key.get(parent_key) else {
-                    break;
-                };
-                parts.push(parent.name.as_str());
-                cursor = parent.parent_key.as_deref();
-            }
-            parts.reverse();
-            out.push((col.key.clone(), parts.join(" / ")));
-        }
-        out
     }
 
     /// Record a storage-quota error message (e.g. HTTP 413 during file sync) for banner display.
@@ -6480,1146 +4216,6 @@ impl AppState {
         None
     }
 
-    pub fn open_attachment_tab(
-        &mut self,
-        att_key: &str,
-        title: &str,
-        item_key: &str,
-        cx: &mut Context<Self>,
-    ) {
-        // Ensure reading-view serif families are loaded lazily on first reader tab open.
-        zn_ui_theme::ensure_font_family_loaded(cx, "Literata");
-        zn_ui_theme::ensure_font_family_loaded(cx, "Source Serif 4");
-        if self.reader_tabs.iter().any(|t| t.id == att_key) {
-            self.route_activated_tab_in_split(&ActiveTab::Reader(att_key.to_owned()));
-            cx.notify();
-            return;
-        }
-        let att =
-            get_attachment_with_base(&*self.db, att_key, self.attachments_base_dir.as_deref())
-                .ok()
-                .flatten();
-        let mut file_path = att
-            .as_ref()
-            .and_then(|a| a.path.clone())
-            .filter(|p| !p.trim().is_empty());
-        let storage_prefix_name = file_path
-            .as_deref()
-            .and_then(|p| p.strip_prefix("storage:"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        // Saved web pages (and files brought in from other managers) often have no path in the
-        // database: their file lives in this library's own `storage/<key>/` folder (or Zotero's
-        // `storage/<key>/` folder when synced from Zotero).
-        let file_missing = file_path
-            .as_deref()
-            .map_or(true, |p| !Path::new(p).exists());
-        // The recorded file name tells the type apart when the row has neither a path nor a
-        // content type.
-        let mut filename_hint: Option<String> = storage_prefix_name.clone();
-        if file_missing {
-            let filename = get_item_detail(&*self.db, att_key)
-                .ok()
-                .flatten()
-                .and_then(|d| {
-                    d.data
-                        .get("filename")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
-                .or(storage_prefix_name);
-            if let Some(found) =
-                locate_stored_attachment_file(&self.db_path, att_key, filename.as_deref())
-            {
-                file_path = Some(found);
-            }
-            filename_hint = filename;
-        }
-        let stored_type = att
-            .as_ref()
-            .and_then(|a| a.content_type.clone())
-            .unwrap_or_default();
-        let type_hint_path: Option<String> = file_path.clone().or(filename_hint);
-        let kind =
-            crate::attachment_kind::classify_attachment(&stored_type, type_hint_path.as_deref());
-
-        // Only PDFs, e-books, saved pages and images open inside Zinc; everything else goes to
-        // the computer's default app.
-        #[cfg(not(target_arch = "wasm32"))]
-        let file_exists = file_path.as_deref().is_some_and(|p| Path::new(p).exists());
-        #[cfg(target_arch = "wasm32")]
-        {
-            if kind == crate::attachment_kind::AttachmentKind::Pdf
-                && !file_path.as_deref().is_some_and(|p| p.starts_with("mem://"))
-            {
-                file_path = Some(att_key.to_owned());
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        let file_exists = true;
-        if kind != crate::attachment_kind::AttachmentKind::Web && !file_exists {
-            if self.is_demo && kind == crate::attachment_kind::AttachmentKind::Pdf {
-                // Placeholder article for demo items that have no file of their own.
-                file_path = find_sample_pdf();
-            } else {
-                let expected = file_path
-                    .clone()
-                    .filter(|p| !p.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        Path::new(&self.db_path)
-                            .parent()
-                            .map(|d| d.join("storage").join(att_key))
-                            .unwrap_or_else(|| PathBuf::from("storage").join(att_key))
-                            .to_string_lossy()
-                            .into_owned()
-                    });
-                self.toast(
-                    "File not found",
-                    Some(format!(
-                        "Zinc could not find this file. It should be at: {expected}"
-                    )),
-                    ToastKind::Error,
-                    cx,
-                );
-                return;
-            }
-        }
-        // When a web snapshot has no local file on disk (e.g. unsynced or stale `storage:` path),
-        // clear the dead path so the web tab falls back to its recorded URL instead of asking the
-        // local reader endpoint to serve a missing file.
-        if kind == crate::attachment_kind::AttachmentKind::Web && !file_exists {
-            file_path = None;
-        }
-        if kind == crate::attachment_kind::AttachmentKind::External {
-            if let Some(path) = file_path.as_deref() {
-                self.confirm_or_open_external_attachment(Path::new(path), Some(att_key), cx);
-            }
-            return;
-        }
-        let content_type = if kind == crate::attachment_kind::AttachmentKind::Image {
-            crate::attachment_kind::image_mime_for(&stored_type, type_hint_path.as_deref())
-                .unwrap_or("image/png")
-                .to_owned()
-        } else {
-            Some(stored_type.clone())
-                .filter(|c| !c.trim().is_empty())
-                .or_else(|| {
-                    type_hint_path
-                        .as_deref()
-                        .and_then(|p| Path::new(p).extension())
-                        .and_then(|e| e.to_str())
-                        .and_then(|e| match e.to_ascii_lowercase().as_str() {
-                            "html" | "htm" => Some("text/html".to_owned()),
-                            "xhtml" | "xht" => Some("application/xhtml+xml".to_owned()),
-                            "mhtml" | "mht" => Some("multipart/related".to_owned()),
-                            "epub" => Some("application/epub+zip".to_owned()),
-                            _ => None,
-                        })
-                })
-                .unwrap_or_else(|| "application/pdf".into())
-        };
-        self.reader_tabs.push(ReaderTabInfo {
-            id: att_key.to_owned(),
-            item_key: item_key.to_owned(),
-            title: title.to_owned(),
-            file_path,
-            content_type,
-        });
-        let tab_ref = ActiveTab::Reader(att_key.to_owned());
-        self.sync_tab_strip_order();
-        if !self.tab_strip_order.contains(&tab_ref) {
-            self.tab_strip_order.push(tab_ref.clone());
-        }
-        self.route_activated_tab_in_split(&tab_ref);
-        cx.notify();
-    }
-
-    pub fn close_reader_tab(&mut self, att_key: &str, cx: &mut Context<Self>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.institutional_pdf.remove_tab(att_key);
-        let closed = ActiveTab::Reader(att_key.to_owned());
-        let was_active = self.active_tab == closed;
-        let closed_info = self.reader_tabs.iter().find(|t| t.id == att_key).cloned();
-        if let Some(info) = closed_info {
-            let parent_key = info.item_key.clone();
-            self.push_closed_tab(ClosedTabEntry {
-                tab: closed.clone(),
-                title: info.title.clone(),
-                reader_info: Some(info),
-                note_info: None,
-                library_info: None,
-            });
-            self.reader_tabs.retain(|t| t.id != att_key);
-            if !self.reader_tabs.iter().any(|t| t.item_key == parent_key) {
-                self.reader_tab_page_labels.remove(&parent_key);
-            }
-        } else {
-            self.reader_tabs.retain(|t| t.id != att_key);
-        }
-        self.pinned_tabs.remove(&closed);
-        self.tab_strip_order
-            .retain(|t| !matches!(t, ActiveTab::Reader(id) if id == att_key));
-        if !self.reconcile_tab_split_after_close(&closed) && was_active {
-            self.active_tab = ActiveTab::Library;
-        }
-        cx.notify();
-    }
-
-    /// Reconciles `tab_strip_order` with live tabs (`ActiveTab::Library` is always live, along
-    /// with `reader_tabs`, `note_tabs`, `new_tabs`, and `settings_open`) in user-reordered order.
-    pub fn all_tabs_in_order(&self) -> Vec<ActiveTab> {
-        let mut live: Vec<ActiveTab> = Vec::new();
-        for tab in &self.tab_strip_order {
-            let exists = match tab {
-                ActiveTab::Library => true,
-                ActiveTab::Reader(id) => self.reader_tabs.iter().any(|t| t.id == *id),
-                ActiveTab::Note(id) => self.note_tabs.iter().any(|t| t.id == *id),
-                ActiveTab::NewTab(id) => self.new_tabs.iter().any(|t| t == id),
-                ActiveTab::Settings => self.settings_open,
-            };
-            if exists && !live.contains(tab) {
-                live.push(tab.clone());
-            }
-        }
-        if !live.contains(&ActiveTab::Library) {
-            live.insert(0, ActiveTab::Library);
-        }
-        for t in &self.reader_tabs {
-            let tab = ActiveTab::Reader(t.id.clone());
-            if !live.contains(&tab) {
-                live.push(tab);
-            }
-        }
-        for t in &self.note_tabs {
-            let tab = ActiveTab::Note(t.id.clone());
-            if !live.contains(&tab) {
-                live.push(tab);
-            }
-        }
-        for id in &self.new_tabs {
-            let tab = ActiveTab::NewTab(id.clone());
-            if !live.contains(&tab) {
-                live.push(tab);
-            }
-        }
-        if self.settings_open && !live.contains(&ActiveTab::Settings) {
-            live.push(ActiveTab::Settings);
-        }
-        if !self.pinned_tabs.is_empty() {
-            live.sort_by_key(|tab| !self.pinned_tabs.contains(tab));
-        }
-        live
-    }
-
-    /// Reconciles live closable tabs (`reader_tabs`, `note_tabs`, `new_tabs`, and `settings_open`)
-    /// in user-reordered order, excluding `ActiveTab::Library`.
-    pub fn closable_tabs_in_order(&self) -> Vec<ActiveTab> {
-        self.all_tabs_in_order()
-            .into_iter()
-            .filter(|t| *t != ActiveTab::Library)
-            .collect()
-    }
-
-    fn sync_tab_strip_order(&mut self) {
-        self.tab_strip_order = self.all_tabs_in_order();
-    }
-
-    /// Reorder any open tab (including `ActiveTab::Library`) before or after `target` in the top tab strip.
-    pub fn reorder_tab(
-        &mut self,
-        dragged: &ActiveTab,
-        target: &ActiveTab,
-        place_after: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if dragged == target {
-            return;
-        }
-        self.sync_tab_strip_order();
-        let Some(from_idx) = self.tab_strip_order.iter().position(|t| t == dragged) else {
-            return;
-        };
-        if !self.tab_strip_order.iter().any(|t| t == target) {
-            return;
-        }
-        let item = self.tab_strip_order.remove(from_idx);
-        let Some(target_idx) = self.tab_strip_order.iter().position(|t| t == target) else {
-            self.tab_strip_order.push(item);
-            return;
-        };
-        let insert_idx = if place_after {
-            target_idx + 1
-        } else {
-            target_idx
-        };
-        self.tab_strip_order.insert(insert_idx, item);
-
-        // Keep `reader_tabs` and `note_tabs` in matching relative order for any consumers iterating them.
-        let mut new_readers = Vec::with_capacity(self.reader_tabs.len());
-        for tab in &self.tab_strip_order {
-            if let ActiveTab::Reader(id) = tab {
-                if let Some(pos) = self.reader_tabs.iter().position(|r| r.id == *id) {
-                    new_readers.push(self.reader_tabs.remove(pos));
-                }
-            }
-        }
-        new_readers.append(&mut self.reader_tabs);
-        self.reader_tabs = new_readers;
-
-        let mut new_notes = Vec::with_capacity(self.note_tabs.len());
-        for tab in &self.tab_strip_order {
-            if let ActiveTab::Note(id) = tab {
-                if let Some(pos) = self.note_tabs.iter().position(|n| n.id == *id) {
-                    new_notes.push(self.note_tabs.remove(pos));
-                }
-            }
-        }
-        new_notes.append(&mut self.note_tabs);
-        self.note_tabs = new_notes;
-
-        cx.notify();
-    }
-
-    /// True if `tab` is currently visible (either the active tab or one of the two split panes).
-    pub fn is_tab_visible(&self, tab: &ActiveTab) -> bool {
-        self.active_tab == *tab
-            || self
-                .tab_split
-                .as_ref()
-                .is_some_and(|s| s.primary == *tab || s.secondary == *tab)
-    }
-
-    /// Activate `tab`, updating split pane focus or replacing the focused pane when split is active.
-    pub fn select_tab(&mut self, tab: ActiveTab, cx: &mut Context<Self>) {
-        self.route_activated_tab_in_split(&tab);
-        cx.notify();
-    }
-
-    /// Move focus to `pane` within the active 2-pane split tab view.
-    pub fn focus_split_pane(&mut self, pane: SplitTabPane, cx: &mut Context<Self>) {
-        if let Some(ref mut split) = self.tab_split {
-            split.focused = pane;
-            self.active_tab = match pane {
-                SplitTabPane::Primary => split.primary.clone(),
-                SplitTabPane::Secondary => split.secondary.clone(),
-            };
-            cx.notify();
-        }
-    }
-
-    /// Enter, update, or toggle a 2-pane split tab view (strictly two distinct open tabs max).
-    pub fn toggle_or_set_split(
-        &mut self,
-        orientation: SplitTabOrientation,
-        companion: Option<ActiveTab>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(comp) = companion {
-            let primary = self.active_tab.clone();
-            if comp == primary {
-                self.toggle_or_set_split(orientation, None, cx);
-                return;
-            }
-            let ratio = self.tab_split.as_ref().map(|s| s.ratio).unwrap_or(0.5);
-            self.tab_split = Some(TabSplitState {
-                orientation,
-                primary,
-                secondary: comp.clone(),
-                focused: SplitTabPane::Secondary,
-                ratio,
-            });
-            self.active_tab = comp;
-            cx.notify();
-            return;
-        }
-        if let Some(current_orientation) = self.tab_split.as_ref().map(|s| s.orientation) {
-            if current_orientation == orientation {
-                self.close_tab_split(cx);
-            } else if let Some(ref mut split) = self.tab_split {
-                split.orientation = orientation;
-                cx.notify();
-            }
-            return;
-        }
-        let primary = self.active_tab.clone();
-        let secondary = match self
-            .all_tabs_in_order()
-            .into_iter()
-            .rev()
-            .find(|t| *t != primary)
-        {
-            Some(t) => t,
-            None => {
-                let id = format!("newtab-{}", self.next_new_tab_seq);
-                self.next_new_tab_seq = self.next_new_tab_seq.saturating_add(1);
-                self.sync_tab_strip_order();
-                self.new_tabs.push(id.clone());
-                let nt = ActiveTab::NewTab(id);
-                self.tab_strip_order.push(nt.clone());
-                nt
-            }
-        };
-        self.tab_split = Some(TabSplitState {
-            orientation,
-            primary,
-            secondary: secondary.clone(),
-            focused: SplitTabPane::Secondary,
-            ratio: 0.5,
-        });
-        self.active_tab = secondary;
-        cx.notify();
-    }
-
-    /// Update the primary pane size fraction in the active split view (clamped to `0.20..=0.80`).
-    pub fn set_split_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
-        if !ratio.is_finite() {
-            return;
-        }
-        let clamped = ratio.clamp(0.20, 0.80);
-        if let Some(ref mut split) = self.tab_split {
-            if (split.ratio - clamped).abs() > 0.001 {
-                split.ratio = clamped;
-                cx.notify();
-            }
-        }
-    }
-
-    /// Swap the primary and secondary panes while keeping the same tab focused.
-    pub fn swap_split_panes(&mut self, cx: &mut Context<Self>) {
-        if let Some(ref mut split) = self.tab_split {
-            std::mem::swap(&mut split.primary, &mut split.secondary);
-            split.focused = match split.focused {
-                SplitTabPane::Primary => SplitTabPane::Secondary,
-                SplitTabPane::Secondary => SplitTabPane::Primary,
-            };
-            cx.notify();
-        }
-    }
-
-    /// Exit split tab view, keeping the focused pane's tab active.
-    pub fn close_tab_split(&mut self, cx: &mut Context<Self>) {
-        if let Some(split) = self.tab_split.take() {
-            self.active_tab = match split.focused {
-                SplitTabPane::Primary => split.primary,
-                SplitTabPane::Secondary => split.secondary,
-            };
-            cx.notify();
-        }
-    }
-
-    /// Exit split tab view by dismissing `pane`, keeping the surviving pane active.
-    pub fn close_split_pane(&mut self, pane: SplitTabPane, cx: &mut Context<Self>) {
-        if let Some(split) = self.tab_split.take() {
-            self.active_tab = match pane {
-                SplitTabPane::Primary => split.secondary,
-                SplitTabPane::Secondary => split.primary,
-            };
-            cx.notify();
-        }
-    }
-
-    fn reconcile_tab_split_after_close(&mut self, closed: &ActiveTab) -> bool {
-        let Some(split) = self.tab_split.take() else {
-            return false;
-        };
-        if split.primary == *closed {
-            self.active_tab = split.secondary;
-            true
-        } else if split.secondary == *closed {
-            self.active_tab = split.primary;
-            true
-        } else {
-            self.tab_split = Some(split);
-            false
-        }
-    }
-
-    fn replace_tab_in_split(&mut self, old: &ActiveTab, new: &ActiveTab) {
-        let Some(mut split) = self.tab_split.take() else {
-            return;
-        };
-        if split.primary == *old {
-            if split.secondary == *new {
-                self.active_tab = new.clone();
-                return;
-            }
-            split.primary = new.clone();
-            if split.focused == SplitTabPane::Primary {
-                self.active_tab = new.clone();
-            }
-        } else if split.secondary == *old {
-            if split.primary == *new {
-                self.active_tab = new.clone();
-                return;
-            }
-            split.secondary = new.clone();
-            if split.focused == SplitTabPane::Secondary {
-                self.active_tab = new.clone();
-            }
-        }
-        self.tab_split = Some(split);
-    }
-
-    fn route_activated_tab_in_split(&mut self, tab: &ActiveTab) {
-        if let Some(ref mut split) = self.tab_split {
-            if split.primary == *tab {
-                split.focused = SplitTabPane::Primary;
-            } else if split.secondary == *tab {
-                split.focused = SplitTabPane::Secondary;
-            } else {
-                match split.focused {
-                    SplitTabPane::Primary => split.primary = tab.clone(),
-                    SplitTabPane::Secondary => split.secondary = tab.clone(),
-                }
-            }
-        }
-        self.active_tab = tab.clone();
-    }
-
-    /// Open a fresh New Tab start page (PDF Reader / Full-Screen Note Editor launcher).
-    pub fn open_new_tab(&mut self, cx: &mut Context<Self>) -> String {
-        let id = format!("newtab-{}", self.next_new_tab_seq);
-        self.next_new_tab_seq = self.next_new_tab_seq.saturating_add(1);
-        self.sync_tab_strip_order();
-        self.new_tabs.push(id.clone());
-        let tab = ActiveTab::NewTab(id.clone());
-        self.tab_strip_order.push(tab.clone());
-        self.route_activated_tab_in_split(&tab);
-        cx.notify();
-        id
-    }
-
-    pub fn close_new_tab(&mut self, id: &str, cx: &mut Context<Self>) {
-        let closed = ActiveTab::NewTab(id.to_owned());
-        let was_active = self.active_tab == closed;
-        if self.new_tabs.iter().any(|t| t == id) {
-            self.push_closed_tab(ClosedTabEntry {
-                tab: closed.clone(),
-                title: "New Tab".to_owned(),
-                reader_info: None,
-                note_info: None,
-                library_info: None,
-            });
-        }
-        self.pinned_tabs.remove(&closed);
-        self.new_tabs.retain(|t| t != id);
-        self.tab_strip_order
-            .retain(|t| !matches!(t, ActiveTab::NewTab(tid) if tid == id));
-        if !self.reconcile_tab_split_after_close(&closed) && was_active {
-            self.active_tab = ActiveTab::Library;
-        }
-        cx.notify();
-    }
-
-    /// Open an existing note in a full-screen Note Editor/Reader tab, optionally replacing a
-    /// New Tab slot in place.
-    pub fn open_note_tab(
-        &mut self,
-        note_key: &str,
-        title: &str,
-        parent_key: Option<String>,
-        replace_new_tab: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
-        self.sync_tab_strip_order();
-        let tab = ActiveTab::Note(note_key.to_owned());
-        let clean_title = if title.trim().is_empty() {
-            "Untitled Note".to_owned()
-        } else {
-            title.trim().to_owned()
-        };
-        if let Some(existing) = self.note_tabs.iter_mut().find(|n| n.id == note_key) {
-            existing.title = clean_title;
-            if parent_key.is_some() {
-                existing.parent_key = parent_key;
-            }
-            if let Some(nt_id) = replace_new_tab {
-                let old_nt = ActiveTab::NewTab(nt_id.to_owned());
-                self.new_tabs.retain(|t| t != nt_id);
-                self.tab_strip_order.retain(|t| *t != old_nt);
-                self.replace_tab_in_split(&old_nt, &tab);
-            }
-            self.route_activated_tab_in_split(&tab);
-            cx.notify();
-            return;
-        }
-        self.note_tabs.push(NoteTabInfo {
-            id: note_key.to_owned(),
-            parent_key,
-            title: clean_title,
-        });
-        if let Some(nt_id) = replace_new_tab {
-            let old_nt = ActiveTab::NewTab(nt_id.to_owned());
-            self.new_tabs.retain(|t| t != nt_id);
-            if let Some(slot) = self.tab_strip_order.iter_mut().find(|t| **t == old_nt) {
-                *slot = tab.clone();
-            } else {
-                self.tab_strip_order.push(tab.clone());
-            }
-            self.replace_tab_in_split(&old_nt, &tab);
-        } else {
-            self.tab_strip_order.push(tab.clone());
-        }
-        self.route_activated_tab_in_split(&tab);
-        cx.notify();
-    }
-
-    pub fn update_note_tab_title(&mut self, note_key: &str, title: &str, cx: &mut Context<Self>) {
-        let clean = if title.trim().is_empty() {
-            "Untitled Note".to_owned()
-        } else {
-            title.trim().to_owned()
-        };
-        if let Some(t) = self.note_tabs.iter_mut().find(|n| n.id == note_key) {
-            if t.title != clean {
-                t.title = clean;
-                cx.notify();
-            }
-        }
-    }
-
-    pub fn close_note_tab(&mut self, note_key: &str, cx: &mut Context<Self>) {
-        let closed = ActiveTab::Note(note_key.to_owned());
-        let was_active = self.active_tab == closed;
-        if let Some(info) = self.note_tabs.iter().find(|t| t.id == note_key).cloned() {
-            self.push_closed_tab(ClosedTabEntry {
-                tab: closed.clone(),
-                title: info.title.clone(),
-                reader_info: None,
-                note_info: Some(info),
-                library_info: None,
-            });
-        }
-        self.pinned_tabs.remove(&closed);
-        self.note_tabs.retain(|t| t.id != note_key);
-        self.tab_strip_order
-            .retain(|t| !matches!(t, ActiveTab::Note(id) if id == note_key));
-        if !self.reconcile_tab_split_after_close(&closed) && was_active {
-            self.active_tab = ActiveTab::Library;
-        }
-        cx.notify();
-    }
-
-    /// Create a fresh standalone note in the active library and open it in a full-screen Note tab.
-    pub fn create_and_open_note_tab(
-        &mut self,
-        initial_title: Option<&str>,
-        replace_new_tab: Option<&str>,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        if !self.guard_writable(cx) {
-            return None;
-        }
-        let heading = initial_title.map(str::trim).filter(|s| !s.is_empty());
-        let html = if let Some(h) = heading {
-            let escaped = h
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            format!("<div data-schema-version=\"9\"><h1>{escaped}</h1><p></p></div>")
-        } else {
-            "<div data-schema-version=\"9\"><p></p></div>".to_owned()
-        };
-        let mut map = Map::new();
-        map.insert("itemType".into(), json!("note"));
-        map.insert("note".into(), Value::String(html));
-        let Ok(det) = create_item(
-            &*self.db,
-            &map,
-            Some(self.library_id),
-            CreateItemOptions::default(),
-        ) else {
-            self.upsert_toast(None, "Could not create note.", None, ToastKind::Error, cx);
-            return None;
-        };
-        let key = det
-            .data
-            .get("key")
-            .and_then(Value::as_str)
-            .map(str::to_owned)?;
-        self.reindex_item(&key);
-        self.services.acknowledge_db_self_write();
-        self.reload_items_sync();
-        let tab_title = heading.unwrap_or("Untitled Note");
-        self.open_note_tab(&key, tab_title, None, replace_new_tab, cx);
-        Some(key)
-    }
-
-    /// Open a PDF / document attachment in a Reader tab, replacing a New Tab slot in place.
-    pub fn open_attachment_replacing_new_tab(
-        &mut self,
-        att_key: &str,
-        title: &str,
-        item_key: &str,
-        replace_new_tab: &str,
-        cx: &mut Context<Self>,
-    ) {
-        self.sync_tab_strip_order();
-        let old_nt = ActiveTab::NewTab(replace_new_tab.to_owned());
-        let new_tab = ActiveTab::Reader(att_key.to_owned());
-        let already_open = self.reader_tabs.iter().any(|t| t.id == att_key);
-        let new_tab_pos = self.tab_strip_order.iter().position(|t| *t == old_nt);
-        let prev_split = self.tab_split.clone();
-        self.open_attachment_tab(att_key, title, item_key, cx);
-        // Only remove/replace the NewTab if the attachment actually opened as a reader tab
-        // (external attachments open in the OS app and leave `reader_tabs` unchanged).
-        if self.reader_tabs.iter().any(|t| t.id == att_key) {
-            self.new_tabs.retain(|t| t != replace_new_tab);
-            if already_open {
-                self.tab_strip_order.retain(|t| *t != old_nt);
-            } else if let Some(pos) = new_tab_pos {
-                self.tab_strip_order.retain(|t| *t != new_tab);
-                if let Some(slot) = self.tab_strip_order.get_mut(pos) {
-                    *slot = new_tab.clone();
-                } else {
-                    self.tab_strip_order.push(new_tab.clone());
-                }
-            }
-            self.tab_split = prev_split;
-            self.replace_tab_in_split(&old_nt, &new_tab);
-            self.route_activated_tab_in_split(&new_tab);
-            cx.notify();
-        }
-    }
-
-    /// Query recent readable PDFs/documents and notes in the current library for the New Tab page.
-    pub fn list_recent_pdfs_and_notes(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> (Vec<NewTabPdfEntry>, Vec<NewTabNoteEntry>) {
-        let q = query.trim().to_ascii_lowercase();
-        let cap = limit.max(1);
-        let mut pdfs = Vec::new();
-        let mut notes = Vec::new();
-
-        // 1. Readable attachments (PDF, EPUB, HTML snapshots, images) joined with parent title/meta.
-        let pdf_sql = "SELECT a.item_key AS att_key,
-                              COALESCE(ai.parent_key, a.item_key) AS item_key,
-                              COALESCE(NULLIF(pi.title, ''), NULLIF(ai.title, ''), a.item_key) AS title,
-                              COALESCE(pi.creators_summary, '') AS creators,
-                              pi.year AS year,
-                              COALESCE(a.content_type, '') AS content_type,
-                              a.path AS path
-                       FROM attachments a
-                       JOIN items ai ON ai.key = a.item_key
-                       LEFT JOIN items pi ON pi.key = ai.parent_key
-                       WHERE ai.deleted = 0
-                         AND ai.library_id = ?
-                         AND (pi.key IS NULL OR pi.deleted = 0)
-                         AND (
-                             lower(COALESCE(a.content_type, '')) LIKE '%pdf%'
-                             OR lower(COALESCE(a.content_type, '')) LIKE '%epub%'
-                             OR lower(COALESCE(a.content_type, '')) LIKE '%html%'
-                             OR lower(COALESCE(a.path, '')) LIKE '%.pdf'
-                             OR lower(COALESCE(a.path, '')) LIKE '%.epub'
-                         )
-                       ORDER BY COALESCE(pi.date_modified, ai.date_modified) DESC
-                       LIMIT 200";
-        if let Ok(rows) = self
-            .db
-            .query_rows(pdf_sql, &[zn_base::traits::SqlValue::Integer(self.library_id)])
-        {
-            for row in rows {
-                let att_key = row.get_str("att_key").unwrap_or("").to_owned();
-                if att_key.is_empty() {
-                    continue;
-                }
-                let item_key = row.get_str("item_key").unwrap_or(&att_key).to_owned();
-                let title = row.get_str("title").unwrap_or(&att_key).to_owned();
-                let creators = row.get_str("creators").unwrap_or("");
-                let year = row.get_i64("year");
-                let subtitle = match (creators.is_empty(), year) {
-                    (false, Some(y)) => format!("{creators} · {y}"),
-                    (false, None) => creators.to_owned(),
-                    (true, Some(y)) => y.to_string(),
-                    (true, None) => String::new(),
-                };
-                if !q.is_empty()
-                    && !title.to_ascii_lowercase().contains(&q)
-                    && !subtitle.to_ascii_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                let content_type = row
-                    .get_str("content_type")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("application/pdf")
-                    .to_owned();
-                let file_path = row
-                    .get_str("path")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                pdfs.push(NewTabPdfEntry {
-                    att_key,
-                    item_key,
-                    title,
-                    subtitle,
-                    content_type,
-                    file_path,
-                });
-                if pdfs.len() >= cap {
-                    break;
-                }
-            }
-        }
-
-        // 2. Standalone and child notes ordered by date_modified DESC.
-        let note_sql = "SELECT n.key AS note_key,
-                               n.parent_key AS parent_key,
-                               COALESCE(n.title, '') AS title,
-                               COALESCE(json_extract(n.data, '$.note'), '') AS note_html,
-                               COALESCE(pi.title, '') AS parent_title,
-                               COALESCE(n.date_modified, n.date_added, '') AS date_modified
-                        FROM items n
-                        LEFT JOIN items pi ON pi.key = n.parent_key
-                        WHERE n.item_type = 'note'
-                          AND n.deleted = 0
-                          AND n.library_id = ?
-                          AND (pi.key IS NULL OR pi.deleted = 0)
-                        ORDER BY n.date_modified DESC
-                        LIMIT 200";
-        if let Ok(rows) = self
-            .db
-            .query_rows(note_sql, &[zn_base::traits::SqlValue::Integer(self.library_id)])
-        {
-            for row in rows {
-                let note_key = row.get_str("note_key").unwrap_or("").to_owned();
-                if note_key.is_empty() {
-                    continue;
-                }
-                let parent_key = row
-                    .get_str("parent_key")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let parent_title = row
-                    .get_str("parent_title")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let raw_html = row.get_str("note_html").unwrap_or("");
-                let plain = strip_note_html_preview(raw_html);
-                let mut lines = plain.lines().map(str::trim).filter(|l| !l.is_empty());
-                let first_line = lines.next().unwrap_or("");
-                let stored_title = row.get_str("title").unwrap_or("").trim();
-                let title = if !stored_title.is_empty() {
-                    stored_title.to_owned()
-                } else if !first_line.is_empty() {
-                    first_line.chars().take(80).collect()
-                } else {
-                    "Untitled Note".to_owned()
-                };
-                let snippet: String = lines
-                    .take(2)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(140)
-                    .collect();
-                if !q.is_empty()
-                    && !title.to_ascii_lowercase().contains(&q)
-                    && !plain.to_ascii_lowercase().contains(&q)
-                    && !parent_title
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .contains(&q)
-                {
-                    continue;
-                }
-                let date_modified = row.get_str("date_modified").unwrap_or("").to_owned();
-                notes.push(NewTabNoteEntry {
-                    note_key,
-                    parent_key,
-                    title,
-                    snippet,
-                    parent_title,
-                    date_modified,
-                });
-                if notes.len() >= cap {
-                    break;
-                }
-            }
-        }
-
-        (pdfs, notes)
-    }
-
-    pub fn open_settings(&mut self, section: Option<&str>, cx: &mut Context<Self>) {
-        // Ensure all bundled UI font choices are available when Appearance settings open.
-        zn_ui_theme::register_bundled_fonts(cx);
-        self.settings_open = true;
-        if let Some(s) = section {
-            self.settings_section = s.to_owned();
-        }
-        self.service_status.translator_count = self.translators.count();
-        if is_cite_section(&self.settings_section) {
-            self.ensure_cite_preview(cx);
-        }
-        self.sync_tab_strip_order();
-        if !self.tab_strip_order.contains(&ActiveTab::Settings) {
-            self.tab_strip_order.push(ActiveTab::Settings);
-        }
-        self.route_activated_tab_in_split(&ActiveTab::Settings);
-        cx.notify();
-    }
-
-    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
-        let was_active = self.active_tab == ActiveTab::Settings;
-        if self.settings_open {
-            self.push_closed_tab(ClosedTabEntry {
-                tab: ActiveTab::Settings,
-                title: "Settings".to_owned(),
-                reader_info: None,
-                note_info: None,
-                library_info: None,
-            });
-        }
-        self.pinned_tabs.remove(&ActiveTab::Settings);
-        self.settings_open = false;
-        self.tab_strip_order.retain(|t| *t != ActiveTab::Settings);
-        if !self.reconcile_tab_split_after_close(&ActiveTab::Settings) && was_active {
-            self.active_tab = ActiveTab::Library;
-        }
-        cx.notify();
-    }
-
-    // ------------------------------------------------------------------ tab pinning, closed history, switcher, new window, extra library tabs
-
-    fn push_closed_tab(&mut self, entry: ClosedTabEntry) {
-        const MAX_CLOSED_TAB_HISTORY: usize = 25;
-        if self.closed_tab_history.len() >= MAX_CLOSED_TAB_HISTORY {
-            let overflow = self.closed_tab_history.len() + 1 - MAX_CLOSED_TAB_HISTORY;
-            self.closed_tab_history.drain(0..overflow);
-        }
-        self.closed_tab_history.push(entry);
-    }
-
-    /// Pin or unpin `tab`, keeping pinned tabs stably sorted to the front of `tab_strip_order`.
-    pub fn toggle_pin_tab(&mut self, tab: &ActiveTab, cx: &mut Context<Self>) {
-        if !self.pinned_tabs.remove(tab) {
-            self.pinned_tabs.insert(tab.clone());
-        }
-        self.sync_tab_strip_order();
-        cx.notify();
-    }
-
-    /// Reopen the most recently closed tab from `closed_tab_history` (`Ctrl+Shift+T`).
-    pub fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(entry) = self.closed_tab_history.pop() else {
-            return false;
-        };
-        match entry.tab {
-            ActiveTab::Reader(id) => {
-                if let Some(info) = entry.reader_info {
-                    let tab = ActiveTab::Reader(info.id.clone());
-                    if !self.reader_tabs.iter().any(|t| t.id == info.id) {
-                        self.reader_tabs.push(info);
-                    }
-                    self.sync_tab_strip_order();
-                    self.route_activated_tab_in_split(&tab);
-                    cx.notify();
-                    return true;
-                }
-                let tab = ActiveTab::Reader(id);
-                if self.reader_tabs.iter().any(|t| ActiveTab::Reader(t.id.clone()) == tab) {
-                    self.route_activated_tab_in_split(&tab);
-                    cx.notify();
-                    return true;
-                }
-                false
-            }
-            ActiveTab::Note(id) => {
-                if let Some(info) = entry.note_info {
-                    let tab = ActiveTab::Note(info.id.clone());
-                    if !self.note_tabs.iter().any(|t| t.id == info.id) {
-                        self.note_tabs.push(info);
-                    }
-                    self.sync_tab_strip_order();
-                    self.route_activated_tab_in_split(&tab);
-                    cx.notify();
-                    return true;
-                }
-                let tab = ActiveTab::Note(id);
-                if self.note_tabs.iter().any(|t| ActiveTab::Note(t.id.clone()) == tab) {
-                    self.route_activated_tab_in_split(&tab);
-                    cx.notify();
-                    return true;
-                }
-                false
-            }
-            ActiveTab::NewTab(id) => {
-                if !self.new_tabs.contains(&id) {
-                    self.new_tabs.push(id.clone());
-                }
-                let tab = ActiveTab::NewTab(id);
-                self.sync_tab_strip_order();
-                self.route_activated_tab_in_split(&tab);
-                cx.notify();
-                true
-            }
-            ActiveTab::Settings => {
-                self.open_settings(None, cx);
-                true
-            }
-            ActiveTab::Library => {
-                if let Some(info) = entry.library_info {
-                    let id = info.id.clone();
-                    if !self.extra_library_tabs.iter().any(|t| t.id == id) {
-                        self.extra_library_tabs.push(info);
-                    }
-                    self.activate_library_tab(Some(&id), cx);
-                    true
-                } else {
-                    self.route_activated_tab_in_split(&ActiveTab::Library);
-                    cx.notify();
-                    true
-                }
-            }
-        }
-    }
-
-    pub fn open_tabs_switcher(&mut self, cx: &mut Context<Self>) {
-        if !self.tabs_switcher_open {
-            self.tabs_switcher_open = true;
-            cx.notify();
-        }
-    }
-
-    pub fn close_tabs_switcher(&mut self, cx: &mut Context<Self>) {
-        if self.tabs_switcher_open {
-            self.tabs_switcher_open = false;
-            cx.notify();
-        }
-    }
-
-    pub fn request_new_window(&mut self, cx: &mut Context<Self>) {
-        self.pending_new_window_request = true;
-        cx.notify();
-    }
-
-    pub fn take_pending_new_window_request(&mut self) -> bool {
-        std::mem::take(&mut self.pending_new_window_request)
-    }
-
-    fn library_tab_title(&self, library_id: i64, view: &LibraryView) -> String {
-        match view {
-            LibraryView::MyLibrary => self
-                .libraries
-                .iter()
-                .find(|l| l.id == library_id)
-                .map(|l| l.name.clone())
-                .unwrap_or_else(|| "My Library".to_owned()),
-            LibraryView::Unfiled => "Unfiled Items".to_owned(),
-            LibraryView::Publications => "My Publications".to_owned(),
-            LibraryView::Trash => "Trash".to_owned(),
-            LibraryView::Duplicates => "Duplicate Items".to_owned(),
-            LibraryView::Collection(k) => self
-                .collections
-                .iter()
-                .find(|c| c.key == *k)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| "Collection".to_owned()),
-            LibraryView::SavedSearch(k) => self
-                .saved_searches
-                .iter()
-                .find(|s| s.key == *k)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "Saved Search".to_owned()),
-        }
-    }
-
-    /// Open an additional Library tab scoped to `(library_id, view)` and activate it.
-    pub fn open_library_tab(
-        &mut self,
-        library_id: i64,
-        view: LibraryView,
-        title: String,
-        cx: &mut Context<Self>,
-    ) -> String {
-        let id = format!("libtab-{}", self.next_library_tab_seq);
-        self.next_library_tab_seq = self.next_library_tab_seq.saturating_add(1);
-        let clean_title = if title.trim().is_empty() {
-            self.library_tab_title(library_id, &view)
-        } else {
-            title.trim().to_owned()
-        };
-        self.extra_library_tabs.push(LibraryTabInfo {
-            id: id.clone(),
-            title: clean_title,
-            library_id,
-            view,
-        });
-        self.activate_library_tab(Some(&id), cx);
-        id
-    }
-
-    /// Close an extra Library tab by `id` and record it in `closed_tab_history`.
-    pub fn close_library_tab(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(pos) = self.extra_library_tabs.iter().position(|t| t.id == id) else {
-            return;
-        };
-        let info = self.extra_library_tabs.remove(pos);
-        self.push_closed_tab(ClosedTabEntry {
-            tab: ActiveTab::Library,
-            title: info.title.clone(),
-            reader_info: None,
-            note_info: None,
-            library_info: Some(info),
-        });
-        if self.active_library_tab_id.as_deref() == Some(id) {
-            let next = self.extra_library_tabs.last().map(|t| t.id.clone());
-            self.activate_library_tab(next.as_deref(), cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    /// Activate an extra Library tab by `id`, or the primary `ActiveTab::Library` when `None`.
-    pub fn activate_library_tab(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
-        match id {
-            Some(target_id) => {
-                if let Some(info) = self
-                    .extra_library_tabs
-                    .iter()
-                    .find(|t| t.id == target_id)
-                    .cloned()
-                {
-                    self.active_library_tab_id = Some(info.id);
-                    self.switch_library(info.library_id, info.view, cx);
-                }
-            }
-            None => {
-                self.active_library_tab_id = None;
-                self.route_activated_tab_in_split(&ActiveTab::Library);
-                cx.notify();
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------ reader open-document page labels
-
-    /// Record the current display page label for a reader tab's parent item key.
-    pub fn set_reader_item_page_label(&mut self, item_key: &str, page_label: &str) {
-        let key = item_key.trim();
-        let label = page_label.trim();
-        if key.is_empty() {
-            return;
-        }
-        if label.is_empty() {
-            self.reader_tab_page_labels.remove(key);
-        } else {
-            self.reader_tab_page_labels
-                .insert(key.to_owned(), label.to_owned());
-        }
-    }
-
-    /// Return the current display page label if an open reader tab matches `item_key`.
-    pub fn open_reader_page_label_for_item(&self, item_key: &str) -> Option<String> {
-        self.reader_tab_page_labels.get(item_key.trim()).cloned()
-    }
-
     // ------------------------------------------------------------------ global undo / redo
 
     pub fn undo_label(&self) -> Option<&str> {
@@ -7752,47 +4348,6 @@ impl AppState {
         );
         cx.notify();
     }
-}
-
-fn strip_note_html_preview(html: &str) -> String {
-    let mut out = String::with_capacity(html.len().min(512));
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                tag_buf.clear();
-            }
-            '>' => {
-                in_tag = false;
-                let tag = tag_buf
-                    .trim_start_matches('/')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if matches!(
-                    tag.as_str(),
-                    "p" | "div" | "br" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote"
-                ) && !out.ends_with('\n')
-                {
-                    out.push('\n');
-                }
-            }
-            _ if in_tag => tag_buf.push(ch),
-            _ => out.push(ch),
-        }
-    }
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-}
-
-impl AppState {
 
     /// Warm citeproc-js up in the background for the default citation style so the first Copy
     /// Citation / Create Bibliography of the session is fast. The app calls this a few seconds
@@ -7807,13 +4362,13 @@ impl AppState {
             } else {
                 ""
             };
-            if self.cite_prewarmed_style.as_deref() == Some(target) {
+            if self.cite_rt.cite_prewarmed_style.as_deref() == Some(target) {
                 return;
             }
             if !target.is_empty() {
                 self.cite_runtime.prewarm(target, None);
             }
-            self.cite_prewarmed_style = Some(target.to_owned());
+            self.cite_rt.cite_prewarmed_style = Some(target.to_owned());
         }
     }
 
@@ -7933,66 +4488,10 @@ impl AppState {
     /// one plugin call may take seconds. A request made while a render runs is carried out when
     /// that render ends.
     pub fn refresh_plugin_sections(&mut self, cx: &mut Context<Self>) {
-        if self.plugin_sections_rendering {
-            self.plugin_sections_stale = true;
-            return;
-        }
-        self.plugin_sections_stale = false;
-        if self.plugins.sections.is_empty() {
-            return;
-        }
-        self.plugin_sections_rendering = true;
-        let item_ctx = self.selected_item_plugin_context();
-        let wanted: Vec<(String, String)> = self
-            .plugins
-            .sections
-            .iter()
-            .map(|s| (s.plugin_id.clone(), s.id.clone()))
-            .collect();
-        let host = Arc::clone(&self.plugin_host);
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let bodies = cx
-                .background_executor()
-                .spawn(async move {
-                    let Ok(mut ph) = host.lock() else {
-                        return Vec::new();
-                    };
-                    wanted
-                        .into_iter()
-                        .filter_map(|(plugin_id, id)| {
-                            let tree = ph
-                                .render_ui_tree(&plugin_id, "item-pane-section", item_ctx.clone())
-                                .ok()?;
-                            Some((plugin_id, id, serialize_plugin_ui_tree(&tree)))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await;
-            let _ = this.update(cx, |st, cx| {
-                st.plugin_sections_rendering = false;
-                if st.plugin_sections_stale {
-                    st.refresh_plugin_sections(cx);
-                    return;
-                }
-                let mut changed = false;
-                for (plugin_id, id, body) in bodies {
-                    if let Some(sec) = st
-                        .plugins
-                        .sections
-                        .iter_mut()
-                        .find(|s| s.plugin_id == plugin_id && s.id == id)
-                        && sec.body != body
-                    {
-                        sec.body = body;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_plugin_sections_off_lock(cx);
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
     }
 
     pub fn run_plugin_ui_action(
@@ -8002,73 +4501,29 @@ impl AppState {
         payload: Value,
         cx: &mut Context<Self>,
     ) {
-        let merged_payload = match payload {
-            Value::Object(mut map) => {
-                map.entry("surface".to_owned())
-                    .or_insert_with(|| Value::String("item-pane-section".into()));
-                if !map.contains_key("item") {
-                    if let Some(ctx_val) = self.selected_item_plugin_context() {
-                        map.insert("item".to_owned(), ctx_val);
-                    }
-                }
-                Value::Object(map)
-            }
-            Value::Null => json!({
-                "surface": "item-pane-section",
-                "item": self.selected_item_plugin_context(),
-            }),
-            other => json!({
-                "surface": "item-pane-section",
-                "value": other,
-                "item": self.selected_item_plugin_context(),
-            }),
-        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.run_plugin_ui_action_async(plugin_id, action_id, payload, cx);
+        #[cfg(target_arch = "wasm32")]
+        let _ = (plugin_id, action_id, payload, cx);
+    }
 
-        let ui_action = PluginUiAction {
-            plugin_id: plugin_id.to_owned(),
-            control_id: action_id.to_owned(),
-            payload: merged_payload,
-        };
+    #[cfg(target_arch = "wasm32")]
+    pub fn toggle_plugin_enabled_async(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        self.toggle_plugin_enabled(plugin_id, cx);
+    }
 
-        let action_res = self
-            .plugin_host
-            .lock()
-            .map_err(|_| "plugin host lock poisoned".to_owned())
-            .and_then(|mut ph| ph.invoke_ui_action(ui_action));
-        match action_res {
-            Ok(tree) => {
-                let serialized = serialize_plugin_ui_tree(&tree);
-                let mut updated = false;
-                for sec in &mut self.plugins.sections {
-                    if sec.plugin_id == plugin_id {
-                        sec.body = serialized.clone();
-                        updated = true;
-                    }
-                }
-                if !updated {
-                    self.plugins.sections.push(PluginSectionDef {
-                        plugin_id: plugin_id.to_owned(),
-                        id: tree.surface.clone(),
-                        title: tree.title.clone(),
-                        body: serialized,
-                    });
-                }
-                self.toast(
-                    format!("Plugin action: {action_id}"),
-                    Some(format!("Updated {}", tree.title)),
-                    ToastKind::Success,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.toast(
-                    format!("Plugin action failed: {action_id}"),
-                    Some(err),
-                    ToastKind::Error,
-                    cx,
-                );
-            }
-        }
+    #[cfg(target_arch = "wasm32")]
+    pub fn install_plugin_from_path_async(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.install_plugin_from_path(&path, cx);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn uninstall_plugin_async(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let _ = self.uninstall_plugin(plugin_id, cx);
     }
 
     /// Refresh `self.service_status` from live `ServicesManager` handles (returns `true` if changed).
@@ -8167,7 +4622,7 @@ impl AppState {
 
     /// Prevent the automatic startup connector reminder from firing (e.g. standalone `--focus-dialog`).
     pub fn suppress_startup_connector_prompt(&mut self) {
-        self.connector_probe_started = true;
+        self.services_rt.connector_probe_started = true;
         self.connector_setup_notice = None;
     }
 
@@ -8374,12 +4829,41 @@ impl AppState {
         dlg: zn_services::PendingIntegrationDialog,
         cx: &mut Context<Self>,
     ) {
-        self.remote_daemon_dialog_id = Some(dlg.id.clone());
+        self.services_rt.remote_daemon_dialog_id = Some(dlg.id.clone());
         self.open_dialog = Some(ActiveDialog::IntegrationDialog(dlg));
         cx.notify();
     }
 
     /// Answer (or cancel with `None`) a pending interactive Word / LibreOffice / WordCraft dialog.
+    /// Active local HTTP/MCP per-user access token for the running background server.
+    pub fn local_api_access_token(&self) -> String {
+        self.services.access_token()
+    }
+
+    /// Approve or deny a pending request to open an executable/script attachment from the local API.
+    pub fn resolve_program_open(&mut self, id: &str, approved: bool, cx: &mut Context<Self>) {
+        self.services.resolve_pending_program_open(id, approved);
+        if matches!(
+            &self.open_dialog,
+            Some(ActiveDialog::ConfirmProgramOpen(cur)) if cur.id == id
+        ) {
+            self.open_dialog = None;
+        }
+        cx.notify();
+    }
+
+    /// Approve or deny a pending local-client / browser-extension pairing request.
+    pub fn resolve_client_pairing(&mut self, id: &str, approved: bool, cx: &mut Context<Self>) {
+        self.services.resolve_pending_client_pairing(id, approved);
+        if matches!(
+            &self.open_dialog,
+            Some(ActiveDialog::ConfirmClientPairing(cur)) if cur.id == id
+        ) {
+            self.open_dialog = None;
+        }
+        cx.notify();
+    }
+
     pub fn answer_integration_dialog(
         &mut self,
         id: &str,
@@ -8397,8 +4881,8 @@ impl AppState {
             cx.notify();
             return;
         }
-        let answer_res = if self.remote_daemon_dialog_id.as_deref() == Some(id) {
-            self.remote_daemon_dialog_id = None;
+        let answer_res = if self.services_rt.remote_daemon_dialog_id.as_deref() == Some(id) {
+            self.services_rt.remote_daemon_dialog_id = None;
             zn_services::answer_remote_daemon_dialog(
                 zn_services::configured_api_port(),
                 id,
@@ -8442,20 +4926,20 @@ impl AppState {
     pub fn queue_pdf_thumb_prewarm(&mut self, att_key: impl Into<String>) {
         let att_key = att_key.into();
         if att_key.is_empty()
-            || self.pending_thumb_prewarms.len() >= MAX_PENDING_THUMB_PREWARMS
-            || self.pending_thumb_prewarms.contains(&att_key)
+            || self.services_rt.pending_thumb_prewarms.len() >= MAX_PENDING_THUMB_PREWARMS
+            || self.services_rt.pending_thumb_prewarms.contains(&att_key)
         {
             return;
         }
-        self.pending_thumb_prewarms.push(att_key);
+        self.services_rt.pending_thumb_prewarms.push(att_key);
     }
 
     pub fn has_pending_thumb_prewarms(&self) -> bool {
-        !self.pending_thumb_prewarms.is_empty()
+        !self.services_rt.pending_thumb_prewarms.is_empty()
     }
 
     pub fn take_pending_thumb_prewarms(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.pending_thumb_prewarms)
+        std::mem::take(&mut self.services_rt.pending_thumb_prewarms)
     }
 
     pub fn poll_services(&mut self, cx: &mut Context<Self>) {
@@ -8469,12 +4953,13 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_remote_daemon_and_rebind_async(&mut self, cx: &mut Context<Self>) {
         let now = std::time::Instant::now();
-        if let Some(next_at) = self.remote_daemon_next_poll_at
+        if let Some(next_at) = self.services_rt.remote_daemon_next_poll_at
             && now < next_at
         {
             return;
         }
         if self
+            .services_rt
             .remote_daemon_poll_in_flight
             .compare_exchange(
                 false,
@@ -8489,7 +4974,7 @@ impl AppState {
 
         let preferred_port = zn_services::configured_api_port();
         let rebind_req = self.services.prepare_api_port_rebind();
-        let in_flight = Arc::clone(&self.remote_daemon_poll_in_flight);
+        let in_flight = Arc::clone(&self.services_rt.remote_daemon_poll_in_flight);
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let _in_flight_guard = AtomicBoolResetGuard(in_flight);
@@ -8514,14 +4999,14 @@ impl AppState {
                 );
                 let mut should_notify = false;
                 if let Some(remote_dlg) = remote_dlg {
-                    st.remote_daemon_backoff_ms = 0;
-                    st.remote_daemon_next_poll_at = None;
+                    st.services_rt.remote_daemon_backoff_ms = 0;
+                    st.services_rt.remote_daemon_next_poll_at = None;
                     if !is_local_universal_picker {
                         let already_showing = matches!(
                             &st.open_dialog,
                             Some(ActiveDialog::IntegrationDialog(cur)) if cur.id == remote_dlg.id
                         );
-                        st.remote_daemon_dialog_id = Some(remote_dlg.id.clone());
+                        st.services_rt.remote_daemon_dialog_id = Some(remote_dlg.id.clone());
                         if !already_showing {
                             st.open_dialog = Some(ActiveDialog::IntegrationDialog(remote_dlg));
                             st.pending_window_activate = true;
@@ -8533,28 +5018,28 @@ impl AppState {
                     }
                 } else {
                     if !is_local_universal_picker
-                        && st.remote_daemon_dialog_id.is_some()
+                        && st.services_rt.remote_daemon_dialog_id.is_some()
                         && matches!(st.open_dialog, Some(ActiveDialog::IntegrationDialog(_)))
                     {
                         st.open_dialog = None;
-                        st.remote_daemon_dialog_id = None;
+                        st.services_rt.remote_daemon_dialog_id = None;
                         should_notify = true;
                     }
                     if let Some(new_handle) = rebound {
                         handle_to_stop = st.services.install_rebound_api_server(new_handle);
-                        st.remote_daemon_backoff_ms = 0;
-                        st.remote_daemon_next_poll_at = None;
+                        st.services_rt.remote_daemon_backoff_ms = 0;
+                        st.services_rt.remote_daemon_next_poll_at = None;
                         if st.refresh_service_status() {
                             should_notify = true;
                         }
                     } else {
-                        let next_ms = if st.remote_daemon_backoff_ms == 0 {
+                        let next_ms = if st.services_rt.remote_daemon_backoff_ms == 0 {
                             1_000
                         } else {
-                            (st.remote_daemon_backoff_ms * 2).min(15_000)
+                            (st.services_rt.remote_daemon_backoff_ms * 2).min(15_000)
                         };
-                        st.remote_daemon_backoff_ms = next_ms;
-                        st.remote_daemon_next_poll_at =
+                        st.services_rt.remote_daemon_backoff_ms = next_ms;
+                        st.services_rt.remote_daemon_next_poll_at =
                             Some(std::time::Instant::now() + Duration::from_millis(next_ms));
                     }
                 }
@@ -8578,8 +5063,9 @@ impl AppState {
         // Signing out or shutting down ends the process without dropping anything. Every quit
         // handler runs before any handler's future, so this flush sees their last writes too.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.quit_flush.is_none() {
-            self.quit_flush = Some(cx.on_app_quit(|_, _| async { bg_persist::flush() }));
+        if self.persistence_rt.quit_flush.is_none() {
+            self.persistence_rt.quit_flush =
+                Some(cx.on_app_quit(|_, _| async { bg_persist::flush() }));
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_plugin_ui_actions(cx);
@@ -8679,7 +5165,7 @@ impl AppState {
                     should_notify = true;
                 }
                 ServiceEvent::Reveal(req) => {
-                    self.pending_reveal_activate = true;
+                    self.services_rt.pending_reveal_activate = true;
                     if self.reveal_item_when_loaded(&req.item_key, req.open_attachment, cx) {
                         self.toast("Revealed item", Some(req.item_key), ToastKind::Info, cx);
                     }
@@ -8712,13 +5198,13 @@ impl AppState {
             should_notify = true;
         }
         // 1d. One-time startup probe for Word add-in & Browser connector installation status.
-        if !self.connector_probe_started
+        if !self.services_rt.connector_probe_started
             && !self.is_demo
             && cfg!(not(test))
             && std::env::var_os("ZN_AUTOMATION").is_none()
             && !matches!(self.open_dialog, Some(ActiveDialog::FirstRun))
         {
-            self.connector_probe_started = true;
+            self.services_rt.connector_probe_started = true;
             self.refresh_integrations_status(true, cx);
         }
         if self.services.take_open_cite_picker_requested() {
@@ -8726,7 +5212,7 @@ impl AppState {
             should_notify = true;
         }
         if self.services.take_show_window_requested() {
-            self.pending_reveal_activate = true;
+            self.services_rt.pending_reveal_activate = true;
             should_notify = true;
         }
         if self.services.take_translator_sync_requested() {
@@ -8743,12 +5229,34 @@ impl AppState {
             &self.open_dialog,
             Some(ActiveDialog::IntegrationDialog(d)) if d.kind == UNIVERSAL_CITE_DIALOG_KIND
         );
+        if let Some(pending_open) = self.services.poll_pending_program_open() {
+            let already_showing = matches!(
+                &self.open_dialog,
+                Some(ActiveDialog::ConfirmProgramOpen(cur)) if cur.id == pending_open.id
+            );
+            if !already_showing && self.open_dialog.is_none() {
+                self.open_dialog = Some(ActiveDialog::ConfirmProgramOpen(pending_open));
+                self.pending_window_activate = true;
+                should_notify = true;
+            }
+        }
+        if let Some(pending_pair) = self.services.poll_pending_client_pairing() {
+            let already_showing = matches!(
+                &self.open_dialog,
+                Some(ActiveDialog::ConfirmClientPairing(cur)) if cur.id == pending_pair.id
+            );
+            if !already_showing && self.open_dialog.is_none() {
+                self.open_dialog = Some(ActiveDialog::ConfirmClientPairing(pending_pair));
+                self.pending_window_activate = true;
+                should_notify = true;
+            }
+        }
         if let Some(pending_dlg) = self.services.poll_pending_integration_dialog() {
-            self.remote_daemon_dialog_id = None;
+            self.services_rt.remote_daemon_dialog_id = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
-                self.remote_daemon_backoff_ms = 0;
-                self.remote_daemon_next_poll_at = None;
+                self.services_rt.remote_daemon_backoff_ms = 0;
+                self.services_rt.remote_daemon_next_poll_at = None;
             }
             let already_showing = matches!(
                 &self.open_dialog,
@@ -8773,7 +5281,7 @@ impl AppState {
         {
             // The local dialog was answered or cancelled externally (e.g. via HTTP or timeout).
             self.open_dialog = None;
-            self.remote_daemon_dialog_id = None;
+            self.services_rt.remote_daemon_dialog_id = None;
             should_notify = true;
         }
 
@@ -8857,7 +5365,9 @@ impl AppState {
                 should_notify = true;
             }
             // 8b. A reveal that arrived before its item was loaded.
-            if self.pending_reveal_after_load.is_some() && self.replay_pending_reveal(cx) {
+            if self.services_rt.pending_reveal_after_load.is_some()
+                && self.replay_pending_reveal(cx)
+            {
                 should_notify = true;
             }
 
@@ -8873,7 +5383,7 @@ impl AppState {
                 .set_include_paper_urls(self.cite_paper_article_urls);
 
             // 11. Re-warm citations when the default style changes (after the launch warm-up).
-            if self.cite_prewarmed_style.is_some() {
+            if self.cite_rt.cite_prewarmed_style.is_some() {
                 self.prewarm_citations();
             }
         }
@@ -8889,13 +5399,14 @@ impl AppState {
 
     pub fn check_oauth_callback(&mut self, cx: &mut Context<Self>) -> bool {
         let payload = self
+            .services_rt
             .oauth_listener
             .as_ref()
             .and_then(OAuthCallbackHandle::poll_result);
         let Some(payload) = payload else {
             return false;
         };
-        if let Some(mut handle) = self.oauth_listener.take() {
+        if let Some(mut handle) = self.services_rt.oauth_listener.take() {
             handle.stop();
         }
         self.oauth_callback_url = None;
@@ -8917,7 +5428,7 @@ impl AppState {
     }
 
     pub fn start_zotero_oauth(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut prev) = self.oauth_listener.take() {
+        if let Some(mut prev) = self.services_rt.oauth_listener.take() {
             prev.stop();
         }
         match zn_services::start_local_oauth_callback_listener() {
@@ -8930,7 +5441,7 @@ impl AppState {
                     .unwrap_or_else(|| "zinc-desktop".to_owned());
                 let auth_url = zn_services::build_zotero_authorize_url(&req_token, port);
                 self.oauth_callback_url = Some(callback_url.clone());
-                self.oauth_listener = Some(handle);
+                self.services_rt.oauth_listener = Some(handle);
 
                 // Spawn background poll waiting for the loopback callback (up to 5 minutes).
                 cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -8941,7 +5452,8 @@ impl AppState {
                         let done = this
                             .update(cx, |st, cx| {
                                 zn_ui_theme::hot_call(|| {
-                                    st.check_oauth_callback(cx) || st.oauth_listener.is_none()
+                                    st.check_oauth_callback(cx)
+                                        || st.services_rt.oauth_listener.is_none()
                                 })
                             })
                             .unwrap_or(true);
@@ -9497,7 +6009,15 @@ impl AppState {
             }
             MenuAction::DeleteSavedSearch(key) => {
                 if self.guard_library_writable(USER_LIBRARY, cx)
-                    && let Some(name) = self.saved_search_def(&key).map(|def| def.name.clone())
+                    && let Some(name) = self
+                        .saved_search_def(&key)
+                        .map(|def| def.name.clone())
+                        .or_else(|| {
+                            self.saved_searches
+                                .iter()
+                                .find(|s| s.key == key)
+                                .map(|s| s.name.clone())
+                        })
                 {
                     self.open_dialog = Some(ActiveDialog::ConfirmDeleteSavedSearch { key, name });
                     cx.notify();
@@ -10379,7 +6899,7 @@ impl AppState {
             .collect();
         if !to_trash.is_empty() {
             self.set_items_deleted(&to_trash, true, cx);
-            if !self.duplicates_loaded {
+            if !self.list_load.duplicates_loaded {
                 self.refresh_duplicates_async(cx);
             }
             self.toast(
@@ -10490,240 +7010,6 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-/// Resolves a cross-platform application config directory:
-/// - Windows: `%APPDATA%\<app_dir>` (fallback `%USERPROFILE%\AppData\Roaming\<app_dir>`)
-/// - macOS: `$HOME/Library/Application Support/<app_dir>`
-/// - Linux / Unix: `$XDG_CONFIG_HOME/<app_dir>` (fallback `$HOME/.config/<app_dir>`)
-#[cfg(target_arch = "wasm32")]
-pub fn platform_config_dir(_app_dir: &str) -> Option<PathBuf> {
-    None
-}
-
-/// Resolves a cross-platform application config directory. `ZN_CONFIG_DIR` (set and not blank)
-/// wins on every platform: it is Zinc's own folder (`zotero-next-gpui`) as-is, and any other
-/// `app_dir` (the legacy `zotero-next-gpui-rs` and `zotero-next` folders) is looked up inside it, so
-/// an isolated run never reads the real user's legacy files. Otherwise:
-/// - Windows: `%APPDATA%\<app_dir>` (fallback `%USERPROFILE%\AppData\Roaming\<app_dir>`)
-/// - macOS: `$HOME/Library/Application Support/<app_dir>`
-/// - Linux / Unix: `$XDG_CONFIG_HOME/<app_dir>` (fallback `$HOME/.config/<app_dir>`)
-#[cfg(not(target_arch = "wasm32"))]
-pub fn platform_config_dir(app_dir: &str) -> Option<PathBuf> {
-    if let Some(root) = zn_ui_theme::platform::config_dir_override() {
-        return Some(zn_ui_theme::platform::override_app_dir(&root, app_dir));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let trimmed = appdata.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join(app_dir));
-            }
-        }
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let trimmed = profile.trim();
-            if !trimmed.is_empty() {
-                return Some(
-                    PathBuf::from(trimmed)
-                        .join("AppData")
-                        .join("Roaming")
-                        .join(app_dir),
-                );
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return Some(
-                    PathBuf::from(trimmed)
-                        .join("Library")
-                        .join("Application Support")
-                        .join(app_dir),
-                );
-            }
-        }
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join(app_dir));
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join(".config").join(app_dir));
-            }
-        }
-    }
-    None
-}
-
-/// The library the app opens when no `--db` is given: `ZN_DB`, else `library.sqlite` in the
-/// user config dir. The path may not exist yet.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn default_user_db_path() -> Option<PathBuf> {
-    if let Ok(env) = std::env::var("ZN_DB") {
-        let trimmed = env.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    platform_config_dir("zotero-next").map(|dir| dir.join("library.sqlite"))
-}
-
-/// Resolves the cross-platform preferences JSON path:
-/// - Windows: `%APPDATA%\zotero-next-gpui\prefs.json`
-/// - macOS: `$HOME/Library/Application Support/zotero-next-gpui/prefs.json`
-/// - Linux / Unix: `$XDG_CONFIG_HOME/zotero-next-gpui/prefs.json` or `$HOME/.config/zotero-next-gpui/prefs.json`
-pub fn prefs_path() -> Option<PathBuf> {
-    platform_config_dir("zotero-next-gpui").map(|dir| dir.join("prefs.json"))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn prefs_file_path() -> Option<PathBuf> {
-    prefs_path()
-}
-
-/// Resolves the cross-platform read-state JSON path (`<config_dir>/read-state.json`).
-/// Returns `None` in demo mode, on `wasm32`, or when `ZN_READ_STATE=off`.
-#[cfg(target_arch = "wasm32")]
-pub fn read_state_path(_is_demo: bool) -> Option<PathBuf> {
-    None
-}
-
-/// Resolves the cross-platform read-state JSON path (`<config_dir>/read-state.json`).
-/// Returns `None` in demo mode or when `ZN_READ_STATE=off`.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_state_path(is_demo: bool) -> Option<PathBuf> {
-    if let Ok(env) = std::env::var("ZN_READ_STATE") {
-        let trimmed = env.trim();
-        if trimmed == "off" {
-            return None;
-        }
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    if is_demo {
-        return None;
-    }
-    platform_config_dir("zotero-next-gpui").map(|dir| dir.join("read-state.json"))
-}
-
-/// Loads persisted read item keys from `path`, gracefully handling missing or malformed files.
-#[cfg(target_arch = "wasm32")]
-pub fn load_read_keys_from(_path: &Path) -> HashSet<String> {
-    HashSet::new()
-}
-
-/// Loads the item keys marked read from `path`, gracefully handling missing or malformed files.
-/// Reads the old app's file as well as Zinc's first format.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn load_read_keys_from(path: &Path) -> HashSet<String> {
-    read_state::load_read_state(path)
-        .map(|file| {
-            file.items
-                .into_iter()
-                .filter(|(_, read)| *read)
-                .map(|(key, _)| key)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Atomically persists `keys` to `path` via a sibling temp file + rename so read marks
-/// made just before exit are never lost or half-written (no-op on `wasm32`).
-#[cfg(target_arch = "wasm32")]
-pub fn save_read_keys_atomic(_path: &Path, _keys: &HashSet<String>) -> std::io::Result<()> {
-    Ok(())
-}
-
-/// Atomically persists `keys` as the read items of `path` via a sibling temp file + rename so
-/// read marks made just before exit are never lost or half-written. The file keeps the old
-/// app's format; the install time and the items marked unread already in it stay.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn save_read_keys_atomic(path: &Path, keys: &HashSet<String>) -> std::io::Result<()> {
-    let mut file = read_state::load_read_state(path).unwrap_or_else(|| read_state::ReadStateFile {
-        installed_at: zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms()),
-        enabled: true,
-        items: Default::default(),
-    });
-    file.items.retain(|key, read| !*read && !keys.contains(key));
-    for key in keys {
-        file.items.insert(key.clone(), true);
-    }
-    read_state::save_read_state(path, &file)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn load_prefs(_is_demo: bool) -> LoadedPrefs {
-    LoadedPrefs {
-        prefs: PersistedPrefs::default(),
-        existed: false,
-        problem: None,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_prefs(is_demo: bool) -> LoadedPrefs {
-    // A demo never saves, so it leaves a broken file for the real app to report.
-    if let Some(loaded) = prefs_file_path().and_then(|path| read_prefs_file(&path, !is_demo)) {
-        return loaded;
-    }
-    // Backward-compatible fallback for older Windows builds that stored prefs under zotero-next-gpui-rs.
-    if let Some(legacy_dir) = platform_config_dir("zotero-next-gpui-rs") {
-        let legacy_path = legacy_dir.join("prefs.json");
-        if let Ok(raw) = std::fs::read_to_string(legacy_path) {
-            if let Ok(prefs) = serde_json::from_str(&raw) {
-                return LoadedPrefs {
-                    prefs,
-                    existed: true,
-                    problem: None,
-                };
-            }
-        }
-    }
-    LoadedPrefs {
-        prefs: PersistedPrefs::default(),
-        existed: false,
-        problem: None,
-    }
-}
-
-/// Read the preferences file at `path`; `None` when there is none. A file that does not parse is
-/// renamed to `prefs.json.bad` (with `move_aside`), so the next save cannot destroy it.
-#[cfg(not(target_arch = "wasm32"))]
-fn read_prefs_file(path: &Path, move_aside: bool) -> Option<LoadedPrefs> {
-    let parsed = match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<PersistedPrefs>(&bytes).map_err(|_| true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(_) => Err(false),
-    };
-    let (prefs, problem) = match parsed {
-        Ok(prefs) => (prefs, None),
-        Err(_) if !move_aside => (PersistedPrefs::default(), None),
-        Err(unparsable) => {
-            let kept = path.with_extension("json.bad");
-            let problem = if unparsable && std::fs::rename(path, &kept).is_ok() {
-                PrefsProblem::MovedAside(kept)
-            } else {
-                PrefsProblem::Unreadable
-            };
-            (PersistedPrefs::default(), Some(problem))
-        }
-    };
-    Some(LoadedPrefs {
-        prefs,
-        existed: true,
-        problem,
-    })
 }
 
 /// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the
@@ -12866,11 +9152,11 @@ mod tests {
     fn open_defers_duplicate_scan_until_explicitly_refreshed() {
         let mut st = AppState::open(None, true).expect("demo state");
         assert!(
-            !st.duplicates_loaded,
+            !st.list_load.duplicates_loaded,
             "AppState::open should defer duplicate detection off the startup path"
         );
         st.refresh_duplicates();
-        assert!(st.duplicates_loaded);
+        assert!(st.list_load.duplicates_loaded);
         assert_eq!(st.duplicate_count, st.duplicate_groups.len() as i64);
     }
 
@@ -12910,24 +9196,27 @@ mod tests {
             st.tags.is_empty() && !st.tags_loaded,
             "tags must not load at startup"
         );
-        assert!(!st.duplicates_loaded, "duplicates must not load at startup");
+        assert!(
+            !st.list_load.duplicates_loaded,
+            "duplicates must not load at startup"
+        );
 
         // Wait up to 3s for background items/groups + services hydration to finish
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
             let _ = st.drain_bg_services();
             let _ = st.drain_bg_hydration();
-            if st.bg_hydrate_rx.is_none() && st.bg_services_rx.is_none() {
+            if st.list_load.bg_hydrate_rx.is_none() && st.services_rt.bg_services_rx.is_none() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            st.bg_hydrate_rx.is_none(),
+            st.list_load.bg_hydrate_rx.is_none(),
             "background items hydration should finish"
         );
         assert!(
-            st.bg_services_rx.is_none(),
+            st.services_rt.bg_services_rx.is_none(),
             "background services should finish"
         );
         // Confirm tags and duplicates STILL did not run automatically at startup!
@@ -12936,7 +9225,7 @@ mod tests {
             "tags remain unloaded until opened"
         );
         assert!(
-            !st.duplicates_loaded,
+            !st.list_load.duplicates_loaded,
             "duplicates remain unloaded until opened"
         );
 
@@ -12959,7 +9248,7 @@ mod tests {
         // Opening Duplicates loads duplicates on demand
         st.ensure_duplicates_loaded();
         assert!(
-            st.duplicates_loaded,
+            st.list_load.duplicates_loaded,
             "duplicates load on demand when opened"
         );
 

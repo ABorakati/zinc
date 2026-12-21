@@ -809,30 +809,35 @@ async function readConnectorSettings() {
       const s = stored?.zinc_connector_settings;
       if (s && typeof s === "object") {
         const port = Number(s.desktopPort);
+        const apiToken = typeof s.apiToken === "string" ? s.apiToken.trim() : "";
         return {
           mode: typeof s.mode === "string" ? s.mode : "auto",
           desktopPort:
             Number.isInteger(port) && port >= 1 && port <= 65535 ? port : DEFAULT_DESKTOP_PORT,
+          apiToken,
         };
       }
     }
   } catch {
     // Fall back to defaults.
   }
-  return { mode: "auto", desktopPort: DEFAULT_DESKTOP_PORT };
+  return { mode: "auto", desktopPort: DEFAULT_DESKTOP_PORT, apiToken: "" };
 }
 
 const DESKTOP_HTTP_SOURCE = "desktop-http";
 
-async function fetchSnapshotFromDesktopHttp(desktopPort, signal) {
+async function fetchSnapshotFromDesktopHttp(desktopPort, signal, apiToken = "") {
   const etag = snapshotEtagFor(DESKTOP_HTTP_SOURCE);
   // `raw=1`: loopback needs no gzip, so skip compressing on the server and gunzipping here.
+  const headers = {};
+  if (etag) headers["If-None-Match"] = etag;
+  if (apiToken) headers.Authorization = `Bearer ${apiToken}`;
   let res;
   try {
     res = await fetch(`http://127.0.0.1:${desktopPort}/api/browser/db?raw=1`, {
       method: "GET",
       cache: "no-store",
-      headers: etag ? { "If-None-Match": etag } : {},
+      headers,
       signal,
     });
   } catch (err) {
@@ -840,7 +845,7 @@ async function fetchSnapshotFromDesktopHttp(desktopPort, signal) {
     // request outright: forget the ETag and retry once as a plain download.
     if (etag && !signal?.aborted) {
       loadedSnapshot = null;
-      return fetchSnapshotFromDesktopHttp(desktopPort, signal);
+      return fetchSnapshotFromDesktopHttp(desktopPort, signal, apiToken);
     }
     throw err;
   }
@@ -855,12 +860,12 @@ async function fetchSnapshotFromDesktopHttp(desktopPort, signal) {
   return { bytes, source: DESKTOP_HTTP_SOURCE, etag: res.headers.get("etag") };
 }
 
-async function fetchBridgeDbSnapshot(bridge, { preferDesktopFirst = false, allowDesktopFallback = true, desktopPort = DEFAULT_DESKTOP_PORT } = {}) {
+async function fetchBridgeDbSnapshot(bridge, { preferDesktopFirst = false, allowDesktopFallback = true, desktopPort = DEFAULT_DESKTOP_PORT, apiToken = "" } = {}) {
   const tryDesktop = async (timeoutMs) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetchSnapshotFromDesktopHttp(desktopPort, controller.signal);
+      return await fetchSnapshotFromDesktopHttp(desktopPort, controller.signal, apiToken);
     } finally {
       clearTimeout(timer);
     }
@@ -982,6 +987,7 @@ async function maybeInitExtensionBridge(sqliteCtx) {
     preferDesktopFirst,
     allowDesktopFallback,
     desktopPort: extSettings.desktopPort,
+    apiToken: extSettings.apiToken,
   };
 
   setLoadingStatus("Loading your Zinc library…");

@@ -127,8 +127,34 @@ pub(super) fn reject_request(req: &ApiRequest) -> Option<ApiResponse> {
     None
 }
 
+/// Runs the Host/Origin/Content-Type guards and, for protected routes (`/api` writes, `/mcp`,
+/// `/api/browser/db`, `/zotero-next/integration/*`), enforces the per-user access token.
+pub(super) fn reject_request_with_auth(
+    req: &ApiRequest,
+    ui_selection: &UiSelectionState,
+) -> Option<ApiResponse> {
+    if let Some(rejected) = reject_request(req) {
+        return Some(rejected);
+    }
+    if crate::local_auth::requires_access_token(req) {
+        let valid = crate::local_auth::extract_request_token(req)
+            .is_some_and(|candidate| ui_selection.verify_access_token(candidate));
+        if !valid {
+            return Some(crate::local_auth::unauthorized_response());
+        }
+    }
+    None
+}
+
 pub(super) fn handle_cors_preflight(req: &ApiRequest) -> Option<ApiResponse> {
-    zn_base::util::taskpane_cors::task_pane_preflight(req)
+    let mut res = zn_base::util::taskpane_cors::task_pane_preflight(req)?;
+    if res.status == 204 {
+        res.headers.insert(
+            "Access-Control-Allow-Headers".into(),
+            "Content-Type, Authorization, X-Zinc-Token".into(),
+        );
+    }
+    Some(res)
 }
 
 pub(super) fn attach_cors_headers(req: &ApiRequest, res: &mut ApiResponse) {
@@ -202,9 +228,9 @@ mod tests {
         let mut stream = TcpStream::connect(address).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     #[test]
@@ -282,6 +308,99 @@ mod tests {
         assert!(!extension_get
             .to_ascii_lowercase()
             .contains("access-control-allow-origin"));
+    }
+
+    #[test]
+    fn local_server_requires_access_token_for_api_writes_mcp_and_db_dump() {
+        let server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start local test server");
+        let host = server
+            .base_url()
+            .strip_prefix("http://")
+            .unwrap()
+            .to_owned();
+        let token = server.access_token();
+        assert!(token.len() >= 32);
+
+        // Protected routes without a token or with a wrong token return 401.
+        for (method, path, body) in [
+            ("POST", "/api/items", Some(r#"{"data":{"itemType":"book","title":"NoAuth"}}"#)),
+            ("POST", "/mcp", Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)),
+            ("GET", "/api/browser/db", None),
+            ("POST", "/api/ui/reveal", Some(r#"{"key":"ABCD1234"}"#)),
+        ] {
+            let (ct, payload) = match body {
+                Some(b) => (format!("Content-Type: application/json\r\nContent-Length: {}\r\n", b.len()), b),
+                None => (String::new(), ""),
+            };
+            let unauth = request(
+                &server,
+                &format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n{ct}Connection: close\r\n\r\n{payload}"),
+            );
+            assert!(
+                unauth.starts_with("HTTP/1.1 401"),
+                "unauthenticated {method} {path} must return 401: {unauth}"
+            );
+            let wrong = request(
+                &server,
+                &format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer wrong-token-000000000000000000000000\r\n{ct}Connection: close\r\n\r\n{payload}"
+                ),
+            );
+            assert!(
+                wrong.starts_with("HTTP/1.1 401"),
+                "wrong token on {method} {path} must return 401: {wrong}"
+            );
+        }
+
+        // Valid Authorization: Bearer <token> and X-Zinc-Token pass.
+        let mcp_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let mcp_ok = request(
+            &server,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mcp_body}",
+                mcp_body.len()
+            ),
+        );
+        assert!(mcp_ok.starts_with("HTTP/1.1 200"), "{mcp_ok}");
+
+        let db_ok = request(
+            &server,
+            &format!(
+                "GET /api/browser/db HTTP/1.1\r\nHost: {host}\r\nX-Zinc-Token: {token}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(db_ok.starts_with("HTTP/1.1 200"), "{db_ok}");
+
+        // Zotero-compatible routes stay open without the Zinc access token.
+        let ping_ok = request(
+            &server,
+            &format!("GET /connector/ping HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        );
+        assert!(ping_ok.starts_with("HTTP/1.1 200"), "{ping_ok}");
+
+        let save_body = r#"{"items":[{"itemType":"book","title":"Zotero Connector Book"}]}"#;
+        let save_ok = request(
+            &server,
+            &format!(
+                "POST /connector/saveItems HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{save_body}",
+                save_body.len()
+            ),
+        );
+        assert!(save_ok.starts_with("HTTP/1.1 201"), "{save_ok}");
+
+        let local_api_ok = request(
+            &server,
+            &format!(
+                "GET /api/users/0/items HTTP/1.1\r\nHost: {host}\r\nZotero-API-Version: 3\r\nConnection: close\r\n\r\n"
+            ),
+        );
+        assert!(local_api_ok.starts_with("HTTP/1.1 200"), "{local_api_ok}");
     }
 
     #[test]

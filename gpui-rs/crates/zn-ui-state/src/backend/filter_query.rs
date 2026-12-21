@@ -29,7 +29,7 @@ pub(super) enum ItemsQuery {
     },
     List {
         opts: ListOptions,
-        group_by_key: Option<&'static str>,
+        group_mode: list_load::ListGroupMode,
         /// Load every page now instead of a first page (the rest follows in the background).
         load_everything: bool,
         /// Pre-fetch the first row's `ItemDetail` on the worker thread (for view/library switches).
@@ -71,7 +71,7 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
         }
         ItemsQuery::List {
             mut opts,
-            group_by_key,
+            group_mode,
             load_everything,
             fetch_first_detail,
         } => {
@@ -88,10 +88,19 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
             } else {
                 None
             };
-            let groups = group_by_key
-                .and_then(|by| list_item_groups(db, by, opts.dir.as_deref(), &opts).ok())
-                .map(|g| g.groups)
-                .unwrap_or_default();
+            let groups = match group_mode {
+                list_load::ListGroupMode::None => Vec::new(),
+                list_load::ListGroupMode::Sql(by) => {
+                    list_item_groups(db, by, opts.dir.as_deref(), &opts)
+                        .ok()
+                        .map(|g| g.groups)
+                        .unwrap_or_default()
+                }
+                list_load::ListGroupMode::Heuristic(group_by) => loaded
+                    .as_ref()
+                    .map(|(items, _)| compute_groups_from_items(items, group_by))
+                    .unwrap_or_default(),
+            };
             ItemsQueryResult::List {
                 loaded,
                 groups,
@@ -270,7 +279,7 @@ impl AppState {
                 views,
                 group_by: self.group_by,
                 sort_levels: self.sort_levels.clone(),
-                fetch_first_detail: self.select_first_after_query,
+                fetch_first_detail: self.list_load.select_first_after_query,
             };
         }
         // A small first page keeps the UI responsive; the rest of the view hydrates in the
@@ -285,11 +294,15 @@ impl AppState {
             (false, FIRST_PAGE_ITEMS)
         };
         let opts = self.build_list_options(first_limit, 0);
+        let group_mode = self
+            .group_by
+            .api_key()
+            .map_or(list_load::ListGroupMode::None, list_load::ListGroupMode::Sql);
         ItemsQuery::List {
             opts,
-            group_by_key: self.group_by.api_key(),
+            group_mode,
             load_everything,
-            fetch_first_detail: self.select_first_after_query,
+            fetch_first_detail: self.list_load.select_first_after_query,
         }
     }
 
@@ -388,81 +401,14 @@ impl AppState {
         }
     }
 
-    /// Put a finished query on screen. Any search still waiting or running is now outdated, so
-    /// it is cancelled (its result is dropped when it arrives) and the spinner goes away.
-    pub(super) fn apply_items_result(&mut self, result: ItemsQueryResult) {
-        let fulltext = matches!(result, ItemsQueryResult::Fulltext(_));
-        self.boot_generation = self.boot_generation.wrapping_add(1);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.cancel_background_hydration();
-        self.search_generation = self.search_generation.wrapping_add(1);
-        self.search_pending = false;
-        let select_first = std::mem::take(&mut self.select_first_after_query);
-        let mut first_detail_loaded: Option<ItemDetail> = None;
-        match result {
-            ItemsQueryResult::Fulltext(found) => {
-                if let Some((total, hits)) = found {
-                    self.fulltext_total = total;
-                    self.fulltext_hits = hits;
-                }
-            }
-            ItemsQueryResult::List {
-                loaded,
-                groups,
-                first_detail,
-            } => {
-                self.fulltext_hits.clear();
-                self.fulltext_total = 0;
-                first_detail_loaded = first_detail;
-                if let Some((items, total)) = loaded {
-                    self.total_items = total;
-                    self.items = items;
-                }
-                self.groups = groups;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if self.background_reads_ok()
-                        && (self.items.len() as i64) < self.total_items
-                    {
-                        self.spawn_background_hydration();
-                    }
-                }
-            }
-        }
-        if select_first && !fulltext {
-            if let Some(first) = self.items.first().map(|i| i.key.clone()) {
-                self.selected_keys = vec![first.clone()];
-                self.primary_selected = Some(first);
-                self.focus_index = 0;
-                self.invalidate_selection_cache();
-                if let Some(det) = first_detail_loaded {
-                    self.selected_detail = Some(det);
-                } else {
-                    self.load_selected_detail_sync();
-                }
-            } else {
-                self.selected_keys.clear();
-                self.primary_selected = None;
-                self.focus_index = 0;
-                self.invalidate_selection_cache();
-                self.selected_detail = None;
-            }
-            self.sync_services_selection();
-        } else {
-            self.reconcile_selection(fulltext);
-        }
-    }
-
     /// Run the active list query off the UI thread on file-backed desktop libraries, or
     /// synchronously on `:memory:`, demo, and browser libraries (with cooperative page
     /// hydration on `wasm32`).
     pub(super) fn reload_items_async_or_sync(&mut self, cx: &mut Context<Self>) {
         if self.async_ui_ops_ok() {
-            #[cfg(not(target_arch = "wasm32"))]
-            self.cancel_background_hydration();
-            self.search_generation = self.search_generation.wrapping_add(1);
+            let generation = self.list_load.begin_list_load();
             self.search_pending = true;
-            self.spawn_filter_query(self.search_generation, Duration::ZERO, cx);
+            self.spawn_filter_query(generation, Duration::ZERO, cx);
         } else {
             self.reload_items_sync();
             #[cfg(target_arch = "wasm32")]
@@ -477,23 +423,19 @@ impl AppState {
         if self.fulltext_results_shown() || (self.items.len() as i64) >= self.total_items {
             return;
         }
-        if self.wasm_hydration_gen == self.boot_generation {
+        let load_gen = self.list_load.generation;
+        if self.list_load.wasm_hydration_gen == load_gen {
             return;
         }
-        let search_gen = self.search_generation;
-        let boot_gen = self.boot_generation;
         let library_id = self.library_id;
-        self.wasm_hydration_gen = boot_gen;
+        self.list_load.wasm_hydration_gen = load_gen;
         let mut opts = self.build_list_options(WASM_HYDRATE_PAGE_SIZE, self.items.len() as i64);
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor().timer(Duration::ZERO).await;
                 let keep_going = this
                     .update(cx, |st, cx| {
-                        if st.search_generation != search_gen
-                            || st.boot_generation != boot_gen
-                            || st.library_id != library_id
-                        {
+                        if !st.list_load.is_current(load_gen) || st.library_id != library_id {
                             return false;
                         }
                         let offset = st.items.len() as i64;
@@ -544,9 +486,9 @@ impl AppState {
         }
         let was_pending = self.search_pending;
         self.filter_query = q;
-        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.list_load.begin_list_load();
         self.search_pending = true;
-        self.spawn_filter_query(self.search_generation, FILTER_QUERY_DEBOUNCE, cx);
+        self.spawn_filter_query(generation, FILTER_QUERY_DEBOUNCE, cx);
         if !was_pending {
             // The spinner and the clear button appear; later keystrokes change nothing else.
             cx.notify();
@@ -558,8 +500,8 @@ impl AppState {
         if !self.search_pending {
             return;
         }
-        self.search_generation = self.search_generation.wrapping_add(1);
-        self.spawn_filter_query(self.search_generation, Duration::ZERO, cx);
+        let generation = self.list_load.begin_list_load();
+        self.spawn_filter_query(generation, Duration::ZERO, cx);
     }
 
     /// Wait `delay`, then run the query for `generation` (unless a newer one replaced it) and
@@ -590,8 +532,8 @@ impl AppState {
         &mut self,
         generation: u64,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Task<Option<ItemsQueryResult>>> {
-        if generation != self.search_generation {
+    ) -> Option<gpui::Task<Option<list_load::ListLoadOutcome>>> {
+        if !self.list_load.is_current(generation) {
             return None;
         }
         self.filter_query_runs += 1;
@@ -605,11 +547,11 @@ impl AppState {
             cx.notify();
             return None;
         }
-        let query = self.items_query();
-        let db_path = self.db_path.clone();
+        let req = self.build_list_load_request(generation, self.items_query(), None, false, true);
+        let db_path = req.db_path.clone();
         Some(cx.background_spawn(async move {
             let db = RusqliteBackend::open_readonly(&db_path).ok()?;
-            Some(run_items_query(&db, query))
+            Some(list_load::execute_list_load(&db, req))
         }))
     }
 
@@ -618,8 +560,8 @@ impl AppState {
         &mut self,
         generation: u64,
         cx: &mut Context<Self>,
-    ) -> Option<gpui::Task<Option<ItemsQueryResult>>> {
-        if generation != self.search_generation {
+    ) -> Option<gpui::Task<Option<list_load::ListLoadOutcome>>> {
+        if !self.list_load.is_current(generation) {
             return None;
         }
         self.filter_query_runs += 1;
@@ -634,22 +576,24 @@ impl AppState {
         None
     }
 
-    /// Store a finished background query. Does nothing when `generation` is not the newest
-    /// request, so a slow, outdated result never replaces a newer one. `None` means the read-only
-    /// connection could not be opened: the query runs here instead.
+    /// Store a finished background query through the unified [`AppState::apply_list_load`] path.
+    /// Does nothing when `generation` is not the newest request, so a slow, outdated result never
+    /// replaces a newer one. `None` means the read-only connection could not be opened: the query
+    /// runs here instead.
     fn apply_filter_query(
         &mut self,
         generation: u64,
-        result: Option<ItemsQueryResult>,
+        outcome: Option<list_load::ListLoadOutcome>,
         cx: &mut Context<Self>,
     ) {
-        if generation != self.search_generation {
+        if !self.list_load.is_current(generation) {
             return;
         }
-        match result {
-            Some(result) => {
-                self.apply_items_result(result);
-                self.bump_items_revision();
+        match outcome {
+            Some(outcome) => {
+                if !self.apply_list_load(outcome) {
+                    return;
+                }
             }
             None => self.reload_items_sync(),
         }

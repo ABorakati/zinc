@@ -33,6 +33,20 @@ pub fn is_supported_host_capability(cap: &str) -> bool {
     is_known_capability(cap) || EXTENDED_HOST_CAPABILITIES.contains(&cap)
 }
 
+/// Clipboard payload exchanged across `zinc:plugin/clipboard` (`lifecycle.wit`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipboardContent {
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub image_png: Option<Vec<u8>>,
+}
+
+/// Host clipboard bridge plugged into [`PluginHostContext`] by the desktop UI or tests.
+pub trait PluginClipboardBackend: Send + Sync {
+    fn read(&self) -> Result<ClipboardContent, String>;
+    fn write(&self, content: &ClipboardContent) -> Result<(), String>;
+}
+
 /// Shared host context injected into [`crate::PluginHostRuntime`].
 #[derive(Clone)]
 pub struct PluginHostContext {
@@ -43,6 +57,9 @@ pub struct PluginHostContext {
     pub locale: Arc<Mutex<String>>,
     memory_secrets: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     pub shell_open_handler: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
+    pub clipboard_backend: Option<Arc<dyn PluginClipboardBackend>>,
+    pub clipboard_confirm_handler: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+    pub default_cite_style: Arc<Mutex<String>>,
 }
 
 impl std::fmt::Debug for PluginHostContext {
@@ -82,6 +99,9 @@ impl PluginHostContext {
             locale: Arc::new(Mutex::new("en-US".to_owned())),
             memory_secrets: Arc::new(Mutex::new(BTreeMap::new())),
             shell_open_handler: None,
+            clipboard_backend: None,
+            clipboard_confirm_handler: None,
+            default_cite_style: Arc::new(Mutex::new("apa".to_owned())),
         }
     }
 
@@ -98,6 +118,25 @@ impl PluginHostContext {
         self.shell_open_handler = Some(Arc::new(handler));
         self
     }
+
+    /// Attaches a clipboard backend for `clipboard.read` and `clipboard.write`.
+    pub fn with_clipboard_backend(mut self, backend: Arc<dyn PluginClipboardBackend>) -> Self {
+        self.clipboard_backend = Some(backend);
+        self
+    }
+
+    /// Attaches a session-scoped confirmation handler for first `clipboard.read`.
+    pub fn with_clipboard_confirm_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.clipboard_confirm_handler = Some(Arc::new(handler));
+        self
+    }
+
+    pub fn clear_plugin_state(&self, _plugin_id: &str) {}
+
+    pub fn drop_stream_resource(&self, _plugin_id: &str, _rep: u32) {}
 
     /// Sets the active UI locale tag (e.g. `"en-US"`, `"fr"`).
     pub fn set_locale(&self, locale: impl Into<String>) {

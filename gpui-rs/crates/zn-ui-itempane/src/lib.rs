@@ -1,6 +1,7 @@
 mod header;
 mod info_actions;
 mod native_note;
+mod note_session;
 pub mod note_tab;
 mod note_toolbar;
 pub mod plugin_view;
@@ -15,7 +16,7 @@ mod util;
 mod views;
 
 pub use header::item_copy_menu_items;
-pub use native_note::NoteSaveOutcome;
+pub use note_session::NoteSaveOutcome;
 pub use note_tab::NoteTabView;
 pub use previews::{
     HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MAX_H, HEADER_MIN_H,
@@ -39,8 +40,8 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
 use zn_ui_state::{
-    AppState, ItemFieldSnapshot, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction,
-    PopupMenuItem, SectionDestination, ToastKind, UndoAction,
+    AppState, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction, PopupMenuItem,
+    SectionDestination, ToastKind,
 };
 use zn_ui_theme::{
     ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, ZnTextInput,
@@ -51,7 +52,6 @@ use crate::note_toolbar::NotePanel;
 use crate::header::{
     pane_vertical_scrollbar, render_header, render_header_splitter, render_section_tabs,
 };
-use crate::rich_note::{is_newer_note, note_editable_source, note_html_from_source};
 use crate::sections::{
     render_abstract_section, render_attachments_section, render_collections_section,
     render_info_section, render_notes_section, render_plugin_sections, render_related_section,
@@ -109,17 +109,6 @@ pub(crate) enum AttachFormMode {
     LinkedUrl,
 }
 
-/// The note `note_input` was filled from.
-pub(crate) struct NoteDraft {
-    pub key: String,
-    /// The stored HTML the text came from, or was last saved as.
-    pub stored_html: String,
-    /// The text as filled, or as last saved.
-    pub text: String,
-    /// The box holds the note's HTML rather than Markdown.
-    pub is_html: bool,
-}
-
 pub struct ItemPaneView {
     pub(crate) state: Entity<AppState>,
     pub(crate) field_input: Entity<ZnTextInput>,
@@ -137,8 +126,6 @@ pub struct ItemPaneView {
     pub(crate) open_note_key: Option<String>,
     pub(crate) note_view_mode: NoteViewMode,
     pub(crate) note_color_panel: NoteColorPanel,
-    /// What `note_input` was filled with, so typed text is written only when it was changed.
-    pub(crate) note_draft: Option<NoteDraft>,
     pub(crate) expanded_creators: bool,
     pub(crate) header_authors_expanded: bool,
     pub(crate) header_height: f32,
@@ -182,8 +169,8 @@ pub struct ItemPaneView {
     /// Bounded cache of Citing Articles and Related Records per `(item_key, doi)`.
     pub(crate) discovery_cache: related_discovery::DiscoveryCache,
     pub(crate) bulk_collection_picker_open: bool,
-    /// Built-in rich editor state (only used when "Edit notes natively" is on); see `native_note.rs`.
-    pub(crate) native: native_note::NativeNote,
+    /// Unified note editing session (shared with `NoteTabView`, handles both rich and source modes).
+    pub(crate) note_session: note_session::NoteSession,
     pub(crate) native_panel: NotePanel,
     pub(crate) link_input: Entity<ZnTextInput>,
     /// First-name box of the creator row being edited (`field_input` holds the last name, or the
@@ -362,7 +349,6 @@ impl ItemPaneView {
             open_note_key: None,
             note_view_mode: NoteViewMode::Rich,
             note_color_panel: NoteColorPanel::None,
-            note_draft: None,
             expanded_creators: false,
             header_authors_expanded: false,
             header_height: init_header_h,
@@ -397,7 +383,7 @@ impl ItemPaneView {
             related_tab: related_discovery::RelatedSubTab::default(),
             discovery_cache: related_discovery::DiscoveryCache::default(),
             bulk_collection_picker_open: false,
-            native: native_note::NativeNote::default(),
+            note_session: note_session::NoteSession::default(),
             native_panel: NotePanel::None,
             link_input,
             creator_first_input,
@@ -467,10 +453,8 @@ impl ItemPaneView {
                     _ => None,
                 }
             });
-            // Save both note editors' pending edits before the pane moves to another item.
-            self.save_note_draft(true, cx);
-            self.note_draft = None;
-            self.drop_native_editor(cx);
+            // Save any pending note edits (rich editor or source box) before moving to another item.
+            self.drop_note_session(cx);
             self.last_item_key = cur_key;
             self.attachment_previews.on_item_switch();
             self.clear_note_caches();
@@ -726,12 +710,18 @@ impl ItemPaneView {
             }
             TextInputEvent::Cancel => {
                 // Escape discards what was typed.
-                self.note_draft = None;
+                if self.note_session.editor.is_none() {
+                    self.note_session.clear();
+                }
                 self.note_view_mode = NoteViewMode::Rich;
                 self.note_color_panel = NoteColorPanel::None;
                 cx.notify();
             }
             TextInputEvent::Changed(_) => {
+                if self.note_session.editor.is_none() {
+                    self.note_session.dirty = true;
+                    self.note_session.dirty_from_source = true;
+                }
                 if self.note_view_mode == NoteViewMode::Split {
                     cx.notify();
                 }
@@ -856,8 +846,7 @@ impl ItemPaneView {
                 cx.notify();
             });
         }
-        self.save_note_draft(true, cx);
-        self.flush_native_note_closing(cx, true);
+        self.flush_note_session(true, cx);
     }
 
     pub(crate) fn commit_field_edit(&mut self, cx: &mut Context<Self>) {
@@ -1566,110 +1555,33 @@ impl ItemPaneView {
         self.note_preview_cache.borrow_mut().clear();
     }
 
-    /// Fill the note's text box from `stored_html`. Text typed for the note the box held is
-    /// written first; text typed for this note and not yet written stays.
+    /// Fill the note's text box from `stored_html` when editing in source mode (rich editor off or
+    /// parse fallback). Text typed for the previous note is written first; text typed for this note
+    /// and not yet written stays.
     pub(crate) fn fill_note_input(
         &mut self,
         note_key: &str,
         stored_html: &str,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .note_draft
-            .as_ref()
-            .is_some_and(|d| d.key == note_key && self.note_input.read(cx).text() != d.text)
+        if self.note_session.has_rich_editor_for(note_key)
+            || (self.native_setting_on(cx) && !self.note_session.is_parse_failed_for(note_key))
         {
             return;
         }
-        self.save_note_draft(false, cx);
-        let (text, is_html) = note_editable_source(stored_html);
-        self.note_input.update(cx, |inp, cx| {
-            inp.set_text(text.clone(), cx);
-        });
-        self.note_draft = Some(NoteDraft {
-            key: note_key.to_owned(),
-            stored_html: stored_html.to_owned(),
-            text,
-            is_html,
-        });
-    }
-
-    /// Write what was typed in the note's text box, if it was changed.
-    pub(crate) fn save_note_draft(
-        &mut self,
-        closing: bool,
-        cx: &mut Context<Self>,
-    ) -> native_note::NoteSaveOutcome {
-        use native_note::{NoteSaveOutcome, NoteWrite};
-        let Some(mut draft) = self.note_draft.take() else {
-            return NoteSaveOutcome::Nothing;
-        };
-        let text = self.note_input.read(cx).text();
-        if text == draft.text {
-            self.note_draft = Some(draft);
-            return NoteSaveOutcome::Nothing;
+        if self
+            .note_session
+            .has_unsaved_source_for(note_key, &self.note_input, cx)
+        {
+            return;
         }
-        let text = text.to_owned();
-        if is_newer_note(&draft.stored_html) {
-            native_note::report_unsaved(
-                &self.state,
-                "It was saved by a newer version of Zotero, so it can't be changed here yet.",
-                closing,
-                cx,
-            );
-            self.note_draft = Some(draft);
-            return NoteSaveOutcome::Failed;
-        }
-        let html = note_html_from_source(&text, draft.is_html);
-        let outcome = match native_note::write_note(
-            &self.state,
-            &draft.key,
-            &draft.stored_html,
-            html,
-            closing,
+        self.flush_note_session(false, cx);
+        self.note_session.load_source(
+            note_key.to_owned(),
+            stored_html.to_owned(),
+            &self.note_input,
             cx,
-        ) {
-            NoteWrite::Unchanged(stored) => {
-                draft.stored_html = stored;
-                draft.text = text;
-                NoteSaveOutcome::Nothing
-            }
-            NoteWrite::Saved(stored) => {
-                self.invalidate_note_cache(&draft.key);
-                let before = std::mem::replace(&mut draft.stored_html, stored);
-                draft.text = text;
-                let change = ItemFieldSnapshot {
-                    item_key: draft.key.clone(),
-                    field: "note".to_owned(),
-                    before: Some(Value::String(before)),
-                    after: Some(Value::String(draft.stored_html.clone())),
-                };
-                self.state.update(cx, |s, _| {
-                    s.undo_stack.push(
-                        "Edit note",
-                        UndoAction::ItemFieldEdits {
-                            changes: vec![change],
-                        },
-                    );
-                });
-                NoteSaveOutcome::Saved
-            }
-            NoteWrite::Copied { key, html } => {
-                self.invalidate_note_cache(&draft.key);
-                // The box now holds the copy, so the pane shows it too.
-                if self.open_note_key.as_ref() == Some(&draft.key) {
-                    self.open_note_key = Some(key.clone());
-                }
-                draft.key = key;
-                draft.stored_html = html;
-                draft.text = text;
-                NoteSaveOutcome::SavedAsCopy
-            }
-            NoteWrite::Gone => return NoteSaveOutcome::Nothing,
-            NoteWrite::Failed(_) => NoteSaveOutcome::Failed,
-        };
-        self.note_draft = Some(draft);
-        outcome
+        );
     }
 
     pub(crate) fn open_note_with_mode(
@@ -1680,19 +1592,23 @@ impl ItemPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let use_source =
+            !self.native_setting_on(cx) || self.note_session.is_parse_failed_for(note_key);
         let entering = !self.is_note_editing()
-            || self.note_draft.as_ref().is_none_or(|d| d.key != note_key);
+            || self.note_session.note_key.as_deref() != Some(note_key);
         self.open_note_key = Some(note_key.to_owned());
         self.note_view_mode = mode;
-        if entering {
+        if use_source && entering {
             self.fill_note_input(note_key, raw_html, cx);
         }
         if mode != NoteViewMode::Rich {
             if self.only_section.is_none() {
                 self.compact_top_pane(cx);
             }
-            let fh = self.note_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
+            if use_source {
+                let fh = self.note_input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+            }
         }
         cx.notify();
     }
@@ -1768,23 +1684,19 @@ impl ItemPaneView {
             return;
         };
         let native = self.native_editing(&nk);
-        let outcome = if native {
-            self.flush_native_note(cx)
-        } else {
-            self.save_note_draft(false, cx)
-        };
+        let outcome = self.flush_note_session(false, cx);
         match outcome {
             // The edits stay in the editor, and the failure has been reported.
-            native_note::NoteSaveOutcome::Failed => {}
+            note_session::NoteSaveOutcome::Failed => {}
             // Already explained by its own message.
-            native_note::NoteSaveOutcome::SavedAsCopy => {
+            note_session::NoteSaveOutcome::SavedAsCopy => {
                 self.state.update(cx, |s, _| s.editing_note_key = None);
             }
             // A note that can only be viewed: nothing to save, so say nothing.
-            native_note::NoteSaveOutcome::Nothing if native && self.native.newer_schema => {
+            note_session::NoteSaveOutcome::Nothing if native && self.note_session.newer_schema => {
                 self.state.update(cx, |s, _| s.editing_note_key = None);
             }
-            native_note::NoteSaveOutcome::Nothing | native_note::NoteSaveOutcome::Saved => {
+            note_session::NoteSaveOutcome::Nothing | note_session::NoteSaveOutcome::Saved => {
                 self.state.update(cx, |s, cx| {
                     s.editing_note_key = None;
                     s.toast("Note saved", None, ToastKind::Success, cx);
@@ -3226,6 +3138,7 @@ mod pane_tests {
 
     fn demo_state(cx: &mut TestAppContext) -> Entity<AppState> {
         cx.update(|cx| {
+            cx.set_global(zn_ui_theme::ThemeTokens::default());
             let mut state = AppState::open(None, true).expect("demo state");
             state.native_note_editor = false;
             cx.new(|_| state)

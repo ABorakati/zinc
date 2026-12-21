@@ -158,7 +158,7 @@ fn tool_btn(
         .size(px(24.))
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(if pressed {
             theme.primary_line
@@ -199,7 +199,7 @@ fn wide_btn(
         .items_center()
         .gap(px(4.))
         .px(px(6.))
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_color(if pressed {
             theme.primary_line
@@ -231,7 +231,7 @@ pub(crate) fn render_note_toolbar(
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
-    let st = ToolbarState::from_json(&view.native.sel);
+    let st = ToolbarState::from_json(&view.note_session.sel);
     let panel = view.native_panel;
 
     // One simple command button.
@@ -445,7 +445,7 @@ pub(crate) fn render_note_toolbar(
                 div()
                     .flex_1()
                     .min_w(px(160.))
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .border_1()
                     .border_color(theme.ring)
                     .bg(theme.background)

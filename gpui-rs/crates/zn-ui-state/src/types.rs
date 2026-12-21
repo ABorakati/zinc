@@ -1072,6 +1072,10 @@ pub enum ActiveDialog {
         key: String,
         name: String,
     },
+    /// In-app confirmation before a local API request opens an executable or script attachment.
+    ConfirmProgramOpen(zn_services::PendingProgramOpen),
+    /// In-app confirmation before pairing a local client or browser extension with the API token.
+    ConfirmClientPairing(zn_services::PendingClientPairing),
     CustomizeCards,
     ImportFile,
     ExportLibrary {

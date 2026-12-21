@@ -344,6 +344,9 @@ interface LibraryTransportMethods {
 export const transport: ZincTransport & Partial<LibraryTransportMethods> = new ZincTransport({
 	ensureBrowserDb: () => ensureOffscreenDocument(),
 	connectBrowserDb: () => connectBrowserDbPort(),
+	onApiToken: (token) => {
+		void saveSettings({ apiToken: token });
+	},
 });
 
 const translatorManager = new TranslatorManager();
@@ -394,6 +397,9 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 			? obj.autoDownloadTranslators
 			: DEFAULT_SETTINGS.autoDownloadTranslators;
 
+	const apiToken =
+		typeof obj.apiToken === "string" ? obj.apiToken.trim() : "";
+
 	return {
 		mode,
 		desktopPort,
@@ -402,6 +408,7 @@ function sanitizeSettings(raw: unknown): ExtensionSettings {
 		autoAttachPdf,
 		showPageToast,
 		autoDownloadTranslators,
+		...(apiToken ? { apiToken } : {}),
 	};
 }
 
@@ -2272,6 +2279,25 @@ export function installBackgroundListeners(): void {
 							error: err instanceof Error ? err.message : String(err),
 						}),
 				);
+				return true;
+			}
+			case "zinc:pairDesktop": {
+				loadSettings()
+					.then((settings) => transport.pairWithDesktop(settings))
+					.then(async (res) => {
+						if (res.ok) {
+							await saveSettings({ apiToken: res.token });
+							sendResponse({ ok: true, source: res.source, paired: true });
+						} else {
+							sendResponse({ ok: false, error: res.error });
+						}
+					})
+					.catch((err) =>
+						sendResponse({
+							ok: false,
+							error: err instanceof Error ? err.message : String(err),
+						}),
+					);
 				return true;
 			}
 			default:

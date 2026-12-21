@@ -547,22 +547,22 @@ impl AppState {
 
     /// Generation of the newest preview request; results of older requests are dropped.
     pub fn cite_preview_generation(&self) -> u64 {
-        self.cite_preview_generation
+        self.cite_rt.cite_preview_generation
     }
 
     /// Start a new citation preview in the background (even if one for the same settings exists,
     /// e.g. after a style file was reinstalled). `cite_preview_pending` stays `true` until it
     /// finishes; a newer request makes this one's result be dropped.
     pub fn refresh_cite_preview(&mut self, cx: &mut Context<Self>) {
-        self.cite_preview_generation += 1;
-        let generation = self.cite_preview_generation;
+        self.cite_rt.cite_preview_generation += 1;
+        let generation = self.cite_rt.cite_preview_generation;
         let request = self.wanted_cite_preview();
         let items = sample_preview_items(self.cite_preview_sample, self.selected_detail.as_ref());
         let runtime = Arc::clone(&self.cite_runtime);
         let style = request.style.clone();
         let engine = runtime_engine(request.engine);
         let compare_all = request.compare_all;
-        self.cite_preview_request = Some(request);
+        self.cite_rt.cite_preview_request = Some(request);
         self.cite_preview_pending = true;
 
         let job = cx.background_spawn(async move {
@@ -583,6 +583,7 @@ impl AppState {
     pub fn ensure_cite_preview(&mut self, cx: &mut Context<Self>) {
         let wanted = self.wanted_cite_preview();
         if self
+            .cite_rt
             .cite_preview_request
             .as_ref()
             .is_some_and(|have| have.covers(&wanted))
@@ -600,7 +601,7 @@ impl AppState {
         result: CitePreviewResult,
         cx: &mut Context<Self>,
     ) -> bool {
-        if generation != self.cite_preview_generation {
+        if generation != self.cite_rt.cite_preview_generation {
             return false;
         }
         self.cite_preview_pending = false;
@@ -737,11 +738,11 @@ impl AppState {
         );
 
         if !matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_))) {
-            self.universal_picker_seq = self.universal_picker_seq.saturating_add(1);
+            self.cite_rt.universal_picker_seq = self.cite_rt.universal_picker_seq.saturating_add(1);
             let id = format!(
                 "{}{}",
                 crate::UNIVERSAL_CITE_DIALOG_PREFIX,
-                self.universal_picker_seq
+                self.cite_rt.universal_picker_seq
             );
             let format = self.effective_universal_picker_format();
             let cols = zn_db::db::keys::derive_columns(&detail.data);

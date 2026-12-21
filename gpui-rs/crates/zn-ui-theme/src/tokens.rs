@@ -1524,6 +1524,12 @@ impl ThemeTokens {
         if self.dark { 0.88 } else { 0.91 }
     }
 
+    /// Inner corner radius for a child that paints a background or drop outline flush
+    /// against the inside of a pane card's 1px border (`(radius_panel - 1).max(0)`).
+    pub fn radius_panel_inner(&self) -> f32 {
+        (self.radius_panel - crate::primitives::CARD_BORDER_WIDTH).max(0.0)
+    }
+
     /// Pane card elevation: the soft drop shadows of [`Self::raised_shadow`] without the
     /// 1px spread ring. Cards draw a real 1px border, and GPUI grows a spread shadow's
     /// bounds without growing its corner radius, so the ring would draw a second,
@@ -2356,6 +2362,10 @@ mod tests {
             assert_eq!(
                 (t.radius_sm, t.radius_md, t.radius_lg, t.radius_panel),
                 expected
+            );
+            assert_eq!(
+                t.radius_panel_inner(),
+                (expected.3 - crate::primitives::CARD_BORDER_WIDTH).max(0.0)
             );
         }
 

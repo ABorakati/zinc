@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, AppContext, AsyncApp, ClipboardItem, Context, Entity, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px, relative, rgba,
+    AnyElement, AppContext, AsyncApp, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    PathPromptOptions, Render, Role, SharedString, StatefulInteractiveElement, Styled, Toggled,
+    WeakEntity, Window, div, px, relative, rgba,
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
@@ -17,8 +18,9 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
-    collection_folder_color, divider, glow_layer_rounded, hot_call, icon,
-    is_web_snapshot_content_type, item_type_icon, parse_hex_color, toggle_switch, with_alpha,
+    collection_folder_color, divider, focus_ring_shadows, glow_layer_rounded, hot_call, icon,
+    is_tab_key, is_web_snapshot_content_type, item_type_icon, parse_hex_color, toggle_switch,
+    with_alpha,
 };
 
 use crate::RemoveTagColorTarget;
@@ -26,6 +28,7 @@ use crate::RemoveTagColorTarget;
 mod add_items_dialog;
 pub mod edge_cite_sidebar;
 pub(crate) mod integration_dialog;
+mod plugin_dialog_render;
 mod reference_update_dialog;
 mod trash_confirm_dialog;
 mod whats_new;
@@ -135,6 +138,9 @@ pub struct OverlayHostView {
     tabs_switcher_input: Entity<ZnTextInput>,
     last_tabs_switcher_open: bool,
     needs_tabs_switcher_focus: bool,
+    pub(crate) dialog_focus_handle: FocusHandle,
+    needs_dialog_focus: bool,
+    last_group_att_open: bool,
     pub(crate) last_dialog_tag: Option<String>,
     pub(crate) needs_input_focus: bool,
     new_item_type: String,
@@ -214,7 +220,14 @@ impl OverlayHostView {
 
         cx.observe(&state, |this, state_entity, cx| {
             zn_ui_theme::hot_call(|| {
-                let (dialog, dup_first_master, zotero_user, webdav_url, tabs_switcher_open) = {
+                let (
+                    dialog,
+                    dup_first_master,
+                    zotero_user,
+                    webdav_url,
+                    tabs_switcher_open,
+                    group_att_open,
+                ) = {
                     let st = state_entity.read(cx);
                     (
                         st.open_dialog.clone(),
@@ -227,8 +240,13 @@ impl OverlayHostView {
                             .unwrap_or_default(),
                         st.service_status.webdav_url.clone().unwrap_or_default(),
                         st.tabs_switcher_open,
+                        st.pending_group_attachment_confirm.is_some(),
                     )
                 };
+                if group_att_open && !this.last_group_att_open {
+                    this.needs_dialog_focus = true;
+                }
+                this.last_group_att_open = group_att_open;
                 if tabs_switcher_open && !this.last_tabs_switcher_open {
                     this.tabs_switcher_input.update(cx, |inp, cx| {
                         inp.set_text("", cx);
@@ -449,6 +467,9 @@ impl OverlayHostView {
                             this.needs_input_focus = false;
                         }
                     }
+                    if this.last_dialog_tag.is_some() && !this.needs_input_focus {
+                        this.needs_dialog_focus = true;
+                    }
                 }
                 if this.identifier_resolving {
                     let still_open = matches!(
@@ -557,6 +578,8 @@ impl OverlayHostView {
             _ => (None, false),
         };
 
+        let needs_dialog_focus = last_dialog_tag.is_some() && !needs_input_focus;
+
         Self {
             state,
             dialog_input,
@@ -566,6 +589,9 @@ impl OverlayHostView {
             tabs_switcher_input,
             last_tabs_switcher_open: false,
             needs_tabs_switcher_focus: false,
+            dialog_focus_handle: cx.focus_handle(),
+            needs_dialog_focus,
+            last_group_att_open: false,
             last_dialog_tag,
             needs_input_focus,
             identifier_resolving: false,
@@ -663,6 +689,14 @@ impl OverlayHostView {
                 st.answer_integration_dialog(&pending.id, &pending.secret, None, cx);
                 return;
             }
+            if let Some(ActiveDialog::ConfirmProgramOpen(pending)) = st.open_dialog.clone() {
+                st.resolve_program_open(&pending.id, false, cx);
+                return;
+            }
+            if let Some(ActiveDialog::ConfirmClientPairing(pending)) = st.open_dialog.clone() {
+                st.resolve_client_pairing(&pending.id, false, cx);
+                return;
+            }
             if matches!(st.open_dialog, Some(ActiveDialog::ReferenceUpdates)) {
                 st.close_reference_updates(cx);
                 return;
@@ -702,6 +736,7 @@ impl OverlayHostView {
                         match this.state.read(cx).plan_plugin_install(&path) {
                             Ok(plan) => {
                                 this.plugin_install = Some(PluginInstallPrompt::from_plan(plan));
+                                this.needs_dialog_focus = true;
                             }
                             Err(err) => {
                                 this.state.update(cx, |st, cx| {
@@ -1112,6 +1147,11 @@ impl OverlayHostView {
             window.focus(&fh, cx);
         }
 
+        if self.needs_dialog_focus && !self.needs_input_focus && !self.needs_tabs_switcher_focus {
+            self.needs_dialog_focus = false;
+            window.focus(&self.dialog_focus_handle, cx);
+        }
+
         let theme = cx.global::<ThemeTokens>().clone();
 
         let (
@@ -1213,6 +1253,192 @@ impl OverlayHostView {
         }
 
         root
+    }
+
+    /// Whether any modal dialog or prompt is currently visible in this overlay host.
+    pub fn has_open_dialog(&self, cx: &gpui::App) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.plugin_install.is_some() {
+            return true;
+        }
+        let st = self.state.read(cx);
+        let has_active_dialog = match &st.open_dialog {
+            Some(ActiveDialog::IntegrationDialog(_)) if self.suppress_integration_dialog => false,
+            Some(_) => true,
+            None => false,
+        };
+        has_active_dialog || st.tabs_switcher_open || st.pending_group_attachment_confirm.is_some()
+    }
+
+    /// Keyboard handling for open modal dialogs: traps `Tab` / `Shift+Tab` inside the dialog,
+    /// dismisses on `Escape`, and confirms confirmation dialogs on `Enter` when the dialog
+    /// container itself holds focus (focused buttons and inputs handle `Enter` directly).
+    pub fn handle_dialog_key(
+        &mut self,
+        ks: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.has_open_dialog(cx) {
+            return false;
+        }
+        if let Some(reverse) = is_tab_key(ks) {
+            trap_focus_in_container(&self.dialog_focus_handle, reverse, window, cx);
+            return true;
+        }
+        let m = &ks.modifiers;
+        if !m.control && !m.platform && !m.alt && ks.key.eq_ignore_ascii_case("escape") {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.plugin_install.take().is_some() {
+                cx.notify();
+                return true;
+            }
+            if self.state.read(cx).pending_group_attachment_confirm.is_some() {
+                self.state
+                    .update(cx, |st, cx| st.cancel_pending_external_attachment(cx));
+                return true;
+            }
+            if self.state.read(cx).tabs_switcher_open {
+                self.state
+                    .update(cx, |st, cx| st.close_tabs_switcher(cx));
+                return true;
+            }
+            self.close_dialog(cx);
+            return true;
+        }
+        if !m.modified()
+            && ks.key.eq_ignore_ascii_case("enter")
+            && self.dialog_focus_handle.is_focused(window)
+        {
+            return self.confirm_active_dialog_default(cx);
+        }
+        false
+    }
+
+    pub(crate) fn on_dialog_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.handle_dialog_key(&ev.keystroke, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn confirm_active_dialog_default(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(prompt) = self.plugin_install.take() {
+            let source = prompt.plan.source.clone();
+            let approved = prompt.approved();
+            let review = prompt.review_only;
+            self.state.update(cx, |st, cx| {
+                let result = if review {
+                    st.approve_plugin_permissions(&prompt.plan.id, &approved, cx)
+                } else {
+                    st.approve_plugin_install(&source, &approved, cx).map(|_| ())
+                };
+                if let Err(err) = result {
+                    st.toast(
+                        "Could not finish the plugin setup",
+                        Some(err),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+            });
+            cx.notify();
+            return true;
+        }
+        if self.state.read(cx).pending_group_attachment_confirm.is_some() {
+            self.state
+                .update(cx, |st, cx| st.confirm_pending_external_attachment(cx));
+            return true;
+        }
+        let dialog = self.state.read(cx).open_dialog.clone();
+        match dialog {
+            Some(ActiveDialog::ConfirmEmptyTrash { .. }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.empty_trash(cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmDeleteCollection { key, .. }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.delete_collection(&key, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmDeleteSavedSearch { key, .. }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.delete_saved_search(&key, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmProgramOpen(pending)) => {
+                self.state.update(cx, |st, cx| {
+                    st.resolve_program_open(&pending.id, true, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmClientPairing(pending)) => {
+                self.state.update(cx, |st, cx| {
+                    st.resolve_client_pairing(&pending.id, true, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmDeleteTag { tag }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.delete_tag(&tag, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmDeleteCollectionAndItems { key, .. }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.delete_collection_and_items(&key, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::TrashConfirm(action)) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.confirm_trash_action(&action, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmBulkEdit { keys, action, .. }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.run_bulk_edit(&keys, action, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmMoveAttachments {
+                keys,
+                target_dir,
+                is_copy,
+                ..
+            }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.execute_move_attachment_files(keys, target_dir, is_copy, cx);
+                });
+                true
+            }
+            Some(ActiveDialog::ConfirmConvertToStored { keys, .. }) => {
+                self.state.update(cx, |st, cx| {
+                    st.open_dialog = None;
+                    st.execute_convert_attachments_to_stored(keys, cx);
+                });
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Keys for the open popup menu: arrows, Home and End move the highlight (the menu scrolls to
@@ -1509,13 +1735,15 @@ impl OverlayHostView {
 
         let mut panel = div()
             .id("overlay-menu-panel")
+            .role(Role::Menu)
+            .aria_label("Menu")
             .occlude()
             .absolute()
             .left(px(place.left))
             .top(px(place.top))
             .w(px(place.width))
             .max_h(px(place.height))
-            .rounded(px(10.))
+            .rounded(px(theme.radius_lg))
             .border_1()
             .border_color(theme.glass.menu_border)
             .bg(theme.glass.menu)
@@ -1756,7 +1984,7 @@ impl OverlayHostView {
                 .top(px(sub_place.top))
                 .w(px(sub_place.width))
                 .max_h(px(sub_place.height))
-                .rounded(px(10.))
+                .rounded(px(theme.radius_lg))
                 .border_1()
                 .border_color(theme.glass.menu_border)
                 .bg(theme.glass.menu)
@@ -1904,12 +2132,20 @@ impl OverlayHostView {
 
                     let mut row = div()
                         .id(("overlay-menu-item", depth * 10_000 + idx))
+                        .role(if *checked {
+                            Role::MenuItemCheckBox
+                        } else {
+                            Role::MenuItem
+                        })
+                        .aria_label(label.clone())
+                        .aria_selected(highlighted)
+                        .when(*checked, |d| d.aria_toggled(Toggled::True))
                         .flex()
                         .flex_none()
                         .w_full()
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(5.))
+                        .rounded(px(theme.radius_sm))
                         .px(px(8.))
                         .h(px(zn_ui_state::item_height(item, theme.scale)))
                         .when(!*disabled, move |d| {
@@ -1920,6 +2156,9 @@ impl OverlayHostView {
                         })
                         .when(highlighted, move |d| d.bg(hover_bg))
                         .when(*disabled, |d| d.opacity(0.45));
+                    if let Some(sc) = shortcut.clone() {
+                        row = row.aria_keyshortcuts(sc);
+                    }
 
                     if !*disabled {
                         if let MenuAction::Extra(zn_ui_state::ExtraAction::Enter(sub_items)) =
@@ -1971,7 +2210,7 @@ impl OverlayHostView {
                                     this.execute_menu_item(lbl.clone(), act.clone(), cx);
                                 }));
                         }
-                        row = row.child(glow_layer_rounded(theme, 5.));
+                        row = row.child(glow_layer_rounded(theme, theme.radius_sm));
                     }
 
                     let (display_label, effective_icon, has_submenu_chevron) =
@@ -2166,6 +2405,63 @@ impl OverlayHostView {
                         this.state.update(cx, |st, cx| {
                             st.open_dialog = None;
                             st.delete_saved_search(&k, cx);
+                        });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
+            ActiveDialog::ConfirmProgramOpen(pending) => {
+                let id = pending.id.clone();
+                let title = if pending.title.trim().is_empty() {
+                    pending.attachment_key.clone()
+                } else {
+                    pending.title.clone()
+                };
+                let body = format!(
+                    "\"{title}\" ({}) can run code on your computer. Only open files you trust.",
+                    pending.path
+                );
+                self.render_confirm_dialog(
+                    "Open program or script?",
+                    body,
+                    "Open anyway",
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let req_id = id.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.resolve_program_open(&req_id, true, cx);
+                        });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
+            ActiveDialog::ConfirmClientPairing(pending) => {
+                let id = pending.id.clone();
+                let client = if pending.client_name.trim().is_empty() {
+                    "A local application".to_owned()
+                } else {
+                    pending.client_name.clone()
+                };
+                let origin_note = pending
+                    .origin
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|o| format!(" ({o})"))
+                    .unwrap_or_default();
+                let body = format!(
+                    "{client}{origin_note} is asking for access to your Zinc library and local tools. Only allow clients you started yourself."
+                );
+                self.render_confirm_dialog(
+                    "Allow access to Zinc?",
+                    body,
+                    "Allow access",
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let req_id = id.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.resolve_client_pairing(&req_id, true, cx);
                         });
                     }),
                     cx,
@@ -2425,9 +2721,15 @@ impl OverlayHostView {
                     ),
             )
             // Centered modal card
-            .child(
+            .child({
+                let (dialog_role, dialog_label) = dialog_a11y_role_and_label(dialog);
                 div()
                     .id("overlay-dialog-card")
+                    .track_focus(&self.dialog_focus_handle)
+                    .tab_group()
+                    .role(dialog_role)
+                    .aria_label(dialog_label)
+                    .on_key_down(cx.listener(Self::on_dialog_key_down))
                     .occlude()
                     .relative()
                     .flex()
@@ -2436,14 +2738,14 @@ impl OverlayHostView {
                     .max_w(px(crate::grow(theme.scale, card_w.min(640.))))
                     .max_h_full()
                     .overflow_y_scroll()
-                    .rounded(px(12.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)
                     .p(px(20.))
                     .shadow(theme.raised_shadow())
-                    .child(card_body),
-            )
+                    .child(card_body)
+            })
     }
 
     fn render_input_dialog(
@@ -2521,7 +2823,7 @@ impl OverlayHostView {
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(10.))
                     .cursor_pointer()
@@ -2639,19 +2941,29 @@ impl OverlayHostView {
             let selected = current_color.as_deref() == Some(&hex.to_ascii_lowercase());
             let swatch_color = parse_hex_color(hex).unwrap_or(theme.primary);
             let tag_clone = tag.to_owned();
+            let sw_ring = focus_ring_shadows(theme);
 
             grid = grid.child(
                 div()
                     .id(("tag-swatch", idx))
+                    .tab_index(0)
+                    .role(Role::RadioButton)
+                    .aria_label(format!("{name} (slot {})", idx + 1))
+                    .aria_toggled(if selected {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
                     .flex()
                     .w(px(crate::grow(theme.scale, 92.)))
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .py(px(8.))
                     .cursor_pointer()
+                    .focus_visible(move |s| s.shadow(sw_ring))
                     .when(selected, |d| d.border_color(theme.primary).bg(theme.primary_soft))
                     .when(!selected, |d| {
                         d.border_color(Hsla::transparent_black())
@@ -2818,7 +3130,7 @@ impl OverlayHostView {
                         .w_full()
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(theme.radius_md))
                         .px(px(8.))
                         .py(px(7.))
                         .bg(row_bg)
@@ -2903,7 +3215,7 @@ impl OverlayHostView {
                         .w_full()
                         .items_center()
                         .gap(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(theme.radius_md))
                         .px(px(8.))
                         .py(px(7.))
                         .cursor_pointer()
@@ -2976,6 +3288,11 @@ impl OverlayHostView {
                 div()
                     .id("tabs-switcher-modal")
                     .debug_selector(|| "tabs-switcher-modal".into())
+                    .track_focus(&self.dialog_focus_handle)
+                    .tab_group()
+                    .role(Role::Dialog)
+                    .aria_label("Switch tabs")
+                    .on_key_down(cx.listener(Self::on_dialog_key_down))
                     .occlude()
                     .relative()
                     .flex()
@@ -2983,7 +3300,7 @@ impl OverlayHostView {
                     .w_full()
                     .max_w(px(crate::grow(theme.scale, 520.)))
                     .overflow_hidden()
-                    .rounded(px(12.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)
@@ -2999,22 +3316,27 @@ impl OverlayHostView {
                             .border_color(theme.border)
                             .child(icon("search", 15., muted_fg))
                             .child(div().flex_1().min_w_0().child(self.tabs_switcher_input.clone()))
-                            .child(
+                            .child({
+                                let close_ring = focus_ring_shadows(theme);
                                 div()
                                     .id("tabs-switcher-close")
+                                    .tab_index(0)
+                                    .role(Role::Button)
+                                    .aria_label("Close tab switcher")
                                     .flex()
                                     .size(px(26.))
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(5.))
+                                    .rounded(px(theme.radius_sm))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
+                                    .focus_visible(move |s| s.shadow(close_ring))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.update(cx, |st, cx| st.close_tabs_switcher(cx));
                                     }))
-                                    .child(icon("x", 14., muted_fg)),
-                            ),
+                                    .child(icon("x", 14., muted_fg))
+                            }),
                     )
                     .child(list),
             )
@@ -3065,6 +3387,11 @@ impl OverlayHostView {
                 div()
                     .id("group-attachment-confirm-modal")
                     .debug_selector(|| "group-attachment-confirm-modal".into())
+                    .track_focus(&self.dialog_focus_handle)
+                    .tab_group()
+                    .role(Role::AlertDialog)
+                    .aria_label("Open file from shared group library?")
+                    .on_key_down(cx.listener(Self::on_dialog_key_down))
                     .occlude()
                     .relative()
                     .flex()
@@ -3072,7 +3399,7 @@ impl OverlayHostView {
                     .gap(px(12.))
                     .w_full()
                     .max_w(px(crate::grow(theme.scale, 440.)))
-                    .rounded(px(12.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)
@@ -3090,7 +3417,7 @@ impl OverlayHostView {
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(8.))
+                                    .rounded(px(theme.radius_md))
                                     .bg(theme.warning)
                                     .border_1()
                                     .border_color(with_alpha(theme.warning_foreground, 0.25))
@@ -3107,7 +3434,7 @@ impl OverlayHostView {
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .rounded(px(8.))
+                            .rounded(px(theme.radius_md))
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.muted)
@@ -3545,7 +3872,7 @@ impl OverlayHostView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(if is_detected {
                         theme.primary_line
@@ -3659,7 +3986,7 @@ impl OverlayHostView {
                     .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(10.))
                     .cursor_pointer()
@@ -3755,7 +4082,7 @@ impl OverlayHostView {
                         .flex()
                         .items_start()
                         .gap(px(8.))
-                        .rounded(px(7.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .border_color(theme.primary_line)
                         .bg(theme.primary_soft)
@@ -3858,7 +4185,7 @@ impl OverlayHostView {
                     .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(10.))
                     .cursor_pointer()
@@ -4025,7 +4352,7 @@ impl OverlayHostView {
             .flex()
             .items_center()
             .gap(px(2.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .bg(theme.muted)
             .p(px(2.))
             .w_full();
@@ -4039,7 +4366,7 @@ impl OverlayHostView {
                     .h(px(crate::grow(theme.scale, 26.)))
                     .items_center()
                     .justify_center()
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .cursor_pointer()
                     .when(active, |d| d.bg(theme.background).shadow(theme.sm_shadow()))
                     .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
@@ -4083,7 +4410,7 @@ impl OverlayHostView {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .rounded(px(8.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .cursor_pointer()
                         .when(default_sel, |d| {
@@ -4114,7 +4441,7 @@ impl OverlayHostView {
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .rounded(px(8.))
+                            .rounded(px(theme.radius_md))
                             .border_1()
                             .cursor_pointer()
                             .when(selected, |d| {
@@ -4146,7 +4473,7 @@ impl OverlayHostView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .rounded(px(7.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .px(px(10.))
                         .py(px(7.))
@@ -4184,7 +4511,7 @@ impl OverlayHostView {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .rounded(px(7.))
+                            .rounded(px(theme.radius_md))
                             .border_1()
                             .px(px(10.))
                             .py(px(7.))
@@ -4260,7 +4587,7 @@ impl OverlayHostView {
                             .flex_col()
                             .items_center()
                             .gap(px(4.))
-                            .rounded(px(8.))
+                            .rounded(px(theme.radius_md))
                             .border_1()
                             .py(px(8.))
                             .cursor_pointer()
@@ -4300,7 +4627,7 @@ impl OverlayHostView {
                         .flex_col()
                         .items_center()
                         .gap(px(4.))
-                        .rounded(px(8.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .py(px(8.))
                         .cursor_pointer()
@@ -4352,7 +4679,7 @@ impl OverlayHostView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.canvas)
@@ -4567,7 +4894,7 @@ impl OverlayHostView {
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(theme.radius_md))
                         .bg(theme.muted)
                         .px(px(8.))
                         .py(px(5.))
@@ -4580,7 +4907,7 @@ impl OverlayHostView {
                         .child(
                             div()
                                 .flex_none()
-                                .rounded(px(4.))
+                                .rounded(px(theme.radius_sm))
                                 .border_1()
                                 .border_color(theme.border)
                                 .bg(theme.background)
@@ -4707,7 +5034,7 @@ impl OverlayHostView {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.border)
             .bg(theme.muted)
@@ -4775,7 +5102,7 @@ impl OverlayHostView {
                         div()
                             .max_h(px(130.))
                             .overflow_hidden()
-                            .rounded(px(8.))
+                            .rounded(px(theme.radius_md))
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.canvas)
@@ -4963,7 +5290,7 @@ impl OverlayHostView {
                     .h(px(crate::grow(theme.scale, 27.)))
                     .flex_none()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(10.))
                     .cursor_pointer()
@@ -5042,7 +5369,7 @@ impl OverlayHostView {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .rounded(px(7.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .border_color(with_alpha(theme.destructive, 0.4))
                         .bg(theme.error)
@@ -5155,7 +5482,7 @@ impl OverlayHostView {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .rounded(px(7.))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(theme.border_soft)
                 .bg(theme.background)
@@ -5208,7 +5535,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .gap(px(7.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.muted)
@@ -5287,7 +5614,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.card)
@@ -5421,7 +5748,7 @@ impl OverlayHostView {
                     .flex_col()
                     .items_center()
                     .gap(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.muted)
@@ -5483,7 +5810,7 @@ impl OverlayHostView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(10.))
                     .py(px(7.))
@@ -5650,7 +5977,7 @@ impl OverlayHostView {
                     .flex_col()
                     .items_center()
                     .gap(px(8.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.muted)
@@ -5760,7 +6087,7 @@ impl OverlayHostView {
                                 let pid = pid_for_uninstall.clone();
                                 this.confirm_uninstall_plugin = None;
                                 this.state.update(cx, |st, cx| {
-                                    let _ = st.uninstall_plugin(&pid, cx);
+                                    st.uninstall_plugin_async(&pid, cx);
                                 });
                                 cx.notify();
                             })),
@@ -5798,6 +6125,7 @@ impl OverlayHostView {
                                     Ok(Some(plan)) => {
                                         this.plugin_install =
                                             Some(PluginInstallPrompt::review(plan));
+                                        this.needs_dialog_focus = true;
                                     }
                                     Ok(None) => {}
                                     Err(err) => {
@@ -5835,7 +6163,7 @@ impl OverlayHostView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let pid = plugin_id.clone();
                                     this.state.update(cx, |st, cx| {
-                                        st.toggle_plugin_enabled(&pid, cx);
+                                        st.toggle_plugin_enabled_async(&pid, cx);
                                     });
                                 })),
                         );
@@ -5845,7 +6173,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
@@ -6076,7 +6404,7 @@ impl OverlayHostView {
                 .w_full()
                 .max_h(px(380.))
                 .overflow_y_scroll()
-                .rounded(px(8.))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(theme.border_soft)
                 .bg(theme.background)
@@ -6101,1502 +6429,6 @@ impl OverlayHostView {
                     .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                 ),
         )
-    }
-
-    fn render_plugin_dialog_node(
-        &self,
-        val: &MiniJson,
-        plugin_id: &str,
-        id_counter: &mut usize,
-        theme: &ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let nid = *id_counter;
-        *id_counter += 1;
-
-        if val.get("hidden").and_then(MiniJson::as_bool) == Some(true) {
-            return div().into_any_element();
-        }
-
-        let ty = val
-            .get("type")
-            .and_then(MiniJson::as_str)
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-
-        match ty.as_str() {
-            "stack" | "box" | "row" | "column" | "vstack" | "hstack" | "card" | "group"
-            | "toolbar" | "form" | "scroll" | "grid" | "split" | "deck" => {
-                let raw_dir = mj_prop(val, "direction")
-                    .or_else(|| mj_prop(val, "orientation"))
-                    .and_then(MiniJson::as_str)
-                    .or_else(|| {
-                        val.get("style")
-                            .and_then(|s| s.get("direction"))
-                            .and_then(MiniJson::as_str)
-                    });
-                let is_row = match raw_dir.map(|s| s.to_ascii_lowercase()).as_deref() {
-                    Some("row" | "horizontal" | "row-reverse") => true,
-                    Some("column" | "col" | "vertical" | "column-reverse") => false,
-                    _ => matches!(ty.as_str(), "row" | "hstack" | "toolbar"),
-                };
-                let gap = mj_prop(val, "gap")
-                    .or_else(|| val.get("style").and_then(|s| s.get("gap")))
-                    .and_then(mj_space_px)
-                    .unwrap_or(8.0);
-                let wrap = mj_prop(val, "wrap")
-                    .and_then(MiniJson::as_bool)
-                    .unwrap_or(is_row);
-
-                let mut el = div().flex().gap(px(gap));
-                el = if is_row {
-                    el.flex_row().items_center().when(wrap, |d| d.flex_wrap())
-                } else {
-                    el.flex_col().w_full()
-                };
-                if let Some(caption) = mj_prop(val, "caption").and_then(mj_text) {
-                    if !caption.trim().is_empty() {
-                        el = el.child(
-                            div()
-                                .text_size(px(11.5 * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .child(caption),
-                        );
-                    }
-                }
-                if let Some(children) = mj_prop(val, "children").and_then(MiniJson::as_array) {
-                    for child in children {
-                        el = el.child(self.render_plugin_dialog_node(
-                            child, plugin_id, id_counter, theme, cx,
-                        ));
-                    }
-                }
-                el.into_any_element()
-            }
-            "text" | "rich-text" => {
-                let content = mj_prop(val, "text")
-                    .or_else(|| mj_prop(val, "content"))
-                    .or_else(|| mj_prop(val, "source"))
-                    .or_else(|| mj_prop(val, "value"))
-                    .and_then(mj_text)
-                    .unwrap_or_default();
-                let kind = mj_prop(val, "kind")
-                    .or_else(|| mj_prop(val, "variant"))
-                    .and_then(MiniJson::as_str)
-                    .map(|s| s.to_ascii_lowercase());
-                let (size, default_fg, default_weight, mono) = match kind.as_deref() {
-                    Some("heading" | "heading1" | "heading2" | "heading3" | "title") => {
-                        (13.5, theme.foreground, FontWeight::SEMIBOLD, false)
-                    }
-                    Some("label") => (11.5, theme.muted_foreground, FontWeight::MEDIUM, false),
-                    Some("caption" | "muted" | "secondary") => {
-                        (12.0, theme.muted_foreground, FontWeight::NORMAL, false)
-                    }
-                    Some("mono" | "code") => (11.5, theme.foreground, FontWeight::NORMAL, true),
-                    _ => (12.5, theme.foreground, FontWeight::NORMAL, false),
-                };
-                let bold = mj_prop(val, "bold").and_then(MiniJson::as_bool).unwrap_or(false);
-                let fg = mj_resolve_color(
-                    mj_prop(val, "color").and_then(mj_color_str).as_deref(),
-                    theme,
-                    default_fg,
-                );
-                let mut el = div()
-                    .text_size(px(size * theme.scale))
-                    .line_height(px((size + 5.0) * theme.scale))
-                    .font_weight(if bold {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        default_weight
-                    })
-                    .text_color(fg);
-                if mono {
-                    el = el.font_family(theme.font_mono.clone());
-                }
-                el.child(content).into_any_element()
-            }
-            "badge" => {
-                let label = mj_prop(val, "label")
-                    .or_else(|| mj_prop(val, "text"))
-                    .and_then(mj_text)
-                    .unwrap_or_default();
-                let (bg, border, fg) = mj_tone_colors(
-                    mj_prop(val, "tone")
-                        .or_else(|| mj_prop(val, "variant"))
-                        .and_then(MiniJson::as_str),
-                    theme,
-                );
-                let ic = mj_prop(val, "icon").and_then(mj_icon_name);
-                let mut badge = div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(border)
-                    .bg(bg)
-                    .px(px(8.))
-                    .py(px(2.));
-                if let Some(name) = ic.as_deref() {
-                    badge = badge.child(icon(name, 11., fg));
-                }
-                badge
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fg)
-                            .whitespace_nowrap()
-                            .child(label),
-                    )
-                    .into_any_element()
-            }
-            "kv" | "key-value" | "keyvalue" | "stat" => {
-                let key = mj_prop(val, "key")
-                    .or_else(|| mj_prop(val, "label"))
-                    .and_then(mj_text)
-                    .unwrap_or_default();
-                let value = mj_prop(val, "value")
-                    .or_else(|| mj_prop(val, "text"))
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "—".into());
-                let mono = mj_prop(val, "mono").and_then(MiniJson::as_bool).unwrap_or(false);
-                let mut val_el = div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12. * theme.scale))
-                    .text_color(theme.foreground);
-                if mono {
-                    val_el = val_el.font_family(theme.font_mono.clone());
-                }
-                div()
-                    .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .gap(px(10.))
-                    .w_full()
-                    .py(px(2.))
-                    .child(
-                        div()
-                            .w(px(crate::grow(theme.scale, 110.)))
-                            .flex_none()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child(key),
-                    )
-                    .child(val_el.child(value))
-                    .into_any_element()
-            }
-            "divider" | "separator" | "hr" => div()
-                .my(px(4.))
-                .h(px(1.))
-                .w_full()
-                .bg(theme.border_soft)
-                .into_any_element(),
-            "callout" | "alert" | "banner" => {
-                let tone = mj_prop(val, "tone")
-                    .or_else(|| mj_prop(val, "variant"))
-                    .and_then(MiniJson::as_str);
-                let (bg, border, fg) = mj_tone_colors(tone, theme);
-                let lead_icon = mj_prop(val, "icon")
-                    .and_then(mj_icon_name)
-                    .unwrap_or_else(|| mj_tone_icon(tone).to_owned());
-                let title = mj_prop(val, "title").and_then(mj_text);
-                let msg = mj_prop(val, "message")
-                    .or_else(|| mj_prop(val, "text"))
-                    .or_else(|| mj_prop(val, "body"))
-                    .and_then(mj_text)
-                    .unwrap_or_default();
-
-                let mut body = div().flex().flex_col().flex_1().min_w_0().gap(px(3.));
-                if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
-                    body = body.child(
-                        div()
-                            .text_size(px(12. * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(fg)
-                            .child(t),
-                    );
-                }
-                if !msg.trim().is_empty() {
-                    body = body.child(
-                        div()
-                            .text_size(px(12. * theme.scale))
-                            .line_height(px(16.5 * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(msg),
-                    );
-                }
-                if let Some(children) = mj_prop(val, "children").and_then(MiniJson::as_array) {
-                    for child in children {
-                        body = body.child(self.render_plugin_dialog_node(
-                            child, plugin_id, id_counter, theme, cx,
-                        ));
-                    }
-                }
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(with_alpha(bg, 0.72))
-                    .overflow_hidden()
-                    .child(div().w(px(3.)).flex_none().bg(fg))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(8.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .child(div().pt(px(1.)).child(icon(&lead_icon, 14., fg)))
-                            .child(body),
-                    )
-                    .into_any_element()
-            }
-            "progress" => {
-                let max = mj_prop(val, "max").and_then(MiniJson::as_f64);
-                let frac = mj_prop(val, "value").and_then(MiniJson::as_f64).map(|raw| {
-                    if let Some(m) = max.filter(|m| *m > 0.0) {
-                        (raw / m).clamp(0.0, 1.0) as f32
-                    } else if raw > 1.0 {
-                        (raw / 100.0).clamp(0.0, 1.0) as f32
-                    } else {
-                        raw.clamp(0.0, 1.0) as f32
-                    }
-                });
-                let label = mj_prop(val, "label")
-                    .or_else(|| mj_prop(val, "text"))
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "Progress".into());
-                let (_, _, tone_fg) = mj_tone_colors(
-                    mj_prop(val, "tone").and_then(MiniJson::as_str),
-                    theme,
-                );
-                let fill = if mj_prop(val, "tone").is_some() {
-                    tone_fg
-                } else {
-                    theme.primary
-                };
-                let pct = match frac {
-                    Some(v) => format!("{}%", (v * 100.0).round() as u32),
-                    None => "In progress".into(),
-                };
-                let track = match frac {
-                    Some(v) => div()
-                        .w_full()
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(theme.muted)
-                        .overflow_hidden()
-                        .child(div().h_full().w(relative(v)).rounded_full().bg(fill)),
-                    None => div()
-                        .w_full()
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(theme.muted)
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(0.38))
-                                .rounded_full()
-                                .bg(with_alpha(fill, 0.55)),
-                        ),
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .child(
-                                div()
-                                    .text_size(px(11.5 * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11. * theme.scale))
-                                    .font_family(theme.font_mono.clone())
-                                    .text_color(theme.muted_foreground)
-                                    .child(pct),
-                            ),
-                    )
-                    .child(track)
-                    .into_any_element()
-            }
-            "button" => {
-                let label = mj_prop(val, "label")
-                    .or_else(|| mj_prop(val, "text"))
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "Run".into());
-                let action_id = mj_event_handler(val, &["press", "click", "activate"])
-                    .unwrap_or_else(|| label.to_ascii_lowercase());
-                let disabled = mj_prop(val, "disabled")
-                    .and_then(MiniJson::as_bool)
-                    .unwrap_or(false);
-                let variant = match mj_prop(val, "look")
-                    .or_else(|| mj_prop(val, "variant"))
-                    .and_then(MiniJson::as_str)
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("primary") => ButtonVariant::Primary,
-                    Some("ghost" | "link") => ButtonVariant::Ghost,
-                    Some("destructive" | "danger") => ButtonVariant::Danger,
-                    _ => ButtonVariant::Outline,
-                };
-                let ic = mj_prop(val, "icon").and_then(mj_icon_name);
-                let mut btn = button(
-                    SharedString::from(format!("pdlg-btn-{nid}")),
-                    label,
-                    ic.as_deref(),
-                    variant,
-                    28.,
-                    theme,
-                );
-                if disabled {
-                    btn = btn.opacity(0.45);
-                } else {
-                    let pid = plugin_id.to_owned();
-                    btn = btn.on_click(cx.listener(move |this, _, _, cx| {
-                        let p = pid.clone();
-                        let a = action_id.clone();
-                        this.state.update(cx, |st, cx| {
-                            st.run_menu_action(
-                                MenuAction::RunPluginAction {
-                                    plugin_id: p,
-                                    action_id: a,
-                                },
-                                cx,
-                            );
-                        });
-                    }));
-                }
-                btn.into_any_element()
-            }
-            "toggle" | "switch" | "checkbox" => {
-                let label = mj_prop(val, "label")
-                    .or_else(|| mj_prop(val, "text"))
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "Option".into());
-                let initial = mj_prop(val, "checked")
-                    .or_else(|| mj_prop(val, "on"))
-                    .or_else(|| mj_prop(val, "value"))
-                    .and_then(MiniJson::as_bool)
-                    .unwrap_or(false);
-                let action_id = mj_event_handler(val, &["toggle", "change", "press"])
-                    .unwrap_or_else(|| format!("toggle:{nid}"));
-                let disabled = mj_prop(val, "disabled")
-                    .and_then(MiniJson::as_bool)
-                    .unwrap_or(false);
-                let skey = format!("tog:{nid}:{action_id}");
-                let checked = self
-                    .plugin_dialog_toggles
-                    .get(&skey)
-                    .copied()
-                    .unwrap_or(initial);
-                let next_checked = !checked;
-
-                let mut sw = toggle_switch(
-                    SharedString::from(format!("pdlg-tog-{nid}")),
-                    checked,
-                    theme,
-                );
-                if !disabled {
-                    let pid = plugin_id.to_owned();
-                    let aid = action_id.clone();
-                    sw = sw.on_click(cx.listener(move |this, _, _, cx| {
-                        this.plugin_dialog_toggles.insert(skey.clone(), next_checked);
-                        let p = pid.clone();
-                        let a = aid.clone();
-                        this.state.update(cx, |st, cx| {
-                            st.run_menu_action(
-                                MenuAction::RunPluginAction {
-                                    plugin_id: p,
-                                    action_id: a,
-                                },
-                                cx,
-                            );
-                        });
-                        cx.notify();
-                    }));
-                }
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .w_full()
-                    .py(px(2.))
-                    .when(disabled, |d| d.opacity(0.5))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(label),
-                    )
-                    .child(sw)
-                    .into_any_element()
-            }
-            "select" | "radio-group" | "segmented" => {
-                let label = mj_prop(val, "label").and_then(mj_text);
-                let action_id = mj_event_handler(val, &["change", "select", "press"])
-                    .unwrap_or_else(|| format!("select:{nid}"));
-                let disabled = mj_prop(val, "disabled")
-                    .and_then(MiniJson::as_bool)
-                    .unwrap_or(false);
-                let skey = format!("sel:{nid}:{action_id}");
-                let mut opts: Vec<(String, String)> = Vec::new();
-                if let Some(arr) = mj_prop(val, "options")
-                    .or_else(|| mj_prop(val, "choices"))
-                    .and_then(MiniJson::as_array)
-                {
-                    for item in arr {
-                        if let Some(s) = item.as_str() {
-                            opts.push((s.to_owned(), s.to_owned()));
-                        } else if item.is_object() {
-                            let v = item
-                                .get("value")
-                                .or_else(|| item.get("id"))
-                                .and_then(mj_text);
-                            let l = item
-                                .get("label")
-                                .or_else(|| item.get("text"))
-                                .and_then(mj_text);
-                            if let Some(v_str) = v.or_else(|| l.clone()) {
-                                opts.push((v_str.clone(), l.unwrap_or(v_str)));
-                            }
-                        }
-                    }
-                }
-                let active = self
-                    .plugin_dialog_selects
-                    .get(&skey)
-                    .cloned()
-                    .or_else(|| {
-                        mj_prop(val, "value")
-                            .or_else(|| mj_prop(val, "selected"))
-                            .and_then(mj_text)
-                    })
-                    .or_else(|| opts.first().map(|(v, _)| v.clone()));
-
-                let mut wrap = div().flex().flex_col().w_full().gap(px(5.));
-                if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
-                    wrap = wrap.child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.muted_foreground)
-                            .child(l),
-                    );
-                }
-                let mut pills = div().flex().flex_row().flex_wrap().gap(px(5.)).w_full();
-                let hover_bg = theme.accent;
-                for (oidx, (oval, olabel)) in opts.into_iter().enumerate() {
-                    let selected = active.as_deref() == Some(oval.as_str());
-                    let (bg, border, fg) = if selected {
-                        (theme.primary_tint, theme.primary_line, theme.primary_deep)
-                    } else {
-                        (theme.card, theme.border, theme.foreground)
-                    };
-                    let mut pill = div()
-                        .id(SharedString::from(format!("pdlg-sel-{nid}-{oidx}")))
-                        .flex()
-                        .flex_none()
-                        .h(px(crate::grow(theme.scale, 25.)))
-                        .items_center()
-                        .rounded_full()
-                        .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .px(px(10.))
-                        .when(disabled, |d| d.opacity(0.45))
-                        .when(!disabled && !selected, |d| {
-                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
-                        })
-                        .when(!disabled && selected, |d| d.cursor_pointer())
-                        .child(
-                            div()
-                                .text_size(px(11.5 * theme.scale))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(fg)
-                                .child(olabel),
-                        );
-                    if !disabled {
-                        let k = skey.clone();
-                        let chosen = oval.clone();
-                        let pid = plugin_id.to_owned();
-                        let aid = action_id.clone();
-                        pill = pill.on_click(cx.listener(move |this, _, _, cx| {
-                            this.plugin_dialog_selects.insert(k.clone(), chosen.clone());
-                            let p = pid.clone();
-                            let a = aid.clone();
-                            this.state.update(cx, |st, cx| {
-                                st.run_menu_action(
-                                    MenuAction::RunPluginAction {
-                                        plugin_id: p,
-                                        action_id: a,
-                                    },
-                                    cx,
-                                );
-                            });
-                            cx.notify();
-                        }));
-                    }
-                    pills = pills.child(pill);
-                }
-                wrap.child(pills).into_any_element()
-            }
-            "tabs" => {
-                let raw_tabs = mj_prop(val, "tabs")
-                    .or_else(|| mj_prop(val, "items"))
-                    .and_then(MiniJson::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if raw_tabs.is_empty() {
-                    return div().into_any_element();
-                }
-                let child_panels = mj_prop(val, "children")
-                    .and_then(MiniJson::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let tab_keys: Vec<(String, String)> = raw_tabs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        let k = t
-                            .get("key")
-                            .or_else(|| t.get("id"))
-                            .and_then(mj_text)
-                            .unwrap_or_else(|| format!("tab-{i}"));
-                        let l = t
-                            .get("label")
-                            .or_else(|| t.get("title"))
-                            .and_then(mj_text)
-                            .unwrap_or_else(|| k.clone());
-                        (k, l)
-                    })
-                    .collect();
-                let skey = format!("tabs:{nid}");
-                let active_key = self
-                    .plugin_dialog_tabs
-                    .get(&skey)
-                    .cloned()
-                    .filter(|k| tab_keys.iter().any(|(tk, _)| tk == k))
-                    .or_else(|| {
-                        mj_prop(val, "selected")
-                            .or_else(|| mj_prop(val, "active"))
-                            .and_then(mj_text)
-                            .filter(|k| tab_keys.iter().any(|(tk, _)| tk == k))
-                    })
-                    .unwrap_or_else(|| tab_keys[0].0.clone());
-
-                let mut strip = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap(px(3.))
-                    .w_full()
-                    .rounded(px(7.))
-                    .bg(theme.muted)
-                    .p(px(3.));
-                let hover_bg = with_alpha(theme.background, 0.7);
-                for (tidx, (tkey, tlabel)) in tab_keys.iter().enumerate() {
-                    let is_active = *tkey == active_key;
-                    let k = skey.clone();
-                    let next = tkey.clone();
-                    strip = strip.child(
-                        div()
-                            .id(SharedString::from(format!("pdlg-tab-{nid}-{tidx}")))
-                            .flex()
-                            .flex_none()
-                            .h(px(crate::grow(theme.scale, 24.)))
-                            .items_center()
-                            .rounded(px(5.))
-                            .px(px(9.))
-                            .cursor_pointer()
-                            .when(is_active, |d| {
-                                d.bg(theme.background)
-                                    .border_1()
-                                    .border_color(theme.border_soft)
-                            })
-                            .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.plugin_dialog_tabs.insert(k.clone(), next.clone());
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.5 * theme.scale))
-                                    .font_weight(if is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if is_active {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child(tlabel.clone()),
-                            ),
-                    );
-                }
-
-                let active_idx = tab_keys
-                    .iter()
-                    .position(|(k, _)| *k == active_key)
-                    .unwrap_or(0);
-                let panel_node = raw_tabs
-                    .get(active_idx)
-                    .and_then(|t| t.get("content").or_else(|| t.get("body")))
-                    .or_else(|| child_panels.get(active_idx));
-
-                let mut out = div().flex().flex_col().w_full().gap(px(8.)).child(strip);
-                if let Some(pnode) = panel_node {
-                    let body = if pnode.is_object() {
-                        self.render_plugin_dialog_node(pnode, plugin_id, id_counter, theme, cx)
-                    } else {
-                        div()
-                            .text_size(px(12. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(mj_text(pnode).unwrap_or_default())
-                            .into_any_element()
-                    };
-                    out = out.child(
-                        div()
-                            .w_full()
-                            .rounded(px(7.))
-                            .border_1()
-                            .border_color(theme.border_soft)
-                            .bg(theme.card)
-                            .p(px(9.))
-                            .child(body),
-                    );
-                }
-                out.into_any_element()
-            }
-            "table" => {
-                let mut cols: Vec<(String, String)> = Vec::new();
-                if let Some(arr) = mj_prop(val, "columns")
-                    .or_else(|| mj_prop(val, "headers"))
-                    .and_then(MiniJson::as_array)
-                {
-                    for (i, c) in arr.iter().enumerate() {
-                        if let Some(s) = c.as_str() {
-                            cols.push((s.to_owned(), s.to_owned()));
-                        } else if c.is_object() {
-                            let k = c
-                                .get("key")
-                                .or_else(|| c.get("id"))
-                                .and_then(mj_text)
-                                .unwrap_or_else(|| format!("col-{i}"));
-                            let l = c
-                                .get("label")
-                                .or_else(|| c.get("title"))
-                                .and_then(mj_text)
-                                .unwrap_or_else(|| k.clone());
-                            cols.push((k, l));
-                        }
-                    }
-                }
-                let mut table = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.card)
-                    .overflow_hidden();
-
-                if !cols.is_empty() {
-                    let mut head = div()
-                        .flex()
-                        .flex_row()
-                        .w_full()
-                        .bg(theme.muted)
-                        .border_b_1()
-                        .border_color(theme.border_soft)
-                        .px(px(8.))
-                        .py(px(5.))
-                        .gap(px(8.));
-                    for (_, label) in &cols {
-                        head = head.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .child(label.clone()),
-                        );
-                    }
-                    table = table.child(head);
-                }
-
-                if let Some(rows) = mj_prop(val, "rows").and_then(MiniJson::as_array) {
-                    for (ridx, r) in rows.iter().enumerate() {
-                        let cells: Vec<String> = if let Some(arr) = r.as_array() {
-                            arr.iter().map(|c| mj_text(c).unwrap_or_default()).collect()
-                        } else if let Some(carr) = r.get("cells").and_then(MiniJson::as_array) {
-                            carr.iter()
-                                .map(|c| {
-                                    c.get("text")
-                                        .or_else(|| c.get("value"))
-                                        .and_then(mj_text)
-                                        .or_else(|| mj_text(c))
-                                        .unwrap_or_default()
-                                })
-                                .collect()
-                        } else {
-                            cols.iter()
-                                .map(|(k, _)| r.get(k).and_then(mj_text).unwrap_or_default())
-                                .collect()
-                        };
-                        let mut row_el = div()
-                            .flex()
-                            .flex_row()
-                            .w_full()
-                            .px(px(8.))
-                            .py(px(5.))
-                            .gap(px(8.))
-                            .when(ridx > 0, |d| d.border_t_1().border_color(theme.border_soft))
-                            .when(ridx % 2 == 1, |d| d.bg(with_alpha(theme.muted, 0.45)));
-                        for cell in cells {
-                            row_el = row_el.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.5 * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(cell),
-                            );
-                        }
-                        table = table.child(row_el);
-                    }
-                }
-                table.into_any_element()
-            }
-            "code" | "code-block" => {
-                let source = mj_prop(val, "source")
-                    .or_else(|| mj_prop(val, "code"))
-                    .or_else(|| mj_prop(val, "text"))
-                    .and_then(mj_text)
-                    .unwrap_or_default();
-                let lang = mj_prop(val, "language")
-                    .or_else(|| mj_prop(val, "lang"))
-                    .and_then(MiniJson::as_str)
-                    .unwrap_or("Code")
-                    .to_owned();
-                let hover_bg = with_alpha(theme.foreground, 0.08);
-                let src_copy = source.clone();
-
-                let mut body = div().flex().flex_col().w_full().px(px(9.)).py(px(7.)).gap(px(1.));
-                for line in source.lines() {
-                    body = body.child(
-                        div()
-                            .font_family(theme.font_mono.clone())
-                            .text_size(px(11. * theme.scale))
-                            .text_color(theme.foreground)
-                            .child(if line.is_empty() {
-                                " ".to_owned()
-                            } else {
-                                line.to_owned()
-                            }),
-                    );
-                }
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.muted)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .border_b_1()
-                            .border_color(theme.border_soft)
-                            .bg(with_alpha(theme.background, 0.6))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(10. * theme.scale))
-                                    .font_family(theme.font_mono.clone())
-                                    .text_color(theme.muted_foreground)
-                                    .child(lang),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("pdlg-code-copy-{nid}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .rounded(px(4.))
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            src_copy.clone(),
-                                        ));
-                                        this.state.update(cx, |st, cx| {
-                                            st.toast(
-                                                "Copied code to clipboard",
-                                                None,
-                                                ToastKind::Success,
-                                                cx,
-                                            );
-                                        });
-                                    }))
-                                    .child(icon("copy", 10.5, theme.muted_foreground))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5 * theme.scale))
-                                            .text_color(theme.muted_foreground)
-                                            .child("Copy"),
-                                    ),
-                            ),
-                    )
-                    .child(body)
-                    .into_any_element()
-            }
-            "canvas" => {
-                let h = mj_prop(val, "height")
-                    .and_then(MiniJson::as_f64)
-                    .unwrap_or(110.0)
-                    .clamp(36.0, 280.0) as f32;
-                let mut wrap = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(6.))
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.card)
-                    .p(px(8.));
-                if let Some(t) = mj_prop(val, "title").and_then(mj_text) {
-                    wrap = wrap.child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(t),
-                    );
-                }
-                let mut items: Vec<&MiniJson> = Vec::new();
-                for k in ["ops", "commands", "bars"] {
-                    if let Some(arr) = mj_prop(val, k).and_then(MiniJson::as_array) {
-                        items.extend(arr.iter());
-                    }
-                }
-                let bars: Vec<(&MiniJson, f32)> = items
-                    .iter()
-                    .filter_map(|it| {
-                        let op = it
-                            .get("op")
-                            .or_else(|| it.get("kind"))
-                            .or_else(|| it.get("type"))
-                            .and_then(MiniJson::as_str);
-                        if op == Some("bar") || (op.is_none() && it.get("value").is_some()) {
-                            let v = it.get("value").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
-                            Some((*it, v))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                if !bars.is_empty() {
-                    let max_v = bars
-                        .iter()
-                        .map(|(it, v)| {
-                            it.get("max")
-                                .and_then(MiniJson::as_f64)
-                                .map(|m| m as f32)
-                                .unwrap_or(*v)
-                        })
-                        .fold(0.0f32, f32::max)
-                        .max(1.0);
-                    for (bidx, (it, v)) in bars.iter().enumerate() {
-                        let lbl = it
-                            .get("label")
-                            .or_else(|| it.get("name"))
-                            .and_then(mj_text)
-                            .unwrap_or_default();
-                        let denom = it
-                            .get("max")
-                            .and_then(MiniJson::as_f64)
-                            .map(|m| m as f32)
-                            .unwrap_or(max_v)
-                            .max(1.0);
-                        let frac = (*v / denom).clamp(0.0, 1.0);
-                        let bar_col = if bidx % 2 == 0 {
-                            theme.primary
-                        } else {
-                            theme.success_foreground
-                        };
-                        wrap = wrap.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .w_full()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_between()
-                                        .text_size(px(11. * theme.scale))
-                                        .text_color(theme.foreground)
-                                        .child(lbl)
-                                        .child(format!("{:.0}", v)),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(6.))
-                                        .rounded_full()
-                                        .bg(theme.muted)
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(frac))
-                                                .rounded_full()
-                                                .bg(bar_col),
-                                        ),
-                                ),
-                        );
-                    }
-                }
-                let mut surface = div()
-                    .relative()
-                    .w_full()
-                    .h(px(h))
-                    .rounded(px(5.))
-                    .bg(with_alpha(theme.muted, 0.4))
-                    .overflow_hidden();
-                let mut has_prim = false;
-                for it in &items {
-                    let op = it
-                        .get("op")
-                        .or_else(|| it.get("kind"))
-                        .or_else(|| it.get("type"))
-                        .and_then(MiniJson::as_str);
-                    let col = mj_resolve_color(
-                        it.get("color")
-                            .or_else(|| it.get("fill"))
-                            .or_else(|| it.get("style").and_then(|s| s.get("fill")))
-                            .and_then(mj_color_str)
-                            .as_deref(),
-                        theme,
-                        theme.primary,
-                    );
-                    match op {
-                        Some("rect" | "box") => {
-                            has_prim = true;
-                            let x = it.get("x").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
-                            let y = it.get("y").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
-                            let rw = it
-                                .get("width")
-                                .or_else(|| it.get("w"))
-                                .and_then(MiniJson::as_f64)
-                                .unwrap_or(16.0) as f32;
-                            let rh = it
-                                .get("height")
-                                .or_else(|| it.get("h"))
-                                .and_then(MiniJson::as_f64)
-                                .unwrap_or(16.0) as f32;
-                            surface = surface.child(
-                                div()
-                                    .absolute()
-                                    .left(px(x))
-                                    .top(px(y))
-                                    .w(px(rw.max(1.0)))
-                                    .h(px(rh.max(1.0)))
-                                    .rounded(px(2.))
-                                    .bg(col),
-                            );
-                        }
-                        Some("circle" | "dot" | "ellipse") => {
-                            has_prim = true;
-                            let cx_p = it
-                                .get("cx")
-                                .or_else(|| it.get("x"))
-                                .and_then(MiniJson::as_f64)
-                                .unwrap_or(0.0) as f32;
-                            let cy_p = it
-                                .get("cy")
-                                .or_else(|| it.get("y"))
-                                .and_then(MiniJson::as_f64)
-                                .unwrap_or(0.0) as f32;
-                            let r = it
-                                .get("r")
-                                .or_else(|| it.get("rx"))
-                                .and_then(MiniJson::as_f64)
-                                .unwrap_or(4.0) as f32;
-                            surface = surface.child(
-                                div()
-                                    .absolute()
-                                    .left(px(cx_p - r))
-                                    .top(px(cy_p - r))
-                                    .w(px(r * 2.0))
-                                    .h(px(r * 2.0))
-                                    .rounded_full()
-                                    .bg(col),
-                            );
-                        }
-                        Some("text") => {
-                            has_prim = true;
-                            let x = it.get("x").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
-                            let y = it.get("y").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
-                            let txt = it.get("text").and_then(mj_text).unwrap_or_default();
-                            surface = surface.child(
-                                div()
-                                    .absolute()
-                                    .left(px(x))
-                                    .top(px(y))
-                                    .text_size(px(10.5 * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(txt),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-                if has_prim {
-                    wrap = wrap.child(surface);
-                }
-                wrap.into_any_element()
-            }
-            "embed" | "web-view" | "webview" => {
-                let url = mj_prop(val, "url")
-                    .or_else(|| mj_prop(val, "src"))
-                    .and_then(MiniJson::as_str)
-                    .or_else(|| {
-                        mj_prop(val, "source").and_then(|s| {
-                            s.as_str().or_else(|| s.get("url").and_then(MiniJson::as_str))
-                        })
-                    })
-                    .map(str::to_owned);
-                let title = mj_prop(val, "title")
-                    .or_else(|| mj_prop(val, "label"))
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "Embedded View".into());
-                let summary = mj_prop(val, "summary")
-                    .or_else(|| mj_prop(val, "description"))
-                    .and_then(mj_text);
-                let safe_url = url
-                    .as_deref()
-                    .filter(|u| mj_is_safe_http_url(u))
-                    .map(str::to_owned);
-
-                let mut card = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(5.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.card)
-                    .p(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(icon("globe", 13.5, theme.primary_deep))
-                            .child(
-                                div()
-                                    .text_size(px(12.5 * theme.scale))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.foreground)
-                                    .child(title),
-                            ),
-                    );
-                if let Some(ref u) = url {
-                    card = card.child(
-                        div()
-                            .font_family(theme.font_mono.clone())
-                            .text_size(px(10.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(u.clone()),
-                    );
-                }
-                if let Some(s) = summary {
-                    card = card.child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.secondary_foreground)
-                            .child(s),
-                    );
-                }
-                if let Some(href) = safe_url {
-                    card = card.child(
-                        div().flex().justify_end().child(
-                            button(
-                                SharedString::from(format!("pdlg-embed-open-{nid}")),
-                                "Open in Tab",
-                                Some("external-link"),
-                                ButtonVariant::Primary,
-                                26.,
-                                theme,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(err) = open_browser_url(&href, cx) {
-                                    this.state.update(cx, |st, cx| {
-                                        st.toast(
-                                            "Could not open page",
-                                            Some(err),
-                                            ToastKind::Error,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            })),
-                        ),
-                    );
-                }
-                card.into_any_element()
-            }
-            "slider" => {
-                let label = mj_prop(val, "label")
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "Value".into());
-                let min = mj_prop(val, "min").and_then(MiniJson::as_f64).unwrap_or(0.0) as f32;
-                let max = mj_prop(val, "max")
-                    .and_then(MiniJson::as_f64)
-                    .map(|m| m as f32)
-                    .filter(|m| *m > min)
-                    .unwrap_or(min + 100.0);
-                let initial = mj_prop(val, "value")
-                    .and_then(MiniJson::as_f64)
-                    .map(|v| (v as f32).clamp(min, max))
-                    .unwrap_or(min);
-                let step = mj_prop(val, "step")
-                    .and_then(MiniJson::as_f64)
-                    .map(|s| (s as f32).max(0.1))
-                    .unwrap_or(((max - min) / 10.0).max(0.5));
-                let skey = format!("sld:{nid}");
-                let current = self
-                    .plugin_dialog_sliders
-                    .get(&skey)
-                    .copied()
-                    .unwrap_or(initial)
-                    .clamp(min, max);
-                let frac = ((current - min) / (max - min)).clamp(0.0, 1.0);
-                let dec_v = (current - step).clamp(min, max);
-                let inc_v = (current + step).clamp(min, max);
-                let k1 = skey.clone();
-                let k2 = skey;
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .text_size(px(11.5 * theme.scale))
-                            .child(label)
-                            .child(format!("{current:.0}")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                button(
-                                    SharedString::from(format!("pdlg-sld-dec-{nid}")),
-                                    "−",
-                                    None,
-                                    ButtonVariant::Outline,
-                                    22.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.plugin_dialog_sliders.insert(k1.clone(), dec_v);
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(theme.muted)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(frac))
-                                            .rounded_full()
-                                            .bg(theme.primary),
-                                    ),
-                            )
-                            .child(
-                                button(
-                                    SharedString::from(format!("pdlg-sld-inc-{nid}")),
-                                    "+",
-                                    None,
-                                    ButtonVariant::Outline,
-                                    22.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.plugin_dialog_sliders.insert(k2.clone(), inc_v);
-                                    cx.notify();
-                                })),
-                            ),
-                    )
-                    .into_any_element()
-            }
-            "accordion" | "disclosure" | "section" | "collapsible" => {
-                let title = mj_prop(val, "title")
-                    .or_else(|| mj_prop(val, "label"))
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "Details".into());
-                let default_open = mj_prop(val, "open")
-                    .or_else(|| mj_prop(val, "expanded"))
-                    .and_then(MiniJson::as_bool)
-                    .unwrap_or(false);
-                let skey = format!("acc:{nid}:{title}");
-                let is_open = self
-                    .plugin_dialog_accordions
-                    .get(&skey)
-                    .copied()
-                    .unwrap_or(default_open);
-                let next_open = !is_open;
-                let hover_bg = with_alpha(theme.foreground, 0.04);
-                let glass = theme.glass;
-
-                let mut card = div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(theme.card)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("pdlg-acc-{nid}")))
-                            .relative()
-                            .flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .px(px(9.))
-                            .py(px(6.))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg))
-                            .active(move |s| {
-                                s.bg(glass.accordion_pressed_fill(hover_bg))
-                                    .shadow(glass.accordion_pressed_shadows())
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.plugin_dialog_accordions
-                                    .insert(skey.clone(), next_open);
-                                cx.notify();
-                            }))
-                            .child(icon(
-                                if is_open {
-                                    "chevron-down"
-                                } else {
-                                    "chevron-right"
-                                },
-                                12.,
-                                theme.muted_foreground,
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(12. * theme.scale))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child(title),
-                            ),
-                    );
-                if is_open {
-                    let mut body = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .border_t_1()
-                        .border_color(theme.border_soft)
-                        .bg(theme.background)
-                        .px(px(9.))
-                        .py(px(8.));
-                    if let Some(children) = mj_prop(val, "children").and_then(MiniJson::as_array) {
-                        for child in children {
-                            body = body.child(self.render_plugin_dialog_node(
-                                child, plugin_id, id_counter, theme, cx,
-                            ));
-                        }
-                    } else if let Some(b) =
-                        mj_prop(val, "body").or_else(|| mj_prop(val, "content"))
-                    {
-                        if b.is_object() {
-                            body = body.child(self.render_plugin_dialog_node(
-                                b, plugin_id, id_counter, theme, cx,
-                            ));
-                        } else if let Some(t) = mj_text(b) {
-                            body = body.child(
-                                div()
-                                    .text_size(px(12. * theme.scale))
-                                    .text_color(theme.foreground)
-                                    .child(t),
-                            );
-                        }
-                    }
-                    card = card.child(body);
-                }
-                card.into_any_element()
-            }
-            "empty-state" | "empty_state" | "emptystate" | "empty" => {
-                let ic = mj_prop(val, "icon")
-                    .and_then(mj_icon_name)
-                    .unwrap_or_else(|| "inbox".into());
-                let title = mj_prop(val, "title")
-                    .or_else(|| mj_prop(val, "heading"))
-                    .and_then(mj_text)
-                    .unwrap_or_else(|| "Nothing to show".into());
-                let sub = mj_prop(val, "subtitle")
-                    .or_else(|| mj_prop(val, "description"))
-                    .and_then(mj_text);
-                let mut box_el = div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .w_full()
-                    .gap(px(5.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.border_soft)
-                    .bg(with_alpha(theme.muted, 0.55))
-                    .px(px(14.))
-                    .py(px(18.))
-                    .child(icon(&ic, 20., theme.muted_foreground))
-                    .child(
-                        div()
-                            .text_size(px(12.5 * theme.scale))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.foreground)
-                            .child(title),
-                    );
-                if let Some(s) = sub {
-                    box_el = box_el.child(
-                        div()
-                            .text_size(px(11.5 * theme.scale))
-                            .text_color(theme.muted_foreground)
-                            .child(s),
-                    );
-                }
-                box_el.into_any_element()
-            }
-            "link" => {
-                let url = mj_prop(val, "url")
-                    .or_else(|| mj_prop(val, "href"))
-                    .and_then(MiniJson::as_str)
-                    .or_else(|| {
-                        mj_prop(val, "target")
-                            .and_then(|t| t.get("url"))
-                            .and_then(MiniJson::as_str)
-                    })
-                    .map(str::to_owned);
-                let label = mj_prop(val, "label")
-                    .or_else(|| mj_prop(val, "text"))
-                    .and_then(mj_text)
-                    .or_else(|| url.clone())
-                    .unwrap_or_else(|| "Open link".into());
-                let fg = theme.primary;
-                let hover_fg = theme.primary_deep;
-                div()
-                    .id(SharedString::from(format!("pdlg-lnk-{nid}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .text_size(px(12. * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .hover(move |s| s.text_color(hover_fg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(ref href) = url {
-                            if mj_is_safe_http_url(href) {
-                                let _ = open_browser_url(href, cx);
-                            } else {
-                                this.state.update(cx, |st, cx| {
-                                    st.toast(
-                                        "Blocked unsafe link",
-                                        Some("Only http and https links can be opened.".into()),
-                                        ToastKind::Error,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }
-                    }))
-                    .child(icon("external-link", 12., fg))
-                    .child(div().underline().child(label))
-                    .into_any_element()
-            }
-            "icon" => {
-                let name = mj_prop(val, "icon")
-                    .or_else(|| mj_prop(val, "name"))
-                    .and_then(mj_icon_name)
-                    .unwrap_or_else(|| "puzzle".into());
-                let size = mj_prop(val, "size")
-                    .and_then(MiniJson::as_f64)
-                    .unwrap_or(14.0)
-                    .clamp(10.0, 32.0) as f32;
-                let fg = mj_resolve_color(
-                    mj_prop(val, "color").and_then(mj_color_str).as_deref(),
-                    theme,
-                    theme.muted_foreground,
-                );
-                icon(&name, size, fg).into_any_element()
-            }
-            _ => div().into_any_element(),
-        }
     }
 
     fn render_zotero_sign_in_dialog(
@@ -7659,7 +6491,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .gap(px(9.))
-                    .rounded(px(9.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(theme.primary_line)
                     .bg(theme.primary_soft)
@@ -7851,6 +6683,9 @@ impl OverlayHostView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut stack = div()
+            .id("overlay-toast-stack")
+            .role(Role::Region)
+            .aria_label("Notifications")
             .absolute()
             .bottom(px(16.))
             .right(px(16.))
@@ -7902,6 +6737,16 @@ impl OverlayHostView {
                 ));
             }
 
+            let toast_role = if toast.kind == ToastKind::Error {
+                Role::Alert
+            } else {
+                Role::Status
+            };
+            let toast_a11y_label = match &toast.description {
+                Some(desc) if !desc.trim().is_empty() => format!("{}. {}", toast.title, desc),
+                _ => toast.title.clone(),
+            };
+
             stack = stack.child(
                 div()
                     .id(("overlay-toast", toast_id as usize))
@@ -7909,12 +6754,14 @@ impl OverlayHostView {
                         let selector = TOAST_DEBUG_SELECTORS[slot];
                         move || selector.to_owned()
                     })
+                    .role(toast_role)
+                    .aria_label(toast_a11y_label)
                     .occlude()
                     .flex()
                     .min_w(px(240.))
                     .items_start()
                     .gap(px(10.))
-                    .rounded(px(10.))
+                    .rounded(px(theme.radius_lg))
                     .border_1()
                     .border_color(border_color)
                     .bg(theme.popover)
@@ -8079,14 +6926,14 @@ impl OverlayHostView {
                         div()
                             .w_full()
                             .h(px(3.))
-                            .rounded(px(2.))
+                            .rounded(px(theme.radius_sm))
                             .bg(with_alpha(theme.foreground, 0.12))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .h_full()
                                     .w(relative(frac))
-                                    .rounded(px(2.))
+                                    .rounded(px(theme.radius_sm))
                                     .bg(theme.primary),
                             ),
                     );
@@ -8310,7 +7157,7 @@ impl OverlayHostView {
             .flex_col()
             .gap(px(6.))
             .min_w(px(300.))
-            .rounded(px(10.))
+            .rounded(px(theme.radius_lg))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
@@ -8355,7 +7202,7 @@ impl OverlayHostView {
                             .size(px(20.))
                             .items_center()
                             .justify_center()
-                            .rounded(px(4.))
+                            .rounded(px(theme.radius_sm))
                             .cursor_pointer()
                             .hover(move |s| s.bg(close_hover))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -8402,7 +7249,7 @@ impl OverlayHostView {
                 div()
                     .id("notifications-clear-all")
                     .flex_none()
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .px(px(6.))
                     .py(px(2.))
                     .cursor_pointer()
@@ -8475,7 +7322,7 @@ impl OverlayHostView {
                     .flex_none()
                     .items_start()
                     .gap(px(8.))
-                    .rounded(px(5.))
+                    .rounded(px(theme.radius_sm))
                     .px(px(6.))
                     .py(px(5.))
                     .hover(move |s| s.bg(hover_bg))
@@ -8516,7 +7363,7 @@ impl OverlayHostView {
             .w(px(crate::grow(theme.scale, 320.)))
             .flex()
             .flex_col()
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
@@ -8570,10 +7417,151 @@ impl Render for OverlayHostView {
 
 fn dialog_title(title: &str, theme: &ThemeTokens) -> impl IntoElement {
     div()
+        .id("dialog-heading")
+        .role(Role::Heading)
+        .aria_level(2)
+        .aria_label(title.to_owned())
         .text_size(px(15. * theme.scale))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.popover_foreground)
         .child(SharedString::from(title.to_owned()))
+}
+
+fn dialog_a11y_role_and_label(dialog: &ActiveDialog) -> (Role, String) {
+    match dialog {
+        ActiveDialog::ConfirmEmptyTrash { .. } => (Role::AlertDialog, "Empty Trash?".into()),
+        ActiveDialog::ConfirmDeleteCollection { name, .. } => (
+            Role::AlertDialog,
+            format!("Delete collection \"{name}\"?"),
+        ),
+        ActiveDialog::ConfirmDeleteSavedSearch { name, .. } => (
+            Role::AlertDialog,
+            format!("Delete saved search \"{name}\"?"),
+        ),
+        ActiveDialog::ConfirmProgramOpen(_) => (
+            Role::AlertDialog,
+            "Open program or script?".to_owned(),
+        ),
+        ActiveDialog::ConfirmClientPairing(_) => (
+            Role::AlertDialog,
+            "Allow access to Zinc?".to_owned(),
+        ),
+        ActiveDialog::ConfirmDeleteTag { tag } => {
+            (Role::AlertDialog, format!("Delete tag \"{tag}\"?"))
+        }
+        ActiveDialog::ConfirmDeleteCollectionAndItems { name, .. } => (
+            Role::AlertDialog,
+            format!("Delete collection \"{name}\" and items?"),
+        ),
+        ActiveDialog::TrashConfirm(action) => (Role::AlertDialog, action.title()),
+        ActiveDialog::ConfirmBulkEdit { title, .. } => (Role::AlertDialog, title.clone()),
+        ActiveDialog::ConfirmMoveAttachments { is_copy, .. } => (
+            Role::AlertDialog,
+            if *is_copy {
+                "Copy Files".into()
+            } else {
+                "Move Files".into()
+            },
+        ),
+        ActiveDialog::ConfirmConvertToStored { .. } => (
+            Role::AlertDialog,
+            "Convert Linked Files to Stored Files".into(),
+        ),
+        ActiveDialog::NewCollection { parent_key, .. } => (
+            Role::Dialog,
+            if parent_key.is_some() {
+                "New Subcollection".into()
+            } else {
+                "New Collection".into()
+            },
+        ),
+        ActiveDialog::RenameCollection { .. } => (Role::Dialog, "Rename Collection".into()),
+        ActiveDialog::NewItem { .. } => (Role::Dialog, "New Item".into()),
+        ActiveDialog::AddByIdentifier => (Role::Dialog, "Add by Identifier".into()),
+        ActiveDialog::TagColorPicker { tag } => (Role::Dialog, format!("Colour for \"{tag}\"")),
+        ActiveDialog::CustomizeCards => (Role::Dialog, "Customize Cards".into()),
+        ActiveDialog::ImportFile => (Role::Dialog, "Import".into()),
+        ActiveDialog::ExportLibrary { .. } => (Role::Dialog, "Export".into()),
+        ActiveDialog::SavedSearchBuilder => (Role::Dialog, "Advanced Search".into()),
+        ActiveDialog::EditSavedSearch { .. } => (Role::Dialog, "Edit Saved Search".into()),
+        ActiveDialog::RenameSavedSearch { .. } => (Role::Dialog, "Rename Saved Search".into()),
+        ActiveDialog::RenameTag { .. } => (Role::Dialog, "Rename Tag".into()),
+        ActiveDialog::MergeTag { .. } => (Role::Dialog, "Merge Tag".into()),
+        ActiveDialog::CollectionStylePicker { .. } => (Role::Dialog, "Collection Style".into()),
+        ActiveDialog::NewCollectionSection { .. } => (Role::Dialog, "New Collection Section".into()),
+        ActiveDialog::ZoteroSignIn => (Role::Dialog, "Zotero Account".into()),
+        ActiveDialog::SyncStatus => (Role::Dialog, "Sync Status".into()),
+        ActiveDialog::ShortcutHelp => (Role::Dialog, "Keyboard Shortcuts".into()),
+        ActiveDialog::DiagnosticReport => (Role::Dialog, "Diagnostic Report".into()),
+        ActiveDialog::FirstRun => (Role::Dialog, "Welcome to Zinc".into()),
+        ActiveDialog::DuplicateMerge => (Role::Dialog, "Duplicate Items".into()),
+        ActiveDialog::PluginManager => (Role::Dialog, "Plugins".into()),
+        ActiveDialog::PluginDialog { title, .. } => (Role::Dialog, title.clone()),
+        ActiveDialog::DocumentScanner => (Role::Dialog, "Document Scanner".into()),
+        ActiveDialog::IntegrationDialog(_) => (Role::Dialog, "Citation Dialog".into()),
+        ActiveDialog::ReferenceUpdates => (Role::Dialog, "Reference Updates".into()),
+        ActiveDialog::RenameAttachmentFile { .. } => {
+            (Role::Dialog, "Rename Attachment File".into())
+        }
+        ActiveDialog::WhatsNew => (Role::Dialog, "What's New".into()),
+        _ => (Role::Dialog, "Dialog".into()),
+    }
+}
+
+/// Traps `Tab` / `Shift+Tab` inside `container` (which must track focus and be a `.tab_group()`).
+fn trap_focus_in_container(
+    container: &FocusHandle,
+    reverse: bool,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    if !reverse {
+        if !container.contains_focused(window, cx) {
+            window.focus(container, cx);
+        }
+        window.focus_next(cx);
+        if !container.contains_focused(window, cx) || container.is_focused(window) {
+            window.focus(container, cx);
+            window.focus_next(cx);
+            if !container.contains_focused(window, cx) {
+                window.focus(container, cx);
+            }
+        }
+        return;
+    }
+
+    if container.contains_focused(window, cx) && !container.is_focused(window) {
+        window.focus_prev(cx);
+        if container.contains_focused(window, cx) && !container.is_focused(window) {
+            return;
+        }
+    }
+
+    // Walk forward through this container's tab group to land on its last tab stop.
+    window.focus(container, cx);
+    let mut first_inside: Option<FocusHandle> = None;
+    let mut last_inside: Option<FocusHandle> = None;
+    for _ in 0..256 {
+        window.focus_next(cx);
+        let Some(cur) = window.focused(cx) else {
+            break;
+        };
+        if !container.contains_focused(window, cx) || container.is_focused(window) {
+            break;
+        }
+        if first_inside.as_ref() == Some(&cur) {
+            break;
+        }
+        if first_inside.is_none() {
+            first_inside = Some(cur.clone());
+        }
+        last_inside = Some(cur);
+    }
+    if let Some(last) = last_inside {
+        window.focus(&last, cx);
+    } else {
+        window.focus(container, cx);
+    }
 }
 
 #[derive(Clone)]
@@ -8607,7 +7595,7 @@ fn tabs_switcher_badge(
 ) -> impl IntoElement {
     div()
         .flex_none()
-        .rounded(px(4.))
+        .rounded(px(theme.radius_sm))
         .bg(bg)
         .px(px(6.))
         .py(px(2.))
@@ -8899,7 +7887,7 @@ fn card_choice_row<T: Copy + Eq + 'static>(
         .flex()
         .flex_wrap()
         .gap(px(2.))
-        .rounded(px(8.))
+        .rounded(px(theme.radius_md))
         .bg(theme.muted)
         .p(px(2.));
     let hover_bg = with_alpha(theme.foreground, 0.05);
@@ -8913,7 +7901,7 @@ fn card_choice_row<T: Copy + Eq + 'static>(
                 .flex()
                 .h(px(crate::grow(theme.scale, 26.)))
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(theme.radius_md))
                 .px(px(10.))
                 .cursor_pointer()
                 .text_size(px(12. * theme.scale))
@@ -9036,6 +8024,8 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
         }
         ActiveDialog::ConfirmDeleteTag { tag } => format!("del-tag:{tag}"),
         ActiveDialog::ConfirmDeleteSavedSearch { key, .. } => format!("del-search:{key}"),
+        ActiveDialog::ConfirmProgramOpen(p) => format!("program-open:{}", p.id),
+        ActiveDialog::ConfirmClientPairing(p) => format!("client-pair:{}", p.id),
         ActiveDialog::TrashConfirm(action) => format!("trash-confirm:{}", action.identity()),
         ActiveDialog::AddItems(add) => format!("add-items:{}", add.prompt.identity()),
         ActiveDialog::CustomizeCards => "customize-cards".into(),
@@ -9933,6 +8923,116 @@ mod tests {
         assert_eq!(
             menu_row_presentation("Attach File…", Some("paperclip")),
             ("Attach File…", Some("paperclip"), false)
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn confirm_dialog_traps_tab_focus_and_confirms_with_enter(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            AppContext as _, Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+            ParentElement as _, Render, Styled as _, Window, div, point, px, size,
+        };
+        use zn_ui_state::AppState;
+        use zn_ui_theme::{ButtonVariant, ThemeTokens, button};
+
+        struct DialogHostHarness {
+            overlay: Entity<OverlayHostView>,
+            theme: ThemeTokens,
+        }
+
+        impl Render for DialogHostHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .relative()
+                    .size_full()
+                    .child(button(
+                        "background-outside-btn",
+                        "Outside",
+                        None,
+                        ButtonVariant::Outline,
+                        30.,
+                        &self.theme,
+                    ))
+                    .child(self.overlay.clone())
+            }
+        }
+
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let mut app = AppState::open(None, true).expect("demo state");
+        app.reload_items_sync();
+        let state = cx.update(|cx| cx.new(|_| app));
+        let overlay = cx.update(|cx| cx.new(|cx| OverlayHostView::new(state.clone(), cx)));
+        let overlay_view = overlay.clone();
+        let (harness, vcx) = cx.add_window_view(move |_, _| DialogHostHarness {
+            overlay: overlay_view,
+            theme: ThemeTokens::default(),
+        });
+
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            let v = harness.clone();
+            vcx.draw(point(px(0.), px(0.)), size(px(900.), px(640.)), move |_, _| {
+                v.into_element()
+            });
+        };
+        let press_key = |vcx: &mut gpui::VisualTestContext, key: &'static str| {
+            let ks = Keystroke::parse(key).unwrap();
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: ks.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            vcx.simulate_event(KeyUpEvent { keystroke: ks });
+            vcx.run_until_parked();
+        };
+
+        // Open a confirmation dialog while a background button also exists in the window.
+        state.update(vcx, |st, cx| {
+            st.open_dialog = Some(ActiveDialog::ConfirmEmptyTrash { count: 2 });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        draw(vcx);
+        draw(vcx);
+
+        let dialog_fh = vcx.read(|cx| overlay.read(cx).dialog_focus_handle.clone());
+        assert!(
+            vcx.update(|window, cx| dialog_fh.contains_focused(window, cx)),
+            "opening a confirm dialog must move focus inside the dialog"
+        );
+
+        // Press Tab 5 times: focus must stay trapped inside the dialog, never escaping to the
+        // background "Outside" button.
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            press_key(vcx, "tab");
+            draw(vcx);
+            let inside = vcx.update(|window, cx| dialog_fh.contains_focused(window, cx));
+            assert!(inside, "Tab must remain trapped inside the open dialog");
+            if let Some(fh) = vcx.update(|window, cx| window.focused(cx)) {
+                seen.push(fh);
+            }
+        }
+        assert!(
+            seen.len() >= 2 && seen[0] != seen[1],
+            "Tab must cycle between Cancel and Confirm buttons inside the dialog"
+        );
+
+        // Shift+Tab must also stay trapped inside the dialog.
+        press_key(vcx, "shift-tab");
+        draw(vcx);
+        assert!(
+            vcx.update(|window, cx| dialog_fh.contains_focused(window, cx)),
+            "Shift+Tab must remain trapped inside the open dialog"
+        );
+
+        // Focusing the dialog container and pressing Enter executes ConfirmEmptyTrash and closes.
+        vcx.update(|window, cx| window.focus(&dialog_fh, cx));
+        draw(vcx);
+        press_key(vcx, "enter");
+        assert!(
+            vcx.read(|cx| state.read(cx).open_dialog.is_none()),
+            "Enter on a confirm dialog must confirm and close it"
         );
     }
 }

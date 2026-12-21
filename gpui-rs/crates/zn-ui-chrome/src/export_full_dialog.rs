@@ -369,7 +369,7 @@ impl ExportFullDialog {
                     .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
-                    .rounded(px(7.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .px(px(10.))
                     .cursor_pointer()

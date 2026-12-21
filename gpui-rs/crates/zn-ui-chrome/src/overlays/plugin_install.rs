@@ -304,7 +304,7 @@ impl OverlayHostView {
                         .flex_col()
                         .gap(px(3.))
                         .w_full()
-                        .rounded(px(6.))
+                        .rounded(px(theme.radius_md))
                         .border_1()
                         .border_color(theme.border_soft)
                         .bg(theme.background)
@@ -325,6 +325,7 @@ impl OverlayHostView {
                     }
                     if !item.optional {
                         let id = item.id.clone();
+                        let label = permission_label(&id);
                         let checked = prompt.checked.contains(&id);
                         row = row.child(
                             toggle_switch(
@@ -332,9 +333,9 @@ impl OverlayHostView {
                                 checked,
                                 theme,
                             )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            .aria_label(label)
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                                     let id = id.clone();
                                     if let Some(prompt) = this.plugin_install.as_mut() {
                                         let on = !prompt.checked.contains(&id);
@@ -342,8 +343,8 @@ impl OverlayHostView {
                                     }
                                     cx.stop_propagation();
                                     cx.notify();
-                                }),
-                            ),
+                                },
+                            )),
                         );
                     } else {
                         row = row.child(
@@ -457,6 +458,11 @@ impl OverlayHostView {
             .child(
                 div()
                     .id("plugin-install-card")
+                    .track_focus(&self.dialog_focus_handle)
+                    .tab_group()
+                    .role(gpui::Role::AlertDialog)
+                    .aria_label(prompt.heading())
+                    .on_key_down(cx.listener(Self::on_dialog_key_down))
                     .occlude()
                     .relative()
                     .flex()
@@ -465,7 +471,7 @@ impl OverlayHostView {
                     .max_w(px(crate::grow(theme.scale, 500.)))
                     .max_h(px(560.))
                     .overflow_y_scroll()
-                    .rounded(px(12.))
+                    .rounded(px(theme.radius_panel))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.popover)

@@ -17,14 +17,14 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AsyncApp, Context, Div, FontWeight, IntoElement, InteractiveElement,
-    ParentElement, PathPromptOptions, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    WeakEntity, div, px,
+    ParentElement, PathPromptOptions, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, WeakEntity, div, px,
 };
 use zn_ui_state::backend::first_run;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::CiteprocJsSource;
 use zn_ui_state::{ActiveDialog, CiteEngine, ToastKind, ZOTERO_KEYS_URL, ZoteroPortState};
-use zn_ui_theme::{ButtonVariant, ThemeTokens, button, icon, with_alpha};
+use zn_ui_theme::{ButtonVariant, ThemeTokens, button, focus_ring_shadows, icon, with_alpha};
 
 use crate::overlays::{OverlayHostView, open_browser_url};
 
@@ -124,19 +124,25 @@ fn start_card(
 ) -> Stateful<Div> {
     let hover_bg = with_alpha(theme.foreground, 0.035);
     let hover_border = theme.primary_line;
+    let ring = focus_ring_shadows(theme);
+    let a11y_label = format!("{title}. {desc}");
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label(a11y_label)
         .flex()
         .items_center()
         .gap(px(12.))
-        .rounded(px(10.))
+        .rounded(px(theme.radius_lg))
         .border_1()
         .border_color(theme.border)
         .bg(theme.popover)
         .p(px(12.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .focus_visible(move |s| s.shadow(ring))
         .child(
             div()
                 .flex()
@@ -144,7 +150,7 @@ fn start_card(
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
+                .rounded(px(theme.radius_md))
                 .bg(theme.primary_soft)
                 .border_1()
                 .border_color(theme.primary_line)
@@ -207,6 +213,7 @@ fn render_stepper(
             (theme.muted, theme.border, theme.muted_foreground)
         };
         let step_id = step.debug_id();
+        let step_ring = focus_ring_shadows(theme);
         let pill = div()
             .id(step_id)
             .debug_selector(move || step_id.to_owned())
@@ -215,7 +222,7 @@ fn render_stepper(
             .items_center()
             .justify_center()
             .gap(px(5.))
-            .rounded(px(7.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(border)
             .bg(bg)
@@ -229,9 +236,14 @@ fn render_stepper(
             })
             .text_color(fg)
             .when(can_jump, |d| {
-                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                    this.go_to_first_run_step(step, cx);
-                }))
+                d.tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(format!("Step {}: {}", step.number(), step.label()))
+                    .focus_visible(move |s| s.shadow(step_ring))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.go_to_first_run_step(step, cx);
+                    }))
             })
             .child(if is_done {
                 icon("check", 12., fg).into_any_element()
@@ -303,6 +315,11 @@ pub(crate) fn render_first_run_page(
             div()
                 .id("first-run-card")
                 .debug_selector(|| "first-run-card".to_owned())
+                .track_focus(&host.dialog_focus_handle)
+                .tab_group()
+                .role(Role::Dialog)
+                .aria_label(heading)
+                .on_key_down(cx.listener(OverlayHostView::on_dialog_key_down))
                 .flex()
                 .flex_col()
                 .gap(px(14.))
@@ -541,7 +558,7 @@ fn render_step_citation_engine(
             .flex()
             .flex_col()
             .gap(px(8.))
-            .rounded(px(10.))
+            .rounded(px(theme.radius_lg))
             .border_1()
             .border_color(border)
             .bg(bg)
@@ -566,7 +583,7 @@ fn render_step_citation_engine(
                             .flex_none()
                             .items_center()
                             .justify_center()
-                            .rounded(px(8.))
+                            .rounded(px(theme.radius_md))
                             .bg(if selected {
                                 theme.primary_tint
                             } else {
@@ -770,7 +787,7 @@ fn connector_card(
         .flex()
         .flex_col()
         .gap(px(8.))
-        .rounded(px(10.))
+        .rounded(px(theme.radius_lg))
         .border_1()
         .border_color(theme.border)
         .bg(theme.popover)
@@ -787,7 +804,7 @@ fn connector_card(
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .rounded(px(8.))
+                        .rounded(px(theme.radius_md))
                         .bg(theme.primary_soft)
                         .border_1()
                         .border_color(theme.primary_line)

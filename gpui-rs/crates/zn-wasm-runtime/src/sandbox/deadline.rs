@@ -9,14 +9,58 @@
 //! guest stops with a trap, which is reported as a timeout. The thread is cancelled as soon as the
 //! call returns.
 
+use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wasmtime::Engine;
 
 use super::{kebab_case, short_iface_name, ComponentInstanceHandle, WireError, WireResult};
+
+/// Shared accounting for the deadline currently guarding this thread's guest call.
+#[derive(Clone)]
+struct ActiveBudget {
+    remaining_ms: Arc<AtomicU64>,
+    paused: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static ACTIVE_BUDGET: RefCell<Option<ActiveBudget>> = const { RefCell::new(None) };
+}
+
+/// Remaining wall-clock budget of the active plugin call on this thread, if any.
+/// Host I/O (such as `net.send` and `timers.sleep`) clamps its own timeout to this budget so a
+/// single slow host import cannot outlive the call's deadline.
+pub(crate) fn remaining_call_budget() -> Option<Duration> {
+    ACTIVE_BUDGET.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|b| Duration::from_millis(b.remaining_ms.load(Ordering::SeqCst)))
+    })
+}
+
+/// Pauses the current thread's execution deadline while the host is blocked waiting for the user
+/// to answer a modal `ui.alert` / `ui.confirm` / `ui.prompt` / `ui.popup-menu`.
+pub(crate) fn while_waiting_for_user<R>(f: impl FnOnce() -> R) -> R {
+    struct Resume(Option<(Arc<AtomicBool>, bool)>);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            if let Some((flag, prev)) = self.0.take() {
+                flag.store(prev, Ordering::SeqCst);
+            }
+        }
+    }
+    let state = ACTIVE_BUDGET.with(|slot| {
+        slot.borrow().as_ref().map(|b| {
+            let prev = b.paused.swap(true, Ordering::SeqCst);
+            (Arc::clone(&b.paused), prev)
+        })
+    });
+    let _resume = Resume(state);
+    f()
+}
 
 impl ComponentInstanceHandle {
     /// Invokes an exported component function with a wall-clock deadline (`deadline_ms`).
@@ -28,23 +72,63 @@ impl ComponentInstanceHandle {
         engine: &Engine,
         deadline_ms: u64,
     ) -> WireResult {
+        struct RestoreBudget(Option<ActiveBudget>);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let prev = self.0.take();
+                ACTIVE_BUDGET.with(|slot| *slot.borrow_mut() = prev);
+            }
+        }
+
         let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
         let passed = Arc::clone(&self.store.data().deadline_passed);
+        let remaining_ms = Arc::new(AtomicU64::new(deadline_ms));
+        let paused = Arc::new(AtomicBool::new(false));
         let watchdog_passed = Arc::clone(&passed);
+        let watchdog_remaining = Arc::clone(&remaining_ms);
+        let watchdog_paused = Arc::clone(&paused);
         let watchdog_engine = engine.clone();
         let watchdog = std::thread::Builder::new()
             .name("zn-plugin-deadline".to_owned())
             .spawn(move || {
-                let mut wait = Duration::from_millis(deadline_ms);
-                while cancel_rx.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
-                    watchdog_passed.store(true, Ordering::SeqCst);
-                    watchdog_engine.increment_epoch();
-                    // The first tick is lost when it comes before the call has set its deadline.
-                    wait = Duration::from_millis(50);
+                let mut left = deadline_ms;
+                let mut last = Instant::now();
+                loop {
+                    let is_paused = watchdog_paused.load(Ordering::SeqCst);
+                    let step = if is_paused {
+                        Duration::from_millis(50)
+                    } else if left == 0 {
+                        Duration::from_millis(50)
+                    } else {
+                        Duration::from_millis(left.min(25))
+                    };
+                    match cancel_rx.recv_timeout(step) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    let now = Instant::now();
+                    let elapsed = now.saturating_duration_since(last).as_millis() as u64;
+                    last = now;
+                    if watchdog_paused.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    left = left.saturating_sub(elapsed.max(1));
+                    watchdog_remaining.store(left, Ordering::SeqCst);
+                    if left == 0 {
+                        watchdog_passed.store(true, Ordering::SeqCst);
+                        watchdog_engine.increment_epoch();
+                    }
                 }
             });
 
+        let _restore = RestoreBudget(ACTIVE_BUDGET.with(|slot| {
+            slot.borrow_mut().replace(ActiveBudget {
+                remaining_ms: Arc::clone(&remaining_ms),
+                paused: Arc::clone(&paused),
+            })
+        }));
         let result = self.call_export(iface, func_name, args);
+        drop(_restore);
         drop(cancel_tx);
         if let Ok(watchdog) = watchdog {
             let _ = watchdog.join();
@@ -233,5 +317,84 @@ mod tests {
             Some(&wasmtime::Trap::Interrupt)
         );
         ping.call(&mut patient, ()).expect("its own deadline has not passed");
+    }
+
+    #[test]
+    fn waiting_for_user_pauses_the_execution_deadline() {
+        let engine = WasmSandboxEngine::new().unwrap();
+        let mut resolve = Resolve::new();
+        let group = UnresolvedPackageGroup::parse(
+            "wait.wit",
+            "package test:wait@0.1.0;\n\
+             interface host { prompt: func(); }\n\
+             interface guest { ask: func(); }\n\
+             world w { import host; export guest; }\n",
+        )
+        .unwrap();
+        let package = resolve.push_group(group).unwrap();
+        let world = resolve.select_world(&[package], Some("w")).unwrap();
+        let types_section =
+            metadata::encode(&resolve, world, StringEncoding::UTF8, None, false).unwrap();
+
+        let mut module = Module::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        module.section(&types);
+        let mut imports = wasm_encoder::ImportSection::new();
+        imports.import(
+            "test:wait/host@0.1.0",
+            "prompt",
+            wasm_encoder::EntityType::Function(0),
+        );
+        module.section(&imports);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        module.section(&functions);
+        let mut exports = ExportSection::new();
+        exports.export("test:wait/guest@0.1.0#ask", ExportKind::Func, 1);
+        module.section(&exports);
+        let mut code = CodeSection::new();
+        let mut ask = Function::new([]);
+        ask.instruction(&I::Call(0));
+        ask.instruction(&I::Loop(BlockType::Empty));
+        ask.instruction(&I::End);
+        ask.instruction(&I::End);
+        code.function(&ask);
+        module.section(&code);
+        module.section(&CustomSection {
+            name: "component-type:w".into(),
+            data: types_section.as_slice().into(),
+        });
+
+        let bytes = ComponentEncoder::default()
+            .module(&module.finish())
+            .unwrap()
+            .validate(true)
+            .encode()
+            .unwrap();
+        let comp = Component::new(engine.engine(), &bytes).unwrap();
+
+        struct SlowPrompt;
+        impl ComponentImportDispatcher for SlowPrompt {
+            fn call_import(
+                &self,
+                _plugin_id: &str,
+                _iface: &str,
+                _func: &str,
+                _args: &[Value],
+            ) -> Result<Value, ComponentImportError> {
+                assert!(super::super::remaining_call_budget().is_some());
+                super::super::while_waiting_for_user(|| {
+                    std::thread::sleep(Duration::from_millis(180));
+                });
+                Ok(Value::Null)
+            }
+        }
+
+        let mut handle = engine
+            .instantiate_component("p", &comp, SandboxPolicy::default(), Arc::new(SlowPrompt))
+            .unwrap();
+        let res = handle.call_export_within("test:wait/guest@0.1.0", "ask", &[], engine.engine(), 80);
+        assert!(matches!(res, WireResult::Ok(_)), "user wait must not time out: {res:?}");
     }
 }

@@ -81,7 +81,8 @@ impl TestServer {
     }
 
     /// Any method, raw body bytes and extra headers. Sends a JSON content type when there is a
-    /// body and no `content-type` header was given.
+    /// body and no `content-type` header was given, and attaches the server's per-user access token
+    /// unless the caller explicitly passed `Authorization` or `X-Zinc-Token`.
     pub fn call_raw(
         &self,
         method: &str,
@@ -89,16 +90,51 @@ impl TestServer {
         body: Option<Vec<u8>>,
         headers: &[(&str, &str)],
     ) -> Reply {
+        self.call_raw_inner(method, path, body, headers, true)
+    }
+
+    /// Same as [`Self::call_raw`], without attaching the server's access token.
+    #[allow(dead_code)]
+    pub fn call_unauthenticated(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+    ) -> Reply {
+        self.call_raw_inner(method, path, body, headers, false)
+    }
+
+    fn call_raw_inner(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, &str)],
+        with_auth: bool,
+    ) -> Reply {
         let url = format!("{}{}", self.base(), path);
         let mut builder = ureq::http::Request::builder()
             .method(method)
             .uri(url.as_str());
         let mut has_type = false;
+        let mut has_auth = false;
         for (k, v) in headers {
             if k.eq_ignore_ascii_case("content-type") {
                 has_type = true;
             }
+            if k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case(crate::local_auth::API_TOKEN_HEADER)
+            {
+                has_auth = true;
+            }
             builder = builder.header(*k, *v);
+        }
+        if with_auth && !has_auth {
+            let token = self.server.access_token();
+            if !token.is_empty() {
+                builder = builder.header("authorization", format!("Bearer {token}"));
+            }
         }
         let resp = match body {
             Some(bytes) => {

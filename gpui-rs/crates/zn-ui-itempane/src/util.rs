@@ -630,29 +630,6 @@ pub fn format_file_size(bytes: u64) -> String {
 // Locate / OpenURL Engine URL Builders & OS Launchers
 // ---------------------------------------------------------------------------
 
-pub fn percent_encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for b in input.bytes() {
-        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(hex_upper(b >> 4));
-            out.push(hex_upper(b & 0x0F));
-        }
-    }
-    out
-}
-
-fn hex_upper(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        10..=15 => (b'A' + (n - 10)) as char,
-        _ => '0',
-    }
-}
-
 pub fn normalize_doi(raw: &str) -> String {
     let s = raw.trim();
     let lower = s.to_ascii_lowercase();

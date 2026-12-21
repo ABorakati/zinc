@@ -401,12 +401,16 @@ async function runExtensionSuite(
 		await libPage.goto(`${extOrigin}/library/library.html?mode=browser`);
 		await waitForZincWebReady(libPage);
 
-		// Wait for hydration from real db-worker.js via extension-bridge.js
-		await libPage.waitForFunction(
-			() => (window as any).__zincDb?.source === "bridge-browser",
-			undefined,
-			{ timeout: 20_000 },
-		);
+		// Wait for hydration from real db-worker.js via extension-bridge.js (poll via evaluate to respect MV3 CSP)
+		const hydrateDeadline = Date.now() + 20_000;
+		while (true) {
+			const source = await libPage.evaluate(() => (window as any).__zincDb?.source ?? null);
+			if (source === "bridge-browser") break;
+			if (Date.now() >= hydrateDeadline) {
+				throw new Error(`Timed out waiting for bridge-browser hydration (last source=${source})`);
+			}
+			await libPage.waitForTimeout(150);
+		}
 
 		const hydratedItems = await queryZincSql(
 			libPage,

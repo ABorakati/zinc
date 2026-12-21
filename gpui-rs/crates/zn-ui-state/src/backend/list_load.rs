@@ -1,0 +1,1646 @@
+//! Unified list loading pipeline, sidebar/tag/duplicate coordination, and bulk child loading.
+//!
+//! Every path that populates the item list — fast first paint, synchronous full reload,
+//! asynchronous full reload, view/library switching, debounced quick search, and background
+//! page hydration — runs through [`ListLoadRequest`], [`execute_list_load`], and
+//! [`AppState::apply_list_load`], coordinated by a single monotonic `list_load.generation`
+//! counter.
+
+use zn_base::traits::SqlValue;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::attachments::resolve_stored_path_with_base;
+
+use super::*;
+
+/// Maximum number of parent item keys bound into a single `json_each(?)` bulk-children query.
+const CHILDREN_BULK_CHUNK_SIZE: usize = 1000;
+
+/// Messages streamed from the desktop background hydration thread (`spawn_background_hydration`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) enum BgHydrateMsg {
+    /// Full collection list with exact per-collection item counts hydrated off the UI thread.
+    Collections {
+        library_id: i64,
+        load_gen: u64,
+        collections: Vec<Collection>,
+    },
+    /// Exact group buckets of the view, sent first so group headers show correct counts while
+    /// the rows are still arriving.
+    Groups {
+        library_id: i64,
+        load_gen: u64,
+        groups: Vec<ItemGroup>,
+    },
+    /// One page of rows of the view, starting at row `offset`.
+    Page {
+        library_id: i64,
+        load_gen: u64,
+        offset: usize,
+        items: Vec<ItemSummary>,
+        total: i64,
+    },
+}
+
+/// Coordination state for list queries, sidebar reloads, on-demand tags, and duplicate scans.
+#[derive(Default)]
+pub(super) struct ListLoadState {
+    /// Single monotonic generation counter covering every list load (sync, async, search,
+    /// view switch, and page hydration on both desktop and `wasm32`).
+    pub(super) generation: u64,
+    /// Monotonic generation counter for full sidebar snapshots (`reload_all_sync` /
+    /// `reload_all_async` / fast first paint) so an older sidebar load never overwrites a newer one.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "async sidebar reloads are native-only")
+    )]
+    pub(super) sidebar_generation: u64,
+    /// When `true`, the next finished list query selects the first returned row (view/library switch).
+    pub(super) select_first_after_query: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) wasm_hydration_gen: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) bg_hydrate_rx: Option<mpsc::Receiver<BgHydrateMsg>>,
+    /// Tells the running background load to stop (set when a newer list load supersedes it).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) bg_hydrate_cancel: Option<Arc<AtomicBool>>,
+    pub(super) tags_library_id: Option<i64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) bg_tags_rx: Option<mpsc::Receiver<(i64, Vec<TagCount>, HashSet<String>)>>,
+    pub(super) duplicates_loaded: bool,
+    pub(super) duplicates_library_id: Option<i64>,
+    pub(super) duplicates_generation: u64,
+}
+
+impl ListLoadState {
+    /// Advance the single list generation counter and cancel any running background hydration.
+    pub(super) fn begin_list_load(&mut self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.cancel_hydration();
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Advance the sidebar reload generation counter.
+    pub(super) fn begin_sidebar_load(&mut self) -> u64 {
+        self.sidebar_generation = self.sidebar_generation.wrapping_add(1);
+        self.sidebar_generation
+    }
+
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn cancel_hydration(&mut self) {
+        if let Some(flag) = self.bg_hydrate_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.bg_hydrate_rx = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_hydrating(&self) -> bool {
+        self.bg_hydrate_rx.is_some()
+    }
+}
+
+/// How group buckets should be computed for a [`filter_query::ItemsQuery::List`] request.
+pub(super) enum ListGroupMode {
+    None,
+    /// Full SQL bucket counts across the whole view.
+    Sql(&'static str),
+    /// Fast first-paint estimate computed from the loaded first page only.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "fast first paint runs on desktop only")
+    )]
+    Heuristic(GroupBy),
+}
+
+/// Self-contained specification for one list load that can run either on the UI thread or
+/// on a read-only background SQLite connection.
+pub(super) struct ListLoadRequest {
+    pub(super) generation: u64,
+    pub(super) db_path: String,
+    pub(super) library_id: i64,
+    /// When `Some(rev)`, `apply_list_load` rejects the outcome if an in-place list edit bumped
+    /// `items_revision` while this background reload was running.
+    pub(super) expected_items_revision: Option<u64>,
+    pub(super) query: filter_query::ItemsQuery,
+    pub(super) select_first: bool,
+    pub(super) primary_selected: Option<String>,
+    /// Pre-fetch `primary_selected`'s `ItemDetail` on the same DB handle when not selecting row 0.
+    pub(super) fetch_selected_detail: bool,
+    /// Spawn background hydration when fewer rows than `total_items` were fetched in this request.
+    pub(super) hydrate_remaining: bool,
+}
+
+/// Completed result of [`execute_list_load`], ready for [`AppState::apply_list_load`].
+pub(super) struct ListLoadOutcome {
+    pub(super) generation: u64,
+    pub(super) db_path: String,
+    pub(super) library_id: i64,
+    pub(super) expected_items_revision: Option<u64>,
+    pub(super) result: filter_query::ItemsQueryResult,
+    pub(super) select_first: bool,
+    pub(super) primary_selected: Option<String>,
+    pub(super) selected_detail_fetched: bool,
+    pub(super) selected_detail: Option<ItemDetail>,
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "native background hydration flag")
+    )]
+    pub(super) hydrate_remaining: bool,
+}
+
+/// Run one [`ListLoadRequest`] against `db`. Pure with respect to `AppState`.
+pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -> ListLoadOutcome {
+    let result = filter_query::run_items_query(db, request.query);
+    let selected_detail_fetched = request.fetch_selected_detail && !request.select_first;
+    let selected_detail = if selected_detail_fetched {
+        request
+            .primary_selected
+            .as_deref()
+            .and_then(|key| get_item_detail(db, key).ok().flatten())
+    } else {
+        None
+    };
+    ListLoadOutcome {
+        generation: request.generation,
+        db_path: request.db_path,
+        library_id: request.library_id,
+        expected_items_revision: request.expected_items_revision,
+        result,
+        select_first: request.select_first,
+        primary_selected: request.primary_selected,
+        selected_detail_fetched,
+        selected_detail,
+        hydrate_remaining: request.hydrate_remaining,
+    }
+}
+
+struct SidebarLoadOptions {
+    library_id: i64,
+    with_collection_counts: bool,
+    want_tags: bool,
+    want_duplicates: bool,
+}
+
+struct SidebarLoadResult {
+    library_id: i64,
+    libraries: Vec<Library>,
+    collections: Vec<Collection>,
+    saved_searches: Vec<SavedSearchDef>,
+    tags: Option<(Vec<TagCount>, HashSet<String>)>,
+    tag_colors: HashMap<String, TagColor>,
+    duplicate_groups: Option<Vec<DuplicateGroupUi>>,
+}
+
+/// Load sidebar metadata (libraries, collections, saved searches, tag colors, and optionally
+/// full tags and duplicate groups) using a single shared implementation for fast first paint,
+/// synchronous reload, and asynchronous reload.
+fn load_sidebar_snapshot(db: &dyn SqlBackend, opts: &SidebarLoadOptions) -> SidebarLoadResult {
+    let libraries = list_libraries(db, false).unwrap_or_default();
+    let collections = if opts.with_collection_counts {
+        list_collections(db, opts.library_id).unwrap_or_default()
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            list_collections_without_counts(db, opts.library_id).unwrap_or_default()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            list_collections(db, opts.library_id).unwrap_or_default()
+        }
+    };
+    let saved_searches: Vec<SavedSearchDef> = list_saved_searches(db)
+        .unwrap_or_default()
+        .into_iter()
+        .map(saved_search_from_db)
+        .collect();
+    let tags = opts
+        .want_tags
+        .then(|| tag_visibility::list_tags_with_automatic(db, opts.library_id));
+    let tag_colors: HashMap<String, TagColor> = get_tag_colors(db)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.name.clone(), c))
+        .collect();
+    let duplicate_groups = opts.want_duplicates.then(|| {
+        zn_services::detect_duplicate_sets(db, Some(opts.library_id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| DuplicateGroupUi {
+                id: d.id,
+                keys: d.keys,
+                title: d.title,
+                reason: d.reason,
+            })
+            .collect::<Vec<_>>()
+    });
+    SidebarLoadResult {
+        library_id: opts.library_id,
+        libraries,
+        collections,
+        saved_searches,
+        tags,
+        tag_colors,
+        duplicate_groups,
+    }
+}
+
+/// Bulk-load non-deleted attachments and child notes for every key in `parent_keys` using
+/// chunked `json_each(?)` SQL queries instead of one `get_item_detail` call per parent.
+///
+/// Every distinct key present in `parent_keys` is guaranteed an entry in the returned map
+/// (empty `Vec` when a parent has no non-deleted children) so callers can cache misses cleanly.
+pub fn load_children_for_parents(
+    db: &dyn SqlBackend,
+    parent_keys: &[String],
+    base_dir: Option<&str>,
+) -> HashMap<String, Vec<ChildSummary>> {
+    if parent_keys.is_empty() {
+        return HashMap::new();
+    }
+    let mut unique: Vec<&str> = Vec::with_capacity(parent_keys.len());
+    let mut out: HashMap<String, Vec<ChildSummary>> = HashMap::with_capacity(parent_keys.len());
+    for key in parent_keys {
+        if !out.contains_key(key.as_str()) {
+            out.insert(key.clone(), Vec::new());
+            unique.push(key.as_str());
+        }
+    }
+
+    const SQL: &str = "SELECT i.parent_key, i.key, i.item_type, i.title, a.content_type, a.link_mode, a.path,
+            (SELECT count(*) FROM annotations an WHERE an.attachment_key = i.key) AS ann_count
+         FROM json_each(?) j
+         CROSS JOIN items i ON i.parent_key = j.value
+         LEFT JOIN attachments a ON a.item_key = i.key
+         WHERE i.item_type IN ('attachment', 'note') AND i.deleted = 0
+         ORDER BY i.parent_key, i.date_added, i.key";
+
+    for chunk in unique.chunks(CHILDREN_BULK_CHUNK_SIZE) {
+        let Ok(keys_json) = serde_json::to_string(chunk) else {
+            continue;
+        };
+        let Ok(rows) = db.query_rows(SQL, &[SqlValue::Text(keys_json)]) else {
+            continue;
+        };
+        for row in rows {
+            let Some(parent_key) = row.get_str("parent_key") else {
+                continue;
+            };
+            let item_type = row.get_str("item_type").unwrap_or("").to_owned();
+            #[cfg(not(target_arch = "wasm32"))]
+            let has_file = {
+                let resolved = resolve_stored_path_with_base(row.get_str("path"), base_dir);
+                item_type == "attachment"
+                    && resolved
+                        .as_deref()
+                        .is_some_and(|p| zn_db::db::attachments::file_exists(Some(p)))
+            };
+            #[cfg(target_arch = "wasm32")]
+            let has_file = {
+                let _ = base_dir;
+                false
+            };
+            let child = ChildSummary {
+                key: row.get_str("key").unwrap_or("").to_owned(),
+                item_type,
+                title: row.get_str("title").unwrap_or("").to_owned(),
+                content_type: row.get_str("content_type").map(str::to_owned),
+                link_mode: row.get_str("link_mode").map(str::to_owned),
+                has_file,
+                annotation_count: row.get_i64("ann_count").unwrap_or(0),
+            };
+            out.entry(parent_key.to_owned()).or_default().push(child);
+        }
+    }
+    out
+}
+
+impl AppState {
+    /// Construct a [`ListLoadRequest`] tagged with `generation` from current state.
+    pub(super) fn build_list_load_request(
+        &self,
+        generation: u64,
+        query: filter_query::ItemsQuery,
+        expected_items_revision: Option<u64>,
+        fetch_selected_detail: bool,
+        hydrate_remaining: bool,
+    ) -> ListLoadRequest {
+        ListLoadRequest {
+            generation,
+            db_path: self.db_path.clone(),
+            library_id: self.library_id,
+            expected_items_revision,
+            query,
+            select_first: self.list_load.select_first_after_query,
+            primary_selected: self.primary_selected.clone(),
+            fetch_selected_detail,
+            hydrate_remaining,
+        }
+    }
+
+    /// Single apply point for every list load (sync, async, search, view switch, and fast boot).
+    ///
+    /// Returns `false` without mutating state when `outcome` belongs to a superseded generation,
+    /// a different database/library, or an outdated `items_revision`.
+    pub(super) fn apply_list_load(&mut self, outcome: ListLoadOutcome) -> bool {
+        if !self.list_load.is_current(outcome.generation)
+            || outcome.db_path != self.db_path
+            || outcome.library_id != self.library_id
+        {
+            return false;
+        }
+        if let Some(expected_rev) = outcome.expected_items_revision
+            && self.items_revision != expected_rev
+        {
+            return false;
+        }
+
+        let fulltext = matches!(outcome.result, filter_query::ItemsQueryResult::Fulltext(_));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.list_load.cancel_hydration();
+        self.search_pending = false;
+        self.list_load.select_first_after_query = false;
+
+        let mut first_detail_loaded: Option<ItemDetail> = None;
+        match outcome.result {
+            filter_query::ItemsQueryResult::Fulltext(found) => {
+                if let Some((total, hits)) = found {
+                    self.fulltext_total = total;
+                    self.fulltext_hits = hits;
+                }
+            }
+            filter_query::ItemsQueryResult::List {
+                loaded,
+                groups,
+                first_detail,
+            } => {
+                self.fulltext_hits.clear();
+                self.fulltext_total = 0;
+                first_detail_loaded = first_detail;
+                if let Some((items, total)) = loaded {
+                    self.total_items = total;
+                    self.items = items;
+                }
+                self.groups = groups;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if outcome.hydrate_remaining
+                        && self.background_reads_ok()
+                        && (self.items.len() as i64) < self.total_items
+                    {
+                        self.spawn_background_hydration();
+                    }
+                }
+            }
+        }
+
+        if outcome.select_first && !fulltext {
+            if let Some(first) = self.items.first().map(|i| i.key.clone()) {
+                self.selected_keys = vec![first.clone()];
+                self.primary_selected = Some(first);
+                self.focus_index = 0;
+                self.invalidate_selection_cache();
+                if let Some(det) = first_detail_loaded {
+                    self.selected_detail = Some(det);
+                } else {
+                    self.load_selected_detail_sync();
+                }
+            } else {
+                self.selected_keys.clear();
+                self.primary_selected = None;
+                self.focus_index = 0;
+                self.invalidate_selection_cache();
+                self.selected_detail = None;
+            }
+            self.sync_services_selection();
+        } else {
+            self.reconcile_selection(fulltext);
+            if outcome.selected_detail_fetched {
+                if self.primary_selected == outcome.primary_selected {
+                    self.selected_detail = outcome.selected_detail;
+                } else {
+                    self.load_selected_detail_sync();
+                }
+            }
+        }
+
+        self.bump_items_revision();
+        true
+    }
+
+    fn apply_sidebar_snapshot(&mut self, snap: SidebarLoadResult) {
+        self.libraries = snap.libraries;
+        if self.library_id == snap.library_id {
+            self.collections = snap.collections;
+            if self
+                .collection_styles
+                .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
+            {
+                let _ = self.collection_styles.save_atomic();
+            }
+        }
+        // Preserve any in-memory-only fallback defs whose keys aren't in SQLite yet.
+        let db_keys: HashSet<String> = snap.saved_searches.iter().map(|s| s.key.clone()).collect();
+        let mut merged = snap.saved_searches;
+        for existing in &self.saved_search_defs {
+            if !db_keys.contains(&existing.key) && existing.key.starts_with("MEM") {
+                merged.push(existing.clone());
+            }
+        }
+        self.saved_search_defs = merged;
+        self.saved_searches = self
+            .saved_search_defs
+            .iter()
+            .map(|s| SavedSearchInfo {
+                key: s.key.clone(),
+                name: s.name.clone(),
+            })
+            .collect();
+        self.tag_colors = snap.tag_colors;
+
+        if self.library_id == snap.library_id {
+            if let Some((tags, auto_only)) = snap.tags {
+                self.tags = tags;
+                self.auto_only_tags = auto_only;
+                self.tags_loaded = true;
+                self.tags_loading = false;
+                self.list_load.tags_library_id = Some(snap.library_id);
+            } else if !(self.tags_section_open || self.tags_loaded) {
+                self.tags.clear();
+                self.auto_only_tags.clear();
+                self.tags_loaded = false;
+                self.tags_loading = false;
+                self.list_load.tags_library_id = None;
+            }
+            if let Some(groups) = snap.duplicate_groups {
+                self.list_load.duplicates_generation =
+                    self.list_load.duplicates_generation.wrapping_add(1);
+                self.duplicates_loading = false;
+                self.duplicate_count = groups.len() as i64;
+                self.duplicate_groups = groups;
+                self.list_load.duplicates_loaded = true;
+                self.list_load.duplicates_library_id = Some(snap.library_id);
+                trace_mark(
+                    "on_demand_duplicates_ready",
+                    &format!("count={}", self.duplicate_count),
+                );
+            } else {
+                self.duplicates_loading = false;
+                self.list_load.duplicates_loaded = false;
+            }
+        }
+    }
+
+    /// Minimal first-paint load: fetches libraries, collections without counts, saved searches,
+    /// tag colors, and the first 60 visible items through the unified list pipeline without
+    /// blocking on full tag enumeration (36k+ tags) or SQL group-bucket aggregation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reload_fast_first_paint_sync(&mut self) {
+        let _span = TraceSpan::start("first_paint_query", "")
+            .with_slow_warn(Duration::from_millis(50));
+        self.list_load.begin_sidebar_load();
+        let snap = {
+            let _sidebar_span = TraceSpan::start("initial_sidebar_counts", "")
+                .with_slow_warn(Duration::from_millis(50));
+            load_sidebar_snapshot(
+                &*self.db,
+                &SidebarLoadOptions {
+                    library_id: self.library_id,
+                    with_collection_counts: false,
+                    want_tags: false,
+                    want_duplicates: false,
+                },
+            )
+        };
+        self.apply_sidebar_snapshot(snap);
+
+        let _items_span = TraceSpan::start("initial_items_fast", "")
+            .with_slow_warn(Duration::from_millis(50));
+        let generation = self.list_load.begin_list_load();
+        let opts = self.build_list_options(60, 0);
+        let query = filter_query::ItemsQuery::List {
+            opts,
+            group_mode: ListGroupMode::Heuristic(self.group_by),
+            load_everything: false,
+            fetch_first_detail: false,
+        };
+        // `build_from_backend` explicitly spawns `spawn_background_hydration` right after this
+        // so collection counts and exact group buckets always hydrate even on small libraries.
+        let req = self.build_list_load_request(generation, query, None, false, false);
+        let outcome = execute_list_load(&*self.db, req);
+        self.apply_list_load(outcome);
+    }
+
+    pub fn reload_all_sync(&mut self) {
+        self.list_load.begin_sidebar_load();
+        let duplicates_active = matches!(self.view, LibraryView::Duplicates)
+            || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
+        let snap = load_sidebar_snapshot(
+            &*self.db,
+            &SidebarLoadOptions {
+                library_id: self.library_id,
+                with_collection_counts: true,
+                want_tags: self.tags_section_open || self.tags_loaded,
+                want_duplicates: duplicates_active,
+            },
+        );
+        self.apply_sidebar_snapshot(snap);
+        self.reload_items_sync();
+    }
+
+    /// Reload libraries, collections, saved searches, tags (if open), duplicates (if active),
+    /// items, and selected item detail off the UI thread for file-backed libraries so background
+    /// sync completion never stalls painting. Falls back to synchronous reload for in-memory,
+    /// demo, and browser libraries.
+    pub fn reload_all_async(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.reload_all_sync();
+            self.load_selected_detail_sync();
+            self.spawn_wasm_hydration_if_needed(cx);
+            cx.notify();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.background_reads_ok() {
+                self.reload_all_sync();
+                self.load_selected_detail_sync();
+                cx.notify();
+                return;
+            }
+            let sidebar_gen = self.list_load.begin_sidebar_load();
+            let list_gen = self.list_load.begin_list_load();
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            let want_tags = self.tags_section_open || self.tags_loaded;
+            let want_duplicates = matches!(self.view, LibraryView::Duplicates)
+                || matches!(self.open_dialog, Some(ActiveDialog::DuplicateMerge));
+            if want_duplicates {
+                self.duplicates_loading = true;
+            }
+            let sidebar_opts = SidebarLoadOptions {
+                library_id,
+                with_collection_counts: true,
+                want_tags,
+                want_duplicates,
+            };
+            let list_req = self.build_list_load_request(
+                list_gen,
+                self.items_query(),
+                Some(self.items_revision),
+                true,
+                true,
+            );
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ro_db = RusqliteBackend::open_readonly(&db_path).ok()?;
+                        let sidebar = load_sidebar_snapshot(&ro_db, &sidebar_opts);
+                        let list_outcome = execute_list_load(&ro_db, list_req);
+                        Some((db_path, library_id, sidebar, list_outcome))
+                    })
+                    .await;
+
+                let Some((db_path, library_id, sidebar, list_outcome)) = loaded else {
+                    let _ = this.update(cx, |st, cx| {
+                        if st.list_load.sidebar_generation != sidebar_gen {
+                            return;
+                        }
+                        if st.list_load.is_current(list_gen) {
+                            st.search_pending = false;
+                            st.list_load.select_first_after_query = false;
+                        }
+                        st.duplicates_loading = false;
+                        st.reload_all_sync();
+                        st.load_selected_detail_sync();
+                        cx.notify();
+                    });
+                    return;
+                };
+
+                let _ = this.update(cx, |st, cx| {
+                    if st.list_load.sidebar_generation != sidebar_gen || st.db_path != db_path {
+                        return;
+                    }
+                    st.apply_sidebar_snapshot(sidebar);
+                    if st.library_id == library_id && !st.apply_list_load(list_outcome) {
+                        // A view switch, search, or in-place edit moved the list while this
+                        // reload was in flight. Keep the sidebar data and re-query the current
+                        // list against the refreshed database.
+                        st.reload_items_async_or_sync(cx);
+                        if !st.list_load.select_first_after_query {
+                            st.load_selected_detail_sync();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Refresh the sidebar, the list and the open item after a write the user made. In the app
+    /// the open item is read at once and the rest off the UI thread; headless states reload in
+    /// place.
+    pub(super) fn reload_after_write(&mut self, cx: &mut Context<Self>) {
+        if cfg!(target_arch = "wasm32") || self.async_ui_ops_ok() {
+            self.load_selected_detail_sync();
+            self.reload_all_async(cx);
+        } else {
+            self.reload_all_sync();
+            self.load_selected_detail_sync();
+        }
+        cx.notify();
+    }
+
+    /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
+    /// only when the user opens it (never at startup).
+    pub fn set_tags_section_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.tags_section_open = open;
+        self.save_prefs_now();
+        if open {
+            self.ensure_tags_loaded_async();
+        }
+        cx.notify();
+    }
+
+    /// Loads tags strictly on demand when the Tags section is opened.
+    /// Uses a 1-shot background read-only SQLite thread for disk libraries so expanding
+    /// Tags never freezes the UI thread even on 36k+ tag libraries.
+    pub fn ensure_tags_loaded_async(&mut self) {
+        if self.tags_loaded && self.list_load.tags_library_id == Some(self.library_id) {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            (self.tags, self.auto_only_tags) =
+                tag_visibility::list_tags_with_automatic(&*self.db, self.library_id);
+            self.tags_loaded = true;
+            self.tags_loading = false;
+            self.list_load.tags_library_id = Some(self.library_id);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.tags_loading && self.list_load.bg_tags_rx.is_some() {
+                return;
+            }
+            if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
+                (self.tags, self.auto_only_tags) =
+                    tag_visibility::list_tags_with_automatic(&*self.db, self.library_id);
+                self.tags_loaded = true;
+                self.tags_loading = false;
+                self.list_load.tags_library_id = Some(self.library_id);
+                return;
+            }
+            let db_path = self.db_path.clone();
+            let lib_id = self.library_id;
+            let (tx, rx) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("zn-bg-tags".into())
+                .spawn(move || {
+                    let _span = TraceSpan::start("on_demand_tags", "");
+                    let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
+                        return;
+                    };
+                    if let Ok(tags) = list_tags(&ro_db, lib_id) {
+                        let auto_only = tag_visibility::automatic_only_tags(&ro_db, lib_id, &tags);
+                        let _ = tx.send((lib_id, tags, auto_only));
+                    }
+                });
+            if spawned.is_ok() {
+                self.tags_loading = true;
+                self.list_load.bg_tags_rx = Some(rx);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn drain_bg_tags(&mut self) -> bool {
+        let Some(rx) = self.list_load.bg_tags_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((lib_id, tags, auto_only)) => {
+                self.list_load.bg_tags_rx = None;
+                self.tags_loading = false;
+                if lib_id == self.library_id {
+                    let count = tags.len();
+                    self.tags = tags;
+                    self.auto_only_tags = auto_only;
+                    self.tags_loaded = true;
+                    self.list_load.tags_library_id = Some(lib_id);
+                    trace_mark("on_demand_tags_ready", &format!("count={count}"));
+                    return true;
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.list_load.bg_tags_rx = None;
+                self.tags_loading = false;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    /// Synchronously recomputes duplicate groups and updates `duplicate_count` / `duplicate_groups`.
+    pub fn refresh_duplicates(&mut self) {
+        let _span = TraceSpan::start("on_demand_duplicates", "");
+        self.list_load.duplicates_generation =
+            self.list_load.duplicates_generation.wrapping_add(1);
+        self.duplicates_loading = false;
+        let dup_sets = zn_services::detect_duplicate_sets(&*self.db, Some(self.library_id))
+            .unwrap_or_default();
+        self.duplicate_count = dup_sets.len() as i64;
+        self.duplicate_groups = dup_sets
+            .into_iter()
+            .map(|d| DuplicateGroupUi {
+                id: d.id,
+                keys: d.keys,
+                title: d.title,
+                reason: d.reason,
+            })
+            .collect();
+        self.list_load.duplicates_loaded = true;
+        self.list_load.duplicates_library_id = Some(self.library_id);
+        trace_mark(
+            "on_demand_duplicates_ready",
+            &format!("count={}", self.duplicate_count),
+        );
+    }
+
+    /// Recomputes duplicate groups off the UI thread on file-backed desktop libraries,
+    /// falling back to synchronous [`Self::refresh_duplicates`] on `:memory:`, demo, and browser
+    /// libraries.
+    pub fn refresh_duplicates_async(&mut self, cx: &mut Context<Self>) {
+        if !self.async_ui_ops_ok() {
+            self.refresh_duplicates();
+            cx.notify();
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.list_load.duplicates_generation =
+                self.list_load.duplicates_generation.wrapping_add(1);
+            let generation = self.list_load.duplicates_generation;
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            self.duplicates_loading = true;
+            self.list_load.duplicates_library_id = Some(library_id);
+            cx.notify();
+
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _span = TraceSpan::start("on_demand_duplicates_async", "");
+                        let ro_db = RusqliteBackend::open_readonly(&db_path).ok()?;
+                        let dup_sets =
+                            zn_services::detect_duplicate_sets(&ro_db, Some(library_id))
+                                .unwrap_or_default();
+                        let groups: Vec<DuplicateGroupUi> = dup_sets
+                            .into_iter()
+                            .map(|d| DuplicateGroupUi {
+                                id: d.id,
+                                keys: d.keys,
+                                title: d.title,
+                                reason: d.reason,
+                            })
+                            .collect();
+                        Some((db_path, library_id, groups))
+                    })
+                    .await;
+
+                let _ = this.update(cx, |st, cx| {
+                    if st.list_load.duplicates_generation != generation {
+                        return;
+                    }
+                    st.duplicates_loading = false;
+                    if let Some((db_path, library_id, groups)) = loaded
+                        && st.db_path == db_path
+                        && st.library_id == library_id
+                    {
+                        st.duplicate_count = groups.len() as i64;
+                        st.duplicate_groups = groups;
+                        st.list_load.duplicates_loaded = true;
+                        st.list_load.duplicates_library_id = Some(library_id);
+                        trace_mark(
+                            "on_demand_duplicates_ready",
+                            &format!("count={}", st.duplicate_count),
+                        );
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Ensures duplicate groups are populated for the current library strictly on demand
+    /// (called only when the user opens Duplicates or Duplicate Merge).
+    pub fn ensure_duplicates_loaded(&mut self) {
+        if !self.list_load.duplicates_loaded
+            || self.list_load.duplicates_library_id != Some(self.library_id)
+        {
+            self.refresh_duplicates();
+        }
+    }
+
+    /// Non-blocking variant of [`Self::ensure_duplicates_loaded`] for interactive UI entry points.
+    pub fn ensure_duplicates_loaded_async(&mut self, cx: &mut Context<Self>) {
+        if self.list_load.duplicates_loaded
+            && self.list_load.duplicates_library_id == Some(self.library_id)
+        {
+            return;
+        }
+        if self.duplicates_loading && self.list_load.duplicates_library_id == Some(self.library_id)
+        {
+            return;
+        }
+        self.refresh_duplicates_async(cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn cancel_background_hydration(&mut self) {
+        self.list_load.cancel_hydration();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn spawn_background_hydration(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
+            return;
+        }
+        // A newer load supersedes any load still running.
+        self.list_load.cancel_hydration();
+        self.bg_hydrate_batches = 0;
+        let db_path = self.db_path.clone();
+        let lib_id = self.library_id;
+        let load_gen = self.list_load.generation;
+        let mut list_opts = self.build_list_options(ITEM_PAGE_SIZE, 0);
+        let group_by_key = self.group_by.api_key();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_thread = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("zn-bg-hydrate".into())
+            .spawn(move || {
+                let cancelled = || cancel_for_thread.load(Ordering::Relaxed);
+                if cancelled() {
+                    return;
+                }
+                let Ok(ro_db) = RusqliteBackend::open_readonly(&db_path) else {
+                    return;
+                };
+
+                {
+                    let _span = TraceSpan::start("bg_collections_counts", "");
+                    if let Ok(collections) = list_collections(&ro_db, lib_id) {
+                        if cancelled()
+                            || tx
+                                .send(BgHydrateMsg::Collections {
+                                    library_id: lib_id,
+                                    load_gen,
+                                    collections,
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+
+                let _span = TraceSpan::start("bg_items_groups", "");
+                if let Some(by) = group_by_key {
+                    let groups = list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
+                        .map(|g| g.groups)
+                        .unwrap_or_default();
+                    if cancelled()
+                        || tx
+                            .send(BgHydrateMsg::Groups {
+                                library_id: lib_id,
+                                load_gen,
+                                groups,
+                            })
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
+                let mut offset = 0i64;
+                let mut first_batch = true;
+                let mut batch_offset = 0usize;
+                let mut batch: Vec<ItemSummary> = Vec::new();
+                let mut last_total = 0i64;
+                loop {
+                    if cancelled() {
+                        return;
+                    }
+                    list_opts.limit = Some(if first_batch {
+                        BG_HYDRATE_FIRST_BATCH_ITEMS
+                    } else {
+                        ITEM_PAGE_SIZE
+                    });
+                    list_opts.offset = Some(offset);
+                    let page = match list_items(&ro_db, &list_opts) {
+                        Ok(p) => p,
+                        Err(_) if offset > 0 => {
+                            if !batch.is_empty() && !cancelled() {
+                                let _ = tx.send(BgHydrateMsg::Page {
+                                    library_id: lib_id,
+                                    load_gen,
+                                    offset: batch_offset,
+                                    items: std::mem::take(&mut batch),
+                                    total: last_total,
+                                });
+                            }
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+                    if cancelled() {
+                        return;
+                    }
+                    let total = page.total;
+                    last_total = total;
+                    let n = page.items.len() as i64;
+                    if first_batch {
+                        first_batch = false;
+                        if tx
+                            .send(BgHydrateMsg::Page {
+                                library_id: lib_id,
+                                load_gen,
+                                offset: 0,
+                                items: page.items,
+                                total,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        offset += n;
+                        if n == 0 || offset >= total {
+                            return;
+                        }
+                        batch_offset = offset as usize;
+                        continue;
+                    }
+                    if batch.is_empty() {
+                        batch_offset = offset as usize;
+                        let remaining = (total - offset).max(0) as usize;
+                        batch.reserve(remaining.min(BG_HYDRATE_BATCH_ITEMS));
+                    }
+                    batch.extend(page.items);
+                    offset += n;
+                    let done = n == 0 || offset >= total;
+                    if done || batch.len() >= BG_HYDRATE_BATCH_ITEMS {
+                        if !batch.is_empty()
+                            && (cancelled()
+                                || tx
+                                    .send(BgHydrateMsg::Page {
+                                        library_id: lib_id,
+                                        load_gen,
+                                        offset: batch_offset,
+                                        items: std::mem::take(&mut batch),
+                                        total,
+                                    })
+                                    .is_err())
+                        {
+                            return;
+                        }
+                        if done {
+                            return;
+                        }
+                        batch_offset = offset as usize;
+                    }
+                }
+            });
+        if spawned.is_ok() {
+            self.list_load.bg_hydrate_rx = Some(rx);
+            self.list_load.bg_hydrate_cancel = Some(cancel);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn drain_bg_hydration(&mut self) -> bool {
+        let mut changed = false;
+        let mut groups_changed = false;
+        let mut items_changed = false;
+        let mut disconnected = false;
+        if let Some(rx) = self.list_load.bg_hydrate_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(BgHydrateMsg::Collections {
+                        library_id,
+                        load_gen,
+                        collections,
+                    }) => {
+                        if library_id == self.library_id && self.list_load.is_current(load_gen) {
+                            self.collections = collections;
+                            changed = true;
+                        }
+                    }
+                    Ok(BgHydrateMsg::Groups {
+                        library_id,
+                        load_gen,
+                        groups,
+                    }) => {
+                        if library_id == self.library_id && self.list_load.is_current(load_gen) {
+                            self.groups = groups;
+                            groups_changed = true;
+                            changed = true;
+                        }
+                    }
+                    Ok(BgHydrateMsg::Page {
+                        library_id,
+                        load_gen,
+                        offset,
+                        items,
+                        total,
+                    }) => {
+                        if library_id == self.library_id && self.list_load.is_current(load_gen) {
+                            if offset == 0 {
+                                self.items = items;
+                            } else if offset == self.items.len() {
+                                self.items.extend(items);
+                            } else {
+                                // Out of step with what is shown; the next view change reloads.
+                                continue;
+                            }
+                            self.total_items = total;
+                            self.bg_hydrate_batches += 1;
+                            items_changed = true;
+                            changed = true;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.items_revision = self.items_revision.wrapping_add(1);
+            if items_changed {
+                trace_mark(
+                    "bg_items_page",
+                    &format!(
+                        "loaded={} total={} batches={}",
+                        self.items.len(),
+                        self.total_items,
+                        self.bg_hydrate_batches
+                    ),
+                );
+            } else if groups_changed {
+                trace_mark("bg_groups_ready", &format!("groups={}", self.groups.len()));
+            }
+            // The last page is in: a selected item that the list does not hold is hidden.
+            self.reconcile_selection(false);
+        }
+        if disconnected {
+            self.list_load.bg_hydrate_rx = None;
+        }
+        changed
+    }
+
+    /// Whether the item list is still being loaded in the background (startup hydration).
+    pub(super) fn library_still_loading(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.list_load.is_hydrating()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+
+    pub fn refresh_items(&mut self) {
+        self.reload_items_sync();
+    }
+
+    pub fn reload_items_sync(&mut self) {
+        let generation = self.list_load.begin_list_load();
+        let req = self.build_list_load_request(generation, self.items_query(), None, false, true);
+        let outcome = execute_list_load(&*self.db, req);
+        self.apply_list_load(outcome);
+    }
+
+    /// Mark the item list's rows as changed (see [`AppState::items_revision`]).
+    pub fn bump_items_revision(&mut self) {
+        self.items_revision = self.items_revision.wrapping_add(1);
+    }
+
+    /// Changes whenever the item list's rows may have changed. Adds the list load generation,
+    /// which every query raises, to [`AppState::items_revision`]; both only grow, so any change
+    /// to either changes the sum.
+    pub fn list_rows_revision(&self) -> u64 {
+        self.items_revision.wrapping_add(self.list_load.generation)
+    }
+
+    pub(super) fn build_list_options(&self, limit: i64, offset: i64) -> ListOptions {
+        self.build_list_options_for(self.library_id, &self.view, limit, offset)
+    }
+
+    pub(super) fn build_list_options_for(
+        &self,
+        library_id: i64,
+        view: &LibraryView,
+        limit: i64,
+        offset: i64,
+    ) -> ListOptions {
+        let mut opts = ListOptions {
+            library: Some(library_id),
+            limit: Some(limit),
+            offset: Some(offset),
+            fields: vec![
+                "DOI".into(),
+                "url".into(),
+                "volume".into(),
+                "issue".into(),
+                "pages".into(),
+                "dateModified".into(),
+                "citationKey".into(),
+                "language".into(),
+                "publisher".into(),
+                "abstractNote".into(),
+                "extra".into(),
+            ],
+            include: vec!["creators".into(), "tags".into()],
+            ..Default::default()
+        };
+
+        match view {
+            LibraryView::MyLibrary => {}
+            LibraryView::Unfiled => opts.unfiled = true,
+            LibraryView::Publications => opts.publications = true,
+            LibraryView::Trash => opts.trash = true,
+            LibraryView::Duplicates => {}
+            LibraryView::Collection(k) => opts.collection = Some(k.clone()),
+            // The full compiled search (collections, notes, full text, dates, options) so
+            // paging, sorting and totals come from SQL instead of a client-side filter.
+            LibraryView::SavedSearch(k) => {
+                let def = self.saved_search_defs.iter().find(|s| &s.key == k);
+                saved_search_full::apply_view_filter(&*self.db, def, &mut opts);
+            }
+        }
+
+        if let Some(ref tree) = self.active_advanced_search_tree {
+            let saved_opts = self
+                .active_advanced_search
+                .as_ref()
+                .map(|a| a.options)
+                .unwrap_or_default();
+            saved_search_full::apply_active_advanced_tree_filter(
+                &*self.db,
+                tree,
+                self.active_advanced_search_level,
+                saved_opts,
+                &mut opts,
+            );
+        } else if let Some(ref adv) = self.active_advanced_search {
+            saved_search_full::apply_active_advanced_filter(&*self.db, adv, &mut opts);
+        }
+
+        if !self.tag_filter.is_empty() {
+            opts.tags = Some(self.tag_filter.clone());
+        }
+        if !self.filter_query.trim().is_empty() && self.qmode != QuickSearchMode::Semantic {
+            let used_structured = filter_query::apply_structured_quick_query(
+                &*self.db,
+                &self.filter_query,
+                self.qmode,
+                &mut opts,
+            );
+            if !used_structured {
+                opts.q = Some(self.filter_query.trim().to_owned());
+                opts.qmode = self.qmode.db_qmode().map(str::to_owned);
+            }
+        }
+        if let Some(first) = self.sort_levels.first() {
+            opts.sort = Some(first.key.clone());
+            opts.dir = Some(first.dir.as_str().to_owned());
+        }
+        if self.sort_levels.len() > 1 {
+            let then = self.sort_levels[1..]
+                .iter()
+                .map(|l| format!("{}:{}", l.key, l.dir.as_str()))
+                .collect::<Vec<_>>()
+                .join(",");
+            opts.then = Some(then);
+        }
+        opts
+    }
+
+    pub fn load_selected_detail_sync(&mut self) {
+        if let Some(ref key) = self.primary_selected {
+            self.selected_detail = get_item_detail(&*self.db, key).ok().flatten();
+        } else {
+            self.selected_detail = None;
+        }
+    }
+
+    /// Push the active library/view/collection/item selection into `ServicesManager` so
+    /// `GET /api/ui/selection` and `/connector/getSelectedCollection` always reflect live UI state.
+    pub fn sync_services_selection(&self) {
+        let (kind, collection_key, view_key) = match &self.view {
+            LibraryView::MyLibrary => ("library", None, None),
+            LibraryView::Unfiled => ("unfiled", None, None),
+            LibraryView::Publications => ("publications", None, None),
+            LibraryView::Trash => ("trash", None, None),
+            LibraryView::Duplicates => ("duplicates", None, None),
+            LibraryView::Collection(k) => ("collection", Some(k.as_str()), Some(k.as_str())),
+            LibraryView::SavedSearch(k) => ("search", None, Some(k.as_str())),
+        };
+        let key = self.primary_selected.as_deref().or(view_key);
+        self.services
+            .set_ui_selection(kind, key, collection_key, self.library_id);
+    }
+
+    pub fn set_view(&mut self, view: LibraryView, cx: &mut Context<Self>) {
+        if let LibraryView::Collection(ref key) = view {
+            self.record_recent_collection(key);
+        }
+        self.selected_views.clear();
+        self.view = view;
+        self.active_tab = ActiveTab::Library;
+        if matches!(self.view, LibraryView::Duplicates) {
+            self.ensure_duplicates_loaded_async(cx);
+        }
+        if self.async_ui_ops_ok() {
+            self.items.clear();
+            self.groups.clear();
+            self.total_items = 0;
+            self.fulltext_hits.clear();
+            self.fulltext_total = 0;
+            self.hybrid_search_hits.clear();
+            self.bump_items_revision();
+            self.selected_keys.clear();
+            self.primary_selected = None;
+            self.focus_index = 0;
+            self.selected_detail = None;
+            self.editing_field = None;
+            self.editing_note_key = None;
+            self.invalidate_selection_cache();
+            self.sync_services_selection();
+            self.list_load.select_first_after_query = true;
+            self.reload_items_async_or_sync(cx);
+            cx.notify();
+            return;
+        }
+        self.reload_items_sync();
+        if let Some(first) = self.items.first().map(|i| i.key.clone()) {
+            self.selected_keys = vec![first.clone()];
+            self.primary_selected = Some(first);
+            self.focus_index = 0;
+        } else {
+            self.selected_keys.clear();
+            self.primary_selected = None;
+        }
+        self.invalidate_selection_cache();
+        self.load_selected_detail_sync();
+        self.sync_services_selection();
+        #[cfg(target_arch = "wasm32")]
+        self.spawn_wasm_hydration_if_needed(cx);
+        cx.notify();
+    }
+
+    /// Switch active library and view in one atomic transition, avoiding double reloads when
+    /// navigating between My Library and group libraries.
+    pub fn switch_library(&mut self, library_id: i64, view: LibraryView, cx: &mut Context<Self>) {
+        if self.library_id == library_id {
+            self.set_view(view, cx);
+            return;
+        }
+        self.library_id = library_id;
+        if let LibraryView::Collection(ref key) = view {
+            self.record_recent_collection(key);
+        }
+        self.selected_views.clear();
+        self.view = view;
+        self.active_tab = ActiveTab::Library;
+        self.tag_filter.clear();
+        self.filter_query.clear();
+        self.active_advanced_search = None;
+        self.active_advanced_search_tree = None;
+        self.active_advanced_search_level =
+            zn_search::searches::types::SearchResultLevel::TopLevelItems;
+        self.fulltext_hits.clear();
+        self.fulltext_total = 0;
+        self.hybrid_search_hits.clear();
+        self.expanded_items.clear();
+        self.item_children.clear();
+        self.selected_keys.clear();
+        self.primary_selected = None;
+        self.focus_index = 0;
+        self.selected_detail = None;
+        self.editing_field = None;
+        self.editing_note_key = None;
+        self.invalidate_selection_cache();
+        self.list_load.duplicates_loaded = false;
+        self.list_load.duplicates_library_id = None;
+        self.duplicates_loading = false;
+        self.tags_loaded = false;
+        self.tags_loading = false;
+        self.list_load.tags_library_id = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.list_load.bg_tags_rx = None;
+            self.list_load.cancel_hydration();
+        }
+        self.sync_services_selection();
+        if self.async_ui_ops_ok() {
+            self.items.clear();
+            self.groups.clear();
+            self.total_items = 0;
+            self.collections.clear();
+            self.tags.clear();
+            self.auto_only_tags.clear();
+            self.bump_items_revision();
+            self.search_pending = true;
+            self.list_load.select_first_after_query = true;
+            self.reload_all_async(cx);
+            cx.notify();
+        } else {
+            self.reload_all_sync();
+            if let Some(first) = self.items.first().map(|i| i.key.clone()) {
+                self.selected_keys = vec![first.clone()];
+                self.primary_selected = Some(first);
+                self.focus_index = 0;
+            }
+            self.invalidate_selection_cache();
+            self.load_selected_detail_sync();
+            self.sync_services_selection();
+            #[cfg(target_arch = "wasm32")]
+            self.spawn_wasm_hydration_if_needed(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_item_children(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.expanded_items.contains(key) {
+            self.expanded_items.remove(key);
+        } else {
+            self.expanded_items.insert(key.to_owned());
+            if !self.item_children.contains_key(key) {
+                let loaded = load_children_for_parents(
+                    &*self.db,
+                    &[key.to_owned()],
+                    self.attachments_base_dir.as_deref(),
+                );
+                if let Some(children) = loaded.into_values().next() {
+                    self.item_children.insert(key.to_owned(), children);
+                }
+            }
+        }
+        self.bump_items_revision();
+        cx.notify();
+    }
+
+    /// Expand every listed parent item that has attachments or notes (`+` key), loading all
+    /// uncached child rows in one bulk SQL batch (off the UI thread on file-backed desktop
+    /// libraries) instead of one query per item.
+    pub fn expand_all_item_children(&mut self, cx: &mut Context<Self>) {
+        let mut expanded_changed = false;
+        let mut missing: Vec<String> = Vec::new();
+        for item in &self.items {
+            if item.attachment_count + item.note_count == 0 {
+                continue;
+            }
+            if self.expanded_items.insert(item.key.clone()) {
+                expanded_changed = true;
+            }
+            if !self.item_children.contains_key(&item.key) {
+                missing.push(item.key.clone());
+            }
+        }
+
+        if missing.is_empty() {
+            if expanded_changed {
+                self.bump_items_revision();
+                cx.notify();
+            }
+            return;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.async_ui_ops_ok() {
+            if expanded_changed {
+                self.bump_items_revision();
+                cx.notify();
+            }
+            let generation = self.list_load.generation;
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            let base_dir = self.attachments_base_dir.clone();
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let missing_bg = missing.clone();
+                let db_path_bg = db_path.clone();
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let ro_db = RusqliteBackend::open_readonly(&db_path_bg).ok()?;
+                        Some(load_children_for_parents(
+                            &ro_db,
+                            &missing_bg,
+                            base_dir.as_deref(),
+                        ))
+                    })
+                    .await;
+                let _ = this.update(cx, |st, cx| {
+                    if !st.list_load.is_current(generation)
+                        || st.db_path != db_path
+                        || st.library_id != library_id
+                    {
+                        return;
+                    }
+                    let children_map = loaded.unwrap_or_else(|| {
+                        load_children_for_parents(
+                            &*st.db,
+                            &missing,
+                            st.attachments_base_dir.as_deref(),
+                        )
+                    });
+                    let mut any_visible = false;
+                    for (parent_key, children) in children_map {
+                        if st.expanded_items.contains(&parent_key) {
+                            any_visible = true;
+                        }
+                        st.item_children.entry(parent_key).or_insert(children);
+                    }
+                    if any_visible {
+                        st.bump_items_revision();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let loaded =
+            load_children_for_parents(&*self.db, &missing, self.attachments_base_dir.as_deref());
+        self.item_children.extend(loaded);
+        self.bump_items_revision();
+        cx.notify();
+    }
+
+    /// Collapse all expanded parent rows (`-` key).
+    pub fn collapse_all_item_children(&mut self, cx: &mut Context<Self>) {
+        if !self.expanded_items.is_empty() {
+            self.expanded_items.clear();
+            self.bump_items_revision();
+            cx.notify();
+        }
+    }
+
+    /// Expand or collapse every listed parent item (`+` / `-` keys).
+    pub fn set_all_items_expanded(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.expand_all_item_children(cx);
+        } else {
+            self.collapse_all_item_children(cx);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use zn_base::error::CoreResult;
+    use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
+
+    use super::*;
+
+    struct CountingSqlBackend {
+        inner: RusqliteBackend,
+        queries: Arc<AtomicUsize>,
+    }
+
+    impl SqlBackend for CountingSqlBackend {
+        fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+            self.queries.fetch_add(1, Ordering::Relaxed);
+            self.inner.query_rows(sql, params)
+        }
+
+        fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+            self.inner.execute(sql, params)
+        }
+
+        fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+            self.inner.execute_batch(sql)
+        }
+
+        fn last_insert_rowid(&self) -> CoreResult<i64> {
+            self.inner.last_insert_rowid()
+        }
+    }
+
+    #[gpui::test]
+    fn unified_list_load_rejects_stale_generation_and_preserves_newer_view(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            // Capture a load outcome for MyLibrary at the current generation.
+            let stale_gen = st.list_load.begin_list_load();
+            let req = st.build_list_load_request(
+                stale_gen,
+                st.items_query(),
+                Some(st.items_revision),
+                false,
+                false,
+            );
+            let stale_outcome = execute_list_load(&*st.db, req);
+            let my_lib_count = st.items.len();
+            assert!(my_lib_count > 0);
+
+            // Switch to Trash: bumps the single generation counter and loads Trash.
+            st.set_view(LibraryView::Trash, cx);
+            let trash_count = st.items.len();
+            assert_ne!(trash_count, my_lib_count);
+
+            // Applying the stale MyLibrary outcome must be rejected without mutating items.
+            assert!(
+                !st.apply_list_load(stale_outcome),
+                "stale list load outcome must be rejected"
+            );
+            assert_eq!(st.items.len(), trash_count);
+            assert_eq!(st.view, LibraryView::Trash);
+        });
+    }
+
+    #[gpui::test]
+    fn bulk_expand_all_item_children_loads_all_parents_in_one_query(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let queries = Arc::new(AtomicUsize::new(0));
+        let inner = RusqliteBackend::open_library(":memory:").expect("memory db");
+        seed_demo_library(&inner, None);
+        let counting = CountingSqlBackend {
+            inner,
+            queries: Arc::clone(&queries),
+        };
+        let state = cx.update(|cx| {
+            cx.new(|_| {
+                AppState::open_with_backend(Box::new(counting), ":memory:".into(), true, false)
+                    .expect("state")
+            })
+        });
+
+        state.update(cx, |st, cx| {
+            let parents: Vec<String> = st
+                .items
+                .iter()
+                .filter(|i| i.attachment_count + i.note_count > 0)
+                .map(|i| i.key.clone())
+                .collect();
+            assert!(
+                parents.len() >= 2,
+                "demo library should have multiple items with children"
+            );
+            st.expanded_items.clear();
+            st.item_children.clear();
+
+            queries.store(0, Ordering::Relaxed);
+            st.set_all_items_expanded(true, cx);
+            let query_count = queries.load(Ordering::Relaxed);
+            assert_eq!(
+                query_count, 1,
+                "expanding {} parents must execute 1 bulk query, not N+1",
+                parents.len()
+            );
+            assert_eq!(st.expanded_items.len(), parents.len());
+            for key in &parents {
+                assert!(st.expanded_items.contains(key));
+                assert!(
+                    st.item_children.get(key).is_some_and(|c| !c.is_empty()),
+                    "bulk load should populate children for {key}"
+                );
+            }
+
+            // Second expand is a cached no-op (0 SQL queries).
+            queries.store(0, Ordering::Relaxed);
+            st.set_all_items_expanded(true, cx);
+            assert_eq!(queries.load(Ordering::Relaxed), 0);
+
+            // Collapse clears expanded set without touching SQL.
+            st.set_all_items_expanded(false, cx);
+            assert!(st.expanded_items.is_empty());
+            assert_eq!(queries.load(Ordering::Relaxed), 0);
+        });
+    }
+}

@@ -411,10 +411,11 @@ fn extract_key(v: &Value, label: &str) -> String {
         .to_owned()
 }
 
-fn post_extension_add_url(base_url: &str, payload: &Value) -> Value {
+fn post_extension_add_url(base_url: &str, token: &str, payload: &Value) -> Value {
     let mut resp = ureq::post(&format!("{base_url}/api/add/url"))
         .header("Content-Type", "application/json")
         .header("Origin", EXT_ORIGIN)
+        .header("Authorization", &format!("Bearer {token}"))
         .send(payload.to_string())
         .expect("POST /api/add/url from extension origin");
     assert_eq!(resp.status().as_u16(), 201);
@@ -456,6 +457,7 @@ fn extension_works_with_app_open_and_background_host_only_and_syncs_desktop_web_
         .expect("start desktop app connector server");
         assert!(!app_server.ui_selection().is_daemon());
         let base = app_server.base_url();
+        let token = app_server.access_token();
 
         // Extension health probe & translator sync accepted when Desktop app is open.
         let ping = ureq::get(&format!("{base}/connector/ping"))
@@ -467,6 +469,7 @@ fn extension_works_with_app_open_and_background_host_only_and_syncs_desktop_web_
         let sync_resp = ureq::post(&format!("{base}/api/translators/sync"))
             .header("Content-Type", "application/json")
             .header("Origin", EXT_ORIGIN)
+            .header("Authorization", &format!("Bearer {token}"))
             .send("{}")
             .expect("POST /api/translators/sync on open app");
         assert_eq!(sync_resp.status().as_u16(), 202);
@@ -475,6 +478,7 @@ fn extension_works_with_app_open_and_background_host_only_and_syncs_desktop_web_
         // Extension saves a Lancet article while Desktop app is open.
         let lancet = post_extension_add_url(
             &base,
+            &token,
             &json!({
                 "url": "https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(26)00987-6/fulltext",
                 "html": r#"<!DOCTYPE html><html><head>
@@ -529,11 +533,13 @@ fn extension_works_with_app_open_and_background_host_only_and_syncs_desktop_web_
         .expect("start daemon connector server");
         daemon_server.ui_selection().set_is_daemon(true);
         let base = daemon_server.base_url();
+        let token = daemon_server.access_token();
 
         // Daemon refuses interactive translator sync with 409 role=daemon...
         let sync_err = ureq::post(&format!("{base}/api/translators/sync"))
             .header("Content-Type", "application/json")
             .header("Origin", EXT_ORIGIN)
+            .header("Authorization", &format!("Bearer {token}"))
             .config()
             .http_status_as_error(false)
             .build()
@@ -544,6 +550,7 @@ fn extension_works_with_app_open_and_background_host_only_and_syncs_desktop_web_
         // ...but accepts browser extension page saves with full metadata parsing!
         let bbc = post_extension_add_url(
             &base,
+            &token,
             &json!({
                 "url": "https://www.bbc.co.uk/news/articles/c1234567890o",
                 "html": r#"<!DOCTYPE html><html><head>

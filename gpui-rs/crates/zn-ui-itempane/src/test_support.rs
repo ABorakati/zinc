@@ -72,22 +72,22 @@ impl ItemPaneView {
 
     /// The rich editor, when the open note is being edited with it.
     pub fn test_native_editor(&self) -> Option<Entity<RichTextEditor>> {
-        self.native.editor.clone()
+        self.note_session.editor.clone()
     }
 
     /// True when the open note could not be read by the rich editor and fell back to Markdown.
     pub fn test_native_failed(&self) -> bool {
-        self.native.failed.is_some()
+        self.note_session.parse_failed.is_some()
     }
 
     /// True when the rich editor holds edits that are not saved yet.
     pub fn test_native_dirty(&self) -> bool {
-        self.native.dirty
+        self.note_session.dirty
     }
 
     /// The note the rich editor currently holds.
     pub fn test_native_note_key(&self) -> Option<String> {
-        self.native.note_key.clone()
+        self.note_session.note_key.clone()
     }
 
     /// The Markdown source box's text.
@@ -97,7 +97,7 @@ impl ItemPaneView {
 
     /// Make the next opened note count as unreadable by the rich editor.
     pub fn test_force_parse_error(&mut self, on: bool) {
-        self.native.force_parse_error = on;
+        self.note_session.force_parse_error = on;
     }
 
     pub fn test_is_editing(&self) -> bool {

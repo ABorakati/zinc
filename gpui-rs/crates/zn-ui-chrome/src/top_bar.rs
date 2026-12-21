@@ -2,17 +2,18 @@ use std::collections::HashSet;
 
 use gpui::{
     div, point, px, AnyView, App, AppContext, Context, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
-    Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
+    Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
     SplitTabOrientation, TabSplitState, ViewMode,
 };
 use zn_ui_theme::{
-    hot_call, icon, icon_button, is_web_snapshot_content_type, resolve_top_chrome,
-    window_control_buttons, window_drag_area, windows_caption_buttons, with_alpha, ThemeMode,
-    ThemeTokens, TopChromePlatform, WhenExt, WindowDragState, MACOS_TRAFFIC_LIGHTS_INSET_PX,
+    focus_ring_shadows, hot_call, icon, icon_button, is_context_menu_key, is_tab_key,
+    is_web_snapshot_content_type, resolve_top_chrome, window_control_buttons, window_drag_area,
+    windows_caption_buttons, with_alpha, ThemeMode, ThemeTokens, TopChromePlatform, WhenExt,
+    WindowDragState, MACOS_TRAFFIC_LIGHTS_INSET_PX,
 };
 
 #[derive(Clone)]
@@ -35,7 +36,7 @@ impl Render for DragTabGhost {
             .flex()
             .items_center()
             .gap(px(6.))
-            .rounded(px(8.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.primary_line)
             .bg(theme.popover)
@@ -332,7 +333,7 @@ impl TopBarView {
                     .h(px(item_h))
                     .flex_none()
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .px(px(8.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
@@ -951,6 +952,8 @@ impl TopBarView {
         let mut strip = div()
             .id("topbar-tab-strip")
             .debug_selector(|| "topbar-tab-strip".into())
+            .role(Role::TabList)
+            .aria_label("Open tabs")
             .flex()
             .flex_1()
             .min_w_0()
@@ -1050,12 +1053,15 @@ impl TopBarView {
                 with_alpha(theme.muted_foreground, 0.75)
             };
             let chip_group = chip_id.clone();
+            let tab_a11y_label = title.clone();
             let tab_for_select = tab.clone();
             let tab_for_mid = tab.clone();
             let tab_for_close = tab.clone();
             let tab_for_menu = tab.clone();
+            let tab_for_key = tab.clone();
             let target_for_drag_over = tab.clone();
             let target_for_drop = tab.clone();
+            let tab_ring = focus_ring_shadows(theme);
             let drag_payload = DragTabPayload {
                 tab: tab.clone(),
                 title: title.clone(),
@@ -1137,10 +1143,15 @@ impl TopBarView {
             let mut chip = div()
                 .id(chip_id)
                 .group(chip_group)
+                .tab_index(0)
+                .role(Role::Tab)
+                .aria_label(tab_a11y_label)
+                .aria_selected(is_active)
+                .focus_visible(move |s| s.shadow(tab_ring))
                 .flex()
                 .h(px(crate::grow(theme.scale, 30.)))
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .cursor_pointer()
                 .when(is_library, |d| {
@@ -1166,6 +1177,79 @@ impl TopBarView {
                     d.border_color(Hsla::transparent_black())
                         .hover(move |s| s.bg(tab_hover_bg))
                 })
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                    if let Some(reverse) = is_tab_key(&ev.keystroke) {
+                        cx.stop_propagation();
+                        if reverse {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        return;
+                    }
+                    if is_context_menu_key(&ev.keystroke) {
+                        cx.stop_propagation();
+                        let tab = tab_for_key.clone();
+                        let pos = point(px(120.), px(42.));
+                        this.state.update(cx, |st, cx| {
+                            let items = build_tab_context_menu(st, &tab);
+                            st.open_popup_menu(pos, 224., items, cx);
+                            if let Some(open) = st.open_menu.as_mut() {
+                                open.highlight = open.items.iter().position(|it| {
+                                    matches!(it, PopupMenuItem::Action { disabled: false, .. })
+                                });
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    let mods = &ev.keystroke.modifiers;
+                    if mods.control || mods.platform || mods.alt {
+                        return;
+                    }
+                    match ev.keystroke.key.as_str() {
+                        "enter" | "space" if !mods.shift => {
+                            cx.stop_propagation();
+                            let target = tab_for_key.clone();
+                            this.state.update(cx, |st, cx| {
+                                if target == ActiveTab::Library {
+                                    st.activate_library_tab(None, cx);
+                                }
+                                st.select_tab(target, cx);
+                            });
+                        }
+                        "left" | "right" | "home" | "end" if !mods.shift => {
+                            cx.stop_propagation();
+                            let cur = tab_for_key.clone();
+                            let key = ev.keystroke.key.as_str();
+                            this.state.update(cx, |st, cx| {
+                                let order = st.all_tabs_in_order();
+                                if order.is_empty() {
+                                    return;
+                                }
+                                let next = match key {
+                                    "home" => order.first().cloned(),
+                                    "end" => order.last().cloned(),
+                                    "left" => order
+                                        .iter()
+                                        .position(|t| *t == cur)
+                                        .map(|i| order[(i + order.len() - 1) % order.len()].clone()),
+                                    _ => order
+                                        .iter()
+                                        .position(|t| *t == cur)
+                                        .map(|i| order[(i + 1) % order.len()].clone()),
+                                };
+                                if let Some(target) = next {
+                                    if target == ActiveTab::Library {
+                                        st.activate_library_tab(None, cx);
+                                    }
+                                    st.select_tab(target, cx);
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
@@ -1173,86 +1257,7 @@ impl TopBarView {
                         let tab = tab_for_menu.clone();
                         let pos = ev.position;
                         this.state.update(cx, |st, cx| {
-                            let tab_is_pinned = st.pinned_tabs.contains(&tab);
-                            let mut items = vec![
-                                menu_action(
-                                    if tab_is_pinned {
-                                        "Unpin Tab"
-                                    } else {
-                                        "Pin Tab"
-                                    },
-                                    Some(if tab_is_pinned { "pin-off" } else { "pin" }),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                    MenuAction::TogglePinTab(tab.clone()),
-                                ),
-                                PopupMenuItem::Separator,
-                                menu_action(
-                                    "Split Side by Side",
-                                    Some("columns-2"),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                    MenuAction::SplitTabVertical(Some(tab.clone())),
-                                ),
-                                menu_action(
-                                    "Split Top & Bottom",
-                                    Some("rows"),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                    MenuAction::SplitTabHorizontal(Some(tab.clone())),
-                                ),
-                            ];
-                            if st.tab_split.is_some() {
-                                items.push(PopupMenuItem::Separator);
-                                items.push(menu_action(
-                                    "Swap Split Panes",
-                                    Some("arrow-left-right"),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                    MenuAction::SwapSplitPanes,
-                                ));
-                                items.push(menu_action(
-                                    "Close Split View",
-                                    Some("x"),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                    MenuAction::CloseTabSplit,
-                                ));
-                            }
-                            if !st.closed_tab_history.is_empty() {
-                                items.push(PopupMenuItem::Separator);
-                                items.push(menu_action(
-                                    "Reopen Closed Tab",
-                                    Some("history"),
-                                    Some("Ctrl+Shift+T"),
-                                    false,
-                                    false,
-                                    false,
-                                    MenuAction::ReopenClosedTab,
-                                ));
-                            }
-                            if tab != ActiveTab::Library && !tab_is_pinned {
-                                items.push(PopupMenuItem::Separator);
-                                items.push(menu_action(
-                                    "Close Tab",
-                                    Some("x"),
-                                    None,
-                                    false,
-                                    false,
-                                    false,
-                                    MenuAction::CloseTab(tab),
-                                ));
-                            }
+                            let items = build_tab_context_menu(st, &tab);
                             st.open_popup_menu(pos, 224., items, cx);
                         });
                     }),
@@ -1314,7 +1319,7 @@ impl TopBarView {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .cursor_pointer()
                     .hover(move |s| s.bg(close_hover_bg))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1414,7 +1419,7 @@ impl TopBarView {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .cursor_pointer()
                 .hover(move |s| s.bg(close_hover_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1437,7 +1442,7 @@ impl TopBarView {
                 .flex_shrink(1.0)
                 .overflow_hidden()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .pr(px(3.))
                 .cursor_pointer()
@@ -1467,7 +1472,7 @@ impl TopBarView {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(Hsla::transparent_black())
             .cursor_pointer()
@@ -1516,7 +1521,7 @@ impl TopBarView {
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(Hsla::transparent_black())
             .cursor_pointer()
@@ -1751,7 +1756,7 @@ impl Render for TopBarTooltip {
             .px(px(8.))
             .py(px(4.))
             .max_w(px(240.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
@@ -1761,6 +1766,90 @@ impl Render for TopBarTooltip {
             .text_color(theme.popover_foreground)
             .child(self.0.clone())
     }
+}
+
+fn build_tab_context_menu(st: &AppState, tab: &ActiveTab) -> Vec<PopupMenuItem> {
+    let tab_is_pinned = st.pinned_tabs.contains(tab);
+    let mut items = vec![
+        menu_action(
+            if tab_is_pinned {
+                "Unpin Tab"
+            } else {
+                "Pin Tab"
+            },
+            Some(if tab_is_pinned { "pin-off" } else { "pin" }),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::TogglePinTab(tab.clone()),
+        ),
+        PopupMenuItem::Separator,
+        menu_action(
+            "Split Side by Side",
+            Some("columns-2"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::SplitTabVertical(Some(tab.clone())),
+        ),
+        menu_action(
+            "Split Top & Bottom",
+            Some("rows"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::SplitTabHorizontal(Some(tab.clone())),
+        ),
+    ];
+    if st.tab_split.is_some() {
+        items.push(PopupMenuItem::Separator);
+        items.push(menu_action(
+            "Swap Split Panes",
+            Some("arrow-left-right"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::SwapSplitPanes,
+        ));
+        items.push(menu_action(
+            "Close Split View",
+            Some("x"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::CloseTabSplit,
+        ));
+    }
+    if !st.closed_tab_history.is_empty() {
+        items.push(PopupMenuItem::Separator);
+        items.push(menu_action(
+            "Reopen Closed Tab",
+            Some("history"),
+            Some("Ctrl+Shift+T"),
+            false,
+            false,
+            false,
+            MenuAction::ReopenClosedTab,
+        ));
+    }
+    if *tab != ActiveTab::Library && !tab_is_pinned {
+        items.push(PopupMenuItem::Separator);
+        items.push(menu_action(
+            "Close Tab",
+            Some("x"),
+            None,
+            false,
+            false,
+            false,
+            MenuAction::CloseTab(tab.clone()),
+        ));
+    }
+    items
 }
 
 pub(crate) fn topbar_tooltip(
@@ -1773,7 +1862,7 @@ pub(crate) fn topbar_tooltip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{size, TestAppContext};
+    use gpui::{size, Keystroke, TestAppContext};
 
     #[gpui::test]
     fn a_read_only_library_shows_a_banner_except_on_the_first_run_page(cx: &mut TestAppContext) {
@@ -1796,5 +1885,45 @@ mod tests {
         assert!(!shown_after(|_| {}));
         assert!(shown_after(|st| st.library_read_only = true));
         assert!(!shown_after(|st| st.open_dialog = Some(ActiveDialog::FirstRun)));
+    }
+
+    #[gpui::test]
+    fn focused_tab_opens_context_menu_on_shift_f10(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.new(|_| AppState::open(None, true).expect("demo library"));
+        let (bar, vcx) = cx.add_window_view(|_, cx| TopBarView::new(state.clone(), cx));
+        let draw = |vcx: &mut gpui::VisualTestContext| {
+            let view = bar.clone();
+            vcx.draw(point(px(0.), px(0.)), size(px(1200.), px(120.)), move |_, _| {
+                view.into_element()
+            });
+        };
+
+        draw(vcx);
+        // Step through top bar tab stops until Shift+F10 opens the tab context menu.
+        let mut opened = false;
+        for _ in 0..16 {
+            vcx.update(|window, cx| window.focus_next(cx));
+            vcx.run_until_parked();
+            draw(vcx);
+            vcx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke::parse("shift-f10").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            vcx.run_until_parked();
+            if vcx.read(|cx| state.read(cx).open_menu.is_some()) {
+                opened = true;
+                break;
+            }
+        }
+        assert!(opened, "Shift+F10 on a focused tab must open its menu");
+        assert!(vcx.read(|cx| {
+            state
+                .read(cx)
+                .open_menu
+                .as_ref()
+                .is_some_and(|m| m.highlight.is_some())
+        }));
     }
 }

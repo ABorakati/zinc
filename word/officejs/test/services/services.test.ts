@@ -493,3 +493,42 @@ describe("app.openUrl", () => {
 		await expect(methods["app.openUrl"]!({ url: "https://example.com/has space" })).rejects.toThrow("invalid url");
 	});
 });
+
+describe("access token auth header", () => {
+	test("attaches Authorization: Bearer <token> from defaultApiToken or stored apiToken", async () => {
+		const seen: Array<{ url: string; auth: string | null }> = [];
+		const mockFetch = async (input: string | URL | Request, init?: RequestInit) => {
+			const headers = new Headers(init?.headers);
+			seen.push({ url: String(input), auth: headers.get("Authorization") });
+			return new Response(JSON.stringify({ ok: true }), {
+				status: 200,
+				headers: { "Content-Type": "application/json" },
+			});
+		};
+		const token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		const methods = createServiceMethods(noopCtx, {
+			defaultApiBase: "http://127.0.0.1:23120",
+			defaultApiToken: token,
+			fetch: mockFetch,
+		});
+
+		await methods["zn.reveal"]!({ key: "AAAA1111" });
+		await methods["cite.document"]!({ action: "update", body: { docId: "d1" } });
+		expect(seen.map((s) => s.auth)).toEqual([`Bearer ${token}`, `Bearer ${token}`]);
+
+		// Stored apiToken overrides defaultApiToken.
+		const storedTok = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+		const { storage } = makeFakeLocalStorage({
+			[SETTINGS_STORAGE_KEY]: JSON.stringify({ apiToken: storedTok }),
+		});
+		(globalThis as any).localStorage = storage;
+		seen.length = 0;
+		const methodsStored = createServiceMethods(noopCtx, {
+			defaultApiBase: "http://127.0.0.1:23120",
+			defaultApiToken: token,
+			fetch: mockFetch,
+		});
+		await methodsStored["zn.reveal"]!({ key: "AAAA1111" });
+		expect(seen[0]?.auth).toBe(`Bearer ${storedTok}`);
+	});
+});

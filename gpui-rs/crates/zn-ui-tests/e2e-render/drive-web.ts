@@ -123,11 +123,14 @@ export function serveStaticDir(dir: string): { url: string; stop: () => void } {
 
 /** Wait until bootstrap.js + zn-gpui-web WASM have booted, migrated SQLite, and mounted GPUI's canvas. */
 export async function waitForZincWebReady(page: any, timeoutMs = 45_000): Promise<void> {
-	await page.waitForFunction(
-		() => {
+	// Poll via page.evaluate (CDP Runtime.callFunctionOn) instead of page.waitForFunction:
+	// Playwright's waitForFunction uses eval() inside the page, which MV3 extension CSP blocks.
+	const deadline = Date.now() + timeoutMs;
+	while (true) {
+		const status: { ready: boolean; error?: string } = await page.evaluate(() => {
 			const errEl = document.getElementById("loading-error");
 			if (errEl && errEl.textContent && errEl.textContent.trim().length > 0) {
-				throw new Error(`Zinc startup error: ${errEl.textContent.trim()}`);
+				return { ready: false, error: `Zinc startup error: ${errEl.textContent.trim()}` };
 			}
 			const loading = document.getElementById("loading");
 			const loadingDone = !loading || loading.classList.contains("hidden");
@@ -139,7 +142,7 @@ export async function waitForZincWebReady(page: any, timeoutMs = 45_000): Promis
 				typeof (globalThis as any).js_sql_query !== "function" ||
 				!(window as any).__zincDb
 			) {
-				return false;
+				return { ready: false };
 			}
 			try {
 				const raw = (globalThis as any).js_sql_query(
@@ -153,14 +156,22 @@ export async function waitForZincWebReady(page: any, timeoutMs = 45_000): Promis
 					: Array.isArray(parsed?.rows)
 						? parsed.rows.length
 						: 0;
-				return rowCount === 1;
+				return { ready: rowCount === 1 };
 			} catch {
-				return false;
+				return { ready: false };
 			}
-		},
-		undefined,
-		{ timeout: timeoutMs },
-	);
+		});
+		if (status.error) {
+			throw new Error(status.error);
+		}
+		if (status.ready) {
+			break;
+		}
+		if (Date.now() >= deadline) {
+			throw new Error(`Timed out after ${timeoutMs}ms waiting for Zinc web app readiness`);
+		}
+		await page.waitForTimeout(150);
+	}
 	// Let the first GPUI frame and initial library load settle.
 	await page.waitForTimeout(800);
 }

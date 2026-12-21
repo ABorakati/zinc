@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -14,13 +15,24 @@ namespace ZoteroNext.Word
     {
         static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };
 
+        static void AddAuth(HttpRequestMessage req)
+        {
+            var token = Settings.ApiToken();
+            if (!string.IsNullOrEmpty(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        }
+
         /// <summary>Anything that answers HTTP on the API port counts as running.</summary>
         public static bool IsUp(int timeoutMs = 800)
         {
             try
             {
                 using (var cts = new CancellationTokenSource(timeoutMs))
-                using (var r = Http.GetAsync(Settings.ApiBase() + "/api/ui/selection", cts.Token).GetAwaiter().GetResult()) return true;
+                using (var req = new HttpRequestMessage(HttpMethod.Get, Settings.ApiBase() + "/api/ui/selection"))
+                {
+                    AddAuth(req);
+                    using (var r = Http.SendAsync(req, cts.Token).GetAwaiter().GetResult()) return true;
+                }
             }
             catch { return false; }
         }
@@ -37,8 +49,16 @@ namespace ZoteroNext.Word
             try
             {
                 var url = Settings.ApiBase() + "/api/references/lookup?doi=" + Uri.EscapeDataString(doi);
-                var s = Http.GetStringAsync(url).GetAwaiter().GetResult();
-                return Json.Parse(s);
+                using (var req = new HttpRequestMessage(HttpMethod.Get, url))
+                {
+                    AddAuth(req);
+                    using (var r = Http.SendAsync(req).GetAwaiter().GetResult())
+                    {
+                        if (!r.IsSuccessStatusCode) return null;
+                        var s = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        return Json.Parse(s);
+                    }
+                }
             }
             catch { return null; }
         }
@@ -60,15 +80,19 @@ namespace ZoteroNext.Word
             try
             {
                 // open: also open the item's PDF / EPUB / snapshot in Zinc's reader (the core picks it); an item with no file is selected
-                var body = new StringContent(Json.Dump(Json.Map("key", key, "open", true)), Encoding.UTF8, "application/json");
-                using (var r = Http.PostAsync(Settings.ApiBase() + "/api/ui/reveal", body).GetAwaiter().GetResult())
+                using (var req = new HttpRequestMessage(HttpMethod.Post, Settings.ApiBase() + "/api/ui/reveal"))
                 {
-                    var text = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                    if (!r.IsSuccessStatusCode)
+                    AddAuth(req);
+                    req.Content = new StringContent(Json.Dump(Json.Map("key", key, "open", true)), Encoding.UTF8, "application/json");
+                    using (var r = Http.SendAsync(req).GetAwaiter().GetResult())
                     {
-                        string err = text; try { err = Json.Str(Json.Obj(Json.Parse(text)), "error", text); } catch { }
-                        if (err == "not found") err = "the running Zinc is too old to reveal items (update/restart it)";
-                        return Json.Map("ok", false, "started", started, "error", err);
+                        var text = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        if (!r.IsSuccessStatusCode)
+                        {
+                            string err = text; try { err = Json.Str(Json.Obj(Json.Parse(text)), "error", text); } catch { }
+                            if (err == "not found") err = "the running Zinc is too old to reveal items (update/restart it)";
+                            return Json.Map("ok", false, "started", started, "error", err);
+                        }
                     }
                 }
             }
@@ -109,13 +133,17 @@ namespace ZoteroNext.Word
             {
                 try
                 {
-                    using (var content = new StringContent(json, Encoding.UTF8, "application/json"))
-                    using (var r = CiteHttp.PostAsync(url, content).GetAwaiter().GetResult())
+                    using (var req = new HttpRequestMessage(HttpMethod.Post, url))
                     {
-                        var text = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
-                        object parsed = text;
-                        try { if (text.Length > 0) parsed = Json.Parse(text); } catch { }
-                        return Json.Map("status", (int)r.StatusCode, "body", parsed);
+                        AddAuth(req);
+                        req.Content = new StringContent(json, Encoding.UTF8, "application/json");
+                        using (var r = CiteHttp.SendAsync(req).GetAwaiter().GetResult())
+                        {
+                            var text = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                            object parsed = text;
+                            try { if (text.Length > 0) parsed = Json.Parse(text); } catch { }
+                            return Json.Map("status", (int)r.StatusCode, "body", parsed);
+                        }
                     }
                 }
                 catch (HttpRequestException) when (attempt == 0 && !IsUp())

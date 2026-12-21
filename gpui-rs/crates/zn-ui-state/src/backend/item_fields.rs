@@ -203,7 +203,7 @@ impl AppState {
     /// Uses the tag list the sidebar already holds; before that list is loaded it asks the
     /// library for just the matching tags, so typing never waits for the whole list.
     pub fn suggest_tags(&self, query: &str, exclude: &[String], limit: usize) -> Vec<TagCount> {
-        if self.tags_loaded && self.tags_library_id == Some(self.library_id) {
+        if self.tags_loaded && self.list_load.tags_library_id == Some(self.library_id) {
             return rank_tag_suggestions(&self.tags, query, exclude, limit);
         }
         let needle = query.trim();

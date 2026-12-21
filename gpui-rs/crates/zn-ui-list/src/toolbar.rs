@@ -1,14 +1,15 @@
 use gpui::{
     App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, Styled, Toggled, Window, div,
+    px,
 };
 use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
     ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, ViewMode,
 };
 use zn_ui_theme::{
-    ThemeTokens, WhenExt, auto_bidi, format_number, icon, is_rtl, list_checkbox, mix_hsla,
-    parse_hex_color, pressable, spinner, v_divider, with_alpha,
+    ThemeTokens, WhenExt, auto_bidi, focus_ring_shadows, format_number, icon, is_rtl,
+    list_checkbox, mix_hsla, parse_hex_color, pressable, spinner, v_divider, with_alpha,
 };
 
 use crate::ItemsPaneView;
@@ -140,9 +141,13 @@ pub fn render_toolbar(
 
     // QuickSearchMode inline trigger
     let state_qm = state.clone();
+    let qm_ring = focus_ring_shadows(theme);
     let mut qmode_btn = div()
         .id("toolbar-qmode-btn")
         .debug_selector(|| "toolbar-qmode-btn".into())
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label(format!("Search mode: {}", qmode.label()))
         .flex()
         .flex_none()
         .h(px(30.))
@@ -151,7 +156,7 @@ pub fn render_toolbar(
         .pr(px(if narrow_bar { 4. } else { 6. }))
         .items_center()
         .gap(px(if narrow_bar { 2. } else { 4. }))
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .cursor_pointer()
         .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
             state_qm.update(cx, |st, cx| {
@@ -215,7 +220,8 @@ pub fn render_toolbar(
         }
     }
     qmode_btn = qmode_btn.child(icon("chevron-down", 12., theme.muted_foreground));
-    let qmode_btn = pressable(qmode_btn, theme, hover_wash, false);
+    let qmode_btn = pressable(qmode_btn, theme, hover_wash, false)
+        .focus_visible(move |s| s.shadow(qm_ring));
 
     let search_min_w = match mode {
         ToolbarMode::Full => 170.,
@@ -232,7 +238,7 @@ pub fn render_toolbar(
         .flex_1()
         .min_w(px(search_min_w))
         .h(px(36.))
-        .rounded(px(8.))
+        .rounded(px(theme.radius_md))
         .bg(theme.muted)
         .items_center()
         .overflow_hidden()
@@ -286,38 +292,49 @@ pub fn render_toolbar(
     if has_query {
         let state_clr = state.clone();
         let input_clr = search_input.clone();
-        search_box = search_box.child(pressable(
-            div()
-                .id("toolbar-search-clear")
-                .flex()
-                .flex_none()
-                .size(px(24.))
-                .mr(px(4.))
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
-                    input_clr.update(cx, |inp, cx| inp.set_text("", cx));
-                    state_clr.update(cx, |st, cx| {
-                        if !st.filter_query.is_empty() {
-                            st.set_filter_query(String::new(), cx);
-                        }
-                    });
-                })
-                .child(icon("x", 13., theme.muted_foreground)),
-            theme,
-            hover_wash,
-            false,
-        ));
+        let clr_ring = focus_ring_shadows(theme);
+        search_box = search_box.child(
+            pressable(
+                div()
+                    .id("toolbar-search-clear")
+                    .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label("Clear search")
+                    .flex()
+                    .flex_none()
+                    .size(px(24.))
+                    .mr(px(4.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme.radius_sm))
+                    .cursor_pointer()
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        input_clr.update(cx, |inp, cx| inp.set_text("", cx));
+                        state_clr.update(cx, |st, cx| {
+                            if !st.filter_query.is_empty() {
+                                st.set_filter_query(String::new(), cx);
+                            }
+                        });
+                    })
+                    .child(icon("x", 13., theme.muted_foreground)),
+                theme,
+                hover_wash,
+                false,
+            )
+            .focus_visible(move |s| s.shadow(clr_ring)),
+        );
     }
 
     // Primary Add button
     let state_add = state.clone();
     let add_labeled = matches!(mode, ToolbarMode::Full | ToolbarMode::Compact);
+    let add_ring = focus_ring_shadows(theme);
     let mut add_btn = div()
         .id("toolbar-add-btn")
         .debug_selector(|| "toolbar-add-btn".into())
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label("Add item")
         .flex()
         .flex_none()
         .h(px(36.))
@@ -327,7 +344,7 @@ pub fn render_toolbar(
                 .px(px(if mode == ToolbarMode::Full { 14. } else { 11. }))
         })
         .items_center()
-        .rounded(px(8.))
+        .rounded(px(theme.radius_md))
         .bg(theme.primary)
         .shadow(theme.primary_shadow())
         .cursor_pointer()
@@ -350,7 +367,8 @@ pub fn render_toolbar(
     } else {
         add_btn = add_btn.tooltip(tag_tooltip("Add item"));
     }
-    let add_btn = pressable(add_btn, theme, primary_hover, false);
+    let add_btn = pressable(add_btn, theme, primary_hover, false)
+        .focus_visible(move |s| s.shadow(add_ring));
 
     let (pad_x, gap_x) = match mode {
         ToolbarMode::Full => (16., 10.),
@@ -362,6 +380,8 @@ pub fn render_toolbar(
     let mut row = div()
         .id("items-toolbar")
         .debug_selector(|| "items-toolbar".into())
+        .role(Role::Toolbar)
+        .aria_label("Library toolbar")
         .flex()
         .flex_none()
         .w_full()
@@ -382,10 +402,12 @@ pub fn render_toolbar(
             let view_toggle = div()
                 .id("toolbar-view-toggle")
                 .debug_selector(|| "toolbar-view-toggle".into())
+                .role(Role::RadioGroup)
+                .aria_label("Library view")
                 .flex()
                 .flex_none()
                 .items_center()
-                .rounded(px(8.))
+                .rounded(px(theme.radius_md))
                 .bg(theme.muted)
                 .p(px(3.))
                 .child(view_pill(
@@ -410,16 +432,20 @@ pub fn render_toolbar(
                 ));
 
             let state_tools = state.clone();
+            let tools_ring = focus_ring_shadows(theme);
             let tools_btn = pressable(
                 div()
                     .id("toolbar-tools-btn")
                     .debug_selector(|| "toolbar-tools-btn".into())
+                    .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label("Tools")
                     .flex()
                     .flex_none()
                     .size(px(32.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .cursor_pointer()
                     .tooltip(tag_tooltip("Tools"))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -432,7 +458,8 @@ pub fn render_toolbar(
                 theme,
                 hover_wash,
                 false,
-            );
+            )
+            .focus_visible(move |s| s.shadow(tools_ring));
 
             row = row.child(view_toggle).child(tools_btn).child(add_btn);
         }
@@ -443,16 +470,20 @@ pub fn render_toolbar(
                 ViewMode::Cards => ("table-2", "Switch to Classic table", ViewMode::Table),
                 ViewMode::Table => ("layout-list", "Switch to List view", ViewMode::Cards),
             };
+            let vm_ring = focus_ring_shadows(theme);
             let view_switch_btn = pressable(
                 div()
                     .id("toolbar-view-toggle-compact")
                     .debug_selector(|| "toolbar-view-toggle-compact".into())
+                    .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label(vm_tip)
                     .flex()
                     .flex_none()
                     .size(px(32.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .bg(theme.muted)
                     .cursor_pointer()
                     .tooltip(tag_tooltip(vm_tip))
@@ -463,19 +494,24 @@ pub fn render_toolbar(
                 theme,
                 hover_wash,
                 false,
-            );
+            )
+            .focus_visible(move |s| s.shadow(vm_ring));
 
             let state_tools = state.clone();
+            let tools_ring = focus_ring_shadows(theme);
             let tools_btn = pressable(
                 div()
                     .id("toolbar-tools-btn")
                     .debug_selector(|| "toolbar-tools-btn".into())
+                    .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label("Tools")
                     .flex()
                     .flex_none()
                     .size(px(32.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .cursor_pointer()
                     .tooltip(tag_tooltip("Tools"))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -488,23 +524,28 @@ pub fn render_toolbar(
                 theme,
                 hover_wash,
                 false,
-            );
+            )
+            .focus_visible(move |s| s.shadow(tools_ring));
 
             row = row.child(view_switch_btn).child(tools_btn).child(add_btn);
         }
         ToolbarMode::UltraNarrow => {
             // Combine View switcher + Tools into a single overflow button so search stays usable.
             let state_more = state.clone();
+            let more_ring = focus_ring_shadows(theme);
             let overflow_btn = pressable(
                 div()
                     .id("toolbar-overflow-btn")
                     .debug_selector(|| "toolbar-overflow-btn".into())
+                    .tab_index(0)
+                    .role(Role::Button)
+                    .aria_label("View and tools")
                     .flex()
                     .flex_none()
                     .size(px(32.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .cursor_pointer()
                     .tooltip(tag_tooltip("View & Tools"))
                     .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -517,7 +558,8 @@ pub fn render_toolbar(
                 theme,
                 hover_wash,
                 false,
-            );
+            )
+            .focus_visible(move |s| s.shadow(more_ring));
 
             row = row.child(overflow_btn).child(add_btn);
         }
@@ -589,15 +631,20 @@ fn view_pill(
         with_alpha(theme.foreground, 0.05)
     };
 
+    let ring = focus_ring_shadows(theme);
     let mut pill = div()
         .id(id)
+        .tab_index(0)
+        .role(Role::RadioButton)
+        .aria_label(label)
+        .aria_toggled(if active { Toggled::True } else { Toggled::False })
         .flex()
         .flex_none()
         .h(px(30.))
         .items_center()
         .justify_center()
         .gap(px(6.))
-        .rounded(px(6.))
+        .rounded(px(theme.radius_sm))
         .px(px(if show_label { 10. } else { 8. }))
         .cursor_pointer()
         .when(active, |d| {
@@ -625,7 +672,7 @@ fn view_pill(
         pill = pill.tooltip(tag_tooltip(label));
     }
 
-    pressable(pill, theme, hover_bg, false)
+    pressable(pill, theme, hover_bg, false).focus_visible(move |s| s.shadow(ring))
 }
 
 pub fn render_sort_bar(
@@ -744,7 +791,7 @@ pub fn render_sort_bar(
                 .items_center()
                 .gap(px(6.))
                 .px(px(4.))
-                .rounded(px(6.))
+                .rounded(px(theme.radius_md))
                 .cursor_pointer()
                 .tooltip(tag_tooltip(tip))
                 .hover(move |s| s.bg(hover_wash))
@@ -990,7 +1037,7 @@ pub fn render_sort_bar(
                 .flex_none()
                 .h(px(22.))
                 .items_center()
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .px(px(6.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_wash))
@@ -1019,7 +1066,7 @@ pub fn render_sort_bar(
             .when(!full, |d| d.w(px(26.)).justify_center())
             .when(full, |d| d.gap(px(6.)).px(px(8.)))
             .items_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .cursor_pointer()
             .when(!full, |d| d.tooltip(tag_tooltip("Customise cards")))
             .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
@@ -1164,7 +1211,7 @@ pub fn render_duplicates_banner(
                 .h(px(30.))
                 .items_center()
                 .gap(px(6.))
-                .rounded(px(7.))
+                .rounded(px(theme.radius_md))
                 .bg(theme.primary)
                 .px(px(12.))
                 .shadow(theme.primary_shadow())
@@ -1960,7 +2007,7 @@ fn render_storage_quota_banner(
                 .h(px(22.))
                 .items_center()
                 .gap(px(4.))
-                .rounded(px(6.))
+                .rounded(px(theme.radius_sm))
                 .border_1()
                 .border_color(btn_border)
                 .bg(btn_bg)
@@ -2001,7 +2048,7 @@ fn render_storage_quota_banner(
                 .size(px(22.))
                 .items_center()
                 .justify_center()
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .cursor_pointer()
                 .tooltip(tag_tooltip("Dismiss"))
                 .hover(move |s| s.bg(btn_hover))
@@ -2037,7 +2084,7 @@ fn render_structured_query_bar(
             QuickTokenKind::FieldKey => div()
                 .px(px(6.))
                 .py(px(1.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .border_1()
                 .border_color(theme.primary_line)
                 .bg(theme.primary_soft)
@@ -2062,7 +2109,7 @@ fn render_structured_query_bar(
                 div()
                     .px(px(4.))
                     .py(px(1.))
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .bg(op_bg)
                     .text_size(px(10.5 * theme.scale))
                     .font_weight(FontWeight::BOLD)
@@ -2080,7 +2127,7 @@ fn render_structured_query_bar(
             QuickTokenKind::QuotedValue => div()
                 .px(px(5.))
                 .py(px(1.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .border_1()
                 .border_color(theme.border_soft)
                 .bg(theme.card)

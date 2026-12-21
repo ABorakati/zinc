@@ -98,6 +98,7 @@ export function validateSettings(
     typeof input.autoDownloadTranslators === "boolean"
       ? input.autoDownloadTranslators
       : DEFAULT_SETTINGS.autoDownloadTranslators;
+  const apiToken = typeof input.apiToken === "string" ? input.apiToken.trim() : "";
 
   return {
     ok: true,
@@ -109,6 +110,7 @@ export function validateSettings(
       autoAttachPdf,
       showPageToast,
       autoDownloadTranslators,
+      ...(apiToken ? { apiToken } : {}),
     },
   };
 }
@@ -287,6 +289,8 @@ export async function initOptions(): Promise<void> {
 
   const desktopPortInput = document.getElementById("desktop-port-input") as HTMLInputElement | null;
   const nativeHostInput = document.getElementById("native-host-input") as HTMLInputElement | null;
+  const apiTokenInput = document.getElementById("api-token-input") as HTMLInputElement | null;
+  const pairDesktopBtn = document.getElementById("pair-desktop-btn") as HTMLButtonElement | null;
   const defaultCollectionSelect = document.getElementById(
     "default-collection-select",
   ) as HTMLSelectElement | null;
@@ -403,6 +407,9 @@ export async function initOptions(): Promise<void> {
     }
     desktopPortInput.value = String(settings.desktopPort);
     nativeHostInput.value = settings.nativeHostName;
+    if (apiTokenInput) {
+      apiTokenInput.value = settings.apiToken ?? "";
+    }
     autoAttachPdfToggle.checked = settings.autoAttachPdf;
     showPageToastToggle.checked = settings.showPageToast;
     if (autoDownloadTranslatorsToggle) {
@@ -417,6 +424,7 @@ export async function initOptions(): Promise<void> {
       mode: (checkedMode?.value as SettingsMode) ?? DEFAULT_SETTINGS.mode,
       desktopPort: Number(desktopPortInput.value),
       nativeHostName: nativeHostInput.value,
+      ...(apiTokenInput ? { apiToken: apiTokenInput.value.trim() } : {}),
       defaultCollectionKey: defaultCollectionSelect.value,
       autoAttachPdf: autoAttachPdfToggle.checked,
       showPageToast: showPageToastToggle.checked,
@@ -497,6 +505,54 @@ export async function initOptions(): Promise<void> {
 
   checkConnectionBtn?.addEventListener("click", () => {
     void refreshConnection(defaultCollectionSelect.value);
+  });
+
+  pairDesktopBtn?.addEventListener("click", () => {
+    void (async () => {
+      pairDesktopBtn.disabled = true;
+      setOptionsFeedback(
+        feedbackEl,
+        "success",
+        "Waiting for Zinc Desktop approval…",
+      );
+      try {
+        const res = await sendRuntimeMessage<{
+          ok?: boolean;
+          source?: string;
+          error?: string;
+        }>({ type: "zinc:pairDesktop" });
+        if (res?.ok) {
+          const settingsRes = await sendRuntimeMessage<GetSettingsResponse>({
+            type: "zinc:getSettings",
+          });
+          if (settingsRes?.ok && settingsRes.settings) {
+            applySettingsToForm(settingsRes.settings);
+          }
+          setOptionsFeedback(
+            feedbackEl,
+            "success",
+            res.source === "native"
+              ? "Paired with Zinc Desktop via native host."
+              : "Paired with Zinc Desktop.",
+          );
+          await refreshConnection(defaultCollectionSelect.value);
+        } else {
+          setOptionsFeedback(
+            feedbackEl,
+            "error",
+            res?.error || "Could not pair with Zinc Desktop.",
+          );
+        }
+      } catch (err) {
+        setOptionsFeedback(
+          feedbackEl,
+          "error",
+          err instanceof Error ? err.message : "Could not pair with Zinc Desktop.",
+        );
+      } finally {
+        pairDesktopBtn.disabled = false;
+      }
+    })();
   });
 
   openLibraryBtn?.addEventListener("click", () => {

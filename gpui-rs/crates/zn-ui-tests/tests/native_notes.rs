@@ -564,6 +564,7 @@ fn unreadable_note_in_view_falls_back_to_the_old_renderer(cx: &mut TestAppContex
 /// Make the open library read-only (a group where this user may not edit), or writable again.
 fn set_read_only_library(r: &mut Rig<'_>, read_only: bool) {
     r.state.update(r.cx, |s, _| {
+        s.library_read_only = read_only;
         if read_only {
             s.libraries.push(zn_db::db::libraries::Library {
                 id: 99,

@@ -1031,6 +1031,145 @@ pub struct TranslatorStatusSnapshot {
     pub prefer_site_translators: bool,
 }
 
+/// An in-app confirmation request emitted when a local API caller asks to open an executable or
+/// script attachment (`POST /api/attachments/:key/open-external`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingProgramOpen {
+    pub id: String,
+    pub attachment_key: String,
+    pub title: String,
+    pub path: String,
+}
+
+/// Outcome of asking the Zinc desktop UI to confirm opening a program or script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramOpenDecision {
+    Approved,
+    Denied,
+    TimedOut,
+    NoUiAttached,
+}
+
+/// An in-app one-time pairing prompt emitted when an extension or local client calls
+/// `POST /api/auth/pair`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingClientPairing {
+    pub id: String,
+    pub client_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// Outcome of asking the Zinc desktop UI to approve a one-time client pairing request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientPairingDecision {
+    Approved(String),
+    Denied,
+    TimedOut,
+    NoUiAttached,
+    Busy,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum PromptOutcome {
+    Approved,
+    Denied,
+    TimedOut,
+    NoUiAttached,
+    Busy,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct PromptQueue<T> {
+    last_poll: Option<std::time::Instant>,
+    active: Option<(String, T)>,
+    decisions: HashMap<String, bool>,
+    next_seq: u64,
+    ui_poll_ttl: Duration,
+    wait_timeout: Duration,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct InteractivePromptGate<T> {
+    inner: Mutex<PromptQueue<T>>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Clone> InteractivePromptGate<T> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(PromptQueue {
+                last_poll: None,
+                active: None,
+                decisions: HashMap::new(),
+                next_seq: 0,
+                ui_poll_ttl: Duration::from_secs(60),
+                wait_timeout: Duration::from_secs(60),
+            }),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn poll(&self) -> Option<T> {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.last_poll = Some(std::time::Instant::now());
+        q.active.as_ref().map(|(_, item)| item.clone())
+    }
+
+    fn resolve(&self, id: &str, approved: bool) -> bool {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = q.active.as_ref().is_some_and(|(cur, _)| cur == id);
+        if !matches {
+            return false;
+        }
+        q.active = None;
+        q.decisions.insert(id.to_owned(), approved);
+        self.cv.notify_all();
+        true
+    }
+
+    fn request(&self, prefix: &str, build: impl FnOnce(String) -> T) -> PromptOutcome {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ui_alive = q
+            .last_poll
+            .is_some_and(|at| at.elapsed() <= q.ui_poll_ttl);
+        if !ui_alive {
+            return PromptOutcome::NoUiAttached;
+        }
+        if q.active.is_some() {
+            return PromptOutcome::Busy;
+        }
+        q.next_seq = q.next_seq.wrapping_add(1);
+        let id = format!("{prefix}-{}", q.next_seq);
+        q.active = Some((id.clone(), build(id.clone())));
+        let deadline = std::time::Instant::now() + q.wait_timeout;
+        loop {
+            if let Some(approved) = q.decisions.remove(&id) {
+                return if approved {
+                    PromptOutcome::Approved
+                } else {
+                    PromptOutcome::Denied
+                };
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                if q.active.as_ref().is_some_and(|(cur, _)| cur == &id) {
+                    q.active = None;
+                }
+                return PromptOutcome::TimedOut;
+            }
+            let (next_q, _) = self
+                .cv
+                .wait_timeout(q, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            q = next_q;
+        }
+    }
+}
+
 /// Thread-safe UI selection, reveal, plugin MCP bridge and citation engine state shared between
 /// GPUI, the `23119` connector server, and the `23120` API server.
 pub struct UiSelectionState {
@@ -1042,6 +1181,14 @@ pub struct UiSelectionState {
     ui_theme: Mutex<Option<Value>>,
     /// Better BibTeX selection, style and clipboard hints from the window.
     pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
+    /// Per-user local API access token required on `/api` writes, `/mcp`, and `/api/browser/db`.
+    access_token: Mutex<String>,
+    /// In-app confirmation gate before opening executable/script attachments.
+    #[cfg(not(target_arch = "wasm32"))]
+    program_open_gate: InteractivePromptGate<PendingProgramOpen>,
+    /// In-app one-time pairing gate for `POST /api/auth/pair`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pairing_gate: InteractivePromptGate<PendingClientPairing>,
     /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
     zotero_local_api_enabled: AtomicBool,
     /// Whether this server belongs to the headless background daemon (vs. interactive app).
@@ -1092,6 +1239,11 @@ impl Default for UiSelectionState {
             translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
             ui_theme: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
+            access_token: Mutex::new(crate::local_auth::resolve_server_token()),
+            #[cfg(not(target_arch = "wasm32"))]
+            program_open_gate: InteractivePromptGate::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pairing_gate: InteractivePromptGate::new(),
             zotero_local_api_enabled: AtomicBool::new(true),
             is_daemon: AtomicBool::new(false),
             handoff_requested: AtomicBool::new(false),
@@ -1108,6 +1260,138 @@ impl Default for UiSelectionState {
 impl UiSelectionState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Current per-user local API access token required on `/api` writes, `/mcp`, and `/api/browser/db`.
+    pub fn access_token(&self) -> String {
+        self.access_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replaces the active local API access token (used for tests or manual token rotation).
+    pub fn set_access_token(&self, token: impl Into<String>) {
+        let mut guard = self.access_token.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = token.into();
+    }
+
+    /// Verifies a caller-supplied bearer token in constant time.
+    pub fn verify_access_token(&self, candidate: &str) -> bool {
+        let expected = self.access_token.lock().unwrap_or_else(|e| e.into_inner());
+        crate::local_auth::verify_token(&expected, candidate)
+    }
+
+    /// Polls for a pending executable/script open confirmation prompt from the local API.
+    /// Calling this marks the Zinc GUI as alive to confirm program-open requests.
+    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.program_open_gate.poll()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Resolves a pending executable/script open confirmation prompt (`true` = open, `false` = cancel).
+    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.program_open_gate.resolve(id, approved)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (id, approved);
+            false
+        }
+    }
+
+    /// Asks the running Zinc desktop UI to confirm opening an executable or script attachment.
+    pub fn request_program_open_confirmation(
+        &self,
+        attachment_key: &str,
+        title: &str,
+        path: &str,
+    ) -> ProgramOpenDecision {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_daemon() {
+                return ProgramOpenDecision::NoUiAttached;
+            }
+            match self.program_open_gate.request("open", |id| PendingProgramOpen {
+                id,
+                attachment_key: attachment_key.to_owned(),
+                title: title.to_owned(),
+                path: path.to_owned(),
+            }) {
+                PromptOutcome::Approved => ProgramOpenDecision::Approved,
+                PromptOutcome::Denied => ProgramOpenDecision::Denied,
+                PromptOutcome::TimedOut | PromptOutcome::Busy => ProgramOpenDecision::TimedOut,
+                PromptOutcome::NoUiAttached => ProgramOpenDecision::NoUiAttached,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (attachment_key, title, path);
+            ProgramOpenDecision::NoUiAttached
+        }
+    }
+
+    /// Polls for a pending one-time client pairing prompt from `POST /api/auth/pair`.
+    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pairing_gate.poll()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+    }
+
+    /// Resolves a pending one-time client pairing prompt (`true` = issue token, `false` = decline).
+    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pairing_gate.resolve(id, approved)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (id, approved);
+            false
+        }
+    }
+
+    /// Asks the running Zinc desktop UI to approve a one-time pairing request (`POST /api/auth/pair`).
+    pub fn request_client_pairing(
+        &self,
+        client_name: &str,
+        origin: Option<&str>,
+    ) -> ClientPairingDecision {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_daemon() {
+                return ClientPairingDecision::NoUiAttached;
+            }
+            match self.pairing_gate.request("pair", |id| PendingClientPairing {
+                id,
+                client_name: client_name.to_owned(),
+                origin: origin.map(str::to_owned),
+            }) {
+                PromptOutcome::Approved => ClientPairingDecision::Approved(self.access_token()),
+                PromptOutcome::Denied => ClientPairingDecision::Denied,
+                PromptOutcome::TimedOut => ClientPairingDecision::TimedOut,
+                PromptOutcome::NoUiAttached => ClientPairingDecision::NoUiAttached,
+                PromptOutcome::Busy => ClientPairingDecision::Busy,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (client_name, origin);
+            ClientPairingDecision::NoUiAttached
+        }
     }
 
     /// Updates Desktop's live resolved theme JSON served by `GET /api/ui/theme`.
@@ -1630,6 +1914,31 @@ impl ConnectorServerHandle {
         &self.ui_selection
     }
 
+    /// Per-user access token required for protected local API routes and `/mcp`.
+    pub fn access_token(&self) -> String {
+        self.ui_selection.access_token()
+    }
+
+    /// Polls for a pending in-app confirmation before opening an executable or script attachment.
+    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
+        self.ui_selection.poll_pending_program_open()
+    }
+
+    /// Resolves a pending in-app confirmation before opening an executable or script attachment.
+    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
+        self.ui_selection.resolve_pending_program_open(id, approved)
+    }
+
+    /// Polls for a pending one-time client pairing prompt (`POST /api/auth/pair`).
+    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
+        self.ui_selection.poll_pending_client_pairing()
+    }
+
+    /// Resolves a pending one-time client pairing prompt (`POST /api/auth/pair`).
+    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
+        self.ui_selection.resolve_pending_client_pairing(id, approved)
+    }
+
     /// Registers or clears the plugin MCP bridge served on this server's `/mcp` endpoint.
     pub fn set_plugin_mcp_bridge(&self, bridge: Option<Arc<dyn PluginMcpBridge>>) {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
@@ -1754,6 +2063,26 @@ impl ConnectorServerHandle {
         &self.ui_selection
     }
 
+    pub fn access_token(&self) -> String {
+        self.ui_selection.access_token()
+    }
+
+    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
+        self.ui_selection.poll_pending_program_open()
+    }
+
+    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
+        self.ui_selection.resolve_pending_program_open(id, approved)
+    }
+
+    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
+        self.ui_selection.poll_pending_client_pairing()
+    }
+
+    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
+        self.ui_selection.resolve_pending_client_pairing(id, approved)
+    }
+
     pub fn set_plugin_mcp_bridge(&self, bridge: Option<Arc<dyn PluginMcpBridge>>) {
         self.ui_selection.set_plugin_mcp_bridge(bridge);
     }
@@ -1847,6 +2176,31 @@ impl crate::ServicesManager {
     pub fn take_sparse_webpage_saved(&self) -> bool {
         self.ui_selection.take_sparse_webpage_saved()
     }
+
+    /// Current per-user local API access token required for `/api` writes, `/mcp`, and `/api/browser/db`.
+    pub fn access_token(&self) -> String {
+        self.ui_selection.access_token()
+    }
+
+    /// Polls for a pending executable/script open confirmation prompt from the local API.
+    pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
+        self.ui_selection.poll_pending_program_open()
+    }
+
+    /// Resolves a pending executable/script open confirmation prompt (`true` = open, `false` = cancel).
+    pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
+        self.ui_selection.resolve_pending_program_open(id, approved)
+    }
+
+    /// Polls for a pending one-time client pairing prompt from `POST /api/auth/pair`.
+    pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
+        self.ui_selection.poll_pending_client_pairing()
+    }
+
+    /// Resolves a pending one-time client pairing prompt (`true` = issue token, `false` = decline).
+    pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
+        self.ui_selection.resolve_pending_client_pairing(id, approved)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1931,7 +2285,11 @@ fn classify_lane(method: &str, raw_url: &str) -> Lane {
         // POST only updates in-memory state; other methods answer 405 without the library.
         return if is_get { Lane::Selection } else { Lane::Read };
     }
-    if path == "/connector/document/respond" && !is_get {
+    if !is_get
+        && (path == "/connector/document/respond"
+            || path == "/api/auth/pair"
+            || (path.starts_with("/api/attachments/") && path.ends_with("/open-external")))
+    {
         return Lane::Dialog;
     }
     if is_get {
@@ -2045,24 +2403,41 @@ fn enqueue(queues: &Mutex<Option<Queues>>, job: Job) {
     }
 }
 
-/// Runs the Host, origin and content-type guards on the request line and headers, before any of
-/// the body is read. `None` when the request was answered here.
-fn guard(job: Job) -> Option<Job> {
-    let early = connector_security::reject_request(&job.api)
-        .or_else(|| handle_cors_preflight(&job.api));
-    let Some(early) = early else {
-        return Some(job);
+/// Runs the Host, origin, content-type and access-token guards on the request line and headers,
+/// before any of the body is read. `None` when the request was answered here.
+fn guard(mut job: Job, ui_selection: &UiSelectionState) -> Option<Job> {
+    // A chunked request with unknown length may be an empty POST/DELETE (e.g. ureq `body(())`),
+    // so defer the Content-Type check until `take_body` sees whether bytes actually arrive.
+    // Host, Origin, and access-token checks still run before reading any byte.
+    let deferred_chunked_body = job.api.body.is_some()
+        && job.request.body_length().is_none()
+        && job.api.headers.contains_key("transfer-encoding");
+    let saved_body = if deferred_chunked_body {
+        job.api.body.take()
+    } else {
+        None
     };
-    let response = http_response(&job.api, early);
-    if let Err(e) = connector_security::respond_unread(job.request, response) {
-        log::debug!("zn-services: failed sending HTTP response: {e}");
+    let early = connector_security::reject_request_with_auth(&job.api, ui_selection)
+        .or_else(|| handle_cors_preflight(&job.api));
+    if let Some(early) = early {
+        let response = http_response(&job.api, early);
+        if let Err(e) = connector_security::respond_unread(job.request, response) {
+            log::debug!("zn-services: failed sending HTTP response: {e}");
+        }
+        return None;
     }
-    None
+    if saved_body.is_some() {
+        job.api.body = saved_body;
+    }
+    Some(job)
 }
 
 /// Reads the body, within the route's limit, before any database lock is taken. `None` when the
 /// request was answered here.
 fn take_body(mut job: Job) -> Option<Job> {
+    let was_chunked = job.api.body.is_some()
+        && job.request.body_length().is_none()
+        && job.api.headers.contains_key("transfer-encoding");
     if job.api.body.is_some() {
         let limit = connector_security::body_limit(&job.api.path);
         match connector_security::read_body(&mut job.request, limit) {
@@ -2075,20 +2450,35 @@ fn take_body(mut job: Job) -> Option<Job> {
             }
         }
     }
+    if was_chunked && job.api.body.is_some() {
+        if let Some(early) = connector_security::reject_request(&job.api) {
+            let response = http_response(&job.api, early);
+            if let Err(e) = job.request.respond(response) {
+                log::debug!("zn-services: failed sending HTTP response: {e}");
+            }
+            return None;
+        }
+    }
     job.admitted = true;
     Some(job)
 }
 
 /// Receives a large body away from the accept loop and the workers. The socket has no read
 /// timeout, so a client that stops sending holds only its own thread.
-fn receive_upload(job: Job, queues: &Arc<Mutex<Option<Queues>>>, uploads: &Arc<AtomicUsize>) {
+fn receive_upload(
+    job: Job,
+    queues: &Arc<Mutex<Option<Queues>>>,
+    uploads: &Arc<AtomicUsize>,
+    ui_selection: &Arc<UiSelectionState>,
+) {
     let queues = Arc::clone(queues);
     let uploads = Arc::clone(uploads);
+    let ui_selection = Arc::clone(ui_selection);
     let spawned = thread::Builder::new()
         .name("zn-connector-upload".to_owned())
         .spawn(move || {
             // Refused requests take no upload slot.
-            let Some(job) = guard(job) else { return };
+            let Some(job) = guard(job, &ui_selection) else { return };
             if uploads.fetch_add(1, Ordering::SeqCst) >= MAX_UPLOADS {
                 respond_busy(job.request);
             } else if let Some(job) = take_body(job) {
@@ -2177,7 +2567,7 @@ fn serve_job(
         let job = if job.admitted {
             job
         } else {
-            match guard(job).and_then(take_body) {
+            match guard(job, &shared.ui_selection).and_then(take_body) {
                 Some(job) => job,
                 None => return Ok(()),
             }
@@ -2389,7 +2779,7 @@ pub(super) fn run_server_loop(
 
         let job = Job::new(request);
         if job.body_waits() {
-            receive_upload(job, &queues, &uploads);
+            receive_upload(job, &queues, &uploads, &shared.ui_selection);
         } else {
             enqueue(&queues, job);
         }
@@ -2546,6 +2936,61 @@ fn route_request(
             return json_resp(200, &json!({ "shown": shown }));
         }
         return json_resp(405, &json!({ "error": "method not allowed" }));
+    }
+
+    // 2a1. One-time in-app confirmed pairing (`POST /api/auth/pair`) for extensions and local clients.
+    if path == "/api/auth/pair" {
+        if method != "POST" {
+            return json_resp(405, &json!({ "error": "method not allowed" }));
+        }
+        let origin = zn_base::http::header(req, "origin").map(str::trim);
+        if let Some(orig) = origin {
+            let same_origin = zn_base::http::header(req, "host")
+                .is_some_and(|host| format!("http://{host}").eq_ignore_ascii_case(orig));
+            if !same_origin
+                && !zn_base::http::is_extension_origin(Some(orig))
+                && !zn_base::util::taskpane_cors::is_task_pane_origin(Some(orig))
+            {
+                return json_resp(403, &json!({ "error": "forbidden origin" }));
+            }
+        }
+        let client_name = req
+            .body
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|v| v.get("client").and_then(Value::as_str).map(str::to_owned))
+            .map(|raw| {
+                raw.chars()
+                    .filter(|c| !c.is_control())
+                    .take(80)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Local client".to_owned());
+        return match ui_selection.request_client_pairing(&client_name, origin) {
+            ClientPairingDecision::Approved(token) => {
+                json_resp(200, &json!({ "ok": true, "token": token }))
+            }
+            ClientPairingDecision::Denied => {
+                json_resp(403, &json!({ "error": "pairing was declined in Zinc" }))
+            }
+            ClientPairingDecision::NoUiAttached => json_resp(
+                409,
+                &json!({
+                    "error": "open Zinc Desktop to approve pairing, or copy the access token from Zinc's config folder"
+                }),
+            ),
+            ClientPairingDecision::Busy => json_resp(
+                429,
+                &json!({ "error": "another pairing request is already waiting for approval in Zinc" }),
+            ),
+            ClientPairingDecision::TimedOut => json_resp(
+                408,
+                &json!({ "error": "pairing timed out waiting for approval in Zinc" }),
+            ),
+        };
     }
 
     // 2a2. Optional Zotero translators status & on-demand sync endpoints for the browser extension.
@@ -6210,6 +6655,7 @@ mod reader_tests {
             .start_dual(0, 0, None)
             .expect("start dual connector + api servers");
         assert!(conn_port > 0 && api_port > 0);
+        let auth = format!("Bearer {}", mgr.access_token());
 
         for base in [
             mgr.connector_base_url().expect("connector base"),
@@ -6223,6 +6669,7 @@ mod reader_tests {
             });
             let list_body = ureq::post(&format!("{base}/mcp"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(list_req.to_string())
                 .expect("POST /mcp tools/list")
                 .body_mut()
@@ -6249,6 +6696,7 @@ mod reader_tests {
             });
             let call_body = ureq::post(&format!("{base}/mcp"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(call_req.to_string())
                 .expect("POST /mcp tools/call")
                 .body_mut()
@@ -6271,6 +6719,7 @@ mod reader_tests {
         let base = mgr.connector_base_url().expect("connector base");
         let list_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }).to_string())
             .expect("POST /mcp tools/list after clear")
             .body_mut()
@@ -6451,6 +6900,7 @@ mod reader_tests {
         })
         .expect("start connector server");
         let base = server.base_url();
+        let auth = format!("Bearer {}", server.access_token());
         let ui = Arc::clone(server.ui_selection());
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -6482,6 +6932,7 @@ mod reader_tests {
         let app_handoff_req = ureq::http::Request::builder()
             .method("POST")
             .uri(format!("{base}/api/internal/handoff"))
+            .header("Authorization", &auth)
             .body(())
             .expect("build handoff request");
         let app_handoff = agent.run(app_handoff_req).expect("POST handoff (app)");
@@ -6502,6 +6953,7 @@ mod reader_tests {
         let app_picker_req = ureq::http::Request::builder()
             .method("POST")
             .uri(format!("{base}/api/internal/open-cite-picker"))
+            .header("Authorization", &auth)
             .body(())
             .expect("build open-cite-picker request");
         let app_picker = agent
@@ -6524,6 +6976,7 @@ mod reader_tests {
             let request = ureq::http::Request::builder()
                 .method("POST")
                 .uri(format!("{base}/api/internal/show-window"))
+                .header("Authorization", &auth)
                 .body(())
                 .expect("build show-window request");
             let response = agent.run(request).expect("POST show-window");
@@ -6556,6 +7009,7 @@ mod reader_tests {
         let daemon_handoff_req = ureq::http::Request::builder()
             .method("POST")
             .uri(format!("{base}/api/internal/handoff"))
+            .header("Authorization", &auth)
             .body(())
             .expect("build daemon handoff request");
         let daemon_handoff = agent
@@ -6663,10 +7117,12 @@ mod reader_tests {
         })
         .expect("start connector server");
         let base = server.base_url();
+        let auth = format!("Bearer {}", server.access_token());
 
         // 1. tools/list includes both format_bibliography and format_document
         let list_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())
             .expect("POST /mcp tools/list")
             .body_mut()
@@ -6712,6 +7168,7 @@ mod reader_tests {
         });
         let bib_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(bib_req.to_string())
             .expect("POST /mcp format_bibliography")
             .body_mut()
@@ -6749,6 +7206,7 @@ mod reader_tests {
         });
         let doc_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(doc_req.to_string())
             .expect("POST /mcp format_document")
             .body_mut()
@@ -6792,6 +7250,7 @@ mod reader_tests {
         });
         let cluster_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(cluster_req.to_string())
             .expect("POST /mcp cite_cluster")
             .body_mut()
@@ -6838,6 +7297,7 @@ mod reader_tests {
         });
         let scan_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(scan_req.to_string())
             .expect("POST /mcp scan_document_citations")
             .body_mut()
@@ -6879,6 +7339,7 @@ mod reader_tests {
         });
         let refresh_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(refresh_req.to_string())
             .expect("POST /mcp refresh_rich_citations")
             .body_mut()
@@ -6949,8 +7410,10 @@ mod reader_tests {
             "enrich": false
         });
 
+        let auth = format!("Bearer {}", server.access_token());
         let mut resp = ureq::post(&format!("{base}/api/add/url"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(payload.to_string())
             .expect("POST /api/add/url");
         assert_eq!(resp.status().as_u16(), 201);
@@ -7021,6 +7484,7 @@ mod reader_tests {
         })
         .expect("start connector server");
         let base = server.base_url();
+        let auth = format!("Bearer {}", server.access_token());
 
         let add = |title: &str, pdf_path: &str| -> Value {
             let payload = json!({
@@ -7035,6 +7499,7 @@ mod reader_tests {
             });
             let mut resp = ureq::post(&format!("{base}/api/add/url"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(payload.to_string())
                 .expect("POST /api/add/url");
             assert_eq!(resp.status().as_u16(), 201);
@@ -7146,9 +7611,11 @@ mod reader_tests {
         assert_eq!(updated["preferSiteTranslators"], true);
 
         // 3. POST /api/translators/sync queues a sync request on the desktop app.
+        let auth = format!("Bearer {}", server.access_token());
         assert!(!server.take_translator_sync_requested());
         let mut sync_resp = ureq::post(&format!("{base}/api/translators/sync"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send("{}")
             .expect("POST /api/translators/sync");
         assert_eq!(sync_resp.status().as_u16(), 202);
@@ -7168,6 +7635,7 @@ mod reader_tests {
         });
         let mut busy_resp = ureq::post(&format!("{base}/api/translators/sync"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send("{}")
             .expect("POST /api/translators/sync while busy");
         assert_eq!(busy_resp.status().as_u16(), 202);
@@ -7185,6 +7653,7 @@ mod reader_tests {
             .http_status_as_error(false)
             .build()
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send("{}")
             .expect("POST /api/translators/sync on daemon");
         assert_eq!(daemon_resp.status().as_u16(), 409);
@@ -7226,8 +7695,10 @@ mod reader_tests {
             </head><body></body></html>"#,
             "enrich": false
         });
+        let rich_auth = format!("Bearer {}", server.access_token());
         let rich_resp = ureq::post(&format!("{base}/api/add/url"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &rich_auth)
             .send(rich.to_string())
             .expect("POST rich /api/add/url");
         assert_eq!(rich_resp.status().as_u16(), 201);
@@ -7244,6 +7715,7 @@ mod reader_tests {
         });
         let bare_resp = ureq::post(&format!("{base}/api/add/url"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &rich_auth)
             .send(bare.to_string())
             .expect("POST bare /api/add/url");
         assert_eq!(bare_resp.status().as_u16(), 201);
@@ -7296,10 +7768,23 @@ mod reader_tests {
             "enrich": false
         });
 
-        // 1. Browser extension POST /api/add/url succeeds and parses BBC HTML.
+        // 0. Unpaired browser extension without token is rejected with 401.
+        let ext_unauth = ureq::post(&format!("{base}/api/add/url"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "chrome-extension://eppaficedmefeepfigmgilmbfkdhcdol")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(bbc.to_string())
+            .expect("unauthenticated extension POST /api/add/url");
+        assert_eq!(ext_unauth.status().as_u16(), 401);
+
+        // 1. Paired browser extension POST /api/add/url succeeds and parses BBC HTML.
+        let auth = format!("Bearer {}", server.access_token());
         let mut ext_resp = ureq::post(&format!("{base}/api/add/url"))
             .header("Content-Type", "application/json")
             .header("Origin", "chrome-extension://eppaficedmefeepfigmgilmbfkdhcdol")
+            .header("Authorization", &auth)
             .send(bbc.to_string())
             .expect("extension POST /api/add/url");
         assert_eq!(ext_resp.status().as_u16(), 201);
@@ -7591,6 +8076,11 @@ mod worker_pool_tests {
             classify_lane("POST", "/connector/document/respond"),
             Lane::Dialog
         );
+        assert_eq!(classify_lane("POST", "/api/auth/pair"), Lane::Dialog);
+        assert_eq!(
+            classify_lane("POST", "/api/attachments/ATT12345/open-external"),
+            Lane::Dialog
+        );
         for (method, url) in [
             ("POST", "/api/add/url"),
             ("POST", "/connector/saveItems"),
@@ -7620,6 +8110,7 @@ mod worker_pool_tests {
             .expect("send headers");
         std::thread::sleep(Duration::from_millis(300));
 
+        let auth = format!("Bearer {}", server.access_token());
         for path in [
             "/api/internal/role",
             "/api/ui/selection",
@@ -7628,7 +8119,7 @@ mod worker_pool_tests {
             "/api/browser/db",
         ] {
             let started = std::time::Instant::now();
-            let resp = get(&format!("{base}{path}"), &[]);
+            let resp = get(&format!("{base}{path}"), &[("Authorization", auth.as_str())]);
             assert_eq!(resp.status().as_u16(), 200, "{path}");
             assert!(
                 started.elapsed() < Duration::from_secs(4),
@@ -7637,6 +8128,7 @@ mod worker_pool_tests {
         }
         let written = ureq::post(format!("{base}/api/ui/reveal"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .config()
             .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(4)))
@@ -7676,8 +8168,16 @@ mod worker_pool_tests {
         let db_path = temp_library("browser-db");
         let mut server = start(&db_path);
         let url = format!("{}/api/browser/db", server.base_url());
+        let auth = format!("Bearer {}", server.access_token());
 
-        let mut plain = get(&url, &[("Accept-Encoding", "identity")]);
+        // Unauthenticated requests cannot dump the SQLite library.
+        let unauth = get(&url, &[]);
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        let mut plain = get(
+            &url,
+            &[("Accept-Encoding", "identity"), ("Authorization", auth.as_str())],
+        );
         assert_eq!(plain.status().as_u16(), 200);
         assert_eq!(header(&plain, "content-type"), "application/vnd.sqlite3");
         let etag = header(&plain, "etag");
@@ -7685,7 +8185,10 @@ mod worker_pool_tests {
         let raw = plain.body_mut().read_to_vec().expect("raw body");
         assert!(raw.starts_with(b"SQLite format 3\0"));
 
-        let mut gz = get(&url, &[("Accept-Encoding", "gzip")]);
+        let mut gz = get(
+            &url,
+            &[("Accept-Encoding", "gzip"), ("Authorization", auth.as_str())],
+        );
         assert_eq!(header(&gz, "content-type"), "application/x-sqlite3+gzip");
         let gz_etag = header(&gz, "etag");
         assert_ne!(gz_etag, etag);
@@ -7693,7 +8196,10 @@ mod worker_pool_tests {
         assert!(gz_body.starts_with(&[0x1f, 0x8b]));
 
         // `?raw=1` wins over an `Accept-Encoding` that lists gzip.
-        let mut forced = get(&format!("{url}?raw=1"), &[("Accept-Encoding", "gzip")]);
+        let mut forced = get(
+            &format!("{url}?raw=1"),
+            &[("Accept-Encoding", "gzip"), ("Authorization", auth.as_str())],
+        );
         assert_eq!(header(&forced, "content-type"), "application/vnd.sqlite3");
         assert!(forced
             .body_mut()
@@ -7706,11 +8212,95 @@ mod worker_pool_tests {
             &[
                 ("Accept-Encoding", "identity"),
                 ("If-None-Match", etag.as_str()),
+                ("Authorization", auth.as_str()),
             ],
         );
         assert_eq!(again.status().as_u16(), 304);
         assert_eq!(header(&again, "etag"), etag);
         assert!(again.body_mut().read_to_vec().expect("304 body").is_empty());
+
+        server.stop();
+        remove_library(&db_path);
+    }
+
+    #[test]
+    fn auth_pair_requires_in_app_approval_and_issues_token_once_approved() {
+        let db_path = temp_library("auth-pair");
+        let mut server = start(&db_path);
+        let base = server.base_url();
+        let expected_token = server.access_token();
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+
+        // Without an attached desktop UI, pairing fails with 409 and never returns the token.
+        let no_ui = agent
+            .post(&format!("{base}/api/auth/pair"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "chrome-extension://testext")
+            .send(r#"{"client":"Zinc Browser Extension"}"#)
+            .expect("POST /api/auth/pair without UI");
+        assert_eq!(no_ui.status().as_u16(), 409);
+
+        // A web page origin cannot initiate pairing.
+        let web_err = agent
+            .post(&format!("{base}/api/auth/pair"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://evil.example")
+            .send(r#"{"client":"Evil"}"#)
+            .expect("POST /api/auth/pair from web");
+        assert_eq!(web_err.status().as_u16(), 403);
+
+        // With UI polling: declining returns 403 and no token.
+        let ui = Arc::clone(server.ui_selection());
+        assert!(ui.poll_pending_client_pairing().is_none());
+        let ui_deny = Arc::clone(&ui);
+        let deny_t = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(p) = ui_deny.poll_pending_client_pairing() {
+                    assert_eq!(p.client_name, "Zinc Browser Extension");
+                    assert_eq!(p.origin.as_deref(), Some("chrome-extension://testext"));
+                    assert!(ui_deny.resolve_pending_client_pairing(&p.id, false));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for pairing prompt (deny)");
+        });
+        let declined = agent
+            .post(&format!("{base}/api/auth/pair"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "chrome-extension://testext")
+            .send(r#"{"client":"Zinc Browser Extension"}"#)
+            .expect("POST /api/auth/pair declined");
+        deny_t.join().unwrap();
+        assert_eq!(declined.status().as_u16(), 403);
+
+        // With UI polling: approving returns 200 with the active access token.
+        let ui_allow = Arc::clone(&ui);
+        let allow_t = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(p) = ui_allow.poll_pending_client_pairing() {
+                    assert!(ui_allow.resolve_pending_client_pairing(&p.id, true));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for pairing prompt (allow)");
+        });
+        let mut approved = agent
+            .post(&format!("{base}/api/auth/pair"))
+            .header("Content-Type", "application/json")
+            .header("Origin", "chrome-extension://testext")
+            .send(r#"{"client":"Zinc Browser Extension"}"#)
+            .expect("POST /api/auth/pair approved");
+        allow_t.join().unwrap();
+        assert_eq!(approved.status().as_u16(), 200);
+        let body: Value =
+            serde_json::from_str(&approved.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["token"].as_str(), Some(expected_token.as_str()));
 
         server.stop();
         remove_library(&db_path);

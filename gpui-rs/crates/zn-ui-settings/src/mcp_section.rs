@@ -8,6 +8,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
@@ -531,7 +532,7 @@ fn render_code_block(text: &str, theme: &ThemeTokens) -> Div {
         .gap(px(1.))
         .w_full()
         .min_w_0()
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.muted)
@@ -639,7 +640,7 @@ fn render_endpoint_row(
             div()
                 .w_full()
                 .min_w_0()
-                .rounded(px(5.))
+                .rounded(px(theme.radius_sm))
                 .border_1()
                 .border_color(theme.border_soft)
                 .bg(theme.muted)
@@ -680,7 +681,7 @@ pub(crate) fn render_mcp_row(
         .flex_col()
         .gap(px(10.))
         .w_full()
-        .rounded(px(8.))
+        .rounded(px(theme.radius_lg))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.background)
@@ -739,6 +740,103 @@ pub(crate) fn render_mcp_row(
             theme,
             cx,
         ))
+        .when(!cfg!(target_arch = "wasm32"), |card| {
+            let st_tok = state.clone();
+            let token_path = zn_services::local_auth::token_file_path()
+                .display()
+                .to_string();
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12. * theme.scale))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Local HTTP access token"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11. * theme.scale))
+                                            .text_color(theme.muted_foreground)
+                                            .child("Required in the Authorization: Bearer header for local HTTP MCP clients"),
+                                    ),
+                            )
+                            .child(
+                                button(
+                                    "settings-mcp-copy-auth-header",
+                                    "Copy Bearer header",
+                                    Some("copy"),
+                                    ButtonVariant::Outline,
+                                    24.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    match zn_services::local_auth::load_or_create_token() {
+                                        Ok(tok) => {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                format!("Authorization: Bearer {tok}"),
+                                            ));
+                                            st_tok.update(cx, |s, cx| {
+                                                s.toast(
+                                                    "Copied Authorization header",
+                                                    Some("Paste into your HTTP MCP client headers.".to_owned()),
+                                                    ToastKind::Success,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                        Err(err) => {
+                                            st_tok.update(cx, |s, cx| {
+                                                s.toast(
+                                                    "Could not read access token",
+                                                    Some(err.to_string()),
+                                                    ToastKind::Error,
+                                                    cx,
+                                                );
+                                            });
+                                        }
+                                    }
+                                    #[cfg(target_arch = "wasm32")]
+                                    let _ = (&st_tok, cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .rounded(px(theme.radius_sm))
+                            .border_1()
+                            .border_color(theme.border_soft)
+                            .bg(theme.muted)
+                            .px(px(8.))
+                            .py(px(5.))
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(11.5 * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(token_path),
+                    ),
+            )
+        })
         .child(render_endpoint_row(
             EndpointRowSpec {
                 id: "settings-mcp-copy-stdio-cmd",
@@ -856,7 +954,7 @@ pub(crate) fn render_mcp_row(
                 )
                 .child(
                     div()
-                        .rounded(px(4.))
+                        .rounded(px(theme.radius_sm))
                         .bg(theme.muted)
                         .px(px(6.))
                         .py(px(2.))
@@ -1144,7 +1242,7 @@ pub(crate) fn render_mcp_row(
                 .flex_row()
                 .items_start()
                 .gap(px(6.))
-                .rounded(px(6.))
+                .rounded(px(theme.radius_md))
                 .bg(theme.muted)
                 .px(px(8.))
                 .py(px(6.))
@@ -1166,7 +1264,7 @@ pub(crate) fn render_mcp_row(
         .flex_col()
         .gap(px(10.))
         .w_full()
-        .rounded(px(8.))
+        .rounded(px(theme.radius_lg))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.background)

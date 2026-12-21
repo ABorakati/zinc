@@ -147,6 +147,28 @@
                 <span class="field-hint">Registered native messaging host identifier.</span>
               </div>
             </div>
+
+            <div class="field">
+              <label class="field-label" for="api-token-input">Desktop access token</label>
+              <div class="field-row">
+                <input
+                  id="api-token-input"
+                  class="control input-mono"
+                  type="password"
+                  name="apiToken"
+                  placeholder="Paired automatically or paste token"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button id="pair-desktop-btn" type="button" class="btn btn-outline btn-sm">
+                  Pair with Zinc
+                </button>
+              </div>
+              <span class="field-hint">
+                Required by Zinc Desktop for saving items. Paired automatically when the native
+                host is installed, or click Pair with Zinc and approve the prompt in Zinc.
+              </span>
+            </div>
           </section>
 
           <section class="card" aria-labelledby="saving-heading">

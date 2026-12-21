@@ -60,7 +60,7 @@ defaults:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Read-only token (the workflow's default): this job runs code from the repository and from downloaded packages. Deploying
     # to GitHub Pages, which needs pages: write, is isolated in the "pages" job below.

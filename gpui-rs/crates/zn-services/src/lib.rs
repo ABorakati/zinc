@@ -25,6 +25,7 @@ pub mod fulltext_sources;
 pub mod http_client;
 pub mod integrations;
 pub mod live_bib_service;
+pub mod local_auth;
 pub mod oauth_and_mendeley;
 pub mod proxies;
 pub mod sync_service;
@@ -55,8 +56,9 @@ use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_zport::bbt_rpc::export_better_format;
 
 pub use connector_server::{
-    ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle, DEFAULT_API_PORT,
-    DEFAULT_CONNECTOR_PORT, RevealRequest, UiSelectionSnapshot, UiSelectionState,
+    ClientPairingDecision, ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle,
+    DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen,
+    ProgramOpenDecision, RevealRequest, UiSelectionSnapshot, UiSelectionState,
     configured_api_port,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -1276,8 +1278,10 @@ mod tests {
         });
         for base in [mgr.connector_base_url(), mgr.api_base_url()] {
             let base = base.expect("server base url");
+            let auth = format!("Bearer {}", mgr.access_token());
             let body = ureq::post(&format!("{base}/api/cite/format"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(payload.to_string())
                 .expect("POST /api/cite/format")
                 .body_mut()
@@ -1322,14 +1326,25 @@ mod tests {
         assert_eq!(ping_json["gpui"], true);
         assert_eq!(ping_json["version"], "0.1.0");
 
-        // 2. POST /mcp tools/list
+        // 2. POST /mcp tools/list (requires access token)
+        let auth = format!("Bearer {}", mgr.access_token());
         let mcp_payload = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/list"
         });
+        let mcp_unauth = ureq::post(&format!("{base}/mcp"))
+            .header("Content-Type", "application/json")
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .send(mcp_payload.to_string())
+            .expect("unauthenticated POST /mcp");
+        assert_eq!(mcp_unauth.status().as_u16(), 401);
+
         let mcp_body = ureq::post(&format!("{base}/mcp"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(mcp_payload.to_string())
             .expect("POST /mcp")
             .body_mut()
@@ -1381,6 +1396,7 @@ mod tests {
         let reveal_payload = json!({ "itemKey": saved_key, "openAttachment": "primary" });
         let _ = ureq::post(&format!("{base}/api/ui/reveal"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(reveal_payload.to_string())
             .expect("POST /api/ui/reveal");
 
@@ -1407,6 +1423,7 @@ mod tests {
         });
         let bbt_body = ureq::post(&format!("{base}/api/bbt/rpc"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(bbt_payload.to_string())
             .expect("POST /api/bbt/rpc")
             .body_mut()
@@ -1553,6 +1570,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(allow_headers.contains("Content-Type"));
+        assert!(allow_headers.contains("Authorization"));
         assert!(!allow_headers.contains("X-Zotero-Connector-API-Version"));
         assert_eq!(
             preflight_resp
@@ -1633,9 +1651,11 @@ mod tests {
             "engine": "citeproc-js",
             "format": "text"
         });
+        let auth = format!("Bearer {}", mgr.access_token());
         let format_body = ureq::post(&format!("{base}/api/cite/format"))
             .header("Content-Type", "application/json")
             .header("Origin", "https://localhost:44321")
+            .header("Authorization", &auth)
             .send(format_payload.to_string())
             .expect("POST /api/cite/format")
             .body_mut()
@@ -1812,9 +1832,11 @@ mod tests {
         }
 
         // 2. POST /api/ui/selection on api_base updates state visible on conn_base
+        let auth = format!("Bearer {}", mgr.access_token());
         let post_sel = agent
             .post(&format!("{api_base}/api/ui/selection"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "kind": "unfiled", "libraryId": 1 }).to_string())
             .expect("POST /api/ui/selection");
         assert_eq!(post_sel.status().as_u16(), 200);
@@ -1834,6 +1856,7 @@ mod tests {
         let rev_resp = agent
             .post(&format!("{api_base}/api/ui/reveal"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "key": "AAAA1111", "open": true }).to_string())
             .expect("POST /api/ui/reveal");
         assert_eq!(rev_resp.status().as_u16(), 200);
@@ -1847,6 +1870,7 @@ mod tests {
         let child_rev = agent
             .post(&format!("{api_base}/api/ui/reveal"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "key": "CHLD1111", "open": true }).to_string())
             .expect("POST /api/ui/reveal child");
         assert_eq!(child_rev.status().as_u16(), 200);
@@ -1861,12 +1885,14 @@ mod tests {
         let missing_rev = agent
             .post(&format!("{api_base}/api/ui/reveal"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "key": "ZZZZ9999" }).to_string())
             .expect("POST /api/ui/reveal missing");
         assert_eq!(missing_rev.status().as_u16(), 404);
         let trashed_rev = agent
             .post(&format!("{api_base}/api/ui/reveal"))
             .header("Content-Type", "application/json")
+            .header("Authorization", &auth)
             .send(json!({ "key": "TRSH1111" }).to_string())
             .expect("POST /api/ui/reveal trashed");
         assert_eq!(trashed_rev.status().as_u16(), 404);
@@ -1995,6 +2021,7 @@ mod tests {
             &agent
                 .post(&format!("{api_base}/api/items/by-uri"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(
                     json!({
                         "uris": [
@@ -2090,6 +2117,7 @@ mod tests {
             &agent
                 .post(&format!("{api_base}/api/searches/run"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(
                     json!({
                         "conditions": [{ "field": "DOI", "operator": "is", "value": "10.1000/tx.2021.001" }],
@@ -2116,6 +2144,7 @@ mod tests {
             &agent
                 .post(&format!("{api_base}/api/searches/run"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", &auth)
                 .send(
                     json!({
                         "conditions": [{ "field": "year", "operator": "is", "value": "2019" }],

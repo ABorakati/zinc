@@ -3289,7 +3289,7 @@ pub(crate) fn render_card_tile(
                 .flex_col()
                 .w(px(tile_w))
                 .h(px(tile_h))
-                .rounded(px(3.))
+                .rounded(px(theme.radius_sm))
                 .overflow_hidden()
                 .cursor_pointer()
                 .bg(tile_bg)
@@ -3323,7 +3323,7 @@ pub(crate) fn render_card_tile(
                     .justify_center()
                     .size(px(icon_size))
                     .p(px(3.))
-                    .rounded(px(8.))
+                    .rounded(px(theme.radius_md))
                     .overflow_hidden()
                     .bg(rgb(0xFFFFFF))
                     .border_1()
@@ -3346,7 +3346,7 @@ pub(crate) fn render_card_tile(
                         .items_center()
                         .justify_center()
                         .size(px(icon_size))
-                        .rounded(px(8.))
+                        .rounded(px(theme.radius_md))
                         .bg(rgb(*accent_rgb))
                         .border_1()
                         .border_color(with_alpha(theme.foreground, 0.08))
@@ -3390,6 +3390,7 @@ fn render_pdf_skeleton(tile_w: f32, theme: &ThemeTokens) -> AnyElement {
     let bar_strong = with_alpha(theme.muted_foreground, 0.18);
     let bar_soft = with_alpha(theme.muted_foreground, 0.12);
     let rule = theme.border_soft;
+    let bar_r = theme.radius_sm.min(1.0);
     div()
         .flex()
         .flex_col()
@@ -3402,28 +3403,28 @@ fn render_pdf_skeleton(tile_w: f32, theme: &ThemeTokens) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(3.))
-                .child(div().w_full().h(px(3.)).rounded(px(1.)).bg(bar_strong))
+                .child(div().w_full().h(px(3.)).rounded(px(bar_r)).bg(bar_strong))
                 .child(
                     div()
                         .w(px((inner_w * 0.68).max(10.0)))
                         .h(px(3.))
-                        .rounded(px(1.))
+                        .rounded(px(bar_r))
                         .bg(bar_strong),
                 )
                 .child(div().w_full().h(px(1.)).my(px(1.)).bg(rule))
-                .child(div().w_full().h(px(2.)).rounded(px(1.)).bg(bar_soft))
+                .child(div().w_full().h(px(2.)).rounded(px(bar_r)).bg(bar_soft))
                 .child(
                     div()
                         .w(px((inner_w * 0.90).max(10.0)))
                         .h(px(2.))
-                        .rounded(px(1.))
+                        .rounded(px(bar_r))
                         .bg(bar_soft),
                 )
                 .child(
                     div()
                         .w(px((inner_w * 0.74).max(10.0)))
                         .h(px(2.))
-                        .rounded(px(1.))
+                        .rounded(px(bar_r))
                         .bg(bar_soft),
                 ),
         )
@@ -3432,7 +3433,7 @@ fn render_pdf_skeleton(tile_w: f32, theme: &ThemeTokens) -> AnyElement {
                 div()
                     .px(px(4.))
                     .py(px(1.))
-                    .rounded(px(2.))
+                    .rounded(px(theme.radius_sm.min(2.0)))
                     .bg(with_alpha(theme.destructive, 0.10))
                     .border_1()
                     .border_color(with_alpha(theme.destructive, 0.24))

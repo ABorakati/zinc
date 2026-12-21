@@ -39,6 +39,7 @@ use zn_io::dangerous::opens_as_program;
 use zn_sync::zotero_db::names::{find_zotero_data_dir, is_zotero_process_running};
 
 use super::{error_json, RouteCtx};
+use crate::connector_server::ProgramOpenDecision;
 
 // ---------------------------------------------------------------- errors
 
@@ -613,22 +614,9 @@ fn open_url(req: &ApiRequest, method: &str) -> Res<Value> {
     Ok(json!({ "ok": true }))
 }
 
-/// The explicit "open anyway" flag: `?confirm=1` (or `true` / `yes`), or `{"confirm": true}`.
-fn open_confirmed(req: &ApiRequest) -> bool {
-    if let Some(v) = req.query.get("confirm") {
-        if ["1", "true", "yes"]
-            .iter()
-            .any(|t| v.eq_ignore_ascii_case(t))
-        {
-            return true;
-        }
-    }
-    matches!(super::body_json(req), Some(Value::Object(m)) if is_true(m.get("confirm")))
-}
-
 fn attachment_open(
     ctx: &RouteCtx<'_>,
-    req: &ApiRequest,
+    _req: &ApiRequest,
     method: &str,
     key: &str,
     reveal_only: bool,
@@ -647,12 +635,35 @@ fn attachment_open(
     if reveal_only {
         launch(OpenAction::Reveal, &path).map_err(|e| keep_status(&e, 500))?;
     } else {
-        // Explorer would run an executable or script: only an explicit confirm opens one.
-        if opens_as_program(&path, None) && !open_confirmed(req) {
-            return Err(fail(
-                409,
-                "this file type can run code; it was not opened. Reveal it in the folder instead, or confirm to open it anyway",
-            ));
+        // Explorer/OS would run an executable or script: never trust a caller-supplied confirm
+        // flag. Always ask the user inside the Zinc app before opening a program.
+        if opens_as_program(&path, None) {
+            let label = Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(key);
+            match ctx
+                .ui_selection
+                .request_program_open_confirmation(key, label, &path)
+            {
+                ProgramOpenDecision::Approved => {}
+                ProgramOpenDecision::Denied => {
+                    return Err(fail(409, "opening this program was cancelled in Zinc"));
+                }
+                ProgramOpenDecision::TimedOut => {
+                    return Err(fail(
+                        409,
+                        "this file type can run code; confirmation in Zinc timed out so it was not opened",
+                    ));
+                }
+                ProgramOpenDecision::NoUiAttached => {
+                    return Err(fail(
+                        409,
+                        "this file type can run code; it was not opened. Reveal it in the folder instead, or open it from Zinc to confirm",
+                    ));
+                }
+            }
         }
         launch(OpenAction::OpenFile, &path).map_err(|e| keep_status(&e, 500))?;
     }
@@ -1527,7 +1538,7 @@ mod tests {
         let exe_path = exe.to_string_lossy().into_owned();
         let pdf_path = pdf.to_string_lossy().into_owned();
 
-        // a program is not opened without a confirm
+        // a program is never opened without in-app confirmation, even with caller-supplied confirm flags
         let refused = srv.call(
             "POST",
             &format!("/api/attachments/{exe_key}/open-external"),
@@ -1536,28 +1547,68 @@ mod tests {
         assert_eq!(refused.status, 409, "{}", refused.text());
         assert_eq!(
             error_of(&refused),
-            "this file type can run code; it was not opened. Reveal it in the folder instead, or confirm to open it anyway"
+            "this file type can run code; it was not opened. Reveal it in the folder instead, or open it from Zinc to confirm"
         );
-        let refused_false = srv.post(
-            &format!("/api/attachments/{exe_key}/open-external"),
-            &json!({ "confirm": false }),
-        );
-        assert_eq!(refused_false.status, 409);
-        assert!(!was_opened(OpenAction::OpenFile, &exe_path));
-
-        let by_query = srv.call(
+        let refused_query = srv.call(
             "POST",
             &format!("/api/attachments/{exe_key}/open-external?confirm=1"),
             None,
         );
-        assert_eq!(by_query.status, 200, "{}", by_query.text());
-        assert_eq!(by_query.json(), json!({ "ok": true }));
-        assert!(was_opened(OpenAction::OpenFile, &exe_path));
-        let by_body = srv.post(
+        assert_eq!(refused_query.status, 409, "{}", refused_query.text());
+        let refused_body = srv.post(
             &format!("/api/attachments/{exe_key}/open-external"),
             &json!({ "confirm": true }),
         );
-        assert_eq!(by_body.status, 200, "{}", by_body.text());
+        assert_eq!(refused_body.status, 409, "{}", refused_body.text());
+        assert!(!was_opened(OpenAction::OpenFile, &exe_path));
+
+        // When the Zinc app UI is polling and declines the confirmation prompt, the program is not opened.
+        let ui = Arc::clone(srv.server.ui_selection());
+        assert!(ui.poll_pending_program_open().is_none());
+        let ui_deny = Arc::clone(&ui);
+        let deny_worker = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(pending) = ui_deny.poll_pending_program_open() {
+                    assert_eq!(pending.title, "tool.exe");
+                    assert!(ui_deny.resolve_pending_program_open(&pending.id, false));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out waiting for pending program-open confirmation (deny)");
+        });
+        let denied = srv.call(
+            "POST",
+            &format!("/api/attachments/{exe_key}/open-external"),
+            None,
+        );
+        deny_worker.join().unwrap();
+        assert_eq!(denied.status, 409, "{}", denied.text());
+        assert_eq!(error_of(&denied), "opening this program was cancelled in Zinc");
+        assert!(!was_opened(OpenAction::OpenFile, &exe_path));
+
+        // When the Zinc app UI approves the confirmation prompt, the program opens.
+        let ui_allow = Arc::clone(&ui);
+        let allow_worker = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if let Some(pending) = ui_allow.poll_pending_program_open() {
+                    assert_eq!(pending.title, "tool.exe");
+                    assert!(ui_allow.resolve_pending_program_open(&pending.id, true));
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("timed out waiting for pending program-open confirmation (allow)");
+        });
+        let approved = srv.call(
+            "POST",
+            &format!("/api/attachments/{exe_key}/open-external"),
+            None,
+        );
+        allow_worker.join().unwrap();
+        assert_eq!(approved.status, 200, "{}", approved.text());
+        assert_eq!(approved.json(), json!({ "ok": true }));
+        assert!(was_opened(OpenAction::OpenFile, &exe_path));
 
         // revealing shows the file in its folder and never needs a confirm
         let reveal_exe = srv.call("POST", &format!("/api/attachments/{exe_key}/reveal"), None);

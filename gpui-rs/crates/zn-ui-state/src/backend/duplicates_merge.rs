@@ -605,7 +605,7 @@ impl AppState {
                         self.load_selected_detail_sync();
                         self.sync_services_selection();
                     }
-                    if !self.duplicates_loaded {
+                    if !self.list_load.duplicates_loaded {
                         self.refresh_duplicates();
                     }
                 }

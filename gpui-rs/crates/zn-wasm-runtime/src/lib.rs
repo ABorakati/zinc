@@ -22,6 +22,8 @@ pub mod host_bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod host_extend;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod host_reader;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod host_ui;
 
 pub mod document_format;
@@ -65,11 +67,16 @@ pub use events::{
 };
 pub use host_bridge::{
     dispatch_host_import, is_supported_host_capability, substitute_fluent_vars,
-    validate_external_shell_url, HostCallMeta, PluginHostContext, EXTENDED_HOST_CAPABILITIES,
-    FORBIDDEN_PLUGIN_PORTS,
+    validate_external_shell_url, ClipboardContent, HostCallMeta, PluginClipboardBackend,
+    PluginHostContext, EXTENDED_HOST_CAPABILITIES, FORBIDDEN_PLUGIN_PORTS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_extend::{ExtendRegistry, SharedExtendRegistry};
+#[cfg(not(target_arch = "wasm32"))]
+pub use host_reader::{
+    dispatch_reader_import, PluginReaderHost, ReaderControlAction, ReaderSnapshot,
+    ReaderThemeChoice, ReaderThemeSpec,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_ui::{
     dispatch_ui_import, PluginUiHost, UiAction, UiAnswer, UiDelivery, UI_IMPORT_FUNCTIONS,
@@ -95,7 +102,7 @@ pub use plugin_ui::{
 pub use plugins::{
     install_reason, EventOutcome, ImportInterceptor, ImportTraceEntry, PluginEventReport,
     PluginInstallPlan, APP_SHUTDOWN_DEADLINE_MS, EVENT_CALL_DEADLINE_MS,
-    LIFECYCLE_CALL_DEADLINE_MS,
+    LIFECYCLE_CALL_DEADLINE_MS, UI_CALL_DEADLINE_MS,
 };
 pub use plugins::{
     ContributionKind, PluginContribution, PluginHostRuntime, PluginPrefEntry, PluginSummary,

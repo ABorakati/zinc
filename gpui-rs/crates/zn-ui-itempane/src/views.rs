@@ -16,7 +16,8 @@ use zn_ui_theme::{
     item_type_icon, item_type_label, parse_hex_color, with_alpha,
 };
 
-use crate::rich_note::{parse_note_source, parse_zotero_note_html, render_rich_note_blocks};
+use crate::note_session::note_html_from_source;
+use crate::rich_note::{NoteRenderStyle, render_note_html};
 use crate::header::{item_copy_menu_items, note_more_button};
 use crate::util::{collection_path, data_str, first_note_title};
 use crate::note_toolbar::render_note_toolbar;
@@ -108,7 +109,7 @@ pub fn render_note_editor_box(
     // "Edit notes natively": two modes only (View / Edit), and the rich editor replaces the source box.
     let native_mode = view.native_setting_on(cx);
     let native_editor = if native_mode && view.native_editing(note_key) {
-        view.native.editor.clone()
+        view.note_session.editor.clone()
     } else {
         None
     };
@@ -130,7 +131,7 @@ pub fn render_note_editor_box(
     let mode_toggle = div()
         .flex()
         .items_center()
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .bg(theme.muted)
         .p(px(2.))
         .gap(px(2.))
@@ -141,7 +142,7 @@ pub fn render_note_editor_box(
                 .h(px(theme.fixed_height(20.)))
                 .items_center()
                 .gap(px(4.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .px(px(7.))
                 .cursor_pointer()
                 .when(view_mode == NoteViewMode::Rich, |d| d.bg(theme.background))
@@ -181,7 +182,7 @@ pub fn render_note_editor_box(
                 .h(px(theme.fixed_height(20.)))
                 .items_center()
                 .gap(px(4.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .px(px(7.))
                 .cursor_pointer()
                 .when(is_split, |d| d.bg(theme.background))
@@ -222,7 +223,7 @@ pub fn render_note_editor_box(
                 .h(px(theme.fixed_height(20.)))
                 .items_center()
                 .gap(px(4.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .px(px(7.))
                 .cursor_pointer()
                 .when(view_mode == NoteViewMode::Source, |d| {
@@ -266,7 +267,7 @@ pub fn render_note_editor_box(
                 .flex()
                 .h(px(theme.fixed_height(22.)))
                 .items_center()
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .bg(theme.primary)
                 .px(px(8.))
                 .cursor_pointer()
@@ -297,7 +298,7 @@ pub fn render_note_editor_box(
                 .h(px(theme.fixed_height(22.)))
                 .items_center()
                 .gap(px(3.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .px(px(6.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
@@ -391,7 +392,7 @@ pub fn render_note_editor_box(
                     .h(px(theme.fixed_height(22.)))
                     .items_center()
                     .gap(px(3.))
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .border_1()
                     .border_color(theme.border_soft)
                     .bg(theme.background)
@@ -423,7 +424,7 @@ pub fn render_note_editor_box(
                 .h(px(theme.fixed_height(22.)))
                 .items_center()
                 .gap(px(3.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .border_1()
                 .border_color(if hl_active {
                     theme.primary_line
@@ -467,7 +468,7 @@ pub fn render_note_editor_box(
                 .h(px(theme.fixed_height(22.)))
                 .items_center()
                 .gap(px(3.))
-                .rounded(px(4.))
+                .rounded(px(theme.radius_sm))
                 .border_1()
                 .border_color(if tc_active {
                     theme.primary_line
@@ -597,7 +598,7 @@ pub fn render_note_editor_box(
             .child(
                 div()
                     .w_full()
-                    .rounded(px(5.))
+                    .rounded(px(theme.radius_sm))
                     .border_1()
                     .border_color(theme.ring)
                     .bg(theme.background)
@@ -607,11 +608,7 @@ pub fn render_note_editor_box(
             );
 
         if is_split {
-            let live_blocks = if view.note_draft.as_ref().is_some_and(|d| d.is_html) {
-                parse_zotero_note_html(&live_src)
-            } else {
-                parse_note_source(&live_src)
-            };
+            let live_html = note_html_from_source(&live_src, view.note_session.source_is_html);
             edit_col = edit_col.child(
                 div()
                     .flex()
@@ -638,16 +635,19 @@ pub fn render_note_editor_box(
                     .child(
                         div()
                             .w_full()
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .bg(theme.card)
                             .border_1()
                             .border_color(theme.border_soft)
                             .p(px(10.))
-                            .child(render_rich_note_blocks(
-                                &live_blocks,
+                            .child(render_note_html(
+                                &live_html,
                                 parent_item_key,
+                                &view.state,
+                                NoteRenderStyle::Compact,
+                                false,
+                                "rn",
                                 theme,
-                                cx,
                             )),
                     ),
             );
@@ -663,15 +663,17 @@ pub fn render_note_editor_box(
         }
         edit_col
     } else {
-        let blocks = parse_zotero_note_html(note_html);
         div()
             .w_full()
             .p(px(12.))
-            .child(render_rich_note_blocks(
-                &blocks,
+            .child(render_note_html(
+                note_html,
                 parent_item_key,
+                &view.state,
+                NoteRenderStyle::Compact,
+                false,
+                "rn",
                 theme,
-                cx,
             ))
     };
 
@@ -680,7 +682,7 @@ pub fn render_note_editor_box(
         .flex_col()
         .w_full()
         .overflow_hidden()
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
@@ -860,7 +862,7 @@ fn render_batch_edit_section(
         .flex()
         .flex_col()
         .w_full()
-        .rounded(px(7.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.card)
@@ -1007,7 +1009,7 @@ fn render_batch_edit_section(
                     .child(
                         div()
                             .w_full()
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .border_1()
                             .border_color(theme.ring)
                             .bg(theme.background)
@@ -1373,7 +1375,7 @@ pub fn render_multi_select(
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .px(px(6.))
                             .py(px(2.))
                             .cursor_pointer()
@@ -1419,7 +1421,7 @@ pub fn render_multi_select(
                 .flex_col()
                 .w_full()
                 .gap(px(2.))
-                .rounded(px(7.))
+                .rounded(px(theme.radius_md))
                 .border_1()
                 .border_color(theme.border_soft)
                 .bg(theme.card)
@@ -1438,7 +1440,7 @@ pub fn render_multi_select(
                         .items_center()
                         .w_full()
                         .gap(px(6.))
-                        .rounded(px(5.))
+                        .rounded(px(theme.radius_sm))
                         .px(px(7.))
                         .py(px(4.))
                         .cursor_pointer()
@@ -1750,7 +1752,7 @@ pub fn render_multi_select(
                 .pt(px(20.))
                 .pb(px(14.))
                 .bg(theme.header_tint)
-                .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
+                .rounded_t(px(theme.radius_panel_inner()))
                 .border_b_1()
                 .border_color(theme.border_soft)
                 .child(
@@ -1808,7 +1810,7 @@ pub fn render_multi_select(
                                 .w_full()
                                 .items_center()
                                 .gap(px(8.))
-                                .rounded(px(6.))
+                                .rounded(px(theme.radius_md))
                                 .px(px(8.))
                                 .py(px(5.))
                                 .bg(theme.card)
@@ -1863,7 +1865,7 @@ pub fn render_note_pane(
                 .pt(px(20.))
                 .pb(px(16.))
                 .bg(theme.header_tint)
-                .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
+                .rounded_t(px(theme.radius_panel_inner()))
                 .border_b_1()
                 .border_color(theme.border_soft)
                 .child(

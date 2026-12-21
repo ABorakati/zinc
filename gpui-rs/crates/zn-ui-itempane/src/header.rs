@@ -80,7 +80,7 @@ pub(crate) fn note_more_button(
         .size(px(theme.fixed_height(30.)))
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.input)
         .bg(theme.background)
@@ -113,7 +113,7 @@ impl Render for SimpleTooltip {
             .px(px(8.))
             .py(px(4.))
             .max_w(px(320.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
@@ -239,7 +239,7 @@ pub fn render_header(
         .flex_none()
         .items_center()
         .gap(px(5.))
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .bg(theme.primary_tint)
         .px(px(8.))
         .py(px(2.))
@@ -264,7 +264,7 @@ pub fn render_header(
             .child(
                 div()
                     .w_full()
-                    .rounded(px(6.))
+                    .rounded(px(theme.radius_md))
                     .border_1()
                     .border_color(theme.ring)
                     .bg(theme.background)
@@ -284,7 +284,7 @@ pub fn render_header(
                             .h(px(theme.fixed_height(24.)))
                             .items_center()
                             .gap(px(4.))
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .bg(theme.primary)
                             .px(px(10.))
                             .cursor_pointer()
@@ -311,7 +311,7 @@ pub fn render_header(
                             .flex()
                             .h(px(theme.fixed_height(24.)))
                             .items_center()
-                            .rounded(px(5.))
+                            .rounded(px(theme.radius_sm))
                             .border_1()
                             .border_color(theme.border)
                             .px(px(8.))
@@ -356,7 +356,7 @@ pub fn render_header(
             .debug_selector(|| "ip-header-title".into())
             .w_full()
             .min_w_0()
-            .rounded(px(5.))
+            .rounded(px(theme.radius_sm))
             .px(px(2.))
             .py(px(1.))
             .cursor(CursorStyle::IBeam)
@@ -583,7 +583,7 @@ pub fn render_header(
             .items_center()
             .justify_center()
             .gap(px(5.))
-            .rounded(px(7.))
+            .rounded(px(theme.radius_md))
             .px(px(primary_btn_px))
             .bg(theme.primary)
             .shadow(theme.primary_shadow())
@@ -617,7 +617,7 @@ pub fn render_header(
             .items_center()
             .justify_center()
             .gap(px(4.))
-            .rounded(px(7.))
+            .rounded(px(theme.radius_md))
             .px(px(sec_btn_px))
             .border_1()
             .border_color(theme.input)
@@ -652,7 +652,7 @@ pub fn render_header(
             .items_center()
             .justify_center()
             .gap(px(4.))
-            .rounded(px(7.))
+            .rounded(px(theme.radius_md))
             .px(px(sec_btn_px))
             .border_1()
             .border_color(theme.input)
@@ -697,7 +697,7 @@ pub fn render_header(
             .items_center()
             .justify_center()
             .gap(px(4.))
-            .rounded(px(7.))
+            .rounded(px(theme.radius_md))
             .px(px(sec_btn_px))
             .border_1()
             .border_color(theme.primary_line)
@@ -733,7 +733,7 @@ pub fn render_header(
             .size(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
-            .rounded(px(7.))
+            .rounded(px(theme.radius_md))
             .border_1()
             .border_color(theme.input)
             .bg(theme.background)
@@ -1044,7 +1044,7 @@ pub fn render_header(
         .flex_none()
         .w_full()
         .bg(theme.item_header_bg())
-        .rounded_t(px(zn_ui_theme::CARD_INNER_RADIUS))
+        .rounded_t(px(theme.radius_panel_inner()))
         .on_click(cx.listener(|this, _ev, _window, cx| {
             this.expand_top_pane(cx);
         }));
@@ -1150,28 +1150,28 @@ fn render_header_preview_stage(
                                         div()
                                             .h(px(if is_compact { 7. } else { 10. }))
                                             .w(px(if is_compact { 64. } else { 120. }))
-                                            .rounded(px(3.))
+                                            .rounded(px(theme.radius_sm))
                                             .bg(theme.border_soft),
                                     )
                                     .child(
                                         div()
                                             .h(px(if is_compact { 10. } else { 14. }))
                                             .w_full()
-                                            .rounded(px(3.))
+                                            .rounded(px(theme.radius_sm))
                                             .bg(theme.muted),
                                     )
                                     .child(
                                         div()
                                             .h(px(6.))
                                             .w_full()
-                                            .rounded(px(3.))
+                                            .rounded(px(theme.radius_sm))
                                             .bg(theme.border_soft),
                                     )
                                     .child(
                                         div()
                                             .h(px(6.))
                                             .w(px(if is_compact { 72. } else { 180. }))
-                                            .rounded(px(3.))
+                                            .rounded(px(theme.radius_sm))
                                             .bg(theme.border_soft),
                                     )
                                     .into_any_element()
@@ -1189,7 +1189,7 @@ fn render_header_preview_stage(
                                 .w(px(lay.sheet_w))
                                 .h(px(page_h))
                                 .overflow_hidden()
-                                .rounded(px(if is_compact { 4. } else { 6. }))
+                                .rounded(px(if is_compact { theme.radius_sm } else { theme.radius_md }))
                                 .border_1()
                                 .border_color(with_alpha(theme.border, 0.85))
                                 .bg(gpui::rgb(0xFFFFFF))
@@ -1309,7 +1309,7 @@ fn render_header_preview_stage(
                                     .size(px(expand_sz))
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(6.))
+                                    .rounded(px(theme.radius_md))
                                     .border_1()
                                     .border_color(theme.border)
                                     .bg(expand_bg)
@@ -1438,14 +1438,14 @@ fn render_header_preview_stage(
                             .border_color(theme.border_soft)
                             .bg(theme.muted);
                         stage = if let Some((tw, th)) = compact_thumb {
-                            stage.w(px(tw)).h(px(th)).flex_none().rounded(px(7.))
+                            stage.w(px(tw)).h(px(th)).flex_none().rounded(px(theme.radius_md))
                         } else {
                             stage
                                 .mt(px(8.))
                                 .w_full()
                                 .flex_1()
                                 .min_h(px(108.))
-                                .rounded(px(10.))
+                                .rounded(px(theme.radius_lg))
                         };
 
                         return Some(
@@ -1469,14 +1469,14 @@ fn render_header_preview_stage(
                             .px(px(if is_compact { 8. } else { 14. }))
                             .pt(px(if is_compact { 8. } else { 10. }));
                         box_el = if let Some((tw, th)) = compact_thumb {
-                            box_el.w(px(tw)).h(px(th)).flex_none().rounded(px(7.))
+                            box_el.w(px(tw)).h(px(th)).flex_none().rounded(px(theme.radius_md))
                         } else {
                             box_el
                                 .mt(px(8.))
                                 .w_full()
                                 .flex_1()
                                 .min_h(px(108.))
-                                .rounded(px(10.))
+                                .rounded(px(theme.radius_lg))
                         };
                         return Some(
                             box_el.child(
@@ -1484,7 +1484,7 @@ fn render_header_preview_stage(
                                     .flex()
                                     .flex_col()
                                     .size_full()
-                                    .rounded_t(px(6.))
+                                    .rounded_t(px(theme.radius_md))
                                     .border_1()
                                     .border_color(with_alpha(theme.border, 0.7))
                                     .bg(theme.card)
@@ -1523,7 +1523,7 @@ fn render_header_preview_stage(
                                     .gap(px(6.))
                                     .w(px(tw))
                                     .h(px(th))
-                                    .rounded(px(7.))
+                                    .rounded(px(theme.radius_md))
                                     .border_1()
                                     .border_color(theme.border_soft)
                                     .bg(theme.muted)
@@ -1552,7 +1552,7 @@ fn render_header_preview_stage(
                                             .size(px(30.))
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(7.))
+                                            .rounded(px(theme.radius_md))
                                             .bg(theme.primary_tint)
                                             .child(icon("file-text", 16., theme.primary_deep)),
                                     )
@@ -1587,7 +1587,7 @@ fn render_header_preview_stage(
                                 .w_full()
                                 .when(!is_stage, |d| d.flex_none())
                                 .when(is_stage, |d| d.flex_1().min_h(px(96.)))
-                                .rounded(px(9.))
+                                .rounded(px(theme.radius_lg))
                                 .border_1()
                                 .border_color(theme.border_soft)
                                 .bg(theme.muted)
@@ -1613,7 +1613,7 @@ fn render_header_preview_stage(
                                         .size(px(28.))
                                         .items_center()
                                         .justify_center()
-                                        .rounded(px(6.))
+                                        .rounded(px(theme.radius_md))
                                         .bg(theme.primary_tint)
                                         .child(icon("file-text", 15., theme.primary_deep)),
                                 )
@@ -1686,14 +1686,14 @@ fn render_header_preview_stage(
                             });
                         }));
                     box_el = if let Some((tw, th)) = compact_thumb {
-                        box_el.w(px(tw)).h(px(th)).flex_none().rounded(px(7.))
+                        box_el.w(px(tw)).h(px(th)).flex_none().rounded(px(theme.radius_md))
                     } else {
                         box_el
                             .mt(px(8.))
                             .w_full()
                             .flex_1()
                             .min_h(px(108.))
-                            .rounded(px(10.))
+                            .rounded(px(theme.radius_lg))
                     };
 
                     return Some(
@@ -1728,7 +1728,7 @@ fn render_header_preview_stage(
                                             .size(px(expand_sz))
                                             .items_center()
                                             .justify_center()
-                                            .rounded(px(6.))
+                                            .rounded(px(theme.radius_md))
                                             .border_1()
                                             .border_color(theme.border)
                                             .bg(expand_bg)
@@ -1793,7 +1793,7 @@ fn render_header_preview_stage(
                         .when(!is_stage, |d| d.flex_none())
                         .when(is_stage, |d| d.flex_1().min_h(px(100.)))
                         .overflow_hidden()
-                        .rounded(px(9.))
+                        .rounded(px(theme.radius_lg))
                         .border_1()
                         .border_color(theme.border_soft)
                         .bg(theme.muted)
@@ -1812,7 +1812,7 @@ fn render_header_preview_stage(
                                 .flex_col()
                                 .w_full()
                                 .overflow_hidden()
-                                .rounded(px(7.))
+                                .rounded(px(theme.radius_md))
                                 .border_1()
                                 .border_color(with_alpha(theme.border, 0.85))
                                 .bg(theme.card)
@@ -1955,7 +1955,7 @@ fn render_header_preview_stage(
             .items_center()
             .gap(px(9.))
             .w_full()
-            .rounded(px(9.))
+            .rounded(px(theme.radius_lg))
             .border_1()
             .border_color(theme.border_soft)
             .bg(theme.muted)
@@ -2232,7 +2232,7 @@ fn render_header_favicon_badge(
         .size(px(box_px))
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border_soft)
         .bg(theme.card)

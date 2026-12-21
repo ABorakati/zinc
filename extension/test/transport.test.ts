@@ -1645,3 +1645,98 @@ describe("ZincTransport favIconUrl forwarding", () => {
 		expect(saveItemsBodies[1]).not.toHaveProperty("favIconUrl");
 	});
 });
+
+describe("desktop access token and pairing", () => {
+	const TOKEN = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+	test("sends Authorization: Bearer <token> on Desktop /api writes when apiToken is configured", async () => {
+		const seenAuth: Array<string | null> = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(typeof input === "string" ? input : input.toString());
+			if (url.pathname === "/api/health") return jsonResponse({ ok: true, version: "0.8.0" });
+			if (url.pathname === "/api/add/url") {
+				const h = new Headers(init?.headers);
+				seenAuth.push(h.get("Authorization"));
+				return jsonResponse({ item: { data: { key: "AUTH0001", title: "Secured Paper" } } }, 201);
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({ fetch: mockFetch });
+		const res = await transport.savePage(
+			{ ...DEFAULT_SETTINGS, mode: "desktop", desktopPort: 23999, apiToken: TOKEN },
+			{ url: "https://example.org/paper", title: "Secured Paper", isPdf: false },
+			{ includePdf: false },
+		);
+		expect(res.ok).toBe(true);
+		expect(seenAuth).toEqual([`Bearer ${TOKEN}`]);
+	});
+
+	test("auto-acquires token from native host on 401, persists it via onApiToken, and retries", async () => {
+		const persisted: string[] = [];
+		let addCalls = 0;
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(typeof input === "string" ? input : input.toString());
+			if (url.pathname === "/api/health") return jsonResponse({ ok: true, version: "0.8.0" });
+			if (url.pathname === "/api/add/url") {
+				addCalls++;
+				const auth = new Headers(init?.headers).get("Authorization");
+				if (auth !== `Bearer ${TOKEN}`) {
+					return jsonResponse({ error: "access token required", code: "AUTH_REQUIRED" }, 401);
+				}
+				return jsonResponse({ item: { data: { key: "PAIR0001", title: "Retried Paper" } } }, 201);
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const nativePort = new SimulatedHostPort("native", "host-1", (req) => {
+			if (req.method === "apiToken") return { status: 200, body: { token: TOKEN } };
+			return { status: 404, body: { error: "not found" } };
+		});
+
+		const transport = new ZincTransport({
+			fetch: mockFetch,
+			connectNative: () => nativePort,
+			onApiToken: (tok) => {
+				persisted.push(tok);
+			},
+		});
+		const res = await transport.savePage(
+			{ ...DEFAULT_SETTINGS, mode: "desktop", desktopPort: 23999 },
+			{ url: "https://example.org/retry", title: "Retried Paper", isPdf: false },
+			{ includePdf: false },
+		);
+		expect(res.ok).toBe(true);
+		expect(addCalls).toBe(2);
+		expect(persisted).toEqual([TOKEN]);
+		transport.dispose();
+	});
+
+	test("pairWithDesktop falls back to POST /api/auth/pair when native host is unavailable", async () => {
+		const persisted: string[] = [];
+		const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(typeof input === "string" ? input : input.toString());
+			if (url.pathname === "/api/auth/pair" && init?.method === "POST") {
+				return jsonResponse({ ok: true, token: TOKEN }, 200);
+			}
+			return jsonResponse({ error: "not found" }, 404);
+		}) as typeof fetch;
+
+		const transport = new ZincTransport({
+			fetch: mockFetch,
+			connectNative: () => {
+				throw new Error("no native host");
+			},
+			onApiToken: (tok) => {
+				persisted.push(tok);
+			},
+		});
+		const paired = await transport.pairWithDesktop({
+			...DEFAULT_SETTINGS,
+			mode: "desktop",
+			desktopPort: 23999,
+		});
+		expect(paired).toEqual({ ok: true, token: TOKEN, source: "desktop" });
+		expect(persisted).toEqual([TOKEN]);
+	});
+});

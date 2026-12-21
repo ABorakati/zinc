@@ -114,6 +114,39 @@ namespace ZoteroNext.Word
 
         public static string ApiBase() { return (Get("apiBase") ?? Environment.GetEnvironmentVariable("ZN_API") ?? "http://127.0.0.1:23120").TrimEnd('/'); }
 
+        /// <summary>The per-user local API access token written by Zinc: %APPDATA%\zotero-next-gpui\api-token. Tests may override.</summary>
+        public static string SharedApiTokenFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "zotero-next-gpui", "api-token");
+
+        /// <summary>
+        /// Per-user access token for Zinc's local HTTP API (Authorization: Bearer &lt;token&gt;):
+        /// ZN_API_TOKEN, ZN_API_TOKEN_FILE, ZN_CONFIG_DIR/zotero-next-gpui/api-token, SharedApiTokenFile, or "apiToken" in settings.json.
+        /// </summary>
+        public static string ApiToken()
+        {
+            var envTok = Environment.GetEnvironmentVariable("ZN_API_TOKEN");
+            if (!string.IsNullOrWhiteSpace(envTok)) return envTok.Trim();
+            var candidates = new List<string>();
+            var envFile = Environment.GetEnvironmentVariable("ZN_API_TOKEN_FILE");
+            if (!string.IsNullOrWhiteSpace(envFile)) candidates.Add(envFile.Trim());
+            var cfgDir = Environment.GetEnvironmentVariable("ZN_CONFIG_DIR");
+            if (!string.IsNullOrWhiteSpace(cfgDir)) candidates.Add(Path.Combine(cfgDir.Trim(), "zotero-next-gpui", "api-token"));
+            candidates.Add(SharedApiTokenFile);
+            foreach (var path in candidates)
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(path) && File.Exists(path))
+                    {
+                        var tok = File.ReadAllText(path).Trim();
+                        if (tok.Length >= 32) return tok;
+                    }
+                }
+                catch { }
+            }
+            var fromSettings = Get("apiToken");
+            return string.IsNullOrWhiteSpace(fromSettings) ? null : fromSettings.Trim();
+        }
+
         /// <summary>The registry key the installer's add-in registration (install.ps1) writes the Zinc executable path to (value "Launcher").</summary>
         public const string RegistryKey = @"Software\ZoteroNextWord";
 

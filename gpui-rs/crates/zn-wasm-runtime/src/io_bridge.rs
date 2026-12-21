@@ -162,6 +162,15 @@ pub(crate) struct Hop {
     pub body: Vec<u8>,
 }
 
+/// What one streamed HTTP exchange of a plugin request answered, holding the live body reader.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct StreamedHop {
+    pub status: u16,
+    /// Every header line, in order.
+    pub headers: Vec<(String, String)>,
+    pub reader: Box<dyn std::io::Read + Send>,
+}
+
 /// Answers for the request's host with the addresses the caller checked, so a second DNS answer
 /// cannot move the connection. A configured proxy's own name is resolved normally.
 #[cfg(not(target_arch = "wasm32"))]
@@ -250,6 +259,60 @@ pub(crate) fn send_pinned(
         status,
         headers,
         body,
+    })
+}
+
+/// Sends one request to `addresses` without following redirects and returns the response headers
+/// along with a streaming `Read` handle for the body.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_pinned_streamed(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    addresses: Vec<std::net::SocketAddr>,
+    direct: bool,
+) -> std::result::Result<StreamedHop, ureq::Error> {
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .user_agent(concat!("Zinc/", env!("CARGO_PKG_VERSION")))
+        .http_status_as_error(false)
+        .max_redirects(0);
+    if direct {
+        config = config.proxy(None);
+    }
+    let agent = ureq::Agent::with_parts(
+        config.build(),
+        ureq::unversioned::transport::DefaultConnector::default(),
+        CheckedAddresses(addresses),
+    );
+    let mut request = ureq::http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = match body {
+        Some(body) => agent.run(request.body(body)?),
+        None if matches!(method, "POST" | "PUT" | "PATCH") => {
+            let empty: &[u8] = &[];
+            agent.run(request.body(empty)?)
+        }
+        None => agent.run(request.body(())?),
+    }?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect();
+    let reader = Box::new(response.into_body().into_reader());
+    Ok(StreamedHop {
+        status,
+        headers,
+        reader,
     })
 }
 

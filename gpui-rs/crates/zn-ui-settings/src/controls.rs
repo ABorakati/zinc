@@ -1,8 +1,11 @@
 use gpui::{
     Anchor, AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, px,
+    Role, SharedString, StatefulInteractiveElement, Styled, Toggled, Window, anchored, deferred,
+    div, px,
 };
-use zn_ui_theme::{ThemeTokens, WhenExt, divider, icon, with_alpha};
+use zn_ui_theme::{
+    ThemeTokens, WhenExt, divider, focus_ring_shadows, icon, with_alpha,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeTone {
@@ -146,7 +149,7 @@ pub fn kbd_cap(keys: &str, theme: &ThemeTokens) -> Div {
         .min_w(px(22.))
         .items_center()
         .justify_center()
-        .rounded(px(5.))
+        .rounded(px(theme.radius_sm))
         .border_1()
         .border_b_2()
         .border_color(theme.border)
@@ -241,8 +244,13 @@ pub fn filter_chip(
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let hover_bg = with_alpha(theme.accent, 0.7);
+    let ring = focus_ring_shadows(theme);
     let mut chip = div()
         .id(id.into())
+        .tab_index(0)
+        .role(Role::Button)
+        .aria_label(label.to_owned())
+        .aria_toggled(if active { Toggled::True } else { Toggled::False })
         .flex()
         .flex_row()
         .flex_none()
@@ -253,6 +261,7 @@ pub fn filter_chip(
         .border_1()
         .px(px(10.))
         .cursor_pointer()
+        .focus_visible(move |s| s.shadow(ring))
         .when(active, |d| {
             d.bg(theme.primary_tint)
                 .border_color(theme.primary_line)
@@ -341,7 +350,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         .flex_row()
         .flex_none()
         .items_center()
-        .rounded(px(8.))
+        .rounded(px(theme.radius_lg))
         .bg(theme.muted)
         .p(px(3.));
 
@@ -350,15 +359,21 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
     for (idx, &(value, label)) in options.iter().enumerate() {
         let active = value == current;
         let cb = on_select.clone();
+        let ring = focus_ring_shadows(theme);
         let tab = div()
             .id(SharedString::from(format!("{id_prefix}-{idx}")))
+            .tab_index(0)
+            .role(Role::RadioButton)
+            .aria_label(label)
+            .aria_toggled(if active { Toggled::True } else { Toggled::False })
             .flex()
             .h(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .px(px(10.))
             .cursor_pointer()
+            .focus_visible(move |s| s.shadow(ring))
             .when(active, |d| d.bg(theme.background).shadow(theme.sm_shadow()))
             .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
             .on_click(move |_ev, window, cx| cb(value, window, cx))
@@ -497,9 +512,14 @@ fn dropdown<T: Copy + 'static>(
     on_select: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let hover_bg = theme.accent;
+    let trigger_ring = focus_ring_shadows(theme);
     let trigger = div()
         .id(dropdown_id)
         .debug_selector(move || dropdown_id.into())
+        .tab_index(0)
+        .role(Role::ComboBox)
+        .aria_label(current_label.clone())
+        .aria_expanded(is_open)
         .flex()
         .flex_row()
         .h(px(theme.fixed_height(28.)))
@@ -507,13 +527,14 @@ fn dropdown<T: Copy + 'static>(
         .items_center()
         .justify_between()
         .gap(px(8.))
-        .rounded(px(6.))
+        .rounded(px(theme.radius_md))
         .border_1()
         .border_color(if is_open { theme.ring } else { theme.input })
         .bg(theme.background)
         .px(px(8.))
         .cursor_pointer()
         .hover(move |s| s.bg(with_alpha(hover_bg, 0.55)))
+        .focus_visible(move |s| s.shadow(trigger_ring))
         .on_click(move |_ev, window, cx| on_toggle(window, cx))
         .child(
             div()
@@ -541,6 +562,7 @@ fn dropdown<T: Copy + 'static>(
     // into its hint.
     let mut menu = div()
         .id(SharedString::from(format!("{dropdown_id}-menu")))
+        .role(Role::ListBox)
         .occlude()
         .min_w(px(width_px.max(DROPDOWN_MENU_MIN_W)))
         .max_h(px(280.))
@@ -548,7 +570,7 @@ fn dropdown<T: Copy + 'static>(
         .flex()
         .flex_col()
         .gap(px(1.))
-        .rounded(px(8.))
+        .rounded(px(theme.radius_lg))
         .border_1()
         .border_color(theme.border)
         .bg(theme.popover)
@@ -558,20 +580,26 @@ fn dropdown<T: Copy + 'static>(
     for (idx, (value, label, hint)) in options.iter().cloned().enumerate() {
         let active = is_active(value);
         let cb = on_select.clone();
+        let opt_ring = focus_ring_shadows(theme);
         let mut item = div()
             .id(SharedString::from(format!("{dropdown_id}-opt-{idx}")))
+            .tab_index(0)
+            .role(Role::ListBoxOption)
+            .aria_label(label.clone())
+            .aria_selected(active)
             .flex()
             .flex_none()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(16.))
-            .rounded(px(6.))
+            .rounded(px(theme.radius_md))
             .px(px(8.))
             .py(px(5.))
             .cursor_pointer()
             .when(active, |d| d.bg(theme.accent))
             .hover(move |s| s.bg(hover_bg))
+            .focus_visible(move |s| s.shadow(opt_ring))
             .on_click(move |_ev, window, cx| cb(value, window, cx))
             .child(
                 div()
@@ -626,4 +654,23 @@ fn dropdown<T: Copy + 'static>(
             )),
     );
     wrapper
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Element as _, IntoElement, Role, Toggled};
+    use zn_ui_theme::ThemeTokens;
+
+    use super::filter_chip;
+
+    #[test]
+    fn filter_chip_exposes_button_role_label_and_toggled_state() {
+        let theme = ThemeTokens::default();
+        let chip = filter_chip("chip-all", "All", Some(12), true, &theme, |_, _| {}).into_element();
+        assert_eq!(chip.a11y_role(), Some(Role::Button));
+        let mut node = gpui::accesskit::Node::new(Role::Button);
+        chip.write_a11y_info(&mut node);
+        assert_eq!(node.label(), Some("All"));
+        assert_eq!(node.toggled(), Some(Toggled::True));
+    }
 }

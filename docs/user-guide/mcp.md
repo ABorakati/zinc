@@ -29,7 +29,7 @@ claude mcp add zinc --scope user -- <path-to>/zinc-gpui --mcp-stdio
 
 Replace `<path-to>/zinc-gpui` with the full path to the Zinc program (`zinc-gpui.exe` on Windows). Zinc starts without a window, answers the assistant, and quits when the assistant does. It opens the library Zinc normally opens; to use another one, add its path after `--mcp-stdio`, for example `--mcp-stdio <path-to>/library.sqlite` (**Settings > Files and folders > Library location** shows where yours is). Tools added by plugins are only available over HTTP, while the app is running. Register only one of the two under a given name.
 
-The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). It accepts only loopback `Host` headers and rejects any request with a browser `Origin` that is not its own, as a guard against DNS rebinding. Non-browser clients send no `Origin` and are fine. There is no token on this server, so anything on your computer that can reach port 23120 can use it.
+The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). It accepts only loopback `Host` headers, rejects any request with a browser `Origin` that is not its own, and requires your per-user access token in `Authorization: Bearer <token>` (or `X-Zinc-Token`). Zinc generates this token automatically in its settings folder (`api-token`, readable only by your user account); **Settings > Integrations / MCP** shows the ready-to-use HTTP setup with the token. Non-browser clients send no `Origin` and are fine once they include the token.
 
 ### Tools
 

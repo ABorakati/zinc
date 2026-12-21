@@ -767,7 +767,7 @@ fn replacements_row(
                 div()
                     .px(px(6.))
                     .py(px(2.))
-                    .rounded(px(4.))
+                    .rounded(px(theme.radius_sm))
                     .bg(theme.muted)
                     .font_family(theme.font_mono.clone())
                     .text_color(theme.foreground)
