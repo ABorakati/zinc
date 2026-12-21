@@ -726,3 +726,125 @@ fn capture_endnote_mendeley_showcase() {
 
     println!("EndNote/Mendeley showcase saved to {}", out_dir.display());
 }
+
+#[test]
+#[ignore]
+fn capture_semantic_search_showcase() {
+    use std::time::Instant;
+    use zn_search::semantic::simd::{ChunkMeta, VectorArena};
+    use zn_ui_itempane::{ItemPaneView, RelatedSubTab};
+    use zn_ui_settings::SettingsView;
+
+    let out_dir = std::env::var("ZN_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp/zinc-semantic-showcase"));
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    // Quick SIMD + multi-threaded arena throughput sanity check (10,000 x 256-dim i8 vectors)
+    let mut bench_arena = VectorArena::with_capacity(10_000);
+    let mut seed = 0x517cc1b727220a95u64;
+    for i in 0..10_000usize {
+        let mut v = [0i8; 256];
+        for lane in &mut v {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *lane = ((seed >> 56) as i8).clamp(-127, 127);
+        }
+        bench_arena.push(
+            ChunkMeta {
+                item_key: format!("K{i:06}"),
+                chunk_index: 0,
+                attachment_key: None,
+                page_num: None,
+            },
+            &v,
+        );
+    }
+    let query = [42i8; 256];
+    let t0 = Instant::now();
+    let top = bench_arena.score_query(&query, -1.0, 20);
+    let elapsed_us = t0.elapsed().as_micros();
+    println!("BENCH_10K_256D_SCAN_US={elapsed_us} top_len={}", top.len());
+
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
+        Arc::new(ZincAssets::discover()),
+        || gpui_platform::current_headless_renderer(),
+    );
+    cx.update(|app| {
+        register_bundled_fonts(app);
+    });
+
+    let mut app_state = AppState::open(None, true).expect("open demo library");
+    app_state.theme_mode = ThemeMode::Light;
+    app_state.left_open = true;
+    app_state.right_open = true;
+    app_state.reload_items_sync();
+    app_state.init_semantic_index();
+
+    let tokens = app_state.build_theme_tokens();
+    cx.update(|app| app.set_global(tokens));
+    let state = cx.update(|app| app.new(|_| app_state));
+
+    let state_for_view = state.clone();
+    let window = cx
+        .open_window(size(px(W), px(H)), move |_, app| {
+            app.new(|cx| ZincApp::new(state_for_view, cx))
+        })
+        .expect("open offscreen window");
+    let win: AnyWindowHandle = window.into();
+
+    draw_and_save(&mut cx, win, &out_dir.join("_warmup.png"));
+
+    // 1. Semantic & Hybrid Search results with relevance bars
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.set_qmode(QuickSearchMode::Semantic, cx);
+            st.set_filter_query("liver transplantation perioperative surgery".into(), cx);
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("s01-semantic-hybrid-search.png"));
+
+    // 2. Item Pane Related -> Similar in Library tab (< 1ms local 256-dim SIMD)
+    let state_for_rel = state.clone();
+    let rel_win = cx
+        .open_window(size(px(440.0), px(640.0)), move |_, app| {
+            app.new(|cx| {
+                ItemPaneView::new_section(state_for_rel, zn_ui_state::ItemSection::Related, cx)
+            })
+        })
+        .expect("open headless related section window");
+    let _ = cx.update_window(rel_win.into(), |view, _win, app| {
+        if let Ok(ip) = view.downcast::<ItemPaneView>() {
+            ip.update(app, |pane, cx| {
+                pane.set_related_tab(RelatedSubTab::Similar, cx);
+            });
+        }
+    });
+    draw_and_save(
+        &mut cx,
+        rel_win.into(),
+        &out_dir.join("s02-itempane-similar-in-library.png"),
+    );
+
+    // 3. Settings -> General -> Semantic & Hybrid Search card
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.settings_section = "general".into();
+            cx.notify();
+        });
+    });
+    let state_for_set = state.clone();
+    let set_win = cx
+        .open_window(size(px(960.0), px(740.0)), move |_, app| {
+            app.new(|cx| SettingsView::new(state_for_set, cx))
+        })
+        .expect("open headless settings window");
+    draw_and_save(
+        &mut cx,
+        set_win.into(),
+        &out_dir.join("s03-settings-semantic-search.png"),
+    );
+
+    println!("Semantic showcase saved to {}", out_dir.display());
+}

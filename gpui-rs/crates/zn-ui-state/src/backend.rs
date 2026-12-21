@@ -82,6 +82,8 @@ use crate::types::*;
 mod cite_jobs;
 mod filter_query;
 pub use filter_query::FILTER_QUERY_DEBOUNCE;
+pub mod semantic_search;
+pub use semantic_search::SemanticRuntimeState;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_full;
 #[cfg(not(target_arch = "wasm32"))]
@@ -341,6 +343,8 @@ pub struct AppState {
     pub groups: Vec<ItemGroup>,
     pub fulltext_hits: Vec<SearchHit>,
     pub fulltext_total: i64,
+    pub semantic: SemanticRuntimeState,
+    pub hybrid_search_hits: Vec<zn_search::semantic::store::HybridSearchHit>,
     pub selected_keys: Vec<String>,
     selection_set_cache: RefCell<SelectionSetCache>,
     pub primary_selected: Option<String>,
@@ -1356,6 +1360,18 @@ impl AppState {
             groups: Vec::new(),
             fulltext_hits: Vec::new(),
             fulltext_total: 0,
+            semantic: SemanticRuntimeState {
+                enabled: prefs.semantic_search_enabled,
+                index_pdf_chunks: prefs.semantic_index_pdf_chunks,
+                model_name: if prefs.semantic_endpoint_url.trim().is_empty() {
+                    zn_search::semantic::BEKKO_LOCAL_MODEL.name.to_owned()
+                } else {
+                    zn_search::semantic::BEKKO_REMOTE_MODEL.name.to_owned()
+                },
+                endpoint_url: prefs.semantic_endpoint_url,
+                ..SemanticRuntimeState::default()
+            },
+            hybrid_search_hits: Vec::new(),
             selected_keys: Vec::new(),
             selection_set_cache: RefCell::new(SelectionSetCache::default()),
             primary_selected: None,
@@ -1584,6 +1600,7 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         if fast_boot && !is_demo {
             state.reload_fast_first_paint_sync();
+            state.init_semantic_index();
             if let Some(first) = state.items.first().map(|i| i.key.clone()) {
                 state.selected_keys = vec![first.clone()];
                 state.primary_selected = Some(first.clone());
@@ -1598,6 +1615,7 @@ impl AppState {
         } else {
             state.sync_plugins_ui();
             state.reload_all_sync();
+            state.init_semantic_index();
             if let Some(first) = state.items.first().map(|i| i.key.clone()) {
                 state.selected_keys = vec![first.clone()];
                 state.primary_selected = Some(first.clone());
@@ -1611,6 +1629,7 @@ impl AppState {
         {
             state.sync_plugins_ui();
             state.reload_all_sync();
+            state.init_semantic_index();
             if let Some(first) = state.items.first().map(|i| i.key.clone()) {
                 state.selected_keys = vec![first.clone()];
                 state.primary_selected = Some(first.clone());
@@ -1879,6 +1898,9 @@ impl AppState {
                 watched_documents: self.doc_watch.configs(),
                 read_aloud: self.read_aloud.clone(),
                 last_seen_version: self.last_seen_version.clone(),
+                semantic_search_enabled: self.semantic.enabled,
+                semantic_index_pdf_chunks: self.semantic.index_pdf_chunks,
+                semantic_endpoint_url: self.semantic.endpoint_url.clone(),
             };
             if let Some(path) = prefs_file_path() {
                 if let Ok(json) = serde_json::to_string_pretty(&prefs) {
@@ -3742,7 +3764,7 @@ impl AppState {
         if !self.tag_filter.is_empty() {
             opts.tags = Some(self.tag_filter.clone());
         }
-        if !self.filter_query.trim().is_empty() {
+        if !self.filter_query.trim().is_empty() && self.qmode != QuickSearchMode::Semantic {
             let used_structured = filter_query::apply_structured_quick_query(
                 &*self.db,
                 &self.filter_query,
@@ -3810,6 +3832,7 @@ impl AppState {
             self.total_items = 0;
             self.fulltext_hits.clear();
             self.fulltext_total = 0;
+            self.hybrid_search_hits.clear();
             self.bump_items_revision();
             self.selected_keys.clear();
             self.primary_selected = None;
@@ -3863,6 +3886,7 @@ impl AppState {
         self.active_advanced_search_level = zn_search::searches::types::SearchResultLevel::TopLevelItems;
         self.fulltext_hits.clear();
         self.fulltext_total = 0;
+        self.hybrid_search_hits.clear();
         self.expanded_items.clear();
         self.item_children.clear();
         self.selected_keys.clear();
@@ -4365,13 +4389,35 @@ impl AppState {
 
     pub fn set_filter_query(&mut self, q: String, cx: &mut Context<Self>) {
         self.filter_query = q;
-        self.reload_items_async_or_sync(cx);
+        if self.qmode == QuickSearchMode::Semantic {
+            let text = self.filter_query.clone();
+            if text.trim().is_empty() {
+                self.hybrid_search_hits.clear();
+                self.search_pending = false;
+                self.reload_items_async_or_sync(cx);
+            } else {
+                self.run_hybrid_semantic_search(&text, cx);
+            }
+        } else {
+            self.reload_items_async_or_sync(cx);
+        }
         cx.notify();
     }
 
     pub fn set_qmode(&mut self, m: QuickSearchMode, cx: &mut Context<Self>) {
         self.qmode = m;
-        self.reload_items_async_or_sync(cx);
+        if m == QuickSearchMode::Semantic {
+            let text = self.filter_query.clone();
+            if text.trim().is_empty() {
+                self.hybrid_search_hits.clear();
+                self.reload_items_async_or_sync(cx);
+            } else {
+                self.run_hybrid_semantic_search(&text, cx);
+            }
+        } else {
+            self.hybrid_search_hits.clear();
+            self.reload_items_async_or_sync(cx);
+        }
         self.save_prefs_now();
         cx.notify();
     }
@@ -5737,6 +5783,10 @@ impl AppState {
                 if removed_ft > 0 {
                     self.fulltext_total = (self.fulltext_total - removed_ft).max(0);
                 }
+            }
+            if !self.hybrid_search_hits.is_empty() {
+                self.hybrid_search_hits
+                    .retain(|h| !top_level_keys.contains(h.key.as_str()));
             }
             if !self.groups.is_empty() && removed > 0 {
                 if (self.items.len() as i64) >= self.total_items {

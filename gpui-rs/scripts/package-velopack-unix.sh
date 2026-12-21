@@ -179,6 +179,9 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 cp "$BUNDLE_DIR/zinc-gpui" "$STAGE_DIR/zinc-gpui"
 chmod 755 "$STAGE_DIR/zinc-gpui"
+for rt_lib in "$BUNDLE_DIR"/*.so* "$BUNDLE_DIR"/*.dylib*; do
+  [ -f "$rt_lib" ] && cp -L "$rt_lib" "$STAGE_DIR/"
+done
 cp "$BUNDLE_DIR/zinc-host" "$STAGE_DIR/zinc-host"
 chmod 755 "$STAGE_DIR/zinc-host"
 cp -R "$BUNDLE_DIR/vendor" "$STAGE_DIR/vendor"
@@ -409,6 +412,9 @@ else
 
   cp "$BUNDLE_DIR/zinc-gpui" "$APPDIR/usr/bin/zinc-gpui"
   chmod 755 "$APPDIR/usr/bin/zinc-gpui"
+  for rt_lib in "$BUNDLE_DIR"/*.so*; do
+    [ -f "$rt_lib" ] && cp -L "$rt_lib" "$APPDIR/usr/bin/"
+  done
   cp "$BUNDLE_DIR/zinc-host" "$APPDIR/usr/bin/zinc-host"
   chmod 755 "$APPDIR/usr/bin/zinc-host"
   cp -R "$BUNDLE_DIR/vendor" "$APPDIR/usr/bin/vendor"
@@ -465,6 +471,7 @@ if [ -n "${APPIMAGE:-}" ] && [ -n "${APPDIR:-}" ]; then
 fi
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="${HERE}/usr/bin:${PATH}"
+export LD_LIBRARY_PATH="${HERE}/usr/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "${HERE}/usr/bin/zinc-gpui" "$@"
 EOF
   chmod 755 "$APPDIR/AppRun"

@@ -16,12 +16,14 @@ path = "src/main.rs"
 
 [features]
 test-support = []
-default = ["velopack"]
+default = ["velopack", "onnx-embeddings"]
 # Live code patching under `dx serve --hot-patch` (debug builds only; the GPUI build script
 # leaves it out of release builds): GPUI connects to the dx server and swaps in patched code.
 hot-reload = ["zn-ui-theme/hot-reload", "gpui/hot-reload"]
 # Cross-platform desktop auto-updater via Velopack (Windows, macOS, Linux).
 velopack = ["dep:velopack", "zn-ui-settings/velopack"]
+# In-process hardware-accelerated ONNX Runtime inference for Zotero-#6012 `bekko-embedding-v1-a8m`.
+onnx-embeddings = ["zn-ui-state/onnx-embeddings"]
 
 [dependencies]
 gpui.workspace = true

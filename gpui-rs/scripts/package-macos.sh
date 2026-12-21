@@ -96,6 +96,9 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BUNDLE_DIR/zinc-gpui" "$MACOS_DIR/zinc-gpui"
 chmod 755 "$MACOS_DIR/zinc-gpui"
+for rt_lib in "$BUNDLE_DIR"/*.dylib*; do
+  [ -f "$rt_lib" ] && cp -L "$rt_lib" "$MACOS_DIR/"
+done
 cp -R "$BUNDLE_DIR/vendor" "$RESOURCES_DIR/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$RESOURCES_DIR/version.txt"
 

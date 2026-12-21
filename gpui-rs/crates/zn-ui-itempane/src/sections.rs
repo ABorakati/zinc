@@ -3931,6 +3931,11 @@ pub fn render_related_section(
     let related_rec_count =
         view.discovery_cache
             .count(&parent_key, &parent_doi, RelatedSubTab::RelatedRecords);
+    let similar_count = {
+        let st = view.state.read(cx);
+        (st.semantic.indexed_items > 0)
+            .then(|| st.similar_items_in_library(&parent_key, 8).len())
+    };
 
     let add_btn = render_small_action_btn("ip-rel-add-btn", "plus", "Add Related", theme)
         .when(adding, |d| {
@@ -3981,6 +3986,15 @@ pub fn render_related_section(
                     cx,
                 ))
                 .child(render_related_sub_tab(
+                    "ip-rel-tab-similar",
+                    "sparkles",
+                    RelatedSubTab::Similar,
+                    active_tab == RelatedSubTab::Similar,
+                    similar_count,
+                    theme,
+                    cx,
+                ))
+                .child(render_related_sub_tab(
                     "ip-rel-tab-cited-by",
                     "quote",
                     RelatedSubTab::CitedBy,
@@ -3999,6 +4013,15 @@ pub fn render_related_section(
                     cx,
                 ));
             wrap = wrap.child(sub_tabs);
+
+            if active_tab == RelatedSubTab::Similar {
+                return wrap.child(related_discovery::render_similar_in_library(
+                    view,
+                    &parent_key,
+                    theme,
+                    cx,
+                ));
+            }
 
             if active_tab != RelatedSubTab::Linked {
                 return wrap.child(related_discovery::render_discovery_list(

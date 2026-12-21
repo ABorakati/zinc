@@ -86,13 +86,14 @@ pub(crate) fn is_narrow_toolbar_mode(mode: ToolbarMode) -> bool {
     matches!(mode, ToolbarMode::Narrow | ToolbarMode::UltraNarrow)
 }
 
-pub(crate) fn search_placeholder(is_ft: bool, narrow: bool) -> &'static str {
-    if narrow {
-        if is_ft { "Full text…" } else { "Search…" }
-    } else if is_ft {
-        "Search full text…"
-    } else {
-        "Search titles, authors, year…"
+pub(crate) fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool) -> &'static str {
+    match (mode, narrow) {
+        (QuickSearchMode::Fulltext, true) => "Full text…",
+        (QuickSearchMode::Fulltext, false) => "Search full text…",
+        (QuickSearchMode::Semantic, true) => "Semantic…",
+        (QuickSearchMode::Semantic, false) => "Search by meaning or keywords…",
+        (_, true) => "Search…",
+        (_, false) => "Search titles, authors, year…",
     }
 }
 
@@ -102,6 +103,7 @@ fn compact_qmode_label(mode: QuickSearchMode) -> &'static str {
         QuickSearchMode::Fields => "Fields",
         QuickSearchMode::Everything => "All",
         QuickSearchMode::Fulltext => "Full text",
+        QuickSearchMode::Semantic => "Semantic",
     }
 }
 
@@ -173,23 +175,38 @@ pub fn render_toolbar(
 
     match mode {
         ToolbarMode::Full => {
-            qmode_btn = qmode_btn.child(
-                div()
-                    .text_size(px(12. * theme.scale))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
-                    .child(qmode.label()),
-            );
-        }
-        ToolbarMode::Compact => {
             qmode_btn = qmode_btn
-                .tooltip(tag_tooltip(format!("Search in: {}", qmode.label())))
+                .when(qmode == QuickSearchMode::Semantic, |d| {
+                    d.child(icon("sparkles", 12., theme.primary))
+                })
                 .child(
                     div()
                         .text_size(px(12. * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
+                        .text_color(if qmode == QuickSearchMode::Semantic {
+                            theme.primary_deep
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child(qmode.label()),
+                );
+        }
+        ToolbarMode::Compact => {
+            qmode_btn = qmode_btn
+                .tooltip(tag_tooltip(format!("Search in: {}", qmode.label())))
+                .when(qmode == QuickSearchMode::Semantic, |d| {
+                    d.child(icon("sparkles", 12., theme.primary))
+                })
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if qmode == QuickSearchMode::Semantic {
+                            theme.primary_deep
+                        } else {
+                            theme.muted_foreground
+                        })
                         .whitespace_nowrap()
                         .child(compact_qmode_label(qmode)),
                 );
@@ -541,8 +558,8 @@ pub fn render_toolbar(
                     let next_narrow = is_narrow_toolbar_mode(next_mode);
                     measured_width.set(width);
                     if prev_narrow != next_narrow {
-                        let is_ft = state_for_width.read(cx).qmode == QuickSearchMode::Fulltext;
-                        let ph = search_placeholder(is_ft, next_narrow);
+                        let qmode = state_for_width.read(cx).qmode;
+                        let ph = search_placeholder_for_mode(qmode, next_narrow);
                         search_for_width.update(cx, |inp, cx| inp.set_placeholder(ph, cx));
                     }
                     entity_for_width.update(cx, |_, cx| cx.notify());
@@ -2199,8 +2216,9 @@ pub fn render_search_filter_bar(
             _ => None,
         };
         let quota = st.storage_quota_exceeded.clone();
-        let structured =
-            st.qmode != QuickSearchMode::Fulltext && has_structured_quick_query(&q);
+        let structured = st.qmode != QuickSearchMode::Fulltext
+            && st.qmode != QuickSearchMode::Semantic
+            && has_structured_quick_query(&q);
         if q.is_empty()
             && adv.is_none()
             && !adv_tree
@@ -2274,11 +2292,13 @@ pub fn render_search_filter_bar(
     // 1. Quick search scope + query chip
     if has_quick {
         has_prev_group = true;
-        let summary = format!("{}: \"{}\"", qmode.label(), quick_query);
+        let qmode_chip_label = match qmode {
+            QuickSearchMode::Semantic => "Semantic & Hybrid",
+            other => other.label(),
+        };
+        let summary = format!("{qmode_chip_label}: \"{quick_query}\"");
         let tip = format!(
-            "Searching in {} for \"{}\" — click to change scope",
-            qmode.label(),
-            quick_query
+            "Searching in {qmode_chip_label} for \"{quick_query}\" — click to change scope"
         );
         let state_scope = this.state.clone();
         let state_rm = this.state.clone();
@@ -2291,7 +2311,19 @@ pub fn render_search_filter_bar(
                 .h(px(chip_h))
                 .items_center()
                 .gap(px(5.))
-                .child(icon("search", 13., theme.muted_foreground))
+                .child(icon(
+                    if qmode == QuickSearchMode::Semantic {
+                        "sparkles"
+                    } else {
+                        "search"
+                    },
+                    13.,
+                    if qmode == QuickSearchMode::Semantic {
+                        theme.primary
+                    } else {
+                        theme.muted_foreground
+                    },
+                ))
                 .child(
                     div()
                         .text_size(px(label_font))

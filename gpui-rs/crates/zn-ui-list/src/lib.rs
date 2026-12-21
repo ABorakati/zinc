@@ -20,9 +20,10 @@ use std::mem::discriminant;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollStrategy, Styled, Subscription,
+    App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollStrategy, StatefulInteractiveElement, Styled, StyledText, Subscription,
     UniformListScrollHandle, Window, div, px,
 };
 use zn_ui_state::{
@@ -31,8 +32,8 @@ use zn_ui_state::{
     ToastKind, ViewMode,
 };
 use zn_ui_theme::{
-    ElasticScroll, ScrollInertia, TextInputEvent, ThemeTokens, ZnTextInput, clamp_scroll_step,
-    glass_panel, hot_call,
+    ElasticScroll, ScrollInertia, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, auto_bidi,
+    clamp_scroll_step, format_number, glass_panel, hot_call, icon, is_rtl, mix_hsla, with_alpha,
 };
 
 use crate::cards::{CardListRow, render_cards_view};
@@ -174,6 +175,12 @@ struct ListObserveSnapshot {
     fulltext_hits_len: usize,
     fulltext_hits_ptr: usize,
     fulltext_total: i64,
+    semantic_results_mode: bool,
+    hybrid_hits_len: usize,
+    hybrid_hits_ptr: usize,
+    semantic_enabled: bool,
+    semantic_indexing: bool,
+    semantic_indexed_items: usize,
     theme_sig: u64,
     db_path: String,
 }
@@ -368,6 +375,12 @@ impl ListObserveSnapshot {
             fulltext_hits_len: st.fulltext_hits.len(),
             fulltext_hits_ptr: st.fulltext_hits.as_ptr() as usize,
             fulltext_total: st.fulltext_total,
+            semantic_results_mode: st.is_semantic_results_mode(),
+            hybrid_hits_len: st.hybrid_search_hits.len(),
+            hybrid_hits_ptr: st.hybrid_search_hits.as_ptr() as usize,
+            semantic_enabled: st.semantic.enabled,
+            semantic_indexing: st.semantic.indexing,
+            semantic_indexed_items: st.semantic.indexed_items,
             theme_sig,
             db_path: st.db_path.clone(),
         }
@@ -447,18 +460,11 @@ impl ItemsPaneView {
         });
         let table_scroll_handle = UniformListScrollHandle::new();
 
-        let (initial_query, initial_is_ft) = {
+        let (initial_query, initial_qmode) = {
             let st = state.read(cx);
-            (
-                st.filter_query.clone(),
-                st.qmode == QuickSearchMode::Fulltext,
-            )
+            (st.filter_query.clone(), st.qmode)
         };
-        let initial_placeholder = if initial_is_ft {
-            "Search full text…"
-        } else {
-            "Search titles, authors, year…"
-        };
+        let initial_placeholder = crate::toolbar::search_placeholder_for_mode(initial_qmode, false);
 
         let search_input = cx.new(|cx| {
             ZnTextInput::new(initial_placeholder, cx)
@@ -494,22 +500,22 @@ impl ItemsPaneView {
         );
 
         let input_for_state = search_input.clone();
-        let mut last_is_ft = initial_is_ft;
+        let mut last_qmode = initial_qmode;
         let mut last_snapshot =
             ListObserveSnapshot::from_state(state.read(cx), cx.try_global::<ThemeTokens>());
 
         let sub_state = cx.observe(&state, move |this, st_entity, cx| {
             hot_call(|| {
-                let (query, is_ft, has_prewarms) = {
+                let (query, qmode, has_prewarms) = {
                     let st = st_entity.read(cx);
                     (
                         st.filter_query.clone(),
-                        st.qmode == QuickSearchMode::Fulltext,
+                        st.qmode,
                         st.has_pending_thumb_prewarms(),
                     )
                 };
-                let placeholder_changed = is_ft != last_is_ft;
-                last_is_ft = is_ft;
+                let placeholder_changed = qmode != last_qmode;
+                last_qmode = qmode;
 
                 // Render the card thumbnails of just-added PDFs now, even for cards scrolled
                 // off-screen, so they show at once when the user reaches them.
@@ -534,14 +540,15 @@ impl ItemsPaneView {
 
                 let text_differs = input_for_state.read(cx).text() != query;
                 if placeholder_changed || text_differs {
+                    let tb_w = this.toolbar_width.get();
+                    let scale = cx.try_global::<ThemeTokens>().map_or(1.0, |t| t.scale);
+                    let narrow = crate::toolbar::is_narrow_toolbar_mode(
+                        toolbar_mode_for_width(tb_w, scale),
+                    );
                     input_for_state.update(cx, |inp, cx| {
                         if placeholder_changed {
                             inp.set_placeholder(
-                                if is_ft {
-                                    "Search full text…"
-                                } else {
-                                    "Search titles, authors, year…"
-                                },
+                                crate::toolbar::search_placeholder_for_mode(qmode, narrow),
                                 cx,
                             );
                         }
@@ -1298,11 +1305,11 @@ impl ItemsPaneView {
         cx: &mut Context<Self>,
     ) {
         let viewport_w = f32::from(window.viewport_size().width);
-        let (next_layout, is_ft) = {
+        let (next_layout, qmode) = {
             let st = self.state.read(cx);
             (
                 crate::cards::PaneLayoutSnapshot::from_state(st, viewport_w),
-                st.qmode == QuickSearchMode::Fulltext,
+                st.qmode,
             )
         };
         let Some(prev_layout) = self.last_pane_layout.replace(next_layout) else {
@@ -1342,7 +1349,7 @@ impl ItemsPaneView {
             theme_scale,
         ));
         if prev_narrow != next_narrow {
-            let ph = crate::toolbar::search_placeholder(is_ft, next_narrow);
+            let ph = crate::toolbar::search_placeholder_for_mode(qmode, next_narrow);
             self.search_input
                 .update(cx, |inp, cx| inp.set_placeholder(ph, cx));
         }
@@ -1357,24 +1364,26 @@ impl ItemsPaneView {
         let render_started = std::time::Instant::now();
         let theme = cx.global::<ThemeTokens>().clone();
         self.sync_pane_width_for_layout(window, theme.scale, cx);
-        let (in_fulltext, view_mode, cur_rows_key) = {
+        let (in_fulltext, in_semantic, view_mode, cur_rows_key) = {
             let st = self.state.read(cx);
             (
                 st.qmode == QuickSearchMode::Fulltext && !st.filter_query.trim().is_empty(),
+                st.is_semantic_results_mode(),
                 st.view_mode,
                 RowCacheKey::from_state(st),
             )
         };
+        let in_special_results = in_fulltext || in_semantic;
 
-        let elastic_on = !in_fulltext && self.state.read(cx).elastic_scrolling;
+        let elastic_on = !in_special_results && self.state.read(cx).elastic_scrolling;
         // Advance synthesized kinetic scroll inertia before scroll-activity detection and elastic
         // overscroll so coasting frames gate thumbnail uploads and hand off boundary hits cleanly.
-        self.apply_scroll_inertia(in_fulltext, view_mode, elastic_on, window, cx);
+        self.apply_scroll_inertia(in_special_results, view_mode, elastic_on, window, cx);
 
         // Detect scroll offset changes before promoting uploads or rendering cards so active
         // scroll frames stay free of UI-side GPU upload bursts.
-        self.detect_scroll_activity(in_fulltext, view_mode, cur_rows_key, cx);
-        if !in_fulltext && view_mode == ViewMode::Cards {
+        self.detect_scroll_activity(in_special_results, view_mode, cur_rows_key, cx);
+        if !in_special_results && view_mode == ViewMode::Cards {
             crate::cards::sync_visible_thumb_keys(self, cx);
         }
         // Promote newly completed thumbnails/favicons using the velocity-aware scroll gate (0 on
@@ -1387,12 +1396,12 @@ impl ItemsPaneView {
         let toolbar = render_toolbar(self, &theme, window, cx);
         let search_filter_bar = render_search_filter_bar(self, &theme, cx);
         let tag_filter_bar = render_tag_filter_bar(self, &theme, cx);
-        let sort_bar = if in_fulltext {
+        let sort_bar = if in_special_results {
             None
         } else {
             Some(render_sort_bar(self, &theme, window, cx))
         };
-        let duplicates_banner = if in_fulltext {
+        let duplicates_banner = if in_special_results {
             None
         } else {
             render_duplicates_banner(&self.state, &theme, cx)
@@ -1400,7 +1409,9 @@ impl ItemsPaneView {
 
         let stretch = self.elastic.frame(elastic_on, window, cx);
 
-        let body = if in_fulltext {
+        let body = if in_semantic {
+            render_semantic_hits_view(&self.state, &theme, cx)
+        } else if in_fulltext {
             render_fulltext_view(&self.state, &theme, cx)
         } else {
             match view_mode {
@@ -1411,7 +1422,7 @@ impl ItemsPaneView {
         if self.card_thumbs.has_pending_dropped_images() {
             window.request_animation_frame();
         }
-        self.apply_pending_reveal_scroll(in_fulltext, view_mode, window, cx);
+        self.apply_pending_reveal_scroll(in_special_results, view_mode, window, cx);
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1538,6 +1549,501 @@ impl Render for ItemsPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
     }
+}
+
+fn open_semantic_hit_pdf(
+    st: &mut AppState,
+    item_key: &str,
+    matched_att_key: Option<&str>,
+    hit_title: &str,
+    page_idx: usize,
+    query: &str,
+    cx: &mut Context<AppState>,
+) {
+    let q_opt = (!query.trim().is_empty()).then(|| query.trim().to_owned());
+    st.pending_reader_jump = Some((item_key.to_owned(), page_idx, q_opt));
+
+    if let Some(att_key) = matched_att_key.filter(|k| !k.is_empty()) {
+        st.open_attachment_tab(att_key, hit_title, item_key, cx);
+        return;
+    }
+
+    if let Some(att_key) = st
+        .items
+        .iter()
+        .find(|i| i.key == item_key)
+        .and_then(|i| i.primary_attachment.as_ref().map(|p| p.key.clone()))
+    {
+        st.open_attachment_tab(&att_key, hit_title, item_key, cx);
+        return;
+    }
+
+    if let Some(att_key) = st.selected_detail.as_ref().and_then(|d| {
+        d.children
+            .iter()
+            .find(|c| c.item_type == "attachment")
+            .map(|c| c.key.clone())
+    }) {
+        st.open_attachment_tab(&att_key, hit_title, item_key, cx);
+        return;
+    }
+
+    st.run_menu_action(MenuAction::OpenItemPrimary(item_key.to_owned()), cx);
+}
+
+fn semantic_match_badge(has_lexical: bool, has_semantic: bool) -> (&'static str, &'static str, bool) {
+    match (has_lexical, has_semantic) {
+        (true, true) => ("sparkles", "Keyword + Semantic", true),
+        (false, true) => ("sparkles", "Semantic", true),
+        _ => ("search", "Keyword", false),
+    }
+}
+
+/// Quiet Paper Semantic & Hybrid search results view (`QuickSearchMode::Semantic`).
+pub fn render_semantic_hits_view(
+    state: &Entity<AppState>,
+    theme: &ThemeTokens,
+    cx: &Context<ItemsPaneView>,
+) -> gpui::AnyElement {
+    let st = state.read(cx);
+    let hits = &st.hybrid_search_hits;
+    let query = st.filter_query.trim().to_owned();
+    let has_query = !query.is_empty();
+    let indexing = st.semantic.indexing;
+    let indexed_items = st.semantic.indexed_items;
+    let total_items = st.semantic.total_items;
+
+    let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
+    let hover_bg = theme.glass.row_hover;
+    let selected_bg = theme.glass.row_selected;
+    let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
+    let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
+    let open_pdf_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
+    let open_pdf_hover = mix_hsla(theme.orange, 0.18, theme.card);
+    let bar_track_bg = with_alpha(theme.foreground, 0.12);
+
+    let mut scroll = div()
+        .id("semantic-results-list")
+        .debug_selector(|| "semantic-results-list".into())
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .pb(px(8.));
+
+    if hits.is_empty() {
+        let (empty_icon, empty_msg) = if indexing {
+            (
+                "rotate-cw",
+                format!(
+                    "Building semantic search index… ({} / {})",
+                    format_number(indexed_items as i64),
+                    format_number(total_items as i64)
+                ),
+            )
+        } else if !has_query {
+            (
+                "sparkles",
+                "Type a concept or keywords for semantic & hybrid search".to_owned(),
+            )
+        } else if !st.semantic.enabled {
+            (
+                "alert-circle",
+                "Semantic search is turned off — enable it in Settings".to_owned(),
+            )
+        } else {
+            ("search", "No semantic or keyword matches".to_owned())
+        };
+        scroll = scroll.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .gap(px(8.))
+                .p(px(28.))
+                .child(icon(empty_icon, 18., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(13. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(empty_msg),
+                ),
+        );
+    } else {
+        for (idx, hit) in hits.iter().enumerate() {
+            let selected = st.is_selected(&hit.key);
+            let title_str = if hit.title.trim().is_empty() {
+                "(untitled)".to_owned()
+            } else {
+                hit.title.clone()
+            };
+
+            let rel = if hit.relevance.is_finite() {
+                hit.relevance.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let rel_pct = (rel * 100.0).round() as u32;
+            let (badge_icon, badge_label, badge_accent) =
+                semantic_match_badge(hit.lexical_rank.is_some(), hit.semantic_score.is_some());
+
+            let page_hint = hit.matched_page.map(|p| format!("p. {p}"));
+            let page_idx = hit
+                .matched_page
+                .map(|p| p.saturating_sub(1) as usize)
+                .unwrap_or(0);
+
+            let has_snippet = !hit.snippet.trim().is_empty();
+            let snippet_block = if has_snippet {
+                let (raw_plain, raw_mark_ranges) = crate::fulltext::parse_snippet(&hit.snippet);
+                let (truncated_plain, mark_ranges) =
+                    crate::fulltext::truncate_snippet_preserving_ranges(
+                        &raw_plain,
+                        raw_mark_ranges,
+                        420,
+                    );
+                let query_ranges =
+                    crate::fulltext::find_query_highlight_ranges(&truncated_plain, &query);
+                let mut combined_ranges = mark_ranges;
+                combined_ranges.extend(query_ranges);
+                let merged_ranges = crate::fulltext::merge_ranges(combined_ranges);
+                let (plain, shifted_ranges, snippet_rtl) =
+                    crate::fulltext::isolate_styled_snippet(truncated_plain, merged_ranges);
+                let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = shifted_ranges
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r,
+                            HighlightStyle {
+                                background_color: Some(match_bg),
+                                font_weight: Some(FontWeight::SEMIBOLD),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect();
+                Some((plain, highlights, snippet_rtl))
+            } else {
+                None
+            };
+
+            let mut meta = hit.creators_summary.clone();
+            if let Some(y) = hit.year {
+                if !meta.is_empty() {
+                    meta.push(' ');
+                }
+                meta.push_str(&format!("({y})"));
+            }
+
+            let state_click = state.clone();
+            let key_click = hit.key.clone();
+            let att_key_click = hit.matched_attachment_key.clone();
+            let hit_title_click = title_str.clone();
+            let query_click = query.clone();
+
+            let state_pdf = state.clone();
+            let key_pdf = hit.key.clone();
+            let att_key_pdf = hit.matched_attachment_key.clone();
+            let hit_title_pdf = title_str.clone();
+            let query_pdf = query.clone();
+
+            let title_rtl = is_rtl(&title_str);
+            let title_display = auto_bidi(&title_str);
+
+            // Header row: title + relevance bar + % + Open PDF
+            let relevance_meter = div()
+                .flex()
+                .flex_none()
+                .h(px(22.))
+                .items_center()
+                .gap(px(6.))
+                .rounded_full()
+                .bg(with_alpha(theme.muted, 0.7))
+                .px(px(8.))
+                .child(
+                    div()
+                        .w(px(54.))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(bar_track_bg)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(54. * rel))
+                                .rounded_full()
+                                .bg(theme.primary),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{rel_pct}%")),
+                );
+
+            let open_pdf_btn = div()
+                .id(("sem-open-pdf", idx))
+                .flex()
+                .flex_none()
+                .h(px(24.))
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(open_pdf_border)
+                .bg(open_pdf_bg)
+                .px(px(9.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(open_pdf_hover))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    state_pdf.update(cx, |st, cx| {
+                        st.select_item(key_pdf.clone(), idx, false, false, cx);
+                        open_semantic_hit_pdf(
+                            st,
+                            &key_pdf,
+                            att_key_pdf.as_deref(),
+                            &hit_title_pdf,
+                            page_idx,
+                            &query_pdf,
+                            cx,
+                        );
+                    });
+                })
+                .child(icon("file-text", 13., open_pdf_fg))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(open_pdf_fg)
+                        .whitespace_nowrap()
+                        .child("Open PDF"),
+                );
+
+            let header_row = div()
+                .flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(theme.font_title.clone())
+                        .text_size(px(15.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .truncate()
+                        .when(title_rtl, |d| d.text_right())
+                        .child(title_display),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(relevance_meter)
+                        .child(open_pdf_btn),
+                );
+
+            // Meta + match-source badge + exact page pill
+            let mut meta_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .mt(px(2.));
+
+            if !meta.is_empty() {
+                let meta_rtl = is_rtl(&meta);
+                let meta_display = auto_bidi(&meta);
+                meta_row = meta_row.child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .when(meta_rtl, |d| d.text_right())
+                        .child(meta_display),
+                );
+            }
+
+            meta_row = meta_row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(18.))
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if badge_accent {
+                        with_alpha(theme.primary, 0.24)
+                    } else {
+                        theme.border
+                    })
+                    .bg(if badge_accent {
+                        theme.primary_soft
+                    } else {
+                        theme.muted
+                    })
+                    .px(px(7.))
+                    .child(icon(
+                        badge_icon,
+                        11.,
+                        if badge_accent {
+                            theme.primary_deep
+                        } else {
+                            theme.muted_foreground
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if badge_accent {
+                                theme.primary_deep
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(badge_label),
+                    ),
+            );
+
+            if let Some(page_lbl) = page_hint {
+                meta_row = meta_row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h(px(18.))
+                        .items_center()
+                        .rounded_full()
+                        .bg(with_alpha(theme.primary, 0.10))
+                        .px(px(7.))
+                        .child(
+                            div()
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_deep)
+                                .whitespace_nowrap()
+                                .child(page_lbl),
+                        ),
+                );
+            }
+
+            let mut card = div()
+                .id(("sem-hit", idx))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .gap(px(4.))
+                .rounded(px(theme.radius_lg))
+                .px(px(14.))
+                .py(px(10.))
+                .cursor_pointer()
+                .bg(if selected {
+                    selected_bg
+                } else {
+                    theme.card_surface_bg()
+                })
+                .border_1()
+                .border_color(theme.card_surface_border(selected))
+                .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    let mods = ev.modifiers();
+                    let ctrl = mods.control || mods.platform;
+                    state_click.update(cx, |st, cx| {
+                        st.select_item(key_click.clone(), idx, false, ctrl, cx);
+                        if ev.click_count() >= 2 && !ctrl {
+                            open_semantic_hit_pdf(
+                                st,
+                                &key_click,
+                                att_key_click.as_deref(),
+                                &hit_title_click,
+                                page_idx,
+                                &query_click,
+                                cx,
+                            );
+                        }
+                    });
+                })
+                .child(header_row)
+                .child(meta_row);
+
+            if let Some((plain, highlights, snippet_rtl)) = snippet_block {
+                card = card.child(
+                    div()
+                        .mt(px(3.))
+                        .rounded(px(theme.radius_md))
+                        .bg(with_alpha(theme.muted, 0.35))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .text_size(px(12.5 * theme.scale))
+                        .line_height(px(18.5 * theme.scale))
+                        .text_color(theme.foreground)
+                        .when(snippet_rtl, |d| d.text_right())
+                        .child(StyledText::new(plain).with_highlights(highlights)),
+                );
+            }
+
+            scroll = scroll.child(div().w_full().px(px(10.)).py(px(2.)).child(card));
+        }
+    }
+
+    let hit_count = hits.len() as i64;
+    let footer = div()
+        .flex()
+        .flex_none()
+        .h(px(30.))
+        .w_full()
+        .items_center()
+        .justify_between()
+        .border_t_1()
+        .border_color(theme.border)
+        .bg(with_alpha(theme.muted, 0.50))
+        .px(px(14.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(icon("sparkles", 11.5, theme.primary))
+                .child(
+                    div()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "{} {}",
+                            format_number(hit_count),
+                            if hit_count == 1 { "result" } else { "results" }
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child("Double-click or click Open PDF to read"),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(scroll)
+        .child(footer)
+        .into_any_element()
 }
 
 fn visible_item_indices(st: &AppState) -> Vec<usize> {

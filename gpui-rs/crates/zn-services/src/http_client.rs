@@ -64,6 +64,84 @@ impl UreqHttpBackend {
     pub fn agent(&self) -> &Agent {
         &self.agent
     }
+
+    /// Streams an HTTP GET response directly to `dest` via a sibling `.part` file and atomic
+    /// rename, enforcing `max_bytes` without buffering large payloads (such as ONNX models) in RAM.
+    pub fn download_to_path(
+        &self,
+        url: &str,
+        dest: &std::path::Path,
+        max_bytes: u64,
+        min_bytes: u64,
+        timeout: Duration,
+    ) -> CoreResult<u64> {
+        use std::io::Read;
+
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::Io(format!("failed to create {}: {e}", parent.display())))?;
+        }
+        let http_req = HttpCrateRequest::builder()
+            .method(Method::GET)
+            .uri(url)
+            .header("User-Agent", self.user_agent.as_str())
+            .body(())
+            .map_err(|e| CoreError::Io(format!("failed to build download request: {e}")))?;
+        let http_req = self
+            .agent
+            .configure_request(http_req)
+            .timeout_global(Some(timeout))
+            .build();
+        let resp = self
+            .agent
+            .run(http_req)
+            .map_err(|e| CoreError::Io(format!("HTTP download failed for {url}: {e}")))?;
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            return Err(CoreError::Io(format!(
+                "HTTP {status} while downloading {url}"
+            )));
+        }
+
+        let tmp = dest.with_extension("part");
+        let write_result = (|| -> CoreResult<u64> {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| {
+                CoreError::Io(format!("failed to create {}: {e}", tmp.display()))
+            })?;
+            let mut reader = resp
+                .into_body()
+                .into_reader()
+                .take(max_bytes.saturating_add(1));
+            let written = std::io::copy(&mut reader, &mut file)
+                .map_err(|e| CoreError::Io(format!("stream download failed for {url}: {e}")))?;
+            if written > max_bytes {
+                return Err(CoreError::Io(format!(
+                    "download from {url} exceeded limit of {max_bytes} bytes"
+                )));
+            }
+            if written < min_bytes {
+                return Err(CoreError::Io(format!(
+                    "download from {url} was unexpectedly small ({written} bytes)"
+                )));
+            }
+            file.sync_all().ok();
+            Ok(written)
+        })();
+
+        match write_result {
+            Ok(written) => {
+                std::fs::rename(&tmp, dest).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    CoreError::Io(format!("failed to finalize {}: {e}", dest.display()))
+                })?;
+                Ok(written)
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(err)
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

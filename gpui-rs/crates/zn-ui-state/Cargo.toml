@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# In-process hardware-accelerated ONNX Runtime (`zn-onnx` / `ort`) inference for `bekko-embedding-v1-a8m`.
+onnx-embeddings = ["dep:zn-onnx"]
+
 [dependencies]
 gpui.workspace = true
 serde.workspace = true
@@ -38,6 +43,7 @@ keyring = { version = "3.6.3", default-features = false, features = ["apple-nati
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 zn-io.workspace = true
 zn-zport.workspace = true
+zn-onnx = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

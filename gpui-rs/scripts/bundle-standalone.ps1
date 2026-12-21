@@ -60,8 +60,15 @@ if (Test-Path -LiteralPath $BundleDir) {
 }
 New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
 
-# 3. Copy standalone executable
+# 3. Copy standalone executable and any sibling ONNX/DirectML runtime DLLs
 Copy-Item -LiteralPath $BinarySrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
+$RuntimeDllPatterns = @("DirectML.dll", "onnxruntime*.dll", "webgpu_dawn.dll")
+foreach ($pattern in $RuntimeDllPatterns) {
+    foreach ($dll in @(Get-ChildItem -LiteralPath (Join-Path $TargetDir $ProfileDir) -Filter $pattern -File -ErrorAction SilentlyContinue)) {
+        Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $BundleDir $dll.Name) -Force
+        Write-Host "[bundle-standalone] Staged runtime DLL $($dll.Name)"
+    }
+}
 
 # 4. Copy Lucide SVG icons once at package time (no node_modules in dist)
 $IconsDst = Join-Path $VendorDir "icons"

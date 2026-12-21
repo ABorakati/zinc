@@ -88,6 +88,7 @@ zn-sync = { path = "../core/native/crates/zn-sync" }
 zn-connector = { path = "../core/native/crates/zn-connector" }
 zn-mcp = { path = "../core/native/crates/zn-mcp" }
 zn-plugin-sup = { path = "../core/native/crates/zn-plugin-sup" }
+zn-onnx = { path = "../core/native/crates/zn-onnx" }
 zn-core = { path = "../core/native/crates/zn-core" }
 citeproc = { git = "https://github.com/ABorakati/citeproc-rs", branch = "main" }
 # The official CSL locales citeproc-rs embeds; citeproc-js gets the same files from it.

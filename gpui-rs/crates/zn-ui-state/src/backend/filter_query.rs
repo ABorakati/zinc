@@ -146,7 +146,9 @@ pub(super) fn apply_structured_quick_query(
     opts: &mut ListOptions,
 ) -> bool {
     let trimmed = raw_query.trim();
-    if trimmed.is_empty() || qmode == QuickSearchMode::Fulltext {
+    if trimmed.is_empty()
+        || matches!(qmode, QuickSearchMode::Fulltext | QuickSearchMode::Semantic)
+    {
         return false;
     }
     let parsed = zn_search::search::quick::parse_structured_quick_query(trimmed);
@@ -159,7 +161,7 @@ pub(super) fn apply_structured_quick_query(
         }
         QuickSearchMode::Fields => zn_search::searches::types::QuickSearchMode::Fields,
         QuickSearchMode::Everything => zn_search::searches::types::QuickSearchMode::Everything,
-        QuickSearchMode::Fulltext => return false,
+        QuickSearchMode::Fulltext | QuickSearchMode::Semantic => return false,
     };
     #[cfg(not(target_arch = "wasm32"))]
     let now_ms = zn_search::searches::eval::system_now_ms();
@@ -593,6 +595,11 @@ impl AppState {
             return None;
         }
         self.filter_query_runs += 1;
+        if self.qmode == QuickSearchMode::Semantic {
+            let text = self.filter_query.clone();
+            self.run_hybrid_semantic_search(&text, cx);
+            return None;
+        }
         if !self.background_reads_ok() {
             self.reload_items_sync();
             cx.notify();
@@ -616,6 +623,11 @@ impl AppState {
             return None;
         }
         self.filter_query_runs += 1;
+        if self.qmode == QuickSearchMode::Semantic {
+            let text = self.filter_query.clone();
+            self.run_hybrid_semantic_search(&text, cx);
+            return None;
+        }
         self.reload_items_sync();
         self.spawn_wasm_hydration_if_needed(cx);
         cx.notify();
@@ -700,14 +712,26 @@ impl AppState {
         self.qmode == QuickSearchMode::Fulltext && !self.filter_query.trim().is_empty()
     }
 
+    /// Is the list showing semantic & hybrid search hits instead of items?
+    pub fn is_semantic_results_mode(&self) -> bool {
+        self.qmode == QuickSearchMode::Semantic && !self.filter_query.trim().is_empty()
+    }
+
     /// What Delete and Shift+Delete may act on: the selected items that the list shows right
     /// now. A selection the search, tag filter or view has hidden never reaches the Trash.
     pub fn delete_target_keys(&self) -> Vec<String> {
-        let listed = listed_keys(
-            &self.items,
-            &self.fulltext_hits,
-            self.fulltext_results_shown(),
-        );
+        let listed = if self.is_semantic_results_mode() {
+            self.hybrid_search_hits
+                .iter()
+                .map(|hit| hit.key.as_str())
+                .collect()
+        } else {
+            listed_keys(
+                &self.items,
+                &self.fulltext_hits,
+                self.fulltext_results_shown(),
+            )
+        };
         delete_targets(
             &self.selected_keys,
             self.primary_selected.as_deref(),

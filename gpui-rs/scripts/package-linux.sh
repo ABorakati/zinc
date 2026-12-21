@@ -126,6 +126,9 @@ mkdir -p \
 
 cp "$BUNDLE_DIR/zinc-gpui" "$APPDIR/usr/bin/zinc-gpui"
 chmod 755 "$APPDIR/usr/bin/zinc-gpui"
+for rt_lib in "$BUNDLE_DIR"/*.so*; do
+  [ -f "$rt_lib" ] && cp -L "$rt_lib" "$APPDIR/usr/bin/"
+done
 cp -R "$BUNDLE_DIR/vendor" "$APPDIR/usr/share/zinc/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$APPDIR/usr/share/zinc/version.txt"
 
@@ -133,6 +136,7 @@ cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export ZN_VENDOR_DIR="$HERE/usr/share/zinc/vendor"
+export LD_LIBRARY_PATH="$HERE/usr/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$HERE/usr/bin/zinc-gpui" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"
@@ -190,6 +194,9 @@ rm -rf "$TAR_STAGE"
 mkdir -p "$TAR_STAGE"
 cp "$BUNDLE_DIR/zinc-gpui" "$TAR_STAGE/zinc-gpui"
 chmod 755 "$TAR_STAGE/zinc-gpui"
+for rt_lib in "$BUNDLE_DIR"/*.so*; do
+  [ -f "$rt_lib" ] && cp -L "$rt_lib" "$TAR_STAGE/"
+done
 cp -R "$BUNDLE_DIR/vendor" "$TAR_STAGE/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$TAR_STAGE/version.txt"
 cp "$APPDIR/org.zinc.app.desktop" "$TAR_STAGE/org.zinc.app.desktop"

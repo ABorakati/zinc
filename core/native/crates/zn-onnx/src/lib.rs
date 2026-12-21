@@ -8,6 +8,7 @@
 //! - Other targets / fallback: multi-threaded CPU (`GraphOptimizationLevel::Level3`)
 
 pub mod crop;
+pub mod embed;
 pub mod repair_mlp;
 pub mod table_formula;
 pub mod vision;

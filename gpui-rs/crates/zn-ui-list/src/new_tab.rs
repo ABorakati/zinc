@@ -123,20 +123,18 @@ fn compact_qmode_label(mode: QuickSearchMode) -> &'static str {
         QuickSearchMode::Fields => "Fields",
         QuickSearchMode::Everything => "All",
         QuickSearchMode::Fulltext => "Full text",
+        QuickSearchMode::Semantic => "Semantic",
     }
 }
 
-fn search_placeholder(is_fulltext: bool, narrow: bool) -> &'static str {
-    if narrow {
-        if is_fulltext {
-            "Full text…"
-        } else {
-            "Search…"
-        }
-    } else if is_fulltext {
-        "Search full text…"
-    } else {
-        "Search library or type a title for a new note…"
+fn search_placeholder_for_mode(mode: QuickSearchMode, narrow: bool) -> &'static str {
+    match (mode, narrow) {
+        (QuickSearchMode::Fulltext, true) => "Full text…",
+        (QuickSearchMode::Fulltext, false) => "Search full text…",
+        (QuickSearchMode::Semantic, true) => "Semantic…",
+        (QuickSearchMode::Semantic, false) => "Search by meaning or keywords…",
+        (_, true) => "Search…",
+        (_, false) => "Search library or type a title for a new note…",
     }
 }
 
@@ -155,6 +153,9 @@ enum NewTabRow {
     FulltextHit {
         hit_index: usize,
     },
+    SemanticHit {
+        hit_index: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,12 +168,16 @@ struct NewTabCacheKey {
     in_fulltext: bool,
     fulltext_len: usize,
     fulltext_ptr: usize,
+    in_semantic: bool,
+    semantic_len: usize,
+    semantic_ptr: usize,
     filter_query: String,
 }
 
 impl NewTabCacheKey {
     fn from_state(st: &AppState, scope: ScopeFilter) -> Self {
         let in_fulltext = is_fulltext_active(st);
+        let in_semantic = is_semantic_active(st);
         Self {
             rows_revision: st.list_rows_revision(),
             items_len: st.items.len(),
@@ -182,6 +187,9 @@ impl NewTabCacheKey {
             in_fulltext,
             fulltext_len: st.fulltext_hits.len(),
             fulltext_ptr: st.fulltext_hits.as_ptr() as usize,
+            in_semantic,
+            semantic_len: st.hybrid_search_hits.len(),
+            semantic_ptr: st.hybrid_search_hits.as_ptr() as usize,
             filter_query: st.filter_query.clone(),
         }
     }
@@ -189,6 +197,10 @@ impl NewTabCacheKey {
 
 fn is_fulltext_active(st: &AppState) -> bool {
     st.qmode == QuickSearchMode::Fulltext && !st.filter_query.trim().is_empty()
+}
+
+fn is_semantic_active(st: &AppState) -> bool {
+    st.is_semantic_results_mode()
 }
 
 fn hash_str_set_xor(set: &std::collections::HashSet<String>) -> u64 {
@@ -223,6 +235,10 @@ struct NewTabObserveSnapshot {
     fulltext_len: usize,
     fulltext_ptr: usize,
     fulltext_total: i64,
+    in_semantic: bool,
+    semantic_len: usize,
+    semantic_ptr: usize,
+    semantic_indexing: bool,
     db_path: String,
     library_id: i64,
     view: LibraryView,
@@ -288,6 +304,10 @@ impl NewTabObserveSnapshot {
             fulltext_len: st.fulltext_hits.len(),
             fulltext_ptr: st.fulltext_hits.as_ptr() as usize,
             fulltext_total: st.fulltext_total,
+            in_semantic: st.is_semantic_results_mode(),
+            semantic_len: st.hybrid_search_hits.len(),
+            semantic_ptr: st.hybrid_search_hits.as_ptr() as usize,
+            semantic_indexing: st.semantic.indexing,
             db_path: st.db_path.clone(),
             library_id: st.library_id,
             view: st.view.clone(),
@@ -770,16 +790,13 @@ impl NewTabView {
             zn_ui_theme::notify_scroll_activity();
         });
 
-        let (initial_query, initial_is_ft) = {
+        let (initial_query, initial_qmode) = {
             let st = state.read(cx);
-            (
-                st.filter_query.clone(),
-                st.qmode == QuickSearchMode::Fulltext,
-            )
+            (st.filter_query.clone(), st.qmode)
         };
 
         let search_input = cx.new(|cx| {
-            ZnTextInput::new(search_placeholder(initial_is_ft, false), cx)
+            ZnTextInput::new(search_placeholder_for_mode(initial_qmode, false), cx)
                 .with_value(initial_query)
                 .with_transparent_bg()
                 .with_font_size(13.0)
@@ -814,21 +831,18 @@ impl NewTabView {
         let input_for_state = search_input.clone();
         let pane_width_obs = Rc::new(Cell::new(0.0_f32));
         let pane_width_sub = pane_width_obs.clone();
-        let mut last_is_ft = initial_is_ft;
+        let mut last_qmode = initial_qmode;
         let mut last_snapshot =
             NewTabObserveSnapshot::from_state(state.read(cx), cx.try_global::<ThemeTokens>());
 
         let sub_state = cx.observe(&state, move |_this, st_entity, cx| {
             hot_call(|| {
-                let (query, is_ft) = {
+                let (query, qmode) = {
                     let st = st_entity.read(cx);
-                    (
-                        st.filter_query.clone(),
-                        st.qmode == QuickSearchMode::Fulltext,
-                    )
+                    (st.filter_query.clone(), st.qmode)
                 };
-                let placeholder_changed = is_ft != last_is_ft;
-                last_is_ft = is_ft;
+                let placeholder_changed = qmode != last_qmode;
+                last_qmode = qmode;
 
                 let text_differs = input_for_state.read(cx).text() != query;
                 if placeholder_changed || text_differs {
@@ -837,7 +851,7 @@ impl NewTabView {
                         && pane_width_sub.get() / scale.max(0.5) < 500.0;
                     input_for_state.update(cx, |inp, cx| {
                         if placeholder_changed {
-                            inp.set_placeholder(search_placeholder(is_ft, narrow), cx);
+                            inp.set_placeholder(search_placeholder_for_mode(qmode, narrow), cx);
                         }
                         if inp.text() != query {
                             inp.set_text(query, cx);
@@ -931,34 +945,58 @@ impl NewTabView {
         }
 
         let first_action = self.rows.iter().find_map(|r| match r {
-            NewTabRow::Item { item_index } => Some((true, *item_index)),
-            NewTabRow::FulltextHit { hit_index } => Some((false, *hit_index)),
+            NewTabRow::Item { item_index } => Some((0u8, *item_index)),
+            NewTabRow::FulltextHit { hit_index } => Some((1u8, *hit_index)),
+            NewTabRow::SemanticHit { hit_index } => Some((2u8, *hit_index)),
             NewTabRow::GroupHeader { .. } => None,
         });
 
         let tab_id = self.tab_id.clone();
         let query = self.search_input.read(cx).text().trim().to_owned();
 
-        if let Some((is_item, idx)) = first_action {
-            if is_item {
-                self.state.update(cx, |st, cx| {
-                    if let Some(item) = st.items.get(idx).cloned() {
-                        open_primary_for_item(st, &item, idx, &tab_id, cx);
-                    }
-                });
-            } else {
-                self.state.update(cx, |st, cx| {
-                    if let Some(hit) = st.fulltext_hits.get(idx).cloned() {
-                        let page_idx = hit
-                            .matched_page
-                            .map(|p| p.saturating_sub(1) as usize)
-                            .unwrap_or_else(|| {
-                                let (plain, _) = parse_snippet(&hit.snippet);
-                                extract_page_index(&plain)
-                            });
-                        open_fulltext_hit(st, &hit, page_idx, &query, &tab_id, cx);
-                    }
-                });
+        if let Some((kind, idx)) = first_action {
+            match kind {
+                0 => {
+                    self.state.update(cx, |st, cx| {
+                        if let Some(item) = st.items.get(idx).cloned() {
+                            open_primary_for_item(st, &item, idx, &tab_id, cx);
+                        }
+                    });
+                }
+                1 => {
+                    self.state.update(cx, |st, cx| {
+                        if let Some(hit) = st.fulltext_hits.get(idx).cloned() {
+                            let page_idx = hit
+                                .matched_page
+                                .map(|p| p.saturating_sub(1) as usize)
+                                .unwrap_or_else(|| {
+                                    let (plain, _) = parse_snippet(&hit.snippet);
+                                    extract_page_index(&plain)
+                                });
+                            open_fulltext_hit(st, &hit, page_idx, &query, &tab_id, cx);
+                        }
+                    });
+                }
+                _ => {
+                    self.state.update(cx, |st, cx| {
+                        if let Some(hit) = st.hybrid_search_hits.get(idx).cloned() {
+                            let page_idx = hit
+                                .matched_page
+                                .map(|p| p.saturating_sub(1) as usize)
+                                .unwrap_or(0);
+                            open_semantic_hit(
+                                st,
+                                &hit.key,
+                                hit.matched_attachment_key.as_deref(),
+                                &hit.title,
+                                page_idx,
+                                &query,
+                                &tab_id,
+                                cx,
+                            );
+                        }
+                    });
+                }
             }
         } else if !query.is_empty() {
             self.create_note(Some(query), cx);
@@ -966,6 +1004,11 @@ impl NewTabView {
     }
 
     fn build_rows_for(&self, st: &AppState) -> Vec<NewTabRow> {
+        if is_semantic_active(st) {
+            return (0..st.hybrid_search_hits.len())
+                .map(|hit_index| NewTabRow::SemanticHit { hit_index })
+                .collect();
+        }
         if is_fulltext_active(st) {
             return (0..st.fulltext_hits.len())
                 .map(|hit_index| NewTabRow::FulltextHit { hit_index })
@@ -1036,7 +1079,7 @@ impl NewTabView {
                         .unwrap_or(96.0);
                     heights.push(h);
                 }
-                NewTabRow::FulltextHit { .. } => {
+                NewTabRow::FulltextHit { .. } | NewTabRow::SemanticHit { .. } => {
                     heights.push(FULLTEXT_EST_H * scale.max(0.85));
                 }
             }
@@ -1221,16 +1264,18 @@ impl NewTabView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.global::<ThemeTokens>().clone();
-        let (elastic_on, db_path, in_fulltext, query, cfg) = {
+        let (elastic_on, db_path, in_fulltext, in_semantic, query, cfg) = {
             let st = self.state.read(cx);
             (
                 st.elastic_scrolling,
                 st.db_path.clone(),
                 is_fulltext_active(st),
+                is_semantic_active(st),
                 st.filter_query.clone(),
                 st.card_view_config(),
             )
         };
+        let in_special = in_fulltext || in_semantic;
 
         self.thumbs.sync_db_path(&db_path);
         self.thumbs.drain_dropped(window);
@@ -1244,7 +1289,10 @@ impl NewTabView {
 
         let (all_count, pdf_count, note_count) = {
             let st = self.state.read(cx);
-            if in_fulltext {
+            if in_semantic {
+                let n = st.hybrid_search_hits.len();
+                (n, 0, 0)
+            } else if in_fulltext {
                 let n = st.fulltext_hits.len();
                 (n, 0, 0)
             } else {
@@ -1266,7 +1314,7 @@ impl NewTabView {
             all_count,
             pdf_count,
             note_count,
-            in_fulltext,
+            in_special,
             &query,
             &theme,
             cx,
@@ -1274,13 +1322,13 @@ impl NewTabView {
         let search_bar = self.render_search_toolbar(narrow, &theme, cx);
         let search_filter_bar = self.render_search_filter_bar(&theme, cx);
         let tag_filter_bar = self.render_tag_filter_bar(&theme, cx);
-        let sort_bar = if in_fulltext {
+        let sort_bar = if in_special {
             None
         } else {
             Some(self.render_compact_sort_bar(narrow, &theme, cx))
         };
 
-        let body = self.render_list_body(&cfg, tier, in_fulltext, stretch, &theme, cx);
+        let body = self.render_list_body(&cfg, tier, in_fulltext, in_semantic, stretch, &theme, cx);
 
         let root_id = SharedString::from(format!("new-tab-page-{}", self.tab_id));
         let mut root = div()
@@ -2281,6 +2329,7 @@ impl NewTabView {
         cfg: &CardViewConfig,
         tier: CardTier,
         in_fulltext: bool,
+        in_semantic: bool,
         stretch: f32,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
@@ -2289,8 +2338,9 @@ impl NewTabView {
             let st = self.state.read(cx);
             let ck = NewTabCacheKey::from_state(st, self.scope);
             let loading = st.search_pending
-                && ((in_fulltext && st.fulltext_hits.is_empty())
-                    || (!in_fulltext && st.items.is_empty()));
+                && ((in_semantic && st.hybrid_search_hits.is_empty())
+                    || (in_fulltext && st.fulltext_hits.is_empty())
+                    || (!in_fulltext && !in_semantic && st.items.is_empty()));
             let dim = st.search_pending && !loading;
             let filtered = !st.filter_query.trim().is_empty()
                 || st.active_advanced_search.is_some()
@@ -2340,7 +2390,14 @@ impl NewTabView {
                 self.list_count = 0;
             }
             self.scrollbar.model = ScrollModel::default();
-            return self.render_empty_state(&query, has_any_filter, in_fulltext, theme, cx);
+            return self.render_empty_state(
+                &query,
+                has_any_filter,
+                in_fulltext,
+                in_semantic,
+                theme,
+                cx,
+            );
         }
 
         if rows_changed || layout_changed {
@@ -2441,6 +2498,9 @@ impl NewTabView {
             }
             NewTabRow::FulltextHit { hit_index } => {
                 self.render_fulltext_card(row_idx, hit_index, theme, cx)
+            }
+            NewTabRow::SemanticHit { hit_index } => {
+                self.render_semantic_card(row_idx, hit_index, theme, cx)
             }
         }
     }
@@ -3408,16 +3468,336 @@ impl NewTabView {
             .into_any_element()
     }
 
+    fn render_semantic_card(
+        &self,
+        row_idx: usize,
+        hit_index: usize,
+        theme: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let st = self.state.read(cx);
+        let Some(hit) = st.hybrid_search_hits.get(hit_index) else {
+            return div().w_full().into_any_element();
+        };
+        let query = st.filter_query.trim().to_owned();
+        let title_str = if hit.title.trim().is_empty() {
+            "(untitled)".to_owned()
+        } else {
+            hit.title.clone()
+        };
+
+        let rel = if hit.relevance.is_finite() {
+            hit.relevance.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let rel_pct = (rel * 100.0).round() as u32;
+        let (badge_icon, badge_label, badge_accent) =
+            match (hit.lexical_rank.is_some(), hit.semantic_score.is_some()) {
+                (true, true) => ("sparkles", "Keyword + Semantic", true),
+                (false, true) => ("sparkles", "Semantic", true),
+                _ => ("search", "Keyword", false),
+            };
+        let page_hint = hit.matched_page.map(|p| format!("p. {p}"));
+        let page_idx = hit
+            .matched_page
+            .map(|p| p.saturating_sub(1) as usize)
+            .unwrap_or(0);
+
+        let match_bg = mix_hsla(theme.amber, 0.34, theme.card);
+        let snippet_block = if !hit.snippet.trim().is_empty() {
+            let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
+            let (truncated_plain, mark_ranges) =
+                truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 380);
+            let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
+            let mut combined = mark_ranges;
+            combined.extend(query_ranges);
+            let merged = merge_ranges(combined);
+            let (plain, shifted_ranges, snippet_rtl) =
+                isolate_styled_snippet(truncated_plain, merged);
+            let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = shifted_ranges
+                .into_iter()
+                .map(|r| {
+                    (
+                        r,
+                        HighlightStyle {
+                            background_color: Some(match_bg),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            Some((plain, highlights, snippet_rtl))
+        } else {
+            None
+        };
+
+        let mut meta = hit.creators_summary.clone();
+        if let Some(y) = hit.year {
+            if !meta.is_empty() {
+                meta.push(' ');
+            }
+            meta.push_str(&format!("({y})"));
+        }
+
+        let state_click = self.state.clone();
+        let key_click = hit.key.clone();
+        let att_click = hit.matched_attachment_key.clone();
+        let title_click = title_str.clone();
+        let query_click = query.clone();
+        let tab_id_click = self.tab_id.clone();
+
+        let state_open = self.state.clone();
+        let key_open = hit.key.clone();
+        let att_open = hit.matched_attachment_key.clone();
+        let title_open = title_str.clone();
+        let query_open = query.clone();
+        let tab_id_open = self.tab_id.clone();
+
+        let title_rtl = is_rtl(&title_str);
+        let hover_bg = theme.glass.row_hover;
+        let open_bg = mix_hsla(theme.orange, 0.11, theme.card);
+        let open_border = mix_hsla(theme.orange, 0.32, theme.card);
+        let open_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
+        let open_hover = mix_hsla(theme.orange, 0.18, theme.card);
+
+        let right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(22.))
+                    .items_center()
+                    .rounded_full()
+                    .bg(theme.primary_soft)
+                    .border_1()
+                    .border_color(with_alpha(theme.primary, 0.24))
+                    .px(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(10.8 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child(format!("{rel_pct}%")),
+                    ),
+            )
+            .child(pressable(
+                div()
+                    .id(("new-tab-sem-open", row_idx))
+                    .flex()
+                    .flex_none()
+                    .h(px(24.))
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(open_border)
+                    .bg(open_bg)
+                    .px(px(9.))
+                    .cursor_pointer()
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                        state_open.update(cx, |st, cx| {
+                            open_semantic_hit(
+                                st,
+                                &key_open,
+                                att_open.as_deref(),
+                                &title_open,
+                                page_idx,
+                                &query_open,
+                                &tab_id_open,
+                                cx,
+                            );
+                        });
+                    })
+                    .child(icon("file-text", 13., open_fg))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(open_fg)
+                            .whitespace_nowrap()
+                            .child("Open"),
+                    ),
+                theme,
+                open_hover,
+                true,
+            ));
+
+        let header_row = div()
+            .flex()
+            .w_full()
+            .items_start()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(theme.font_title.clone())
+                    .text_size(px(14.8 * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .truncate()
+                    .when(title_rtl, |d| d.text_right())
+                    .child(auto_bidi(&title_str)),
+            )
+            .child(right);
+
+        let mut meta_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .mt(px(2.));
+        if !meta.is_empty() {
+            meta_row = meta_row.child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .when(is_rtl(&meta), |d| d.text_right())
+                    .child(auto_bidi(&meta)),
+            );
+        }
+        meta_row = meta_row.child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(18.))
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .border_1()
+                .border_color(if badge_accent {
+                    with_alpha(theme.primary, 0.24)
+                } else {
+                    theme.border
+                })
+                .bg(if badge_accent {
+                    theme.primary_soft
+                } else {
+                    theme.muted
+                })
+                .px(px(7.))
+                .child(icon(
+                    badge_icon,
+                    11.,
+                    if badge_accent {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if badge_accent {
+                            theme.primary_deep
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .whitespace_nowrap()
+                        .child(badge_label),
+                ),
+        );
+        if let Some(page_lbl) = page_hint {
+            meta_row = meta_row.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(18.))
+                    .items_center()
+                    .rounded_full()
+                    .bg(with_alpha(theme.primary, 0.10))
+                    .px(px(7.))
+                    .child(
+                        div()
+                            .text_size(px(10.5 * theme.scale))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child(page_lbl),
+                    ),
+            );
+        }
+
+        let mut card = div()
+            .id(("new-tab-sem-card", row_idx))
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .gap(px(4.))
+            .rounded(px(theme.radius_lg))
+            .px(px(14.))
+            .py(px(10.))
+            .cursor_pointer()
+            .bg(theme.card_surface_bg())
+            .border_1()
+            .border_color(theme.card_surface_border(false))
+            .hover(move |s| s.bg(hover_bg).border_color(theme.primary_line))
+            .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                state_click.update(cx, |st, cx| {
+                    open_semantic_hit(
+                        st,
+                        &key_click,
+                        att_click.as_deref(),
+                        &title_click,
+                        page_idx,
+                        &query_click,
+                        &tab_id_click,
+                        cx,
+                    );
+                });
+            })
+            .child(header_row)
+            .child(meta_row);
+
+        if let Some((plain, highlights, snippet_rtl)) = snippet_block {
+            card = card.child(
+                div()
+                    .mt(px(3.))
+                    .rounded(px(theme.radius_md))
+                    .bg(with_alpha(theme.muted, 0.35))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .text_size(px(12.2 * theme.scale))
+                    .line_height(px(18. * theme.scale))
+                    .text_color(theme.foreground)
+                    .when(snippet_rtl, |d| d.text_right())
+                    .child(StyledText::new(plain).with_highlights(highlights)),
+            );
+        }
+
+        div()
+            .w_full()
+            .px(px(CARD_OUTER_PX))
+            .py(px(2.))
+            .child(card)
+            .into_any_element()
+    }
+
     fn render_empty_state(
         &self,
         query: &str,
         has_any_filter: bool,
         in_fulltext: bool,
+        in_semantic: bool,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let trimmed = query.trim();
-        let title_text = if in_fulltext && !trimmed.is_empty() {
+        let title_text = if in_semantic && !trimmed.is_empty() {
+            format!("No semantic or keyword matches for \"{trimmed}\"")
+        } else if in_fulltext && !trimmed.is_empty() {
             format!("No full-text matches for \"{trimmed}\"")
         } else if !trimmed.is_empty() {
             format!("No matches for \"{trimmed}\"")
@@ -3729,6 +4109,91 @@ fn open_child_note_for_item(
     }
 
     false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_semantic_hit(
+    st: &mut AppState,
+    item_key: &str,
+    matched_attachment_key: Option<&str>,
+    title: &str,
+    page_idx: usize,
+    query: &str,
+    tab_id: &str,
+    cx: &mut Context<AppState>,
+) {
+    let hit_title = if title.trim().is_empty() {
+        "(untitled)"
+    } else {
+        title
+    };
+    let q_opt = (!query.trim().is_empty()).then(|| query.trim().to_owned());
+    st.pending_reader_jump = Some((item_key.to_owned(), page_idx, q_opt));
+
+    if let Some(att_key) = matched_attachment_key.filter(|k| !k.is_empty()) {
+        st.open_attachment_replacing_new_tab(att_key, hit_title, item_key, tab_id, cx);
+        return;
+    }
+
+    if let Some(att_key) = st
+        .items
+        .iter()
+        .find(|i| i.key == item_key)
+        .and_then(|i| i.primary_attachment.as_ref().map(|p| p.key.clone()))
+    {
+        st.open_attachment_replacing_new_tab(&att_key, hit_title, item_key, tab_id, cx);
+        return;
+    }
+
+    if let Some(att_key) = st.item_children.get(item_key).and_then(|kids| {
+        kids.iter()
+            .find(|c| c.item_type == "attachment")
+            .map(|c| c.key.clone())
+    }) {
+        st.open_attachment_replacing_new_tab(&att_key, hit_title, item_key, tab_id, cx);
+        return;
+    }
+
+    if let Some((note_key, note_title)) = st.item_children.get(item_key).and_then(|kids| {
+        kids.iter()
+            .find(|c| c.item_type == "note")
+            .map(|c| (c.key.clone(), c.title.clone()))
+    }) {
+        st.open_note_tab(
+            &note_key,
+            &note_title,
+            Some(item_key.to_owned()),
+            Some(tab_id),
+            cx,
+        );
+        return;
+    }
+
+    let (pdfs, notes) = st.list_recent_pdfs_and_notes("", NOTE_LOOKUP_LIMIT);
+    if let Some(pdf) = pdfs
+        .into_iter()
+        .find(|p| p.item_key == item_key || p.att_key == item_key)
+    {
+        st.open_attachment_replacing_new_tab(&pdf.att_key, &pdf.title, &pdf.item_key, tab_id, cx);
+        return;
+    }
+    if let Some(note) = notes
+        .into_iter()
+        .find(|n| n.note_key == item_key || n.parent_key.as_deref() == Some(item_key))
+    {
+        st.open_note_tab(
+            &note.note_key,
+            &note.title,
+            note.parent_key,
+            Some(tab_id),
+            cx,
+        );
+        return;
+    }
+
+    let idx = st.items.iter().position(|i| i.key == item_key).unwrap_or(0);
+    st.select_item(item_key.to_owned(), idx, false, false, cx);
+    st.close_new_tab(tab_id, cx);
 }
 
 fn open_fulltext_hit(

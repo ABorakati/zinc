@@ -1385,7 +1385,7 @@ pub(crate) fn import_zotero_native(
         Ok(Some(s))
     };
 
-    import_zotero_backends(
+    let report = import_zotero_backends(
         src,
         out,
         &storage_dir,
@@ -1397,7 +1397,24 @@ pub(crate) fn import_zotero_native(
         &read_ft_cache,
         &now_iso_utc(),
         on_progress,
-    )
+    )?;
+    if Path::new(&join_path(zotero_dir, &["embeddings.sqlite"])).exists() {
+        if let Some(cb) = on_progress {
+            cb(&ImportProgress {
+                phase: "embeddings".to_owned(),
+                done: None,
+                total: None,
+                message: Some("importing Zotero semantic embeddings".to_owned()),
+            });
+        }
+        // Non-fatal: never fail a Zotero library import if embeddings.sqlite is unreadable.
+        let _ = crate::import::zotero_embeddings::import_zotero_embeddings_if_present(
+            out,
+            zotero_dir,
+            src,
+        );
+    }
+    Ok(report)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

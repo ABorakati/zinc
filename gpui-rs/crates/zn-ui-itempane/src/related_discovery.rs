@@ -13,7 +13,7 @@ use zn_ui_reader::references_engine::{
 };
 use zn_ui_state::ToastKind;
 use zn_ui_theme::bidi::safe_truncate_chars;
-use zn_ui_theme::{ThemeTokens, icon, icon_button};
+use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
 use crate::util::{normalize_doi, open_external_url_in_app};
@@ -26,6 +26,7 @@ pub(crate) const DISCOVERY_CACHE_CAP: usize = 64;
 pub enum RelatedSubTab {
     #[default]
     Linked,
+    Similar,
     CitedBy,
     RelatedRecords,
 }
@@ -34,6 +35,7 @@ impl RelatedSubTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Linked => "Linked",
+            Self::Similar => "Similar",
             Self::CitedBy => "Cited By",
             Self::RelatedRecords => "Related Records",
         }
@@ -87,11 +89,14 @@ impl DiscoveryCache {
     }
 
     pub fn status(&self, item_key: &str, doi: &str, tab: RelatedSubTab) -> DiscoveryStatus {
+        if matches!(tab, RelatedSubTab::Linked | RelatedSubTab::Similar) {
+            return DiscoveryStatus::Ready;
+        }
         let Some(rec) = self.get(item_key, doi) else {
             return DiscoveryStatus::Idle;
         };
         match tab {
-            RelatedSubTab::Linked => DiscoveryStatus::Ready,
+            RelatedSubTab::Linked | RelatedSubTab::Similar => DiscoveryStatus::Ready,
             RelatedSubTab::CitedBy => rec.cited_by_status.clone(),
             RelatedSubTab::RelatedRecords => rec.related_status.clone(),
         }
@@ -101,7 +106,7 @@ impl DiscoveryCache {
     pub fn count(&self, item_key: &str, doi: &str, tab: RelatedSubTab) -> Option<usize> {
         let rec = self.get(item_key, doi)?;
         match tab {
-            RelatedSubTab::Linked => None,
+            RelatedSubTab::Linked | RelatedSubTab::Similar => None,
             RelatedSubTab::CitedBy => {
                 (rec.cited_by_status == DiscoveryStatus::Ready).then_some(rec.cited_by.len())
             }
@@ -116,16 +121,19 @@ impl DiscoveryCache {
             return &[];
         };
         match tab {
-            RelatedSubTab::Linked => &[],
+            RelatedSubTab::Linked | RelatedSubTab::Similar => &[],
             RelatedSubTab::CitedBy => &rec.cited_by,
             RelatedSubTab::RelatedRecords => &rec.related_works,
         }
     }
 
     pub fn set_loading(&mut self, item_key: &str, doi: &str, tab: RelatedSubTab) {
+        if matches!(tab, RelatedSubTab::Linked | RelatedSubTab::Similar) {
+            return;
+        }
         let rec = self.entry_mut(item_key, doi);
         match tab {
-            RelatedSubTab::Linked => {}
+            RelatedSubTab::Linked | RelatedSubTab::Similar => {}
             RelatedSubTab::CitedBy => rec.cited_by_status = DiscoveryStatus::Loading,
             RelatedSubTab::RelatedRecords => rec.related_status = DiscoveryStatus::Loading,
         }
@@ -140,7 +148,7 @@ impl DiscoveryCache {
     ) {
         let rec = self.entry_mut(item_key, doi);
         match tab {
-            RelatedSubTab::Linked => {}
+            RelatedSubTab::Linked | RelatedSubTab::Similar => {}
             RelatedSubTab::CitedBy => {
                 rec.cited_by = entries;
                 rec.cited_by_status = DiscoveryStatus::Ready;
@@ -155,7 +163,7 @@ impl DiscoveryCache {
     pub fn set_error(&mut self, item_key: &str, doi: &str, tab: RelatedSubTab, error: String) {
         let rec = self.entry_mut(item_key, doi);
         match tab {
-            RelatedSubTab::Linked => {}
+            RelatedSubTab::Linked | RelatedSubTab::Similar => {}
             RelatedSubTab::CitedBy => rec.cited_by_status = DiscoveryStatus::Error(error),
             RelatedSubTab::RelatedRecords => rec.related_status = DiscoveryStatus::Error(error),
         }
@@ -167,7 +175,7 @@ impl DiscoveryCache {
             return;
         };
         match tab {
-            RelatedSubTab::Linked => {}
+            RelatedSubTab::Linked | RelatedSubTab::Similar => {}
             RelatedSubTab::CitedBy => {
                 rec.cited_by.clear();
                 rec.cited_by_status = DiscoveryStatus::Idle;
@@ -196,7 +204,7 @@ impl DiscoveryCache {
         match_cited_by_to_library(&mut rec.related_works, library_items);
     }
 
-    #[cfg(test)]
+#[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -232,7 +240,7 @@ pub(crate) fn ensure_discovery_loaded(
     title: &str,
     cx: &mut Context<ItemPaneView>,
 ) {
-    if tab == RelatedSubTab::Linked || item_key.is_empty() {
+    if matches!(tab, RelatedSubTab::Linked | RelatedSubTab::Similar) || item_key.is_empty() {
         return;
     }
 
@@ -281,7 +289,7 @@ pub(crate) fn ensure_discovery_loaded(
                     RelatedSubTab::RelatedRecords => {
                         fetch_openalex_related_works(&doi_for_bg).map_err(|e| e.to_string())
                     }
-                    RelatedSubTab::Linked => Ok(Vec::new()),
+                    RelatedSubTab::Linked | RelatedSubTab::Similar => Ok(Vec::new()),
                 }
             })
             .await;
@@ -314,7 +322,7 @@ pub(crate) fn refresh_discovery(
     title: &str,
     cx: &mut Context<ItemPaneView>,
 ) {
-    if tab == RelatedSubTab::Linked || item_key.is_empty() {
+    if matches!(tab, RelatedSubTab::Linked | RelatedSubTab::Similar) || item_key.is_empty() {
         return;
     }
     let clean_doi = normalize_doi(doi);
@@ -430,6 +438,7 @@ fn render_discovery_card(
 ) -> impl IntoElement + use<> {
     let tab_slug = match tab {
         RelatedSubTab::Linked => "linked",
+        RelatedSubTab::Similar => "similar",
         RelatedSubTab::CitedBy => "cited",
         RelatedSubTab::RelatedRecords => "related",
     };
@@ -666,7 +675,7 @@ pub(crate) fn render_discovery_list(
     // Compact utility row with source hint and manual Refresh button.
     let source_icon = match tab {
         RelatedSubTab::CitedBy => "quote",
-        RelatedSubTab::RelatedRecords => "sparkles",
+        RelatedSubTab::RelatedRecords | RelatedSubTab::Similar => "sparkles",
         RelatedSubTab::Linked => "link-2",
     };
     let source_label = if is_demo {
@@ -684,6 +693,7 @@ pub(crate) fn render_discovery_list(
         SharedString::from(match tab {
             RelatedSubTab::CitedBy => "ip-rel-refresh-cited-by",
             RelatedSubTab::RelatedRecords => "ip-rel-refresh-related",
+            RelatedSubTab::Similar => "ip-rel-refresh-similar",
             RelatedSubTab::Linked => "ip-rel-refresh-linked",
         }),
         "rotate-cw",
@@ -726,6 +736,7 @@ pub(crate) fn render_discovery_list(
             let label = match tab {
                 RelatedSubTab::CitedBy => "Looking up citing articles…",
                 RelatedSubTab::RelatedRecords => "Looking up related records…",
+                RelatedSubTab::Similar => "Finding similar items…",
                 RelatedSubTab::Linked => "Loading…",
             };
             container.child(render_status_card(
@@ -780,6 +791,7 @@ pub(crate) fn render_discovery_list(
             let empty_msg = match tab {
                 RelatedSubTab::CitedBy => "No citing articles found for this DOI yet.",
                 RelatedSubTab::RelatedRecords => "No related records found for this DOI yet.",
+                RelatedSubTab::Similar => "No similar items found in your library.",
                 RelatedSubTab::Linked => "No related items.",
             };
             container.child(render_status_card(
@@ -807,6 +819,236 @@ pub(crate) fn render_discovery_list(
             container.child(list)
         }
     }
+}
+
+fn format_similarity_pill(score: f32) -> String {
+    let clamped = if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    format!("{}% match", (clamped * 100.0).round() as u32)
+}
+
+/// Render instant local "Similar in Library" vector similarity cards inside the Related section.
+pub(crate) fn render_similar_in_library(
+    view: &ItemPaneView,
+    parent_key: &str,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement + use<> {
+    let (similar, indexed_items, indexing, enabled) = {
+        let st = view.state.read(cx);
+        (
+            st.similar_items_in_library(parent_key, 8),
+            st.semantic.indexed_items,
+            st.semantic.indexing,
+            st.semantic.enabled,
+        )
+    };
+
+    let mut container = div()
+        .id("ip-rel-similar-list")
+        .debug_selector(|| "ip-rel-similar-list".into())
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(6.));
+
+    if similar.is_empty() {
+        let hover_bg = theme.accent;
+        let build_btn = div()
+            .id("ip-rel-build-semantic-index")
+            .debug_selector(|| "ip-rel-build-semantic-index".into())
+            .flex()
+            .flex_none()
+            .h(px(26.))
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.primary_line)
+            .bg(theme.primary_soft)
+            .px(px(10.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.rebuild_semantic_index(cx);
+                });
+            }))
+            .child(icon("sparkles", 11.5, theme.primary_deep))
+            .child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.primary_deep)
+                    .whitespace_nowrap()
+                    .child("Build Semantic Index"),
+            )
+            .into_any_element();
+
+        let empty_card = if indexing {
+            render_status_card(
+                "rotate-cw",
+                theme.primary,
+                "Building semantic index…",
+                Some("Computing local 256-dim embeddings for your library.".to_owned()),
+                None,
+                theme,
+            )
+        } else if indexed_items == 0 {
+            render_status_card(
+                "sparkles",
+                theme.primary,
+                "Semantic index not built yet",
+                Some(
+                    "Build the local vector index to find conceptually similar items in your library."
+                        .to_owned(),
+                ),
+                Some(build_btn),
+                theme,
+            )
+        } else if !enabled {
+            render_status_card(
+                "alert-circle",
+                theme.muted_foreground,
+                "Semantic search is turned off",
+                Some("Enable Semantic & Hybrid Search in Settings to see similar items.".to_owned()),
+                None,
+                theme,
+            )
+        } else {
+            render_status_card(
+                "book-open",
+                theme.muted_foreground,
+                "No similar items found yet",
+                Some("Rebuild the index after adding items to refresh local similarity.".to_owned()),
+                Some(build_btn),
+                theme,
+            )
+        };
+        container = container.child(empty_card);
+    } else {
+        let hover_bg = theme.accent;
+        for (idx, item) in similar.into_iter().enumerate() {
+            let title = if item.title.trim().is_empty() {
+                "Untitled".to_owned()
+            } else {
+                item.title
+            };
+            let mut subtitle_parts = Vec::new();
+            if !item.creators_summary.trim().is_empty() {
+                subtitle_parts.push(item.creators_summary);
+            }
+            if let Some(y) = item.year {
+                subtitle_parts.push(y.to_string());
+            }
+            let subtitle = subtitle_parts.join(" · ");
+            let pill_label = format_similarity_pill(item.score);
+            let key_open = item.key;
+
+            container = container.child(
+                div()
+                    .id(SharedString::from(format!("ip-sim-card-{idx}")))
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.background)
+                    .p(px(10.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg).border_color(theme.primary_line))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        let key = key_open.clone();
+                        this.state.update(cx, |s, cx| {
+                            let pos = s.items.iter().position(|it| it.key == key).unwrap_or(0);
+                            s.select_item(key, pos, false, false, cx);
+                        });
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(6.))
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(theme.font_title.clone())
+                                    .text_size(px(12. * theme.scale))
+                                    .line_height(px(16. * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .h(px(20.))
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(with_alpha(theme.primary, 0.24))
+                                    .bg(theme.primary_soft)
+                                    .px(px(7.))
+                                    .child(
+                                        div()
+                                            .text_size(px(10. * theme.scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.primary_deep)
+                                            .whitespace_nowrap()
+                                            .child(pill_label),
+                                    ),
+                            ),
+                    )
+                    .when(!subtitle.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .child(icon("users", 11., theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11. * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child(subtitle),
+                                ),
+                        )
+                    }),
+            );
+        }
+    }
+
+    container.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(2.))
+            .pt(px(2.))
+            .child(icon("sparkles", 10.5, theme.muted_foreground))
+            .child(
+                div()
+                    .text_size(px(10.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child("Local 256-dim SIMD vector similarity · < 1 ms"),
+            ),
+    )
 }
 
 #[cfg(test)]
@@ -840,8 +1082,36 @@ mod tests {
     fn sub_tab_default_and_labels() {
         assert_eq!(RelatedSubTab::default(), RelatedSubTab::Linked);
         assert_eq!(RelatedSubTab::Linked.label(), "Linked");
+        assert_eq!(RelatedSubTab::Similar.label(), "Similar");
         assert_eq!(RelatedSubTab::CitedBy.label(), "Cited By");
         assert_eq!(RelatedSubTab::RelatedRecords.label(), "Related Records");
+    }
+
+    #[test]
+    fn similar_tab_is_local_and_does_not_use_discovery_cache() {
+        let mut cache = DiscoveryCache::default();
+        assert_eq!(
+            cache.status("ITEM1", "10.1000/aaa", RelatedSubTab::Similar),
+            DiscoveryStatus::Ready
+        );
+        assert_eq!(
+            cache.count("ITEM1", "10.1000/aaa", RelatedSubTab::Similar),
+            None
+        );
+        assert!(
+            cache
+                .entries_for("ITEM1", "10.1000/aaa", RelatedSubTab::Similar)
+                .is_empty()
+        );
+        cache.set_loading("ITEM1", "10.1000/aaa", RelatedSubTab::Similar);
+        assert_eq!(
+            cache.status("ITEM1", "10.1000/aaa", RelatedSubTab::Similar),
+            DiscoveryStatus::Ready
+        );
+        assert_eq!(format_similarity_pill(0.842), "84% match");
+        assert_eq!(format_similarity_pill(1.4), "100% match");
+        assert_eq!(format_similarity_pill(-0.2), "0% match");
+        assert_eq!(format_similarity_pill(f32::NAN), "0% match");
     }
 
     #[test]

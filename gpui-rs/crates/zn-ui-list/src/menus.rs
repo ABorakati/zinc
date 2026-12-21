@@ -90,7 +90,9 @@ pub fn quick_search_mode_menu(st: &AppState) -> Vec<PopupMenuItem> {
     let has_adv = st.active_advanced_search.is_some();
     let mut out: Vec<PopupMenuItem> = QuickSearchMode::ALL
         .iter()
-        .map(|&m| {
+        .copied()
+        .filter(|&m| m != QuickSearchMode::Semantic || st.semantic.enabled)
+        .map(|m| {
             action_item(
                 m.label(),
                 None,

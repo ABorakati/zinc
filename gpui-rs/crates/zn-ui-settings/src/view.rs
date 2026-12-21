@@ -770,6 +770,18 @@ pub(crate) struct SettingsSnapshot {
     integrations_loaded: bool,
     integrations_busy: Option<String>,
     prompt_missing_connectors: bool,
+    semantic_enabled: bool,
+    semantic_index_pdf_chunks: bool,
+    semantic_model_name: String,
+    semantic_indexing: bool,
+    semantic_indexed_items: usize,
+    semantic_indexed_chunks: usize,
+    semantic_index_bytes: u64,
+    semantic_endpoint_url: String,
+    semantic_onnx_compiled: bool,
+    semantic_model_downloaded: bool,
+    semantic_model_downloading: bool,
+    semantic_backend_label: String,
     #[cfg(not(target_arch = "wasm32"))]
     proxy_config: ProxyConfig,
 }
@@ -887,6 +899,18 @@ impl SettingsSnapshot {
             integrations_loaded: s.integrations_loaded,
             integrations_busy: s.integrations_busy.clone(),
             prompt_missing_connectors: s.zotero_compat_settings().prompt_missing_connectors,
+            semantic_enabled: s.semantic.enabled,
+            semantic_index_pdf_chunks: s.semantic.index_pdf_chunks,
+            semantic_model_name: s.semantic.model_name.clone(),
+            semantic_indexing: s.semantic.indexing,
+            semantic_indexed_items: s.semantic.indexed_items,
+            semantic_indexed_chunks: s.semantic.indexed_chunks,
+            semantic_index_bytes: s.semantic.index_bytes,
+            semantic_endpoint_url: s.semantic.endpoint_url.clone(),
+            semantic_onnx_compiled: s.semantic.onnx_compiled,
+            semantic_model_downloaded: s.semantic.model_downloaded,
+            semantic_model_downloading: s.semantic.model_downloading,
+            semantic_backend_label: s.semantic.active_backend_label.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             proxy_config: s.proxy_config().clone(),
         }
@@ -3086,7 +3110,16 @@ impl SettingsView {
             .max_w(px(if wide_page { CITE_PAGE_MAX_PX } else { 768. }))
             .w_full();
 
-        if shown_sections.is_empty() {
+        let semantic_matches_query = searching
+            && tokens.iter().any(|t| {
+                let lower = t.to_ascii_lowercase();
+                ["semantic", "hybrid", "embed", "bekko", "vector", "6012"]
+                    .iter()
+                    .any(|kw| kw.contains(lower.as_str()) || lower.contains(kw))
+            });
+        let mut rendered_semantic_card = false;
+
+        if shown_sections.is_empty() && !semantic_matches_query {
             container = container.child(
                 div()
                     .flex()
@@ -3127,6 +3160,35 @@ impl SettingsView {
                 let meta = section_meta(sec_id);
                 let card = self.render_section_card(&rows, snap, theme, cx);
 
+                let mut sec_col = div()
+                    .flex()
+                    .flex_col()
+                    .pt(px(24.))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(16. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child(meta.label),
+                    )
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(meta.description),
+                    );
+                if sec_id == SectionId::General && (!searching || semantic_matches_query) {
+                    rendered_semantic_card = true;
+                    sec_col = sec_col.child(self.render_semantic_search_card(snap, theme, cx));
+                }
+                sec_col = sec_col.child(card);
+
+                container = container.child(sec_col);
+            }
+
+            if semantic_matches_query && !rendered_semantic_card {
                 container = container.child(
                     div()
                         .flex()
@@ -3138,16 +3200,9 @@ impl SettingsView {
                                 .text_size(px(16. * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.foreground)
-                                .child(meta.label),
+                                .child("Semantic & Hybrid Search"),
                         )
-                        .child(
-                            div()
-                                .mt(px(2.))
-                                .text_size(px(12. * theme.scale))
-                                .text_color(theme.muted_foreground)
-                                .child(meta.description),
-                        )
-                        .child(card),
+                        .child(self.render_semantic_search_card(snap, theme, cx)),
                 );
             }
         }
@@ -3626,6 +3681,11 @@ impl SettingsView {
                             QuickSearchMode::Fulltext,
                             "Full text",
                             Some("Includes PDF text"),
+                        ),
+                        (
+                            QuickSearchMode::Semantic,
+                            "Semantic & Hybrid",
+                            Some("Meaning + keywords"),
                         ),
                     ],
                     is_open,
@@ -9897,6 +9957,266 @@ impl SettingsView {
         list
     }
 
+    fn render_semantic_search_card(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let model_label = if snap.semantic_model_name.trim().is_empty() {
+            "bekko-embedding-v1-a8m"
+        } else {
+            snap.semantic_model_name.as_str()
+        };
+        let size_label = format_semantic_bytes(snap.semantic_index_bytes);
+        let indexing = snap.semantic_indexing;
+        let state_enable = self.state.clone();
+        let state_pdf = self.state.clone();
+        let state_rebuild = self.state.clone();
+        let state_download = self.state.clone();
+        let backend_value = if !snap.semantic_endpoint_url.trim().is_empty() {
+            snap.semantic_endpoint_url.clone()
+        } else {
+            snap.semantic_backend_label.clone()
+        };
+
+        let rebuild_hover = with_alpha(theme.foreground, 0.06);
+        let mut rebuild_btn = div()
+            .id("settings-semantic-rebuild-btn")
+            .debug_selector(|| "settings-semantic-rebuild-btn".into())
+            .flex()
+            .flex_none()
+            .h(px(28.))
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .px(px(10.))
+            .child(icon("rotate-cw", 12.5, theme.foreground))
+            .child(
+                div()
+                    .text_size(px(12. * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .whitespace_nowrap()
+                    .child(if indexing {
+                        "Rebuilding…"
+                    } else {
+                        "Rebuild Index"
+                    }),
+            );
+
+        if indexing {
+            rebuild_btn = rebuild_btn.opacity(0.55);
+        } else {
+            rebuild_btn = rebuild_btn
+                .cursor_pointer()
+                .hover(move |s| s.bg(rebuild_hover))
+                .on_click(move |_ev, _window, cx| {
+                    state_rebuild.update(cx, |s, cx| {
+                        s.rebuild_semantic_index(cx);
+                    });
+                });
+        }
+
+        let enable_ctrl = toggle_switch("settings-semantic-enabled", snap.semantic_enabled, theme)
+            .debug_selector(|| "settings-semantic-enabled".into())
+            .on_click(move |_ev, _window, cx| {
+                state_enable.update(cx, |s, cx| {
+                    let next = !s.semantic.enabled;
+                    s.set_semantic_enabled(next, cx);
+                });
+            })
+            .into_any_element();
+
+        let pdf_ctrl = toggle_switch(
+            "settings-semantic-pdf-chunks",
+            snap.semantic_index_pdf_chunks,
+            theme,
+        )
+        .debug_selector(|| "settings-semantic-pdf-chunks".into())
+        .on_click(move |_ev, _window, cx| {
+            state_pdf.update(cx, |s, cx| {
+                let next = !s.semantic.index_pdf_chunks;
+                s.set_semantic_index_pdf_chunks(next, cx);
+            });
+        })
+        .into_any_element();
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .py(px(12.))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("sparkles", 15., theme.primary))
+                    .child(
+                        div()
+                            .text_size(px(14. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.foreground)
+                            .child("Semantic & Hybrid Search"),
+                    ),
+            )
+            .child(status_badge(
+                "Zotero #6012 compatible · 256-dim int8",
+                BadgeTone::Primary,
+                theme,
+            ));
+
+        let stat_pill = |label: &str, value: String| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w(px(108.))
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(label.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(value),
+                )
+        };
+
+        let stats_bar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .w_full()
+            .my(px(12.))
+            .px(px(12.))
+            .py(px(10.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(theme.border_soft)
+            .bg(with_alpha(theme.muted, 0.55))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(20.))
+                    .gap_y(px(8.))
+                    .child(stat_pill("Model", model_label.to_owned()))
+                    .child(stat_pill("Engine", backend_value))
+                    .child(stat_pill(
+                        "Indexed items",
+                        format_number(snap.semantic_indexed_items as i64),
+                    ))
+                    .child(stat_pill(
+                        "Total chunks",
+                        format_number(snap.semantic_indexed_chunks as i64),
+                    ))
+                    .child(stat_pill("Index size", size_label)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(
+                        snap.semantic_onnx_compiled && !snap.semantic_model_downloaded,
+                        |d| {
+                            let downloading = snap.semantic_model_downloading;
+                            let dl_hover = with_alpha(theme.primary, 0.14);
+                            let mut btn = div()
+                                .id("settings-semantic-download-btn")
+                                .debug_selector(|| "settings-semantic-download-btn".into())
+                                .flex()
+                                .flex_none()
+                                .h(px(28.))
+                                .items_center()
+                                .gap(px(6.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(theme.primary_line)
+                                .bg(theme.primary_soft)
+                                .px(px(10.))
+                                .child(icon("download", 12.5, theme.primary_deep))
+                                .child(
+                                    div()
+                                        .text_size(px(12. * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.primary_deep)
+                                        .whitespace_nowrap()
+                                        .child(if downloading {
+                                            "Downloading…"
+                                        } else {
+                                            "Download ONNX Model"
+                                        }),
+                                );
+                            if downloading {
+                                btn = btn.opacity(0.6);
+                            } else {
+                                btn = btn
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(dl_hover))
+                                    .on_click(move |_ev, _window, cx| {
+                                        state_download.update(cx, |s, cx| {
+                                            s.download_bekko_onnx_model(cx);
+                                        });
+                                    });
+                            }
+                            d.child(btn)
+                        },
+                    )
+                    .child(rebuild_btn),
+            );
+
+        let _ = cx;
+        div()
+            .id("settings-semantic-search-card")
+            .debug_selector(|| "settings-semantic-search-card".into())
+            .mt(px(16.))
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.card)
+            .px(px(16.))
+            .pb(px(4.))
+            .child(header)
+            .child(divider(theme))
+            .child(setting_row(
+                "Enable semantic & hybrid search",
+                Some("Combine keyword matching with local vector similarity to find papers by meaning"),
+                false,
+                enable_ctrl,
+                theme,
+            ))
+            .child(setting_row(
+                "Include PDF full-text chunks",
+                Some("Embeds titles, abstracts & notes by default (~0.3 MB / 1k papers); enable to also chunk PDFs"),
+                false,
+                pdf_ctrl,
+                theme,
+            ))
+            .child(stats_bar)
+    }
+
     fn render_local_services_card(&self, snap: &SettingsSnapshot, theme: &ThemeTokens) -> Div {
         let svc = &snap.service_status;
         let (connector_desc, connector_badge, connector_tone) = if cfg!(target_arch = "wasm32") {
@@ -11123,6 +11443,18 @@ fn extra_settings_path() -> PathBuf {
     user_data_dir().join("settings-extra.ini")
 }
 
+fn format_semantic_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.2} MB", bytes as f64 / MB)
+    }
+}
+
 fn resolve_data_directory(snap: &SettingsSnapshot) -> PathBuf {
     if !snap.is_demo && !snap.db_path.trim().is_empty() && snap.db_path != ":memory:" {
         if let Some(parent) = Path::new(&snap.db_path).parent() {
@@ -11554,6 +11886,16 @@ mod tests {
                 matches.iter().map(|m| m.id).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn format_semantic_bytes_formats_b_kb_mb() {
+        assert_eq!(format_semantic_bytes(0), "0 B");
+        assert_eq!(format_semantic_bytes(512), "512 B");
+        assert_eq!(format_semantic_bytes(1024), "1.0 KB");
+        assert_eq!(format_semantic_bytes(307_200), "300.0 KB");
+        assert_eq!(format_semantic_bytes(1_048_576), "1.00 MB");
+        assert_eq!(format_semantic_bytes(2_621_440), "2.50 MB");
     }
 
     #[test]

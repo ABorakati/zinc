@@ -143,6 +143,7 @@ pub enum QuickSearchMode {
     Fields,
     Everything,
     Fulltext,
+    Semantic,
 }
 
 impl QuickSearchMode {
@@ -151,6 +152,7 @@ impl QuickSearchMode {
         QuickSearchMode::Fields,
         QuickSearchMode::Everything,
         QuickSearchMode::Fulltext,
+        QuickSearchMode::Semantic,
     ];
 
     pub fn label(self) -> &'static str {
@@ -159,6 +161,7 @@ impl QuickSearchMode {
             Self::Fields => "All Fields & Tags",
             Self::Everything => "Everything",
             Self::Fulltext => "Full text",
+            Self::Semantic => "Semantic & Hybrid",
         }
     }
 
@@ -168,8 +171,20 @@ impl QuickSearchMode {
             Self::Fields => Some("fields"),
             Self::Everything => Some("everything"),
             Self::Fulltext => None,
+            Self::Semantic => None,
         }
     }
+}
+
+/// Enriched neighbor returned by `AppState::similar_items_in_library`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimilarLibraryItem {
+    pub key: String,
+    pub title: String,
+    pub creators_summary: String,
+    pub year: Option<i64>,
+    pub item_type: String,
+    pub score: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1334,6 +1349,13 @@ pub struct PersistedPrefs {
     /// Last installed Zinc release version the user has seen (for the post-update What's New modal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_version: Option<String>,
+    /// Semantic & Hybrid search settings (Zotero #6012-compatible).
+    #[serde(default = "default_true")]
+    pub semantic_search_enabled: bool,
+    #[serde(default)]
+    pub semantic_index_pdf_chunks: bool,
+    #[serde(default)]
+    pub semantic_endpoint_url: String,
 }
 
 impl Default for PersistedPrefs {
@@ -1425,6 +1447,9 @@ impl Default for PersistedPrefs {
             watched_documents: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
             last_seen_version: None,
+            semantic_search_enabled: true,
+            semantic_index_pdf_chunks: false,
+            semantic_endpoint_url: String::new(),
         }
     }
 }
