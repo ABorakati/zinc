@@ -94,7 +94,8 @@ pub use universal_cite::{
 };
 pub use cite_jobs::{
     CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample, compute_cite_preview,
-    compute_cite_preview_items, runtime_engine, sample_preview_item, sample_preview_items,
+    compute_cite_preview_items, format_quote_with_citation, runtime_engine, sample_preview_item,
+    sample_preview_items,
 };
 use cite_jobs::{format_copy_payload, is_cite_section};
 mod add_identifier;

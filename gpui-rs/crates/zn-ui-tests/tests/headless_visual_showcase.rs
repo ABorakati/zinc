@@ -540,3 +540,189 @@ fn capture_zotero_10_11_showcase() {
 
     println!("Zotero 10/11 showcase saved to {}", out_dir.display());
 }
+
+#[test]
+#[ignore]
+fn capture_endnote_mendeley_showcase() {
+    use zn_base::traits::SqlValue;
+    use zn_ui_itempane::{ItemPaneView, RelatedSubTab};
+
+    let out_dir = std::env::var("ZN_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp/zinc-endnote-mendeley-showcase"));
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
+        Arc::new(ZincAssets::discover()),
+        || gpui_platform::current_headless_renderer(),
+    );
+    cx.update(|app| {
+        register_bundled_fonts(app);
+    });
+
+    let mut app_state = AppState::open(None, true).expect("open demo library");
+    app_state.theme_mode = ThemeMode::Light;
+    app_state.left_open = true;
+    app_state.right_open = true;
+    app_state.reload_items_sync();
+
+    // Seed a multi-page `\x0c`-delimited fulltext PDF entry on the first demo item's PDF so FTS
+    // resolves the exact matching attachment & page 3.
+    if let Some((parent_key, att_key)) = app_state.items.first().and_then(|it| {
+        it.primary_attachment
+            .as_ref()
+            .map(|p| (it.key.clone(), p.key.clone()))
+    }) {
+        let _ = app_state.db().execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at)
+             VALUES(?1, ?2, 'hayro-pages', '2026-12-21T00:00:00Z')
+             ON CONFLICT(attachment_key) DO UPDATE SET content = excluded.content",
+            &[
+                SqlValue::Text(att_key),
+                SqlValue::Text(
+                    "Page one background introduction.\x0cPage two study design and cohort.\x0cPage three randomized hepatobiliary recovery outcomes achieved p < 0.001."
+                        .into(),
+                ),
+            ],
+        );
+        let _ = zn_search::search::fts::index_item(&*app_state.db(), &parent_key);
+    }
+
+    let tokens = app_state.build_theme_tokens();
+    cx.update(|app| app.set_global(tokens));
+    let state = cx.update(|app| app.new(|_| app_state));
+
+    let state_for_view = state.clone();
+    let window = cx
+        .open_window(size(px(W), px(H)), move |_, app| {
+            app.new(|cx| ZincApp::new(state_for_view, cx))
+        })
+        .expect("open offscreen window");
+    let win: AnyWindowHandle = window.into();
+
+    let gif_dir = out_dir.join("frames_em");
+    let _ = std::fs::create_dir_all(&gif_dir);
+    let mut gf = 0usize;
+
+    // Warm up
+    draw_and_save(&mut cx, win, &out_dir.join("_warmup.png"));
+
+    // 1. Exact Matching PDF & Page in Full-Text Search (p. 3 badge!)
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.set_qmode(QuickSearchMode::Fulltext, cx);
+            st.set_filter_query("hepatobiliary".into(), cx);
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("e01-fts-exact-page-hit.png"));
+    draw_and_save(&mut cx, win, &gif_dir.join(format!("frame_{gf:02}.png")));
+    gf += 1;
+
+    // Clear FTS search back to normal library view
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.set_qmode(QuickSearchMode::TitleCreatorYear, cx);
+            st.set_filter_query(String::new(), cx);
+        });
+    });
+
+    // 2. Cite from PDF -> Quote + Citation in Word (toast + prefilled Universal Citation Manager)
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            if let Some(item) = st.items.first().cloned() {
+                st.cite_quote_in_word(
+                    &item.key,
+                    "Enhanced recovery protocols reduced postoperative hospital stay by 2.4 days without increasing readmissions.",
+                    Some("3".into()),
+                    cx,
+                );
+            }
+        });
+    });
+    draw_and_save(&mut cx, win, &gif_dir.join(format!("frame_{gf:02}.png")));
+    gf += 1;
+
+    let state_for_cite = state.clone();
+    let cite_win = cx
+        .open_window(size(px(600.0), px(660.0)), move |_, app| {
+            app.new(|cx| zn_ui_chrome::IntegrationDialogView::new(state_for_cite, true, cx))
+        })
+        .expect("open headless citation dialog window");
+    draw_and_save(
+        &mut cx,
+        cite_win.into(),
+        &out_dir.join("e02-cite-quote-dialog.png"),
+    );
+
+    // Dismiss integration dialog
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.open_dialog = None;
+            cx.notify();
+        });
+    });
+
+    // 3. Item Pane Related section: Cited By & Related Records (single-section panel so Related is front and center)
+    let state_for_rel = state.clone();
+    let rel_win = cx
+        .open_window(size(px(440.0), px(640.0)), move |_, app| {
+            app.new(|cx| ItemPaneView::new_section(state_for_rel, zn_ui_state::ItemSection::Related, cx))
+        })
+        .expect("open headless related section window");
+
+    // 3a. Cited By tab in Item Pane Related section
+    let _ = cx.update_window(rel_win.into(), |view, _win, app| {
+        if let Ok(ip) = view.downcast::<ItemPaneView>() {
+            ip.update(app, |pane, cx| {
+                pane.set_related_tab(RelatedSubTab::CitedBy, cx);
+            });
+        }
+    });
+    draw_and_save(&mut cx, rel_win.into(), &out_dir.join("e03-itempane-cited-by.png"));
+
+    // 3b. Related Records tab in Item Pane Related section
+    let _ = cx.update_window(rel_win.into(), |view, _win, app| {
+        if let Ok(ip) = view.downcast::<ItemPaneView>() {
+            ip.update(app, |pane, cx| {
+                pane.set_related_tab(RelatedSubTab::RelatedRecords, cx);
+            });
+        }
+    });
+    draw_and_save(
+        &mut cx,
+        rel_win.into(),
+        &out_dir.join("e04-itempane-related-records.png"),
+    );
+
+    // 4. Author Auto-Suggest in Item Pane Info section (Add Creator -> typing "s" suggests authors!)
+    let state_for_ip = state.clone();
+    let ip_win = cx
+        .open_window(size(px(440.0), px(640.0)), move |_, app| {
+            app.new(|cx| ItemPaneView::new(state_for_ip, cx))
+        })
+        .expect("open headless itempane window");
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.active_itempane_section = "info".into();
+            cx.notify();
+        });
+    });
+    let _ = cx.update_window(ip_win.into(), |view, win, app| {
+        if let Ok(ip) = view.downcast::<ItemPaneView>() {
+            ip.update(app, |pane, cx| {
+                pane.test_begin_creator_edit(None, false, win, cx);
+                pane.test_set_creator_inputs("s", "", cx);
+            });
+        }
+    });
+    draw_and_save(
+        &mut cx,
+        ip_win.into(),
+        &out_dir.join("e05-itempane-author-autosuggest.png"),
+    );
+    let _ = gf;
+
+    println!("EndNote/Mendeley showcase saved to {}", out_dir.display());
+}

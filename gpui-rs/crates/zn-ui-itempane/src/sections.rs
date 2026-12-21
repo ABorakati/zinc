@@ -8,6 +8,9 @@ use gpui::{
 use serde_json::Value;
 use zn_db::db::attachments::update_attachment_fields;
 use zn_db::db::tags::TagCount;
+use zn_ui_state::backend::item_fields::{
+    CreatorSuggestion, FieldValueSuggestion, is_autosuggest_field,
+};
 use zn_ui_state::locate::{
     LocateItem, extract_pmcid, extract_pmid, normalize_pmcid, normalize_pmid, pmc_url, pmcid_of,
     pmid_of, pubmed_url,
@@ -26,6 +29,7 @@ use zn_ui_theme::{
 };
 
 use crate::plugin_view::render_plugin_section;
+use crate::related_discovery::{self, RelatedSubTab};
 use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
     attachment_icon_and_color, canonical_attachment_filename, collection_path,
@@ -691,6 +695,154 @@ fn creator_input_box(input: impl IntoElement, theme: &ThemeTokens) -> Div {
         .child(input)
 }
 
+/// Inline Quiet Paper list of previously used values for an auto-suggested metadata field
+/// (journal, publisher, place, etc.) with right-aligned frequency pills.
+fn render_field_suggestions(
+    rows: Vec<FieldValueSuggestion>,
+    highlighted: Option<usize>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement + use<> {
+    let hover_bg = theme.accent;
+    let mut list = div()
+        .id("ip-field-suggestions")
+        .debug_selector(|| "itempane-field-suggestions".into())
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(1.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .p(px(4.));
+    for (i, item) in rows.into_iter().enumerate() {
+        let pick = item.value.clone();
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("ip-field-suggest-{i}")))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(5.))
+                .px(px(8.))
+                .py(px(4.))
+                .cursor_pointer()
+                .when(highlighted == Some(i), |d| d.bg(hover_bg))
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.apply_field_suggestion(&pick, cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(item.value),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .px(px(5.))
+                        .py(px(1.))
+                        .text_size(px(10. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{}×", item.count)),
+                ),
+        );
+    }
+    list
+}
+
+/// Inline Quiet Paper list of matching creators from the library (`"Last, First"` or `"Last"`
+/// for single-field names) with right-aligned frequency pills. Clicking fills both name boxes.
+fn render_creator_suggestions(
+    rows: Vec<CreatorSuggestion>,
+    highlighted: Option<usize>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement + use<> {
+    let hover_bg = theme.accent;
+    let mut list = div()
+        .id("ip-creator-suggestions")
+        .debug_selector(|| "itempane-creator-suggestions".into())
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(1.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .p(px(4.));
+    for (i, item) in rows.into_iter().enumerate() {
+        let last = item.last_name.clone();
+        let first = item.first_name.clone();
+        let display = match (last.trim().is_empty(), first.trim().is_empty()) {
+            (false, false) => format!("{}, {}", last.trim(), first.trim()),
+            (false, true) => last.trim().to_owned(),
+            (true, false) => first.trim().to_owned(),
+            (true, true) => continue,
+        };
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("ip-creator-suggest-{i}")))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(5.))
+                .px(px(8.))
+                .py(px(4.))
+                .cursor_pointer()
+                .when(highlighted == Some(i), |d| d.bg(hover_bg))
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        cx.stop_propagation();
+                        this.apply_creator_suggestion(&last, &first, cx);
+                    }),
+                )
+                .child(icon("user", 11., theme.muted_foreground))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12. * theme.scale))
+                        .text_color(theme.foreground)
+                        .child(display),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .px(px(5.))
+                        .py(px(1.))
+                        .text_size(px(10. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{}×", item.count)),
+                ),
+        );
+    }
+    list
+}
+
 /// The name boxes of one creator: last name then first name (Zotero's order), or one box for a
 /// single-field (organisation) name, with the mode switch and, on saved rows, a remove button.
 /// `row` is `None` for the new-creator row. While `editing`, the boxes are live text inputs.
@@ -719,9 +871,30 @@ fn creator_fields_row(
         .w_full()
         .when(!editing, |d| d.border_b_1().border_color(theme.border_soft))
         .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-            if editing && ev.keystroke.key == "tab" {
-                cx.stop_propagation();
-                this.creator_tab(ev.keystroke.modifiers.shift, window, cx);
+            if !editing {
+                return;
+            }
+            match ev.keystroke.key.as_str() {
+                "down" => {
+                    if !this.creator_suggestions(cx).is_empty() {
+                        cx.stop_propagation();
+                        this.move_creator_suggestion(true, cx);
+                    }
+                }
+                "up" => {
+                    if !this.creator_suggestions(cx).is_empty() {
+                        cx.stop_propagation();
+                        this.move_creator_suggestion(false, cx);
+                    }
+                }
+                "tab" => {
+                    cx.stop_propagation();
+                    if !ev.keystroke.modifiers.shift && this.accept_creator_suggestion(cx) {
+                        return;
+                    }
+                    this.creator_tab(ev.keystroke.modifiers.shift, window, cx);
+                }
+                _ => {}
             }
         }));
 
@@ -799,6 +972,23 @@ fn creator_fields_row(
                 this.remove_creator(&key_rm, i, cx);
             })),
         );
+    }
+    if editing {
+        let suggestions = view.creator_suggestions(cx);
+        if !suggestions.is_empty() {
+            return div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(3.))
+                .child(fields)
+                .child(render_creator_suggestions(
+                    suggestions,
+                    view.creator_suggest_index,
+                    theme,
+                    cx,
+                ));
+        }
     }
     fields
 }
@@ -942,22 +1132,56 @@ fn render_info_field_row(
         let hint = (def.editor == FieldEditor::Date)
             .then(|| date_parts_hint(view.field_input.read(cx).text()))
             .flatten();
+        let is_autosuggest = is_autosuggest_field(field_key);
+        let field_suggest_list = if is_autosuggest {
+            let suggestions = view.field_suggestions(field_key, cx);
+            (!suggestions.is_empty()).then(|| {
+                render_field_suggestions(suggestions, view.field_suggest_index, theme, cx)
+            })
+        } else {
+            None
+        };
+        let key_field = def.field.clone();
+        let input_box = div()
+            .w_full()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(theme.ring)
+            .bg(theme.background)
+            .px(px(6.))
+            .py(px(2.))
+            .when(is_autosuggest, |d| {
+                d.on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "down" => {
+                            if !this.field_suggestions(&key_field, cx).is_empty() {
+                                cx.stop_propagation();
+                                this.move_field_suggestion(&key_field, true, cx);
+                            }
+                        }
+                        "up" => {
+                            if !this.field_suggestions(&key_field, cx).is_empty() {
+                                cx.stop_propagation();
+                                this.move_field_suggestion(&key_field, false, cx);
+                            }
+                        }
+                        "tab" => {
+                            if this.accept_field_suggestion(&key_field, cx) {
+                                cx.stop_propagation();
+                            }
+                        }
+                        _ => {}
+                    }
+                }))
+            })
+            .child(view.field_input.clone());
         div()
             .flex()
             .flex_col()
             .w_full()
             .gap(px(3.))
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(theme.ring)
-                    .bg(theme.background)
-                    .px(px(6.))
-                    .py(px(2.))
-                    .child(view.field_input.clone()),
-            )
+            .child(input_box)
+            .when_some(field_suggest_list, |d, list| d.child(list))
             .when_some(hint, |d, h| d.child(date_hint_line(h, theme)))
             .into_any_element()
     } else {
@@ -3610,6 +3834,84 @@ fn related_candidate(
     (key.to_owned(), item_type.to_owned(), title, sub)
 }
 
+fn render_related_sub_tab(
+    id: &'static str,
+    icon_name: &'static str,
+    tab: RelatedSubTab,
+    active: bool,
+    badge_count: Option<usize>,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Stateful<Div> {
+    let hover_bg = if active {
+        theme.card
+    } else {
+        with_alpha(theme.foreground, 0.05)
+    };
+    let fg = if active {
+        theme.foreground
+    } else {
+        theme.muted_foreground
+    };
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || id.into())
+        .flex()
+        .flex_none()
+        .h(px(24.))
+        .items_center()
+        .gap(px(4.))
+        .rounded(px(5.))
+        .px(px(7.))
+        .cursor_pointer()
+        .when(active, |d| {
+            d.bg(theme.card)
+                .border_1()
+                .border_color(theme.border_soft)
+                .shadow(theme.sm_shadow())
+        })
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.set_related_tab(tab, cx);
+        }))
+        .child(icon(icon_name, 11., fg))
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(fg)
+                .whitespace_nowrap()
+                .child(tab.label()),
+        )
+        .when_some(badge_count.filter(|&c| c > 0), |d, c| {
+            d.child(
+                div()
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if active {
+                        theme.primary_soft
+                    } else {
+                        theme.muted
+                    })
+                    .px(px(4.5))
+                    .py(px(0.5))
+                    .text_size(px(9.5 * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active {
+                        theme.primary_deep
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .whitespace_nowrap()
+                    .child(c.to_string()),
+            )
+        })
+}
+
 pub fn render_related_section(
     view: &ItemPaneView,
     detail: &ItemDetail,
@@ -3617,15 +3919,25 @@ pub fn render_related_section(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let parent_key = data_str(detail, "key").to_owned();
+    let parent_doi = data_str(detail, "DOI").to_owned();
+    let parent_title = data_str(detail, "title").to_owned();
     let related: Vec<RelatedItem> = detail.related.clone().unwrap_or_default();
     let count = related.len() as i64;
     let adding = view.adding_related;
+    let active_tab = view.related_tab;
+    let cited_count = view
+        .discovery_cache
+        .count(&parent_key, &parent_doi, RelatedSubTab::CitedBy);
+    let related_rec_count =
+        view.discovery_cache
+            .count(&parent_key, &parent_doi, RelatedSubTab::RelatedRecords);
 
     let add_btn = render_small_action_btn("ip-rel-add-btn", "plus", "Add Related", theme)
         .when(adding, |d| {
             d.bg(theme.primary_soft).border_color(theme.primary_line)
         })
         .on_click(cx.listener(|this, _ev, window, cx| {
+            this.related_tab = RelatedSubTab::Linked;
             this.adding_related = !this.adding_related;
             if this.adding_related {
                 this.related_search_input
@@ -3649,6 +3961,56 @@ pub fn render_related_section(
         cx,
         |cx| {
             let mut wrap = div().flex().flex_col().w_full().gap(px(6.));
+
+            let sub_tabs = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(2.))
+                .w_full()
+                .rounded(px(7.))
+                .bg(theme.muted)
+                .p(px(2.))
+                .child(render_related_sub_tab(
+                    "ip-rel-tab-linked",
+                    "link-2",
+                    RelatedSubTab::Linked,
+                    active_tab == RelatedSubTab::Linked,
+                    Some(related.len()),
+                    theme,
+                    cx,
+                ))
+                .child(render_related_sub_tab(
+                    "ip-rel-tab-cited-by",
+                    "quote",
+                    RelatedSubTab::CitedBy,
+                    active_tab == RelatedSubTab::CitedBy,
+                    cited_count,
+                    theme,
+                    cx,
+                ))
+                .child(render_related_sub_tab(
+                    "ip-rel-tab-related-records",
+                    "sparkles",
+                    RelatedSubTab::RelatedRecords,
+                    active_tab == RelatedSubTab::RelatedRecords,
+                    related_rec_count,
+                    theme,
+                    cx,
+                ));
+            wrap = wrap.child(sub_tabs);
+
+            if active_tab != RelatedSubTab::Linked {
+                return wrap.child(related_discovery::render_discovery_list(
+                    view,
+                    active_tab,
+                    &parent_key,
+                    &parent_doi,
+                    &parent_title,
+                    theme,
+                    cx,
+                ));
+            }
 
             // Inline live-filtered library search picker
             if adding {

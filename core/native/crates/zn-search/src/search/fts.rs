@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::search::fold::fold_search_text;
 use crate::search::query::{
-    MatchedIn, SNIPPET_SQL, parse_query, sanitize_query, strip_html, term_to_fts,
+    MatchedIn, SNIPPET_SQL, Term, parse_query, sanitize_query, strip_html, term_to_fts,
 };
 use crate::search::quick::rebuild_quick_index;
 use zn_base::error::CoreResult;
@@ -30,6 +30,10 @@ pub struct SearchHit {
     pub snippet: String,
     pub matched_in: Vec<MatchedIn>,
     pub rank: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_attachment_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_page: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -340,6 +344,77 @@ pub fn build_fts_query(q: &str) -> String {
     sanitize_query(q)
 }
 
+fn resolve_fulltext_attachment_and_page(
+    attachments: &[(String, String)],
+    terms: &[Term],
+) -> Option<(String, Option<u32>)> {
+    if attachments.is_empty() || terms.is_empty() {
+        return None;
+    }
+
+    let folded_terms: Vec<Cow<'_, str>> = terms
+        .iter()
+        .map(|t| fold_search_text(&t.text))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if folded_terms.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(&str, usize, usize, Option<u32>)> = None;
+
+    for (att_key, content) in attachments {
+        let folded = fold_search_text(content);
+        let folded_bytes = folded.as_bytes();
+        let mut score = 0usize;
+        let mut earliest: Option<usize> = None;
+
+        for term in &folded_terms {
+            if let Some(pos) = memchr::memmem::find(folded_bytes, term.as_bytes()) {
+                score += 1;
+                earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+            }
+        }
+
+        if score == 0 {
+            for term in &folded_terms {
+                if term.contains(' ') {
+                    for word in term.split_whitespace() {
+                        if let Some(pos) = memchr::memmem::find(folded_bytes, word.as_bytes()) {
+                            score += 1;
+                            earliest = Some(earliest.map_or(pos, |e| e.min(pos)));
+                        }
+                    }
+                }
+            }
+        }
+
+        if score == 0 {
+            continue;
+        }
+
+        let first_pos = earliest.unwrap_or(0);
+        let page = if memchr::memchr(b'\x0c', folded_bytes).is_some() {
+            let count = memchr::memchr_iter(b'\x0c', &folded_bytes[..first_pos]).count();
+            Some(u32::try_from(count).unwrap_or(u32::MAX - 1).saturating_add(1))
+        } else {
+            Some(1)
+        };
+
+        let is_better = match best {
+            None => true,
+            Some((_, best_score, best_pos, _)) => {
+                score > best_score || (score == best_score && first_pos < best_pos)
+            }
+        };
+        if is_better {
+            best = Some((att_key.as_str(), score, first_pos, page));
+        }
+    }
+
+    best.map(|(key, _, _, page)| (key.to_owned(), page))
+}
+
 struct DetailRow {
     key: String,
     title: String,
@@ -449,6 +524,12 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
         if has(6) {
             matched_in.push(MatchedIn::Fulltext);
         }
+        let raw_snippet = r.get_str("snippet").unwrap_or("");
+        let snippet = if raw_snippet.contains('\x0c') {
+            raw_snippet.replace('\x0c', " ")
+        } else {
+            raw_snippet.to_owned()
+        };
         details.insert(
             rowid,
             DetailRow {
@@ -456,10 +537,49 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
                 title: r.get_str("title").unwrap_or("").to_owned(),
                 creators_summary: r.get_str("creators_summary").unwrap_or("").to_owned(),
                 year: r.get_i64("year"),
-                snippet: r.get_str("snippet").unwrap_or("").to_owned(),
+                snippet,
                 matched_in,
             },
         );
+    }
+
+    let ft_keys: Vec<String> = details
+        .values()
+        .filter(|d| d.matched_in.contains(&MatchedIn::Fulltext) && !d.key.is_empty())
+        .map(|d| d.key.clone())
+        .collect();
+    let mut ft_attachments_by_item: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if !ft_keys.is_empty() {
+        let ft_key_set: HashSet<&str> = ft_keys.iter().map(String::as_str).collect();
+        let placeholders = (1..=ft_keys.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ft_sql = format!(
+            "SELECT a.key AS key, a.parent_key AS parent_key, f.content AS content \
+             FROM items a JOIN fulltext f ON f.attachment_key = a.key \
+             WHERE (a.parent_key IN ({placeholders}) OR a.key IN ({placeholders})) \
+               AND a.deleted = 0 \
+             ORDER BY a.date_added ASC, a.key ASC"
+        );
+        let ft_params: Vec<SqlValue> = ft_keys.iter().cloned().map(SqlValue::Text).collect();
+        let ft_rows = db.query_rows(&ft_sql, &ft_params)?;
+        for fr in ft_rows {
+            let Some(att_key) = fr.get_str("key").filter(|k| !k.is_empty()) else {
+                continue;
+            };
+            let content = fr.get_str("content").unwrap_or("");
+            let owner = fr
+                .get_str("parent_key")
+                .filter(|pk| !pk.is_empty() && ft_key_set.contains(*pk))
+                .or_else(|| ft_key_set.contains(att_key).then_some(att_key));
+            if let Some(owner_key) = owner {
+                ft_attachments_by_item
+                    .entry(owner_key.to_owned())
+                    .or_default()
+                    .push((att_key.to_owned(), content.to_owned()));
+            }
+        }
     }
 
     let mut hits = Vec::with_capacity(details.len());
@@ -467,6 +587,15 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
         let Some(d) = details.remove(&rowid) else {
             continue;
         };
+        let (matched_attachment_key, matched_page) =
+            if d.matched_in.contains(&MatchedIn::Fulltext) {
+                ft_attachments_by_item
+                    .get(&d.key)
+                    .and_then(|atts| resolve_fulltext_attachment_and_page(atts, &terms))
+                    .map_or((None, None), |(k, p)| (Some(k), p))
+            } else {
+                (None, None)
+            };
         hits.push(SearchHit {
             key: d.key,
             title: d.title,
@@ -475,6 +604,8 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
             snippet: d.snippet,
             matched_in: d.matched_in,
             rank,
+            matched_attachment_key,
+            matched_page,
         });
     }
 
@@ -1172,5 +1303,56 @@ mod tests {
                 "FTS folded search failed for q={q:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolves_exact_matching_attachment_and_page_from_form_feed_boundaries() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        insert_item(
+            &db,
+            json!({
+                "key": "PARENT99",
+                "itemType": "journalArticle",
+                "title": "Unrelated parent paper",
+            }),
+            None,
+            0,
+        );
+        insert_attachment(
+            &db,
+            "ATT1",
+            "PARENT99",
+            "application/pdf",
+            Some("/tmp/att1.pdf"),
+            "2024-01-01T00:00:00Z",
+        );
+        insert_attachment(
+            &db,
+            "ATT2",
+            "PARENT99",
+            "application/pdf",
+            Some("/tmp/att2.pdf"),
+            "2024-01-02T00:00:00Z",
+        );
+        db.execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES('ATT1', ?, 'document-worker', '2024-01-01T00:00:00Z')",
+            &[SqlValue::Text("intro\x0cmethods\x0cclassical mechanics".to_owned())],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) VALUES('ATT2', ?, 'document-worker', '2024-01-02T00:00:00Z')",
+            &[SqlValue::Text("page1\x0cpage2\x0cquantum chromodynamics".to_owned())],
+        )
+        .unwrap();
+        rebuild_search_index(&db).unwrap();
+
+        let res = search_items(&db, "quantum chromodynamics", SearchOpts::default()).unwrap();
+        assert_eq!(res.total, 1);
+        let hit = &res.hits[0];
+        assert_eq!(hit.key, "PARENT99");
+        assert!(hit.matched_in.contains(&MatchedIn::Fulltext));
+        assert_eq!(hit.matched_attachment_key.as_deref(), Some("ATT2"));
+        assert_eq!(hit.matched_page, Some(3));
+        assert!(!hit.snippet.contains('\x0c'));
     }
 }

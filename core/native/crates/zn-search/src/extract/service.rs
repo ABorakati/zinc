@@ -188,6 +188,13 @@ fn clean_extracted_text_exact(raw: &str) -> String {
                 hws_buf.clear();
                 out.push('\n');
             }
+            '\u{000C}' => {
+                if !hws_buf.is_empty() {
+                    out.push_str(&hws_buf);
+                    hws_buf.clear();
+                }
+                out.push('\u{000C}');
+            }
             _ => {
                 if !hws_buf.is_empty() {
                     out.push_str(&hws_buf);
@@ -201,7 +208,8 @@ fn clean_extracted_text_exact(raw: &str) -> String {
         out.push_str(&hws_buf);
     }
     let _ = clean_extracted_text;
-    out.trim().to_owned()
+    out.trim_matches(|c: char| c.is_whitespace() && c != '\u{000C}')
+        .to_owned()
 }
 
 fn classify_pdf_error(err: CoreError) -> ExtractError {
@@ -307,13 +315,13 @@ pub fn extract_fulltext_with(
             Kind::Pdf => {
                 #[cfg(feature = "pdf-hayro")]
                 {
-                    let result = zn_pdf::pdf_hayro::extract_pdf_text(
+                    let result = zn_pdf::pdf_hayro::extract_pdf_pages(
                         &bytes,
                         Some(limits.pdf_pages),
                         Some(limits.characters),
                     )
                     .map_err(classify_pdf_error)?;
-                    (result.text, Some(result.total_pages))
+                    (result.pages.join("\u{000C}"), Some(result.total_pages))
                 }
                 #[cfg(not(feature = "pdf-hayro"))]
                 {

@@ -65,7 +65,7 @@ pub fn integration_dialog_desired_size(
     match kind {
         UNIVERSAL_CITE_DIALOG_KIND => {
             if has_cluster_items {
-                (600.0, 620.0)
+                (600.0, 660.0)
             } else {
                 (600.0, 440.0)
             }
@@ -5801,7 +5801,7 @@ mod tests {
         assert_eq!((w_empty, h_empty), (600.0, 440.0));
         assert_eq!(
             integration_dialog_desired_size(UNIVERSAL_CITE_DIALOG_KIND, true, false),
-            (600.0, 620.0)
+            (600.0, 660.0)
         );
     }
 

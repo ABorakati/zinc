@@ -949,8 +949,13 @@ impl NewTabView {
             } else {
                 self.state.update(cx, |st, cx| {
                     if let Some(hit) = st.fulltext_hits.get(idx).cloned() {
-                        let (plain, _) = parse_snippet(&hit.snippet);
-                        let page_idx = extract_page_index(&plain);
+                        let page_idx = hit
+                            .matched_page
+                            .map(|p| p.saturating_sub(1) as usize)
+                            .unwrap_or_else(|| {
+                                let (plain, _) = parse_snippet(&hit.snippet);
+                                extract_page_index(&plain)
+                            });
                         open_fulltext_hit(st, &hit, page_idx, &query, &tab_id, cx);
                     }
                 });
@@ -3142,8 +3147,14 @@ impl NewTabView {
         };
 
         let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
-        let page_hint = extract_page_hint(&raw_plain);
-        let page_idx = extract_page_index(&raw_plain);
+        let page_hint = hit
+            .matched_page
+            .map(|p| format!("p. {p}"))
+            .or_else(|| extract_page_hint(&raw_plain));
+        let page_idx = hit
+            .matched_page
+            .map(|p| p.saturating_sub(1) as usize)
+            .unwrap_or_else(|| extract_page_index(&raw_plain));
         let (truncated_plain, mark_ranges) =
             truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 380);
         let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
@@ -3735,6 +3746,15 @@ fn open_fulltext_hit(
     };
     let q_opt = (!query.trim().is_empty()).then(|| query.trim().to_owned());
     st.pending_reader_jump = Some((hit.key.clone(), page_idx, q_opt));
+
+    if let Some(att_key) = hit
+        .matched_attachment_key
+        .as_deref()
+        .filter(|k| !k.is_empty())
+    {
+        st.open_attachment_replacing_new_tab(att_key, hit_title, &hit.key, tab_id, cx);
+        return;
+    }
 
     if let Some(att_key) = st
         .items

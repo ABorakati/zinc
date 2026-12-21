@@ -85,8 +85,14 @@ pub fn render_fulltext_view(
                 .collect();
 
             let (raw_plain, raw_mark_ranges) = parse_snippet(&hit.snippet);
-            let page_hint = extract_page_hint(&raw_plain);
-            let page_idx = extract_page_index(&raw_plain);
+            let page_hint = hit
+                .matched_page
+                .map(|p| format!("p. {p}"))
+                .or_else(|| extract_page_hint(&raw_plain));
+            let page_idx = hit
+                .matched_page
+                .map(|p| p.saturating_sub(1) as usize)
+                .unwrap_or_else(|| extract_page_index(&raw_plain));
             let (truncated_plain, mark_ranges) =
                 truncate_snippet_preserving_ranges(&raw_plain, raw_mark_ranges, 420);
             let query_ranges = find_query_highlight_ranges(&truncated_plain, &query);
@@ -121,11 +127,13 @@ pub fn render_fulltext_view(
 
             let state_click = state.clone();
             let key_click = hit.key.clone();
+            let att_key_click = hit.matched_attachment_key.clone();
             let hit_title_click = title_str.clone();
             let query_click = query.clone();
 
             let state_pdf = state.clone();
             let key_pdf = hit.key.clone();
+            let att_key_pdf = hit.matched_attachment_key.clone();
             let hit_title_pdf = title_str.clone();
             let query_pdf = query.clone();
 
@@ -200,7 +208,15 @@ pub fn render_fulltext_view(
                         cx.stop_propagation();
                         state_pdf.update(cx, |st, cx| {
                             st.select_item(key_pdf.clone(), idx, false, false, cx);
-                            open_hit_pdf(st, &key_pdf, &hit_title_pdf, page_idx, &query_pdf, cx);
+                            open_hit_pdf(
+                                st,
+                                &key_pdf,
+                                att_key_pdf.as_deref(),
+                                &hit_title_pdf,
+                                page_idx,
+                                &query_pdf,
+                                cx,
+                            );
                         });
                     })
                     .child(icon("file-text", 13., open_pdf_fg))
@@ -311,6 +327,7 @@ pub fn render_fulltext_view(
                             open_hit_pdf(
                                 st,
                                 &key_click,
+                                att_key_click.as_deref(),
                                 &hit_title_click,
                                 page_idx,
                                 &query_click,
@@ -381,6 +398,7 @@ pub fn render_fulltext_view(
 fn open_hit_pdf(
     st: &mut AppState,
     item_key: &str,
+    matched_att_key: Option<&str>,
     hit_title: &str,
     page_idx: usize,
     query: &str,
@@ -388,6 +406,11 @@ fn open_hit_pdf(
 ) {
     let q_opt = (!query.trim().is_empty()).then(|| query.trim().to_owned());
     st.pending_reader_jump = Some((item_key.to_owned(), page_idx, q_opt));
+
+    if let Some(att_key) = matched_att_key.filter(|k| !k.is_empty()) {
+        st.open_attachment_tab(att_key, hit_title, item_key, cx);
+        return;
+    }
 
     if let Some(att_key) = st
         .items

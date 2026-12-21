@@ -5,6 +5,7 @@ pub mod note_tab;
 mod note_toolbar;
 pub mod plugin_view;
 mod previews;
+pub(crate) mod related_discovery;
 pub mod rich_note;
 pub mod schema_fields;
 mod sections;
@@ -20,6 +21,7 @@ pub use previews::{
     HEADER_DEFAULT_COMPACT_H, HEADER_DEFAULT_EXPANDED_H, HEADER_MAX_H, HEADER_MIN_H,
     HEADER_MINIMAL_THRESHOLD_H, HEADER_STAGE_THRESHOLD_H, TAB_LABELS_MIN_WIDTH,
 };
+pub use related_discovery::RelatedSubTab;
 pub use sections::{CitekeyRowWidths, citekey_row_widths, meta_value_width};
 
 use std::cell::{Cell, RefCell};
@@ -159,6 +161,14 @@ pub struct ItemPaneView {
     pub(crate) collection_search_input: Entity<ZnTextInput>,
     /// The tag suggestion the arrow keys moved to.
     pub(crate) tag_suggest_index: Option<usize>,
+    /// The metadata field suggestion (journal, publisher, place, etc.) the arrow keys moved to.
+    pub(crate) field_suggest_index: Option<usize>,
+    /// The creator suggestion the arrow keys moved to.
+    pub(crate) creator_suggest_index: Option<usize>,
+    /// Active sub-tab inside the Related section (`Linked`, `Cited By`, or `Related Records`).
+    pub(crate) related_tab: related_discovery::RelatedSubTab,
+    /// Bounded cache of Citing Articles and Related Records per `(item_key, doi)`.
+    pub(crate) discovery_cache: related_discovery::DiscoveryCache,
     pub(crate) bulk_collection_picker_open: bool,
     /// Built-in rich editor state (only used when "Edit notes natively" is on); see `native_note.rs`.
     pub(crate) native: native_note::NativeNote,
@@ -368,6 +378,10 @@ impl ItemPaneView {
             col_picker_scroll: ScrollHandle::new(),
             collection_search_input,
             tag_suggest_index: None,
+            field_suggest_index: None,
+            creator_suggest_index: None,
+            related_tab: related_discovery::RelatedSubTab::default(),
+            discovery_cache: related_discovery::DiscoveryCache::default(),
             bulk_collection_picker_open: false,
             native: native_note::NativeNote::default(),
             native_panel: NotePanel::None,
@@ -480,6 +494,9 @@ impl ItemPaneView {
             self.pending_type_change = None;
             self.adding_collection = false;
             self.tag_suggest_index = None;
+            self.field_suggest_index = None;
+            self.creator_suggest_index = None;
+            self.related_tab = related_discovery::RelatedSubTab::Linked;
 
             if let Some((edit_item_key, edit_field, initial_val)) = pending {
                 if prev_key.as_deref() == Some(edit_item_key.as_str()) {
@@ -492,6 +509,8 @@ impl ItemPaneView {
         } else {
             if cur_editing_field.is_none() && self.active_edit.is_some() {
                 should_notify = true;
+                self.field_suggest_index = None;
+                self.creator_suggest_index = None;
                 if let Some((edit_item_key, edit_field, initial_val)) = self.active_edit.take() {
                     let typed = self.edit_snapshot(&edit_field, cx);
                     if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
@@ -554,7 +573,26 @@ impl ItemPaneView {
         }
         let is_visible = self.only_section.is_some() || next_snapshot.right_open;
         let snapshot_changed = next_snapshot != self.last_observe_snapshot;
+        let revision_changed = next_snapshot.items_revision != self.last_observe_snapshot.items_revision;
         self.last_observe_snapshot = next_snapshot;
+
+        if revision_changed && self.related_tab != related_discovery::RelatedSubTab::Linked {
+            let (item_key, doi, items) = {
+                let s = state.read(cx);
+                match s.selected_detail.as_ref() {
+                    Some(det) => (
+                        data_str(det, "key").to_owned(),
+                        data_str(det, "DOI").to_owned(),
+                        s.items.clone(),
+                    ),
+                    None => (String::new(), String::new(), Vec::new()),
+                }
+            };
+            if !item_key.is_empty() {
+                self.discovery_cache
+                    .rematch_library(&item_key, &doi, &items);
+            }
+        }
 
         if !is_visible {
             return;
@@ -572,15 +610,39 @@ impl ItemPaneView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            TextInputEvent::Submit(_) => self.commit_field_edit(cx),
+            TextInputEvent::Submit(_) => {
+                if let Some((_, field, _)) = self.active_edit.clone() {
+                    if field.starts_with("creator:") && self.creator_suggest_index.is_some() {
+                        self.accept_creator_suggestion(cx);
+                    } else if !field.starts_with("creator:") && self.field_suggest_index.is_some() {
+                        let api_field = field.strip_prefix("header:").unwrap_or(&field);
+                        self.accept_field_suggestion(api_field, cx);
+                    }
+                }
+                self.commit_field_edit(cx);
+            }
             TextInputEvent::Cancel => self.cancel_field_edit(cx),
             TextInputEvent::Changed(_) => {
-                // The year, month and day found in a date show up as it is typed.
-                if self
-                    .active_edit
-                    .as_ref()
-                    .is_some_and(|(_, field, _)| field == "date")
-                {
+                let mut should_notify = false;
+                if let Some((_, field, _)) = self.active_edit.as_ref() {
+                    if field.starts_with("creator:") {
+                        self.creator_suggest_index = None;
+                        should_notify = true;
+                    } else {
+                        self.field_suggest_index = None;
+                        let api_field = field.strip_prefix("header:").unwrap_or(field);
+                        // The year, month and day found in a date show up as it is typed.
+                        if api_field == "date"
+                            || zn_ui_state::backend::item_fields::is_autosuggest_field(api_field)
+                        {
+                            should_notify = true;
+                        }
+                    }
+                } else {
+                    self.field_suggest_index = None;
+                    self.creator_suggest_index = None;
+                }
+                if should_notify {
                     cx.notify();
                 }
             }
@@ -608,11 +670,17 @@ impl ItemPaneView {
             }
             TextInputEvent::Cancel => {
                 self.tag_suggest_index = None;
+            self.field_suggest_index = None;
+            self.creator_suggest_index = None;
+            self.related_tab = related_discovery::RelatedSubTab::Linked;
                 input.update(cx, |inp, cx| inp.set_text("", cx));
                 cx.notify();
             }
             TextInputEvent::Changed(_) => {
                 self.tag_suggest_index = None;
+            self.field_suggest_index = None;
+            self.creator_suggest_index = None;
+            self.related_tab = related_discovery::RelatedSubTab::Linked;
                 cx.notify();
             }
         }
@@ -742,6 +810,8 @@ impl ItemPaneView {
             .last_item_key
             .clone()
             .or_else(|| self.state.read(cx).primary_selected.clone());
+        self.field_suggest_index = None;
+        self.creator_suggest_index = None;
         self.active_edit = item_key.map(|k| (k, field.to_owned(), initial.clone()));
 
         let multiline = schema_fields::FieldEditor::of(field) == schema_fields::FieldEditor::Multiline;
@@ -760,6 +830,8 @@ impl ItemPaneView {
     }
 
     pub(crate) fn commit_field_edit(&mut self, cx: &mut Context<Self>) {
+        self.field_suggest_index = None;
+        self.creator_suggest_index = None;
         let active = self.active_edit.take();
         let (item_key, field) = {
             let s = self.state.read(cx);
@@ -785,6 +857,8 @@ impl ItemPaneView {
     }
 
     pub(crate) fn cancel_field_edit(&mut self, cx: &mut Context<Self>) {
+        self.field_suggest_index = None;
+        self.creator_suggest_index = None;
         self.active_edit = None;
         self.state.update(cx, |s, cx| {
             s.editing_field = None;
@@ -940,6 +1014,8 @@ impl ItemPaneView {
                     }
                 }
             };
+            self.field_suggest_index = None;
+            self.creator_suggest_index = None;
             self.set_creator_inputs(row.two_field, row.last, row.first, cx);
             let snapshot = self.edit_snapshot(field, cx);
             self.active_edit = Some((item_key, field.to_owned(), snapshot));
@@ -1092,6 +1168,7 @@ impl ItemPaneView {
             return;
         }
         // Leave this row: save it, then open the neighbouring one.
+        self.creator_suggest_index = None;
         self.active_edit = None;
         let removed = self.apply_creator_edit(&item_key, &field, cx);
         self.state.update(cx, |s, cx| {
@@ -1196,6 +1273,7 @@ impl ItemPaneView {
             .as_ref()
             .is_some_and(|(_, f, _)| f.starts_with("creator:"))
         {
+            self.creator_suggest_index = None;
             self.active_edit = None;
         }
         self.state.update(cx, |s, cx| {
@@ -1230,6 +1308,29 @@ impl ItemPaneView {
         self.state.update(cx, |s, cx| {
             s.move_creator(item_key, from, to, cx);
         });
+    }
+
+    /// Switch the active sub-tab inside the Related section (`Linked`, `Cited By`, or
+    /// `Related Records`) and lazily load discovery entries when needed.
+    pub fn set_related_tab(&mut self, tab: RelatedSubTab, cx: &mut Context<Self>) {
+        self.related_tab = tab;
+        if tab != RelatedSubTab::Linked {
+            let (item_key, doi, title) = {
+                let s = self.state.read(cx);
+                match s.selected_detail.as_ref() {
+                    Some(det) => (
+                        data_str(det, "key").to_owned(),
+                        data_str(det, "DOI").to_owned(),
+                        data_str(det, "title").to_owned(),
+                    ),
+                    None => (String::new(), String::new(), String::new()),
+                }
+            };
+            if !item_key.is_empty() {
+                related_discovery::ensure_discovery_loaded(self, tab, &item_key, &doi, &title, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn jump_to_section(&mut self, id: &str, cx: &mut Context<Self>) {

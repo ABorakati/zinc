@@ -440,6 +440,47 @@ pub(super) fn format_copy_payload(
     (plain_parts.join("\n"), html_parts.join("\n"))
 }
 
+/// Combine a highlighted PDF quote and its formatted in-text citation (plus optional page locator).
+///
+/// Collapses internal whitespace and newlines in `quote` into single spaces, inserts `p.` or `pp.`
+/// before the closing `)` or `]` of `in_text_citation` (or appends ` (p. X)` otherwise) when
+/// `page_label` is non-empty and not already present, and wraps non-empty quotes in typographic
+/// double quotes (`“…”`).
+pub fn format_quote_with_citation(
+    quote: &str,
+    in_text_citation: &str,
+    page_label: Option<&str>,
+) -> String {
+    let clean_quote = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cit = in_text_citation.trim();
+    let page = page_label.map(str::trim).filter(|p| !p.is_empty());
+
+    let cit_with_page = match page {
+        Some(p) if !cit.is_empty() && !cit.contains(p) => {
+            let prefix = if p.contains('-') || p.contains('–') || p.contains(',') {
+                "pp."
+            } else {
+                "p."
+            };
+            if let Some(inner) = cit.strip_suffix(')') {
+                format!("{inner}, {prefix} {p})")
+            } else if let Some(inner) = cit.strip_suffix(']') {
+                format!("{inner}, {prefix} {p}]")
+            } else {
+                format!("{cit} ({prefix} {p})")
+            }
+        }
+        _ => cit.to_owned(),
+    };
+
+    match (clean_quote.is_empty(), cit_with_page.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => cit_with_page,
+        (false, true) => format!("\u{201C}{clean_quote}\u{201D}"),
+        (false, false) => format!("\u{201C}{clean_quote}\u{201D} {cit_with_page}"),
+    }
+}
+
 pub(super) fn is_cite_section(section: &str) -> bool {
     matches!(section, "cite" | "citations")
 }
@@ -594,6 +635,121 @@ impl AppState {
             let (plain, html) = job.await;
             let _ = this.update(cx, |st, cx| {
                 st.finish_citation_copy(request, plain, html, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Copy a highlighted quote together with its CSL-formatted in-text citation (and optional
+    /// page locator) to the clipboard.
+    pub fn copy_quote_with_citation(
+        &mut self,
+        item_key: &str,
+        quote: &str,
+        page_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(Some(detail)) = get_item_detail(&*self.db, item_key) else {
+            return;
+        };
+        self.spawn_quote_citation_copy(detail, quote, page_label, "Copied quote + citation", cx);
+    }
+
+    /// Copy a highlighted quote + CSL citation for Word, record the active reader page label for
+    /// `item_key`, and open the Universal Citation Picker pre-populated with that item if no other
+    /// integration dialog is already open.
+    pub fn cite_quote_in_word(
+        &mut self,
+        item_key: &str,
+        quote: &str,
+        page_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(Some(detail)) = get_item_detail(&*self.db, item_key) else {
+            return;
+        };
+        let cleaned_page = page_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        if let Some(ref p) = cleaned_page {
+            self.set_reader_item_page_label(item_key, p);
+        }
+
+        self.spawn_quote_citation_copy(
+            detail.clone(),
+            quote,
+            cleaned_page.clone(),
+            "Quote + citation ready for Word",
+            cx,
+        );
+
+        if !matches!(self.open_dialog, Some(ActiveDialog::IntegrationDialog(_))) {
+            self.universal_picker_seq = self.universal_picker_seq.saturating_add(1);
+            let id = format!(
+                "{}{}",
+                crate::UNIVERSAL_CITE_DIALOG_PREFIX,
+                self.universal_picker_seq
+            );
+            let format = self.effective_universal_picker_format();
+            let cols = zn_db::db::keys::derive_columns(&detail.data);
+            let year = cols.year.map(|y| y.to_string()).unwrap_or_default();
+            let payload = json!({
+                "style": self.cite_style,
+                "format": format.id(),
+                "latexCommand": self.universal_picker_latex_command,
+                "items": [{
+                    "key": item_key,
+                    "title": cols.title,
+                    "creators": cols.creators_summary,
+                    "year": year,
+                    "locator": cleaned_page.unwrap_or_default(),
+                    "label": "page",
+                }],
+            });
+            let dlg = zn_services::PendingIntegrationDialog {
+                id,
+                secret: String::new(),
+                kind: crate::UNIVERSAL_CITE_DIALOG_KIND.to_owned(),
+                payload,
+            };
+            self.open_dialog = Some(ActiveDialog::IntegrationDialog(dlg));
+            cx.notify();
+        }
+    }
+
+    fn spawn_quote_citation_copy(
+        &mut self,
+        detail: ItemDetail,
+        quote: &str,
+        page_label: Option<String>,
+        toast_title: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = Arc::clone(&self.cite_runtime);
+        let engine = runtime_engine(self.cite_engine);
+        let style = self.cite_style.clone();
+        let quote = quote.to_owned();
+        let job = cx.background_spawn(async move {
+            let (plain, _) = format_copy_payload(
+                &runtime,
+                engine,
+                &style,
+                std::slice::from_ref(&detail),
+                false,
+                false,
+            );
+            format_quote_with_citation(&quote, &plain, page_label.as_deref())
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let combined = job.await;
+            let _ = this.update(cx, |st, cx| {
+                if combined.trim().is_empty() {
+                    return;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(combined.clone()));
+                st.toast(toast_title, Some(combined), ToastKind::Success, cx);
             });
         })
         .detach();
@@ -871,5 +1027,71 @@ mod tests {
 
         let fallback = sample_preview_items(CitePreviewSample::Selected, None);
         assert_eq!(fallback, vec![sample_preview_item()]);
+    }
+
+    #[test]
+    fn format_quote_with_citation_handles_styles_pages_and_whitespace() {
+        // Parenthetical APA with single page.
+        assert_eq!(
+            format_quote_with_citation("A key finding.", "(Smith et al., 2026)", Some("14")),
+            "\u{201C}A key finding.\u{201D} (Smith et al., 2026, p. 14)"
+        );
+
+        // Numeric Vancouver bracketed style.
+        assert_eq!(
+            format_quote_with_citation("Evidence shows benefit.", "[1]", Some("14")),
+            "\u{201C}Evidence shows benefit.\u{201D} [1, p. 14]"
+        );
+
+        // Page ranges and comma lists use "pp.".
+        assert_eq!(
+            format_quote_with_citation("Long excerpt.", "(Smith, 2026)", Some("12-15")),
+            "\u{201C}Long excerpt.\u{201D} (Smith, 2026, pp. 12-15)"
+        );
+        assert_eq!(
+            format_quote_with_citation("En-dash range.", "(Smith, 2026)", Some("12\u{2013}15")),
+            "\u{201C}En-dash range.\u{201D} (Smith, 2026, pp. 12\u{2013}15)"
+        );
+        assert_eq!(
+            format_quote_with_citation("Multiple pages.", "(Smith, 2026)", Some("12, 14")),
+            "\u{201C}Multiple pages.\u{201D} (Smith, 2026, pp. 12, 14)"
+        );
+
+        // Plain non-bracketed citation appends parenthetical locator.
+        assert_eq!(
+            format_quote_with_citation("Inline quote.", "Smith 2026", Some("14")),
+            "\u{201C}Inline quote.\u{201D} Smith 2026 (p. 14)"
+        );
+
+        // Whitespace and newlines collapse into single spaces.
+        assert_eq!(
+            format_quote_with_citation("  Line\none\n\n  two\tthree  ", "(Smith, 2026)", Some("14")),
+            "\u{201C}Line one two three\u{201D} (Smith, 2026, p. 14)"
+        );
+
+        // Empty or missing page leaves citation unchanged; duplicate page is not repeated.
+        assert_eq!(
+            format_quote_with_citation("Quote.", "(Smith, 2026)", None),
+            "\u{201C}Quote.\u{201D} (Smith, 2026)"
+        );
+        assert_eq!(
+            format_quote_with_citation("Quote.", "(Smith, 2026)", Some("   ")),
+            "\u{201C}Quote.\u{201D} (Smith, 2026)"
+        );
+        assert_eq!(
+            format_quote_with_citation("Quote.", "(Smith, 2026, p. 14)", Some("14")),
+            "\u{201C}Quote.\u{201D} (Smith, 2026, p. 14)"
+        );
+
+        // Empty quote returns only formatted citation; empty citation returns quoted text.
+        assert_eq!(
+            format_quote_with_citation("  \n\t ", "(Smith, 2026)", Some("14")),
+            "(Smith, 2026, p. 14)"
+        );
+        assert_eq!(
+            format_quote_with_citation("Only quote.", "", Some("14")),
+            "\u{201C}Only quote.\u{201D}"
+        );
+        assert_eq!(format_quote_with_citation("", "", None), "");
     }
 }

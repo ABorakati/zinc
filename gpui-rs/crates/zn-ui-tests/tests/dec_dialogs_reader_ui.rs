@@ -342,15 +342,15 @@ fn standalone_integration_dialog_flag_suppresses_main_overlay_and_resizes_floati
     // Verify window spec and dynamic sizing invariants directly.
     assert_eq!(
         integration_dialog_window_spec("citation", false, false),
-        ("Zinc — Add Citation", 560.0, 340.0)
+        ("Zinc — Add Citation", 600.0, 390.0)
     );
     assert_eq!(
         integration_dialog_window_spec("citation", true, false),
-        ("Zinc — Edit Citation", 560.0, 510.0)
+        ("Zinc — Edit Citation", 600.0, 580.0)
     );
     assert_eq!(
         integration_dialog_window_spec("citation", false, true),
-        ("Zinc — Insert Note", 560.0, 340.0)
+        ("Zinc — Insert Note", 600.0, 390.0)
     );
     assert_eq!(
         integration_dialog_window_spec("prefs", false, false),
@@ -358,11 +358,11 @@ fn standalone_integration_dialog_flag_suppresses_main_overlay_and_resizes_floati
     );
     assert_eq!(
         integration_dialog_desired_size("citation", false, false),
-        (560.0, 340.0)
+        (600.0, 390.0)
     );
     assert_eq!(
         integration_dialog_desired_size("citation", true, false),
-        (560.0, 510.0)
+        (600.0, 580.0)
     );
     assert_eq!(
         integration_dialog_desired_size("prefs", false, false),
@@ -420,12 +420,12 @@ fn standalone_integration_dialog_flag_suppresses_main_overlay_and_resizes_floati
         let float_state = state.clone();
         let (floating, vcx) =
             cx.add_window_view(move |_, cx| IntegrationDialogView::new(float_state, true, cx));
-        draw_frames(vcx, &floating, 560.0, 340.0, 2);
+        draw_frames(vcx, &floating, 600.0, 390.0, 2);
         let bounds_empty = vcx.update(|window, _| window.bounds().size);
         assert_eq!(
             (f32::from(bounds_empty.width), f32::from(bounds_empty.height)),
-            (560.0, 340.0),
-            "empty floating citation picker must size to compact 560x340"
+            (600.0, 390.0),
+            "empty floating citation picker must size to compact 600x390"
         );
 
         // Switch to an existing citation cluster -> expands to 560x510.
@@ -454,15 +454,15 @@ fn standalone_integration_dialog_flag_suppresses_main_overlay_and_resizes_floati
             }));
             cx.notify();
         });
-        draw_frames(vcx, &floating, 560.0, 510.0, 2);
+        draw_frames(vcx, &floating, 600.0, 580.0, 2);
         let bounds_cluster = vcx.update(|window, _| window.bounds().size);
         assert_eq!(
             (
                 f32::from(bounds_cluster.width),
                 f32::from(bounds_cluster.height)
             ),
-            (560.0, 510.0),
-            "populated floating citation picker must expand to 560x510"
+            (600.0, 580.0),
+            "populated floating citation picker must expand to 600x580"
         );
 
         // Switch to Document Preferences -> resizes to 580x610.
@@ -566,15 +566,13 @@ fn top_bar_renders_compact_right_controls_without_status_badges_across_widths(
                 let right_left = f32::from(right_controls.origin.x);
                 let right_w = f32::from(right_controls.size.width);
                 let right_edge = right_left + right_w;
-                let expected_right_w = if viewport_w < 500.0 { 58.0 } else { 60.0 };
-
+                assert!(
+                    right_w >= 56.0 && right_w <= 136.0,
+                    "right controls should only hold compact icon buttons (pane toggle, split controls, settings gear), got {right_w:.1}px at width={viewport_w} sync={sync_state:?}"
+                );
                 assert!(
                     row_w <= viewport_w + 0.5 && f32::from(main_row.size.height) > 0.0,
                     "main row bounds invalid at width={viewport_w} sync={sync_state:?}: {main_row:?}"
-                );
-                assert!(
-                    (right_w - expected_right_w).abs() <= 1.5,
-                    "right controls should only hold pane toggle + settings gear (~{expected_right_w}px), got {right_w:.1}px at width={viewport_w} sync={sync_state:?}"
                 );
                 assert!(
                     right_edge <= viewport_w + 0.5,

@@ -1513,6 +1513,88 @@ pub fn demo_cited_by_for_title(title: &str) -> Vec<CitedByEntry> {
     ]
 }
 
+/// Provides 3 realistic related-work records for offline demo mode and headless tests.
+pub fn demo_related_works_for_title(title: &str) -> Vec<CitedByEntry> {
+    let topic = if title.trim().is_empty() {
+        "Enhanced Recovery After Surgery Protocols"
+    } else {
+        title.trim()
+    };
+    vec![
+        CitedByEntry {
+            title: format!("Systematic Review and Meta-Analysis of {topic}"),
+            authors: vec!["Ferraro L".into(), "Desai P".into(), "Houghton J".into()],
+            year: Some("2024".into()),
+            venue: Some("The Lancet Gastroenterology & Hepatology".into()),
+            doi: Some("10.1016/s2468-1253(24)00188-4".into()),
+            citation_count: Some(134),
+            in_library_key: None,
+        },
+        CitedByEntry {
+            title: "Comparative Effectiveness of Standardized Perioperative Care Pathways: A Stepped-Wedge Trial"
+                .into(),
+            authors: vec!["Benson K".into(), "Takahashi Y".into(), "Moreau C".into()],
+            year: Some("2023".into()),
+            venue: Some("JAMA Surgery".into()),
+            doi: Some("10.1001/jamasurg.2023.4182".into()),
+            citation_count: Some(89),
+            in_library_key: None,
+        },
+        CitedByEntry {
+            title: "Machine-Learning Risk Stratification for Postoperative Complications in High-Volume Centres"
+                .into(),
+            authors: vec![
+                "Ramesh N".into(),
+                "Vogel T".into(),
+                "Osei K".into(),
+                "Park H".into(),
+            ],
+            year: Some("2025".into()),
+            venue: Some("Nature Medicine".into()),
+            doi: Some("10.1038/s41591-025-03104-x".into()),
+            citation_count: Some(56),
+            in_library_key: None,
+        },
+    ]
+}
+
+/// Extract, normalize, validate, deduplicate, and cap OpenAlex `related_works` IDs.
+///
+/// Accepts full OpenAlex URLs (`https://openalex.org/W...`, `http://openalex.org/W...`)
+/// or bare `W...` IDs. Strictly rejects any value that is not ASCII `'W'` followed by
+/// one or more ASCII digits so untrusted values cannot inject OpenAlex filter parameters.
+pub fn parse_openalex_related_ids(work_json: &Value, max: usize) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let Some(arr) = work_json.get("related_works").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in arr {
+        let Some(raw) = entry.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        let candidate = trimmed
+            .strip_prefix("https://openalex.org/")
+            .or_else(|| trimmed.strip_prefix("http://openalex.org/"))
+            .unwrap_or(trimmed);
+        let bytes = candidate.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'W' || !bytes[1..].iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        if seen.insert(candidate.to_owned()) {
+            out.push(candidate.to_owned());
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Percent-encode a DOI for safe embedding in Crossref and OpenAlex API URLs.
 ///
 /// Encodes every byte outside RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`),
@@ -1583,6 +1665,31 @@ fn http_get_json(agent: &Agent, url: &str) -> Result<Value> {
     serde_json::from_slice(&body).context("failed decoding JSON response")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_openalex_entries(page: &Value) -> Vec<CitedByEntry> {
+    let Some(results) = page.get("results").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|w| {
+            let core = oa_work_to_ref(w);
+            let title = core.title.filter(|t| !t.trim().is_empty())?;
+            Some(CitedByEntry {
+                title,
+                authors: core.authors.unwrap_or_default(),
+                year: core.year.map(|y| y.to_string()),
+                venue: core.venue,
+                doi: core.doi,
+                citation_count: core
+                    .cited_by_count
+                    .and_then(|c| u64::try_from(c).ok()),
+                in_library_key: None,
+            })
+        })
+        .collect()
+}
+
 /// Fetch works citing `doi` from OpenAlex (`ureq` with a 5-second timeout).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_openalex_cited_by(doi: &str) -> Result<Vec<CitedByEntry>> {
@@ -1603,35 +1710,41 @@ pub fn fetch_openalex_cited_by(doi: &str) -> Result<Vec<CitedByEntry>> {
         "{OPENALEX_API}/works?filter=cites:{oa_id}&sort=cited_by_count:desc&per-page=25&select={OA_SELECT}"
     );
     let page = http_get_json(&agent, &cites_url)?;
-    let Some(results) = page.get("results").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-
-    let entries = results
-        .iter()
-        .filter_map(|w| {
-            let core = oa_work_to_ref(w);
-            let title = core.title.filter(|t| !t.trim().is_empty())?;
-            Some(CitedByEntry {
-                title,
-                authors: core.authors.unwrap_or_default(),
-                year: core.year.map(|y| y.to_string()),
-                venue: core.venue,
-                doi: core.doi,
-                citation_count: core
-                    .cited_by_count
-                    .and_then(|c| u64::try_from(c).ok()),
-                in_library_key: None,
-            })
-        })
-        .collect();
-    Ok(entries)
+    Ok(parse_openalex_entries(&page))
 }
 
 /// Browser/WASM stub: synchronous `ureq` OpenAlex lookup is disabled on `wasm32`.
 #[cfg(target_arch = "wasm32")]
 pub fn fetch_openalex_cited_by(_doi: &str) -> Result<Vec<CitedByEntry>> {
     bail!("Online OpenAlex lookup is unavailable in the browser build")
+}
+
+/// Fetch works related to `doi` from OpenAlex in one batched request (`ureq`, 5s timeout).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_openalex_related_works(doi: &str) -> Result<Vec<CitedByEntry>> {
+    let Some(clean_doi) = normalize_doi(doi) else {
+        bail!("invalid DOI: {doi}");
+    };
+    let agent = build_http_agent();
+    let work_url = openalex_work_url(&clean_doi, "id,related_works,cited_by_count");
+    let work_json = http_get_json(&agent, &work_url)?;
+    let ids = parse_openalex_related_ids(&work_json, 15);
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let related_url = format!(
+        "{OPENALEX_API}/works?filter=openalex:{}&sort=cited_by_count:desc&per-page=15&select={OA_SELECT}",
+        ids.join("|")
+    );
+    let page = http_get_json(&agent, &related_url)?;
+    Ok(parse_openalex_entries(&page))
+}
+
+/// Browser/WASM stub: synchronous `ureq` OpenAlex lookup is disabled on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn fetch_openalex_related_works(_doi: &str) -> Result<Vec<CitedByEntry>> {
+    Ok(Vec::new())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2230,6 +2343,66 @@ mod tests {
         let entries = demo_cited_by_for_title("Quiet Paper Demo");
         assert_eq!(entries.len(), 3);
         assert!(entries.iter().all(|e| !e.title.is_empty() && !e.authors.is_empty()));
+    }
+
+    #[test]
+    fn demo_related_works_returns_three_realistic_entries() {
+        let entries = demo_related_works_for_title("Liver Graft Survival");
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].title.contains("Liver Graft Survival"));
+        assert!(entries.iter().all(|e| {
+            !e.title.is_empty()
+                && !e.authors.is_empty()
+                && e.year.as_deref().is_some_and(|y| !y.is_empty())
+                && e.venue.as_deref().is_some_and(|v| !v.is_empty())
+                && e.doi.as_deref().is_some_and(|d| d.starts_with("10."))
+                && e.citation_count.is_some()
+                && e.in_library_key.is_none()
+        }));
+
+        let fallback = demo_related_works_for_title("   ");
+        assert_eq!(fallback.len(), 3);
+        assert!(
+            fallback[0]
+                .title
+                .contains("Enhanced Recovery After Surgery Protocols")
+        );
+    }
+
+    #[test]
+    fn parse_openalex_related_ids_normalizes_dedups_caps_and_rejects_injection() {
+        let work = json!({
+            "related_works": [
+                "https://openalex.org/W2741809807",
+                "http://openalex.org/W12345",
+                "W2741809807",
+                "  https://openalex.org/W999999  ",
+                "W2741809807|W999",
+                "W123,filter=x",
+                "https://openalex.org/W123?per-page=100",
+                "https://openalex.org/W123&sort=title",
+                "w54321",
+                "A12345",
+                "W",
+                "",
+                12345,
+                null,
+                "W44444",
+                "W55555"
+            ]
+        });
+
+        assert_eq!(
+            parse_openalex_related_ids(&work, 4),
+            vec!["W2741809807", "W12345", "W999999", "W44444"]
+        );
+        assert_eq!(
+            parse_openalex_related_ids(&work, 10),
+            vec!["W2741809807", "W12345", "W999999", "W44444", "W55555"]
+        );
+        assert!(parse_openalex_related_ids(&work, 0).is_empty());
+        assert!(parse_openalex_related_ids(&json!({}), 15).is_empty());
+        assert!(parse_openalex_related_ids(&json!({"related_works": "W123"}), 15).is_empty());
     }
 
     #[test]

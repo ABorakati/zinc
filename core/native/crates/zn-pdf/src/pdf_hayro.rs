@@ -38,6 +38,14 @@ pub struct PdfTextResult {
     pub indexed_pages: u32,
 }
 
+/// Result of extracting normalized text per page from a PDF document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfPagesResult {
+    pub pages: Vec<String>,
+    pub total_pages: u32,
+    pub indexed_pages: u32,
+}
+
 /// Options controlling PDF text and structured page extraction.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -1722,6 +1730,78 @@ pub fn extract_pdf_text(
     extract_pdf_text_inner(bytes, max_pages, max_chars, None)
 }
 
+/// Extract normalized plain text for each page from PDF bytes using `hayro-syntax` +
+/// `hayro-interpret`, preserving per-page boundaries (including empty pages) while respecting
+/// `max_pages` and the cumulative `max_chars` budget across pages.
+pub fn extract_pdf_pages(
+    bytes: &[u8],
+    max_pages: Option<usize>,
+    max_chars: Option<usize>,
+) -> CoreResult<PdfPagesResult> {
+    let pdf = load_pdf(bytes, None)?;
+
+    let pages = pdf.pages();
+    let total_pages = u32::try_from(pages.len()).unwrap_or(u32::MAX);
+    let page_limit = max_pages.unwrap_or(pages.len()).min(pages.len());
+
+    if page_limit == 0 || max_chars == Some(0) {
+        return Ok(PdfPagesResult {
+            pages: Vec::new(),
+            total_pages,
+            indexed_pages: 0,
+        });
+    }
+
+    let mut cache = InterpreterCache::new();
+    let mut out_pages = Vec::with_capacity(page_limit);
+    let mut used_chars = 0usize;
+    let mut indexed_pages = 0u32;
+
+    for page in pages.iter().take(page_limit) {
+        let raw_page_text =
+            match catch_unwind(AssertUnwindSafe(|| extract_page_text(page, &cache))) {
+                Ok(t) => t,
+                Err(_) => {
+                    // Reset cache in case a RefCell borrow was active during panic.
+                    cache = InterpreterCache::new();
+                    String::new()
+                }
+            };
+        let mut page_text = normalize_fulltext(&raw_page_text);
+        if page_text.contains('\u{000C}') {
+            page_text = page_text.replace('\u{000C}', " ");
+        }
+        indexed_pages = indexed_pages.saturating_add(1);
+
+        let sep = usize::from(!out_pages.is_empty());
+        if let Some(limit) = max_chars {
+            let remaining = limit.saturating_sub(used_chars.saturating_add(sep));
+            if remaining == 0 {
+                break;
+            }
+            let page_chars = page_text.chars().count();
+            if page_chars > remaining {
+                truncate_chars(&mut page_text, remaining);
+                used_chars = limit;
+            } else {
+                used_chars = used_chars.saturating_add(sep).saturating_add(page_chars);
+            }
+        }
+        out_pages.push(page_text);
+        if let Some(limit) = max_chars {
+            if used_chars >= limit {
+                break;
+            }
+        }
+    }
+
+    Ok(PdfPagesResult {
+        pages: out_pages,
+        total_pages,
+        indexed_pages,
+    })
+}
+
 /// Backward-compatible wrapper extracting all pages without limits.
 pub fn extract_text(bytes: &[u8]) -> CoreResult<PdfTextResult> {
     extract_pdf_text(bytes, None, None)
@@ -2413,5 +2493,47 @@ mod tests {
         };
         let kept = extract_text_with_options(&pdf, &opts_keep).unwrap();
         assert!(kept.text.contains("Running Header 2026"));
+    }
+
+    #[test]
+    fn extract_pdf_pages_returns_distinct_per_page_strings_and_respects_limits() {
+        let pdf = tiny_pdf(&[
+            &["Page one alpha"],
+            &["Page two beta"],
+            &["Page three gamma"],
+        ]);
+
+        let all = extract_pdf_pages(&pdf, None, None).unwrap();
+        assert_eq!(all.total_pages, 3);
+        assert_eq!(all.indexed_pages, 3);
+        assert_eq!(all.pages.len(), 3);
+        assert_eq!(all.pages[0], "Page one alpha");
+        assert_eq!(all.pages[1], "Page two beta");
+        assert_eq!(all.pages[2], "Page three gamma");
+
+        let limited_pages = extract_pdf_pages(&pdf, Some(2), None).unwrap();
+        assert_eq!(limited_pages.total_pages, 3);
+        assert_eq!(limited_pages.indexed_pages, 2);
+        assert_eq!(limited_pages.pages, vec!["Page one alpha", "Page two beta"]);
+
+        let limited_chars = extract_pdf_pages(&pdf, None, Some(20)).unwrap();
+        assert_eq!(limited_chars.total_pages, 3);
+        let total_joined_chars = limited_chars.pages.join("\u{000C}").chars().count();
+        assert!(
+            total_joined_chars <= 20,
+            "expected <= 20 chars across pages + separators, got {total_joined_chars}"
+        );
+        assert_eq!(limited_chars.pages[0], "Page one alpha");
+        assert_eq!(limited_chars.pages[1], "Page ");
+
+        let zero_pages = extract_pdf_pages(&pdf, Some(0), None).unwrap();
+        assert_eq!(zero_pages.total_pages, 3);
+        assert_eq!(zero_pages.indexed_pages, 0);
+        assert!(zero_pages.pages.is_empty());
+
+        let zero_chars = extract_pdf_pages(&pdf, None, Some(0)).unwrap();
+        assert_eq!(zero_chars.total_pages, 3);
+        assert_eq!(zero_chars.indexed_pages, 0);
+        assert!(zero_chars.pages.is_empty());
     }
 }

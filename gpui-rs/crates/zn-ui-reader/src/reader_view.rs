@@ -24,7 +24,7 @@ use zn_ui_theme::{
 use crate::annotation_store::AnnotationStore;
 use crate::annotation_popup::{
     ANNOTATION_POPUP_EST_HEIGHT, ANNOTATION_POPUP_WIDTH, AnnotationPopupAction,
-    anchor_rect_for_annotation, render_annotation_popup,
+    anchor_rect_for_annotation, is_area_annotation, render_annotation_popup,
 };
 use crate::citations_overlay::{
     ActiveReaderPopover, DocumentIntelligence, InternalLinkCard, LINK_CARD_MORE_ROW_HEIGHT,
@@ -5252,6 +5252,23 @@ impl ReaderView {
         cx.notify();
     }
 
+    fn cite_quote_from_reader(&mut self, quote: &str, page_index: usize, cx: &mut Context<Self>) {
+        let trimmed = quote.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let item_key = self.parent_item_key(cx);
+        let page_label = Some((page_index + 1).to_string());
+        self.state.update(cx, |st, cx| {
+            st.cite_quote_in_word(&item_key, trimmed, page_label, cx);
+        });
+        self.selection = None;
+        self.reading_selection = None;
+        self.reading_floating_anchor = None;
+        self.selection_comment_open = false;
+        cx.notify();
+    }
+
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.selection = None;
         self.reading_selection = None;
@@ -8571,6 +8588,10 @@ impl ReaderView {
         }
 
         let comment_open = self.selection_comment_open;
+        let has_sel_text = !sel.is_note_pin && !sel.text.trim().is_empty();
+        let cite_quote = sel.text.trim().to_owned();
+        let cite_page_idx = sel.page_index;
+        let cite_hover_bg = theme.primary_soft;
         let top_row = div()
             .flex()
             .flex_row()
@@ -8589,7 +8610,7 @@ impl ReaderView {
             .child(v_divider(16., theme))
             .child(swatch_row)
             .child(v_divider(16., theme))
-            .when(!sel.is_note_pin && !sel.text.trim().is_empty(), |row| {
+            .when(has_sel_text, |row| {
                 row.child(
                     div()
                         .id("reader-float-copy")
@@ -8616,7 +8637,36 @@ impl ReaderView {
                         ),
                 )
             })
-            .when(!sel.is_note_pin && !sel.text.trim().is_empty(), |row| {
+            .when(has_sel_text, |row| {
+                row.child(
+                    div()
+                        .id("reader-float-cite-quote")
+                        .debug_selector(|| "reader-float-cite-quote".into())
+                        .flex()
+                        .flex_none()
+                        .h(px(24.))
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(cite_hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cite_quote_from_reader(&cite_quote, cite_page_idx, cx);
+                        }))
+                        .child(icon("quote", 12., theme.primary_deep))
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_deep)
+                                .whitespace_nowrap()
+                                .child("Cite"),
+                        ),
+                )
+            })
+            .when(has_sel_text, |row| {
                 if self.reading_view {
                     row.child(
                         div()
@@ -8793,8 +8843,8 @@ impl ReaderView {
         }
 
         let max_bar_w = (pane_w - 16.0).max(200.0);
-        let est_bar_w = (410.0 + (snippet_chars.min(36) as f32) * 6.0)
-            .clamp(440.0, 580.0)
+        let est_bar_w = (474.0 + (snippet_chars.min(36) as f32) * 6.0)
+            .clamp(504.0, 644.0)
             .min(max_bar_w);
         let est_bar_h = if comment_open { 86.0 } else { 44.0 };
         let placement = place_floating_card(norm_in_pane, pane_w, pane_h, est_bar_w, est_bar_h);
@@ -10273,6 +10323,15 @@ impl ReaderView {
                 ANNOTATION_POPUP_EST_HEIGHT,
             );
             let entity = cx.entity();
+            let cite_entity = entity.clone();
+            let cite_quote_opt = ann
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            let page_idx = ann.page_index;
+            let is_area = is_area_annotation(&ann.annotation_type);
             let card = render_annotation_popup(
                 &ann,
                 self.popup_editing_comment,
@@ -10283,6 +10342,53 @@ impl ReaderView {
                 },
             );
 
+            let mut card_host = div()
+                .relative()
+                .w(px(ANNOTATION_POPUP_WIDTH))
+                .child(card);
+            if let Some(quote) = cite_quote_opt {
+                let cite_left = if is_area { 108.0 } else { 11.0 };
+                let cite_hover_bg = with_alpha(theme.primary, 0.16);
+                card_host = card_host.child(
+                    div()
+                        .id("reader-annot-cite-quote")
+                        .debug_selector(|| "reader-annot-cite-quote".into())
+                        .absolute()
+                        .bottom(px(8.))
+                        .left(px(cite_left))
+                        .flex()
+                        .flex_none()
+                        .flex_row()
+                        .h(px(24.))
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(theme.primary_soft)
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(cite_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cite_entity.update(cx, |this, cx| {
+                                this.cite_quote_from_reader(&quote, page_idx, cx);
+                            });
+                        })
+                        .child(icon("quote", 11.5, theme.primary_deep))
+                        .child(
+                            div()
+                                .text_size(px(11. * theme.scale))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary_deep)
+                                .whitespace_nowrap()
+                                .child("Cite Quote"),
+                        ),
+                );
+            }
+
             let mut host = div().absolute().left(px(placement.left));
             if placement.placed_above {
                 let bottom_offset = (pane_h - (anchor_y_px - 8.0)).clamp(8.0, (pane_h - 40.0).max(8.0));
@@ -10291,7 +10397,7 @@ impl ReaderView {
                 let top_offset = (anchor_y_px + anchor_h_px + 8.0).clamp(8.0, (pane_h - 40.0).max(8.0));
                 host = host.top(px(top_offset));
             }
-            Some(host.child(card))
+            Some(host.child(card_host))
         });
 
         // Optional Page Operations quick dropdown menu from toolbar
