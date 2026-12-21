@@ -490,6 +490,7 @@ fn settings_general_exposes_and_persists_themed_window_titlebar_toggle(cx: &mut 
         "custom_titlebar should default to true"
     );
 
+    r.cx.simulate_resize(size(px(WINDOW_W), px(1200.0)));
     r.state.update(r.cx, |s, cx| {
         s.open_settings(Some("general"), cx);
     });
