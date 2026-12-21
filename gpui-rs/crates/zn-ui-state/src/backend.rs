@@ -288,6 +288,10 @@ pub struct AppState {
     pub filter_query: String,
     /// Active ad-hoc advanced search filter (applied without saving to the sidebar).
     pub active_advanced_search: Option<ActiveAdvancedSearch>,
+    /// Active nested boolean condition-tree advanced search (sibling to `active_advanced_search`).
+    pub active_advanced_search_tree: Option<zn_search::searches::types::ConditionGroup>,
+    /// Target entity level for `active_advanced_search_tree`.
+    pub active_advanced_search_level: zn_search::searches::types::SearchResultLevel,
     /// Whether the next `ActiveDialog::SavedSearchBuilder` open should show the Save / Name box.
     pub saved_search_prompt_save: bool,
     /// `true` from a keystroke in the search box until its results are on screen.
@@ -605,6 +609,27 @@ pub struct AppState {
     pub pending_group_attachment_confirm: Option<PendingExternalAttachment>,
     /// Active storage-quota error message (e.g. HTTP 413 during sync) for banner rendering.
     pub storage_quota_exceeded: Option<String>,
+    /// Global bounded Undo / Redo history for library mutations.
+    pub undo_stack: crate::undo::UndoStack,
+    /// Active reader page labels keyed by parent `item_key` (for citation helpers).
+    pub reader_tab_page_labels: HashMap<String, String>,
+    /// Pinned tabs sorted to the front of the tab strip and protected from Ctrl+W.
+    pub pinned_tabs: HashSet<ActiveTab>,
+    /// Closed tabs retained for reopen (`Ctrl+Shift+T`), oldest first, capped at 25.
+    pub closed_tab_history: Vec<ClosedTabEntry>,
+    /// Whether the quick Tabs Switcher popup (`Ctrl+;`) is open.
+    pub tabs_switcher_open: bool,
+    /// Set by `request_new_window` (`Ctrl+N`); consumed by the desktop window shell.
+    pub pending_new_window_request: bool,
+    /// Additional library tabs beyond the primary `ActiveTab::Library`.
+    pub extra_library_tabs: Vec<LibraryTabInfo>,
+    /// Currently active extra library tab id (`None` = primary `ActiveTab::Library`).
+    pub active_library_tab_id: Option<String>,
+    next_library_tab_seq: u64,
+    /// Multi-collection / multi-library union selection (`len >= 2` activates union queries).
+    pub selected_views: Vec<(i64, LibraryView)>,
+    /// Dynamic plugin blocklist enforcing hard/soft blocks on install and enable.
+    pub plugin_blocklist: zn_plugin_sup::PluginBlocklist,
 }
 
 /// Stand-in for opening a file with the operating system's default app (tests only).
@@ -1291,6 +1316,8 @@ impl AppState {
             duplicate_count: 0,
             filter_query: String::new(),
             active_advanced_search: None,
+            active_advanced_search_tree: None,
+            active_advanced_search_level: zn_search::searches::types::SearchResultLevel::TopLevelItems,
             saved_search_prompt_save: false,
             search_pending: false,
             search_generation: 0,
@@ -1538,6 +1565,17 @@ impl AppState {
             had_existing_prefs_on_load,
             pending_group_attachment_confirm: None,
             storage_quota_exceeded: None,
+            undo_stack: crate::undo::UndoStack::new(),
+            reader_tab_page_labels: HashMap::new(),
+            pinned_tabs: HashSet::new(),
+            closed_tab_history: Vec::new(),
+            tabs_switcher_open: false,
+            pending_new_window_request: false,
+            extra_library_tabs: Vec::new(),
+            active_library_tab_id: None,
+            next_library_tab_seq: 1,
+            selected_views: Vec::new(),
+            plugin_blocklist: zn_plugin_sup::PluginBlocklist::default_empty(),
         };
         let initial_theme_json = state.build_theme_tokens().to_extension_theme_json();
         state.services.set_ui_theme(initial_theme_json);
@@ -3637,8 +3675,18 @@ impl AppState {
     }
 
     fn build_list_options(&self, limit: i64, offset: i64) -> ListOptions {
+        self.build_list_options_for(self.library_id, &self.view, limit, offset)
+    }
+
+    pub(super) fn build_list_options_for(
+        &self,
+        library_id: i64,
+        view: &LibraryView,
+        limit: i64,
+        offset: i64,
+    ) -> ListOptions {
         let mut opts = ListOptions {
-            library: Some(self.library_id),
+            library: Some(library_id),
             limit: Some(limit),
             offset: Some(offset),
             fields: vec![
@@ -3658,7 +3706,7 @@ impl AppState {
             ..Default::default()
         };
 
-        match &self.view {
+        match view {
             LibraryView::MyLibrary => {}
             LibraryView::Unfiled => opts.unfiled = true,
             LibraryView::Publications => opts.publications = true,
@@ -3673,7 +3721,20 @@ impl AppState {
             }
         }
 
-        if let Some(ref adv) = self.active_advanced_search {
+        if let Some(ref tree) = self.active_advanced_search_tree {
+            let saved_opts = self
+                .active_advanced_search
+                .as_ref()
+                .map(|a| a.options)
+                .unwrap_or_default();
+            saved_search_full::apply_active_advanced_tree_filter(
+                &*self.db,
+                tree,
+                self.active_advanced_search_level,
+                saved_opts,
+                &mut opts,
+            );
+        } else if let Some(ref adv) = self.active_advanced_search {
             saved_search_full::apply_active_advanced_filter(&*self.db, adv, &mut opts);
         }
 
@@ -3681,8 +3742,16 @@ impl AppState {
             opts.tags = Some(self.tag_filter.clone());
         }
         if !self.filter_query.trim().is_empty() {
-            opts.q = Some(self.filter_query.trim().to_owned());
-            opts.qmode = self.qmode.db_qmode().map(str::to_owned);
+            let used_structured = filter_query::apply_structured_quick_query(
+                &*self.db,
+                &self.filter_query,
+                self.qmode,
+                &mut opts,
+            );
+            if !used_structured {
+                opts.q = Some(self.filter_query.trim().to_owned());
+                opts.qmode = self.qmode.db_qmode().map(str::to_owned);
+            }
         }
         if let Some(first) = self.sort_levels.first() {
             opts.sort = Some(first.key.clone());
@@ -3728,6 +3797,7 @@ impl AppState {
         if let LibraryView::Collection(ref key) = view {
             self.record_recent_collection(key);
         }
+        self.selected_views.clear();
         self.view = view;
         self.active_tab = ActiveTab::Library;
         if matches!(self.view, LibraryView::Duplicates) {
@@ -3781,11 +3851,15 @@ impl AppState {
         if let LibraryView::Collection(ref key) = view {
             self.record_recent_collection(key);
         }
+        self.selected_views.clear();
         self.view = view;
         self.active_tab = ActiveTab::Library;
         self.tag_filter.clear();
         self.filter_query.clear();
+        self.selected_views.clear();
         self.active_advanced_search = None;
+        self.active_advanced_search_tree = None;
+        self.active_advanced_search_level = zn_search::searches::types::SearchResultLevel::TopLevelItems;
         self.fulltext_hits.clear();
         self.fulltext_total = 0;
         self.expanded_items.clear();
@@ -4033,11 +4107,15 @@ impl AppState {
         if pos.is_none()
             && (!self.tag_filter.is_empty()
                 || !self.filter_query.is_empty()
-                || self.active_advanced_search.is_some())
+                || self.active_advanced_search.is_some()
+                || self.active_advanced_search_tree.is_some())
         {
             self.tag_filter.clear();
             self.filter_query.clear();
             self.active_advanced_search = None;
+            self.active_advanced_search_tree = None;
+            self.active_advanced_search_level = zn_search::searches::types::SearchResultLevel::TopLevelItems;
+            self.selected_views.clear();
             self.reload_items_sync();
             pos = self.items.iter().position(|i| i.key == key);
         }
@@ -4606,10 +4684,29 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
+        let before = get_item_detail(&*self.db, key)
+            .ok()
+            .flatten()
+            .and_then(|d| d.data.get(field).cloned());
+        let after = value.clone();
         let mut patch = Map::new();
         patch.insert(field.to_owned(), value);
         match patch_item(&*self.db, key, &patch) {
             Ok(detail) => {
+                if before.as_ref() != Some(&after) {
+                    let label = bulk_edit::bulk_field_label(field);
+                    self.undo_stack.push(
+                        format!("Edit {label}"),
+                        crate::undo::UndoAction::ItemFieldEdits {
+                            changes: vec![crate::undo::ItemFieldSnapshot {
+                                item_key: key.to_owned(),
+                                field: field.to_owned(),
+                                before,
+                                after: Some(after),
+                            }],
+                        },
+                    );
+                }
                 self.reindex_item(key);
                 self.services.acknowledge_db_self_write();
                 #[cfg(not(target_arch = "wasm32"))]
@@ -4712,7 +4809,21 @@ impl AppState {
         if clean.is_empty() {
             return;
         }
+        let already_had = get_item_detail(&*self.db, key)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.tags.iter().any(|t| t.tag == clean));
         if add_tags(&*self.db, key, &[clean.to_owned()]).is_ok() {
+            if !already_had {
+                self.undo_stack.push(
+                    format!("Add tag \"{clean}\""),
+                    crate::undo::UndoAction::TagMembership {
+                        tag: clean.to_owned(),
+                        item_keys: vec![key.to_owned()],
+                        added: true,
+                    },
+                );
+            }
             self.reindex_item(key);
             self.services.acknowledge_db_self_write();
             self.reload_all_sync();
@@ -4725,7 +4836,21 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
+        let had_tag = get_item_detail(&*self.db, key)
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.tags.iter().any(|t| t.tag == tag));
         if remove_tags(&*self.db, key, &[tag.to_owned()]).is_ok() {
+            if had_tag {
+                self.undo_stack.push(
+                    format!("Remove tag \"{tag}\""),
+                    crate::undo::UndoAction::TagMembership {
+                        tag: tag.to_owned(),
+                        item_keys: vec![key.to_owned()],
+                        added: false,
+                    },
+                );
+            }
             self.reindex_item(key);
             self.services.acknowledge_db_self_write();
             self.reload_all_sync();
@@ -5691,13 +5816,31 @@ impl AppState {
         // (notes / attachments) need their aggregated notes/fulltext FTS row refreshed.
         let mut reindex_parents: Vec<String> = Vec::new();
         let mut seen_parents: HashSet<&str> = HashSet::new();
+        let mut changed_keys: Vec<String> = Vec::new();
         for c in &changes {
-            if c.was_deleted != deleted
-                && let Some(ref pk) = c.parent_key
-                && seen_parents.insert(pk.as_str())
-            {
-                reindex_parents.push(pk.clone());
+            if c.was_deleted != deleted {
+                changed_keys.push(c.key.clone());
+                if let Some(ref pk) = c.parent_key
+                    && seen_parents.insert(pk.as_str())
+                {
+                    reindex_parents.push(pk.clone());
+                }
             }
+        }
+        if !changed_keys.is_empty() {
+            let n = changed_keys.len();
+            let undo_label = if deleted {
+                format!("Move {n} item(s) to Trash")
+            } else {
+                format!("Restore {n} item(s)")
+            };
+            self.undo_stack.push(
+                undo_label,
+                crate::undo::UndoAction::TrashToggle {
+                    item_keys: changed_keys,
+                    trashed: deleted,
+                },
+            );
         }
         if !reindex_parents.is_empty() {
             self.reindex_items(&reindex_parents);
@@ -6213,7 +6356,24 @@ impl AppState {
         self.institutional_pdf.remove_tab(att_key);
         let closed = ActiveTab::Reader(att_key.to_owned());
         let was_active = self.active_tab == closed;
-        self.reader_tabs.retain(|t| t.id != att_key);
+        let closed_info = self.reader_tabs.iter().find(|t| t.id == att_key).cloned();
+        if let Some(info) = closed_info {
+            let parent_key = info.item_key.clone();
+            self.push_closed_tab(ClosedTabEntry {
+                tab: closed.clone(),
+                title: info.title.clone(),
+                reader_info: Some(info),
+                note_info: None,
+                library_info: None,
+            });
+            self.reader_tabs.retain(|t| t.id != att_key);
+            if !self.reader_tabs.iter().any(|t| t.item_key == parent_key) {
+                self.reader_tab_page_labels.remove(&parent_key);
+            }
+        } else {
+            self.reader_tabs.retain(|t| t.id != att_key);
+        }
+        self.pinned_tabs.remove(&closed);
         self.tab_strip_order
             .retain(|t| !matches!(t, ActiveTab::Reader(id) if id == att_key));
         if !self.reconcile_tab_split_after_close(&closed) && was_active {
@@ -6268,6 +6428,9 @@ impl AppState {
         }
         if self.settings_open && !live.contains(&ActiveTab::Settings) {
             live.push(ActiveTab::Settings);
+        }
+        if !self.pinned_tabs.is_empty() {
+            live.sort_by_key(|tab| !self.pinned_tabs.contains(tab));
         }
         live
     }
@@ -6553,6 +6716,16 @@ impl AppState {
     pub fn close_new_tab(&mut self, id: &str, cx: &mut Context<Self>) {
         let closed = ActiveTab::NewTab(id.to_owned());
         let was_active = self.active_tab == closed;
+        if self.new_tabs.iter().any(|t| t == id) {
+            self.push_closed_tab(ClosedTabEntry {
+                tab: closed.clone(),
+                title: "New Tab".to_owned(),
+                reader_info: None,
+                note_info: None,
+                library_info: None,
+            });
+        }
+        self.pinned_tabs.remove(&closed);
         self.new_tabs.retain(|t| t != id);
         self.tab_strip_order
             .retain(|t| !matches!(t, ActiveTab::NewTab(tid) if tid == id));
@@ -6632,6 +6805,16 @@ impl AppState {
     pub fn close_note_tab(&mut self, note_key: &str, cx: &mut Context<Self>) {
         let closed = ActiveTab::Note(note_key.to_owned());
         let was_active = self.active_tab == closed;
+        if let Some(info) = self.note_tabs.iter().find(|t| t.id == note_key).cloned() {
+            self.push_closed_tab(ClosedTabEntry {
+                tab: closed.clone(),
+                title: info.title.clone(),
+                reader_info: None,
+                note_info: Some(info),
+                library_info: None,
+            });
+        }
+        self.pinned_tabs.remove(&closed);
         self.note_tabs.retain(|t| t.id != note_key);
         self.tab_strip_order
             .retain(|t| !matches!(t, ActiveTab::Note(id) if id == note_key));
@@ -6903,11 +7086,362 @@ impl AppState {
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         let was_active = self.active_tab == ActiveTab::Settings;
+        if self.settings_open {
+            self.push_closed_tab(ClosedTabEntry {
+                tab: ActiveTab::Settings,
+                title: "Settings".to_owned(),
+                reader_info: None,
+                note_info: None,
+                library_info: None,
+            });
+        }
+        self.pinned_tabs.remove(&ActiveTab::Settings);
         self.settings_open = false;
         self.tab_strip_order.retain(|t| *t != ActiveTab::Settings);
         if !self.reconcile_tab_split_after_close(&ActiveTab::Settings) && was_active {
             self.active_tab = ActiveTab::Library;
         }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ tab pinning, closed history, switcher, new window, extra library tabs
+
+    fn push_closed_tab(&mut self, entry: ClosedTabEntry) {
+        const MAX_CLOSED_TAB_HISTORY: usize = 25;
+        if self.closed_tab_history.len() >= MAX_CLOSED_TAB_HISTORY {
+            let overflow = self.closed_tab_history.len() + 1 - MAX_CLOSED_TAB_HISTORY;
+            self.closed_tab_history.drain(0..overflow);
+        }
+        self.closed_tab_history.push(entry);
+    }
+
+    /// Pin or unpin `tab`, keeping pinned tabs stably sorted to the front of `tab_strip_order`.
+    pub fn toggle_pin_tab(&mut self, tab: &ActiveTab, cx: &mut Context<Self>) {
+        if !self.pinned_tabs.remove(tab) {
+            self.pinned_tabs.insert(tab.clone());
+        }
+        self.sync_tab_strip_order();
+        cx.notify();
+    }
+
+    /// Reopen the most recently closed tab from `closed_tab_history` (`Ctrl+Shift+T`).
+    pub fn reopen_closed_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(entry) = self.closed_tab_history.pop() else {
+            return false;
+        };
+        match entry.tab {
+            ActiveTab::Reader(id) => {
+                if let Some(info) = entry.reader_info {
+                    let tab = ActiveTab::Reader(info.id.clone());
+                    if !self.reader_tabs.iter().any(|t| t.id == info.id) {
+                        self.reader_tabs.push(info);
+                    }
+                    self.sync_tab_strip_order();
+                    self.route_activated_tab_in_split(&tab);
+                    cx.notify();
+                    return true;
+                }
+                let tab = ActiveTab::Reader(id);
+                if self.reader_tabs.iter().any(|t| ActiveTab::Reader(t.id.clone()) == tab) {
+                    self.route_activated_tab_in_split(&tab);
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            ActiveTab::Note(id) => {
+                if let Some(info) = entry.note_info {
+                    let tab = ActiveTab::Note(info.id.clone());
+                    if !self.note_tabs.iter().any(|t| t.id == info.id) {
+                        self.note_tabs.push(info);
+                    }
+                    self.sync_tab_strip_order();
+                    self.route_activated_tab_in_split(&tab);
+                    cx.notify();
+                    return true;
+                }
+                let tab = ActiveTab::Note(id);
+                if self.note_tabs.iter().any(|t| ActiveTab::Note(t.id.clone()) == tab) {
+                    self.route_activated_tab_in_split(&tab);
+                    cx.notify();
+                    return true;
+                }
+                false
+            }
+            ActiveTab::NewTab(id) => {
+                if !self.new_tabs.contains(&id) {
+                    self.new_tabs.push(id.clone());
+                }
+                let tab = ActiveTab::NewTab(id);
+                self.sync_tab_strip_order();
+                self.route_activated_tab_in_split(&tab);
+                cx.notify();
+                true
+            }
+            ActiveTab::Settings => {
+                self.open_settings(None, cx);
+                true
+            }
+            ActiveTab::Library => {
+                if let Some(info) = entry.library_info {
+                    let id = info.id.clone();
+                    if !self.extra_library_tabs.iter().any(|t| t.id == id) {
+                        self.extra_library_tabs.push(info);
+                    }
+                    self.activate_library_tab(Some(&id), cx);
+                    true
+                } else {
+                    self.route_activated_tab_in_split(&ActiveTab::Library);
+                    cx.notify();
+                    true
+                }
+            }
+        }
+    }
+
+    pub fn open_tabs_switcher(&mut self, cx: &mut Context<Self>) {
+        if !self.tabs_switcher_open {
+            self.tabs_switcher_open = true;
+            cx.notify();
+        }
+    }
+
+    pub fn close_tabs_switcher(&mut self, cx: &mut Context<Self>) {
+        if self.tabs_switcher_open {
+            self.tabs_switcher_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn request_new_window(&mut self, cx: &mut Context<Self>) {
+        self.pending_new_window_request = true;
+        cx.notify();
+    }
+
+    pub fn take_pending_new_window_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_new_window_request)
+    }
+
+    fn library_tab_title(&self, library_id: i64, view: &LibraryView) -> String {
+        match view {
+            LibraryView::MyLibrary => self
+                .libraries
+                .iter()
+                .find(|l| l.id == library_id)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| "My Library".to_owned()),
+            LibraryView::Unfiled => "Unfiled Items".to_owned(),
+            LibraryView::Publications => "My Publications".to_owned(),
+            LibraryView::Trash => "Trash".to_owned(),
+            LibraryView::Duplicates => "Duplicate Items".to_owned(),
+            LibraryView::Collection(k) => self
+                .collections
+                .iter()
+                .find(|c| c.key == *k)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| "Collection".to_owned()),
+            LibraryView::SavedSearch(k) => self
+                .saved_searches
+                .iter()
+                .find(|s| s.key == *k)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Saved Search".to_owned()),
+        }
+    }
+
+    /// Open an additional Library tab scoped to `(library_id, view)` and activate it.
+    pub fn open_library_tab(
+        &mut self,
+        library_id: i64,
+        view: LibraryView,
+        title: String,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let id = format!("libtab-{}", self.next_library_tab_seq);
+        self.next_library_tab_seq = self.next_library_tab_seq.saturating_add(1);
+        let clean_title = if title.trim().is_empty() {
+            self.library_tab_title(library_id, &view)
+        } else {
+            title.trim().to_owned()
+        };
+        self.extra_library_tabs.push(LibraryTabInfo {
+            id: id.clone(),
+            title: clean_title,
+            library_id,
+            view,
+        });
+        self.activate_library_tab(Some(&id), cx);
+        id
+    }
+
+    /// Close an extra Library tab by `id` and record it in `closed_tab_history`.
+    pub fn close_library_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.extra_library_tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let info = self.extra_library_tabs.remove(pos);
+        self.push_closed_tab(ClosedTabEntry {
+            tab: ActiveTab::Library,
+            title: info.title.clone(),
+            reader_info: None,
+            note_info: None,
+            library_info: Some(info),
+        });
+        if self.active_library_tab_id.as_deref() == Some(id) {
+            let next = self.extra_library_tabs.last().map(|t| t.id.clone());
+            self.activate_library_tab(next.as_deref(), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Activate an extra Library tab by `id`, or the primary `ActiveTab::Library` when `None`.
+    pub fn activate_library_tab(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        match id {
+            Some(target_id) => {
+                if let Some(info) = self
+                    .extra_library_tabs
+                    .iter()
+                    .find(|t| t.id == target_id)
+                    .cloned()
+                {
+                    self.active_library_tab_id = Some(info.id);
+                    self.switch_library(info.library_id, info.view, cx);
+                }
+            }
+            None => {
+                self.active_library_tab_id = None;
+                self.route_activated_tab_in_split(&ActiveTab::Library);
+                cx.notify();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ reader open-document page labels
+
+    /// Record the current display page label for a reader tab's parent item key.
+    pub fn set_reader_item_page_label(&mut self, item_key: &str, page_label: &str) {
+        let key = item_key.trim();
+        let label = page_label.trim();
+        if key.is_empty() {
+            return;
+        }
+        if label.is_empty() {
+            self.reader_tab_page_labels.remove(key);
+        } else {
+            self.reader_tab_page_labels
+                .insert(key.to_owned(), label.to_owned());
+        }
+    }
+
+    /// Return the current display page label if an open reader tab matches `item_key`.
+    pub fn open_reader_page_label_for_item(&self, item_key: &str) -> Option<String> {
+        self.reader_tab_page_labels.get(item_key.trim()).cloned()
+    }
+
+    // ------------------------------------------------------------------ global undo / redo
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_stack.undo_label()
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.undo_stack.redo_label()
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.guard_writable(cx) {
+            return false;
+        }
+        let Some(entry) = self.undo_stack.take_undo() else {
+            return false;
+        };
+        match crate::undo::apply_undo_action(&*self.db, &entry.action, false) {
+            Ok(touched) => {
+                let label = entry.label.clone();
+                self.undo_stack.push_redo(entry);
+                if !touched.is_empty() {
+                    self.reindex_items(&touched);
+                }
+                self.services.acknowledge_db_self_write();
+                self.reload_all_sync();
+                self.load_selected_detail_sync();
+                self.toast(format!("Undid {label}"), None, ToastKind::Info, cx);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.undo_stack.restore_undo(entry);
+                self.toast("Could not undo", Some(err), ToastKind::Error, cx);
+                false
+            }
+        }
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.guard_writable(cx) {
+            return false;
+        }
+        let Some(entry) = self.undo_stack.take_redo() else {
+            return false;
+        };
+        match crate::undo::apply_undo_action(&*self.db, &entry.action, true) {
+            Ok(touched) => {
+                let label = entry.label.clone();
+                self.undo_stack.restore_undo(entry);
+                if !touched.is_empty() {
+                    self.reindex_items(&touched);
+                }
+                self.services.acknowledge_db_self_write();
+                self.reload_all_sync();
+                self.load_selected_detail_sync();
+                self.toast(format!("Redid {label}"), None, ToastKind::Info, cx);
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.undo_stack.push_redo(entry);
+                self.toast("Could not redo", Some(err), ToastKind::Error, cx);
+                false
+            }
+        }
+    }
+
+    pub fn record_reader_annotation_undo(
+        &mut self,
+        label: String,
+        att_key: String,
+        before: Option<Value>,
+        after: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_stack.push(
+            label,
+            crate::undo::UndoAction::ReaderAnnotation {
+                att_key,
+                before,
+                after,
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn push_plugin_undo(
+        &mut self,
+        label: String,
+        plugin_id: String,
+        undo_payload: String,
+        redo_payload: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_stack.push(
+            label,
+            crate::undo::UndoAction::PluginCustom {
+                plugin_id,
+                undo_payload,
+                redo_payload,
+            },
+        );
         cx.notify();
     }
 }
@@ -8654,6 +9188,30 @@ impl AppState {
             },
             MenuAction::RelateSelectedItems => self.relate_selected_items(cx),
             MenuAction::UnrelateSelectedItems => self.unrelate_selected_items(cx),
+            MenuAction::Undo => {
+                self.undo(cx);
+            }
+            MenuAction::Redo => {
+                self.redo(cx);
+            }
+            MenuAction::NewWindow => {
+                self.request_new_window(cx);
+            }
+            MenuAction::NewLibraryTab(target) => {
+                let (lib_id, view) =
+                    target.unwrap_or_else(|| (self.library_id, self.view.clone()));
+                let title = self.library_tab_title(lib_id, &view);
+                self.open_library_tab(lib_id, view, title, cx);
+            }
+            MenuAction::TogglePinTab(tab) => {
+                self.toggle_pin_tab(&tab, cx);
+            }
+            MenuAction::ReopenClosedTab => {
+                self.reopen_closed_tab(cx);
+            }
+            MenuAction::OpenTabsSwitcher => {
+                self.open_tabs_switcher(cx);
+            }
             MenuAction::Extra(extra_action) => self.run_extra_action(extra_action, previous_menu, cx),
             MenuAction::Noop => {
                 cx.notify();
@@ -8670,7 +9228,7 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        let mut added = 0usize;
+        let mut added_keys = Vec::new();
         for k in keys {
             if let Ok(Some(det)) = get_item_detail(&*self.db, k) {
                 let mut cols: Vec<String> = det
@@ -8689,10 +9247,21 @@ impl AppState {
                     let mut patch = Map::new();
                     patch.insert("collections".into(), json!(cols));
                     if patch_item(&*self.db, k, &patch).is_ok() {
-                        added += 1;
+                        added_keys.push(k.clone());
                     }
                 }
             }
+        }
+        let added = added_keys.len();
+        if !added_keys.is_empty() {
+            self.undo_stack.push(
+                format!("Add {added} item(s) to collection"),
+                crate::undo::UndoAction::CollectionMembership {
+                    collection_key: col_key.to_owned(),
+                    item_keys: added_keys,
+                    added: true,
+                },
+            );
         }
         if added > 0 || self.collections.iter().any(|c| c.key == col_key) {
             self.record_recent_collection(col_key);
@@ -8724,6 +9293,18 @@ impl AppState {
             return;
         }
         let (updated, errors) = relate_item_keys_in_db(&*self.db, &keys, true);
+        if updated > 0 {
+            let mut pairs = Vec::new();
+            for i in 0..keys.len() {
+                for j in (i + 1)..keys.len() {
+                    pairs.push((keys[i].clone(), keys[j].clone()));
+                }
+            }
+            self.undo_stack.push(
+                format!("Relate {} items", keys.len()),
+                crate::undo::UndoAction::RelatedPairs { pairs, added: true },
+            );
+        }
         self.services.acknowledge_db_self_write();
         self.reload_all_sync();
         self.load_selected_detail_sync();
@@ -8760,6 +9341,21 @@ impl AppState {
             return;
         }
         let (updated, errors) = relate_item_keys_in_db(&*self.db, &keys, false);
+        if updated > 0 {
+            let mut pairs = Vec::new();
+            for i in 0..keys.len() {
+                for j in (i + 1)..keys.len() {
+                    pairs.push((keys[i].clone(), keys[j].clone()));
+                }
+            }
+            self.undo_stack.push(
+                format!("Unrelate {} items", keys.len()),
+                crate::undo::UndoAction::RelatedPairs {
+                    pairs,
+                    added: false,
+                },
+            );
+        }
         self.services.acknowledge_db_self_write();
         self.reload_all_sync();
         self.load_selected_detail_sync();
@@ -8784,11 +9380,26 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        let mut count = 0usize;
+        let mut added_keys = Vec::new();
         for k in keys {
-            if add_tags(&*self.db, k, &[tag.to_owned()]).is_ok() {
-                count += 1;
+            let had_tag = get_item_detail(&*self.db, k)
+                .ok()
+                .flatten()
+                .is_some_and(|d| d.tags.iter().any(|t| t.tag == tag));
+            if add_tags(&*self.db, k, &[tag.to_owned()]).is_ok() && !had_tag {
+                added_keys.push(k.clone());
             }
+        }
+        let count = added_keys.len();
+        if !added_keys.is_empty() {
+            self.undo_stack.push(
+                format!("Tag {count} item(s) with #{tag}"),
+                crate::undo::UndoAction::TagMembership {
+                    tag: tag.to_owned(),
+                    item_keys: added_keys,
+                    added: true,
+                },
+            );
         }
         self.reindex_items(keys);
         self.services.acknowledge_db_self_write();
@@ -9155,19 +9766,91 @@ impl AppState {
         }
     }
 
+    /// Parse and install a JSON plugin blocklist, auto-disabling any currently enabled plugin
+    /// matched by a hard block. Returns the number of entries in the loaded blocklist.
+    pub fn load_plugin_blocklist_json(
+        &mut self,
+        raw: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<usize, String> {
+        let blocklist = zn_plugin_sup::PluginBlocklist::from_json(raw)?;
+        let count = blocklist.entries.len();
+        let mut disabled_names = Vec::new();
+        let mut disabled_in_host = false;
+        for p in &mut self.plugins.plugins {
+            if p.enabled
+                && blocklist
+                    .check_plugin(&p.id, &p.version)
+                    .is_some_and(|e| e.severity == zn_plugin_sup::BlockSeverity::Hard)
+            {
+                p.enabled = false;
+                if let Ok(mut ph) = self.plugin_host.lock() {
+                    if ph.set_enabled(&p.id, false).is_ok() {
+                        disabled_in_host = true;
+                    }
+                }
+                disabled_names.push(p.name.clone());
+            }
+        }
+        self.plugin_blocklist = blocklist;
+        if !disabled_names.is_empty() {
+            if disabled_in_host {
+                self.sync_plugins_ui();
+            }
+            self.toast(
+                "Blocked plugin disabled",
+                Some(disabled_names.join(", ")),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        cx.notify();
+        Ok(count)
+    }
+
+    /// Look up a plugin against the active blocklist.
+    pub fn check_plugin_blocklist(
+        &self,
+        plugin_id: &str,
+        version: &str,
+    ) -> Option<&zn_plugin_sup::PluginBlocklistEntry> {
+        self.plugin_blocklist.check_plugin(plugin_id, version)
+    }
+
     pub fn toggle_plugin_enabled(&mut self, plugin_id: &str, cx: &mut Context<Self>) {
+        let target = self
+            .plugins
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .map(|p| (p.enabled, p.name.clone(), p.version.clone()));
+        let Some((was_enabled, name, version)) = target else {
+            return;
+        };
+        let next_enabled = !was_enabled;
+        if next_enabled {
+            if let Some(entry) = self.plugin_blocklist.check_plugin(plugin_id, &version) {
+                if entry.severity == zn_plugin_sup::BlockSeverity::Hard {
+                    self.toast(
+                        "Plugin is blocked",
+                        Some(format!("{name} ({version}): {}", entry.reason)),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
         if let Some(p) = self.plugins.plugins.iter_mut().find(|p| p.id == plugin_id) {
-            p.enabled = !p.enabled;
-            let enabled = p.enabled;
-            let name = p.name.clone();
+            p.enabled = next_enabled;
             if let Ok(mut ph) = self.plugin_host.lock() {
-                let _ = ph.set_enabled(plugin_id, enabled);
-                if enabled {
+                let _ = ph.set_enabled(plugin_id, next_enabled);
+                if next_enabled {
                     let _ = ph.start_enabled_plugins();
                 }
             }
             self.sync_plugins_ui();
-            let state_label = if enabled { "enabled" } else { "disabled" };
+            let state_label = if next_enabled { "enabled" } else { "disabled" };
             self.toast(
                 format!("Plugin {state_label}"),
                 Some(name),
@@ -12448,5 +13131,320 @@ mod tests {
             );
         }
         assert_eq!(relate_item_keys_in_db(&db, std::slice::from_ref(&ka), true), (0, 0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn global_undo_redo_across_fields_tags_collections_trash_and_hooks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            let mut map = Map::new();
+            map.insert("itemType".into(), json!("journalArticle"));
+            map.insert("title".into(), json!("Before Undo"));
+            let key = create_item(&*st.db, &map, Some(USER_LIBRARY), CreateItemOptions::default())
+                .unwrap()
+                .data
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned();
+            let col = create_collection(
+                &*st.db,
+                "Undo Reading",
+                None,
+                Some(USER_LIBRARY),
+                CreateCollectionOptions::default(),
+            )
+            .unwrap();
+
+            st.patch_item_field(&key, "title", json!("After Undo"), cx);
+            assert_eq!(st.undo_label(), Some("Edit title"));
+            assert!(st.undo(cx));
+            assert_eq!(
+                get_item_detail(&*st.db, &key)
+                    .unwrap()
+                    .unwrap()
+                    .data
+                    .get("title")
+                    .and_then(Value::as_str),
+                Some("Before Undo")
+            );
+            assert!(st.redo(cx));
+            assert_eq!(
+                get_item_detail(&*st.db, &key)
+                    .unwrap()
+                    .unwrap()
+                    .data
+                    .get("title")
+                    .and_then(Value::as_str),
+                Some("After Undo")
+            );
+
+            st.add_tag_to_item(&key, "review", cx);
+            assert!(st.undo(cx));
+            assert!(get_item_detail(&*st.db, &key).unwrap().unwrap().tags.is_empty());
+            assert!(st.redo(cx));
+            assert_eq!(get_item_detail(&*st.db, &key).unwrap().unwrap().tags[0].tag, "review");
+
+            st.add_items_to_collection(std::slice::from_ref(&key), &col.key, cx);
+            assert!(st.undo(cx));
+            assert!(
+                !get_item_detail(&*st.db, &key)
+                    .unwrap()
+                    .unwrap()
+                    .collections
+                    .contains(&col.key)
+            );
+            assert!(st.redo(cx));
+            assert!(
+                get_item_detail(&*st.db, &key)
+                    .unwrap()
+                    .unwrap()
+                    .collections
+                    .contains(&col.key)
+            );
+
+            st.set_items_deleted(std::slice::from_ref(&key), true, cx);
+            assert!(st.undo(cx));
+            assert!(
+                !get_item_detail(&*st.db, &key)
+                    .unwrap()
+                    .unwrap()
+                    .data
+                    .get("deleted")
+                    .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+                    .unwrap_or(false)
+            );
+
+            st.record_reader_annotation_undo(
+                "Add Highlight".into(),
+                "ATTKEY11".into(),
+                None,
+                Some(json!({ "key": "ANN00001" })),
+                cx,
+            );
+            assert_eq!(st.undo_label(), Some("Add Highlight"));
+
+            st.push_plugin_undo(
+                "Plugin Action".into(),
+                "demo.plugin".into(),
+                "undo-1".into(),
+                "redo-1".into(),
+                cx,
+            );
+            assert_eq!(st.undo_label(), Some("Plugin Action"));
+            assert!(st.undo(cx));
+            assert_eq!(st.redo_label(), Some("Plugin Action"));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn tab_pinning_reopen_closed_page_labels_switcher_and_library_tabs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            // Add reader and note tabs.
+            st.reader_tabs.push(ReaderTabInfo {
+                id: "ATT1".into(),
+                item_key: "ITEM1".into(),
+                title: "Paper One".into(),
+                file_path: None,
+                content_type: "application/pdf".into(),
+            });
+            st.note_tabs.push(NoteTabInfo {
+                id: "NOTE1".into(),
+                parent_key: Some("ITEM1".into()),
+                title: "Summary Note".into(),
+            });
+            st.sync_tab_strip_order();
+            st.set_reader_item_page_label("ITEM1", "14");
+            assert_eq!(
+                st.open_reader_page_label_for_item("ITEM1").as_deref(),
+                Some("14")
+            );
+
+            // Pin note tab -> sorts to front and blocks close_active_tab.
+            let note_tab = ActiveTab::Note("NOTE1".into());
+            st.toggle_pin_tab(&note_tab, cx);
+            assert_eq!(st.all_tabs_in_order().first(), Some(&note_tab));
+            st.active_tab = note_tab.clone();
+            assert!(!st.close_active_tab(cx));
+            assert!(st.note_tabs.iter().any(|t| t.id == "NOTE1"));
+
+            // Unpin and close reader tab -> clears page label & records closed history.
+            st.close_reader_tab("ATT1", cx);
+            assert!(st.open_reader_page_label_for_item("ITEM1").is_none());
+            assert!(st.reader_tabs.is_empty());
+            assert!(st.reopen_closed_tab(cx));
+            assert_eq!(st.reader_tabs.len(), 1);
+            assert_eq!(st.active_tab, ActiveTab::Reader("ATT1".into()));
+
+            // Closed tab history is capped at 25 entries.
+            for i in 0..30 {
+                let id = format!("nt-{i}");
+                st.new_tabs.push(id.clone());
+                st.close_new_tab(&id, cx);
+            }
+            assert_eq!(st.closed_tab_history.len(), 25);
+
+            // Tabs switcher & new window request.
+            st.open_tabs_switcher(cx);
+            assert!(st.tabs_switcher_open);
+            st.close_tabs_switcher(cx);
+            assert!(!st.tabs_switcher_open);
+
+            st.request_new_window(cx);
+            assert!(st.take_pending_new_window_request());
+            assert!(!st.take_pending_new_window_request());
+
+            // Extra library tabs.
+            let tab_id = st.open_library_tab(
+                USER_LIBRARY,
+                LibraryView::Unfiled,
+                "Unfiled Work".into(),
+                cx,
+            );
+            assert_eq!(st.active_library_tab_id.as_deref(), Some(tab_id.as_str()));
+            assert_eq!(st.extra_library_tabs.len(), 1);
+            st.close_library_tab(&tab_id, cx);
+            assert!(st.extra_library_tabs.is_empty());
+            assert!(st.active_library_tab_id.is_none());
+            assert!(st.reopen_closed_tab(cx));
+            assert_eq!(st.extra_library_tabs.len(), 1);
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn multi_view_union_query_and_structured_quick_search(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            let col_a = create_collection(
+                &*st.db,
+                "Union A",
+                None,
+                Some(USER_LIBRARY),
+                CreateCollectionOptions::default(),
+            )
+            .unwrap();
+            let col_b = create_collection(
+                &*st.db,
+                "Union B",
+                None,
+                Some(USER_LIBRARY),
+                CreateCollectionOptions::default(),
+            )
+            .unwrap();
+            let make_item = |title: &str, year: &str, author: &str, cols: Vec<String>| {
+                let mut map = Map::new();
+                map.insert("itemType".into(), json!("journalArticle"));
+                map.insert("title".into(), json!(title));
+                map.insert("date".into(), json!(year));
+                map.insert(
+                    "creators".into(),
+                    json!([{ "creatorType": "author", "lastName": author, "firstName": "Ada" }]),
+                );
+                map.insert("collections".into(), json!(cols));
+                create_item(&*st.db, &map, Some(USER_LIBRARY), CreateItemOptions::default())
+                    .unwrap()
+                    .data
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_owned()
+            };
+            let k_shared = make_item(
+                "Shared Paper",
+                "2023",
+                "Lovelace",
+                vec![col_a.key.clone(), col_b.key.clone()],
+            );
+            let k_only_a = make_item("Only A", "2021", "Smith", vec![col_a.key.clone()]);
+            let k_only_b = make_item("Only B", "2024", "Jones", vec![col_b.key.clone()]);
+
+            // Select both collections -> deduplicated union of 3 items.
+            st.set_view(LibraryView::Collection(col_a.key.clone()), cx);
+            st.toggle_select_view(USER_LIBRARY, LibraryView::Collection(col_b.key.clone()), cx);
+            let keys: HashSet<String> = st.items.iter().map(|i| i.key.clone()).collect();
+            assert_eq!(keys.len(), 3);
+            assert!(keys.contains(&k_shared));
+            assert!(keys.contains(&k_only_a));
+            assert!(keys.contains(&k_only_b));
+
+            // Structured quick-search inside multi-view union.
+            st.filter_query = "by:lovelace after:2022".into();
+            st.reload_items_sync();
+            assert_eq!(st.items.len(), 1);
+            assert_eq!(st.items[0].key, k_shared);
+
+            // Clear multi-view selection returns to single view.
+            st.clear_multi_view_selection(cx);
+            assert!(st.selected_views.is_empty());
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn plugin_blocklist_disables_and_prevents_enabling_hard_blocked_plugins(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            st.plugins.plugins.push(InstalledPluginInfo {
+                id: "evil.plugin".into(),
+                name: "Evil Plugin".into(),
+                version: "1.2.0".into(),
+                enabled: true,
+                description: String::new(),
+                permissions: Vec::new(),
+                aot_cached: false,
+                pending_approval: Vec::new(),
+            });
+            let json = r#"{
+                "schemaVersion": 1,
+                "entries": [
+                    {
+                        "id": "evil.plugin",
+                        "minVersion": "1.0.0",
+                        "maxVersion": "2.0.0",
+                        "reason": "Known vulnerability",
+                        "severity": "hard"
+                    }
+                ]
+            }"#;
+            let count = st.load_plugin_blocklist_json(json, cx).expect("valid blocklist");
+            assert_eq!(count, 1);
+            assert!(
+                !st.plugins
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == "evil.plugin")
+                    .unwrap()
+                    .enabled
+            );
+
+            // Attempting to re-enable must stay blocked.
+            st.toggle_plugin_enabled("evil.plugin", cx);
+            assert!(
+                !st.plugins
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == "evil.plugin")
+                    .unwrap()
+                    .enabled
+            );
+        });
     }
 }

@@ -9,6 +9,7 @@ pub mod menu_layout;
 pub mod read_aloud;
 pub mod shortcuts;
 pub mod types;
+pub mod undo;
 pub mod window_frame;
 
 pub use zn_services::{
@@ -116,6 +117,7 @@ pub use item_sections::{
 pub use backend::menus_extra::{ExtraAction, ExtraState, GlobalKey, LocateFetchHook, MenuNav, UrlOpenHook};
 pub use shortcuts::{COMMANDS, Chord, CommandDef, ShortcutError, ShortcutRegistry};
 pub use types::*;
+pub use undo::*;
 pub use zn_ui_theme::tokens::{
     BasePalette, CardSurfaceStyle, ContrastLevel, CornerStyle, CustomThemeOverrides,
     ItemHeaderStyle, JournalColorStyle, ModeColorOverrides, SectionHeaderStyle, ThemeAppearance,

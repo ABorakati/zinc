@@ -279,6 +279,15 @@ impl AppState {
         cx.notify();
     }
 
+    /// Record a storage-quota error message (e.g. HTTP 413 during file sync) for banner display.
+    pub fn sync_storage_quota_from_status(
+        &mut self,
+        status: &zn_sync::websync::service::WebSyncStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_storage_quota_exceeded(status.storage_quota_exceeded.clone(), cx);
+    }
+
     fn report_web_sync_problem(&mut self, error: WebSyncError, cx: &mut Context<Self>) {
         let kind = if error.is_precondition() || error.kind == WebSyncErrorKind::Cancelled {
             ToastKind::Info
@@ -763,6 +772,12 @@ mod native {
                             .filter(|name| !name.trim().is_empty())
                         {
                             self.service_status.zotero_username = Some(name);
+                        }
+                        let quota_msg =
+                            state_value(&*self.db, zn_sync::websync::state::STORAGE_QUOTA_STATE_KEY)
+                                .filter(|msg| !msg.trim().is_empty());
+                        if self.storage_quota_exceeded != quota_msg {
+                            self.storage_quota_exceeded = quota_msg;
                         }
                         self.services.acknowledge_db_self_write();
                         self.reload_all_async(cx);

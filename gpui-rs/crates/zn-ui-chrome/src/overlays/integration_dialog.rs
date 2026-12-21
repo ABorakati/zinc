@@ -3,7 +3,8 @@
 //! - `"prefs"`: Document Preferences (citation style filter, locale, footnote/endnote display, update options).
 //! - `"bibliography"`: Edit Bibliography summary and entry omit/include review.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
@@ -16,7 +17,7 @@ use zn_ui_state::{
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, WindowDragState, ZnTextInput, button,
-    client_decorations, icon, item_type_icon, scroll_thumb_overlay, toggle_switch,
+    client_decorations, icon, item_type_icon, parse_hex_color, scroll_thumb_overlay, toggle_switch,
     window_drag_area, window_frame, with_alpha,
 };
 
@@ -64,16 +65,16 @@ pub fn integration_dialog_desired_size(
     match kind {
         UNIVERSAL_CITE_DIALOG_KIND => {
             if has_cluster_items {
-                (580.0, 560.0)
+                (600.0, 620.0)
             } else {
-                (580.0, 390.0)
+                (600.0, 440.0)
             }
         }
         "citation" => {
             if has_cluster_items {
-                (560.0, 510.0)
+                (600.0, 580.0)
             } else {
-                (560.0, 340.0)
+                (600.0, 390.0)
             }
         }
         "prefs" => (580.0, 610.0),
@@ -89,6 +90,78 @@ pub fn integration_dialog_desired_size(
 }
 
 const MAX_CITATION_RESULTS: usize = 40;
+const MAX_ANNOTATION_RESULTS: usize = 60;
+const MAX_LIBRARY_BROWSER_ITEMS: usize = 200;
+
+/// Active tab inside the citation picker (`Citations` | `Annotations` | `Library`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PickerMode {
+    #[default]
+    Citations,
+    Annotations,
+    Library,
+}
+
+/// PDF annotation row shown in the citation picker's **Annotations** mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AnnotationEntry {
+    pub key: String,
+    pub attachment_key: String,
+    pub parent_item_key: String,
+    pub item_title: String,
+    pub item_creators: String,
+    pub item_year: Option<i64>,
+    pub citation_key: Option<String>,
+    pub text: String,
+    pub comment: String,
+    pub color: String,
+    pub page_label: String,
+    pub ann_type: String,
+    pub sort_index: String,
+    pub library_id: i64,
+}
+
+impl AnnotationEntry {
+    pub(crate) fn snippet(&self) -> String {
+        let t = self.text.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+        let c = self.comment.trim();
+        if !c.is_empty() {
+            return c.to_owned();
+        }
+        match self.ann_type.as_str() {
+            "note" => "(Sticky note)".to_owned(),
+            "image" => "(Image selection)".to_owned(),
+            "ink" => "(Ink annotation)".to_owned(),
+            _ => "(Annotation)".to_owned(),
+        }
+    }
+
+    pub(crate) fn display_item_title(&self) -> &str {
+        let t = self.item_title.trim();
+        if t.is_empty() { "(Untitled)" } else { t }
+    }
+}
+
+/// Library ranking metadata ordered by how many items in each library are cited in the current document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LibraryRankEntry {
+    pub library_id: i64,
+    pub name: String,
+    pub cited_count: usize,
+}
+
+/// Flattened, indented collection row for the citation picker's **Library** browser mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BrowserCollectionRow {
+    pub key: String,
+    pub name: String,
+    pub parent_key: Option<String>,
+    pub item_count: i64,
+    pub depth: usize,
+}
 
 const LOCALE_OPTIONS: &[(&str, &str)] = &[
     ("en-US", "English (US)"),
@@ -183,6 +256,7 @@ pub(crate) struct CitationPayload {
     pub unsorted: bool,
     pub style: String,
     pub items: Vec<ClusterItem>,
+    pub cited_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +302,8 @@ pub struct IntegrationDialogView {
     pub(crate) integration_dialog: IntegrationDialogState,
     style_picker: StandaloneStylePickerState,
     results_scroll: ScrollHandle,
+    lib_left_scroll: ScrollHandle,
+    lib_right_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     needs_input_focus: bool,
@@ -274,6 +350,7 @@ impl IntegrationDialogView {
                         let st = state_entity.read(cx);
                         if this.integration_dialog.citation_style_label != st.cite_style {
                             this.integration_dialog.citation_style_label = st.cite_style.clone();
+                            this.integration_dialog.invalidate_preview_cache();
                         }
                         let eff = st.effective_universal_picker_format();
                         if this.integration_dialog.universal_format != eff {
@@ -308,6 +385,8 @@ impl IntegrationDialogView {
             integration_dialog,
             style_picker,
             results_scroll: ScrollHandle::new(),
+            lib_left_scroll: ScrollHandle::new(),
+            lib_right_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             focus_handle,
             needs_input_focus,
@@ -645,7 +724,9 @@ impl Render for IntegrationDialogView {
                                         .cloned()
                                 };
                                 if let Some(item) = next_match {
-                                    this.integration_dialog.add_library_item(&item, cx);
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .add_library_item_with_state(&item, &state, cx);
                                 }
                             }
                             if !this.integration_dialog.cluster.is_empty() {
@@ -685,12 +766,34 @@ pub(crate) struct IntegrationDialogState {
     pub search_input: Entity<ZnTextInput>,
 
     // Citation picker state
+    pub picker_mode: PickerMode,
     pub is_note: bool,
     pub unsorted: bool,
     pub citation_style_label: String,
     pub editing_existing: bool,
     pub cluster: Vec<ClusterItem>,
     pub active_cluster_idx: Option<usize>,
+    /// Open-reader page label suggestions keyed by parent item key (`#6015`).
+    pub suggested_locators: HashMap<String, String>,
+    /// Item keys already cited in the host document (parsed from optional payload `citedKeys`).
+    pub cited_keys_from_doc: Vec<String>,
+    /// Annotations mode cache and selected annotation chips (`#6037`).
+    pub annotations_cache: Vec<AnnotationEntry>,
+    pub annotations_loaded: bool,
+    pub selected_annotations: Vec<AnnotationEntry>,
+    /// Library ranking & Library browser mode state (`#5925`).
+    pub ranked_libraries: Vec<LibraryRankEntry>,
+    pub item_library_map: HashMap<String, i64>,
+    pub library_rank_loaded: bool,
+    pub selected_browser_library_id: i64,
+    pub selected_browser_collection_key: Option<String>,
+    pub browser_collections: Vec<BrowserCollectionRow>,
+    pub browser_items: Vec<ItemSummary>,
+    pub browser_collection_members: HashMap<String, HashSet<String>>,
+    pub browser_loaded_library_id: Option<i64>,
+    /// Cached live formatted citation preview (`#5916`).
+    pub preview_signature: Option<String>,
+    pub preview_text: Option<String>,
     pub locator_input: Entity<ZnTextInput>,
     pub prefix_input: Entity<ZnTextInput>,
     pub suffix_input: Entity<ZnTextInput>,
@@ -748,42 +851,151 @@ impl IntegrationDialogState {
                             .read(cx)
                             .text()
                             .to_owned();
-                        // Match Zotero's Quick Format workflow: pressing Enter with a search
-                        // query (or an empty cluster) appends the top match and keeps the picker
-                        // open for multi-citation clusters; pressing Enter on an empty search box
-                        // once at least one item is selected inserts/copies the citation.
-                        if !query.trim().is_empty() || this.integration_dialog.cluster.is_empty() {
-                            let notes_only = this.integration_dialog.is_note;
-                            let next_match = {
-                                let st = this.state.read(cx);
-                                let filtered = filter_library_items(&st.items, &query, notes_only);
-                                filtered
+                        match this.integration_dialog.picker_mode {
+                            PickerMode::Annotations => {
+                                if !query.trim().is_empty()
+                                    || this.integration_dialog.selected_annotations.is_empty()
+                                {
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .ensure_annotations_loaded(&state, cx);
+                                    let next_ann = filter_annotations(
+                                        &this.integration_dialog.annotations_cache,
+                                        &query,
+                                    )
                                     .iter()
-                                    .find(|item| {
+                                    .find(|a| {
                                         !this
                                             .integration_dialog
-                                            .cluster
+                                            .selected_annotations
                                             .iter()
-                                            .any(|c| c.key.as_deref() == Some(item.key.as_str()))
+                                            .any(|sel| sel.key == a.key)
                                     })
-                                    .or_else(|| filtered.first())
                                     .copied()
-                                    .cloned()
-                            };
-                            if let Some(item) = next_match {
-                                this.integration_dialog.add_library_item(&item, cx);
-                                if this.integration_dialog.is_universal() {
+                                    .cloned();
+                                    if let Some(ann) = next_ann {
+                                        this.integration_dialog.toggle_annotation(&ann);
+                                        this.integration_dialog
+                                            .search_input
+                                            .update(cx, |inp, cx| inp.set_text("", cx));
+                                        cx.notify();
+                                    }
+                                } else {
                                     let state = this.state.clone();
-                                    this.integration_dialog.sync_universal_cluster(&state, cx);
+                                    this.integration_dialog
+                                        .convert_selected_annotations(&state, cx);
+                                    this.integration_dialog.set_picker_mode(
+                                        PickerMode::Citations,
+                                        &state,
+                                        cx,
+                                    );
+                                    cx.notify();
                                 }
-                                this.integration_dialog
-                                    .search_input
-                                    .update(cx, |inp, cx| inp.set_text("", cx));
-                                cx.notify();
                             }
-                        } else {
-                            let state = this.state.clone();
-                            this.integration_dialog.submit(&state, cx);
+                            PickerMode::Library => {
+                                if !query.trim().is_empty()
+                                    || this.integration_dialog.cluster.is_empty()
+                                {
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .ensure_library_browser_loaded(&state, cx);
+                                    let col_filter = this
+                                        .integration_dialog
+                                        .selected_browser_collection_key
+                                        .as_deref()
+                                        .and_then(|k| {
+                                            this.integration_dialog
+                                                .browser_collection_members
+                                                .get(k)
+                                        });
+                                    let scoped_items: Vec<ItemSummary> = this
+                                        .integration_dialog
+                                        .browser_items
+                                        .iter()
+                                        .filter(|item| {
+                                            col_filter.is_none_or(|m| m.contains(&item.key))
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let notes_only = this.integration_dialog.is_note;
+                                    let filtered =
+                                        filter_library_items(&scoped_items, &query, notes_only);
+                                    let next_match = filtered
+                                        .iter()
+                                        .find(|item| {
+                                            !this.integration_dialog.cluster.iter().any(|c| {
+                                                c.key.as_deref() == Some(item.key.as_str())
+                                            })
+                                        })
+                                        .or_else(|| filtered.first())
+                                        .copied()
+                                        .cloned();
+                                    if let Some(item) = next_match {
+                                        this.integration_dialog
+                                            .add_library_item_with_state(&item, &state, cx);
+                                        if this.integration_dialog.is_universal() {
+                                            this.integration_dialog
+                                                .sync_universal_cluster(&state, cx);
+                                        }
+                                        this.integration_dialog
+                                            .search_input
+                                            .update(cx, |inp, cx| inp.set_text("", cx));
+                                        cx.notify();
+                                    }
+                                } else {
+                                    let state = this.state.clone();
+                                    this.integration_dialog.submit(&state, cx);
+                                }
+                            }
+                            PickerMode::Citations => {
+                                // Match Zotero's Quick Format workflow: pressing Enter with a search
+                                // query (or an empty cluster) appends the top match and keeps the picker
+                                // open for multi-citation clusters; pressing Enter on an empty search box
+                                // once at least one item is selected inserts/copies the citation.
+                                if !query.trim().is_empty()
+                                    || this.integration_dialog.cluster.is_empty()
+                                {
+                                    let notes_only = this.integration_dialog.is_note;
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .ensure_library_rank_loaded(&state, cx);
+                                    let next_match = {
+                                        let st = this.state.read(cx);
+                                        let filtered =
+                                            filter_library_items(&st.items, &query, notes_only);
+                                        let ranked = prioritize_items_by_library_rank(
+                                            &filtered,
+                                            &this.integration_dialog.ranked_libraries,
+                                            &this.integration_dialog.item_library_map,
+                                        );
+                                        ranked
+                                            .iter()
+                                            .find(|item| {
+                                                !this.integration_dialog.cluster.iter().any(|c| {
+                                                    c.key.as_deref() == Some(item.key.as_str())
+                                                })
+                                            })
+                                            .or_else(|| ranked.first())
+                                            .copied()
+                                            .cloned()
+                                    };
+                                    if let Some(item) = next_match {
+                                        this.integration_dialog
+                                            .add_library_item_with_state(&item, &state, cx);
+                                        if this.integration_dialog.is_universal() {
+                                            this.integration_dialog
+                                                .sync_universal_cluster(&state, cx);
+                                        }
+                                        this.integration_dialog
+                                            .search_input
+                                            .update(cx, |inp, cx| inp.set_text("", cx));
+                                        cx.notify();
+                                    }
+                                } else {
+                                    let state = this.state.clone();
+                                    this.integration_dialog.submit(&state, cx);
+                                }
+                            }
                         }
                     } else if this.integration_dialog.kind == "prefs" {
                         let state = this.state.clone();
@@ -812,6 +1024,7 @@ impl IntegrationDialogState {
                                 }
                             }
                         }
+                        this.integration_dialog.invalidate_preview_cache();
                         if this.integration_dialog.is_universal() {
                             let state = this.state.clone();
                             this.integration_dialog.sync_universal_cluster(&state, cx);
@@ -838,12 +1051,29 @@ impl IntegrationDialogState {
             secret: String::new(),
             kind: String::new(),
             search_input,
+            picker_mode: PickerMode::Citations,
             is_note: false,
             unsorted: false,
             citation_style_label: String::new(),
             editing_existing: false,
             cluster: Vec::new(),
             active_cluster_idx: None,
+            suggested_locators: HashMap::new(),
+            cited_keys_from_doc: Vec::new(),
+            annotations_cache: Vec::new(),
+            annotations_loaded: false,
+            selected_annotations: Vec::new(),
+            ranked_libraries: Vec::new(),
+            item_library_map: HashMap::new(),
+            library_rank_loaded: false,
+            selected_browser_library_id: 1,
+            selected_browser_collection_key: None,
+            browser_collections: Vec::new(),
+            browser_items: Vec::new(),
+            browser_collection_members: HashMap::new(),
+            browser_loaded_library_id: None,
+            preview_signature: None,
+            preview_text: None,
             locator_input,
             prefix_input,
             suffix_input,
@@ -931,6 +1161,7 @@ impl IntegrationDialogState {
         match kind {
             "citation" | UNIVERSAL_CITE_DIALOG_KIND => {
                 let parsed = parse_citation_payload(payload_json);
+                self.picker_mode = PickerMode::Citations;
                 self.is_note = if kind == UNIVERSAL_CITE_DIALOG_KIND {
                     false
                 } else {
@@ -944,6 +1175,36 @@ impl IntegrationDialogState {
                 };
                 self.editing_existing = kind == "citation" && !parsed.items.is_empty();
                 self.cluster = parsed.items;
+                self.suggested_locators.clear();
+                self.cited_keys_from_doc = parsed.cited_keys;
+                self.annotations_cache.clear();
+                self.annotations_loaded = false;
+                self.selected_annotations.clear();
+                self.ranked_libraries.clear();
+                self.item_library_map.clear();
+                self.library_rank_loaded = false;
+                self.browser_collections.clear();
+                self.browser_items.clear();
+                self.browser_collection_members.clear();
+                self.browser_loaded_library_id = None;
+                self.selected_browser_collection_key = None;
+                self.preview_signature = None;
+                self.preview_text = None;
+                {
+                    let st = state.read(cx);
+                    self.selected_browser_library_id = st.library_id;
+                    for item in &self.cluster {
+                        if let Some(ref k) = item.key
+                            && let Some(page) = st.open_reader_page_label_for_item(k)
+                        {
+                            let trimmed = page.trim();
+                            if !trimmed.is_empty() {
+                                self.suggested_locators
+                                    .insert(k.clone(), trimmed.to_owned());
+                            }
+                        }
+                    }
+                }
                 self.active_cluster_idx = if self.cluster.is_empty() {
                     None
                 } else {
@@ -956,13 +1217,7 @@ impl IntegrationDialogState {
                     self.universal_format = st.effective_universal_picker_format();
                     self.universal_latex_command = st.universal_picker_latex_command.clone();
                 }
-                let ph = if kind == UNIVERSAL_CITE_DIALOG_KIND {
-                    "Search library to copy a citation anywhere (Alt+1..5 switches format)…"
-                } else if self.is_note {
-                    "Search notes by title or text…"
-                } else {
-                    "Search library by title, author, year, or citation key…"
-                };
+                let ph = self.search_placeholder_for_mode(PickerMode::Citations);
                 self.search_input.update(cx, |inp, cx| {
                     inp.set_placeholder(ph, cx);
                     inp.set_text("", cx);
@@ -1010,16 +1265,137 @@ impl IntegrationDialogState {
         }
     }
 
-    fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<IntegrationDialogView>) {
+    fn search_placeholder_for_mode(&self, mode: PickerMode) -> &'static str {
+        match mode {
+            PickerMode::Citations => {
+                if self.kind == UNIVERSAL_CITE_DIALOG_KIND {
+                    "Search library to copy a citation anywhere (Alt+1..5 switches format)…"
+                } else if self.is_note {
+                    "Search notes by title or text…"
+                } else {
+                    "Search library by title, author, year, or citation key…"
+                }
+            }
+            PickerMode::Annotations => {
+                "Filter annotations by quote, comment, paper title, or page…"
+            }
+            PickerMode::Library => "Filter items in selected library or collection…",
+        }
+    }
+
+    fn set_picker_mode(
+        &mut self,
+        mode: PickerMode,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        let prev = self.picker_mode;
+        if prev == mode {
+            return;
+        }
+        // Automatically convert selected annotation chips when switching from Annotations back to Citations.
+        if prev == PickerMode::Annotations
+            && mode == PickerMode::Citations
+            && !self.selected_annotations.is_empty()
+        {
+            self.convert_selected_annotations(state, cx);
+        }
+        self.picker_mode = mode;
+        let ph = self.search_placeholder_for_mode(mode);
+        self.search_input.update(cx, |inp, cx| {
+            inp.set_placeholder(ph, cx);
+        });
+        match mode {
+            PickerMode::Citations => self.ensure_library_rank_loaded(state, cx),
+            PickerMode::Annotations => self.ensure_annotations_loaded(state, cx),
+            PickerMode::Library => {
+                self.ensure_library_rank_loaded(state, cx);
+                if let Some(top_lib) = self.ranked_libraries.first()
+                    && !self
+                        .ranked_libraries
+                        .iter()
+                        .any(|l| l.library_id == self.selected_browser_library_id)
+                {
+                    self.selected_browser_library_id = top_lib.library_id;
+                    self.selected_browser_collection_key = None;
+                    self.browser_loaded_library_id = None;
+                }
+                self.ensure_library_browser_loaded(state, cx);
+            }
+        }
+    }
+
+    fn suggested_locator_for_active(&self) -> Option<String> {
+        let item = self.active_cluster_idx.and_then(|i| self.cluster.get(i))?;
+        let key = item.key.as_deref()?;
+        self.suggested_locators.get(key).cloned()
+    }
+
+    fn apply_suggested_locator_to_active(&mut self, cx: &mut Context<IntegrationDialogView>) {
+        let Some(sug) = self.suggested_locator_for_active() else {
+            return;
+        };
+        if let Some(idx) = self.active_cluster_idx
+            && let Some(item) = self.cluster.get_mut(idx)
+        {
+            item.locator = sug.clone();
+            if item.label.trim().is_empty() {
+                item.label = "page".to_owned();
+            }
+        }
+        self.locator_input
+            .update(cx, |inp, cx| inp.set_text(sug, cx));
+        self.invalidate_preview_cache();
+    }
+
+    fn invalidate_preview_cache(&mut self) {
+        self.preview_signature = None;
+        self.preview_text = None;
+    }
+
+    fn live_preview_cached(&mut self) -> Option<String> {
+        if self.cluster.is_empty() {
+            self.invalidate_preview_cache();
+            return None;
+        }
+        let sig = cluster_preview_signature(&self.cluster, &self.citation_style_label);
+        if self.preview_signature.as_deref() != Some(sig.as_str()) {
+            let formatted = format_live_citation_preview(&self.cluster, &self.citation_style_label);
+            self.preview_signature = Some(sig);
+            self.preview_text = Some(formatted);
+        }
+        self.preview_text.clone()
+    }
+
+    fn add_library_item_with_state(
+        &mut self,
+        item: &ItemSummary,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        let open_page = state.read(cx).open_reader_page_label_for_item(&item.key);
+        self.add_library_item_with_page(item, open_page.as_deref(), cx);
+        self.refresh_library_rank_counts(state, cx);
+    }
+
+    fn add_library_item_with_page(
+        &mut self,
+        item: &ItemSummary,
+        open_page: Option<&str>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
         if let Some(existing_pos) = self
             .cluster
             .iter()
             .position(|c| c.key.as_deref() == Some(item.key.as_str()))
         {
+            if let Some(existing) = self.cluster.get_mut(existing_pos) {
+                apply_suggested_locator(existing, open_page, &mut self.suggested_locators);
+            }
             self.select_cluster_item(existing_pos, cx);
             return;
         }
-        let cluster_item = ClusterItem {
+        let mut cluster_item = ClusterItem {
             key: Some(item.key.clone()),
             existing_idx: None,
             title: item.title.clone(),
@@ -1033,9 +1409,134 @@ impl IntegrationDialogState {
             suppress_author: false,
             author_only: false,
         };
+        apply_suggested_locator(&mut cluster_item, open_page, &mut self.suggested_locators);
         self.cluster.push(cluster_item);
         self.active_cluster_idx = Some(self.cluster.len() - 1);
+        self.invalidate_preview_cache();
         self.sync_active_item_inputs(cx);
+    }
+
+    #[allow(dead_code)]
+    fn add_library_item(&mut self, item: &ItemSummary, cx: &mut Context<IntegrationDialogView>) {
+        self.add_library_item_with_page(item, None, cx);
+    }
+
+    fn toggle_annotation(&mut self, ann: &AnnotationEntry) {
+        if let Some(pos) = self
+            .selected_annotations
+            .iter()
+            .position(|a| a.key == ann.key)
+        {
+            self.selected_annotations.remove(pos);
+        } else {
+            self.selected_annotations.push(ann.clone());
+        }
+    }
+
+    fn remove_selected_annotation(&mut self, idx: usize) {
+        if idx < self.selected_annotations.len() {
+            self.selected_annotations.remove(idx);
+        }
+    }
+
+    fn convert_selected_annotations(
+        &mut self,
+        state: &Entity<AppState>,
+        cx: &mut Context<IntegrationDialogView>,
+    ) {
+        if self.selected_annotations.is_empty() {
+            return;
+        }
+        let anns = std::mem::take(&mut self.selected_annotations);
+        let _ = convert_annotations_to_cluster(&mut self.cluster, &anns);
+        {
+            let st = state.read(cx);
+            for item in &self.cluster {
+                if let Some(ref k) = item.key
+                    && let Some(page) = st.open_reader_page_label_for_item(k)
+                {
+                    let trimmed = page.trim();
+                    if !trimmed.is_empty() {
+                        self.suggested_locators
+                            .insert(k.clone(), trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        self.active_cluster_idx = if self.cluster.is_empty() {
+            None
+        } else {
+            Some(self.cluster.len() - 1)
+        };
+        self.invalidate_preview_cache();
+        self.sync_active_item_inputs(cx);
+        self.refresh_library_rank_counts(state, cx);
+        if self.is_universal() {
+            self.sync_universal_cluster(state, cx);
+        }
+    }
+
+    fn ensure_annotations_loaded(&mut self, state: &Entity<AppState>, cx: &App) {
+        if self.annotations_loaded {
+            return;
+        }
+        self.annotations_loaded = true;
+        let st = state.read(cx);
+        self.annotations_cache = query_library_annotations(st);
+    }
+
+    fn ensure_library_rank_loaded(&mut self, state: &Entity<AppState>, cx: &App) {
+        if self.library_rank_loaded {
+            return;
+        }
+        self.library_rank_loaded = true;
+        let st = state.read(cx);
+        let mut map = HashMap::new();
+        if let Ok(rows) = st.db().query_rows(
+            "SELECT key, library_id FROM items WHERE parent_key IS NULL AND deleted = 0",
+            &[],
+        ) {
+            for r in rows {
+                if let (Some(k), Some(lib_id)) = (r.get_str("key"), r.get_i64("library_id")) {
+                    map.insert(k.to_owned(), lib_id);
+                }
+            }
+        }
+        self.item_library_map = map;
+        self.ranked_libraries = compute_ranked_libraries(
+            st,
+            &self.item_library_map,
+            &self.cited_keys_from_doc,
+            &self.cluster,
+        );
+    }
+
+    fn refresh_library_rank_counts(&mut self, state: &Entity<AppState>, cx: &App) {
+        if !self.library_rank_loaded {
+            self.ensure_library_rank_loaded(state, cx);
+            return;
+        }
+        let st = state.read(cx);
+        self.ranked_libraries = compute_ranked_libraries(
+            st,
+            &self.item_library_map,
+            &self.cited_keys_from_doc,
+            &self.cluster,
+        );
+    }
+
+    fn ensure_library_browser_loaded(&mut self, state: &Entity<AppState>, cx: &App) {
+        let lib_id = self.selected_browser_library_id;
+        if self.browser_loaded_library_id == Some(lib_id) {
+            return;
+        }
+        self.browser_loaded_library_id = Some(lib_id);
+        let st = state.read(cx);
+        let (collections, members, items) =
+            query_library_browser_data(st, lib_id, self.is_note);
+        self.browser_collections = collections;
+        self.browser_collection_members = members;
+        self.browser_items = items;
     }
 
     fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<IntegrationDialogView>) {
@@ -1048,12 +1549,16 @@ impl IntegrationDialogState {
         } else {
             Some(idx.min(self.cluster.len() - 1))
         };
+        self.invalidate_preview_cache();
         self.sync_active_item_inputs(cx);
     }
 
     pub(crate) fn clear_selection_and_query(&mut self, cx: &mut Context<IntegrationDialogView>) {
         self.cluster.clear();
         self.active_cluster_idx = None;
+        self.selected_annotations.clear();
+        self.suggested_locators.clear();
+        self.invalidate_preview_cache();
         self.live_copied_text = None;
         self.search_input.update(cx, |inp, cx| inp.set_text("", cx));
         self.sync_active_item_inputs(cx);
@@ -1578,13 +2083,35 @@ impl IntegrationDialogView {
             .read(cx)
             .text()
             .to_owned();
+        let state_ref = self.state.clone();
+        self.integration_dialog
+            .ensure_library_rank_loaded(&state_ref, cx);
+        let mode = self.integration_dialog.picker_mode;
+        match mode {
+            PickerMode::Annotations => {
+                self.integration_dialog
+                    .ensure_annotations_loaded(&state_ref, cx);
+            }
+            PickerMode::Library => {
+                self.integration_dialog
+                    .ensure_library_browser_loaded(&state_ref, cx);
+            }
+            PickerMode::Citations => {}
+        }
         let notes_only = self.integration_dialog.is_note;
-        let matches: Vec<ItemSummary> = {
+        let matches: Vec<ItemSummary> = if mode == PickerMode::Citations {
             let st = self.state.read(cx);
-            filter_library_items(&st.items, &query, notes_only)
-                .into_iter()
-                .cloned()
-                .collect()
+            let filtered = filter_library_items(&st.items, &query, notes_only);
+            prioritize_items_by_library_rank(
+                &filtered,
+                &self.integration_dialog.ranked_libraries,
+                &self.integration_dialog.item_library_map,
+            )
+            .into_iter()
+            .cloned()
+            .collect()
+        } else {
+            Vec::new()
         };
 
         let subtitle = if is_universal {
@@ -1711,8 +2238,107 @@ impl IntegrationDialogView {
             }
         }
 
-        // Selected citation cluster chips
-        if !self.integration_dialog.cluster.is_empty() {
+        // Compact picker mode segmented bar: Citations | Annotations | Library
+        {
+            let active_mode = self.integration_dialog.picker_mode;
+            let ann_sel_count = self.integration_dialog.selected_annotations.len();
+            let mode_hover = with_alpha(theme.primary, 0.08);
+            let tabs: &[(PickerMode, &str, &str, &str)] = &[
+                (PickerMode::Citations, "Citations", "quote", "integration-mode-citations"),
+                (
+                    PickerMode::Annotations,
+                    "Annotations",
+                    "highlighter",
+                    "integration-mode-annotations",
+                ),
+                (PickerMode::Library, "Library", "library", "integration-mode-library"),
+            ];
+            let mut mode_bar = div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .w_full()
+                .rounded(px(7.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.muted)
+                .p(px(2.));
+            for &(tab_mode, tab_label, tab_icon, tab_id) in tabs {
+                let is_sel = active_mode == tab_mode;
+                let badge_count = if tab_mode == PickerMode::Annotations && ann_sel_count > 0 {
+                    Some(ann_sel_count)
+                } else {
+                    None
+                };
+                let mut tab_el = div()
+                    .id(tab_id)
+                    .debug_selector(move || tab_id.to_owned())
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(is_sel, |d| {
+                        d.bg(theme.background)
+                            .border_1()
+                            .border_color(theme.primary_line)
+                    })
+                    .when(!is_sel, |d| d.hover(move |s| s.bg(mode_hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let state = this.state.clone();
+                        this.integration_dialog
+                            .set_picker_mode(tab_mode, &state, cx);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        tab_icon,
+                        12.,
+                        if is_sel {
+                            theme.primary_deep
+                        } else {
+                            theme.muted_foreground
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.5 * theme.scale))
+                            .font_weight(if is_sel {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_sel {
+                                theme.primary_deep
+                            } else {
+                                theme.secondary_foreground
+                            })
+                            .whitespace_nowrap()
+                            .child(tab_label),
+                    );
+                if let Some(n) = badge_count {
+                    tab_el = tab_el.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_full()
+                            .bg(theme.primary_soft)
+                            .text_size(px(10. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary_deep)
+                            .child(SharedString::from(n.to_string())),
+                    );
+                }
+                mode_bar = mode_bar.child(tab_el);
+            }
+            col = col.child(mode_bar);
+        }
+
+        // Selected citation cluster chips (Citations & Library modes, or when already populated)
+        if mode != PickerMode::Annotations && !self.integration_dialog.cluster.is_empty() {
             let active_idx = self.integration_dialog.active_cluster_idx;
             let chip_close_hover = with_alpha(theme.foreground, 0.08);
             let mut chips = div()
@@ -1784,8 +2410,10 @@ impl IntegrationDialogView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.integration_dialog.remove_cluster_item(idx, cx);
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .refresh_library_rank_counts(&state, cx);
                                     if this.integration_dialog.is_universal() {
-                                        let state = this.state.clone();
                                         this.integration_dialog.sync_universal_cluster(&state, cx);
                                     }
                                     cx.notify();
@@ -1795,6 +2423,130 @@ impl IntegrationDialogView {
                 );
             }
             col = col.child(chips);
+        }
+
+        // Selected annotation chips strip + "Convert to Citations" button (Annotations mode)
+        if mode == PickerMode::Annotations && !self.integration_dialog.selected_annotations.is_empty()
+        {
+            let chip_close_hover = with_alpha(theme.foreground, 0.08);
+            let mut ann_chips = div().flex().flex_wrap().gap(px(5.)).flex_1().min_w_0();
+            for (idx, ann) in self
+                .integration_dialog
+                .selected_annotations
+                .iter()
+                .enumerate()
+            {
+                let dot_color = parse_hex_color(&ann.color).unwrap_or(theme.primary);
+                let quote_short = truncate_chars(&ann.snippet(), 28);
+                let page_suffix = if !ann.page_label.trim().is_empty() {
+                    format!(" · p. {}", ann.page_label.trim())
+                } else {
+                    String::new()
+                };
+                ann_chips = ann_chips.child(
+                    div()
+                        .id(("integration-ann-chip", idx))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(24.))
+                        .pl(px(7.))
+                        .pr(px(3.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(dot_color),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(200.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(11.5 * theme.scale))
+                                .text_color(theme.foreground)
+                                .child(SharedString::from(format!("{quote_short}{page_suffix}"))),
+                        )
+                        .child(
+                            div()
+                                .id(("integration-ann-chip-remove", idx))
+                                .flex()
+                                .size(px(16.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(chip_close_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.integration_dialog.remove_selected_annotation(idx);
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 10.5, theme.muted_foreground)),
+                        ),
+                );
+            }
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w_full()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.muted)
+                    .p(px(6.))
+                    .child(ann_chips)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(SharedString::from(format!(
+                                        "{} annotation{} selected — groups by paper & merges pages",
+                                        self.integration_dialog.selected_annotations.len(),
+                                        if self.integration_dialog.selected_annotations.len() == 1 {
+                                            ""
+                                        } else {
+                                            "s"
+                                        }
+                                    ))),
+                            )
+                            .child(
+                                button(
+                                    "integration-convert-annotations-btn",
+                                    "Convert to Citations",
+                                    Some("arrow-right"),
+                                    ButtonVariant::Primary,
+                                    24.,
+                                    theme,
+                                )
+                                .debug_selector(|| "integration-convert-annotations-btn".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .convert_selected_annotations(&state, cx);
+                                    this.integration_dialog.set_picker_mode(
+                                        PickerMode::Citations,
+                                        &state,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            );
         }
 
         // Search box
@@ -1807,79 +2559,847 @@ impl IntegrationDialogView {
                 .child(div().flex_1().child(self.integration_dialog.search_input.clone())),
         );
 
-        // Library matches list (up to 40); flex-grows to fill compact floating window cleanly.
         let hover_bg = with_alpha(theme.primary, 0.08);
-        let mut list = div()
-            .id("integration-citation-results")
-            .occlude()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(2.))
-            .when(self.standalone, |d| d.flex_1().min_h(px(110.)))
-            .when(!self.standalone, |d| d.max_h(px(210.)))
-            .overflow_y_scroll()
-            .track_scroll(&self.results_scroll)
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(with_alpha(theme.background, if self.standalone { 0.78 } else { 1.0 }))
-            .p(px(4.))
-            .pr(px(10.));
-
-        if matches.is_empty() {
-            list = list.child(
-                div()
-                    .px(px(10.))
-                    .py(px(18.))
-                    .text_size(px(12.5 * theme.scale))
-                    .text_color(theme.muted_foreground)
-                    .child(if query.trim().is_empty() {
-                        "No items in the current library view."
-                    } else {
-                        "No matching items found."
-                    }),
-            );
-        } else {
-            for (idx, item) in matches.iter().enumerate() {
-                let already_added = self
+        match mode {
+            PickerMode::Citations => {
+                // Subtle library cited-count priority pills when multiple libraries exist and any has citations.
+                let any_cited = self
                     .integration_dialog
-                    .cluster
+                    .ranked_libraries
                     .iter()
-                    .any(|c| c.key.as_deref() == Some(item.key.as_str()));
-                let mut meta_parts = Vec::new();
-                if !item.creators_summary.trim().is_empty() {
-                    meta_parts.push(item.creators_summary.trim().to_owned());
+                    .any(|l| l.cited_count > 0);
+                if any_cited && self.integration_dialog.ranked_libraries.len() > 1 {
+                    let mut lib_pills = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .w_full();
+                    for (idx, lib) in self
+                        .integration_dialog
+                        .ranked_libraries
+                        .iter()
+                        .take(5)
+                        .enumerate()
+                    {
+                        let target_lib_id = lib.library_id;
+                        let lib_name = lib.name.clone();
+                        let cited_n = lib.cited_count;
+                        lib_pills = lib_pills.child(
+                            div()
+                                .id(("integration-lib-priority-pill", idx))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if cited_n > 0 {
+                                    theme.primary_line
+                                } else {
+                                    theme.border_soft
+                                })
+                                .bg(if cited_n > 0 {
+                                    theme.primary_soft
+                                } else {
+                                    theme.muted
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let state = this.state.clone();
+                                    this.integration_dialog.selected_browser_library_id =
+                                        target_lib_id;
+                                    this.integration_dialog.selected_browser_collection_key = None;
+                                    this.integration_dialog.browser_loaded_library_id = None;
+                                    this.integration_dialog.set_picker_mode(
+                                        PickerMode::Library,
+                                        &state,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5 * theme.scale))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if cited_n > 0 {
+                                            theme.primary_deep
+                                        } else {
+                                            theme.secondary_foreground
+                                        })
+                                        .whitespace_nowrap()
+                                        .child(SharedString::from(truncate_chars(&lib_name, 18))),
+                                )
+                                .when(cited_n > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(10. * theme.scale))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.primary_deep)
+                                            .child(SharedString::from(cited_n.to_string())),
+                                    )
+                                }),
+                        );
+                    }
+                    col = col.child(lib_pills);
                 }
-                if let Some(y) = item.year {
-                    meta_parts.push(y.to_string());
-                }
-                if let Some(ck) = item_citation_key(item) {
-                    meta_parts.push(format!("@{ck}"));
-                }
-                let meta_line = meta_parts.join(" · ");
-                let item_clone = item.clone();
-                let row_title = if item.title.trim().is_empty() {
-                    "(Untitled)".to_owned()
-                } else {
-                    item.title.clone()
-                };
 
-                list = list.child(
+                // Library matches list (up to 40); flex-grows to fill compact floating window cleanly.
+                let mut list = div()
+                    .id("integration-citation-results")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(2.))
+                    .when(self.standalone, |d| d.flex_1().min_h(px(110.)))
+                    .when(!self.standalone, |d| d.max_h(px(210.)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.results_scroll)
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(with_alpha(
+                        theme.background,
+                        if self.standalone { 0.78 } else { 1.0 },
+                    ))
+                    .p(px(4.))
+                    .pr(px(10.));
+
+                if matches.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(18.))
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(if query.trim().is_empty() {
+                                "No items in the current library view."
+                            } else {
+                                "No matching items found."
+                            }),
+                    );
+                } else {
+                    for (idx, item) in matches.iter().enumerate() {
+                        let already_added = self
+                            .integration_dialog
+                            .cluster
+                            .iter()
+                            .any(|c| c.key.as_deref() == Some(item.key.as_str()));
+                        let mut meta_parts = Vec::new();
+                        if !item.creators_summary.trim().is_empty() {
+                            meta_parts.push(item.creators_summary.trim().to_owned());
+                        }
+                        if let Some(y) = item.year {
+                            meta_parts.push(y.to_string());
+                        }
+                        if let Some(ck) = item_citation_key(item) {
+                            meta_parts.push(format!("@{ck}"));
+                        }
+                        let meta_line = meta_parts.join(" · ");
+                        let item_clone = item.clone();
+                        let row_title = if item.title.trim().is_empty() {
+                            "(Untitled)".to_owned()
+                        } else {
+                            item.title.clone()
+                        };
+
+                        list = list.child(
+                            div()
+                                .id(("integration-result", idx))
+                                .debug_selector(move || format!("integration-result-{idx}"))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(already_added, |d| d.bg(theme.primary_soft))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .add_library_item_with_state(&item_clone, &state, cx);
+                                    if this.integration_dialog.is_universal() {
+                                        this.integration_dialog
+                                            .sync_universal_cluster(&state, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    item_type_icon(&item.item_type),
+                                    14.,
+                                    if already_added {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.muted_foreground
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.5 * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.popover_foreground)
+                                                .child(SharedString::from(row_title)),
+                                        )
+                                        .when(!meta_line.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(11. * theme.scale))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(SharedString::from(meta_line)),
+                                            )
+                                        }),
+                                )
+                                .when(already_added, |d| {
+                                    d.child(icon("check", 13., theme.primary_deep))
+                                }),
+                        );
+                    }
+                }
+                let mut list_wrap = div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .when(self.standalone, |d| d.flex_1().min_h(px(110.)))
+                    .overflow_hidden()
+                    .child(list);
+                if let Some(thumb) = scroll_thumb_overlay(&self.results_scroll, theme) {
+                    list_wrap = list_wrap.child(thumb);
+                }
+                col = col.child(list_wrap);
+            }
+            PickerMode::Annotations => {
+                let filtered_anns: Vec<AnnotationEntry> =
+                    filter_annotations(&self.integration_dialog.annotations_cache, &query)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                let mut list = div()
+                    .id("integration-annotation-results")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(2.))
+                    .when(self.standalone, |d| d.flex_1().min_h(px(120.)))
+                    .when(!self.standalone, |d| d.max_h(px(220.)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.results_scroll)
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(with_alpha(
+                        theme.background,
+                        if self.standalone { 0.78 } else { 1.0 },
+                    ))
+                    .p(px(4.))
+                    .pr(px(10.));
+
+                if filtered_anns.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(18.))
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(if query.trim().is_empty() {
+                                "No PDF annotations found in your library yet."
+                            } else {
+                                "No matching annotations found."
+                            }),
+                    );
+                } else {
+                    for (idx, ann) in filtered_anns.iter().enumerate() {
+                        let is_selected = self
+                            .integration_dialog
+                            .selected_annotations
+                            .iter()
+                            .any(|s| s.key == ann.key);
+                        let dot_color = parse_hex_color(&ann.color).unwrap_or(theme.primary);
+                        let quote_text = truncate_chars(&ann.snippet(), 120);
+                        let mut meta_parts = Vec::new();
+                        if !ann.item_creators.trim().is_empty() {
+                            meta_parts.push(first_creator_short(&ann.item_creators));
+                        }
+                        if let Some(y) = ann.item_year {
+                            meta_parts.push(y.to_string());
+                        }
+                        meta_parts.push(truncate_chars(ann.display_item_title(), 42));
+                        let meta_line = meta_parts.join(" · ");
+                        let page_label = ann.page_label.trim().to_owned();
+                        let ann_clone = ann.clone();
+
+                        list = list.child(
+                            div()
+                                .id(("integration-ann-result", idx))
+                                .debug_selector(move || format!("integration-ann-result-{idx}"))
+                                .flex()
+                                .items_start()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(is_selected, |d| d.bg(theme.primary_soft))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.integration_dialog.toggle_annotation(&ann_clone);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .mt(px(4.))
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .bg(dot_color),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12. * theme.scale))
+                                                .font_family(theme.font_title.clone())
+                                                .text_color(theme.popover_foreground)
+                                                .child(SharedString::from(quote_text)),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(11. * theme.scale))
+                                                .text_color(theme.muted_foreground)
+                                                .child(SharedString::from(meta_line)),
+                                        ),
+                                )
+                                .when(!page_label.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(theme.border_soft)
+                                            .bg(theme.muted)
+                                            .text_size(px(10.5 * theme.scale))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.secondary_foreground)
+                                            .whitespace_nowrap()
+                                            .child(SharedString::from(format!("p. {page_label}"))),
+                                    )
+                                })
+                                .when(is_selected, |d| {
+                                    d.child(icon("check", 13., theme.primary_deep))
+                                }),
+                        );
+                    }
+                }
+
+                let mut list_wrap = div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .when(self.standalone, |d| d.flex_1().min_h(px(120.)))
+                    .overflow_hidden()
+                    .child(list);
+                if let Some(thumb) = scroll_thumb_overlay(&self.results_scroll, theme) {
+                    list_wrap = list_wrap.child(thumb);
+                }
+                col = col.child(list_wrap);
+            }
+            PickerMode::Library => {
+                // Split Library & Collection browser (`#5925`): libraries sorted descending by cited count.
+                let selected_lib_id = self.integration_dialog.selected_browser_library_id;
+                let selected_col_key = self
+                    .integration_dialog
+                    .selected_browser_collection_key
+                    .clone();
+                let mut left_col = div()
+                    .id("integration-library-browser-left")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(185.))
+                    .gap(px(2.))
+                    .when(self.standalone, |d| d.h_full().min_h(px(120.)))
+                    .when(!self.standalone, |d| d.max_h(px(220.)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.lib_left_scroll)
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(with_alpha(
+                        theme.muted,
+                        if self.standalone { 0.85 } else { 1.0 },
+                    ))
+                    .p(px(5.));
+
+                left_col = left_col.child(
                     div()
-                        .id(("integration-result", idx))
-                        .debug_selector(move || format!("integration-result-{idx}"))
+                        .px(px(6.))
+                        .pt(px(2.))
+                        .pb(px(2.))
+                        .text_size(px(10. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child("LIBRARIES"),
+                );
+                for (idx, lib) in self.integration_dialog.ranked_libraries.iter().enumerate() {
+                    let is_sel = lib.library_id == selected_lib_id;
+                    let lib_id = lib.library_id;
+                    let cited_n = lib.cited_count;
+                    left_col = left_col.child(
+                        div()
+                            .id(("integration-browser-lib", idx))
+                            .debug_selector(move || format!("integration-browser-lib-{idx}"))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(is_sel, |d| {
+                                d.bg(theme.primary_tint)
+                                    .border_1()
+                                    .border_color(theme.primary_line)
+                            })
+                            .when(!is_sel, |d| d.hover(move |s| s.bg(hover_bg)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let state = this.state.clone();
+                                this.integration_dialog.selected_browser_library_id = lib_id;
+                                this.integration_dialog.selected_browser_collection_key = None;
+                                this.integration_dialog.browser_loaded_library_id = None;
+                                this.integration_dialog
+                                    .ensure_library_browser_loaded(&state, cx);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(icon(
+                                        "library",
+                                        12.,
+                                        if is_sel {
+                                            theme.primary_deep
+                                        } else {
+                                            theme.muted_foreground
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.5 * theme.scale))
+                                            .font_weight(if is_sel {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if is_sel {
+                                                theme.primary_deep
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(SharedString::from(lib.name.clone())),
+                                    ),
+                            )
+                            .when(cited_n > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(theme.primary_soft)
+                                        .text_size(px(10. * theme.scale))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary_deep)
+                                        .child(SharedString::from(format!("{cited_n}"))),
+                                )
+                            }),
+                    );
+                }
+
+                left_col = left_col.child(
+                    div()
+                        .px(px(6.))
+                        .pt(px(8.))
+                        .pb(px(2.))
+                        .text_size(px(10. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child("COLLECTIONS"),
+                );
+                let all_selected = selected_col_key.is_none();
+                left_col = left_col.child(
+                    div()
+                        .id("integration-browser-col-all")
                         .flex()
                         .items_center()
-                        .gap(px(8.))
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(6.))
+                        .justify_between()
+                        .gap(px(5.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(5.))
                         .cursor_pointer()
-                        .when(already_added, |d| d.bg(theme.primary_soft))
+                        .when(all_selected, |d| d.bg(theme.background))
                         .hover(move |s| s.bg(hover_bg))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.integration_dialog.add_library_item(&item_clone, cx);
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.integration_dialog.selected_browser_collection_key = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.5 * theme.scale))
+                                .font_weight(if all_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if all_selected {
+                                    theme.primary_deep
+                                } else {
+                                    theme.secondary_foreground
+                                })
+                                .child("All Items"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10. * theme.scale))
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(
+                                    self.integration_dialog.browser_items.len().to_string(),
+                                )),
+                        ),
+                );
+                for (idx, c_row) in self
+                    .integration_dialog
+                    .browser_collections
+                    .iter()
+                    .enumerate()
+                {
+                    let is_col_sel = selected_col_key.as_deref() == Some(c_row.key.as_str());
+                    let ck = c_row.key.clone();
+                    let indent = 6. + (c_row.depth.min(5) as f32) * 10.;
+                    left_col = left_col.child(
+                        div()
+                            .id(("integration-browser-col", idx))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.))
+                            .pl(px(indent))
+                            .pr(px(6.))
+                            .py(px(3.5))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(is_col_sel, |d| d.bg(theme.background))
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.integration_dialog.selected_browser_collection_key =
+                                    Some(ck.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(icon(
+                                        "folder",
+                                        11.5,
+                                        if is_col_sel {
+                                            theme.primary_deep
+                                        } else {
+                                            theme.muted_foreground
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(11.5 * theme.scale))
+                                            .font_weight(if is_col_sel {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_col_sel {
+                                                theme.primary_deep
+                                            } else {
+                                                theme.foreground
+                                            })
+                                            .child(SharedString::from(c_row.name.clone())),
+                                    ),
+                            )
+                            .when(c_row.item_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(10. * theme.scale))
+                                        .text_color(theme.muted_foreground)
+                                        .child(SharedString::from(c_row.item_count.to_string())),
+                                )
+                            }),
+                    );
+                }
+
+                // Right column: items in the selected library / collection
+                let member_set = selected_col_key.as_deref().and_then(|k| {
+                    self.integration_dialog
+                        .browser_collection_members
+                        .get(k)
+                });
+                let scoped_items: Vec<ItemSummary> = self
+                    .integration_dialog
+                    .browser_items
+                    .iter()
+                    .filter(|item| member_set.is_none_or(|m| m.contains(&item.key)))
+                    .cloned()
+                    .collect();
+                let lib_matches: Vec<ItemSummary> =
+                    filter_library_items(&scoped_items, &query, notes_only)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+
+                let mut right_col = div()
+                    .id("integration-library-browser-right")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .when(self.standalone, |d| d.h_full().min_h(px(120.)))
+                    .when(!self.standalone, |d| d.max_h(px(220.)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.lib_right_scroll)
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(with_alpha(
+                        theme.background,
+                        if self.standalone { 0.78 } else { 1.0 },
+                    ))
+                    .p(px(4.));
+
+                if lib_matches.is_empty() {
+                    right_col = right_col.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(18.))
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(if query.trim().is_empty() {
+                                "No items in this collection."
+                            } else {
+                                "No matching items in this selection."
+                            }),
+                    );
+                } else {
+                    for (idx, item) in lib_matches.iter().enumerate() {
+                        let already_added = self
+                            .integration_dialog
+                            .cluster
+                            .iter()
+                            .any(|c| c.key.as_deref() == Some(item.key.as_str()));
+                        let mut meta_parts = Vec::new();
+                        if !item.creators_summary.trim().is_empty() {
+                            meta_parts.push(item.creators_summary.trim().to_owned());
+                        }
+                        if let Some(y) = item.year {
+                            meta_parts.push(y.to_string());
+                        }
+                        if let Some(ck) = item_citation_key(item) {
+                            meta_parts.push(format!("@{ck}"));
+                        }
+                        let meta_line = meta_parts.join(" · ");
+                        let item_clone = item.clone();
+                        let row_title = if item.title.trim().is_empty() {
+                            "(Untitled)".to_owned()
+                        } else {
+                            item.title.clone()
+                        };
+                        right_col = right_col.child(
+                            div()
+                                .id(("integration-library-result", idx))
+                                .debug_selector(move || format!("integration-library-result-{idx}"))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .px(px(7.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .when(already_added, |d| d.bg(theme.primary_soft))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let state = this.state.clone();
+                                    this.integration_dialog
+                                        .add_library_item_with_state(&item_clone, &state, cx);
+                                    if this.integration_dialog.is_universal() {
+                                        this.integration_dialog
+                                            .sync_universal_cluster(&state, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(icon(
+                                    item_type_icon(&item.item_type),
+                                    13.,
+                                    if already_added {
+                                        theme.primary_deep
+                                    } else {
+                                        theme.muted_foreground
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(1.))
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12. * theme.scale))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.popover_foreground)
+                                                .child(SharedString::from(row_title)),
+                                        )
+                                        .when(!meta_line.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(10.5 * theme.scale))
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(SharedString::from(meta_line)),
+                                            )
+                                        }),
+                                )
+                                .when(already_added, |d| {
+                                    d.child(icon("check", 12.5, theme.primary_deep))
+                                }),
+                        );
+                    }
+                }
+
+                let split = div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.))
+                    .w_full()
+                    .when(self.standalone, |d| d.flex_1().min_h(px(120.)))
+                    .overflow_hidden()
+                    .child(left_col)
+                    .child(right_col);
+                col = col.child(split);
+            }
+        }
+
+        // Quick fields for the active cluster item
+        if mode != PickerMode::Annotations
+            && let Some(active_idx) = self.integration_dialog.active_cluster_idx
+            && let Some(active_item) = self.integration_dialog.cluster.get(active_idx)
+        {
+            let suppress_author = active_item.suppress_author;
+            let active_name = if active_item.title.trim().is_empty() {
+                active_item.chip_label()
+            } else {
+                truncate_chars(active_item.title.trim(), 48)
+            };
+            let suggested_loc = self.integration_dialog.suggested_locator_for_active();
+            let sug_applied = suggested_loc
+                .as_deref()
+                .is_some_and(|s| active_item.locator.trim() == s.trim());
+            let sug_hover = with_alpha(theme.primary, 0.12);
+            let mut options_header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(format!("Options for: {active_name}"))),
+                );
+            if let Some(sug) = suggested_loc {
+                let label = format!("Use open page (p. {sug})");
+                options_header = options_header.child(
+                    div()
+                        .id("integration-suggested-locator-pill")
+                        .debug_selector(|| "integration-suggested-locator-pill".into())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(21.))
+                        .px(px(7.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.primary_line)
+                        .bg(if sug_applied {
+                            theme.primary_tint
+                        } else {
+                            theme.primary_soft
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(sug_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.integration_dialog
+                                .apply_suggested_locator_to_active(cx);
                             if this.integration_dialog.is_universal() {
                                 let state = this.state.clone();
                                 this.integration_dialog.sync_universal_cluster(&state, cx);
@@ -1887,161 +3407,95 @@ impl IntegrationDialogView {
                             cx.notify();
                         }))
                         .child(icon(
-                            item_type_icon(&item.item_type),
-                            14.,
-                            if already_added {
-                                theme.primary_deep
-                            } else {
-                                theme.muted_foreground
-                            },
+                            if sug_applied { "check" } else { "book-open" },
+                            10.5,
+                            theme.primary_deep,
                         ))
                         .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(12.5 * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.popover_foreground)
-                                        .child(SharedString::from(row_title)),
-                                )
-                                .when(!meta_line.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(11. * theme.scale))
-                                            .text_color(theme.muted_foreground)
-                                            .child(SharedString::from(meta_line)),
-                                    )
-                                }),
-                        )
-                        .when(already_added, |d| {
-                            d.child(icon("check", 13., theme.primary_deep))
-                        }),
-                );
-            }
-        }
-        let mut list_wrap = div()
-            .relative()
-            .flex()
-            .flex_col()
-            .w_full()
-            .when(self.standalone, |d| d.flex_1().min_h(px(110.)))
-            .overflow_hidden()
-            .child(list);
-        if let Some(thumb) = scroll_thumb_overlay(&self.results_scroll, theme) {
-            list_wrap = list_wrap.child(thumb);
-        }
-        col = col.child(list_wrap);
-
-        // Quick fields for the active cluster item
-        if let Some(active_idx) = self.integration_dialog.active_cluster_idx {
-            if let Some(active_item) = self.integration_dialog.cluster.get(active_idx) {
-                let suppress_author = active_item.suppress_author;
-                let active_name = if active_item.title.trim().is_empty() {
-                    active_item.chip_label()
-                } else {
-                    truncate_chars(active_item.title.trim(), 48)
-                };
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(theme.border_soft)
-                        .bg(theme.muted)
-                        .p(px(10.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(11.5 * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.muted_foreground)
-                                        .child(SharedString::from(format!("Options for: {active_name}"))),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .gap(px(8.))
-                                .w_full()
-                                .child(labeled_mini_input(
-                                    "Page / Locator",
-                                    self.integration_dialog.locator_input.clone(),
-                                    theme,
-                                ))
-                                .child(labeled_mini_input(
-                                    "Prefix",
-                                    self.integration_dialog.prefix_input.clone(),
-                                    theme,
-                                ))
-                                .child(labeled_mini_input(
-                                    "Suffix",
-                                    self.integration_dialog.suffix_input.clone(),
-                                    theme,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .pt(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(12. * theme.scale))
-                                        .text_color(theme.popover_foreground)
-                                        .child("Suppress author"),
-                                )
-                                .child(
-                                    toggle_switch(
-                                        "integration-suppress-author",
-                                        suppress_author,
-                                        theme,
-                                    )
-                                    .debug_selector(|| "integration-suppress-author".into())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(idx) = this.integration_dialog.active_cluster_idx {
-                                            if let Some(item) =
-                                                this.integration_dialog.cluster.get_mut(idx)
-                                            {
-                                                item.suppress_author = !item.suppress_author;
-                                            }
-                                        }
-                                        if this.integration_dialog.is_universal() {
-                                            let state = this.state.clone();
-                                            this.integration_dialog
-                                                .sync_universal_cluster(&state, cx);
-                                        }
-                                        cx.notify();
-                                    })),
-                                ),
+                                .text_size(px(10.5 * theme.scale))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.primary_deep)
+                                .whitespace_nowrap()
+                                .child(SharedString::from(label)),
                         ),
                 );
             }
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.muted)
+                    .p(px(10.))
+                    .child(options_header)
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .w_full()
+                            .child(labeled_mini_input(
+                                "Page / Locator",
+                                self.integration_dialog.locator_input.clone(),
+                                theme,
+                            ))
+                            .child(labeled_mini_input(
+                                "Prefix",
+                                self.integration_dialog.prefix_input.clone(),
+                                theme,
+                            ))
+                            .child(labeled_mini_input(
+                                "Suffix",
+                                self.integration_dialog.suffix_input.clone(),
+                                theme,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.popover_foreground)
+                                    .child("Suppress author"),
+                            )
+                            .child(
+                                toggle_switch(
+                                    "integration-suppress-author",
+                                    suppress_author,
+                                    theme,
+                                )
+                                .debug_selector(|| "integration-suppress-author".into())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(idx) = this.integration_dialog.active_cluster_idx {
+                                        if let Some(item) =
+                                            this.integration_dialog.cluster.get_mut(idx)
+                                        {
+                                            item.suppress_author = !item.suppress_author;
+                                        }
+                                    }
+                                    this.integration_dialog.invalidate_preview_cache();
+                                    if this.integration_dialog.is_universal() {
+                                        let state = this.state.clone();
+                                        this.integration_dialog
+                                            .sync_universal_cluster(&state, cx);
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            );
         }
 
         let count = self.integration_dialog.cluster.len();
+        let ann_count = self.integration_dialog.selected_annotations.len();
         let can_submit = count > 0;
         if is_universal
             && can_submit
@@ -2102,6 +3556,46 @@ impl IntegrationDialogView {
                             ),
                     ),
             );
+        } else if !is_universal
+            && can_submit
+            && let Some(preview_line) = self.integration_dialog.live_preview_cached()
+        {
+            // Quiet Paper live formatted citation preview strip (`#5916`), cached on signature.
+            col = col.child(
+                div()
+                    .debug_selector(|| "integration-citation-preview".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border_soft)
+                    .bg(theme.card_surface_bg())
+                    .px(px(9.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child("PREVIEW"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(theme.font_title.clone())
+                            .text_size(px(12.5 * theme.scale))
+                            .text_color(theme.popover_foreground)
+                            .child(SharedString::from(preview_line)),
+                    ),
+            );
         }
 
         let primary_label = if self.integration_dialog.editing_existing {
@@ -2109,12 +3603,19 @@ impl IntegrationDialogView {
         } else {
             "Insert Citation"
         };
-        let status_text = match count {
-            0 => "Select at least one item".to_owned(),
-            1 if is_universal => "1 item · Ready to paste".to_owned(),
-            n if is_universal => format!("{n} items · Ready to paste"),
-            1 => "1 item selected".to_owned(),
-            n => format!("{n} items selected"),
+        let status_text = if mode == PickerMode::Annotations && ann_count > 0 && count == 0 {
+            match ann_count {
+                1 => "1 annotation selected".to_owned(),
+                n => format!("{n} annotations selected"),
+            }
+        } else {
+            match count {
+                0 => "Select at least one item".to_owned(),
+                1 if is_universal => "1 item · Ready to paste".to_owned(),
+                n if is_universal => format!("{n} items · Ready to paste"),
+                1 => "1 item selected".to_owned(),
+                n => format!("{n} items selected"),
+            }
         };
 
         let mut action_buttons = div().flex().items_center().gap(px(8.)).child(
@@ -2882,6 +4383,668 @@ pub(crate) fn item_citation_key(item: &ItemSummary) -> Option<String> {
     None
 }
 
+/// Record an open-reader page label suggestion for `item.key` (`#6015`) and auto-fill
+/// `item.locator` when it is currently empty. Existing non-empty locators are preserved.
+pub(crate) fn apply_suggested_locator(
+    item: &mut ClusterItem,
+    open_page: Option<&str>,
+    suggested_locators: &mut HashMap<String, String>,
+) {
+    let Some(page) = open_page.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(ref key) = item.key
+        && !key.trim().is_empty()
+    {
+        suggested_locators.insert(key.clone(), page.to_owned());
+    }
+    if item.locator.trim().is_empty() {
+        item.locator = page.to_owned();
+        if item.label.trim().is_empty() {
+            item.label = "page".to_owned();
+        }
+    }
+}
+
+/// Merge comma-separated page labels cleanly, deduplicating while preserving first-seen order.
+pub(crate) fn merge_page_labels(existing: &str, additions: &[&str]) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !seen.iter().any(|s| s == trimmed) {
+            seen.push(trimmed.to_owned());
+        }
+    };
+    for part in existing.split(',') {
+        push_unique(part);
+    }
+    for add in additions {
+        for part in add.split(',') {
+            push_unique(part);
+        }
+    }
+    seen.join(", ")
+}
+
+/// Group selected annotation chips by parent `item_key` and merge their page labels into
+/// citation cluster chips (`#6037`). Returns the number of annotation chips processed.
+pub(crate) fn convert_annotations_to_cluster(
+    existing_cluster: &mut Vec<ClusterItem>,
+    annotations: &[AnnotationEntry],
+) -> usize {
+    if annotations.is_empty() {
+        return 0;
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, (&AnnotationEntry, Vec<&str>)> = HashMap::new();
+    for ann in annotations {
+        let key = ann.parent_item_key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let entry = grouped.entry(key.to_owned()).or_insert_with(|| {
+            order.push(key.to_owned());
+            (ann, Vec::new())
+        });
+        let page = ann.page_label.trim();
+        if !page.is_empty() {
+            entry.1.push(page);
+        }
+    }
+    for parent_key in order {
+        let Some((first, pages)) = grouped.remove(&parent_key) else {
+            continue;
+        };
+        if let Some(existing) = existing_cluster
+            .iter_mut()
+            .find(|c| c.key.as_deref() == Some(parent_key.as_str()))
+        {
+            let merged = merge_page_labels(&existing.locator, &pages);
+            if !merged.is_empty() {
+                existing.locator = merged;
+                existing.label = "page".to_owned();
+            }
+        } else {
+            let merged = merge_page_labels("", &pages);
+            existing_cluster.push(ClusterItem {
+                key: Some(parent_key),
+                existing_idx: None,
+                title: first.item_title.clone(),
+                creators: first.item_creators.clone(),
+                year: first.item_year.map(|y| y.to_string()).unwrap_or_default(),
+                citation_key: first.citation_key.clone(),
+                locator: merged,
+                label: "page".to_owned(),
+                prefix: String::new(),
+                suffix: String::new(),
+                suppress_author: false,
+                author_only: false,
+            });
+        }
+    }
+    annotations.len()
+}
+
+/// Filter PDF annotations live by multi-token case-insensitive matching across quote text,
+/// comment, paper title, creators, citation key, and page label.
+pub(crate) fn filter_annotations<'a>(
+    annotations: &'a [AnnotationEntry],
+    query: &str,
+) -> Vec<&'a AnnotationEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut out = Vec::new();
+    for ann in annotations {
+        if !tokens.is_empty() {
+            let text_lc = ann.text.to_ascii_lowercase();
+            let comment_lc = ann.comment.to_ascii_lowercase();
+            let title_lc = ann.item_title.to_ascii_lowercase();
+            let creators_lc = ann.item_creators.to_ascii_lowercase();
+            let page_lc = ann.page_label.to_ascii_lowercase();
+            let ck_lc = ann
+                .citation_key
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let year_str = ann.item_year.map(|y| y.to_string()).unwrap_or_default();
+
+            let matched = tokens.iter().all(|tok| {
+                text_lc.contains(tok)
+                    || comment_lc.contains(tok)
+                    || title_lc.contains(tok)
+                    || creators_lc.contains(tok)
+                    || page_lc.contains(tok)
+                    || ck_lc.contains(tok)
+                    || year_str.contains(tok)
+            });
+            if !matched {
+                continue;
+            }
+        }
+        out.push(ann);
+        if out.len() >= MAX_ANNOTATION_RESULTS {
+            break;
+        }
+    }
+    out
+}
+
+/// Sort libraries descending by cited count in the current document (`#5925`), with stable
+/// deterministic tie-breaking: My Library (`id == 1`) first, then case-insensitive name, then id.
+pub(crate) fn sort_libraries_by_cited_count(
+    libraries: &[LibraryRankEntry],
+) -> Vec<LibraryRankEntry> {
+    let mut out = libraries.to_vec();
+    out.sort_by(|a, b| {
+        Reverse(a.cited_count)
+            .cmp(&Reverse(b.cited_count))
+            .then_with(|| (a.library_id != 1).cmp(&(b.library_id != 1)))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.library_id.cmp(&b.library_id))
+    });
+    out
+}
+
+fn compute_ranked_libraries(
+    st: &AppState,
+    item_library_map: &HashMap<String, i64>,
+    cited_keys_from_doc: &[String],
+    cluster: &[ClusterItem],
+) -> Vec<LibraryRankEntry> {
+    let mut cited_keys: HashSet<&str> = HashSet::new();
+    for k in cited_keys_from_doc {
+        let t = k.trim();
+        if !t.is_empty() {
+            cited_keys.insert(t);
+        }
+    }
+    for c in cluster {
+        if let Some(ref k) = c.key {
+            let t = k.trim();
+            if !t.is_empty() {
+                cited_keys.insert(t);
+            }
+        }
+    }
+    let mut counts: HashMap<i64, usize> = HashMap::new();
+    for k in cited_keys {
+        if let Some(&lib_id) = item_library_map.get(k) {
+            *counts.entry(lib_id).or_insert(0) += 1;
+        }
+    }
+    let mut entries: Vec<LibraryRankEntry> = st
+        .libraries
+        .iter()
+        .filter(|lib| !lib.removed)
+        .map(|lib| LibraryRankEntry {
+            library_id: lib.id,
+            name: if lib.name.trim().is_empty() {
+                if lib.id == 1 {
+                    "My Library".to_owned()
+                } else {
+                    format!("Group {}", lib.id)
+                }
+            } else {
+                lib.name.clone()
+            },
+            cited_count: counts.get(&lib.id).copied().unwrap_or(0),
+        })
+        .collect();
+    if entries.is_empty() {
+        entries.push(LibraryRankEntry {
+            library_id: st.library_id,
+            name: "My Library".to_owned(),
+            cited_count: counts.get(&st.library_id).copied().unwrap_or(0),
+        });
+    }
+    sort_libraries_by_cited_count(&entries)
+}
+
+/// Stably reorder filtered citation search results so items from libraries with more citations
+/// in the current document appear first (`#5925`). No-op when no library has cited items.
+pub(crate) fn prioritize_items_by_library_rank<'a>(
+    items: &[&'a ItemSummary],
+    ranked_libraries: &[LibraryRankEntry],
+    item_library_map: &HashMap<String, i64>,
+) -> Vec<&'a ItemSummary> {
+    let mut out: Vec<&'a ItemSummary> = items.to_vec();
+    if !ranked_libraries.iter().any(|l| l.cited_count > 0) {
+        return out;
+    }
+    let rank_pos: HashMap<i64, usize> = ranked_libraries
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| (l.library_id, idx))
+        .collect();
+    let fallback = ranked_libraries.len();
+    out.sort_by_key(|item| {
+        item_library_map
+            .get(&item.key)
+            .and_then(|lib_id| rank_pos.get(lib_id).copied())
+            .unwrap_or(fallback)
+    });
+    out
+}
+
+/// Flatten `(key, name, parent_key, item_count)` collection rows into indented tree order.
+pub(crate) fn build_collection_tree_rows(
+    raw: &[(String, String, Option<String>, i64)],
+) -> Vec<BrowserCollectionRow> {
+    let known: HashSet<&str> = raw.iter().map(|(k, _, _, _)| k.as_str()).collect();
+    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    for (idx, (_, _, parent, _)) in raw.iter().enumerate() {
+        let p = parent
+            .as_deref()
+            .filter(|pk| !pk.is_empty() && known.contains(*pk));
+        children.entry(p).or_default().push(idx);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut visited = HashSet::new();
+    fn visit(
+        parent: Option<&str>,
+        depth: usize,
+        raw: &[(String, String, Option<String>, i64)],
+        children: &HashMap<Option<&str>, Vec<usize>>,
+        visited: &mut HashSet<usize>,
+        out: &mut Vec<BrowserCollectionRow>,
+    ) {
+        let Some(idxs) = children.get(&parent) else {
+            return;
+        };
+        for &idx in idxs {
+            if !visited.insert(idx) {
+                continue;
+            }
+            let (ref key, ref name, ref parent_key, item_count) = raw[idx];
+            out.push(BrowserCollectionRow {
+                key: key.clone(),
+                name: name.clone(),
+                parent_key: parent_key.clone(),
+                item_count,
+                depth,
+            });
+            visit(Some(key.as_str()), depth + 1, raw, children, visited, out);
+        }
+    }
+    visit(None, 0, raw, &children, &mut visited, &mut out);
+    // Append any unreachable rows (e.g. defensive cycle guard).
+    for (idx, (key, name, parent_key, item_count)) in raw.iter().enumerate() {
+        if visited.insert(idx) {
+            out.push(BrowserCollectionRow {
+                key: key.clone(),
+                name: name.clone(),
+                parent_key: parent_key.clone(),
+                item_count: *item_count,
+                depth: 0,
+            });
+        }
+    }
+    out
+}
+
+fn query_library_annotations(st: &AppState) -> Vec<AnnotationEntry> {
+    const SQL: &str = "SELECT \
+        a.key AS ann_key, \
+        a.attachment_key AS att_key, \
+        a.data AS ann_data, \
+        COALESCE(att.parent_key, att.key) AS parent_item_key, \
+        COALESCE(p.title, att.title, '') AS item_title, \
+        COALESCE(p.creators_summary, att.creators_summary, '') AS item_creators, \
+        COALESCE(p.year, att.year) AS item_year, \
+        COALESCE(p.library_id, att.library_id, 1) AS library_id, \
+        (SELECT k.key FROM bbt_keys k WHERE k.item_key = COALESCE(att.parent_key, att.key) LIMIT 1) AS citekey \
+        FROM annotations a \
+        JOIN items att ON att.key = a.attachment_key \
+        LEFT JOIN items p ON p.key = att.parent_key \
+        WHERE att.deleted = 0 AND (p.key IS NULL OR p.deleted = 0) \
+        ORDER BY a.date_modified DESC, a.key ASC \
+        LIMIT 400";
+    let Ok(rows) = st.db().query_rows(SQL, &[]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(ann_key) = r.get_str("ann_key").map(str::to_owned) else {
+            continue;
+        };
+        let attachment_key = r.get_str("att_key").unwrap_or("").to_owned();
+        let parent_item_key = r.get_str("parent_item_key").unwrap_or("").to_owned();
+        if parent_item_key.is_empty() {
+            continue;
+        }
+        let item_title = r.get_str("item_title").unwrap_or("").to_owned();
+        let item_creators = r.get_str("item_creators").unwrap_or("").to_owned();
+        let item_year = r.get_i64("item_year");
+        let library_id = r.get_i64("library_id").unwrap_or(1);
+        let citation_key = r
+            .get_str("citekey")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let raw_data = r.get_str("ann_data").unwrap_or("{}");
+        let val: serde_json::Value =
+            serde_json::from_str(raw_data).unwrap_or(serde_json::Value::Null);
+        let text = val
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let comment = val
+            .get("comment")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let color = val
+            .get("color")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let page_label = val
+            .get("pageLabel")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                val.get("position")
+                    .and_then(|p| p.get("pageIndex"))
+                    .and_then(serde_json::Value::as_i64)
+                    .filter(|&idx| idx >= 0)
+                    .map(|idx| (idx + 1).to_string())
+            })
+            .unwrap_or_default();
+        let ann_type = val
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("highlight")
+            .to_owned();
+        let sort_index = val
+            .get("sortIndex")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push(AnnotationEntry {
+            key: ann_key,
+            attachment_key,
+            parent_item_key,
+            item_title,
+            item_creators,
+            item_year,
+            citation_key,
+            text,
+            comment,
+            color,
+            page_label,
+            ann_type,
+            sort_index,
+            library_id,
+        });
+    }
+    out
+}
+
+fn query_library_browser_data(
+    st: &AppState,
+    library_id: i64,
+    notes_only: bool,
+) -> (
+    Vec<BrowserCollectionRow>,
+    HashMap<String, HashSet<String>>,
+    Vec<ItemSummary>,
+) {
+    let col_sql = format!(
+        "SELECT c.key, c.name, c.parent_key, \
+         (SELECT count(*) FROM collection_items ci JOIN items i ON i.key = ci.item_key \
+          WHERE ci.collection_key = c.key AND i.deleted = 0 AND i.parent_key IS NULL) AS item_count \
+         FROM collections c \
+         WHERE c.library_id = {library_id} \
+         ORDER BY c.name COLLATE NOCASE, c.key"
+    );
+    let mut raw_cols = Vec::new();
+    if let Ok(rows) = st.db().query_rows(&col_sql, &[]) {
+        for r in rows {
+            let Some(key) = r.get_str("key").map(str::to_owned) else {
+                continue;
+            };
+            let name = r.get_str("name").unwrap_or("").to_owned();
+            let parent_key = r.get_str("parent_key").map(str::to_owned);
+            let item_count = r.get_i64("item_count").unwrap_or(0);
+            raw_cols.push((key, name, parent_key, item_count));
+        }
+    }
+    let collections = build_collection_tree_rows(&raw_cols);
+
+    let mem_sql = format!(
+        "SELECT ci.collection_key, ci.item_key \
+         FROM collection_items ci \
+         JOIN collections c ON c.key = ci.collection_key \
+         WHERE c.library_id = {library_id}"
+    );
+    let mut members: HashMap<String, HashSet<String>> = HashMap::new();
+    if let Ok(rows) = st.db().query_rows(&mem_sql, &[]) {
+        for r in rows {
+            if let (Some(ck), Some(ik)) = (r.get_str("collection_key"), r.get_str("item_key")) {
+                members
+                    .entry(ck.to_owned())
+                    .or_default()
+                    .insert(ik.to_owned());
+            }
+        }
+    }
+
+    let type_filter = if notes_only {
+        "i.item_type = 'note'"
+    } else {
+        "i.item_type NOT IN ('attachment', 'note', 'annotation')"
+    };
+    let items_sql = format!(
+        "SELECT i.key, i.item_type, i.title, i.creators_summary, i.year, i.publication, i.date_added, \
+         (SELECT k.key FROM bbt_keys k WHERE k.item_key = i.key LIMIT 1) AS citekey \
+         FROM items i \
+         WHERE i.parent_key IS NULL AND i.deleted = 0 AND {type_filter} AND i.library_id = {library_id} \
+         ORDER BY i.title COLLATE NOCASE, i.key \
+         LIMIT {MAX_LIBRARY_BROWSER_ITEMS}"
+    );
+    let mut items = Vec::new();
+    if let Ok(rows) = st.db().query_rows(&items_sql, &[]) {
+        for r in rows {
+            let Some(key) = r.get_str("key").map(str::to_owned) else {
+                continue;
+            };
+            let citekey = r
+                .get_str("citekey")
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fields = citekey.map(|ck| {
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    "citationKey".to_owned(),
+                    serde_json::Value::String(ck.to_owned()),
+                );
+                m
+            });
+            items.push(ItemSummary {
+                key,
+                item_type: r.get_str("item_type").unwrap_or("journalArticle").to_owned(),
+                title: r.get_str("title").unwrap_or("").to_owned(),
+                creators_summary: r.get_str("creators_summary").unwrap_or("").to_owned(),
+                year: r.get_i64("year"),
+                publication: r.get_str("publication").map(str::to_owned),
+                date_added: r.get_str("date_added").unwrap_or("").to_owned(),
+                primary_attachment: None,
+                attachment_count: 0,
+                note_count: 0,
+                fields,
+                creators: None,
+                tags: None,
+            });
+        }
+    }
+    (collections, members, items)
+}
+
+/// Deterministic cache signature covering style and every field affecting live preview text.
+pub(crate) fn cluster_preview_signature(items: &[ClusterItem], style: &str) -> String {
+    let mut sig = String::with_capacity(64 + items.len() * 64);
+    sig.push_str(style);
+    for item in items {
+        sig.push('\x1f');
+        sig.push_str(item.key.as_deref().unwrap_or(""));
+        sig.push('\x1e');
+        sig.push_str(&item.creators);
+        sig.push('\x1e');
+        sig.push_str(&item.year);
+        sig.push('\x1e');
+        sig.push_str(&item.title);
+        sig.push('\x1e');
+        sig.push_str(item.citation_key.as_deref().unwrap_or(""));
+        sig.push('\x1e');
+        sig.push_str(&item.locator);
+        sig.push('\x1e');
+        sig.push_str(&item.label);
+        sig.push('\x1e');
+        sig.push_str(&item.prefix);
+        sig.push('\x1e');
+        sig.push_str(&item.suffix);
+        sig.push('\x1e');
+        sig.push(if item.suppress_author { '1' } else { '0' });
+        sig.push(if item.author_only { '1' } else { '0' });
+    }
+    sig
+}
+
+fn style_is_numeric(style: &str) -> bool {
+    let id = normalize_style_id(style).to_ascii_lowercase();
+    if let Some((_, _, cat)) = BUNDLED_STYLES.iter().find(|(sid, _, _)| *sid == id) {
+        return *cat == "numeric";
+    }
+    id.contains("vancouver")
+        || id.contains("ieee")
+        || id.contains("numeric")
+        || id.contains("nature")
+        || id.contains("science")
+        || id.contains("lancet")
+        || id.contains("bmj")
+        || id.contains("jama")
+        || id.contains("plos")
+}
+
+fn locator_prefix_label(label: &str, locator: &str) -> &'static str {
+    let loc = locator.trim();
+    let is_multi = loc.contains(',') || loc.contains('-') || loc.contains('–');
+    match label.trim().to_ascii_lowercase().as_str() {
+        "chapter" => "ch.",
+        "section" => "sec.",
+        "paragraph" => "para.",
+        "figure" => "fig.",
+        "table" => "tbl.",
+        "volume" => "vol.",
+        _ if is_multi => "pp.",
+        _ => "p.",
+    }
+}
+
+fn preview_author_text(creators: &str, title: &str) -> String {
+    let c = creators.trim();
+    if !c.is_empty() {
+        if c.contains(" et al") {
+            return c.to_owned();
+        }
+        if c.contains(" and ") {
+            return c.replace(" and ", " & ");
+        }
+        if c.contains(';') {
+            let parts: Vec<&str> = c
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            fn surname(raw: &str) -> &str {
+                raw.split(',').next().map(str::trim).unwrap_or(raw)
+            }
+            return match parts.len() {
+                0 => String::new(),
+                1 => surname(parts[0]).to_owned(),
+                2 => format!("{} & {}", surname(parts[0]), surname(parts[1])),
+                _ => format!("{} et al.", surname(parts[0])),
+            };
+        }
+        return c.to_owned();
+    }
+    let t = title.trim();
+    if !t.is_empty() {
+        truncate_chars(t, 22)
+    } else {
+        "Unknown".to_owned()
+    }
+}
+
+/// Fast, synchronous, wasm32-safe in-text citation preview formatter (`#5916`).
+pub(crate) fn format_live_citation_preview(items: &[ClusterItem], style: &str) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let numeric = style_is_numeric(style);
+    let mut parts = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let mut s = String::new();
+        if !item.prefix.is_empty() {
+            s.push_str(&item.prefix);
+            if !item.prefix.ends_with(char::is_whitespace) {
+                s.push(' ');
+            }
+        }
+        if numeric {
+            s.push_str(&(idx + 1).to_string());
+            let loc = item.locator.trim();
+            if !loc.is_empty() {
+                s.push_str(&format!(", {} {loc}", locator_prefix_label(&item.label, loc)));
+            }
+        } else {
+            let author = preview_author_text(&item.creators, &item.title);
+            let year = item.year.trim();
+            let year_disp = if year.is_empty() { "n.d." } else { year };
+            if item.author_only {
+                s.push_str(&author);
+            } else if item.suppress_author {
+                s.push_str(year_disp);
+            } else {
+                s.push_str(&author);
+                s.push_str(", ");
+                s.push_str(year_disp);
+            }
+            let loc = item.locator.trim();
+            if !loc.is_empty() && !item.author_only {
+                s.push_str(&format!(", {} {loc}", locator_prefix_label(&item.label, loc)));
+            }
+        }
+        if !item.suffix.is_empty() {
+            if !item.suffix.starts_with(char::is_whitespace)
+                && !item.suffix.starts_with([',', ';', '.', ':', '!', '?'])
+            {
+                s.push(' ');
+            }
+            s.push_str(&item.suffix);
+        }
+        parts.push(s);
+    }
+    let joined = parts.join("; ");
+    if numeric {
+        format!("[{joined}]")
+    } else if items.len() == 1 && items[0].author_only {
+        joined
+    } else {
+        format!("({joined})")
+    }
+}
+
 pub(crate) fn filter_library_items<'a>(
     items: &'a [ItemSummary],
     query: &str,
@@ -3097,11 +5260,29 @@ pub(crate) fn parse_citation_payload(json: &str) -> CitationPayload {
         }
     }
 
+    let mut cited_keys = Vec::new();
+    for field in ["citedKeys", "citedItemKeys"] {
+        if let Some(arr) = root.get(field).and_then(serde_json::Value::as_array) {
+            for entry in arr {
+                if let Some(k) = entry
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !cited_keys.iter().any(|existing: &String| existing == k) {
+                        cited_keys.push(k.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     CitationPayload {
         is_note,
         unsorted,
         style,
         items,
+        cited_keys,
     }
 }
 
@@ -3617,10 +5798,10 @@ mod tests {
         let (title, w_empty, h_empty) =
             integration_dialog_window_spec(UNIVERSAL_CITE_DIALOG_KIND, false, false);
         assert_eq!(title, "Zinc — Citation Manager");
-        assert_eq!((w_empty, h_empty), (580.0, 390.0));
+        assert_eq!((w_empty, h_empty), (600.0, 440.0));
         assert_eq!(
             integration_dialog_desired_size(UNIVERSAL_CITE_DIALOG_KIND, true, false),
-            (580.0, 560.0)
+            (600.0, 620.0)
         );
     }
 
@@ -3707,11 +5888,11 @@ mod tests {
     fn floating_dialog_window_specs_match_kind_and_prefix() {
         let (add_t, add_w, add_h) = integration_dialog_window_spec("citation", false, false);
         assert_eq!(add_t, "Zinc — Add Citation");
-        assert_eq!((add_w, add_h), (560.0, 340.0));
+        assert_eq!((add_w, add_h), (600.0, 390.0));
 
         let (edit_t, edit_w, edit_h) = integration_dialog_window_spec("citation", true, false);
         assert_eq!(edit_t, "Zinc — Edit Citation");
-        assert_eq!((edit_w, edit_h), (560.0, 510.0));
+        assert_eq!((edit_w, edit_h), (600.0, 580.0));
 
         let (note_t, _, _) = integration_dialog_window_spec("citation", false, true);
         assert_eq!(note_t, "Zinc — Insert Note");
@@ -3726,11 +5907,11 @@ mod tests {
 
         assert_eq!(
             integration_dialog_desired_size("citation", false, false),
-            (560.0, 340.0)
+            (600.0, 390.0)
         );
         assert_eq!(
             integration_dialog_desired_size("citation", true, false),
-            (560.0, 510.0)
+            (600.0, 580.0)
         );
         assert_eq!(
             integration_dialog_desired_size("bibliography", false, false),
@@ -3743,5 +5924,210 @@ mod tests {
                 "floating window title {title:?} must start with 'Zinc — ' for Win32 targeted lift"
             );
         }
+    }
+
+    fn sample_annotation(
+        key: &str,
+        parent_item_key: &str,
+        title: &str,
+        creators: &str,
+        year: Option<i64>,
+        page_label: &str,
+        text: &str,
+    ) -> AnnotationEntry {
+        AnnotationEntry {
+            key: key.into(),
+            attachment_key: format!("ATT_{parent_item_key}"),
+            parent_item_key: parent_item_key.into(),
+            item_title: title.into(),
+            item_creators: creators.into(),
+            item_year: year,
+            citation_key: None,
+            text: text.into(),
+            comment: String::new(),
+            color: "#ffd400".into(),
+            page_label: page_label.into(),
+            ann_type: "highlight".into(),
+            sort_index: String::new(),
+            library_id: 1,
+        }
+    }
+
+    #[test]
+    fn annotation_conversion_groups_same_item_and_deduplicates_page_locators() {
+        let anns = vec![
+            sample_annotation("A1", "ITEM_A", "Paper A", "Smith et al.", Some(2026), "12", "Quote 1"),
+            sample_annotation("A2", "ITEM_B", "Paper B", "Patel and Chen", Some(2025), "iv", "Quote 2"),
+            sample_annotation("A3", "ITEM_A", "Paper A", "Smith et al.", Some(2026), "12", "Quote 3"),
+            sample_annotation("A4", "ITEM_A", "Paper A", "Smith et al.", Some(2026), "15, 22", "Quote 4"),
+            sample_annotation("A5", "ITEM_A", "Paper A", "Smith et al.", Some(2026), "15", "Quote 5"),
+        ];
+
+        let mut cluster = Vec::new();
+        let processed = convert_annotations_to_cluster(&mut cluster, &anns);
+        assert_eq!(processed, 5);
+        assert_eq!(cluster.len(), 2);
+
+        // First-seen parent order preserved; page locators deduplicated in order.
+        assert_eq!(cluster[0].key.as_deref(), Some("ITEM_A"));
+        assert_eq!(cluster[0].locator, "12, 15, 22");
+        assert_eq!(cluster[0].label, "page");
+        assert_eq!(cluster[1].key.as_deref(), Some("ITEM_B"));
+        assert_eq!(cluster[1].locator, "iv");
+        assert_eq!(cluster[1].label, "page");
+
+        // Converting again into an existing cluster merges without duplicating existing locators.
+        let extra = vec![
+            sample_annotation("A6", "ITEM_A", "Paper A", "Smith et al.", Some(2026), "12, 30", "Quote 6"),
+        ];
+        convert_annotations_to_cluster(&mut cluster, &extra);
+        assert_eq!(cluster.len(), 2);
+        assert_eq!(cluster[0].locator, "12, 15, 22, 30");
+
+        // Annotation filtering matches quote text, paper title, author, and page label.
+        assert_eq!(filter_annotations(&anns, "quote 4").len(), 1);
+        assert_eq!(filter_annotations(&anns, "smith 15").len(), 2);
+        assert_eq!(filter_annotations(&anns, "iv").len(), 1);
+    }
+
+    #[test]
+    fn libraries_sort_by_cited_count_desc_with_stable_tie_breaking() {
+        let libs = vec![
+            LibraryRankEntry { library_id: 5, name: "zeta".into(), cited_count: 2 },
+            LibraryRankEntry { library_id: 1, name: "My Library".into(), cited_count: 0 },
+            LibraryRankEntry { library_id: 3, name: "Alpha Group".into(), cited_count: 2 },
+            LibraryRankEntry { library_id: 2, name: "Beta Group".into(), cited_count: 5 },
+            LibraryRankEntry { library_id: 4, name: "alpha group".into(), cited_count: 2 },
+            LibraryRankEntry { library_id: 6, name: "Archive".into(), cited_count: 0 },
+        ];
+        let sorted = sort_libraries_by_cited_count(&libs);
+        let ids: Vec<i64> = sorted.iter().map(|l| l.library_id).collect();
+        // 5 cited first -> 2; then 3-way tie at 2 (alpha id=3, alpha id=4, zeta id=5);
+        // then 2-way tie at 0 (My Library id=1 before Archive id=6).
+        assert_eq!(ids, vec![2, 3, 4, 5, 1, 6]);
+
+        // Items prioritize according to ranked libraries while keeping relative order within a library.
+        let i_a = sample_item("KA", "journalArticle", "A", "Author", Some(2024), None);
+        let i_b = sample_item("KB", "journalArticle", "B", "Author", Some(2024), None);
+        let i_c = sample_item("KC", "journalArticle", "C", "Author", Some(2024), None);
+        let mut item_lib_map = HashMap::new();
+        item_lib_map.insert("KA".into(), 6);
+        item_lib_map.insert("KB".into(), 2);
+        item_lib_map.insert("KC".into(), 3);
+        let prioritized = prioritize_items_by_library_rank(&[&i_a, &i_b, &i_c], &sorted, &item_lib_map);
+        let keys: Vec<&str> = prioritized.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, vec!["KB", "KC", "KA"]);
+    }
+
+    #[test]
+    fn open_document_page_locator_suggestion_populates_cleanly() {
+        let mut suggestions = HashMap::new();
+        let mut item = ClusterItem {
+            key: Some("OPEN0001".into()),
+            existing_idx: None,
+            title: "Open Reader Paper".into(),
+            creators: "Smith et al.".into(),
+            year: "2026".into(),
+            citation_key: Some("smith2026".into()),
+            locator: String::new(),
+            label: "page".into(),
+            prefix: String::new(),
+            suffix: String::new(),
+            suppress_author: false,
+            author_only: false,
+        };
+
+        // Blank/whitespace open page label is ignored.
+        apply_suggested_locator(&mut item, Some("   "), &mut suggestions);
+        assert!(item.locator.is_empty());
+        assert!(suggestions.is_empty());
+
+        // Non-empty open page auto-fills empty locator and stores suggestion pill value.
+        apply_suggested_locator(&mut item, Some(" 14 "), &mut suggestions);
+        assert_eq!(item.locator, "14");
+        assert_eq!(item.label, "page");
+        assert_eq!(suggestions.get("OPEN0001").map(String::as_str), Some("14"));
+
+        // Existing non-empty locator is preserved while suggestion updates cleanly.
+        item.locator = "22-25".into();
+        apply_suggested_locator(&mut item, Some("iv"), &mut suggestions);
+        assert_eq!(item.locator, "22-25");
+        assert_eq!(suggestions.get("OPEN0001").map(String::as_str), Some("iv"));
+    }
+
+    #[test]
+    fn live_citation_preview_formats_and_updates_signature() {
+        let mut items = vec![
+            ClusterItem {
+                key: Some("K1".into()),
+                existing_idx: None,
+                title: "Paper 1".into(),
+                creators: "Smith et al.".into(),
+                year: "2026".into(),
+                citation_key: None,
+                locator: "14".into(),
+                label: "page".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+                suppress_author: false,
+                author_only: false,
+            },
+            ClusterItem {
+                key: Some("K2".into()),
+                existing_idx: None,
+                title: "Paper 2".into(),
+                creators: "Patel and Chen".into(),
+                year: "2025".into(),
+                citation_key: None,
+                locator: String::new(),
+                label: "page".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+                suppress_author: false,
+                author_only: false,
+            },
+        ];
+
+        assert_eq!(
+            format_live_citation_preview(&items, "apa"),
+            "(Smith et al., 2026, p. 14; Patel & Chen, 2025)"
+        );
+        assert_eq!(
+            format_live_citation_preview(&items, "vancouver"),
+            "[1, p. 14; 2]"
+        );
+
+        let sig_before = cluster_preview_signature(&items, "apa");
+        items[0].locator = "12-15".into();
+        items[0].prefix = "see ".into();
+        items[0].suppress_author = true;
+        let sig_after = cluster_preview_signature(&items, "apa");
+        assert_ne!(sig_before, sig_after);
+        assert_eq!(
+            format_live_citation_preview(&items, "apa"),
+            "(see 2026, pp. 12-15; Patel & Chen, 2025)"
+        );
+        items[0].prefix = "see".into();
+        items[0].suppress_author = false;
+        assert_eq!(
+            format_live_citation_preview(&items, "apa"),
+            "(see Smith et al., 2026, pp. 12-15; Patel & Chen, 2025)"
+        );
+    }
+
+    #[test]
+    fn build_collection_tree_rows_indents_nested_collections_and_guards_cycles() {
+        let raw = vec![
+            ("C1".into(), "Root".into(), None, 5),
+            ("C2".into(), "Child".into(), Some("C1".into()), 2),
+            ("C3".into(), "Grandchild".into(), Some("C2".into()), 1),
+            ("CYC1".into(), "Cycle A".into(), Some("CYC2".into()), 0),
+            ("CYC2".into(), "Cycle B".into(), Some("CYC1".into()), 0),
+        ];
+        let rows = build_collection_tree_rows(&raw);
+        assert_eq!(rows.len(), 5);
+        assert_eq!((rows[0].key.as_str(), rows[0].depth), ("C1", 0));
+        assert_eq!((rows[1].key.as_str(), rows[1].depth), ("C2", 1));
+        assert_eq!((rows[2].key.as_str(), rows[2].depth), ("C3", 2));
     }
 }

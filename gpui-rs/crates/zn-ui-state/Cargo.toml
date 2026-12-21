@@ -20,6 +20,7 @@ zn-ops.workspace = true
 zn-notes.workspace = true
 zn-bbt.workspace = true
 zn-connector.workspace = true
+zn-plugin-sup.workspace = true
 zn-sync.workspace = true
 zn-speech.workspace = true
 zn-tts = { path = "../zn-tts" }

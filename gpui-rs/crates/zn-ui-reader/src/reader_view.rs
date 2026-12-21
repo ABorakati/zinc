@@ -1611,6 +1611,8 @@ pub struct ReaderView {
     /// Set while rendering when parts drawn earlier in the frame (toolbar, thumbnails) need
     /// another frame to catch up with what the page view worked out.
     pub(crate) redraw_after_render: bool,
+    /// Last `(item_key, page_label)` pushed to `AppState::set_reader_item_page_label`.
+    last_synced_page_label: Option<(String, String)>,
 
     /// Read Aloud, while its bar is open.
     read_aloud: Option<read_aloud::ReadAloud>,
@@ -2260,6 +2262,7 @@ impl ReaderView {
             last_effective_zoom: initial_zoom,
             thumbs_followed_page: None,
             redraw_after_render: false,
+            last_synced_page_label: None,
             read_aloud: None,
             read_aloud_resume: saved_read_aloud_at,
             _subscriptions: vec![
@@ -2459,6 +2462,7 @@ impl ReaderView {
                                 view.pending_scroll_target = Some((view.current_page, 0.0));
                             }
                         }
+                        view.sync_active_page_label(cx);
                         zn_ui_theme::telemetry::trace_mark(
                             "pdf_doc_ready",
                             &format!("{} {}p", view.attachment_key, page_count),
@@ -3426,6 +3430,7 @@ impl ReaderView {
         } else {
             self.pending_scroll_target = Some((target, clamped_y));
         }
+        self.sync_active_page_label(cx);
         cx.notify();
     }
 
@@ -3438,6 +3443,7 @@ impl ReaderView {
         let target = display_page.min(count - 1);
         self.current_page = target;
         self.pending_scroll_target = Some((target, 0.0));
+        self.sync_active_page_label(cx);
         cx.notify();
     }
 
@@ -3522,6 +3528,33 @@ impl ReaderView {
         }
     }
 
+    fn current_page_label(&self) -> String {
+        // `PdfDocumentData` does not yet expose `/PageLabels`; match the toolbar's 1-based readout.
+        (self.current_page + 1).to_string()
+    }
+
+    fn sync_active_page_label(&mut self, cx: &mut Context<Self>) {
+        if self.doc.is_none() || self.attachment_key.is_empty() {
+            return;
+        }
+        let item_key = self.parent_item_key(cx);
+        if item_key.is_empty() {
+            return;
+        }
+        let label = self.current_page_label();
+        if self
+            .last_synced_page_label
+            .as_ref()
+            .is_some_and(|(k, l)| k == &item_key && l == &label)
+        {
+            return;
+        }
+        self.last_synced_page_label = Some((item_key.clone(), label.clone()));
+        self.state.update(cx, |st, _| {
+            st.set_reader_item_page_label(&item_key, &label);
+        });
+    }
+
     fn toggle_fit_mode(&mut self, cx: &mut Context<Self>) {
         self.pdf_elastic.reset();
         self.zoom_mode = match self.zoom_mode {
@@ -3534,6 +3567,7 @@ impl ReaderView {
             if let Some(page) = self.display_page_at_viewport_middle() {
                 self.current_page = page;
                 self.pending_scroll_target = Some((page, 0.0));
+                self.sync_active_page_label(cx);
             }
         }
         self.demote_rendered_pages_to_stale();
@@ -4577,6 +4611,7 @@ impl ReaderView {
                             view.doc_generation = view.doc_generation.wrapping_add(1);
                             view.refresh_tile_doc_registration();
                             view.clear_all_caches_for_document_reload();
+                            view.sync_active_page_label(cx);
                             if !view.find_query.trim().is_empty() {
                                 let q = view.find_query.clone();
                                 view.run_find(q, cx);
@@ -4651,8 +4686,23 @@ impl ReaderView {
 
     fn save_popup_annotation_comment(&mut self, ann_id: String, cx: &mut Context<Self>) {
         let new_comment = self.popup_comment_input.read(cx).text().trim().to_owned();
+        let mut undo_change = None;
         if let Some(annotation) = self.annotations.iter_mut().find(|annotation| annotation.id == ann_id) {
+            let before = self
+                .doc
+                .as_ref()
+                .filter(|d| !d.is_demo)
+                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
             annotation.comment = new_comment;
+            let after = self
+                .doc
+                .as_ref()
+                .filter(|d| !d.is_demo)
+                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
+            undo_change = Some((before, after));
+        }
+        if let Some((before, after)) = undo_change {
+            self.record_annotation_undo("Edit annotation comment", before, after, cx);
         }
         self.schedule_annotation_save(cx);
         self.popup_editing_comment = false;
@@ -4746,8 +4796,23 @@ impl ReaderView {
                 cx.notify();
             }
             AnnotationPopupAction::SetColor { id, color } => {
+                let mut undo_change = None;
                 if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                    let before = self
+                        .doc
+                        .as_ref()
+                        .filter(|d| !d.is_demo)
+                        .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
                     ann.color = color;
+                    let after = self
+                        .doc
+                        .as_ref()
+                        .filter(|d| !d.is_demo)
+                        .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
+                    undo_change = Some((before, after));
+                }
+                if let Some((before, after)) = undo_change {
+                    self.record_annotation_undo("Change annotation color", before, after, cx);
                 }
                 self.schedule_annotation_save(cx);
                 cx.notify();
@@ -4844,7 +4909,8 @@ impl ReaderView {
         };
 
         if self.active_tool == Some(AnnotationTool::Eraser) {
-            if erase_ink_near(&mut self.annotations, page_index, ux, uy, 0.022) {
+            if self.erase_ink_with_undo(page_index, ux, uy, 0.022, cx) {
+                self.schedule_annotation_save(cx);
                 cx.notify();
             }
             return;
@@ -4943,7 +5009,7 @@ impl ReaderView {
         if self.active_tool == Some(AnnotationTool::Eraser) {
             let page_index = self.raw_page_index(self.current_page);
             if let Some((ux, uy)) = self.point_on_page(page_index, pos) {
-                if erase_ink_near(&mut self.annotations, page_index, ux, uy, 0.022) {
+                if self.erase_ink_with_undo(page_index, ux, uy, 0.022, cx) {
                     cx.notify();
                     self.schedule_annotation_save(cx);
                 }
@@ -4985,7 +5051,7 @@ impl ReaderView {
                 let bbox = ink_bounding_rect(&paths);
                 let id = format!("USER_INK_{}", self.next_user_ann_id);
                 self.next_user_ann_id += 1;
-                self.annotations.push(ReaderAnnotation {
+                let created = ReaderAnnotation {
                     id,
                     annotation_type: "ink".into(),
                     text: None,
@@ -4996,7 +5062,10 @@ impl ReaderView {
                     author_name: "You".into(),
                     tags: Vec::new(),
                     ink_paths: paths,
-                });
+                };
+                let after = self.annotation_to_undo_json(&created);
+                self.annotations.push(created);
+                self.record_annotation_undo("Create ink annotation", None, after, cx);
                 self.schedule_annotation_save(cx);
                 cx.notify();
             }
@@ -5007,7 +5076,7 @@ impl ReaderView {
             if rect.w > 0.02 && rect.h > 0.02 {
                 let id = format!("USER_AREA_{}", self.next_user_ann_id);
                 self.next_user_ann_id += 1;
-                self.annotations.push(ReaderAnnotation {
+                let created = ReaderAnnotation {
                     id,
                     annotation_type: "image".into(),
                     text: Some(format!("Area crop · p. {}", draft.page_index + 1)),
@@ -5018,7 +5087,10 @@ impl ReaderView {
                     author_name: "You".into(),
                     tags: Vec::new(),
                     ink_paths: Vec::new(),
-                });
+                };
+                let after = self.annotation_to_undo_json(&created);
+                self.annotations.push(created);
+                self.record_annotation_undo("Create area annotation", None, after, cx);
                 self.schedule_annotation_save(cx);
                 self.state.update(cx, |s, cx| {
                     s.toast(
@@ -5129,7 +5201,7 @@ impl ReaderView {
         let id = format!("USER_ANN_{}", self.next_user_ann_id);
         self.next_user_ann_id += 1;
 
-        self.annotations.push(ReaderAnnotation {
+        let created = ReaderAnnotation {
             id,
             annotation_type: ann_type.to_owned(),
             text: (!selected_text.is_empty()).then_some(selected_text.clone()),
@@ -5140,7 +5212,10 @@ impl ReaderView {
             author_name: "You".into(),
             tags: Vec::new(),
             ink_paths: Vec::new(),
-        });
+        };
+        let after = self.annotation_to_undo_json(&created);
+        self.annotations.push(created);
+        self.record_annotation_undo(format!("Create {ann_type} annotation"), None, after, cx);
 
         self.schedule_annotation_save(cx);
 
@@ -5211,8 +5286,23 @@ impl ReaderView {
             return;
         };
         let new_comment = self.annot_comment_input.read(cx).text().trim().to_owned();
+        let mut undo_change = None;
         if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
+            let before = self
+                .doc
+                .as_ref()
+                .filter(|d| !d.is_demo)
+                .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
             ann.comment = new_comment;
+            let after = self
+                .doc
+                .as_ref()
+                .filter(|d| !d.is_demo)
+                .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
+            undo_change = Some((before, after));
+        }
+        if let Some((before, after)) = undo_change {
+            self.record_annotation_undo("Edit annotation comment", before, after, cx);
         }
         self.schedule_annotation_save(cx);
         cx.notify();
@@ -5269,24 +5359,63 @@ impl ReaderView {
         if tag.is_empty() {
             return;
         }
+        let mut undo_change = None;
         if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
             if !ann.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+                let before = self
+                    .doc
+                    .as_ref()
+                    .filter(|d| !d.is_demo)
+                    .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
                 ann.tags.push(tag);
+                let after = self
+                    .doc
+                    .as_ref()
+                    .filter(|d| !d.is_demo)
+                    .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
+                undo_change = Some((before, after));
             }
-        self.schedule_annotation_save(cx);
+        }
+        if let Some((before, after)) = undo_change {
+            self.record_annotation_undo("Add annotation tag", before, after, cx);
+            self.schedule_annotation_save(cx);
         }
         cx.notify();
     }
 
     fn remove_annotation_tag(&mut self, ann_id: String, tag: String, cx: &mut Context<Self>) {
+        let mut undo_change = None;
         if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
+            let before_len = ann.tags.len();
+            let before = self
+                .doc
+                .as_ref()
+                .filter(|d| !d.is_demo)
+                .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
             ann.tags.retain(|t| !t.eq_ignore_ascii_case(&tag));
-        self.schedule_annotation_save(cx);
+            if ann.tags.len() != before_len {
+                let after = self
+                    .doc
+                    .as_ref()
+                    .filter(|d| !d.is_demo)
+                    .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
+                undo_change = Some((before, after));
+            }
+        }
+        if let Some((before, after)) = undo_change {
+            self.record_annotation_undo("Remove annotation tag", before, after, cx);
+            self.schedule_annotation_save(cx);
         }
         cx.notify();
     }
 
     fn delete_annotation(&mut self, ann_id: String, cx: &mut Context<Self>) {
+        let before = self
+            .annotations
+            .iter()
+            .find(|a| a.id == ann_id)
+            .and_then(|a| self.annotation_to_undo_json(a));
+        let before_len = self.annotations.len();
         self.annotations.retain(|a| a.id != ann_id);
         if self.editing_annotation_id.as_deref() == Some(ann_id.as_str()) {
             self.editing_annotation_id = None;
@@ -5294,8 +5423,78 @@ impl ReaderView {
         if self.tagging_annotation_id.as_deref() == Some(ann_id.as_str()) {
             self.tagging_annotation_id = None;
         }
-        self.schedule_annotation_save(cx);
+        if self.annotations.len() != before_len {
+            self.record_annotation_undo("Delete annotation", before, None, cx);
+            self.schedule_annotation_save(cx);
+        }
         cx.notify();
+    }
+
+    fn annotation_to_undo_json(&self, ann: &ReaderAnnotation) -> Option<serde_json::Value> {
+        let doc = self.doc.as_ref().filter(|doc| !doc.is_demo)?;
+        Some(crate::annotation_model::to_storage(ann, None, &doc.page_dims))
+    }
+
+    fn record_annotation_undo(
+        &mut self,
+        label: impl Into<String>,
+        before: Option<serde_json::Value>,
+        after: Option<serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.as_ref().is_none_or(|doc| doc.is_demo) || self.attachment_key.is_empty() {
+            return;
+        }
+        if before == after || (before.is_none() && after.is_none()) {
+            return;
+        }
+        let label = label.into();
+        let att_key = self.attachment_key.clone();
+        self.state.update(cx, |st, cx| {
+            st.record_reader_annotation_undo(label, att_key, before, after, cx);
+        });
+    }
+
+    fn erase_ink_with_undo(
+        &mut self,
+        page_index: usize,
+        ux: f32,
+        uy: f32,
+        radius_norm: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let before_ink: Vec<ReaderAnnotation> = self
+            .annotations
+            .iter()
+            .filter(|a| a.page_index == page_index && a.annotation_type.eq_ignore_ascii_case("ink"))
+            .cloned()
+            .collect();
+        if before_ink.is_empty() {
+            return false;
+        }
+        if !erase_ink_near(&mut self.annotations, page_index, ux, uy, radius_norm) {
+            return false;
+        }
+        let changes: Vec<(Option<serde_json::Value>, Option<serde_json::Value>)> = before_ink
+            .iter()
+            .filter_map(|old| {
+                let before_json = self.annotation_to_undo_json(old);
+                let after_json = self
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == old.id)
+                    .and_then(|new_ann| self.annotation_to_undo_json(new_ann));
+                if before_json != after_json {
+                    Some((before_json, after_json))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (before, after) in changes {
+            self.record_annotation_undo("Erase ink", before, after, cx);
+        }
+        true
     }
 
     fn schedule_annotation_save(&mut self, cx: &mut Context<Self>) {
@@ -5366,7 +5565,7 @@ impl ReaderView {
         );
         let id = format!("USER_ANN_{}", self.next_user_ann_id);
         self.next_user_ann_id = self.next_user_ann_id.saturating_add(1);
-        self.annotations.push(ReaderAnnotation {
+        let created = ReaderAnnotation {
             id: id.clone(),
             annotation_type: "highlight".to_owned(),
             text: (!text.is_empty()).then(|| text.to_owned()),
@@ -5382,7 +5581,10 @@ impl ReaderView {
             author_name: "You".to_owned(),
             tags: Vec::new(),
             ink_paths: Vec::new(),
-        });
+        };
+        let after = self.annotation_to_undo_json(&created);
+        self.annotations.push(created);
+        self.record_annotation_undo("Create highlight annotation", None, after, cx);
         self.schedule_annotation_save(cx);
         cx.notify();
         id
@@ -5394,8 +5596,23 @@ impl ReaderView {
         comment: &str,
         cx: &mut Context<Self>,
     ) {
+        let mut undo_change = None;
         if let Some(annotation) = self.annotations.iter_mut().find(|annotation| annotation.id == id) {
+            let before = self
+                .doc
+                .as_ref()
+                .filter(|d| !d.is_demo)
+                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
             annotation.comment = comment.to_owned();
+            let after = self
+                .doc
+                .as_ref()
+                .filter(|d| !d.is_demo)
+                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
+            undo_change = Some((before, after));
+        }
+        if let Some((before, after)) = undo_change {
+            self.record_annotation_undo("Edit annotation comment", before, after, cx);
             self.schedule_annotation_save(cx);
             cx.notify();
         }
@@ -5823,6 +6040,7 @@ impl ReaderView {
                 self.last_scroll_y = new_y;
             }
             self.persist_session();
+            self.sync_active_page_label(cx);
             cx.notify();
         } else {
             self.jump_to_page_at(entry.page, entry.y_frac.unwrap_or(0.0), cx);
@@ -5843,6 +6061,7 @@ impl ReaderView {
         self.jump_highlight = None;
         self.reading_view = loc.reading_view;
         self.current_page = loc.page.min(self.page_count().saturating_sub(1));
+        self.sync_active_page_label(cx);
         if loc.reading_view {
             self.pending_scroll_target = None;
             crate::reading_view::clear_pending_reading_jump(&self.reading_ref_bounds);
@@ -6779,6 +6998,7 @@ impl ReaderView {
                 self.current_page = self
                     .display_page_for_raw(m.page)
                     .unwrap_or_else(|| m.page.min(count - 1));
+                self.sync_active_page_label(cx);
             }
             self.pending_scroll_target = None;
             if !self.reading_tier_a_loading && self.doc.is_some() {
@@ -10775,6 +10995,18 @@ impl Render for ReaderView {
         if std::mem::take(&mut self.redraw_after_render) {
             // The page view moved the current page after the toolbar and thumbnails were drawn.
             cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        if self.doc.is_some() && !self.attachment_key.is_empty() {
+            let next_label = self.current_page_label();
+            let needs_sync = self
+                .last_synced_page_label
+                .as_ref()
+                .is_none_or(|(_, l)| l != &next_label);
+            if needs_sync {
+                cx.on_next_frame(window, |this, _, cx| {
+                    this.sync_active_page_label(cx);
+                });
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

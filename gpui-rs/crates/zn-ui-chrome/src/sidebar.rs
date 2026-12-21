@@ -7,10 +7,10 @@ use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px, relative,
+    App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px, relative,
 };
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, AppState, Collection,
@@ -225,7 +225,24 @@ impl SidebarView {
         }
 
         let mods = &ev.keystroke.modifiers;
-        if mods.control || mods.alt || mods.platform {
+        if (mods.control || mods.platform) && !mods.alt {
+            if !mods.shift && ev.keystroke.key.eq_ignore_ascii_case("a") {
+                cx.stop_propagation();
+                self.state.update(cx, |st, cx| {
+                    let parent_key = match &st.view {
+                        LibraryView::Collection(k) => st
+                            .collections
+                            .iter()
+                            .find(|c| c.key == *k)
+                            .and_then(|c| c.parent_key.clone()),
+                        _ => None,
+                    };
+                    st.select_all_views_in_parent(st.library_id, parent_key.as_deref(), cx);
+                });
+            }
+            return;
+        }
+        if mods.alt {
             return;
         }
 
@@ -353,6 +370,7 @@ impl SidebarView {
             let snap = SidebarSnapshot {
                 library_id: st.library_id,
                 view: st.view.clone(),
+                selected_views: st.selected_views.clone(),
                 library_section_open: st.library_section_open,
                 collections_section_open: st.collections_section_open,
                 tags_section_open: st.tags_section_open,
@@ -402,8 +420,7 @@ impl SidebarView {
 
         // SAVED SEARCHES section (always visible so users can create saved searches with +)
         scroll_content = scroll_content.child(self.render_saved_searches_section(
-            &snap.saved_searches,
-            &snap.view,
+            &snap,
             &theme,
             cx,
         ));
@@ -420,8 +437,7 @@ impl SidebarView {
         if snap.libraries.len() > 1 && !group_libs.is_empty() {
             scroll_content = scroll_content.child(self.render_group_libraries_section(
                 &group_libs,
-                snap.library_id,
-                &snap.view,
+                &snap,
                 &theme,
                 cx,
             ));
@@ -433,7 +449,7 @@ impl SidebarView {
 
         // No card frame: like the old app the sidebar sits flush on the window background; the
         // gap between panes is the split handle in the library row.
-        div()
+        let mut root = div()
             .min_w_0()
             .flex()
             .flex_col()
@@ -449,7 +465,13 @@ impl SidebarView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(Self::on_split_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_split_end))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_end))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_split_end));
+
+        if snap.selected_views.len() >= 2 {
+            root = root.child(self.render_multi_select_bar(snap.selected_views.len(), &theme, cx));
+        }
+
+        root
             // Top scrollable pane (Library + Saved Searches + Collections + Groups)
             .child(elastic_viewport_with_inertia(
                 &self.elastic,
@@ -505,6 +527,70 @@ impl SidebarView {
             ))
     }
 
+    fn render_multi_select_bar(
+        &self,
+        count: usize,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover_bg = with_alpha(theme.foreground, 0.08);
+        div()
+            .id("sidebar-multi-select-bar")
+            .debug_selector(|| "sidebar-multi-select-bar".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .w_full()
+            .min_h(px(26.))
+            .mb(px(6.))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(8.))
+            .bg(theme.primary_tint)
+            .border_1()
+            .border_color(theme.primary_line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .min_w_0()
+                    .child(icon("layers", 13., theme.primary))
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child(format!("{count} selected")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-multi-select-clear")
+                    .debug_selector(|| "sidebar-multi-select-clear".into())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .rounded(px(6.))
+                    .px(px(6.))
+                    .py(px(2.))
+                    .text_size(px(11.5 * theme.scale))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.primary_deep)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.clear_multi_view_selection(cx);
+                        });
+                    }))
+                    .child("Clear"),
+            )
+    }
+
     fn render_library_section(
         &self,
         snap: &SidebarSnapshot,
@@ -530,13 +616,12 @@ impl SidebarView {
         ));
 
         if snap.library_section_open {
-            let in_user_lib = snap.library_id == 1;
             sec = sec
                 .child(self.render_special_row(
                     "nav-my-library",
                     "My Library",
                     "library",
-                    in_user_lib && snap.view == LibraryView::MyLibrary,
+                    snap.is_view_selected(1, &LibraryView::MyLibrary),
                     None,
                     LibraryView::MyLibrary,
                     false,
@@ -547,7 +632,7 @@ impl SidebarView {
                     "nav-unfiled",
                     "Unfiled",
                     "inbox",
-                    in_user_lib && snap.view == LibraryView::Unfiled,
+                    snap.is_view_selected(1, &LibraryView::Unfiled),
                     None,
                     LibraryView::Unfiled,
                     false,
@@ -558,7 +643,7 @@ impl SidebarView {
                     "nav-publications",
                     "My Publications",
                     "book-user",
-                    in_user_lib && snap.view == LibraryView::Publications,
+                    snap.is_view_selected(1, &LibraryView::Publications),
                     None,
                     LibraryView::Publications,
                     false,
@@ -569,7 +654,7 @@ impl SidebarView {
                     "nav-trash",
                     "Trash",
                     "trash-2",
-                    in_user_lib && snap.view == LibraryView::Trash,
+                    snap.is_view_selected(1, &LibraryView::Trash),
                     None,
                     LibraryView::Trash,
                     true,
@@ -580,7 +665,7 @@ impl SidebarView {
                     "nav-duplicates",
                     "Duplicate Items",
                     "copy",
-                    in_user_lib && snap.view == LibraryView::Duplicates,
+                    snap.is_view_selected(1, &LibraryView::Duplicates),
                     (snap.duplicate_count > 0).then_some(snap.duplicate_count),
                     LibraryView::Duplicates,
                     false,
@@ -639,10 +724,33 @@ impl SidebarView {
                 d.border_color(Hsla::transparent_black())
                     .hover(move |s| s.bg(hover_bg))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                let mods = ev.modifiers();
+                let ctrl = mods.control || mods.platform;
+                let shift = mods.shift;
                 let view = target_view.clone();
                 this.state.update(cx, |st, cx| {
-                    if st.library_id != 1 {
+                    if ctrl {
+                        st.toggle_select_view(1, view, cx);
+                    } else if shift {
+                        if st.library_id == 1 {
+                            if st.view == view {
+                                st.set_view(view, cx);
+                            } else {
+                                let ordered = [
+                                    LibraryView::MyLibrary,
+                                    LibraryView::Unfiled,
+                                    LibraryView::Publications,
+                                    LibraryView::Trash,
+                                    LibraryView::Duplicates,
+                                ];
+                                let anchor = st.view.clone();
+                                st.range_select_views(1, anchor, view, &ordered, cx);
+                            }
+                        } else {
+                            st.toggle_select_view(1, view, cx);
+                        }
+                    } else if st.library_id != 1 {
                         st.switch_library(1, view, cx);
                     } else {
                         st.set_view(view, cx);
@@ -703,11 +811,11 @@ impl SidebarView {
 
     fn render_saved_searches_section(
         &self,
-        searches: &[SavedSearchInfo],
-        current_view: &LibraryView,
+        snap: &SidebarSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let searches = &snap.saved_searches;
         let hover_bg = with_alpha(theme.foreground, 0.05);
         let accent = theme.accent;
         let mut sec = div().flex().flex_col().w_full().mt(px(12.));
@@ -754,8 +862,14 @@ impl SidebarView {
                         .child("No saved searches"),
                 );
             }
+            let ordered_searches: Rc<[LibraryView]> = searches
+                .iter()
+                .map(|s| LibraryView::SavedSearch(s.key.clone()))
+                .collect::<Vec<_>>()
+                .into();
             for (idx, s) in searches.iter().enumerate() {
-                let selected = *current_view == LibraryView::SavedSearch(s.key.clone());
+                let selected = snap
+                    .is_view_selected(snap.library_id, &LibraryView::SavedSearch(s.key.clone()));
                 let icon_color = if selected {
                     theme.primary
                 } else {
@@ -767,6 +881,7 @@ impl SidebarView {
                     with_alpha(theme.foreground, 0.9)
                 };
                 let key_click = s.key.clone();
+                let ordered_for_click = Rc::clone(&ordered_searches);
                 let key_menu = s.key.clone();
                 let name_menu = s.name.clone();
 
@@ -793,10 +908,27 @@ impl SidebarView {
                             d.border_color(Hsla::transparent_black())
                                 .hover(move |s| s.bg(hover_bg))
                         })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let k = key_click.clone();
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                            let mods = ev.modifiers();
+                            let ctrl = mods.control || mods.platform;
+                            let shift = mods.shift;
+                            let target = LibraryView::SavedSearch(key_click.clone());
+                            let ordered = Rc::clone(&ordered_for_click);
                             this.state.update(cx, |st, cx| {
-                                st.set_view(LibraryView::SavedSearch(k), cx);
+                                if ctrl {
+                                    let lib_id = st.library_id;
+                                    st.toggle_select_view(lib_id, target, cx);
+                                } else if shift {
+                                    let lib_id = st.library_id;
+                                    if st.view == target {
+                                        st.set_view(target, cx);
+                                    } else {
+                                        let anchor = st.view.clone();
+                                        st.range_select_views(lib_id, anchor, target, &ordered, cx);
+                                    }
+                                } else {
+                                    st.set_view(target, cx);
+                                }
                             });
                             window.focus(&this.focus_handle, cx);
                         }))
@@ -1067,6 +1199,19 @@ impl SidebarView {
                         .child("No collections"),
                 );
             } else {
+                let mut seen_col_keys = HashSet::new();
+                let ordered_collections: Rc<[LibraryView]> = rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        CollectionListRow::Item(item)
+                            if seen_col_keys.insert(item.col.key.clone()) =>
+                        {
+                            Some(LibraryView::Collection(item.col.key.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
                 for (idx, row) in rows.iter().enumerate() {
                     match row {
                         CollectionListRow::Header(hdr) => {
@@ -1079,7 +1224,14 @@ impl SidebarView {
                             ));
                         }
                         CollectionListRow::Item(item) => {
-                            sec = sec.child(self.render_collection_row(idx, item, snap, theme, cx));
+                            sec = sec.child(self.render_collection_row(
+                                idx,
+                                item,
+                                snap,
+                                &ordered_collections,
+                                theme,
+                                cx,
+                            ));
                         }
                     }
                 }
@@ -1214,12 +1366,14 @@ impl SidebarView {
         idx: usize,
         row: &CollectionItemRow,
         snap: &SidebarSnapshot,
+        ordered_collections: &Rc<[LibraryView]>,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hover_bg = with_alpha(theme.foreground, 0.05);
         let col = &row.col;
-        let selected = snap.view == LibraryView::Collection(col.key.clone());
+        let selected =
+            snap.is_view_selected(snap.library_id, &LibraryView::Collection(col.key.clone()));
         let expanded = !row.pinned_copy && snap.expanded_collections.contains(&col.key);
         let style = snap.collection_styles.style_of(&col.key);
         let is_pinned = snap.collection_styles.is_pinned(&col.key);
@@ -1250,6 +1404,7 @@ impl SidebarView {
 
         let key_for_toggle = col.key.clone();
         let key_for_select = col.key.clone();
+        let ordered_for_click = Rc::clone(ordered_collections);
         let key_for_item_drop = col.key.clone();
         let key_for_col_drop = col.key.clone();
         let key_for_menu = col.key.clone();
@@ -1303,10 +1458,27 @@ impl SidebarView {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                let k = key_for_select.clone();
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                let mods = ev.modifiers();
+                let ctrl = mods.control || mods.platform;
+                let shift = mods.shift;
+                let target = LibraryView::Collection(key_for_select.clone());
+                let ordered = Rc::clone(&ordered_for_click);
                 this.state.update(cx, |st, cx| {
-                    st.set_view(LibraryView::Collection(k), cx);
+                    if ctrl {
+                        let lib_id = st.library_id;
+                        st.toggle_select_view(lib_id, target, cx);
+                    } else if shift {
+                        let lib_id = st.library_id;
+                        if st.view == target {
+                            st.set_view(target, cx);
+                        } else {
+                            let anchor = st.view.clone();
+                            st.range_select_views(lib_id, anchor, target, &ordered, cx);
+                        }
+                    } else {
+                        st.set_view(target, cx);
+                    }
                 });
                 window.focus(&this.focus_handle, cx);
             }))
@@ -1424,7 +1596,21 @@ impl SidebarView {
                     let k = key_for_menu.clone();
                     let n = name_for_menu.clone();
                     this.state.update(cx, |st, cx| {
+                        let library_id = st.library_id;
                         let mut menu = vec![
+                            PopupMenuItem::Action {
+                                label: "Open in New Tab".into(),
+                                icon: Some("library".into()),
+                                shortcut: None,
+                                checked: false,
+                                danger: false,
+                                disabled: false,
+                                action: MenuAction::NewLibraryTab(Some((
+                                    library_id,
+                                    LibraryView::Collection(k.clone()),
+                                ))),
+                            },
+                            PopupMenuItem::Separator,
                             PopupMenuItem::Action {
                                 label: if is_pinned {
                                     "Unpin".into()
@@ -1579,8 +1765,7 @@ impl SidebarView {
     fn render_group_libraries_section(
         &self,
         group_libs: &[Library],
-        current_library_id: i64,
-        current_view: &LibraryView,
+        snap: &SidebarSnapshot,
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1601,9 +1786,9 @@ impl SidebarView {
         ));
 
         if self.groups_section_open {
+            let group_ids: Rc<[i64]> = group_libs.iter().map(|l| l.id).collect::<Vec<_>>().into();
             for (idx, lib) in group_libs.iter().enumerate() {
-                let selected =
-                    current_library_id == lib.id && *current_view == LibraryView::MyLibrary;
+                let selected = snap.is_view_selected(lib.id, &LibraryView::MyLibrary);
                 let icon_color = if selected {
                     theme.primary
                 } else {
@@ -1615,6 +1800,7 @@ impl SidebarView {
                     with_alpha(theme.foreground, 0.9)
                 };
                 let lib_id = lib.id;
+                let group_ids_for_click = Rc::clone(&group_ids);
 
                 let mut row = div()
                     .id(("group-lib", idx))
@@ -1638,9 +1824,42 @@ impl SidebarView {
                         d.border_color(Hsla::transparent_black())
                             .hover(move |s| s.bg(hover_bg))
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                        let mods = ev.modifiers();
+                        let ctrl = mods.control || mods.platform;
+                        let shift = mods.shift;
+                        let ids = Rc::clone(&group_ids_for_click);
                         this.state.update(cx, |st, cx| {
-                            st.switch_library(lib_id, LibraryView::MyLibrary, cx);
+                            if ctrl {
+                                st.toggle_select_view(lib_id, LibraryView::MyLibrary, cx);
+                            } else if shift {
+                                let anchor_pos = if st.view == LibraryView::MyLibrary {
+                                    ids.iter().position(|&id| id == st.library_id)
+                                } else {
+                                    None
+                                };
+                                let target_pos = ids.iter().position(|&id| id == lib_id);
+                                if let (Some(a), Some(b)) = (anchor_pos, target_pos) {
+                                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                    if lo == hi {
+                                        st.switch_library(lib_id, LibraryView::MyLibrary, cx);
+                                    } else {
+                                        // Populate all other range members, then toggle `lib_id`
+                                        // in so `AppState` runs a single reload and notify.
+                                        st.selected_views = ids[lo..=hi]
+                                            .iter()
+                                            .copied()
+                                            .filter(|&id| id != lib_id)
+                                            .map(|id| (id, LibraryView::MyLibrary))
+                                            .collect();
+                                        st.toggle_select_view(lib_id, LibraryView::MyLibrary, cx);
+                                    }
+                                } else {
+                                    st.toggle_select_view(lib_id, LibraryView::MyLibrary, cx);
+                                }
+                            } else {
+                                st.switch_library(lib_id, LibraryView::MyLibrary, cx);
+                            }
                         });
                         window.focus(&this.focus_handle, cx);
                     }))
@@ -2153,6 +2372,7 @@ fn section_header(
 struct SidebarSnapshot {
     library_id: i64,
     view: LibraryView,
+    selected_views: Vec<(i64, LibraryView)>,
     library_section_open: bool,
     collections_section_open: bool,
     tags_section_open: bool,
@@ -2170,6 +2390,18 @@ struct SidebarSnapshot {
     tag_search_query: String,
 }
 
+impl SidebarSnapshot {
+    fn is_view_selected(&self, library_id: i64, view: &LibraryView) -> bool {
+        if self.selected_views.len() >= 2 {
+            self.selected_views
+                .iter()
+                .any(|(lib, v)| *lib == library_id && v == view)
+        } else {
+            self.library_id == library_id && self.view == *view
+        }
+    }
+}
+
 /// Compact equality snapshot of every `AppState` and `ThemeTokens` field read by `SidebarView`.
 /// Used in `cx.observe(&state, ...)` to skip re-renders when unrelated state changes (such as
 /// toggling or resizing the right inspector, selecting items, searching, or toasts).
@@ -2178,6 +2410,7 @@ struct SidebarObserveSnapshot {
     left_open: bool,
     library_id: i64,
     view: LibraryView,
+    selected_views: Vec<(i64, LibraryView)>,
     library_section_open: bool,
     collections_section_open: bool,
     tags_section_open: bool,
@@ -2251,6 +2484,7 @@ impl SidebarObserveSnapshot {
             left_open: st.left_open,
             library_id: st.library_id,
             view: st.view.clone(),
+            selected_views: st.selected_views.clone(),
             library_section_open: st.library_section_open,
             collections_section_open: st.collections_section_open,
             tags_section_open: st.tags_section_open,

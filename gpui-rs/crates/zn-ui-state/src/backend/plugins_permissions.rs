@@ -44,6 +44,23 @@ impl AppState {
         approved: &[String],
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
+        if let Ok(plan) = self.plan_plugin_install(path) {
+            if let Some(entry) = self.plugin_blocklist.check_plugin(&plan.id, &plan.version) {
+                if entry.severity == zn_plugin_sup::BlockSeverity::Hard {
+                    let err = format!(
+                        "Plugin \"{}\" ({}) is blocked: {}",
+                        plan.name, plan.version, entry.reason
+                    );
+                    self.toast(
+                        "Plugin is blocked",
+                        Some(err.clone()),
+                        ToastKind::Error,
+                        cx,
+                    );
+                    return Err(err);
+                }
+            }
+        }
         let install_res = self
             .plugin_host
             .lock()

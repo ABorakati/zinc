@@ -1,0 +1,487 @@
+//! Global bounded Undo / Redo stack for library mutations.
+//!
+//! Pure Rust with zero OS or thread dependencies; compiles cleanly on `wasm32-unknown-unknown`.
+
+use serde_json::{Map, Value};
+use zn_base::traits::SqlBackend;
+use zn_db::db::annotations::{delete_annotations, upsert_annotations};
+use zn_db::db::collections::{add_items_to_collection, remove_items_from_collection};
+use zn_db::db::items::{add_related, patch_item, remove_related, set_items_deleted};
+use zn_db::db::tags::{add_tags, remove_tags};
+
+/// Maximum number of undo entries retained in [`UndoStack`] before the oldest is dropped.
+pub const MAX_UNDO_ENTRIES: usize = 100;
+
+/// Before/after snapshot of a single field on a single item.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemFieldSnapshot {
+    pub item_key: String,
+    pub field: String,
+    pub before: Option<Value>,
+    pub after: Option<Value>,
+}
+
+/// Reversible mutation stored inside an [`UndoEntry`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum UndoAction {
+    /// One or more field edits across one or more items (covers single edits and batch edits).
+    ItemFieldEdits { changes: Vec<ItemFieldSnapshot> },
+    /// Adding or removing items from a collection.
+    CollectionMembership {
+        collection_key: String,
+        item_keys: Vec<String>,
+        added: bool,
+    },
+    /// Adding or removing a tag across one or more items.
+    TagMembership {
+        tag: String,
+        item_keys: Vec<String>,
+        added: bool,
+    },
+    /// Adding or removing symmetric item relations.
+    RelatedPairs {
+        pairs: Vec<(String, String)>,
+        added: bool,
+    },
+    /// Moving items to Trash (`trashed = true`) or restoring them (`trashed = false`).
+    TrashToggle {
+        item_keys: Vec<String>,
+        trashed: bool,
+    },
+    /// Creating, editing, or deleting a reader annotation.
+    ReaderAnnotation {
+        att_key: String,
+        before: Option<Value>,
+        after: Option<Value>,
+    },
+    /// Opt-in plugin-provided reversible action.
+    PluginCustom {
+        plugin_id: String,
+        undo_payload: String,
+        redo_payload: String,
+    },
+}
+
+/// A labeled reversible action in the global undo/redo stack.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UndoEntry {
+    pub label: String,
+    pub action: UndoAction,
+}
+
+/// Bounded FIFO-evicting undo/redo history (default cap: [`MAX_UNDO_ENTRIES`]).
+#[derive(Debug, Clone)]
+pub struct UndoStack {
+    undo_entries: Vec<UndoEntry>,
+    redo_entries: Vec<UndoEntry>,
+    max_entries: usize,
+}
+
+impl Default for UndoStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UndoStack {
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_UNDO_ENTRIES)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            undo_entries: Vec::new(),
+            redo_entries: Vec::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    /// Record a new reversible action. Clears the redo stack and evicts the oldest entry if full.
+    pub fn push(&mut self, label: impl Into<String>, action: UndoAction) {
+        self.redo_entries.clear();
+        if self.undo_entries.len() >= self.max_entries {
+            let overflow = self.undo_entries.len() + 1 - self.max_entries;
+            self.undo_entries.drain(0..overflow);
+        }
+        self.undo_entries.push(UndoEntry {
+            label: label.into(),
+            action,
+        });
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo_entries.last().map(|e| e.label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo_entries.last().map(|e| e.label.as_str())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_entries.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_entries.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo_entries.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo_entries.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_entries.clear();
+        self.redo_entries.clear();
+    }
+
+    /// Pop the most recent undo entry without modifying the redo stack (call [`Self::push_redo`]
+    /// after applying, or [`Self::restore_undo`] on failure).
+    pub(crate) fn take_undo(&mut self) -> Option<UndoEntry> {
+        self.undo_entries.pop()
+    }
+
+    pub(crate) fn restore_undo(&mut self, entry: UndoEntry) {
+        if self.undo_entries.len() >= self.max_entries {
+            let overflow = self.undo_entries.len() + 1 - self.max_entries;
+            self.undo_entries.drain(0..overflow);
+        }
+        self.undo_entries.push(entry);
+    }
+
+    pub(crate) fn push_redo(&mut self, entry: UndoEntry) {
+        if self.redo_entries.len() >= self.max_entries {
+            let overflow = self.redo_entries.len() + 1 - self.max_entries;
+            self.redo_entries.drain(0..overflow);
+        }
+        self.redo_entries.push(entry);
+    }
+
+    /// Pop the most recent redo entry without modifying the undo stack (call
+    /// [`Self::restore_undo`] after applying, or [`Self::push_redo`] on failure).
+    pub(crate) fn take_redo(&mut self) -> Option<UndoEntry> {
+        self.redo_entries.pop()
+    }
+}
+
+/// Apply `action` to `db` in either undo (`is_redo = false`) or redo (`is_redo = true`)
+/// direction. Returns the list of affected item/attachment keys that should be reindexed.
+pub fn apply_undo_action(
+    db: &dyn SqlBackend,
+    action: &UndoAction,
+    is_redo: bool,
+) -> Result<Vec<String>, String> {
+    let mut touched = Vec::new();
+    match action {
+        UndoAction::ItemFieldEdits { changes } => {
+            let iter: Box<dyn Iterator<Item = &ItemFieldSnapshot>> = if is_redo {
+                Box::new(changes.iter())
+            } else {
+                Box::new(changes.iter().rev())
+            };
+            for snap in iter {
+                let target = if is_redo { &snap.after } else { &snap.before };
+                let value = target.clone().unwrap_or_else(|| Value::String(String::new()));
+                let mut patch = Map::new();
+                patch.insert(snap.field.clone(), value);
+                patch_item(db, &snap.item_key, &patch).map_err(|e| e.to_string())?;
+                if !touched.contains(&snap.item_key) {
+                    touched.push(snap.item_key.clone());
+                }
+            }
+        }
+        UndoAction::CollectionMembership {
+            collection_key,
+            item_keys,
+            added,
+        } => {
+            if !item_keys.is_empty() {
+                let should_add = if is_redo { *added } else { !*added };
+                if should_add {
+                    add_items_to_collection(db, collection_key, item_keys)
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    remove_items_from_collection(db, collection_key, item_keys)
+                        .map_err(|e| e.to_string())?;
+                }
+                touched.extend(item_keys.iter().cloned());
+            }
+        }
+        UndoAction::TagMembership {
+            tag,
+            item_keys,
+            added,
+        } => {
+            let should_add = if is_redo { *added } else { !*added };
+            for key in item_keys {
+                let res = if should_add {
+                    add_tags(db, key, std::slice::from_ref(tag))
+                } else {
+                    remove_tags(db, key, std::slice::from_ref(tag))
+                };
+                res.map_err(|e| e.to_string())?;
+                if !touched.contains(key) {
+                    touched.push(key.clone());
+                }
+            }
+        }
+        UndoAction::RelatedPairs { pairs, added } => {
+            let should_add = if is_redo { *added } else { !*added };
+            for (a, b) in pairs {
+                let res = if should_add {
+                    add_related(db, a, std::slice::from_ref(b))
+                } else {
+                    remove_related(db, a, std::slice::from_ref(b))
+                };
+                res.map_err(|e| e.to_string())?;
+                if !touched.contains(a) {
+                    touched.push(a.clone());
+                }
+                if !touched.contains(b) {
+                    touched.push(b.clone());
+                }
+            }
+        }
+        UndoAction::TrashToggle { item_keys, trashed } => {
+            if !item_keys.is_empty() {
+                let target_deleted = if is_redo { *trashed } else { !*trashed };
+                let changes =
+                    set_items_deleted(db, item_keys, target_deleted).map_err(|e| e.to_string())?;
+                for c in changes {
+                    if let Some(pk) = c.parent_key {
+                        if !touched.contains(&pk) {
+                            touched.push(pk);
+                        }
+                    }
+                }
+            }
+        }
+        UndoAction::ReaderAnnotation {
+            att_key,
+            before,
+            after,
+        } => {
+            let target = if is_redo { after } else { before };
+            let previous = if is_redo { before } else { after };
+            if let Some(val) = target {
+                upsert_annotations(db, att_key, std::slice::from_ref(val))
+                    .map_err(|e| e.to_string())?;
+            } else if let Some(prev_key) = previous
+                .as_ref()
+                .and_then(|v| v.get("key"))
+                .and_then(Value::as_str)
+            {
+                delete_annotations(db, att_key, &[prev_key.to_owned()])
+                    .map_err(|e| e.to_string())?;
+            }
+            touched.push(att_key.clone());
+        }
+        UndoAction::PluginCustom { .. } => {
+            // Plugin custom undo/redo hooks are dispatched by the caller / plugin host.
+        }
+    }
+    Ok(touched)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use serde_json::json;
+    use zn_db::db::collections::create_collection;
+    use zn_db::db::collections::CreateCollectionOptions;
+    use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions};
+    use zn_db::db::libraries::USER_LIBRARY;
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+    use super::*;
+
+    fn make_article(db: &dyn SqlBackend, title: &str) -> String {
+        let mut map = Map::new();
+        map.insert("itemType".into(), json!("journalArticle"));
+        map.insert("title".into(), json!(title));
+        let det = create_item(db, &map, Some(USER_LIBRARY), CreateItemOptions::default()).unwrap();
+        det.data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn stack_bounds_at_max_entries_and_clears_redo_on_push() {
+        let mut stack = UndoStack::with_capacity(3);
+        for i in 0..5 {
+            stack.push(
+                format!("Edit {i}"),
+                UndoAction::PluginCustom {
+                    plugin_id: "test".into(),
+                    undo_payload: format!("u{i}"),
+                    redo_payload: format!("r{i}"),
+                },
+            );
+        }
+        assert_eq!(stack.undo_len(), 3);
+        assert_eq!(stack.undo_label(), Some("Edit 4"));
+
+        let popped = stack.take_undo().unwrap();
+        assert_eq!(popped.label, "Edit 4");
+        stack.push_redo(popped);
+        assert_eq!(stack.redo_label(), Some("Edit 4"));
+        assert_eq!(stack.undo_label(), Some("Edit 3"));
+
+        // New push clears redo branch.
+        stack.push(
+            "Edit New",
+            UndoAction::PluginCustom {
+                plugin_id: "test".into(),
+                undo_payload: "uN".into(),
+                redo_payload: "rN".into(),
+            },
+        );
+        assert!(!stack.can_redo());
+        assert_eq!(stack.undo_len(), 3);
+        assert_eq!(stack.undo_label(), Some("Edit New"));
+    }
+
+    #[test]
+    fn apply_undo_and_redo_field_tag_collection_related_and_trash() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let ka = make_article(&db, "Original Title");
+        let kb = make_article(&db, "Second Paper");
+        let col = create_collection(
+            &db,
+            "Reading",
+            None,
+            Some(USER_LIBRARY),
+            CreateCollectionOptions::default(),
+        )
+        .unwrap();
+
+        // 1. Field edit undo/redo
+        let mut patch = Map::new();
+        patch.insert("title".into(), json!("Updated Title"));
+        patch_item(&db, &ka, &patch).unwrap();
+        let field_action = UndoAction::ItemFieldEdits {
+            changes: vec![ItemFieldSnapshot {
+                item_key: ka.clone(),
+                field: "title".into(),
+                before: Some(json!("Original Title")),
+                after: Some(json!("Updated Title")),
+            }],
+        };
+        apply_undo_action(&db, &field_action, false).unwrap();
+        assert_eq!(
+            get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .data
+                .get("title")
+                .and_then(Value::as_str),
+            Some("Original Title")
+        );
+        apply_undo_action(&db, &field_action, true).unwrap();
+        assert_eq!(
+            get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .data
+                .get("title")
+                .and_then(Value::as_str),
+            Some("Updated Title")
+        );
+
+        // 2. Collection membership undo/redo
+        add_items_to_collection(&db, &col.key, std::slice::from_ref(&ka)).unwrap();
+        let col_action = UndoAction::CollectionMembership {
+            collection_key: col.key.clone(),
+            item_keys: vec![ka.clone()],
+            added: true,
+        };
+        apply_undo_action(&db, &col_action, false).unwrap();
+        assert!(
+            !get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .collections
+                .contains(&col.key)
+        );
+        apply_undo_action(&db, &col_action, true).unwrap();
+        assert!(
+            get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .collections
+                .contains(&col.key)
+        );
+
+        // 3. Tag membership undo/redo
+        add_tags(&db, &ka, &["important".to_owned()]).unwrap();
+        let tag_action = UndoAction::TagMembership {
+            tag: "important".into(),
+            item_keys: vec![ka.clone()],
+            added: true,
+        };
+        apply_undo_action(&db, &tag_action, false).unwrap();
+        assert!(get_item_detail(&db, &ka).unwrap().unwrap().tags.is_empty());
+        apply_undo_action(&db, &tag_action, true).unwrap();
+        assert_eq!(
+            get_item_detail(&db, &ka).unwrap().unwrap().tags[0].tag,
+            "important"
+        );
+
+        // 4. Related pairs undo/redo
+        add_related(&db, &ka, std::slice::from_ref(&kb)).unwrap();
+        let rel_action = UndoAction::RelatedPairs {
+            pairs: vec![(ka.clone(), kb.clone())],
+            added: true,
+        };
+        apply_undo_action(&db, &rel_action, false).unwrap();
+        assert!(
+            get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .related
+                .unwrap_or_default()
+                .is_empty()
+        );
+        apply_undo_action(&db, &rel_action, true).unwrap();
+        assert_eq!(
+            get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .related
+                .unwrap_or_default()
+                .len(),
+            1
+        );
+
+        // 5. Trash toggle undo/redo
+        set_items_deleted(&db, std::slice::from_ref(&ka), true).unwrap();
+        let trash_action = UndoAction::TrashToggle {
+            item_keys: vec![ka.clone()],
+            trashed: true,
+        };
+        apply_undo_action(&db, &trash_action, false).unwrap();
+        assert!(
+            !get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .data
+                .get("deleted")
+                .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+                .unwrap_or(false)
+        );
+        apply_undo_action(&db, &trash_action, true).unwrap();
+        assert!(
+            get_item_detail(&db, &ka)
+                .unwrap()
+                .unwrap()
+                .data
+                .get("deleted")
+                .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
+                .unwrap_or(false)
+        );
+    }
+}

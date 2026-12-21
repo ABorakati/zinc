@@ -520,6 +520,210 @@ pub fn sync_edge_cite_sidebar_window_width(
     });
 }
 
+/// Smallest size a main library window can be resized to.
+#[cfg(not(target_arch = "wasm32"))]
+pub const WINDOW_MIN_SIZE: (f32, f32) = (800.0, 540.0);
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_titlebar_options_for(
+    target_os: &str,
+    custom_titlebar: bool,
+    show_menubar: bool,
+) -> gpui::TitlebarOptions {
+    let transparent = custom_titlebar && matches!(target_os, "windows" | "macos");
+    let traffic_light_position = (custom_titlebar && target_os == "macos").then(|| {
+        // Compute `(40 - 12)/2 = 14` or `(28 - 12)/2 = 8` directly from `MACOS_TRAFFIC_LIGHT_X_PX`
+        // and `macos_traffic_light_y(show_menubar)`.
+        gpui::point(
+            px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_X_PX),
+            px(zn_ui_theme::macos_traffic_light_y(show_menubar)),
+        )
+    });
+    gpui::TitlebarOptions {
+        title: Some("Zinc".into()),
+        appears_transparent: transparent,
+        traffic_light_position,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_titlebar_options(custom_titlebar: bool, show_menubar: bool) -> gpui::TitlebarOptions {
+    build_titlebar_options_for(std::env::consts::OS, custom_titlebar, show_menubar)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_app_owns_titlebar_drag_for(target_os: &str, custom_titlebar: bool) -> bool {
+    // On macOS with a custom full-size title bar, claim `_opaqueRectForWindowMoveWhenInTitlebar`
+    // (just like Zed) so AppKit does not hijack tab drags or delay clicks in the top 38 px;
+    // empty drag zones invoke `[NSWindow performWindowDragWithEvent:]` via `start_window_move`.
+    custom_titlebar && target_os == "macos"
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_app_owns_titlebar_drag(custom_titlebar: bool) -> bool {
+    build_app_owns_titlebar_drag_for(std::env::consts::OS, custom_titlebar)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_window_decorations_for(
+    target_os: &str,
+    custom_titlebar: bool,
+) -> gpui::WindowDecorations {
+    if custom_titlebar && target_os == "linux" {
+        gpui::WindowDecorations::Client
+    } else {
+        // On Windows & macOS, `TitlebarOptions::appears_transparent` hides the OS title bar
+        // while keeping native DWM / AppKit borders, shadows, rounded corners, and Snap/Tiling.
+        gpui::WindowDecorations::Server
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_window_decorations(custom_titlebar: bool) -> gpui::WindowDecorations {
+    build_window_decorations_for(std::env::consts::OS, custom_titlebar)
+}
+
+/// Number of currently open main library (`ZincApp`) windows.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_main_window_count(cx: &App) -> usize {
+    cx.windows()
+        .into_iter()
+        .filter(|w| w.downcast::<ZincApp>().is_some())
+        .count()
+}
+
+/// Open an additional independent main library window with its own `AppState`, tabs,
+/// column/search/item-pane settings, and `ZincApp` view.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_secondary_main_window(
+    db_path: Option<String>,
+    is_demo: bool,
+    theme_tokens: ThemeTokens,
+    cx: &mut App,
+) -> anyhow::Result<gpui::WindowHandle<ZincApp>> {
+    let use_sync_open = is_demo
+        || db_path
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty() || p.trim() == ":memory:");
+    let initial_state = if use_sync_open {
+        AppState::open(db_path, is_demo)?
+    } else {
+        AppState::open_fast(db_path, false)?
+    };
+    let (custom_titlebar, show_menubar) =
+        (initial_state.custom_titlebar, initial_state.show_menubar);
+    cx.set_global(theme_tokens);
+    let new_state = cx.new(|_| initial_state);
+    new_state.update(cx, |s, _| s.active_custom_titlebar = custom_titlebar);
+
+    let anchor_window = cx
+        .active_window()
+        .filter(|w| w.downcast::<ZincApp>().is_some())
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .find(|w| w.downcast::<ZincApp>().is_some())
+        });
+    let (base_bounds, display_id, display_visible) = anchor_window
+        .and_then(|w| {
+            w.update(cx, |_, window, cx| {
+                let disp = window.display(cx);
+                let id = disp.as_ref().map(|d| d.id());
+                let visible = disp.as_ref().map(|d| d.visible_bounds());
+                (window.bounds(), id, visible)
+            })
+            .ok()
+        })
+        .unwrap_or_else(|| {
+            (
+                gpui::Bounds::centered(None, gpui::size(px(1280.), px(820.)), cx),
+                None,
+                None,
+            )
+        });
+    let mut width_f = f32::from(base_bounds.size.width).max(WINDOW_MIN_SIZE.0);
+    let mut height_f = f32::from(base_bounds.size.height).max(WINDOW_MIN_SIZE.1);
+    if let Some(vis) = display_visible {
+        width_f = width_f.min(f32::from(vis.size.width).max(WINDOW_MIN_SIZE.0));
+        height_f = height_f.min(f32::from(vis.size.height).max(WINDOW_MIN_SIZE.1));
+    }
+    let offset = 32.0;
+    let mut ox = f32::from(base_bounds.origin.x) + offset;
+    let mut oy = f32::from(base_bounds.origin.y) + offset;
+    if let Some(vis) = display_visible {
+        let min_x = f32::from(vis.origin.x);
+        let min_y = f32::from(vis.origin.y);
+        let max_x = (min_x + f32::from(vis.size.width) - width_f).max(min_x);
+        let max_y = (min_y + f32::from(vis.size.height) - height_f).max(min_y);
+        if ox > max_x || oy > max_y {
+            ox = min_x + offset;
+            oy = min_y + offset;
+        }
+        ox = ox.clamp(min_x, max_x);
+        oy = oy.clamp(min_y, max_y);
+    }
+    let bounds = gpui::WindowBounds::Windowed(gpui::Bounds::new(
+        gpui::point(px(ox), px(oy)),
+        gpui::size(px(width_f), px(height_f)),
+    ));
+
+    let state_view = new_state.clone();
+    let handle = cx.open_window(
+        gpui::WindowOptions {
+            window_bounds: Some(bounds),
+            display_id,
+            titlebar: Some(build_titlebar_options(custom_titlebar, show_menubar)),
+            app_owns_titlebar_drag: build_app_owns_titlebar_drag(custom_titlebar),
+            app_id: Some("org.zinc.app".to_owned()),
+            icon: crate::zinc_window_icon(),
+            window_min_size: Some(gpui::size(px(WINDOW_MIN_SIZE.0), px(WINDOW_MIN_SIZE.1))),
+            window_decorations: Some(build_window_decorations(custom_titlebar)),
+            tabbing_identifier: Some("org.zinc.app.main".to_owned()),
+            focus: true,
+            show: true,
+            ..Default::default()
+        },
+        move |_window, cx| cx.new(|cx| ZincApp::new(state_view, cx)),
+    )?;
+
+    let state_obs_init = new_state.clone();
+    let state_close = new_state;
+    let _ = handle.update(cx, |view, window, cx| {
+        let appearance = window.appearance();
+        state_obs_init.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+        let state_obs = state_obs_init.clone();
+        window
+            .observe_window_appearance(move |window, cx| {
+                hot_call(|| {
+                    let appearance = window.appearance();
+                    state_obs.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                    crate::sync_native_window_theme(cx.global::<ThemeTokens>());
+                });
+            })
+            .detach();
+
+        let pane = view.item_pane().downgrade();
+        let should_close: CloseRequest = Rc::new(move |_window, cx| {
+            hot_call(|| {
+                let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+                if open_main_window_count(cx) <= 1 {
+                    state_close.update(cx, |st, _| st.stop_services());
+                }
+                true
+            })
+        });
+        view.set_close_request(should_close.clone());
+        window.on_window_should_close(cx, move |window, cx| should_close(window, cx));
+
+        let fh = view.focus_handle(cx);
+        window.focus(&fh, cx);
+        window.activate_window();
+    });
+    crate::win_native::apply_window_icon();
+    crate::sync_native_window_theme(cx.global::<ThemeTokens>());
+    Ok(handle)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_integration_dialog_window(
     state: Entity<AppState>,
@@ -961,6 +1165,50 @@ impl ZincApp {
                 if state.update(cx, |st, _| st.take_pending_open_bib_picker()) {
                     this.open_bib_file_picker(cx);
                 }
+                let want_new_window = state.read(cx).pending_new_window_request
+                    && state.update(cx, |st, _| st.take_pending_new_window_request());
+                if want_new_window {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !cfg!(test) && std::env::var_os("ZN_TEST_MODE").is_none() {
+                        let (db_path, is_demo, theme) = {
+                            let st = state.read(cx);
+                            let raw_db = st.db_path.trim();
+                            let db_opt = if raw_db.is_empty() || st.is_demo {
+                                None
+                            } else {
+                                Some(raw_db.to_owned())
+                            };
+                            (db_opt, st.is_demo, cx.global::<ThemeTokens>().clone())
+                        };
+                        let state_err = state.clone();
+                        cx.defer(move |cx| {
+                            if let Err(err) =
+                                open_secondary_main_window(db_path, is_demo, theme, cx)
+                            {
+                                let msg = format!("{err:#}");
+                                state_err.update(cx, |st, cx| {
+                                    st.toast(
+                                        "Could not open new window",
+                                        Some(msg),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
+                        });
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        state.update(cx, |st, cx| {
+                            st.toast(
+                                "Multiple windows are available in the desktop app.",
+                                None,
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                    }
+                }
                 let drag = if state.read(cx).pending_drag_out.is_some() {
                     state.update(cx, |st, _| st.pending_drag_out.take())
                 } else {
@@ -1352,7 +1600,10 @@ impl ZincApp {
             let st = self.state.read(cx);
             (
                 st.active_tab == ActiveTab::Library,
-                st.open_dialog.is_some() || st.open_menu.is_some(),
+                st.open_dialog.is_some()
+                    || st.open_menu.is_some()
+                    || st.tabs_switcher_open
+                    || st.pending_group_attachment_confirm.is_some(),
                 st.left_open,
                 st.right_open,
                 st.sidebar_width,
@@ -1456,9 +1707,45 @@ impl ZincApp {
             cx.stop_propagation();
             return;
         }
+        let m = &ev.keystroke.modifiers;
+        let has_accel = (m.control || m.platform) && !m.alt && !m.function;
+        let is_global_undo = has_accel && !m.shift && ev.keystroke.key.eq_ignore_ascii_case("z");
+        let is_global_redo = has_accel
+            && ((!m.shift && ev.keystroke.key.eq_ignore_ascii_case("y"))
+                || (m.shift && ev.keystroke.key.eq_ignore_ascii_case("z")));
+        if is_global_undo || is_global_redo {
+            let has_overlay = {
+                let st = self.state.read(cx);
+                st.open_dialog.is_some()
+                    || st.open_menu.is_some()
+                    || st.tabs_switcher_open
+                    || st.pending_group_attachment_confirm.is_some()
+            };
+            let text_input_focused = window
+                .context_stack()
+                .iter()
+                .any(|c| c.contains("ZnTextInput") || c.contains("RichText"));
+            if !has_overlay && !text_input_focused {
+                let handled = self.state.update(cx, |st, cx| {
+                    if is_global_undo {
+                        st.undo(cx)
+                    } else {
+                        st.redo(cx)
+                    }
+                });
+                if handled {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
         let active_reader = {
             let st = self.state.read(cx);
-            if st.open_dialog.is_none() && st.open_menu.is_none() {
+            if st.open_dialog.is_none()
+                && st.open_menu.is_none()
+                && !st.tabs_switcher_open
+                && st.pending_group_attachment_confirm.is_none()
+            {
                 match &st.active_tab {
                     ActiveTab::Reader(id) => self.reader_views.get(id).cloned(),
                     _ => None,
@@ -1665,7 +1952,22 @@ impl ZincApp {
                 closed_overlay = true;
                 return;
             }
-            if s.open_menu.take().is_some() || s.open_dialog.take().is_some() {
+            if s.open_menu.take().is_some() {
+                closed_overlay = true;
+                cx.notify();
+                return;
+            }
+            if s.tabs_switcher_open {
+                s.close_tabs_switcher(cx);
+                closed_overlay = true;
+                return;
+            }
+            if s.pending_group_attachment_confirm.is_some() {
+                s.cancel_pending_external_attachment(cx);
+                closed_overlay = true;
+                return;
+            }
+            if s.open_dialog.take().is_some() {
                 closed_overlay = true;
                 cx.notify();
             }
@@ -3851,7 +4153,10 @@ impl ZincApp {
                 st.tab_split.clone(),
                 split_headers,
                 st.show_menubar,
-                st.open_dialog.is_some() || st.open_menu.is_some(),
+                st.open_dialog.is_some()
+                    || st.open_menu.is_some()
+                    || st.tabs_switcher_open
+                    || st.pending_group_attachment_confirm.is_some(),
                 st.left_open,
                 st.right_open,
                 st.sidebar_width,

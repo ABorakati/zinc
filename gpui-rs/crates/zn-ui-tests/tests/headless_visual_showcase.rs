@@ -308,3 +308,235 @@ fn capture_headless_screenshots_and_gif_frames() {
 
     println!("Showcase frames saved to {}", out_dir.display());
 }
+
+#[test]
+#[ignore]
+fn capture_zotero_10_11_showcase() {
+    use serde_json::json;
+    use zn_services::PendingIntegrationDialog;
+    use zn_ui_state::{ActiveDialog, LibraryView, PendingExternalAttachment};
+
+    let out_dir = std::env::var("ZN_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp/zinc-z10-11-showcase"));
+    std::fs::create_dir_all(&out_dir).expect("create out dir");
+
+    let text_system = gpui_platform::current_platform(true).text_system();
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
+        Arc::new(ZincAssets::discover()),
+        || gpui_platform::current_headless_renderer(),
+    );
+
+    cx.update(|app| {
+        register_bundled_fonts(app);
+    });
+
+    let mut app_state = AppState::open(None, true).expect("open demo library");
+    app_state.theme_mode = ThemeMode::Light;
+    app_state.left_open = true;
+    app_state.right_open = true;
+    app_state.reload_items_sync();
+
+    let tokens = app_state.build_theme_tokens();
+    cx.update(|app| app.set_global(tokens));
+    let state = cx.update(|app| app.new(|_| app_state));
+
+    let state_for_view = state.clone();
+    let window = cx
+        .open_window(size(px(W), px(H)), move |_, app| {
+            app.new(|cx| ZincApp::new(state_for_view, cx))
+        })
+        .expect("open offscreen window");
+    let win: AnyWindowHandle = window.into();
+
+    // Warm up layout
+    draw_and_save(&mut cx, win, &out_dir.join("_warmup.png"));
+
+    // 1. Fixed What's New v0.7.0 crisp green Added badge
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.run_menu_action(MenuAction::OpenWhatsNew, cx);
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("z01-whats-new-fixed-badge.png"));
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.open_dialog = None;
+            cx.notify();
+        });
+    });
+
+    // --- GIF 2: Multi-collection select -> Structured Quick-Search -> Advanced Search -> Batch Edit ---
+    let flow_dir = out_dir.join("frames_z10_flow");
+    let _ = std::fs::create_dir_all(&flow_dir);
+    let mut ff = 0usize;
+
+    // Frame: Multi-collection selection in sidebar + Batch Edit across 3 selected items
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            let col_keys: Vec<String> = st.collections.iter().take(2).map(|c| c.key.clone()).collect();
+            if col_keys.len() >= 2 {
+                st.toggle_select_view(st.library_id, LibraryView::Collection(col_keys[0].clone()), cx);
+                st.toggle_select_view(st.library_id, LibraryView::Collection(col_keys[1].clone()), cx);
+            }
+            let keys: Vec<String> = st.items.iter().take(3).map(|i| i.key.clone()).collect();
+            if keys.len() >= 2 {
+                st.selected_keys = keys.clone();
+                st.primary_selected = keys.first().cloned();
+                cx.notify();
+            }
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("z04-batch-edit-and-multi-select.png"));
+    draw_and_save(&mut cx, win, &flow_dir.join(format!("frame_{ff:02}.png")));
+    ff += 1;
+
+    // Clear multi-select, enter structured quick-search query
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.clear_multi_view_selection(cx);
+            st.set_filter_query(r#"by:smith after:2024 and tag:"Key Paper""#.into(), cx);
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("z02-structured-quick-search.png"));
+    draw_and_save(&mut cx, win, &flow_dir.join(format!("frame_{ff:02}.png")));
+    ff += 1;
+
+    // Open redesigned Advanced Search (pre-populated from structured quick-search!)
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("z03-advanced-search-nested.png"));
+    draw_and_save(&mut cx, win, &flow_dir.join(format!("frame_{ff:02}.png")));
+    ff += 1;
+
+    // Dismiss Advanced Search & clear search
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.open_dialog = None;
+            st.set_filter_query(String::new(), cx);
+            cx.notify();
+        });
+    });
+    draw_and_save(&mut cx, win, &flow_dir.join(format!("frame_{ff:02}.png")));
+
+    // --- GIF 1: Pin Tab -> Extra Library Tab -> Close Tab -> Searchable Tabs Switcher -> Reopen ---
+    let tabs_dir = out_dir.join("frames_z11_tabs");
+    let _ = std::fs::create_dir_all(&tabs_dir);
+    let mut tf = 0usize;
+
+    let note_key = cx.update(|app| {
+        state.update(app, |st, cx| {
+            let nk = st.create_and_open_note_tab(Some("Literature Synthesis"), None, cx);
+            let _nt = st.open_new_tab(cx);
+            let col_opt = st.collections.first().map(|c| (st.library_id, LibraryView::Collection(c.key.clone())));
+            st.run_menu_action(MenuAction::NewLibraryTab(col_opt), cx);
+            st.select_tab(ActiveTab::Library, cx);
+            nk
+        })
+    });
+    draw_and_save(&mut cx, win, &tabs_dir.join(format!("frame_{tf:02}.png")));
+    tf += 1;
+
+    // Pin the Note tab & close the New Tab so closed_tab_history has a recently closed entry
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            if let Some(ref nk) = note_key {
+                st.toggle_pin_tab(&ActiveTab::Note(nk.clone()), cx);
+            }
+            if let Some(nt) = st.new_tabs.first().cloned() {
+                st.close_new_tab(&nt, cx);
+            }
+        });
+    });
+    draw_and_save(&mut cx, win, &tabs_dir.join(format!("frame_{tf:02}.png")));
+    tf += 1;
+
+    // Open Searchable Tabs Switcher modal (Ctrl+;)
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.open_tabs_switcher(cx);
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("z05-tabs-switcher-and-pinned.png"));
+    draw_and_save(&mut cx, win, &tabs_dir.join(format!("frame_{tf:02}.png")));
+    tf += 1;
+
+    // Close switcher & reopen closed tab (Ctrl+Shift+T)
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.close_tabs_switcher(cx);
+            st.reopen_closed_tab(cx);
+        });
+    });
+    draw_and_save(&mut cx, win, &tabs_dir.join(format!("frame_{tf:02}.png")));
+
+    // 6. Storage Quota Banner + Group-Library External Attachment Confirmation security dialog
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.select_tab(ActiveTab::Library, cx);
+            st.set_storage_quota_exceeded(
+                Some("Zotero Storage quota exceeded (HTTP 413). Metadata continues syncing.".into()),
+                cx,
+            );
+            st.pending_group_attachment_confirm = Some(PendingExternalAttachment {
+                path: "/tmp/shared_protocol.docx".into(),
+                filename: "shared_protocol.docx".into(),
+                library_name: "Clinical AI Working Group".into(),
+            });
+            cx.notify();
+        });
+    });
+    draw_and_save(&mut cx, win, &out_dir.join("z06-storage-quota-and-group-confirm.png"));
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            st.cancel_pending_external_attachment(cx);
+            st.dismiss_storage_quota_banner(cx);
+        });
+    });
+
+    // 7. Upgraded Citation Dialog (standalone floating window: mode tabs, open-doc page locator suggestion & live Citation Preview)
+    cx.update(|app| {
+        state.update(app, |st, cx| {
+            let first_item = st.items.first().cloned();
+            if let Some(item) = first_item {
+                st.set_reader_item_page_label(&item.key, "14");
+                st.open_dialog = Some(ActiveDialog::IntegrationDialog(PendingIntegrationDialog {
+                    id: "showcase-cite-1".into(),
+                    secret: "demo".into(),
+                    kind: "citation".into(),
+                    payload: json!({
+                        "items": [{
+                            "key": item.key,
+                            "title": item.title,
+                            "creators": item.creators_summary,
+                            "year": item.year,
+                            "prefix": "see",
+                            "locator": "14",
+                            "label": "page"
+                        }],
+                        "citedKeys": [item.key],
+                        "style": "apa"
+                    }),
+                }));
+                cx.notify();
+            }
+        });
+    });
+    let state_for_cite = state.clone();
+    let cite_win = cx
+        .open_window(size(px(600.0), px(580.0)), move |_, app| {
+            app.new(|cx| zn_ui_chrome::IntegrationDialogView::new(state_for_cite, true, cx))
+        })
+        .expect("open headless citation dialog window");
+    draw_and_save(
+        &mut cx,
+        cite_win.into(),
+        &out_dir.join("z07-citation-dialog-preview.png"),
+    );
+
+    println!("Zotero 10/11 showcase saved to {}", out_dir.display());
+}

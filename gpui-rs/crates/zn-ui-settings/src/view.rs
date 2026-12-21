@@ -666,6 +666,13 @@ const BUILT_IN_CAPABILITIES: &[(&'static str, &'static str)] = &[
     ),
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockedPluginNotice {
+    reason: String,
+    url: Option<String>,
+    hard: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct SettingsSnapshot {
     db_path: String,
@@ -752,6 +759,11 @@ pub(crate) struct SettingsSnapshot {
     /// The zotero.org account this library is linked to, and its sync settings.
     pub(crate) zotero_sync: zn_ui_state::ZoteroSyncAccount,
     plugins: Vec<InstalledPluginInfo>,
+    #[allow(dead_code)]
+    plugin_blocklist_len: usize,
+    #[allow(dead_code)]
+    plugin_blocklist_hash: u64,
+    blocked_plugins: Vec<Option<BlockedPluginNotice>>,
     web_extractors: zn_ui_state::WebExtractorsStatus,
     service_status: ServiceStatus,
     integrations_status: zn_services::IntegrationsStatus,
@@ -764,6 +776,35 @@ pub(crate) struct SettingsSnapshot {
 
 impl SettingsSnapshot {
     fn from_state(s: &AppState) -> Self {
+        let (plugin_blocklist_len, plugin_blocklist_hash, blocked_plugins) = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let entries = &s.plugin_blocklist.entries;
+            entries.len().hash(&mut hasher);
+            for entry in entries {
+                entry.id.hash(&mut hasher);
+                entry.min_version.hash(&mut hasher);
+                entry.max_version.hash(&mut hasher);
+                entry.reason.hash(&mut hasher);
+                entry.url.hash(&mut hasher);
+                entry.severity.hash(&mut hasher);
+            }
+            let notices = s
+                .plugins
+                .plugins
+                .iter()
+                .map(|plugin| {
+                    s.plugin_blocklist
+                        .check_plugin(&plugin.id, &plugin.version)
+                        .map(|entry| BlockedPluginNotice {
+                            reason: entry.reason.clone(),
+                            url: entry.url.clone(),
+                            hard: format!("{:?}", entry.severity) == "Hard",
+                        })
+                })
+                .collect();
+            (entries.len(), hasher.finish(), notices)
+        };
         Self {
             db_path: s.db_path.clone(),
             attachments_base_dir: s.attachments_base_dir.clone(),
@@ -837,6 +878,9 @@ impl SettingsSnapshot {
             sync_status: s.sync_status.clone(),
             zotero_sync: s.zotero_sync_account(),
             plugins: s.plugins.plugins.clone(),
+            plugin_blocklist_len,
+            plugin_blocklist_hash,
+            blocked_plugins,
             web_extractors: s.web_extractors_status(),
             service_status: s.service_status.clone(),
             integrations_status: s.integrations_status.clone(),
@@ -9619,6 +9663,8 @@ impl SettingsView {
             let pid_for_confirm = plugin.id.clone();
             let pid_for_uninstall = plugin.id.clone();
             let confirming = self.confirm_uninstall_plugin.as_deref() == Some(plugin.id.as_str());
+            let blocked = snap.blocked_plugins.get(idx).and_then(|b| b.as_ref());
+            let hard_blocked = blocked.is_some_and(|e| e.hard);
 
             let mut title_row = div()
                 .flex()
@@ -9642,6 +9688,17 @@ impl SettingsView {
 
             if plugin.aot_cached {
                 title_row = title_row.child(status_badge("Verified", BadgeTone::Primary, theme));
+            }
+            if let Some(entry) = blocked {
+                let (label, tone) = if entry.hard {
+                    ("Blocked", BadgeTone::Error)
+                } else {
+                    ("Warning", BadgeTone::Warning)
+                };
+                title_row = title_row.child(
+                    status_badge(label, tone, theme)
+                        .id(SharedString::from(format!("settings-plugin-blocked-{}", plugin.id))),
+                );
             }
 
             let mut actions_row = div().flex().flex_row().items_center().gap(px(6.));
@@ -9699,14 +9756,23 @@ impl SettingsView {
                             },
                         )),
                     )
-                    .child(
-                        toggle_switch(("settings-plugin-toggle", idx), plugin.enabled, theme)
-                            .on_click(move |_ev, _window, cx| {
+                    .child({
+                        let mut toggle = toggle_switch(
+                            ("settings-plugin-toggle", idx),
+                            plugin.enabled && !hard_blocked,
+                            theme,
+                        );
+                        if hard_blocked {
+                            toggle = toggle.opacity(0.45).cursor_default();
+                        } else {
+                            toggle = toggle.on_click(move |_ev, _window, cx| {
                                 state.update(cx, |s, cx| {
                                     s.toggle_plugin_enabled(&pid, cx);
                                 });
-                            }),
-                    );
+                            });
+                        }
+                        toggle
+                    });
             }
 
             let mut card = div()
@@ -9737,6 +9803,84 @@ impl SettingsView {
                         .text_color(theme.muted_foreground)
                         .child(plugin.description.clone()),
                 );
+            }
+
+            if let Some(entry) = blocked {
+                let accent = if entry.hard {
+                    theme.error
+                } else {
+                    theme.warning
+                };
+                let mut reason_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(with_alpha(accent, 0.35))
+                    .bg(with_alpha(accent, 0.08))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(icon(
+                                if entry.hard {
+                                    "alert-circle"
+                                } else {
+                                    "alert-triangle"
+                                },
+                                13.,
+                                accent,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.foreground)
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(entry.reason.clone()),
+                            ),
+                    );
+                if let Some(url) = entry
+                    .url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                {
+                    let url_owned = url.to_owned();
+                    let state_for_url = self.state.clone();
+                    reason_row = reason_row.child(
+                        button(
+                            ("settings-plugin-block-details", idx),
+                            "Details",
+                            Some("external-link"),
+                            ButtonVariant::Ghost,
+                            22.,
+                            theme,
+                        )
+                        .on_click(move |_ev, _window, cx| {
+                            if let Err(err) = open_external_url(&url_owned, cx) {
+                                state_for_url.update(cx, |s, cx| {
+                                    s.toast(
+                                        "Could not open plugin advisory",
+                                        Some(err),
+                                        ToastKind::Error,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                    );
+                }
+                card = card.child(reason_row);
             }
 
             if !plugin.permissions.is_empty() {

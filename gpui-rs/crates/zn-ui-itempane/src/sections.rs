@@ -8,6 +8,10 @@ use gpui::{
 use serde_json::Value;
 use zn_db::db::attachments::update_attachment_fields;
 use zn_db::db::tags::TagCount;
+use zn_ui_state::locate::{
+    LocateItem, extract_pmcid, extract_pmid, normalize_pmcid, normalize_pmid, pmc_url, pmcid_of,
+    pmid_of, pubmed_url,
+};
 use zn_ui_state::{
     ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView, MenuAction,
     PluginSectionDef, PopupMenuItem, RelatedItem, SectionDestination, SectionMove, ToastKind,
@@ -874,14 +878,59 @@ fn date_hint_line(hint: String, theme: &ThemeTokens) -> Div {
         .child(hint)
 }
 
+/// Compact external-link quick-action chip (used for PubMed / PubMed Central links).
+fn render_external_chip(
+    id: SharedString,
+    debug_id: &'static str,
+    label: &'static str,
+    url: String,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Stateful<Div> {
+    let hover_bg = theme.accent;
+    let tip = url.clone();
+    div()
+        .id(id)
+        .debug_selector(move || debug_id.into())
+        .flex()
+        .flex_none()
+        .h(px(22.))
+        .items_center()
+        .gap(px(4.))
+        .rounded(px(5.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.background)
+        .px(px(7.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(crate::header::text_tooltip(tip))
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.open_field_link(&url, cx);
+        }))
+        .child(icon("external-link", 11., theme.primary_deep))
+        .child(
+            div()
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .whitespace_nowrap()
+                .child(label),
+        )
+}
+
 /// One schema field of the Info section: its name, its value (click to edit) and, for a DOI or a
-/// web address, a button that opens it. A date also shows the year, month and day found in it.
+/// web address, a button that opens it. PMID, PMCID, and Extra lines carrying them also expose
+/// compact "View on PubMed" / "View on PMC" chips. A date shows the year, month and day found in it.
+#[allow(clippy::too_many_arguments)]
 fn render_info_field_row(
     view: &ItemPaneView,
     detail: &ItemDetail,
     def: &InfoField,
     editing_field: Option<&str>,
     item_lang: Option<&str>,
+    extra_pubmed_url: Option<String>,
+    extra_pmc_url: Option<String>,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
@@ -917,7 +966,18 @@ fn render_info_field_row(
         let f_rtl = !is_empty && f_dir == Dir::Rtl;
         let strict_ltr = matches!(
             field_key,
-            "DOI" | "ISBN" | "ISSN" | "url" | "pages" | "citationKey" | "volume" | "issue" | "language" | "extra"
+            "DOI"
+                | "ISBN"
+                | "ISSN"
+                | "PMID"
+                | "PMCID"
+                | "url"
+                | "pages"
+                | "citationKey"
+                | "volume"
+                | "issue"
+                | "language"
+                | "extra"
         );
         let display = if is_empty {
             "—".to_owned()
@@ -962,6 +1022,68 @@ fn render_info_field_row(
             );
 
         let link = field_link(field_key, &raw_val);
+        let pmid_chip_url = match field_key {
+            "PMID" | "pmid" => normalize_pmid(&raw_val).and_then(|pmid| {
+                pubmed_url(&LocateItem {
+                    pmid,
+                    ..Default::default()
+                })
+            }),
+            "extra" => extra_pubmed_url,
+            _ => None,
+        };
+        let pmc_chip_url = match field_key {
+            "PMCID" | "pmcid" => normalize_pmcid(&raw_val).and_then(|pmcid| {
+                pmc_url(&LocateItem {
+                    pmcid,
+                    ..Default::default()
+                })
+            }),
+            "extra" => extra_pmc_url,
+            _ => None,
+        };
+        let quick_chips = if pmid_chip_url.is_some() || pmc_chip_url.is_some() {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .px(px(6.))
+                .pt(px(2.));
+            if let Some(url) = pmid_chip_url {
+                let chip_id = if field_key == "extra" {
+                    "ip-extra-view-pubmed"
+                } else {
+                    "ip-field-view-pubmed"
+                };
+                row = row.child(render_external_chip(
+                    SharedString::from(chip_id),
+                    "itempane-view-pubmed",
+                    "View on PubMed",
+                    url,
+                    theme,
+                    cx,
+                ));
+            }
+            if let Some(url) = pmc_chip_url {
+                let chip_id = if field_key == "extra" {
+                    "ip-extra-view-pmc"
+                } else {
+                    "ip-field-view-pmc"
+                };
+                row = row.child(render_external_chip(
+                    SharedString::from(chip_id),
+                    "itempane-view-pmc",
+                    "View on PMC",
+                    url,
+                    theme,
+                    cx,
+                ));
+            }
+            Some(row)
+        } else {
+            None
+        };
         let hint = (def.editor == FieldEditor::Date)
             .then(|| date_parts_hint(&raw_val))
             .flatten();
@@ -994,6 +1116,7 @@ fn render_info_field_row(
                         )
                     }),
             )
+            .when_some(quick_chips, |d, chips| d.child(chips))
             .when_some(hint, |d, h| d.child(date_hint_line(h, theme)))
             .into_any_element()
     };
@@ -1126,6 +1249,50 @@ pub fn render_info_section(
         .clone()
         .filter(|p| p.item_key == item_key);
     let info_defs = info_fields(&item_type_id);
+    let has_pmid_row = info_defs
+        .iter()
+        .any(|f| f.field == "PMID" || f.field == "pmid");
+    let has_pmcid_row = info_defs
+        .iter()
+        .any(|f| f.field == "PMCID" || f.field == "pmcid");
+    let extra_locate = LocateItem {
+        extra: data_str(detail, "extra").to_owned(),
+        ..Default::default()
+    };
+    let extra_pubmed_url = if has_pmid_row {
+        let dedicated = normalize_pmid(data_str(detail, "PMID"))
+            .or_else(|| normalize_pmid(data_str(detail, "pmid")));
+        let from_extra = pmid_of(&extra_locate);
+        if !from_extra.is_empty() && Some(&from_extra) != dedicated.as_ref() {
+            pubmed_url(&extra_locate)
+        } else {
+            None
+        }
+    } else {
+        extract_pmid(detail).and_then(|pmid| {
+            pubmed_url(&LocateItem {
+                pmid,
+                ..Default::default()
+            })
+        })
+    };
+    let extra_pmc_url = if has_pmcid_row {
+        let dedicated = normalize_pmcid(data_str(detail, "PMCID"))
+            .or_else(|| normalize_pmcid(data_str(detail, "pmcid")));
+        let from_extra = pmcid_of(&extra_locate);
+        if !from_extra.is_empty() && Some(&from_extra) != dedicated.as_ref() {
+            pmc_url(&extra_locate)
+        } else {
+            None
+        }
+    } else {
+        extract_pmcid(detail).and_then(|pmcid| {
+            pmc_url(&LocateItem {
+                pmcid,
+                ..Default::default()
+            })
+        })
+    };
 
     let plugin_header_badge = if !plugin_sections.is_empty() {
         let n = plugin_sections.len();
@@ -1407,6 +1574,8 @@ pub fn render_info_section(
                     def,
                     editing_field.as_deref(),
                     item_lang,
+                    None,
+                    None,
                     theme,
                     cx,
                 ));
@@ -1676,12 +1845,23 @@ pub fn render_info_section(
 
             // Every other field of the item type, in Zotero's order (click to edit)
             for def in info_defs.iter().filter(|f| !f.is_title()) {
+                let is_extra = def.field == "extra";
                 col = col.child(render_info_field_row(
                     view,
                     detail,
                     def,
                     editing_field.as_deref(),
                     item_lang,
+                    if is_extra {
+                        extra_pubmed_url.clone()
+                    } else {
+                        None
+                    },
+                    if is_extra {
+                        extra_pmc_url.clone()
+                    } else {
+                        None
+                    },
                     theme,
                     cx,
                 ));

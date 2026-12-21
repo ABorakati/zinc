@@ -14,16 +14,17 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{
-    App, Focusable, Menu, MenuItem, OsAction, SystemMenuType, TitlebarOptions, Window,
-    WindowDecorations, WindowOptions, actions, prelude::*, px, size,
+    App, Focusable, Menu, MenuItem, OsAction, SystemMenuType, Window, WindowDecorations,
+    WindowOptions, actions, prelude::*, px, size,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_gpui_app::{
     OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
-    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, ZincApp, sync_native_window_theme, win_native,
-    window_frame,
+    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, WINDOW_MIN_SIZE, ZincApp,
+    build_app_owns_titlebar_drag, build_titlebar_options, build_window_decorations,
+    open_main_window_count, sync_native_window_theme, win_native, window_frame,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{
@@ -301,10 +302,6 @@ impl zn_mcp::mcp::plugin_tools::PluginToolProvider for StdioPluginToolProvider {
         }
     }
 }
-
-/// Smallest size the main window can be resized to.
-#[cfg(not(target_arch = "wasm32"))]
-const WINDOW_MIN_SIZE: (f32, f32) = (800.0, 540.0);
 
 #[cfg(not(target_arch = "wasm32"))]
 struct LaunchArgs {
@@ -1096,6 +1093,13 @@ fn open_main_window(
                 let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
                 save_frame_on_close(window, cx);
 
+                let is_last_main_window = open_main_window_count(cx) <= 1;
+                if !is_last_main_window
+                    && !quit_flag_close.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return true;
+                }
+
                 let close_auxiliary_windows = |cx: &mut App| {
                     let _ = app_view.update(cx, |v, cx| {
                         v.close_edge_cite_windows(cx);
@@ -1247,62 +1251,6 @@ fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<Strin
         &setting_dir,
         older_config_dir.as_deref(),
     )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_titlebar_options_for(
-    target_os: &str,
-    custom_titlebar: bool,
-    show_menubar: bool,
-) -> TitlebarOptions {
-    let transparent = custom_titlebar && matches!(target_os, "windows" | "macos");
-    let traffic_light_position = (custom_titlebar && target_os == "macos").then(|| {
-        // Compute `(40 - 12)/2 = 14` or `(28 - 12)/2 = 8` directly from `MACOS_TRAFFIC_LIGHT_X_PX`
-        // and `macos_traffic_light_y(show_menubar)`.
-        gpui::point(
-            px(zn_ui_theme::MACOS_TRAFFIC_LIGHT_X_PX),
-            px(zn_ui_theme::macos_traffic_light_y(show_menubar)),
-        )
-    });
-    TitlebarOptions {
-        title: Some("Zinc".into()),
-        appears_transparent: transparent,
-        traffic_light_position,
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_titlebar_options(custom_titlebar: bool, show_menubar: bool) -> TitlebarOptions {
-    build_titlebar_options_for(std::env::consts::OS, custom_titlebar, show_menubar)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_app_owns_titlebar_drag_for(target_os: &str, custom_titlebar: bool) -> bool {
-    // On macOS with a custom full-size title bar, claim `_opaqueRectForWindowMoveWhenInTitlebar`
-    // (just like Zed) so AppKit does not hijack tab drags or delay clicks in the top 38 px;
-    // empty drag zones invoke `[NSWindow performWindowDragWithEvent:]` via `start_window_move`.
-    custom_titlebar && target_os == "macos"
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_app_owns_titlebar_drag(custom_titlebar: bool) -> bool {
-    build_app_owns_titlebar_drag_for(std::env::consts::OS, custom_titlebar)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_window_decorations_for(target_os: &str, custom_titlebar: bool) -> WindowDecorations {
-    if custom_titlebar && target_os == "linux" {
-        WindowDecorations::Client
-    } else {
-        // On Windows & macOS, `TitlebarOptions::appears_transparent` hides the OS title bar
-        // while keeping native DWM / AppKit borders, shadows, rounded corners, and Snap/Tiling.
-        WindowDecorations::Server
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_window_decorations(custom_titlebar: bool) -> WindowDecorations {
-    build_window_decorations_for(std::env::consts::OS, custom_titlebar)
 }
 
 #[cfg(all(feature = "velopack", windows))]
@@ -2657,6 +2605,10 @@ mod tests {
 
     #[test]
     fn titlebar_options_set_cross_platform_defaults() {
+        use zn_gpui_app::{
+            build_app_owns_titlebar_drag_for, build_titlebar_options_for,
+            build_window_decorations_for,
+        };
         let win_custom = build_titlebar_options_for("windows", true, false);
         assert_eq!(win_custom.title.as_ref().map(|s| s.as_ref()), Some("Zinc"));
         assert!(win_custom.appears_transparent);

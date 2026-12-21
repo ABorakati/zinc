@@ -1,10 +1,12 @@
+use std::collections::HashSet;
+
 use gpui::{
     div, point, px, AnyView, App, AppContext, Context, Entity, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
     Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
-    ActiveTab, AppState, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
+    ActiveTab, AppState, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
     SplitTabOrientation, TabSplitState, ViewMode,
 };
 use zn_ui_theme::{
@@ -89,6 +91,9 @@ impl TopBarView {
             show_menubar,
             active_tab,
             all_tabs,
+            pinned_tabs,
+            extra_library_tabs,
+            active_library_tab_id,
             tab_split,
             library_visible,
             reader_tabs,
@@ -103,6 +108,9 @@ impl TopBarView {
                 st.show_menubar,
                 st.active_tab.clone(),
                 st.all_tabs_in_order(),
+                st.pinned_tabs.clone(),
+                st.extra_library_tabs.clone(),
+                st.active_library_tab_id.clone(),
                 st.tab_split.clone(),
                 st.is_tab_visible(&ActiveTab::Library),
                 st.reader_tabs.clone(),
@@ -211,6 +219,9 @@ impl TopBarView {
                 .child(self.render_tab_strip(
                     &active_tab,
                     &all_tabs,
+                    &pinned_tabs,
+                    &extra_library_tabs,
+                    active_library_tab_id.as_deref(),
                     tab_split.as_ref(),
                     &reader_tabs,
                     &note_tabs,
@@ -349,6 +360,25 @@ impl TopBarView {
                 let sync_sc = shortcut_hint(&st, "app.sync_now");
                 let mut items = vec![
                     menu_action(
+                        "New Window",
+                        Some("layout"),
+                        Some("Ctrl+Alt+N"),
+                        false,
+                        false,
+                        false,
+                        MenuAction::NewWindow,
+                    ),
+                    menu_action(
+                        "New Library Tab",
+                        Some("library"),
+                        None,
+                        false,
+                        false,
+                        false,
+                        MenuAction::NewLibraryTab(None),
+                    ),
+                    PopupMenuItem::Separator,
+                    menu_action(
                         "New Journal Article…",
                         Some("file-text"),
                         None,
@@ -458,10 +488,37 @@ impl TopBarView {
             }
             "edit" => {
                 let selected = st.primary_selected.clone();
+                let (undo_text, undo_disabled) = match st.undo_label() {
+                    Some(lbl) => (format!("Undo {lbl}"), false),
+                    None => ("Undo".to_owned(), true),
+                };
+                let (redo_text, redo_disabled) = match st.redo_label() {
+                    Some(lbl) => (format!("Redo {lbl}"), false),
+                    None => ("Redo".to_owned(), true),
+                };
                 let copy_cite_sc = shortcut_hint(&st, "library.copy_citation");
                 let copy_bib_sc = shortcut_hint(&st, "library.copy_bibliography");
                 let settings_sc = shortcut_hint(&st, "app.settings");
                 vec![
+                    menu_action(
+                        &undo_text,
+                        Some("rotate-ccw"),
+                        Some("Ctrl+Z"),
+                        false,
+                        false,
+                        undo_disabled,
+                        MenuAction::Undo,
+                    ),
+                    menu_action(
+                        &redo_text,
+                        Some("rotate-cw"),
+                        Some("Ctrl+Y"),
+                        false,
+                        false,
+                        redo_disabled,
+                        MenuAction::Redo,
+                    ),
+                    PopupMenuItem::Separator,
                     menu_action(
                         "Copy Citation",
                         Some("quote"),
@@ -835,6 +892,9 @@ impl TopBarView {
         &self,
         active_tab: &ActiveTab,
         all_tabs: &[ActiveTab],
+        pinned_tabs: &HashSet<ActiveTab>,
+        extra_library_tabs: &[LibraryTabInfo],
+        active_library_tab_id: Option<&str>,
         tab_split: Option<&TabSplitState>,
         reader_tabs: &[ReaderTabInfo],
         note_tabs: &[NoteTabInfo],
@@ -848,7 +908,7 @@ impl TopBarView {
         let hover_fg = theme.foreground;
         let drop_bg = with_alpha(theme.primary, 0.10);
         let drop_border = theme.primary;
-        let extra_tabs = all_tabs.len().saturating_sub(1);
+        let extra_tabs = all_tabs.len().saturating_sub(1) + extra_library_tabs.len();
         let narrow = eff_w < 500.0;
         let compact_library_tab = narrow && extra_tabs > 0;
         let tab_max_w = if eff_w < 440.0 {
@@ -942,13 +1002,23 @@ impl TopBarView {
                 ),
             };
 
-            let is_active = active_tab == tab;
+            let is_pinned = pinned_tabs.contains(tab);
+            let is_active = if is_library {
+                active_tab == tab && active_library_tab_id.is_none()
+            } else {
+                active_tab == tab
+            };
             let is_split_companion = !is_active
                 && tab_split.is_some_and(|s| s.primary == *tab || s.secondary == *tab);
             let fg = if is_active || is_split_companion {
                 theme.foreground
             } else {
                 theme.muted_foreground
+            };
+            let pin_color = if is_active || is_split_companion {
+                theme.primary
+            } else {
+                with_alpha(theme.muted_foreground, 0.75)
             };
             let chip_group = chip_id.clone();
             let tab_for_select = tab.clone();
@@ -974,6 +1044,9 @@ impl TopBarView {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let target = tab_for_select.clone();
                     this.state.update(cx, |st, cx| {
+                        if target == ActiveTab::Library {
+                            st.activate_library_tab(None, cx);
+                        }
                         st.select_tab(target, cx);
                     });
                 }));
@@ -985,16 +1058,20 @@ impl TopBarView {
                     .min_w_0()
                     .flex_1()
                     .pl(px(if narrow { 8. } else { 12. }))
-                    .pr(px(4.))
-                    .on_mouse_down(
+                    .pr(px(if is_pinned { 6. } else { 4. }));
+                if !is_pinned {
+                    inner = inner.on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |this, _, _, cx| {
                             let target = tab_for_mid.clone();
                             this.state.update(cx, |st, cx| {
-                                close_tab(st, &target, cx);
+                                if !st.pinned_tabs.contains(&target) {
+                                    close_tab(st, &target, cx);
+                                }
                             });
                         }),
                     );
+                }
             }
 
             let show_label = !(is_library && compact_library_tab);
@@ -1021,6 +1098,9 @@ impl TopBarView {
                 }
                 inner = inner.child(label.child(title));
             }
+            if is_pinned && is_library {
+                inner = inner.child(icon("pin", 11., pin_color));
+            }
             if is_settings {
                 inner = inner.debug_selector(|| "topbar-settings-tab".into());
             }
@@ -1043,7 +1123,7 @@ impl TopBarView {
                         .max_w(px(tab_max_w))
                         .flex_shrink(1.0)
                         .overflow_hidden()
-                        .pr(px(3.))
+                        .pr(px(if is_pinned { 6. } else { 3. }))
                 })
                 .when(is_active, |d| {
                     d.bg(theme.background)
@@ -1064,7 +1144,22 @@ impl TopBarView {
                         let tab = tab_for_menu.clone();
                         let pos = ev.position;
                         this.state.update(cx, |st, cx| {
+                            let tab_is_pinned = st.pinned_tabs.contains(&tab);
                             let mut items = vec![
+                                menu_action(
+                                    if tab_is_pinned {
+                                        "Unpin Tab"
+                                    } else {
+                                        "Pin Tab"
+                                    },
+                                    Some(if tab_is_pinned { "pin-off" } else { "pin" }),
+                                    None,
+                                    false,
+                                    false,
+                                    false,
+                                    MenuAction::TogglePinTab(tab.clone()),
+                                ),
+                                PopupMenuItem::Separator,
                                 menu_action(
                                     "Split Side by Side",
                                     Some("columns-2"),
@@ -1105,7 +1200,19 @@ impl TopBarView {
                                     MenuAction::CloseTabSplit,
                                 ));
                             }
-                            if tab != ActiveTab::Library {
+                            if !st.closed_tab_history.is_empty() {
+                                items.push(PopupMenuItem::Separator);
+                                items.push(menu_action(
+                                    "Reopen Closed Tab",
+                                    Some("history"),
+                                    Some("Ctrl+Shift+T"),
+                                    false,
+                                    false,
+                                    false,
+                                    MenuAction::ReopenClosedTab,
+                                ));
+                            }
+                            if tab != ActiveTab::Library && !tab_is_pinned {
                                 items.push(PopupMenuItem::Separator);
                                 items.push(menu_action(
                                     "Close Tab",
@@ -1160,7 +1267,17 @@ impl TopBarView {
                 ))
                 .child(inner);
 
-            if let Some(close_id) = close_id {
+            if is_pinned && !is_library {
+                chip = chip.child(
+                    div()
+                        .flex()
+                        .size(px(18.))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("pin", 11., pin_color)),
+                );
+            } else if let Some(close_id) = close_id {
                 let mut close_btn = div()
                     .id(close_id)
                     .flex()
@@ -1184,6 +1301,128 @@ impl TopBarView {
                 }
                 chip = chip.child(close_btn);
             }
+
+            strip = strip.child(chip);
+        }
+
+        // Extra Library tabs alongside the primary tab strip
+        for lt in extra_library_tabs {
+            let lt_id = lt.id.clone();
+            let lt_title = if lt.title.trim().is_empty() {
+                SharedString::from("Library")
+            } else {
+                SharedString::from(lt.title.trim().to_owned())
+            };
+            let is_lt_active =
+                *active_tab == ActiveTab::Library && active_library_tab_id == Some(lt_id.as_str());
+            let fg = if is_lt_active {
+                theme.foreground
+            } else {
+                theme.muted_foreground
+            };
+            let chip_id = SharedString::from(format!("topbar-libtab-{lt_id}"));
+            let inner_id = SharedString::from(format!("topbar-libtab-inner-{lt_id}"));
+            let close_id = SharedString::from(format!("topbar-libtab-close-{lt_id}"));
+            let dbg_id = format!("topbar-libtab-{lt_id}");
+            let chip_group = chip_id.clone();
+            let id_for_select = lt_id.clone();
+            let id_for_mid = lt_id.clone();
+            let id_for_close = lt_id.clone();
+
+            let inner = div()
+                .id(inner_id)
+                .flex()
+                .h_full()
+                .min_w_0()
+                .flex_1()
+                .items_center()
+                .gap(px(if narrow { 5. } else { 6. }))
+                .pl(px(if narrow { 8. } else { 10. }))
+                .pr(px(4.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id_for_select.clone();
+                    this.state.update(cx, |st, cx| {
+                        st.activate_library_tab(Some(&id), cx);
+                    });
+                }))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        let id = id_for_mid.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.close_library_tab(&id, cx);
+                        });
+                    }),
+                )
+                .child(icon("library", 14., fg).when(!is_lt_active, |el| {
+                    el.group_hover(chip_group.clone(), move |s| s.text_color(hover_fg))
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(13. * theme.scale))
+                        .font_weight(if is_lt_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(fg)
+                        .when(!is_lt_active, |d| {
+                            d.group_hover(chip_group.clone(), move |s| s.text_color(hover_fg))
+                        })
+                        .child(lt_title),
+                );
+
+            let close_btn = div()
+                .id(close_id)
+                .flex()
+                .size(px(22.))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(close_hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let id = id_for_close.clone();
+                    this.state.update(cx, |st, cx| {
+                        st.close_library_tab(&id, cx);
+                    });
+                }))
+                .child(icon("x", 12., theme.muted_foreground));
+
+            let chip = div()
+                .id(chip_id)
+                .debug_selector(move || dbg_id.clone())
+                .group(chip_group)
+                .flex()
+                .h(px(30.))
+                .min_w(px(56.))
+                .max_w(px(tab_max_w))
+                .flex_shrink(1.0)
+                .overflow_hidden()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .pr(px(3.))
+                .cursor_pointer()
+                .when(is_lt_active, |d| {
+                    d.bg(theme.background)
+                        .border_color(theme.border)
+                        .shadow(theme.sm_shadow())
+                })
+                .when(!is_lt_active, |d| {
+                    d.border_color(Hsla::transparent_black())
+                        .hover(move |s| s.bg(tab_hover_bg))
+                })
+                .child(inner)
+                .child(close_btn);
 
             strip = strip.child(chip);
         }
@@ -1237,6 +1476,33 @@ impl TopBarView {
                 ));
         }
         strip = strip.child(new_tab_btn);
+
+        // Searchable Tabs Switcher button
+        let tabs_switcher_btn = div()
+            .id("topbar-tabs-switcher")
+            .debug_selector(|| "topbar-tabs-switcher".into())
+            .group("topbar-tabs-switcher")
+            .flex()
+            .size(px(28.))
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(Hsla::transparent_black())
+            .cursor_pointer()
+            .hover(move |s| s.bg(tab_hover_bg))
+            .tooltip(topbar_tooltip("Search open tabs (Ctrl+;)"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |st, cx| {
+                    st.open_tabs_switcher(cx);
+                });
+            }))
+            .child(
+                icon("chevron-down", 14., theme.muted_foreground)
+                    .group_hover("topbar-tabs-switcher", move |s| s.text_color(hover_fg)),
+            );
+        strip = strip.child(tabs_switcher_btn);
 
         // The space after the tabs moves the window, as a browser's tab strip does. It keeps a
         // little room for that even when the tabs are squeezed.

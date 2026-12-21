@@ -49,7 +49,7 @@ pub struct TabSplitState {
     pub ratio: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReaderTabInfo {
     pub id: String,
     pub item_key: String,
@@ -63,6 +63,43 @@ pub struct NoteTabInfo {
     pub id: String,
     pub parent_key: Option<String>,
     pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryTabInfo {
+    pub id: String,
+    pub title: String,
+    pub library_id: i64,
+    pub view: LibraryView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosedTabEntry {
+    pub tab: ActiveTab,
+    pub title: String,
+    pub reader_info: Option<ReaderTabInfo>,
+    pub note_info: Option<NoteTabInfo>,
+    pub library_info: Option<LibraryTabInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkFieldEditMode {
+    Set,
+    Append,
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedFieldValue {
+    Empty,
+    Uniform(String),
+    Mixed(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedFieldSummary {
+    pub field: String,
+    pub state: SharedFieldValue,
 }
 
 /// Summary row for a PDF / readable document shown on the New Tab page.
@@ -879,6 +916,14 @@ pub enum MenuAction {
     RelateSelectedItems,
     /// Remove relations between every pair of currently selected items.
     UnrelateSelectedItems,
+    // Global undo/redo & tab/window management actions
+    Undo,
+    Redo,
+    NewWindow,
+    NewLibraryTab(Option<(i64, LibraryView)>),
+    TogglePinTab(ActiveTab),
+    ReopenClosedTab,
+    OpenTabsSwitcher,
 }
 
 /// Pending confirmation before launching a non-executable external attachment

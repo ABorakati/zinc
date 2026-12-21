@@ -11,13 +11,14 @@ use gpui::{
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
     CardTileMode, ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
-    PendingUpdateNotificationAction, PopupMenuItem, SyncState, TOAST_VISIBLE_LIMIT, ToastKind,
-    ToastMessage, UpdateNotificationPhase, ViewMode, notifications_now_ms, palette_hex,
+    PendingExternalAttachment, PendingUpdateNotificationAction, PopupMenuItem, SyncState,
+    TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, UpdateNotificationPhase, ViewMode,
+    notifications_now_ms, palette_hex,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
-    collection_folder_color, divider, glow_layer_rounded, hot_call, icon, item_type_icon,
-    parse_hex_color, toggle_switch, with_alpha,
+    collection_folder_color, divider, glow_layer_rounded, hot_call, icon,
+    is_web_snapshot_content_type, item_type_icon, parse_hex_color, toggle_switch, with_alpha,
 };
 
 use crate::RemoveTagColorTarget;
@@ -129,6 +130,9 @@ pub struct OverlayHostView {
     identifier_input: Entity<ZnTextInput>,
     secondary_input: Entity<ZnTextInput>,
     tertiary_input: Entity<ZnTextInput>,
+    tabs_switcher_input: Entity<ZnTextInput>,
+    last_tabs_switcher_open: bool,
+    needs_tabs_switcher_focus: bool,
     pub(crate) last_dialog_tag: Option<String>,
     pub(crate) needs_input_focus: bool,
     new_item_type: String,
@@ -200,10 +204,15 @@ impl OverlayHostView {
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let tertiary_input =
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
+        let tabs_switcher_input = cx.new(|cx| {
+            ZnTextInput::new("Switch to open tab or reopen closed tab…", cx)
+                .with_bordered()
+                .with_font_size(13.)
+        });
 
         cx.observe(&state, |this, state_entity, cx| {
             zn_ui_theme::hot_call(|| {
-                let (dialog, dup_first_master, zotero_user, webdav_url) = {
+                let (dialog, dup_first_master, zotero_user, webdav_url, tabs_switcher_open) = {
                     let st = state_entity.read(cx);
                     (
                         st.open_dialog.clone(),
@@ -215,8 +224,18 @@ impl OverlayHostView {
                             .clone()
                             .unwrap_or_default(),
                         st.service_status.webdav_url.clone().unwrap_or_default(),
+                        st.tabs_switcher_open,
                     )
                 };
+                if tabs_switcher_open && !this.last_tabs_switcher_open {
+                    this.tabs_switcher_input.update(cx, |inp, cx| {
+                        inp.set_text("", cx);
+                    });
+                    this.needs_tabs_switcher_focus = true;
+                } else if !tabs_switcher_open && this.last_tabs_switcher_open {
+                    this.needs_tabs_switcher_focus = false;
+                }
+                this.last_tabs_switcher_open = tabs_switcher_open;
                 let tag = dialog.as_ref().map(dialog_identity_tag);
                 if this.last_dialog_tag != tag {
                     this.last_dialog_tag = tag;
@@ -495,6 +514,20 @@ impl OverlayHostView {
         )
         .detach();
 
+        cx.subscribe(
+            &tabs_switcher_input,
+            |this, _input, event: &TextInputEvent, cx| {
+                zn_ui_theme::hot_call(|| match event {
+                    TextInputEvent::Submit(_) => this.activate_first_tabs_switcher_match(cx),
+                    TextInputEvent::Cancel => {
+                        this.state.update(cx, |st, cx| st.close_tabs_switcher(cx));
+                    }
+                    TextInputEvent::Changed(_) => cx.notify(),
+                })
+            },
+        )
+        .detach();
+
         let integration_dialog_view =
             cx.new(|cx| integration_dialog::IntegrationDialogView::new(state.clone(), false, cx));
         let initial_dialog = state.read(cx).open_dialog.clone();
@@ -526,6 +559,9 @@ impl OverlayHostView {
             identifier_input,
             secondary_input,
             tertiary_input,
+            tabs_switcher_input,
+            last_tabs_switcher_open: false,
+            needs_tabs_switcher_focus: false,
             last_dialog_tag,
             needs_input_focus,
             identifier_resolving: false,
@@ -1064,11 +1100,19 @@ impl OverlayHostView {
             window.focus(&fh, cx);
         }
 
+        if self.needs_tabs_switcher_focus {
+            self.needs_tabs_switcher_focus = false;
+            let fh = self.tabs_switcher_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+
         let theme = cx.global::<ThemeTokens>().clone();
 
         let (
             open_menu,
             raw_open_dialog,
+            tabs_switcher_open,
+            pending_group_attachment_confirm,
             toasts,
             notifications,
             tray_open,
@@ -1079,6 +1123,8 @@ impl OverlayHostView {
             (
                 st.open_menu.clone(),
                 st.open_dialog.clone(),
+                st.tabs_switcher_open,
+                st.pending_group_attachment_confirm.clone(),
                 st.visible_toasts().to_vec(),
                 st.notifications.clone(),
                 st.notification_tray_open,
@@ -1101,6 +1147,8 @@ impl OverlayHostView {
         }
         if open_menu.is_none()
             && open_dialog.is_none()
+            && !tabs_switcher_open
+            && pending_group_attachment_confirm.is_none()
             && toasts.is_empty()
             && connector_notice.is_none()
             && !tray_open
@@ -1125,6 +1173,12 @@ impl OverlayHostView {
             } else {
                 root = root.child(self.render_dialog(&dialog, &theme, cx));
             }
+        }
+        if tabs_switcher_open {
+            root = root.child(self.render_tabs_switcher(&theme, cx));
+        }
+        if let Some(pending) = pending_group_attachment_confirm {
+            root = root.child(self.render_group_attachment_confirm(&pending, &theme, cx));
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(prompt) = self.plugin_install.clone() {
@@ -2648,6 +2702,446 @@ impl OverlayHostView {
             .child(dialog_title(&format!("Colour for \"{tag}\""), theme))
             .child(grid)
             .child(footer)
+    }
+
+    fn activate_first_tabs_switcher_match(&mut self, cx: &mut Context<Self>) {
+        let query = fold_for_search(self.tabs_switcher_input.read(cx).text().trim());
+        let (open_entries, closed_entries) = {
+            let st = self.state.read(cx);
+            collect_tabs_switcher_entries(st, &query)
+        };
+        if let Some(first) = open_entries.into_iter().next() {
+            self.state.update(cx, |st, cx| {
+                activate_switcher_open_entry(st, first.target, cx);
+                st.close_tabs_switcher(cx);
+            });
+        } else if let Some(first_closed) = closed_entries.into_iter().next() {
+            self.state.update(cx, |st, cx| {
+                reopen_closed_tab_at(st, first_closed.history_index, cx);
+                st.close_tabs_switcher(cx);
+            });
+        }
+    }
+
+    fn render_tabs_switcher(
+        &self,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let query = fold_for_search(self.tabs_switcher_input.read(cx).text().trim());
+        let (open_entries, closed_entries) = {
+            let st = self.state.read(cx);
+            collect_tabs_switcher_entries(st, &query)
+        };
+
+        let hover_bg = theme.accent;
+        let muted_fg = theme.muted_foreground;
+        let popover_fg = theme.popover_foreground;
+
+        let mut list = div()
+            .id("tabs-switcher-list")
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .max_h(px(340.))
+            .overflow_y_scroll()
+            .p(px(6.));
+
+        let total = open_entries.len() + closed_entries.len();
+        if total == 0 {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .py(px(28.))
+                    .text_size(px(13. * theme.scale))
+                    .text_color(muted_fg)
+                    .child("No matching tabs"),
+            );
+        } else {
+            if !open_entries.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted_fg)
+                        .child("Open Tabs"),
+                );
+                for (idx, entry) in open_entries.into_iter().enumerate() {
+                    let target = entry.target.clone();
+                    let row_bg = if entry.is_active {
+                        with_alpha(theme.primary, 0.08)
+                    } else {
+                        gpui::Hsla::transparent_black()
+                    };
+                    let mut row = div()
+                        .id(("tabs-switcher-open", idx))
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .px(px(8.))
+                        .py(px(7.))
+                        .bg(row_bg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let target = target.clone();
+                            this.state.update(cx, |st, cx| {
+                                activate_switcher_open_entry(st, target, cx);
+                                st.close_tabs_switcher(cx);
+                            });
+                        }))
+                        .child(icon(
+                            entry.icon,
+                            14.,
+                            if entry.is_active {
+                                theme.primary
+                            } else {
+                                muted_fg
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(13. * theme.scale))
+                                .font_weight(if entry.is_active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(popover_fg)
+                                .child(entry.title),
+                        );
+
+                    if entry.is_pinned {
+                        row = row.child(tabs_switcher_badge(
+                            "Pinned",
+                            theme.primary_soft,
+                            theme.primary_deep,
+                            theme,
+                        ));
+                    }
+                    if entry.is_split {
+                        row = row.child(tabs_switcher_badge(
+                            "Split",
+                            theme.secondary,
+                            theme.secondary_foreground,
+                            theme,
+                        ));
+                    }
+                    row = row.child(tabs_switcher_badge(
+                        entry.kind,
+                        theme.muted,
+                        muted_fg,
+                        theme,
+                    ));
+                    list = list.child(row);
+                }
+            }
+
+            if !closed_entries.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(8.))
+                        .pt(px(8.))
+                        .pb(px(2.))
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(muted_fg)
+                        .child("Recently Closed"),
+                );
+                for (idx, entry) in closed_entries.into_iter().enumerate() {
+                    let hist_idx = entry.history_index;
+                    let row = div()
+                        .id(("tabs-switcher-closed", idx))
+                        .flex()
+                        .flex_none()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .px(px(8.))
+                        .py(px(7.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.update(cx, |st, cx| {
+                                reopen_closed_tab_at(st, hist_idx, cx);
+                                st.close_tabs_switcher(cx);
+                            });
+                        }))
+                        .child(icon(entry.icon, 14., muted_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(13. * theme.scale))
+                                .text_color(muted_fg)
+                                .child(entry.title),
+                        )
+                        .child(tabs_switcher_badge(
+                            "Reopen",
+                            theme.muted,
+                            muted_fg,
+                            theme,
+                        ))
+                        .child(tabs_switcher_badge(
+                            entry.kind,
+                            theme.muted,
+                            muted_fg,
+                            theme,
+                        ));
+                    list = list.child(row);
+                }
+            }
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(68.))
+            .px(px(16.))
+            .pb(px(16.))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.state.update(cx, |st, cx| st.close_tabs_switcher(cx));
+                }
+            }))
+            .child(
+                div()
+                    .id("tabs-switcher-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000044))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.update(cx, |st, cx| st.close_tabs_switcher(cx));
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tabs-switcher-modal")
+                    .debug_selector(|| "tabs-switcher-modal".into())
+                    .occlude()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(520.))
+                    .overflow_hidden()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .shadow(theme.raised_shadow())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(icon("search", 15., muted_fg))
+                            .child(div().flex_1().min_w_0().child(self.tabs_switcher_input.clone()))
+                            .child(
+                                div()
+                                    .id("tabs-switcher-close")
+                                    .flex()
+                                    .size(px(26.))
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |st, cx| st.close_tabs_switcher(cx));
+                                    }))
+                                    .child(icon("x", 14., muted_fg)),
+                            ),
+                    )
+                    .child(list),
+            )
+    }
+
+    fn render_group_attachment_confirm(
+        &self,
+        pending: &PendingExternalAttachment,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let message = format!(
+            "\"{}\" is stored in the shared group library \"{}\". Opening it will run your system's default application for that file type.",
+            pending.filename, pending.library_name
+        );
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(12.))
+            .py(px(12.))
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.state
+                        .update(cx, |st, cx| st.cancel_pending_external_attachment(cx));
+                }
+            }))
+            .child(
+                div()
+                    .id("group-attachment-confirm-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000044))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state
+                                .update(cx, |st, cx| st.cancel_pending_external_attachment(cx));
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("group-attachment-confirm-modal")
+                    .debug_selector(|| "group-attachment-confirm-modal".into())
+                    .occlude()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .w_full()
+                    .max_w(px(440.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.popover)
+                    .p(px(20.))
+                    .shadow(theme.raised_shadow())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .size(px(30.))
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(8.))
+                                    .bg(theme.warning)
+                                    .border_1()
+                                    .border_color(with_alpha(theme.warning_foreground, 0.25))
+                                    .child(icon("alert-triangle", 16., theme.warning_foreground)),
+                            )
+                            .child(dialog_title(
+                                "Open file from shared group library?",
+                                theme,
+                            )),
+                    )
+                    .child(dialog_description(&message, theme))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.muted)
+                            .px(px(10.))
+                            .py(px(8.))
+                            .child(icon("file-text", 14., theme.muted_foreground))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.popover_foreground)
+                                    .child(pending.filename.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.5 * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(pending.library_name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "group-att-confirm-cancel",
+                                    "Cancel",
+                                    None,
+                                    ButtonVariant::Outline,
+                                    30.,
+                                    theme,
+                                )
+                                .debug_selector(|| "group-att-confirm-cancel".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |st, cx| {
+                                        st.cancel_pending_external_attachment(cx);
+                                    });
+                                })),
+                            )
+                            .child(
+                                button(
+                                    "group-att-confirm-open",
+                                    "Open File",
+                                    None,
+                                    ButtonVariant::Primary,
+                                    30.,
+                                    theme,
+                                )
+                                .debug_selector(|| "group-att-confirm-open".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |st, cx| {
+                                        st.confirm_pending_external_attachment(cx);
+                                    });
+                                })),
+                            ),
+                    ),
+            )
     }
 
     fn render_confirm_dialog(
@@ -8161,6 +8655,290 @@ fn dialog_title(title: &str, theme: &ThemeTokens) -> impl IntoElement {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.popover_foreground)
         .child(SharedString::from(title.to_owned()))
+}
+
+#[derive(Clone)]
+enum SwitcherOpenTarget {
+    Tab(ActiveTab),
+    ExtraLibrary(String),
+}
+
+struct SwitcherOpenEntry {
+    target: SwitcherOpenTarget,
+    title: String,
+    icon: &'static str,
+    kind: &'static str,
+    is_active: bool,
+    is_pinned: bool,
+    is_split: bool,
+}
+
+struct SwitcherClosedEntry {
+    history_index: usize,
+    title: String,
+    icon: &'static str,
+    kind: &'static str,
+}
+
+fn tabs_switcher_badge(
+    label: &str,
+    bg: Hsla,
+    fg: Hsla,
+    theme: &ThemeTokens,
+) -> impl IntoElement {
+    div()
+        .flex_none()
+        .rounded(px(4.))
+        .bg(bg)
+        .px(px(6.))
+        .py(px(2.))
+        .text_size(px(10.5 * theme.scale))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .child(SharedString::from(label.to_owned()))
+}
+
+fn switcher_reader_tab_icon(content_type: &str) -> &'static str {
+    if is_web_snapshot_content_type(content_type) {
+        return "globe";
+    }
+    let ct = content_type.to_ascii_lowercase();
+    if ct.contains("epub") {
+        "book-open"
+    } else if ct.contains("web") {
+        "globe"
+    } else if ct.starts_with("image/") {
+        "image"
+    } else {
+        "file-text"
+    }
+}
+
+fn fold_for_search(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        // Skip Unicode combining diacritical marks.
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        let mapped = match ch {
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'Ā' | 'ā'
+            | 'Ă' | 'ă' | 'Ą' | 'ą' => "a",
+            'Æ' | 'æ' => "ae",
+            'Ç' | 'ç' | 'Ć' | 'ć' | 'Č' | 'č' => "c",
+            'Ď' | 'ď' | 'Đ' | 'đ' => "d",
+            'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' | 'Ē' | 'ē' | 'Ė' | 'ė' | 'Ę' | 'ę'
+            | 'Ě' | 'ě' => "e",
+            'Ğ' | 'ğ' => "g",
+            'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' | 'Ī' | 'ī' | 'Į' | 'į' | 'İ' | 'ı' => {
+                "i"
+            }
+            'Ł' | 'ł' => "l",
+            'Ñ' | 'ñ' | 'Ń' | 'ń' | 'Ň' | 'ň' => "n",
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'Ō' | 'ō'
+            | 'Ő' | 'ő' => "o",
+            'Œ' | 'œ' => "oe",
+            'Ŕ' | 'ŕ' | 'Ř' | 'ř' => "r",
+            'Ś' | 'ś' | 'Š' | 'š' | 'Ş' | 'ş' | 'Ș' | 'ș' => "s",
+            'ß' => "ss",
+            'Ť' | 'ť' | 'Ţ' | 'ţ' | 'Ț' | 'ț' => "t",
+            'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' | 'Ū' | 'ū' | 'Ů' | 'ů' | 'Ű' | 'ű'
+            | 'Ų' | 'ų' => "u",
+            'Ý' | 'ý' | 'Ÿ' | 'ÿ' => "y",
+            'Ź' | 'ź' | 'Ż' | 'ż' | 'Ž' | 'ž' => "z",
+            other => {
+                for lc in other.to_lowercase() {
+                    out.push(lc);
+                }
+                continue;
+            }
+        };
+        out.push_str(mapped);
+    }
+    out
+}
+
+fn collect_tabs_switcher_entries(
+    st: &AppState,
+    folded_query: &str,
+) -> (Vec<SwitcherOpenEntry>, Vec<SwitcherClosedEntry>) {
+    let matches = |title: &str, kind: &str| -> bool {
+        if folded_query.is_empty() {
+            return true;
+        }
+        fold_for_search(title).contains(folded_query)
+            || fold_for_search(kind).contains(folded_query)
+    };
+
+    let mut open_entries = Vec::new();
+    for tab in st.all_tabs_in_order() {
+        let (title, tab_icon, kind, is_active, is_pinned, is_split) = match &tab {
+            ActiveTab::Library => (
+                "Library".to_owned(),
+                "library",
+                "Library",
+                st.active_tab == ActiveTab::Library && st.active_library_tab_id.is_none(),
+                st.pinned_tabs.contains(&tab),
+                st.tab_split
+                    .as_ref()
+                    .is_some_and(|s| s.primary == tab || s.secondary == tab),
+            ),
+            ActiveTab::Reader(id) => {
+                let info = st.reader_tabs.iter().find(|t| t.id == *id);
+                let title = info
+                    .map(|t| t.title.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Reader")
+                    .to_owned();
+                let ic = info
+                    .map(|t| switcher_reader_tab_icon(&t.content_type))
+                    .unwrap_or("file-text");
+                (
+                    title,
+                    ic,
+                    "Reader",
+                    st.active_tab == tab,
+                    st.pinned_tabs.contains(&tab),
+                    st.tab_split
+                        .as_ref()
+                        .is_some_and(|s| s.primary == tab || s.secondary == tab),
+                )
+            }
+            ActiveTab::Note(id) => {
+                let info = st.note_tabs.iter().find(|t| t.id == *id);
+                let title = info
+                    .map(|t| t.title.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Untitled Note")
+                    .to_owned();
+                (
+                    title,
+                    "file-pen",
+                    "Note",
+                    st.active_tab == tab,
+                    st.pinned_tabs.contains(&tab),
+                    st.tab_split
+                        .as_ref()
+                        .is_some_and(|s| s.primary == tab || s.secondary == tab),
+                )
+            }
+            ActiveTab::NewTab(_) => (
+                "New Tab".to_owned(),
+                "sparkles",
+                "New Tab",
+                st.active_tab == tab,
+                st.pinned_tabs.contains(&tab),
+                st.tab_split
+                    .as_ref()
+                    .is_some_and(|s| s.primary == tab || s.secondary == tab),
+            ),
+            ActiveTab::Settings => (
+                "Settings".to_owned(),
+                "settings",
+                "Settings",
+                st.active_tab == tab,
+                st.pinned_tabs.contains(&tab),
+                st.tab_split
+                    .as_ref()
+                    .is_some_and(|s| s.primary == tab || s.secondary == tab),
+            ),
+        };
+
+        if matches(&title, kind) {
+            open_entries.push(SwitcherOpenEntry {
+                target: SwitcherOpenTarget::Tab(tab.clone()),
+                title,
+                icon: tab_icon,
+                kind,
+                is_active,
+                is_pinned,
+                is_split,
+            });
+        }
+
+        if tab == ActiveTab::Library {
+            for lt in &st.extra_library_tabs {
+                let lt_title = if lt.title.trim().is_empty() {
+                    "Library".to_owned()
+                } else {
+                    lt.title.trim().to_owned()
+                };
+                if matches(&lt_title, "Library") {
+                    open_entries.push(SwitcherOpenEntry {
+                        target: SwitcherOpenTarget::ExtraLibrary(lt.id.clone()),
+                        title: lt_title,
+                        icon: "library",
+                        kind: "Library",
+                        is_active: st.active_tab == ActiveTab::Library
+                            && st.active_library_tab_id.as_deref() == Some(lt.id.as_str()),
+                        is_pinned: false,
+                        is_split: false,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut closed_entries = Vec::new();
+    for (hist_idx, entry) in st.closed_tab_history.iter().enumerate().rev() {
+        let (tab_icon, kind) = match &entry.tab {
+            ActiveTab::Library => ("library", "Library"),
+            ActiveTab::Reader(_) => {
+                let ic = entry
+                    .reader_info
+                    .as_ref()
+                    .map(|r| switcher_reader_tab_icon(&r.content_type))
+                    .unwrap_or("file-text");
+                (ic, "Reader")
+            }
+            ActiveTab::Note(_) => ("file-pen", "Note"),
+            ActiveTab::NewTab(_) => ("sparkles", "New Tab"),
+            ActiveTab::Settings => ("settings", "Settings"),
+        };
+        let title = if entry.title.trim().is_empty() {
+            kind.to_owned()
+        } else {
+            entry.title.trim().to_owned()
+        };
+        if matches(&title, kind) {
+            closed_entries.push(SwitcherClosedEntry {
+                history_index: hist_idx,
+                title,
+                icon: tab_icon,
+                kind,
+            });
+        }
+    }
+
+    (open_entries, closed_entries)
+}
+
+fn activate_switcher_open_entry(
+    st: &mut AppState,
+    target: SwitcherOpenTarget,
+    cx: &mut Context<AppState>,
+) {
+    match target {
+        SwitcherOpenTarget::Tab(tab) => {
+            if tab == ActiveTab::Library {
+                st.activate_library_tab(None, cx);
+            }
+            st.select_tab(tab, cx);
+        }
+        SwitcherOpenTarget::ExtraLibrary(id) => {
+            st.activate_library_tab(Some(&id), cx);
+        }
+    }
+}
+
+fn reopen_closed_tab_at(st: &mut AppState, hist_idx: usize, cx: &mut Context<AppState>) {
+    if hist_idx >= st.closed_tab_history.len() {
+        return;
+    }
+    let entry = st.closed_tab_history.remove(hist_idx);
+    st.closed_tab_history.push(entry);
+    st.reopen_closed_tab(cx);
 }
 
 fn dialog_description(desc: &str, theme: &ThemeTokens) -> impl IntoElement {

@@ -35,6 +35,13 @@ pub(super) enum ItemsQuery {
         /// Pre-fetch the first row's `ItemDetail` on the worker thread (for view/library switches).
         fetch_first_detail: bool,
     },
+    /// Deduplicated union across two or more selected collections, saved searches, or libraries.
+    MultiView {
+        views: Vec<ListOptions>,
+        group_by: GroupBy,
+        sort_levels: Vec<SortLevel>,
+        fetch_first_detail: bool,
+    },
 }
 
 pub(super) enum ItemsQueryResult {
@@ -91,7 +98,133 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
                 first_detail,
             }
         }
+        ItemsQuery::MultiView {
+            views,
+            group_by,
+            sort_levels,
+            fetch_first_detail,
+        } => {
+            let mut seen = HashSet::new();
+            let mut union_items = Vec::new();
+            let mut any_ok = false;
+            for mut opts in views {
+                if let Some((items, _)) = list_all_items(db, &mut opts) {
+                    any_ok = true;
+                    for item in items {
+                        if seen.insert(item.key.clone()) {
+                            union_items.push(item);
+                        }
+                    }
+                }
+            }
+            sort_items_by_levels(&mut union_items, &sort_levels);
+            let total = union_items.len() as i64;
+            let groups = compute_groups_from_items(&union_items, group_by);
+            let first_detail = if fetch_first_detail {
+                union_items
+                    .first()
+                    .and_then(|first| get_item_detail(db, &first.key).ok().flatten())
+            } else {
+                None
+            };
+            ItemsQueryResult::List {
+                loaded: any_ok.then_some((union_items, total)),
+                groups,
+                first_detail,
+            }
+        }
     }
+}
+
+/// Apply structured Zotero-11 quick-search syntax (e.g. `by:smith`, `after:2020`, `tag:"to read"`,
+/// `creator is smith and (tag is foo or bar)`) onto `opts.extra_filter`.
+/// Returns `true` when structured syntax was compiled and attached (so callers should clear `opts.q`).
+pub(super) fn apply_structured_quick_query(
+    db: &dyn SqlBackend,
+    raw_query: &str,
+    qmode: QuickSearchMode,
+    opts: &mut ListOptions,
+) -> bool {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() || qmode == QuickSearchMode::Fulltext {
+        return false;
+    }
+    let parsed = zn_search::search::quick::parse_structured_quick_query(trimmed);
+    if !parsed.has_structured_syntax {
+        return false;
+    }
+    let engine_mode = match qmode {
+        QuickSearchMode::TitleCreatorYear => {
+            zn_search::searches::types::QuickSearchMode::TitleCreatorYear
+        }
+        QuickSearchMode::Fields => zn_search::searches::types::QuickSearchMode::Fields,
+        QuickSearchMode::Everything => zn_search::searches::types::QuickSearchMode::Everything,
+        QuickSearchMode::Fulltext => return false,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let now_ms = zn_search::searches::eval::system_now_ms();
+    #[cfg(target_arch = "wasm32")]
+    let now_ms = 0;
+    let Ok(clause) =
+        zn_search::search::quick::compile_structured_quick_query(db, &parsed, engine_mode, now_ms)
+    else {
+        return false;
+    };
+    saved_search_full::and_extra_filter(
+        opts,
+        zn_db::db::items::ExtraFilter {
+            sql: clause.sql,
+            params: clause.params,
+            include_trash: false,
+        },
+    );
+    true
+}
+
+fn item_field_str<'a>(item: &'a ItemSummary, key: &str) -> &'a str {
+    match key {
+        "title" => &item.title,
+        "creator" => &item.creators_summary,
+        "publication" | "publicationTitle" => item.publication.as_deref().unwrap_or(""),
+        "dateAdded" => &item.date_added,
+        "itemType" => &item.item_type,
+        other => item
+            .fields
+            .as_ref()
+            .and_then(|f| f.get(other))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    }
+}
+
+fn cmp_item_by_level(a: &ItemSummary, b: &ItemSummary, level: &SortLevel) -> std::cmp::Ordering {
+    let ord = match level.key.as_str() {
+        "year" => a.year.cmp(&b.year),
+        "attachmentCount" => a.attachment_count.cmp(&b.attachment_count),
+        "noteCount" => a.note_count.cmp(&b.note_count),
+        other => item_field_str(a, other)
+            .to_lowercase()
+            .cmp(&item_field_str(b, other).to_lowercase()),
+    };
+    match level.dir {
+        SortDir::Asc => ord,
+        SortDir::Desc => ord.reverse(),
+    }
+}
+
+fn sort_items_by_levels(items: &mut [ItemSummary], levels: &[SortLevel]) {
+    items.sort_by(|a, b| {
+        for level in levels {
+            let ord = cmp_item_by_level(a, b, level);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| a.key.cmp(&b.key))
+    });
 }
 
 impl AppState {
@@ -125,6 +258,19 @@ impl AppState {
                 library_id: self.library_id,
             };
         }
+        if self.selected_views.len() >= 2 {
+            let views = self
+                .selected_views
+                .iter()
+                .map(|(lib_id, view)| self.build_list_options_for(*lib_id, view, ITEM_PAGE_SIZE, 0))
+                .collect();
+            return ItemsQuery::MultiView {
+                views,
+                group_by: self.group_by,
+                sort_levels: self.sort_levels.clone(),
+                fetch_first_detail: self.select_first_after_query,
+            };
+        }
         // A small first page keeps the UI responsive; the rest of the view hydrates in the
         // background (read-only connection on desktop, yielding timer loop on wasm32).
         // In-memory / demo libraries load fully right away so synchronous tests see all rows.
@@ -142,6 +288,101 @@ impl AppState {
             group_by_key: self.group_by.api_key(),
             load_everything,
             fetch_first_detail: self.select_first_after_query,
+        }
+    }
+
+    /// Toggle `(library_id, view)` in the multi-view union selection (Ctrl/Cmd+Click).
+    pub fn toggle_select_view(
+        &mut self,
+        library_id: i64,
+        view: LibraryView,
+        cx: &mut Context<Self>,
+    ) {
+        let target = (library_id, view.clone());
+        if self.selected_views.is_empty() {
+            let current = (self.library_id, self.view.clone());
+            if current != target {
+                self.selected_views.push(current);
+                self.selected_views.push(target);
+            }
+        } else if let Some(pos) = self.selected_views.iter().position(|v| *v == target) {
+            self.selected_views.remove(pos);
+            if self.selected_views.len() == 1 {
+                let (only_lib, only_view) = self.selected_views.remove(0);
+                self.library_id = only_lib;
+                self.view = only_view;
+            }
+        } else {
+            self.selected_views.push(target);
+        }
+        self.active_tab = ActiveTab::Library;
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+
+    /// Select an inclusive contiguous range of views between `anchor` and `target` in `ordered`
+    /// (Shift+Click).
+    pub fn range_select_views(
+        &mut self,
+        library_id: i64,
+        anchor: LibraryView,
+        target: LibraryView,
+        ordered: &[LibraryView],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = ordered.iter().position(|v| *v == anchor) else {
+            self.toggle_select_view(library_id, target, cx);
+            return;
+        };
+        let Some(b) = ordered.iter().position(|v| *v == target) else {
+            self.toggle_select_view(library_id, target, cx);
+            return;
+        };
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.selected_views = ordered[lo..=hi]
+            .iter()
+            .map(|v| (library_id, v.clone()))
+            .collect();
+        self.library_id = library_id;
+        self.view = target;
+        self.active_tab = ActiveTab::Library;
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+
+    /// Select all sibling collections sharing `parent_key` inside `library_id`.
+    pub fn select_all_views_in_parent(
+        &mut self,
+        library_id: i64,
+        parent_key: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let views: Vec<(i64, LibraryView)> = self
+            .collections
+            .iter()
+            .filter(|c| c.parent_key.as_deref() == parent_key)
+            .map(|c| (library_id, LibraryView::Collection(c.key.clone())))
+            .collect();
+        if views.is_empty() {
+            return;
+        }
+        self.selected_views = views;
+        if self.selected_views.len() == 1 {
+            let (lib, v) = self.selected_views.remove(0);
+            self.library_id = lib;
+            self.view = v;
+        }
+        self.active_tab = ActiveTab::Library;
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+
+    /// Clear any multi-collection / multi-library union selection and return to the active single view.
+    pub fn clear_multi_view_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_views.is_empty() {
+            self.selected_views.clear();
+            self.reload_items_async_or_sync(cx);
+            cx.notify();
         }
     }
 

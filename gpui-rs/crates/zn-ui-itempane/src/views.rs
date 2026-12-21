@@ -1,12 +1,19 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{
+    Context, Div, EntityId, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, div,
+    prelude::*, px,
+};
 use zn_db::db::tags::remove_tags;
-use zn_ui_state::{ActiveDialog, CitationCopy, ItemDetail, LibraryView, ToastKind};
+use zn_ui_state::{
+    ActiveDialog, BulkFieldEditMode, CitationCopy, ItemDetail, LibraryView, MenuAction,
+    SharedFieldValue, ToastKind,
+};
 use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
-    ButtonVariant, ThemeTokens, button, collection_folder_color, icon, item_type_icon,
-    item_type_label, parse_hex_color, with_alpha,
+    ButtonVariant, ThemeTokens, button, collection_folder_color, icon, icon_button,
+    item_type_icon, item_type_label, parse_hex_color, with_alpha,
 };
 
 use crate::rich_note::{parse_note_source, parse_zotero_note_html, render_rich_note_blocks};
@@ -682,11 +689,458 @@ pub fn render_note_editor_box(
 // Multi-Select Bulk Editing Dashboard
 // ---------------------------------------------------------------------------
 
+const BATCH_EDIT_FIELDS: &[(&str, &str)] = &[
+    ("publicationTitle", "Publication"),
+    ("date", "Date"),
+    ("publisher", "Publisher"),
+    ("language", "Language"),
+    ("place", "Place"),
+    ("rights", "Rights"),
+    ("extra", "Extra"),
+];
+
+/// Lightweight UI-only state for the inline batch editor, stored per `ItemPaneView` entity id.
+/// Holds only plain data (never GPUI `Entity` handles or subscriptions), so it is safe on
+/// single-threaded `wasm32-unknown-unknown` and across multiple test `App` lifetimes.
+#[derive(Default)]
+struct BatchEditState {
+    active_field: Option<&'static str>,
+    edited_undo_hint: bool,
+    selection_sig: Vec<String>,
+}
+
+thread_local! {
+    static BATCH_EDIT_STATES: RefCell<Vec<(EntityId, BatchEditState)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn with_batch_state<R>(view_id: EntityId, f: impl FnOnce(&mut BatchEditState) -> R) -> R {
+    BATCH_EDIT_STATES.with(|slot| {
+        let mut list = slot.borrow_mut();
+        if let Some((_, st)) = list.iter_mut().find(|(id, _)| *id == view_id) {
+            f(st)
+        } else {
+            list.push((view_id, BatchEditState::default()));
+            let (_, st) = list.last_mut().expect("just pushed");
+            f(st)
+        }
+    })
+}
+
+fn sync_batch_selection(view_id: EntityId, selected_keys: &[String]) -> (Option<&'static str>, bool) {
+    with_batch_state(view_id, |st| {
+        if st.selection_sig.as_slice() != selected_keys {
+            st.selection_sig.clear();
+            st.selection_sig.extend(selected_keys.iter().cloned());
+            st.active_field = None;
+            st.edited_undo_hint = false;
+        }
+        (st.active_field, st.edited_undo_hint)
+    })
+}
+
+fn set_batch_active_field(view_id: EntityId, field: Option<&'static str>) {
+    with_batch_state(view_id, |st| {
+        st.active_field = field;
+    });
+}
+
+fn clear_batch_active_if(view_id: EntityId, field: &'static str) {
+    with_batch_state(view_id, |st| {
+        if st.active_field == Some(field) {
+            st.active_field = None;
+        }
+    });
+}
+
+fn set_batch_undo_hint(view_id: EntityId, show: bool) {
+    with_batch_state(view_id, |st| {
+        st.edited_undo_hint = show;
+    });
+}
+
+fn apply_batch_field_edit(
+    view: &mut ItemPaneView,
+    view_id: EntityId,
+    field: &'static str,
+    mode: BulkFieldEditMode,
+    cx: &mut Context<ItemPaneView>,
+) {
+    let text = match mode {
+        BulkFieldEditMode::Clear => String::new(),
+        BulkFieldEditMode::Set | BulkFieldEditMode::Append => {
+            view.field_input.read(cx).text().to_owned()
+        }
+    };
+    if matches!(mode, BulkFieldEditMode::Append) && text.trim().is_empty() {
+        set_batch_active_field(view_id, None);
+        cx.notify();
+        return;
+    }
+    let changed = view.state.update(cx, |s, cx| {
+        s.bulk_edit_field_across_selected(field, mode, &text, cx)
+    });
+    clear_batch_active_if(view_id, field);
+    if changed > 0 {
+        set_batch_undo_hint(view_id, true);
+    }
+    view.field_input.update(cx, |inp, cx| inp.set_text("", cx));
+    cx.notify();
+}
+
+fn render_mixed_values_pill(theme: &ThemeTokens) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_full()
+        .bg(with_alpha(theme.amber, 0.14))
+        .border_1()
+        .border_color(with_alpha(theme.amber, 0.32))
+        .px(px(6.))
+        .py(px(1.))
+        .text_size(px(10.5 * theme.scale))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.warning_foreground)
+        .whitespace_nowrap()
+        .child("<Mixed values>")
+}
+
+fn render_shared_value_badge(val: &SharedFieldValue, theme: &ThemeTokens) -> Div {
+    match val {
+        SharedFieldValue::Uniform(v) => {
+            let single_line = v
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let shown = auto_bidi(&single_line);
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12. * theme.scale))
+                .text_color(theme.foreground)
+                .child(shown)
+        }
+        SharedFieldValue::Mixed(_) => div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .child(render_mixed_values_pill(theme)),
+        SharedFieldValue::Empty => div()
+            .flex_1()
+            .min_w_0()
+            .italic()
+            .text_size(px(11.5 * theme.scale))
+            .text_color(with_alpha(theme.muted_foreground, 0.78))
+            .child("Empty"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_batch_edit_section(
+    view: &ItemPaneView,
+    view_id: EntityId,
+    item_type_summary: SharedFieldValue,
+    shared_fields: &[(&'static str, &'static str, SharedFieldValue)],
+    active_field: Option<&'static str>,
+    show_undo_hint: bool,
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement + use<> {
+    let hover_bg = theme.accent;
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.card)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .w_full()
+                .gap(px(8.))
+                .px(px(9.))
+                .py(px(6.))
+                .border_b_1()
+                .border_color(theme.border_soft)
+                .bg(with_alpha(theme.muted, 0.4))
+                .child(
+                    div()
+                        .w(px(78.))
+                        .flex_none()
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Item Type"),
+                )
+                .child(render_shared_value_badge(&item_type_summary, theme)),
+        );
+
+    let total_rows = shared_fields.len();
+    for (idx, (field_key, label, value_state)) in shared_fields.iter().enumerate() {
+        let field_key = *field_key;
+        let is_last = idx + 1 == total_rows;
+        let is_active = active_field == Some(field_key);
+        let can_clear = !matches!(value_state, SharedFieldValue::Empty);
+        let initial_value = match value_state {
+            SharedFieldValue::Uniform(v) => v.clone(),
+            SharedFieldValue::Mixed(_) | SharedFieldValue::Empty => String::new(),
+        };
+
+        let row = div()
+            .id(SharedString::from(format!("ip-batch-row-{field_key}")))
+            .flex()
+            .items_center()
+            .w_full()
+            .gap(px(8.))
+            .px(px(9.))
+            .py(px(6.))
+            .when(is_active, |d| d.bg(with_alpha(theme.primary_soft, 0.55)))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                let initial = initial_value.clone();
+                let is_multiline = field_key == "extra";
+                // Never set `AppState::editing_field` during multi-select so single-item autosave
+                // and `commit_field_edit` never misfire.
+                set_batch_active_field(view_id, Some(field_key));
+                this.field_input.update(cx, |inp, cx| {
+                    inp.set_multiline(is_multiline, cx);
+                    inp.font_size = 12.0;
+                    inp.set_placeholder("Enter value…", cx);
+                    inp.set_text(initial, cx);
+                });
+                let fh = this.field_input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(78.))
+                    .flex_none()
+                    .text_size(px(11.5 * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(*label),
+            )
+            .child(render_shared_value_badge(value_state, theme))
+            .when(can_clear, |d| {
+                d.child(
+                    icon_button(
+                        SharedString::from(format!("ip-batch-clear-{field_key}")),
+                        "x",
+                        20.,
+                        11.,
+                        false,
+                        false,
+                        theme,
+                    )
+                    .tooltip(crate::header::text_tooltip(format!(
+                        "Clear {label} across selected items"
+                    )))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        let changed = this.state.update(cx, |s, cx| {
+                            s.bulk_edit_field_across_selected(
+                                field_key,
+                                BulkFieldEditMode::Clear,
+                                "",
+                                cx,
+                            )
+                        });
+                        clear_batch_active_if(view_id, field_key);
+                        if changed > 0 {
+                            set_batch_undo_hint(view_id, true);
+                        }
+                        cx.notify();
+                    })),
+                )
+            });
+
+        let mut item_wrap = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .when(!is_last, |d| d.border_b_1().border_color(theme.border_soft))
+            .child(row);
+
+        if is_active {
+            item_wrap = item_wrap.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(6.))
+                    .px(px(9.))
+                    .pt(px(2.))
+                    .pb(px(8.))
+                    .bg(with_alpha(theme.primary_soft, 0.3))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _window, cx| {
+                        if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
+                            cx.stop_propagation();
+                            apply_batch_field_edit(
+                                this,
+                                view_id,
+                                field_key,
+                                BulkFieldEditMode::Set,
+                                cx,
+                            );
+                        } else if ev.keystroke.key == "escape" {
+                            cx.stop_propagation();
+                            set_batch_active_field(view_id, None);
+                            this.field_input.update(cx, |inp, cx| inp.set_text("", cx));
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(theme.ring)
+                            .bg(theme.background)
+                            .px(px(7.))
+                            .py(px(4.))
+                            .child(view.field_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                button(
+                                    SharedString::from(format!("ip-batch-set-{field_key}")),
+                                    "Set",
+                                    Some("check"),
+                                    ButtonVariant::Primary,
+                                    24.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    apply_batch_field_edit(
+                                        this,
+                                        view_id,
+                                        field_key,
+                                        BulkFieldEditMode::Set,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("ip-batch-append-{field_key}")),
+                                    "Append",
+                                    Some("plus"),
+                                    ButtonVariant::Outline,
+                                    24.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    apply_batch_field_edit(
+                                        this,
+                                        view_id,
+                                        field_key,
+                                        BulkFieldEditMode::Append,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(
+                                button(
+                                    SharedString::from(format!("ip-batch-clear-btn-{field_key}")),
+                                    "Clear",
+                                    Some("x"),
+                                    ButtonVariant::Outline,
+                                    24.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    apply_batch_field_edit(
+                                        this,
+                                        view_id,
+                                        field_key,
+                                        BulkFieldEditMode::Clear,
+                                        cx,
+                                    );
+                                })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                button(
+                                    SharedString::from(format!("ip-batch-cancel-{field_key}")),
+                                    "Cancel",
+                                    None,
+                                    ButtonVariant::Ghost,
+                                    24.,
+                                    theme,
+                                )
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    set_batch_active_field(view_id, None);
+                                    this.field_input.update(cx, |inp, cx| inp.set_text("", cx));
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            );
+        }
+
+        card = card.child(item_wrap);
+    }
+
+    div()
+        .id("ip-multi-batch-edit")
+        .debug_selector(|| "itempane-batch-edit".into())
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(5.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child("BATCH EDIT METADATA"),
+                )
+                .when(show_undo_hint, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(10.5 * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(icon("rotate-ccw", 10., theme.muted_foreground))
+                            .child("Undo with Ctrl+Z"),
+                    )
+                }),
+        )
+        .child(card)
+}
+
 pub fn render_multi_select(
     view: &ItemPaneView,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
+    let view_id = cx.entity_id();
     let (
         selected_keys,
         selected_items,
@@ -696,6 +1150,7 @@ pub fn render_multi_select(
         all_read,
         in_trash,
         collections,
+        shared_fields,
     ) = {
         let state = view.state.read(cx);
         let keys = state.selected_keys.clone();
@@ -742,6 +1197,19 @@ pub fn render_multi_select(
             (Some(a), Some(b)) => Some(format!("{a}–{b}")),
             _ => None,
         };
+        let field_keys: Vec<&str> = BATCH_EDIT_FIELDS.iter().map(|(k, _)| *k).collect();
+        let summaries = state.inspect_shared_fields(&field_keys);
+        let shared: Vec<(&'static str, &'static str, SharedFieldValue)> = BATCH_EDIT_FIELDS
+            .iter()
+            .map(|(k, lbl)| {
+                let st = summaries
+                    .iter()
+                    .find(|s| s.field == *k)
+                    .map(|s| s.state.clone())
+                    .unwrap_or(SharedFieldValue::Empty);
+                (*k, *lbl, st)
+            })
+            .collect();
         let total = keys.len();
         (
             keys,
@@ -752,11 +1220,34 @@ pub fn render_multi_select(
             total > 0 && read_cnt == total,
             state.view == LibraryView::Trash,
             state.collections.clone(),
+            shared,
         )
+    };
+
+    let (active_batch_field, show_undo_hint) = sync_batch_selection(view_id, &selected_keys);
+    let item_type_summary = if type_counts.len() == 1 {
+        let (ty, _) = type_counts.iter().next().expect("len == 1");
+        SharedFieldValue::Uniform(item_type_label(ty).to_owned())
+    } else if type_counts.len() > 1 {
+        SharedFieldValue::Mixed(type_counts.len())
+    } else {
+        SharedFieldValue::Empty
     };
 
     let count = selected_keys.len();
     let col_picker_open = view.bulk_collection_picker_open;
+
+    // Batch Edit Metadata card
+    let batch_edit_section = render_batch_edit_section(
+        view,
+        view_id,
+        item_type_summary,
+        &shared_fields,
+        active_batch_field,
+        show_undo_hint,
+        theme,
+        cx,
+    );
 
     // Type breakdown pills + year range pill
     let mut summary_pills = div()
@@ -1132,6 +1623,47 @@ pub fn render_multi_select(
                 .gap(px(6.))
                 .child(
                     button(
+                        "ip-multi-relate",
+                        "Relate Selected",
+                        Some("link"),
+                        ButtonVariant::Outline,
+                        32.,
+                        theme,
+                    )
+                    .debug_selector(|| "itempane-relate-selected".into())
+                    .flex_1()
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.run_menu_action(MenuAction::RelateSelectedItems, cx);
+                        });
+                    })),
+                )
+                .child(
+                    button(
+                        "ip-multi-unrelate",
+                        "Unrelate",
+                        Some("x"),
+                        ButtonVariant::Outline,
+                        32.,
+                        theme,
+                    )
+                    .debug_selector(|| "itempane-unrelate-selected".into())
+                    .flex_1()
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.state.update(cx, |s, cx| {
+                            s.run_menu_action(MenuAction::UnrelateSelectedItems, cx);
+                        });
+                    })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    button(
                         "ip-multi-export",
                         "Export Selected…",
                         Some("download"),
@@ -1243,6 +1775,7 @@ pub fn render_multi_select(
                 .px(px(18.))
                 .py(px(14.))
                 .gap(px(12.))
+                .child(batch_edit_section)
                 .child(bulk_tag_section)
                 .child(bulk_collection_section)
                 .child(actions_grid)

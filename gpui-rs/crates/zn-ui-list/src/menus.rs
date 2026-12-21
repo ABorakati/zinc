@@ -451,6 +451,35 @@ pub fn item_context_menu(st: &AppState, item: &ItemSummary) -> Vec<PopupMenuItem
         side.push((entry.group(), items));
     }
 
+    if st.view != LibraryView::Trash && st.selected_keys.len() >= 2 {
+        let disabled = st.is_active_library_readonly();
+        let relate_items = vec![
+            action_item(
+                "Relate Items",
+                Some("link"),
+                None,
+                false,
+                false,
+                disabled,
+                MenuAction::RelateSelectedItems,
+            ),
+            action_item(
+                "Unrelate Items",
+                Some("x"),
+                None,
+                false,
+                false,
+                disabled,
+                MenuAction::UnrelateSelectedItems,
+            ),
+        ];
+        if let Some(pos) = top.iter().rposition(|(g, _)| *g == 2) {
+            top.insert(pos + 1, (2, relate_items));
+        } else {
+            top.push((2, relate_items));
+        }
+    }
+
     let mut out = join_menu_groups(top);
     let mut more_items = join_menu_groups(more);
     if !more_items.is_empty() {
@@ -513,6 +542,74 @@ fn find_pdf_via_library_entry(st: &AppState, item: &ItemSummary) -> Option<Popup
 #[cfg(target_arch = "wasm32")]
 fn find_pdf_via_library_entry(_st: &AppState, _item: &ItemSummary) -> Option<PopupMenuItem> {
     None
+}
+
+fn collect_checked_collections(
+    items: &[PopupMenuItem],
+    out: &mut std::collections::HashSet<String>,
+) {
+    for item in items {
+        if let PopupMenuItem::Action {
+            checked, action, ..
+        } = item
+        {
+            match action {
+                MenuAction::Extra(ExtraAction::AddToCollection { collection, .. }) if *checked => {
+                    out.insert(collection.clone());
+                }
+                MenuAction::Extra(ExtraAction::Enter(sub)) => {
+                    collect_checked_collections(sub, out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn add_to_collection_menu_entry(
+    st: &AppState,
+    item: &ItemSummary,
+    keys: &[String],
+) -> PopupMenuItem {
+    let mut entry = st.item_menu_add_to_collection_entry(item, keys);
+    let PopupMenuItem::Action {
+        disabled: false,
+        action: MenuAction::Extra(ExtraAction::Enter(tree)),
+        ..
+    } = &mut entry
+    else {
+        return entry;
+    };
+    let recent = st.recent_collections_with_paths();
+    if recent.is_empty() {
+        return entry;
+    }
+    let mut checked_cols = std::collections::HashSet::new();
+    collect_checked_collections(tree, &mut checked_cols);
+
+    let mut prepended = Vec::with_capacity(recent.len().min(5) + 2);
+    prepended.push(PopupMenuItem::Heading("Recently Used".into()));
+    for (col_key, full_path) in recent.into_iter().take(5) {
+        let already = checked_cols.contains(&col_key);
+        prepended.push(action_item(
+            full_path,
+            Some("folder"),
+            None,
+            already,
+            false,
+            already,
+            MenuAction::Extra(ExtraAction::AddToCollection {
+                keys: keys.to_vec(),
+                collection: col_key,
+            }),
+        ));
+    }
+    if !tree.is_empty() {
+        prepended.push(PopupMenuItem::Separator);
+    }
+    prepended.extend(std::mem::take(tree));
+    *tree = prepended;
+    entry
 }
 
 /// What one entry of the item menu adds for this item and selection: nothing when it does not
@@ -694,7 +791,7 @@ fn item_menu_entry_items(
             }
         }
         ItemMenuEntry::AddToCollection => {
-            out.push(st.item_menu_add_to_collection_entry(item, keys));
+            out.push(add_to_collection_menu_entry(st, item, keys));
         }
         ItemMenuEntry::ShowInCollection => out.push(st.item_menu_show_in_collection_entry(item)),
         ItemMenuEntry::MyPublications => out.extend(st.item_menu_publications_entry(item, keys)),
@@ -1007,6 +1104,35 @@ pub fn column_picker_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zn_ui_state::Collection;
+
+    fn stub_item(key: &str) -> ItemSummary {
+        ItemSummary {
+            key: key.into(),
+            item_type: "journalArticle".into(),
+            title: key.into(),
+            creators_summary: String::new(),
+            year: None,
+            publication: None,
+            date_added: String::new(),
+            primary_attachment: None,
+            attachment_count: 0,
+            note_count: 0,
+            fields: None,
+            creators: None,
+            tags: None,
+        }
+    }
+
+    fn stub_collection(key: &str, name: &str, parent_key: Option<&str>) -> Collection {
+        Collection {
+            key: key.into(),
+            name: name.into(),
+            parent_key: parent_key.map(str::to_owned),
+            item_count: 0,
+            library_id: None,
+        }
+    }
 
     #[test]
     fn tools_menu_customize_cards_dispatches_open_customize_cards() {
@@ -1022,5 +1148,124 @@ mod tests {
             matches!(found, Some(MenuAction::OpenCustomizeCards)),
             "expected MenuAction::OpenCustomizeCards, got {found:?}"
         );
+    }
+
+    #[test]
+    fn add_to_collection_submenu_prepends_up_to_five_recent_full_paths() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        st.collections = vec![
+            stub_collection("ROOT", "Medicine", None),
+            stub_collection("CHILD", "Surgery", Some("ROOT")),
+            stub_collection("GRAND", "Transplant", Some("CHILD")),
+            stub_collection("C4", "Four", None),
+            stub_collection("C5", "Five", None),
+            stub_collection("C6", "Six", None),
+        ];
+        let item = stub_item("ITEM1");
+
+        // No recent collections: no "Recently Used" heading or separator prepended.
+        st.recent_collection_keys.clear();
+        let entry_empty = add_to_collection_menu_entry(&st, &item, &[item.key.clone()]);
+        match entry_empty {
+            PopupMenuItem::Action {
+                action: MenuAction::Extra(ExtraAction::Enter(sub)),
+                ..
+            } => {
+                assert!(!matches!(sub.first(), Some(PopupMenuItem::Heading(h)) if h == "Recently Used"));
+            }
+            other => panic!("expected Enter submenu, got {other:?}"),
+        }
+
+        // Six recent keys: capped at 5, most-recent-first, full "Parent / Child" paths, then Separator.
+        st.recent_collection_keys = vec![
+            "GRAND".into(),
+            "C6".into(),
+            "C5".into(),
+            "C4".into(),
+            "CHILD".into(),
+            "ROOT".into(),
+        ];
+        let menu = item_context_menu(&st, &item);
+        let sub = menu
+            .into_iter()
+            .find_map(|entry| match entry {
+                PopupMenuItem::Action {
+                    label,
+                    action: MenuAction::Extra(ExtraAction::Enter(sub)),
+                    ..
+                } if label.starts_with("Add to collection") => Some(sub),
+                _ => None,
+            })
+            .expect("Add to collection submenu");
+
+        assert!(matches!(sub.first(), Some(PopupMenuItem::Heading(h)) if h == "Recently Used"));
+        let expected = [
+            ("GRAND", "Medicine / Surgery / Transplant"),
+            ("C6", "Six"),
+            ("C5", "Five"),
+            ("C4", "Four"),
+            ("CHILD", "Medicine / Surgery"),
+        ];
+        for (idx, (exp_key, exp_path)) in expected.iter().enumerate() {
+            match &sub[idx + 1] {
+                PopupMenuItem::Action {
+                    label,
+                    icon,
+                    action: MenuAction::Extra(ExtraAction::AddToCollection { keys, collection }),
+                    ..
+                } => {
+                    assert_eq!(label, exp_path);
+                    assert_eq!(icon.as_deref(), Some("folder"));
+                    assert_eq!(keys, &[item.key.clone()]);
+                    assert_eq!(collection, exp_key);
+                }
+                other => panic!("unexpected recent entry at {idx}: {other:?}"),
+            }
+        }
+        assert!(matches!(sub.get(6), Some(PopupMenuItem::Separator)));
+    }
+
+    #[test]
+    fn item_context_menu_shows_relate_and_unrelate_only_for_multi_selection_outside_trash() {
+        let mut st = AppState::open(None, true).expect("demo state");
+        let item = stub_item("A");
+
+        let has_action = |items: &[PopupMenuItem], needle: &str, expected_icon: &str, is_relate: bool| {
+            items.iter().any(|entry| match entry {
+                PopupMenuItem::Action {
+                    label,
+                    icon,
+                    action,
+                    ..
+                } => {
+                    label == needle
+                        && icon.as_deref() == Some(expected_icon)
+                        && if is_relate {
+                            matches!(action, MenuAction::RelateSelectedItems)
+                        } else {
+                            matches!(action, MenuAction::UnrelateSelectedItems)
+                        }
+                }
+                _ => false,
+            })
+        };
+
+        // Single selection: hidden.
+        st.selected_keys = vec!["A".into()];
+        let single = item_context_menu(&st, &item);
+        assert!(!has_action(&single, "Relate Items", "link", true));
+        assert!(!has_action(&single, "Unrelate Items", "x", false));
+
+        // Multi selection: shown.
+        st.selected_keys = vec!["A".into(), "B".into()];
+        let multi = item_context_menu(&st, &item);
+        assert!(has_action(&multi, "Relate Items", "link", true));
+        assert!(has_action(&multi, "Unrelate Items", "x", false));
+
+        // Trash view: hidden even with multi selection.
+        st.view = LibraryView::Trash;
+        let trash = item_context_menu(&st, &item);
+        assert!(!has_action(&trash, "Relate Items", "link", true));
+        assert!(!has_action(&trash, "Unrelate Items", "x", false));
     }
 }

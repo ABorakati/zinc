@@ -1423,8 +1423,11 @@ impl AppState {
         }
     }
 
-    /// Close the tab on screen (Ctrl+W). The library tab stays.
+    /// Close the tab on screen (Ctrl+W). The library tab and pinned tabs stay.
     pub fn close_active_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pinned_tabs.contains(&self.active_tab) {
+            return false;
+        }
         match self.active_tab.clone() {
             ActiveTab::Library => false,
             ActiveTab::Reader(id) => {
@@ -1453,7 +1456,23 @@ impl AppState {
             return GlobalKey::Ignored;
         }
         let m = &ks.modifiers;
+        if (m.control || m.platform) && !m.alt && m.shift && !m.function {
+            if ks.key.eq_ignore_ascii_case("t") {
+                self.reopen_closed_tab(cx);
+                return GlobalKey::Handled;
+            }
+        }
+        if (m.control || m.platform) && m.alt && !m.shift && !m.function {
+            if ks.key.eq_ignore_ascii_case("n") {
+                self.request_new_window(cx);
+                return GlobalKey::Handled;
+            }
+        }
         if (m.control || m.platform) && !m.alt && !m.shift && !m.function {
+            if ks.key == ";" {
+                self.open_tabs_switcher(cx);
+                return GlobalKey::Handled;
+            }
             if let Some(n) = ks.key.chars().next().and_then(|c| c.to_digit(10)) {
                 if ks.key.len() == 1 && (1..=9).contains(&n) {
                     self.go_to_tab(n as usize, cx);

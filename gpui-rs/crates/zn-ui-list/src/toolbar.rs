@@ -1607,8 +1607,579 @@ pub fn render_tag_filter_bar(
     Some(wrapper.into_any_element())
 }
 
+const STORAGE_SETTINGS_URL: &str = "https://www.zotero.org/settings/storage";
+
+/// Classification for a borrowed slice emitted by [`scan_quick_tokens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickTokenKind {
+    /// Structured field shorthand including its trailing colon (e.g. `by:`, `tag:`)
+    /// or natural-language field name preceding `is` / `contains`.
+    FieldKey,
+    /// Natural-language comparison operator (`is`, `contains`).
+    Operator,
+    /// Boolean operator (`and`, `or`, `not`, `&&`, `||`, or `-` before a field shorthand).
+    BooleanOp,
+    /// Grouping parenthesis (`(` or `)`).
+    Paren,
+    /// Double- or single-quoted literal value (including quote delimiters).
+    QuotedValue,
+    /// Value attached to a field shorthand or operator (e.g. `smith`, `2020`, `10.1000/foo:bar`).
+    Value,
+    /// Unstructured plain-text token (including literal DOIs like `10.1000/foo:bar` and URLs).
+    Plain,
+}
+
+/// Zero-allocation syntax token borrowing directly from the search input string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QuickToken<'a> {
+    pub kind: QuickTokenKind,
+    pub text: &'a str,
+}
+
+#[inline]
+fn is_structured_field_key(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("by")
+        || raw.eq_ignore_ascii_case("author")
+        || raw.eq_ignore_ascii_case("creator")
+        || raw.eq_ignore_ascii_case("after")
+        || raw.eq_ignore_ascii_case("before")
+        || raw.eq_ignore_ascii_case("year")
+        || raw.eq_ignore_ascii_case("tag")
+        || raw.eq_ignore_ascii_case("title")
+        || raw.eq_ignore_ascii_case("type")
+        || raw.eq_ignore_ascii_case("doi")
+        || raw.eq_ignore_ascii_case("venue")
+        || raw.eq_ignore_ascii_case("journal")
+        || raw.eq_ignore_ascii_case("publication")
+        || raw.eq_ignore_ascii_case("collection")
+}
+
+#[inline]
+fn is_bool_keyword(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("and")
+        || raw.eq_ignore_ascii_case("or")
+        || raw.eq_ignore_ascii_case("not")
+}
+
+#[inline]
+fn is_natural_operator(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("is") || raw.eq_ignore_ascii_case("contains")
+}
+
+#[inline]
+fn is_word_stop(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b'(' || b == b')'
+}
+
+fn peek_next_word(rest: &str) -> Option<&str> {
+    let mut idx = 0usize;
+    let bytes = rest.as_bytes();
+    while idx < bytes.len() {
+        let ch = rest[idx..].chars().next()?;
+        if ch.is_whitespace() || ch == '\u{FEFF}' {
+            idx += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let start = idx;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b < 0x80 {
+            if is_word_stop(b) {
+                break;
+            }
+            idx += 1;
+        } else {
+            let ch = rest[idx..].chars().next()?;
+            if ch.is_whitespace() || ch == '\u{FEFF}' {
+                break;
+            }
+            idx += ch.len_utf8();
+        }
+    }
+    (idx > start).then_some(&rest[start..idx])
+}
+
+struct QuickTokenScanner<'a> {
+    input: &'a str,
+    pos: usize,
+    expect_operator: bool,
+    expect_value: bool,
+    after_is_op: bool,
+}
+
+impl<'a> Iterator for QuickTokenScanner<'a> {
+    type Item = QuickToken<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.input.as_bytes();
+        while self.pos < bytes.len() {
+            let ch = self.input[self.pos..].chars().next()?;
+            if ch.is_whitespace() || ch == '\u{FEFF}' {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if self.pos >= bytes.len() {
+            return None;
+        }
+
+        let start = self.pos;
+        let b = bytes[start];
+
+        // Grouping parentheses.
+        if b == b'(' || b == b')' {
+            self.pos += 1;
+            self.expect_operator = false;
+            self.expect_value = false;
+            self.after_is_op = false;
+            return Some(QuickToken {
+                kind: QuickTokenKind::Paren,
+                text: &self.input[start..self.pos],
+            });
+        }
+
+        // Quoted value (`"..."` or `'...'`), handling backslash escapes and unclosed quotes.
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let mut idx = start + 1;
+            while idx < bytes.len() {
+                let cur = bytes[idx];
+                if cur == b'\\' && idx + 1 < bytes.len() {
+                    let next_ch = self.input[idx + 1..].chars().next()?;
+                    idx += 1 + next_ch.len_utf8();
+                    continue;
+                }
+                if cur == quote {
+                    idx += 1;
+                    break;
+                }
+                if cur < 0x80 {
+                    idx += 1;
+                } else {
+                    let ch = self.input[idx..].chars().next()?;
+                    idx += ch.len_utf8();
+                }
+            }
+            self.pos = idx;
+            self.expect_operator = false;
+            self.expect_value = false;
+            self.after_is_op = false;
+            return Some(QuickToken {
+                kind: QuickTokenKind::QuotedValue,
+                text: &self.input[start..idx],
+            });
+        }
+
+        // Symbolic boolean operators `&&` / `||`.
+        if (b == b'&' || b == b'|') && start + 1 < bytes.len() && bytes[start + 1] == b {
+            self.pos += 2;
+            self.expect_operator = false;
+            self.expect_value = false;
+            self.after_is_op = false;
+            return Some(QuickToken {
+                kind: QuickTokenKind::BooleanOp,
+                text: &self.input[start..self.pos],
+            });
+        }
+
+        // Leading `-` directly before a known field shorthand (e.g. `-tag:draft`).
+        if b == b'-' && !self.expect_value {
+            let rest = &self.input[start + 1..];
+            if let Some(colon) = rest.find(':')
+                && !rest[..colon].bytes().any(is_word_stop)
+                && is_structured_field_key(&rest[..colon])
+            {
+                self.pos += 1;
+                self.expect_operator = false;
+                self.expect_value = false;
+                self.after_is_op = false;
+                return Some(QuickToken {
+                    kind: QuickTokenKind::BooleanOp,
+                    text: &self.input[start..self.pos],
+                });
+            }
+        }
+
+        // Read unquoted word up to ASCII whitespace, `(`, `)`, or Unicode whitespace.
+        let mut idx = start;
+        while idx < bytes.len() {
+            let cur = bytes[idx];
+            if cur < 0x80 {
+                if is_word_stop(cur) {
+                    break;
+                }
+                idx += 1;
+            } else {
+                let ch = self.input[idx..].chars().next()?;
+                if ch.is_whitespace() || ch == '\u{FEFF}' {
+                    break;
+                }
+                idx += ch.len_utf8();
+            }
+        }
+        let word = &self.input[start..idx];
+
+        if self.expect_value {
+            if self.after_is_op && word.eq_ignore_ascii_case("not") {
+                self.pos = idx;
+                self.after_is_op = false;
+                return Some(QuickToken {
+                    kind: QuickTokenKind::BooleanOp,
+                    text: word,
+                });
+            }
+            self.pos = idx;
+            self.expect_value = false;
+            self.after_is_op = false;
+            return Some(QuickToken {
+                kind: QuickTokenKind::Value,
+                text: word,
+            });
+        }
+
+        if self.expect_operator && is_natural_operator(word) {
+            self.pos = idx;
+            self.expect_operator = false;
+            self.expect_value = true;
+            self.after_is_op = word.eq_ignore_ascii_case("is");
+            return Some(QuickToken {
+                kind: QuickTokenKind::Operator,
+                text: word,
+            });
+        }
+        self.expect_operator = false;
+
+        // Structured field shorthand (`key:` where `key` is a known field, ignoring DOIs / URLs).
+        if let Some(colon) = word.find(':') {
+            let prefix = &word[..colon];
+            if is_structured_field_key(prefix) {
+                self.pos = start + colon + 1;
+                self.expect_value = true;
+                self.after_is_op = false;
+                return Some(QuickToken {
+                    kind: QuickTokenKind::FieldKey,
+                    text: &self.input[start..self.pos],
+                });
+            }
+            self.pos = idx;
+            return Some(QuickToken {
+                kind: QuickTokenKind::Plain,
+                text: word,
+            });
+        }
+
+        if is_bool_keyword(word) {
+            self.pos = idx;
+            return Some(QuickToken {
+                kind: QuickTokenKind::BooleanOp,
+                text: word,
+            });
+        }
+
+        // Natural-language clause (`field is ...` / `field contains ...`).
+        if is_structured_field_key(word)
+            && peek_next_word(&self.input[idx..]).is_some_and(is_natural_operator)
+        {
+            self.pos = idx;
+            self.expect_operator = true;
+            return Some(QuickToken {
+                kind: QuickTokenKind::FieldKey,
+                text: word,
+            });
+        }
+
+        self.pos = idx;
+        Some(QuickToken {
+            kind: QuickTokenKind::Plain,
+            text: word,
+        })
+    }
+}
+
+/// Zero-allocation iterator over structured quick-search tokens in `input`.
+pub(crate) fn scan_quick_tokens(input: &str) -> impl Iterator<Item = QuickToken<'_>> {
+    QuickTokenScanner {
+        input,
+        pos: 0,
+        expect_operator: false,
+        expect_value: false,
+        after_is_op: false,
+    }
+}
+
+/// Fast zero-allocation check returning `true` only when `input` contains at least one
+/// structured field clause (shorthand `key:` or natural-language `key is/contains`).
+pub(crate) fn has_structured_quick_query(input: &str) -> bool {
+    scan_quick_tokens(input).any(|tok| tok.kind == QuickTokenKind::FieldKey)
+}
+
+fn render_storage_quota_banner(
+    state: &Entity<AppState>,
+    quota_msg: &str,
+    theme: &ThemeTokens,
+) -> gpui::AnyElement {
+    let fg = theme.warning_foreground;
+    let border = with_alpha(fg, 0.25);
+    let btn_border = with_alpha(fg, 0.35);
+    let btn_bg = with_alpha(fg, 0.08);
+    let btn_hover = with_alpha(fg, 0.16);
+    let state_dismiss = state.clone();
+    let msg = quota_msg.to_owned();
+
+    div()
+        .id("storage-quota-banner")
+        .debug_selector(|| "storage-quota-banner".into())
+        .flex()
+        .flex_wrap()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_x(px(8.))
+        .gap_y(px(5.))
+        .px(px(TAG_FILTER_BAR_PX))
+        .py(px(7.))
+        .border_b_1()
+        .border_color(border)
+        .bg(theme.warning)
+        .child(icon("alert-triangle", 14., fg))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(msg),
+        )
+        .child(
+            div()
+                .id("storage-quota-manage-btn")
+                .debug_selector(|| "storage-quota-manage-btn".into())
+                .flex()
+                .flex_none()
+                .h(px(22.))
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(btn_border)
+                .bg(btn_bg)
+                .px(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(btn_hover))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let _ = cx;
+                        if let Err(err) =
+                            zn_ui_theme::platform::open_external_url(STORAGE_SETTINGS_URL)
+                        {
+                            log::warn!("failed to open storage settings URL: {err}");
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        cx.open_url(STORAGE_SETTINGS_URL);
+                    }
+                })
+                .child(icon("external-link", 11., fg))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .whitespace_nowrap()
+                        .child("Manage Storage"),
+                ),
+        )
+        .child(
+            div()
+                .id("storage-quota-dismiss-btn")
+                .debug_selector(|| "storage-quota-dismiss-btn".into())
+                .flex()
+                .flex_none()
+                .size(px(22.))
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .tooltip(tag_tooltip("Dismiss"))
+                .hover(move |s| s.bg(btn_hover))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_dismiss.update(cx, |st, cx| st.dismiss_storage_quota_banner(cx));
+                })
+                .child(icon("x", 12., fg)),
+        )
+        .into_any_element()
+}
+
+fn render_structured_query_bar(
+    state: &Entity<AppState>,
+    query: &str,
+    theme: &ThemeTokens,
+) -> gpui::AnyElement {
+    let chip_h = (22.0 * theme.scale).round().max(22.0);
+    let op_bg = with_alpha(theme.foreground, 0.05);
+    let adv_hover_bg = with_alpha(theme.primary, 0.16);
+    let state_adv = state.clone();
+
+    let mut tokens_row = div()
+        .flex()
+        .flex_wrap()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap_x(px(4.))
+        .gap_y(px(3.));
+
+    for tok in scan_quick_tokens(query) {
+        let el = match tok.kind {
+            QuickTokenKind::FieldKey => div()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(theme.primary_line)
+                .bg(theme.primary_soft)
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.primary_deep)
+                .whitespace_nowrap()
+                .child(tok.text.to_owned()),
+            QuickTokenKind::Operator => div()
+                .px(px(3.))
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .whitespace_nowrap()
+                .child(tok.text.to_owned()),
+            QuickTokenKind::BooleanOp => {
+                let text = if is_bool_keyword(tok.text) {
+                    tok.text.to_ascii_uppercase()
+                } else {
+                    tok.text.to_owned()
+                };
+                div()
+                    .px(px(4.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(op_bg)
+                    .text_size(px(10.5 * theme.scale))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .child(text)
+            }
+            QuickTokenKind::Paren => div()
+                .px(px(1.))
+                .text_size(px(11.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .whitespace_nowrap()
+                .child(tok.text.to_owned()),
+            QuickTokenKind::QuotedValue => div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(theme.border_soft)
+                .bg(theme.card)
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.foreground)
+                .whitespace_nowrap()
+                .child(tok.text.to_owned()),
+            QuickTokenKind::Value => div()
+                .px(px(2.))
+                .text_size(px(11. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .whitespace_nowrap()
+                .child(tok.text.to_owned()),
+            QuickTokenKind::Plain => div()
+                .px(px(2.))
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.foreground)
+                .whitespace_nowrap()
+                .child(tok.text.to_owned()),
+        };
+        tokens_row = tokens_row.child(el);
+    }
+
+    div()
+        .id("toolbar-structured-query-bar")
+        .debug_selector(|| "toolbar-structured-query-bar".into())
+        .flex()
+        .flex_wrap()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_x(px(8.))
+        .gap_y(px(4.))
+        .px(px(TAG_FILTER_BAR_PX))
+        .py(px(5.))
+        .border_b_1()
+        .border_color(theme.border_soft)
+        .bg(theme.header_tint)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .gap(px(5.))
+                .child(icon("filter", 12., theme.muted_foreground))
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.muted_foreground)
+                        .whitespace_nowrap()
+                        .child("Structured Query"),
+                ),
+        )
+        .child(tokens_row)
+        .child(
+            div()
+                .id("structured-query-open-advanced")
+                .debug_selector(|| "structured-query-open-advanced".into())
+                .flex()
+                .flex_none()
+                .h(px(chip_h))
+                .items_center()
+                .gap(px(4.))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.primary_line)
+                .bg(theme.primary_soft)
+                .px(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(adv_hover_bg))
+                .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                    state_adv.update(cx, |st, cx| {
+                        st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                    });
+                })
+                .child(icon("sliders-horizontal", 11., theme.primary_deep))
+                .child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.primary_deep)
+                        .whitespace_nowrap()
+                        .child("Open in Advanced Search"),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Active search & filter parameters bar shown directly under the item list toolbar whenever a
-/// quick search query, an ad-hoc advanced search, or a saved search view is active.
+/// quick search query, an ad-hoc advanced search, a saved search view, structured quick-search
+/// tokens, or a storage quota warning banner is active.
 ///
 /// Mirrors the active tag filter bar ("Tagged [chip] Clear") so every active search condition,
 /// search scope, and option flag is visible at a glance and can be edited, saved, or dismissed
@@ -1618,23 +2189,59 @@ pub fn render_search_filter_bar(
     theme: &ThemeTokens,
     cx: &Context<ItemsPaneView>,
 ) -> Option<gpui::AnyElement> {
-    let (quick_query, qmode, active_adv, saved_def, collections) = {
+    let (quick_query, qmode, active_adv, has_adv_tree, saved_def, collections, quota_msg, has_structured) = {
         let st = this.state.read(cx);
         let q = st.filter_query.trim().to_owned();
         let adv = st.active_advanced_search.clone();
+        let adv_tree = st.active_advanced_search_tree.is_some();
         let saved = match &st.view {
             LibraryView::SavedSearch(k) => st.saved_search_def(k).cloned(),
             _ => None,
         };
-        if q.is_empty() && adv.is_none() && saved.is_none() {
+        let quota = st.storage_quota_exceeded.clone();
+        let structured =
+            st.qmode != QuickSearchMode::Fulltext && has_structured_quick_query(&q);
+        if q.is_empty()
+            && adv.is_none()
+            && !adv_tree
+            && saved.is_none()
+            && !structured
+            && quota.is_none()
+        {
             return None;
         }
-        (q, st.qmode, adv, saved, st.collections.clone())
+        (q, st.qmode, adv, adv_tree, saved, st.collections.clone(), quota, structured)
     };
 
     let has_quick = !quick_query.is_empty();
     let has_adv = active_adv.is_some();
-    let has_removable = has_quick || has_adv;
+    let has_filter_row = has_quick || has_adv || has_adv_tree || saved_def.is_some();
+    let has_removable = has_quick || has_adv || has_adv_tree;
+
+    let mut sections: Vec<gpui::AnyElement> = Vec::with_capacity(3);
+    if let Some(ref msg) = quota_msg {
+        sections.push(render_storage_quota_banner(&this.state, msg, theme));
+    }
+
+    if !has_filter_row {
+        if has_structured {
+            sections.push(render_structured_query_bar(&this.state, &quick_query, theme));
+        }
+        return match sections.len() {
+            0 => None,
+            1 => sections.pop(),
+            _ => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w_full()
+                    .min_w_0()
+                    .children(sections)
+                    .into_any_element(),
+            ),
+        };
+    }
 
     let chip_h = (22.0 * theme.scale).round().max(22.0);
     let label_font = 12.0 * theme.scale;
@@ -1996,6 +2603,60 @@ pub fn render_search_filter_bar(
                         .child("Save…"),
                 ),
         );
+    } else if has_adv_tree {
+        if has_prev_group {
+            row = row.child(v_divider(14., theme));
+        }
+        has_prev_group = true;
+
+        let state_edit_tree = this.state.clone();
+        row = row
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .items_center()
+                    .gap(px(5.))
+                    .child(icon("sliders-horizontal", 13., theme.muted_foreground))
+                    .child(
+                        div()
+                            .text_size(px(label_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .child("Advanced"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("adv-filter-tree-chip")
+                    .debug_selector(|| "adv-filter-tree-chip".into())
+                    .flex()
+                    .flex_none()
+                    .h(px(chip_h))
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.primary_line)
+                    .bg(theme.primary_tint)
+                    .px(px(8.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(chip_hover_bg))
+                    .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
+                        state_edit_tree.update(cx, |st, cx| {
+                            st.run_menu_action(MenuAction::OpenSavedSearchBuilder, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(chip_font))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary_deep)
+                            .whitespace_nowrap()
+                            .child("Nested conditions"),
+                    ),
+            );
     }
 
     // 3. Active Saved Search view parameters
@@ -2197,7 +2858,25 @@ pub fn render_search_filter_bar(
         );
     }
 
-    Some(row.into_any_element())
+    sections.push(row.into_any_element());
+    if has_structured {
+        sections.push(render_structured_query_bar(&this.state, &quick_query, theme));
+    }
+
+    match sections.len() {
+        0 => None,
+        1 => sections.pop(),
+        _ => Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .children(sections)
+                .into_any_element(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2244,5 +2923,150 @@ mod tests {
         let all_keys: Vec<String> = many.iter().map(|it| it.key.clone()).collect();
         assert!(are_all_keys_selected(&many, &all_keys));
         assert!(!are_all_keys_selected(&many, &all_keys[..12_499]));
+    }
+
+    #[test]
+    fn quick_token_scanner_classifies_shorthands_and_boolean_ops() {
+        fn collect(q: &str) -> Vec<(QuickTokenKind, &str)> {
+            scan_quick_tokens(q).map(|t| (t.kind, t.text)).collect()
+        }
+
+        assert!(has_structured_quick_query("by:smith after:2020"));
+        assert_eq!(
+            collect(r#"by:smith and after:2020 or not tag:"to read""#),
+            vec![
+                (QuickTokenKind::FieldKey, "by:"),
+                (QuickTokenKind::Value, "smith"),
+                (QuickTokenKind::BooleanOp, "and"),
+                (QuickTokenKind::FieldKey, "after:"),
+                (QuickTokenKind::Value, "2020"),
+                (QuickTokenKind::BooleanOp, "or"),
+                (QuickTokenKind::BooleanOp, "not"),
+                (QuickTokenKind::FieldKey, "tag:"),
+                (QuickTokenKind::QuotedValue, r#""to read""#),
+            ]
+        );
+
+        assert_eq!(
+            collect(r#"creator is lovelace and title contains "analytical engine""#),
+            vec![
+                (QuickTokenKind::FieldKey, "creator"),
+                (QuickTokenKind::Operator, "is"),
+                (QuickTokenKind::Value, "lovelace"),
+                (QuickTokenKind::BooleanOp, "and"),
+                (QuickTokenKind::FieldKey, "title"),
+                (QuickTokenKind::Operator, "contains"),
+                (QuickTokenKind::QuotedValue, r#""analytical engine""#),
+            ]
+        );
+
+        assert_eq!(
+            collect("(venue:neurips or journal:nature) && year:2024"),
+            vec![
+                (QuickTokenKind::Paren, "("),
+                (QuickTokenKind::FieldKey, "venue:"),
+                (QuickTokenKind::Value, "neurips"),
+                (QuickTokenKind::BooleanOp, "or"),
+                (QuickTokenKind::FieldKey, "journal:"),
+                (QuickTokenKind::Value, "nature"),
+                (QuickTokenKind::Paren, ")"),
+                (QuickTokenKind::BooleanOp, "&&"),
+                (QuickTokenKind::FieldKey, "year:"),
+                (QuickTokenKind::Value, "2024"),
+            ]
+        );
+
+        assert_eq!(
+            collect("doi:10.1000/foo:bar"),
+            vec![
+                (QuickTokenKind::FieldKey, "doi:"),
+                (QuickTokenKind::Value, "10.1000/foo:bar"),
+            ]
+        );
+
+        assert_eq!(
+            collect("-tag:draft"),
+            vec![
+                (QuickTokenKind::BooleanOp, "-"),
+                (QuickTokenKind::FieldKey, "tag:"),
+                (QuickTokenKind::Value, "draft"),
+            ]
+        );
+
+        assert_eq!(
+            collect("creator is not smith"),
+            vec![
+                (QuickTokenKind::FieldKey, "creator"),
+                (QuickTokenKind::Operator, "is"),
+                (QuickTokenKind::BooleanOp, "not"),
+                (QuickTokenKind::Value, "smith"),
+            ]
+        );
+
+        assert!(has_structured_quick_query("author:turing"));
+        assert!(has_structured_quick_query("before:1999"));
+        assert!(has_structured_quick_query("type:book"));
+        assert!(has_structured_quick_query("publication:Nature"));
+        assert!(has_structured_quick_query(r#"collection:"ML Papers""#));
+    }
+
+    #[test]
+    fn quick_token_scanner_ignores_dois_urls_and_plain_text() {
+        for plain in [
+            "",
+            "   ",
+            "10.1000/foo:bar",
+            "https://example.com/path:123",
+            "http://doi.org/10.1000/foo:bar",
+            "war and peace",
+            "this is a title",
+            "12:30 meeting",
+            "self-attention",
+            "-2020",
+            "\"quoted phrase\"",
+            "unknown:value",
+            "title",
+        ] {
+            assert!(
+                !has_structured_quick_query(plain),
+                "expected plain query (not structured) for {plain:?}"
+            );
+        }
+
+        let doi_tokens: Vec<_> = scan_quick_tokens("10.1000/foo:bar").collect();
+        assert_eq!(
+            doi_tokens,
+            vec![QuickToken {
+                kind: QuickTokenKind::Plain,
+                text: "10.1000/foo:bar",
+            }]
+        );
+
+        let url_tokens: Vec<_> = scan_quick_tokens("https://example.com/a:b").collect();
+        assert_eq!(
+            url_tokens,
+            vec![QuickToken {
+                kind: QuickTokenKind::Plain,
+                text: "https://example.com/a:b",
+            }]
+        );
+    }
+
+    #[test]
+    fn quick_token_scanner_handles_utf8_and_unclosed_quotes() {
+        let tokens: Vec<_> = scan_quick_tokens(r#"title:"日本語 test"#).collect();
+        assert_eq!(
+            tokens,
+            vec![
+                QuickToken {
+                    kind: QuickTokenKind::FieldKey,
+                    text: "title:",
+                },
+                QuickToken {
+                    kind: QuickTokenKind::QuotedValue,
+                    text: r#""日本語 test"#,
+                },
+            ]
+        );
     }
 }

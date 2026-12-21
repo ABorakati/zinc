@@ -15,9 +15,14 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::SqlBackend;
 use zn_db::db::collections::Collection;
 use zn_db::db::items::{list_items, ExtraFilter, ItemSummary, ListOptions};
-use zn_search::searches::eval::{compile_search, CompiledSearch};
+use zn_search::searches::eval::{
+    compile_saved_search_def, compile_search, compile_search_for_level, CompiledSearch,
+};
 use zn_search::searches::store::{create_saved_search, update_saved_search};
-use zn_search::searches::types::{MatchMode, SearchCondition, SearchDefinition, SearchOptions};
+use zn_search::searches::types::{
+    MatchMode, SavedSearchDef as EngineSavedSearchDef, SearchCondition, SearchDefinition,
+    SearchOptions,
+};
 
 use super::{AppState, SystemClock};
 use crate::types::{
@@ -32,7 +37,7 @@ pub use zn_search::searches::catalogue::{
     PERIOD_UNITS,
 };
 pub use zn_search::searches::eval::FieldKind;
-pub use zn_search::searches::types::Operator;
+pub use zn_search::searches::types::{ConditionGroup, ConditionNode, Operator, SearchResultLevel};
 
 /// What the Advanced Search window shows while its conditions change.
 #[derive(Debug, Clone, Default)]
@@ -385,6 +390,8 @@ impl AppState {
 
         self.services.acknowledge_db_self_write();
         self.active_advanced_search = None;
+        self.active_advanced_search_tree = None;
+        self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
         self.apply_saved_search_update_sync_full(&saved_key, final_name, match_all, active, options);
         self.set_view(LibraryView::SavedSearch(saved_key), cx);
         self.toast(
@@ -479,6 +486,8 @@ impl AppState {
             );
             return;
         }
+        self.active_advanced_search_tree = None;
+        self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
         self.active_advanced_search = Some(ActiveAdvancedSearch {
             match_all,
             conditions: active,
@@ -494,9 +503,59 @@ impl AppState {
         cx.notify();
     }
 
+    /// Run a nested boolean condition-tree advanced search (optionally targeting attachments,
+    /// annotations, or notes) without saving it to the sidebar.
+    pub fn run_advanced_search_tree(
+        &mut self,
+        tree: ConditionGroup,
+        result_level: SearchResultLevel,
+        options: Vec<AdvancedSearchOptionFlag>,
+        cx: &mut Context<Self>,
+    ) {
+        if tree.count_leaves() == 0 {
+            self.toast("Add at least one search condition", None, ToastKind::Error, cx);
+            return;
+        }
+        let saved_opts = SavedSearchOptions {
+            include_parents_and_children: options
+                .contains(&AdvancedSearchOptionFlag::IncludeParentsAndChildren),
+            search_subcollections: options
+                .contains(&AdvancedSearchOptionFlag::SearchSubcollections),
+            top_level_only: options.contains(&AdvancedSearchOptionFlag::TopLevelOnly),
+            include_trash: options.contains(&AdvancedSearchOptionFlag::IncludeTrash),
+        };
+        if let Err(err) = compile_tree_extra_filter(&*self.db, &tree, result_level, saved_opts) {
+            self.toast(
+                "This search cannot run",
+                Some(err.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        self.active_advanced_search_tree = Some(tree.clone());
+        self.active_advanced_search_level = result_level;
+        self.active_advanced_search = Some(ActiveAdvancedSearch {
+            match_all: tree.match_all,
+            conditions: Vec::new(),
+            options: saved_opts,
+        });
+        if !matches!(self.active_tab, ActiveTab::NewTab(_)) {
+            self.select_tab(ActiveTab::Library, cx);
+        }
+        if self.view == LibraryView::Duplicates {
+            self.view = LibraryView::MyLibrary;
+        }
+        self.reload_items_async_or_sync(cx);
+        cx.notify();
+    }
+
     /// Clear the active ad-hoc advanced search filter and reload the list.
     pub fn clear_advanced_search(&mut self, cx: &mut Context<Self>) {
-        if self.active_advanced_search.take().is_some() {
+        let had_flat = self.active_advanced_search.take().is_some();
+        let had_tree = self.active_advanced_search_tree.take().is_some();
+        self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
+        if had_flat || had_tree {
             self.reload_items_async_or_sync(cx);
             cx.notify();
         }
@@ -563,7 +622,9 @@ impl AppState {
     pub fn clear_search_filters(&mut self, cx: &mut Context<Self>) {
         let had_query = !self.filter_query.is_empty();
         let had_adv = self.active_advanced_search.take().is_some();
-        if !had_query && !had_adv {
+        let had_tree = self.active_advanced_search_tree.take().is_some();
+        self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
+        if !had_query && !had_adv && !had_tree {
             return;
         }
         if had_query {
@@ -581,7 +642,8 @@ impl AppState {
     pub fn clear_all_active_filters(&mut self, cx: &mut Context<Self>) {
         let changed = !self.filter_query.is_empty()
             || !self.tag_filter.is_empty()
-            || self.active_advanced_search.is_some();
+            || self.active_advanced_search.is_some()
+            || self.active_advanced_search_tree.is_some();
         if !changed {
             return;
         }
@@ -590,6 +652,8 @@ impl AppState {
         self.fulltext_total = 0;
         self.tag_filter.clear();
         self.active_advanced_search = None;
+        self.active_advanced_search_tree = None;
+        self.active_advanced_search_level = SearchResultLevel::TopLevelItems;
         self.search_pending = false;
         self.search_generation = self.search_generation.wrapping_add(1);
         self.reload_items_async_or_sync(cx);
@@ -696,6 +760,95 @@ pub fn apply_view_filter(
     });
 }
 
+/// Compile a nested condition tree and result level into an [`ExtraFilter`] over `items i`.
+pub fn compile_tree_extra_filter(
+    db: &dyn SqlBackend,
+    tree: &ConditionGroup,
+    result_level: SearchResultLevel,
+    options: SavedSearchOptions,
+) -> CoreResult<ExtraFilter> {
+    let def = EngineSavedSearchDef {
+        conditions: Vec::new(),
+        condition_tree: Some(tree.clone()),
+        options: to_options(tree.match_all, options),
+        result_level,
+    };
+    if result_level == SearchResultLevel::TopLevelItems {
+        let compiled = compile_saved_search_def(db, &def, now_ms())?;
+        return Ok(ExtraFilter {
+            sql: compiled.sql,
+            params: compiled.params,
+            include_trash: compiled.include_trash,
+        });
+    }
+    let compiled = compile_search_for_level(db, &def, now_ms())?;
+    if compiled.empty {
+        return Ok(ExtraFilter {
+            sql: "0".to_owned(),
+            params: Vec::new(),
+            include_trash: compiled.include_trash,
+        });
+    }
+    let sql = match result_level {
+        SearchResultLevel::TopLevelItems => compiled.where_sql,
+        SearchResultLevel::Attachments => format!(
+            "i.key IN (SELECT COALESCE(a_lvl.parent_key, a_lvl.key) FROM items a_lvl WHERE a_lvl.key IN (SELECT {key} FROM {from} WHERE {wh}))",
+            key = compiled.key_expr,
+            from = compiled.from_sql,
+            wh = compiled.where_sql,
+        ),
+        SearchResultLevel::Notes => format!(
+            "i.key IN (SELECT COALESCE(n_lvl.parent_key, n_lvl.key) FROM items n_lvl WHERE n_lvl.key IN (SELECT {key} FROM {from} WHERE {wh}))",
+            key = compiled.key_expr,
+            from = compiled.from_sql,
+            wh = compiled.where_sql,
+        ),
+        SearchResultLevel::Annotations => format!(
+            "i.key IN (SELECT COALESCE(att_lvl.parent_key, att_lvl.key) FROM annotations an_lvl JOIN items att_lvl ON att_lvl.key = an_lvl.attachment_key WHERE an_lvl.key IN (SELECT {key} FROM {from} WHERE {wh}))",
+            key = compiled.key_expr,
+            from = compiled.from_sql,
+            wh = compiled.where_sql,
+        ),
+    };
+    Ok(ExtraFilter {
+        sql,
+        params: compiled.params,
+        include_trash: compiled.include_trash,
+    })
+}
+
+/// Apply an active nested advanced-search tree predicate onto `opts.extra_filter`, AND-combining
+/// with any existing view predicate.
+pub fn apply_active_advanced_tree_filter(
+    db: &dyn SqlBackend,
+    tree: &ConditionGroup,
+    result_level: SearchResultLevel,
+    options: SavedSearchOptions,
+    opts: &mut ListOptions,
+) {
+    let next = compile_tree_extra_filter(db, tree, result_level, options).unwrap_or_else(|_| {
+        ExtraFilter {
+            sql: "0".to_owned(),
+            params: Vec::new(),
+            include_trash: options.include_trash,
+        }
+    });
+    and_extra_filter(opts, next);
+}
+
+/// AND-combine `next` onto `opts.extra_filter`.
+pub(super) fn and_extra_filter(opts: &mut ListOptions, next: ExtraFilter) {
+    opts.extra_filter = Some(match opts.extra_filter.take() {
+        None => next,
+        Some(mut prev) => {
+            prev.sql = format!("({}) AND ({})", prev.sql, next.sql);
+            prev.params.extend(next.params);
+            prev.include_trash = prev.include_trash || next.include_trash;
+            prev
+        }
+    });
+}
+
 /// Apply an active ad-hoc advanced search predicate onto `opts.extra_filter`, AND-combining with
 /// any existing view predicate (e.g. a saved search view).
 pub fn apply_active_advanced_filter(
@@ -711,13 +864,5 @@ pub fn apply_active_advanced_filter(
         options: adv.options,
     };
     let next = extra_filter(db, &def);
-    opts.extra_filter = Some(match opts.extra_filter.take() {
-        None => next,
-        Some(mut prev) => {
-            prev.sql = format!("({}) AND ({})", prev.sql, next.sql);
-            prev.params.extend(next.params);
-            prev.include_trash = prev.include_trash || next.include_trash;
-            prev
-        }
-    });
+    and_extra_filter(opts, next);
 }

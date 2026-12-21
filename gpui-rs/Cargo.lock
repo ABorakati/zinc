@@ -11197,6 +11197,7 @@ dependencies = [
  "zn-io",
  "zn-notes",
  "zn-ops",
+ "zn-plugin-sup",
  "zn-search",
  "zn-services",
  "zn-speech",
