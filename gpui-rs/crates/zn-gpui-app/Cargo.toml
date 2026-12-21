@@ -20,8 +20,6 @@ default = ["velopack"]
 # Live code patching under `dx serve --hot-patch` (debug builds only; the GPUI build script
 # leaves it out of release builds): GPUI connects to the dx server and swaps in patched code.
 hot-reload = ["zn-ui-theme/hot-reload", "gpui/hot-reload"]
-# citeproc-js on V8 on desktop (much faster than QuickJS; adds ~45 MB). Without it, QuickJS.
-v8 = ["zn-cite-runtime/v8"]
 # Cross-platform desktop auto-updater via Velopack (Windows, macOS, Linux).
 velopack = ["dep:velopack", "zn-ui-settings/velopack"]
 

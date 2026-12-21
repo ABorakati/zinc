@@ -1,5 +1,5 @@
-//! Discovery, catalogue, custom installer, and loading of `citeproc_commonjs.js`,
-//! CSL styles, and CSL locales.
+//! Discovery, catalogue, custom installer, and loading of the optional `zinc-citeproc-worker`
+//! binary, CSL styles, and CSL locales.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -79,21 +79,22 @@ impl StyleCatalogEntry {
 
 /// User-supplied vendor directory inside Zinc's data folder (`<data_dir>/vendor`).
 ///
-/// Users can optionally drop `citeproc_commonjs.js` here (or in `<exe_dir>/vendor/`, or point
-/// `ZN_CITEPROC_JS` to it) to enable the optional `citeproc-js` citation engine without modifying
-/// the installed application bundle.
+/// Users can optionally install `zinc-citeproc-worker` here (or in `<exe_dir>/vendor/`, or point
+/// `ZN_CITEPROC_WORKER` to it) to enable the optional `citeproc-js` citation engine without
+/// modifying the installed application bundle.
 pub fn user_vendor_dir() -> PathBuf {
     app_data_dir().join("vendor")
 }
 
 /// Human-readable guidance shown when the optional `citeproc-js` runtime is requested but
-/// `citeproc_commonjs.js` is not installed.
+/// `zinc-citeproc-worker` is not installed.
 pub fn citeproc_js_install_hint() -> String {
-    let user_path = user_vendor_dir().join("citeproc_commonjs.js");
+    let worker = crate::citeproc_install::CITEPROC_WORKER_FILENAME;
+    let user_path = user_vendor_dir().join(worker);
     format!(
         "Optional citeproc-js runtime not found (Zinc uses built-in citeproc-rs by default). \
-         Download it automatically in Settings > Cite > Formatting mode, place citeproc_commonjs.js at {} \
-         (or <exe_dir>/vendor/citeproc_commonjs.js), or set ZN_CITEPROC_JS.",
+         Download it automatically in Settings > Cite > Formatting mode, place {worker} at {} \
+         (or <exe_dir>/vendor/{worker}), or set ZN_CITEPROC_WORKER.",
         user_path.display()
     )
 }
@@ -116,22 +117,28 @@ fn app_data_dir() -> PathBuf {
     app_config_dir()
 }
 
-/// Discover optional `citeproc_commonjs.js` on disk.
+/// Discover optional `zinc-citeproc-worker` on disk.
 ///
 /// Search order:
-/// 1. `ZN_CITEPROC_JS` environment variable (`off` / `none` / `0` explicitly disables discovery)
+/// 1. `ZN_CITEPROC_WORKER` (then `ZN_CITEPROC_JS`) environment variable (`off` / `none` / `0` /
+///    `false` explicitly disables discovery; `wsl:<linux-path>` is accepted on Windows)
 /// 2. User-supplied vendor directories in Zinc's data/config/library directories:
-///    - `<data_dir>/vendor/citeproc_commonjs.js` (and `vendor/citeproc/citeproc_commonjs.js`)
-///    - `<config_dir>/vendor/citeproc_commonjs.js` (and `vendor/citeproc/citeproc_commonjs.js`)
-///    - `<library_dir>/vendor/citeproc_commonjs.js` (when a library directory is registered)
+///    - `<base>/vendor/<worker>` and `<base>/vendor/citeproc/<worker>`
 /// 3. Packaged app/install vendor directories relative to the executable:
 ///    - `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
 ///    - `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
-///    - `<exe_dir>/vendor/` (Windows / portable bundle)
-/// 4. Development checkout `gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
+///    - `<exe_dir>/vendor/` and `<exe_dir>/` (Windows / portable bundle)
+/// 4. Development checkout `gpui-rs/assets/vendor/citeproc/<worker>` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_citeproc_js() -> Option<PathBuf> {
-    let env_override = env::var("ZN_CITEPROC_JS").ok();
+    let env_override = env::var("ZN_CITEPROC_WORKER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            env::var("ZN_CITEPROC_JS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
     let mut user_bases = Vec::new();
     if let Some(override_dir) = zn_base::util::platform_dirs::data_dir_override() {
         user_bases.push(override_dir.clone());
@@ -156,8 +163,10 @@ pub fn discover_citeproc_js() -> Option<PathBuf> {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let cwd = env::current_dir().ok();
+    let worker = crate::citeproc_install::CITEPROC_WORKER_FILENAME;
     let manifest_rel = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/vendor/citeproc/citeproc_commonjs.js");
+        .join("../../assets/vendor/citeproc")
+        .join(worker);
     discover_citeproc_js_with(
         env_override.as_deref(),
         &user_bases,
@@ -168,6 +177,11 @@ pub fn discover_citeproc_js() -> Option<PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_wsl_worker_spec(raw: &str) -> bool {
+    cfg!(windows) && raw.starts_with("wsl:") && raw.len() > 4
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn discover_citeproc_js_with(
     env_override: Option<&str>,
     user_bases: &[PathBuf],
@@ -175,6 +189,7 @@ pub(crate) fn discover_citeproc_js_with(
     cwd: Option<&Path>,
     manifest_rel: Option<&Path>,
 ) -> Option<PathBuf> {
+    let worker = crate::citeproc_install::CITEPROC_WORKER_FILENAME;
     if let Some(raw) = env_override {
         let trimmed = raw.trim();
         if matches!(
@@ -182,6 +197,9 @@ pub(crate) fn discover_citeproc_js_with(
             "0" | "off" | "none" | "false"
         ) {
             return None;
+        }
+        if is_wsl_worker_spec(trimmed) {
+            return Some(PathBuf::from(trimmed));
         }
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed);
@@ -193,8 +211,8 @@ pub(crate) fn discover_citeproc_js_with(
 
     for base in user_bases {
         for rel in [
-            "vendor/citeproc_commonjs.js",
-            "vendor/citeproc/citeproc_commonjs.js",
+            format!("vendor/{worker}"),
+            format!("vendor/citeproc/{worker}"),
         ] {
             let candidate = base.join(rel);
             if candidate.is_file() {
@@ -204,23 +222,24 @@ pub(crate) fn discover_citeproc_js_with(
     }
 
     if let Some(exe_dir) = exe_dir {
-        for rel in [
-            "../Resources/vendor/citeproc_commonjs.js",
-            "../Resources/vendor/citeproc/citeproc_commonjs.js",
-            "../share/zinc/vendor/citeproc_commonjs.js",
-            "../share/zinc/vendor/citeproc/citeproc_commonjs.js",
-            "../share/zinc-gpui/vendor/citeproc_commonjs.js",
-            "../share/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
-            "../lib/zinc-gpui/vendor/citeproc_commonjs.js",
-            "../lib/zinc-gpui/vendor/citeproc/citeproc_commonjs.js",
-            "../lib/zinc/vendor/citeproc_commonjs.js",
-            "../lib/zinc/vendor/citeproc/citeproc_commonjs.js",
-            "../lib/Zinc/vendor/citeproc_commonjs.js",
-            "../lib/Zinc/vendor/citeproc/citeproc_commonjs.js",
-            "vendor/citeproc_commonjs.js",
-            "vendor/citeproc/citeproc_commonjs.js",
+        for prefix in [
+            "../Resources/vendor",
+            "../Resources/vendor/citeproc",
+            "../share/zinc/vendor",
+            "../share/zinc/vendor/citeproc",
+            "../share/zinc-gpui/vendor",
+            "../share/zinc-gpui/vendor/citeproc",
+            "../lib/zinc-gpui/vendor",
+            "../lib/zinc-gpui/vendor/citeproc",
+            "../lib/zinc/vendor",
+            "../lib/zinc/vendor/citeproc",
+            "../lib/Zinc/vendor",
+            "../lib/Zinc/vendor/citeproc",
+            "vendor",
+            "vendor/citeproc",
+            ".",
         ] {
-            let candidate = exe_dir.join(rel);
+            let candidate = exe_dir.join(prefix).join(worker);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -229,7 +248,9 @@ pub(crate) fn discover_citeproc_js_with(
 
     if let Some(cwd) = cwd {
         for ancestor in cwd.ancestors().take(6) {
-            let candidate = ancestor.join("gpui-rs/assets/vendor/citeproc/citeproc_commonjs.js");
+            let candidate = ancestor
+                .join("gpui-rs/assets/vendor/citeproc")
+                .join(worker);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -351,33 +372,6 @@ pub fn set_library_styles_dir(dir: Option<PathBuf>) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn library_styles_dir() -> Option<PathBuf> {
     LIBRARY_STYLES_DIR.lock().ok().and_then(|slot| slot.clone())
-}
-
-/// Folder for first-use QuickJS bytecode caches (app cache area, never the library folder).
-/// `ZN_JS_CACHE_DIR` overrides it; set it to `off`, `0` or empty to disable the cache.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn js_bytecode_cache_dir() -> Option<PathBuf> {
-    if let Ok(custom) = env::var("ZN_JS_CACHE_DIR") {
-        let t = custom.trim();
-        return match t {
-            "" | "off" | "0" => None,
-            _ => Some(PathBuf::from(t)),
-        };
-    }
-    Some(app_config_dir().join("cache"))
-}
-
-/// Per-install secret that authenticates bytecode cache files (see `js_bytecode`). It lives in the
-/// app config area, outside the cache folder; with `ZN_JS_CACHE_DIR` set it sits in that folder.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn js_bytecode_secret_path() -> PathBuf {
-    if let Ok(custom) = env::var("ZN_JS_CACHE_DIR") {
-        let t = custom.trim();
-        if !matches!(t, "" | "off" | "0") {
-            return PathBuf::from(t).join("js-cache.key");
-        }
-    }
-    app_config_dir().join("js-cache.key")
 }
 
 fn is_valid_repo_style_id(id: &str) -> bool {

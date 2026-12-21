@@ -3,51 +3,39 @@
 //! Combines:
 //! - Default engine: `citeproc-rs`, a pure-Rust port of `citeproc-js`, built into both desktop
 //!   and browser (`wasm32`) builds with persistent per-document sessions (`ZincDocSession`).
-//! - Optional engine: `citeproc-js` on a persistent warm background worker thread with LRU-cached
-//!   `CSL.Engine` instances, running on V8 (cargo feature `v8`, see `v8_worker`) or pure-Rust
-//!   Brimstone (`brimstone_core`, always built in; `ZN_CITE_JS_ENGINE=brimstone`, and the fallback
-//!   if V8 cannot start). Enabled automatically whenever a user supplies `citeproc_commonjs.js` via
-//!   `ZN_CITEPROC_JS`, `<data_dir>/vendor/citeproc_commonjs.js`,
-//!   `<config_dir>/vendor/citeproc_commonjs.js`, or `<exe_dir>/vendor/citeproc_commonjs.js`. In
-//!   the browser edition (`wasm32`), `citeproc-js` is enabled if the page loads `citeproc-web.js`
-//!   before the wasm app starts (see `web_citeproc`).
+//! - Optional engine: `citeproc-js` hosted by the Static Hermes (`zinc-citeproc-worker`)
+//!   NDJSON v1 sidecar process with LRU-cached `CSL.Engine` instances. Enabled automatically when
+//!   `zinc-citeproc-worker[.exe]` is supplied via `ZN_CITEPROC_WORKER` (or `ZN_CITEPROC_JS`),
+//!   `<data_dir>/vendor/`, `<config_dir>/vendor/`, or `<exe_dir>/vendor/`. In the browser edition
+//!   (`wasm32`), `citeproc-js` is enabled if the page loads `citeproc-web.js` before the wasm app
+//!   starts (see `web_citeproc`).
 //! - Quick-preview / fallback engine: `zn-cite` (pure-Rust Hayagriva CSL 1.0.2 processor).
 //! - Better BibTeX citekey generation via `zn-bbt`.
 
 pub mod cite_session;
-#[cfg(not(target_arch = "wasm32"))]
-mod cite_session_qjs;
-#[cfg(all(feature = "v8", not(target_arch = "wasm32")))]
-mod cite_session_v8;
 #[cfg(target_arch = "wasm32")]
 mod cite_session_web;
 pub mod citeproc_install;
 pub mod citeproc_js;
 pub mod clipboard_refresh;
-#[cfg(not(target_arch = "wasm32"))]
-mod collation;
 pub mod csl_convert;
 pub mod doc_scanner;
 pub mod doc_scanner_ooxml;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod js_bytecode;
-#[cfg(not(target_arch = "wasm32"))]
 mod js_host;
-#[cfg(not(target_arch = "wasm32"))]
-mod quickjs_worker;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod resilience_tests;
+#[cfg(not(target_arch = "wasm32"))]
+mod shermes_worker;
 mod styles;
 pub mod universal_cite;
-#[cfg(all(feature = "v8", not(target_arch = "wasm32")))]
-mod v8_worker;
 #[cfg(target_arch = "wasm32")]
 mod web_citeproc;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker_health;
 
 use std::collections::HashMap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -68,8 +56,8 @@ pub use cite_session::{
 };
 pub use citeproc_install::{
     CITEPROC_JS_FILENAME, CITEPROC_JS_TARBALL_SHA256, CITEPROC_JS_TARBALL_URL,
-    CITEPROC_JS_VERSION, CiteprocJsInstallResult, CiteprocJsSource, CiteprocJsStatus,
-    CiteprocSourceInfo, citeproc_js_status,
+    CITEPROC_JS_VERSION, CITEPROC_WORKER_FILENAME, CiteprocJsInstallResult, CiteprocJsSource,
+    CiteprocJsStatus, CiteprocSourceInfo, citeproc_js_status,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use citeproc_install::{
@@ -98,9 +86,7 @@ pub use universal_cite::{
     format_scannable_cluster, normalize_latex_command, wrap_citation_html_with_anchor,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use js_host::precompile_citeproc_files;
-#[cfg(not(target_arch = "wasm32"))]
-pub use quickjs_worker::compile_bytecode_cache;
+pub use js_host::{compile_bytecode_cache, precompile_citeproc_files};
 pub use styles::{
     RepoStyleEntry, StyleCatalogEntry, StyleInfo, ZOTERO_STYLE_DOWNLOAD_BASE,
     ZOTERO_STYLES_INDEX_URL, citeproc_js_install_hint, csl_locale_xml,
@@ -176,9 +162,9 @@ fn log_web_fallback_once(err: &anyhow::Error) {
 /// Which citation formatting backend to use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CiteRuntimeEngine {
-    /// Optional `citeproc-js` runtime: a persistent warm V8/Brimstone worker thread on desktop
-    /// (when user-supplied `citeproc_commonjs.js` is present) or the page's JS engine in the
-    /// browser (when `citeproc-web.js` is loaded).
+    /// Optional `citeproc-js` runtime: a persistent Static Hermes (`zinc-citeproc-worker`)
+    /// sidecar process on desktop or the page's JS engine in the browser (when `citeproc-web.js`
+    /// is loaded).
     CiteprocJs,
     /// Pure-Rust Hayagriva CSL processor (`zn-cite`).
     Hayagriva,
@@ -204,15 +190,11 @@ fn engine_from_code(code: u8) -> CiteRuntimeEngine {
 }
 
 /// JavaScript engine running citeproc-js on desktop (ignored in the browser, which uses the
-/// page's engine). Both format identically; V8 is faster, Brimstone is pure Rust and always built
-/// in.
+/// page's engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CiteJsBackend {
-    /// V8 (cargo feature `v8`): the desktop default when built in.
-    V8,
-    /// Native pure-Rust Brimstone (`brimstone_core`): always built in; the fallback if V8 cannot
-    /// start. Variant name preserved for saved-preferences compatibility.
-    QuickJs,
+    /// Static Hermes ahead-of-time compiled sidecar worker (`zinc-citeproc-worker`).
+    StaticHermes,
 }
 
 /// Output representation for formatted citations and bibliographies.
@@ -565,9 +547,9 @@ pub(crate) fn format_citeproc_rs_bibliography(
 }
 
 impl CiteRuntime {
-    /// Initialize the citation runtime, discovering `citeproc_commonjs.js`, CSL styles, and
-    /// locales. The desktop `citeproc-js` worker thread starts lazily on first citation call
-    /// so application startup stays instantaneous and uses zero JS heap until needed.
+    /// Initialize the citation runtime, discovering `zinc-citeproc-worker`, CSL styles, and
+    /// locales. The desktop sidecar worker starts lazily on first citation call so application
+    /// startup stays instantaneous.
     pub fn new() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -575,7 +557,7 @@ impl CiteRuntime {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            Self::with_js_backend(CiteJsBackend::QuickJs)
+            Self::with_js_backend(CiteJsBackend::StaticHermes)
         }
     }
 
@@ -593,7 +575,7 @@ impl CiteRuntime {
         #[cfg(target_arch = "wasm32")]
         {
             Self::with_js_backend_and_styles(
-                CiteJsBackend::QuickJs,
+                CiteJsBackend::StaticHermes,
                 StyleRegistry::bundled_deferred(),
             )
         }
@@ -605,8 +587,7 @@ impl CiteRuntime {
         self.styles.ensure_disk_styles_loaded();
     }
 
-    /// Like [`Self::new`], running citeproc-js on `backend` on desktop (QuickJS when `backend`
-    /// is not built in or fails to start). Ignored in the browser.
+    /// Like [`Self::new`], configuring the desktop citeproc-js backend. Ignored in the browser.
     pub fn with_js_backend(backend: CiteJsBackend) -> Self {
         Self::with_js_backend_and_styles(backend, StyleRegistry::load())
     }
@@ -617,8 +598,10 @@ impl CiteRuntime {
             let citeproc_path = discover_citeproc_js();
             if citeproc_path.is_none() {
                 log::info!(
-                    "optional citeproc_commonjs.js not found; using built-in citeproc-rs by default \
-                     (set ZN_CITEPROC_JS or place citeproc_commonjs.js in {} to enable citeproc-js)",
+                    "optional {} not found; using built-in citeproc-rs by default \
+                     (set ZN_CITEPROC_WORKER or place {} in {} to enable citeproc-js)",
+                    CITEPROC_WORKER_FILENAME,
+                    CITEPROC_WORKER_FILENAME,
                     user_vendor_dir().display()
                 );
             }
@@ -632,11 +615,7 @@ impl CiteRuntime {
                 sessions: Default::default(),
                 citeproc_path: RwLock::new(citeproc_path),
                 citeproc: Mutex::new(WorkerSlot::default()),
-                js_backend: if backend.is_built_in() {
-                    backend
-                } else {
-                    CiteJsBackend::QuickJs
-                },
+                js_backend: backend,
                 js_timeout: worker_health::request_timeout_from_env(),
                 spawn_retry_after: SPAWN_RETRY_AFTER,
             }
@@ -787,12 +766,7 @@ impl CiteRuntime {
         {
             return None;
         }
-        match CiteprocHost::spawn(
-            &path,
-            self.js_backend,
-            self.v8_warm_styles(),
-            self.js_timeout,
-        ) {
+        match CiteprocHost::spawn(&path, self.js_backend, self.js_timeout) {
             Ok(host) => {
                 let host = Arc::new(host);
                 slot.host = Some(Arc::clone(&host));
@@ -845,33 +819,11 @@ impl CiteRuntime {
         }
     }
 
-    /// Styles whose engines the V8 cache snapshot holds prebuilt: opt-in with
-    /// `ZN_CITE_V8_WARM_SNAPSHOT=<style id>[,<style id>...]` (`1` means `apa`), each in its
-    /// default locale. Costs a few seconds once and ~30 MB of cache per APA-sized style.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn v8_warm_styles(&self) -> Vec<(String, String)> {
-        let Ok(spec) = std::env::var("ZN_CITE_V8_WARM_SNAPSHOT") else {
-            return Vec::new();
-        };
-        spec.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "0" && *s != "off")
-            .filter_map(|id| {
-                let id = if id == "1" { "apa" } else { id };
-                let (xml, locale) = self.styles.resolve_style(id).ok()?;
-                Some((xml, self.styles.locale_xml(&locale).into_owned()))
-            })
-            .collect()
-    }
-
     /// Warm up citeproc-js for `style_id` in the background so the next citation in that style is
-    /// fast: starts the worker if needed (loading the precompiled bytecode), then builds and
-    /// caches the `CSL.Engine` for the style and `locale` (`None`: the style's default locale,
-    /// which is what [`Self::format_items`] uses). Returns at once; safe to call again (an
-    /// already warm engine is reused). A format call that arrives mid-warm-up waits for the
-    /// worker and reuses the engine instead of building a second one. Logs and gives up on an
-    /// unknown style or a missing citeproc-js. No-op in the browser (the page's JS runs
-    /// citeproc-js there).
+    /// fast: starts the sidecar worker if needed, then builds and caches the `CSL.Engine` for the
+    /// style and `locale` (`None`: the style's default locale, which is what [`Self::format_items`]
+    /// uses). Returns at once; safe to call again (an already warm engine is reused). No-op in the
+    /// browser (the page's JS runs citeproc-js there).
     pub fn prewarm(self: &Arc<Self>, style_id: &str, locale: Option<&str>) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -950,21 +902,20 @@ impl CiteRuntime {
         self.styles.search_styles(query, category)
     }
 
-    /// Legacy bytecode compilation entry point; reports the install hint when `citeproc_commonjs.js`
-    /// is absent, and explains that native Brimstone loads source directly when present.
+    /// Legacy bytecode compilation entry point; reports the install hint when the worker binary
+    /// is absent, and explains that Static Hermes compiles citeproc-js ahead of time when present.
     pub fn compile_citeproc_bytecode(&self) -> Result<Vec<u8>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let path = self
-                .current_citeproc_path()
-                .ok_or_else(|| anyhow!("{}", citeproc_js_install_hint()))?;
-            let source = fs::read_to_string(&path)?;
-            compile_bytecode_cache(&source)
+            if self.current_citeproc_path().is_none() {
+                return Err(anyhow!("{}", citeproc_js_install_hint()));
+            }
+            compile_bytecode_cache("")
         }
         #[cfg(target_arch = "wasm32")]
         {
             Err(anyhow!(
-                "citeproc_commonjs.js is not available on wasm32 targets"
+                "zinc-citeproc-worker is not available on wasm32 targets"
             ))
         }
     }
@@ -1937,8 +1888,9 @@ pub(crate) fn require_citeproc_path() -> Option<PathBuf> {
     }
     if std::env::var_os("CI").is_some() || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some() {
         panic!(
-            "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
-             (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+            "{} not found while CI or ZN_PARITY_REQUIRE_JS is set \
+             (set ZN_CITEPROC_WORKER or install {})",
+            CITEPROC_WORKER_FILENAME, CITEPROC_WORKER_FILENAME
         );
     }
     None
@@ -1958,8 +1910,9 @@ mod tests {
         }
         if std::env::var_os("CI").is_some() || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some() {
             panic!(
-                "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
-                 (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+                "{} not found while CI or ZN_PARITY_REQUIRE_JS is set \
+                 (set ZN_CITEPROC_WORKER or install {})",
+                CITEPROC_WORKER_FILENAME, CITEPROC_WORKER_FILENAME
             );
         }
         false
@@ -2294,11 +2247,11 @@ mod tests {
     }
 
     #[test]
-    fn compile_bytecode_cache_reports_unsupported_for_brimstone() {
+    fn compile_bytecode_cache_reports_unsupported_for_static_hermes() {
         let err = compile_bytecode_cache("module.exports = { version: '1.0' };")
-            .expect_err("Brimstone loads source directly without QuickJS bytecode");
+            .expect_err("Static Hermes compiles citeproc-js ahead of time");
         assert!(
-            err.to_string().contains("Brimstone"),
+            err.to_string().contains("Static Hermes"),
             "unexpected error: {err}"
         );
     }
@@ -3001,7 +2954,7 @@ mod tests {
                     .as_deref()
                     .expect("expected helpful optional-runtime message when citeproc-js is absent");
                 assert!(
-                    msg.contains("ZN_CITEPROC_JS") && msg.contains("citeproc_commonjs.js"),
+                    msg.contains("ZN_CITEPROC_WORKER") && msg.contains(CITEPROC_WORKER_FILENAME),
                     "unexpected missing citeproc-js message: {msg}"
                 );
             }
@@ -3170,8 +3123,8 @@ mod tests {
             .expect("citeproc-js preview should report missing optional bundle");
         assert!(
             err.contains("citeproc-rs")
-                && err.contains("citeproc_commonjs.js")
-                && err.contains("ZN_CITEPROC_JS"),
+                && err.contains(CITEPROC_WORKER_FILENAME)
+                && err.contains("ZN_CITEPROC_WORKER"),
             "unexpected hint: {err}"
         );
         assert!(preview.citeproc_rs.error.is_none());
@@ -3182,8 +3135,8 @@ mod tests {
             .compile_citeproc_bytecode()
             .expect_err("compile_citeproc_bytecode should fail cleanly when absent");
         assert!(
-            bc_err.to_string().contains("ZN_CITEPROC_JS")
-                && bc_err.to_string().contains("citeproc_commonjs.js"),
+            bc_err.to_string().contains("ZN_CITEPROC_WORKER")
+                && bc_err.to_string().contains(CITEPROC_WORKER_FILENAME),
             "unexpected bytecode error: {bc_err}"
         );
     }
@@ -3221,9 +3174,9 @@ mod tests {
         fs::create_dir_all(exe_dir.join("vendor")).unwrap();
         fs::create_dir_all(&env_dir).unwrap();
 
-        let data_js = data_dir.join("vendor/citeproc_commonjs.js");
-        let exe_js = exe_dir.join("vendor/citeproc_commonjs.js");
-        let env_js = env_dir.join("citeproc_commonjs.js");
+        let data_bin = data_dir.join("vendor").join(CITEPROC_WORKER_FILENAME);
+        let exe_bin = exe_dir.join("vendor").join(CITEPROC_WORKER_FILENAME);
+        let env_bin = env_dir.join(CITEPROC_WORKER_FILENAME);
 
         // Nothing present -> None.
         assert_eq!(
@@ -3232,33 +3185,33 @@ mod tests {
         );
 
         // Exe vendor found when present.
-        fs::write(&exe_js, "// exe").unwrap();
+        fs::write(&exe_bin, b"exe").unwrap();
         assert_eq!(
             styles::discover_citeproc_js_with(None, &[data_dir.clone()], Some(&exe_dir), None, None),
-            Some(exe_js.clone())
+            Some(exe_bin.clone())
         );
 
-        // User <data_dir>/vendor/citeproc_commonjs.js takes precedence over exe vendor.
-        fs::write(&data_js, "// data").unwrap();
+        // User <data_dir>/vendor/<worker> takes precedence over exe vendor.
+        fs::write(&data_bin, b"data").unwrap();
         assert_eq!(
             styles::discover_citeproc_js_with(None, &[data_dir.clone()], Some(&exe_dir), None, None),
-            Some(data_js.clone())
+            Some(data_bin.clone())
         );
 
-        // ZN_CITEPROC_JS takes precedence over everything.
-        fs::write(&env_js, "// env").unwrap();
+        // Env override takes precedence over everything.
+        fs::write(&env_bin, b"env").unwrap();
         assert_eq!(
             styles::discover_citeproc_js_with(
-                Some(env_js.to_str().unwrap()),
+                Some(env_bin.to_str().unwrap()),
                 &[data_dir.clone()],
                 Some(&exe_dir),
                 None,
                 None,
             ),
-            Some(env_js)
+            Some(env_bin)
         );
 
-        // ZN_CITEPROC_JS=off explicitly disables discovery.
+        // Env override = off explicitly disables discovery.
         assert_eq!(
             styles::discover_citeproc_js_with(
                 Some("off"),

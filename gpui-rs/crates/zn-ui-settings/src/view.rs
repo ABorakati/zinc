@@ -11418,19 +11418,21 @@ mod tests {
         let (lbl, tone, summary) = citeproc_js_status_presentation(&missing, false);
         assert_eq!(lbl, "Not installed");
         assert!(matches!(tone, BadgeTone::Muted));
-        assert!(summary.contains("195 KB"));
+        assert!(summary.contains("3 MB"));
 
-        let (busy_lbl, busy_tone, _) = citeproc_js_status_presentation(&missing, true);
+        let (busy_lbl, busy_tone, busy_summary) = citeproc_js_status_presentation(&missing, true);
         assert_eq!(busy_lbl, "Downloading…");
         assert!(matches!(busy_tone, BadgeTone::Primary));
+        assert!(busy_summary.contains("worker"));
+        assert!(!busy_summary.contains("npm"));
 
         let installed = CiteprocJsStatus {
             installed: true,
             source: CiteprocJsSource::UserVendor,
-            path: Some("/tmp/vendor/citeproc_commonjs.js".to_owned()),
+            path: Some("/tmp/vendor/zinc-citeproc-worker".to_owned()),
             default_vendor_dir: Some("/tmp/vendor".to_owned()),
             version: Some("2.4.63".to_owned()),
-            size_bytes: Some(967_493),
+            size_bytes: Some(3_000_000),
             is_user_managed: true,
         };
         let (ok_lbl, ok_tone, ok_summary) = citeproc_js_status_presentation(&installed, false);
@@ -11444,8 +11446,9 @@ mod tests {
             is_user_managed: false,
             ..installed.clone()
         };
-        let (env_lbl, _, _) = citeproc_js_status_presentation(&env_over, false);
-        assert_eq!(env_lbl, "Custom (ZN_CITEPROC_JS)");
+        let (env_lbl, _, env_summary) = citeproc_js_status_presentation(&env_over, false);
+        assert_eq!(env_lbl, "Custom (ZN_CITEPROC_WORKER)");
+        assert!(env_summary.contains("ZN_CITEPROC_WORKER"));
 
         let disabled = CiteprocJsStatus {
             installed: false,
@@ -11454,7 +11457,7 @@ mod tests {
         };
         let (dis_lbl, _, dis_summary) = citeproc_js_status_presentation(&disabled, false);
         assert_eq!(dis_lbl, "Disabled by env");
-        assert!(dis_summary.contains("ZN_CITEPROC_JS"));
+        assert!(dis_summary.contains("ZN_CITEPROC_WORKER"));
         assert!(
             !ok_summary.contains("Google Docs"),
             "citeproc-js summary must not falsely claim Google Docs integration"
@@ -11593,7 +11596,7 @@ fn citeproc_js_status_presentation(
             "Downloading…".to_owned(),
             BadgeTone::Primary,
             format!(
-                "Downloading citeproc {} from npm and verifying SHA-256…",
+                "Downloading citeproc-js {} worker and verifying SHA-256…",
                 zn_cite_runtime::CITEPROC_JS_VERSION
             ),
         );
@@ -11612,9 +11615,9 @@ fn citeproc_js_status_presentation(
             )
         }
         CiteprocJsSource::EnvOverride => (
-            "Custom (ZN_CITEPROC_JS)".to_owned(),
+            "Custom (ZN_CITEPROC_WORKER)".to_owned(),
             BadgeTone::Success,
-            "Loaded from the ZN_CITEPROC_JS environment variable.".to_owned(),
+            "Loaded from the ZN_CITEPROC_WORKER environment variable.".to_owned(),
         ),
         CiteprocJsSource::External => (
             "Installed".to_owned(),
@@ -11624,13 +11627,13 @@ fn citeproc_js_status_presentation(
         CiteprocJsSource::EnvDisabled => (
             "Disabled by env".to_owned(),
             BadgeTone::Muted,
-            "Disabled because ZN_CITEPROC_JS is set to off/0/none. Unset it to enable citeproc-js."
+            "Disabled because ZN_CITEPROC_WORKER (or ZN_CITEPROC_JS) is set to off/0/none. Unset it to enable citeproc-js."
                 .to_owned(),
         ),
         CiteprocJsSource::NotInstalled => (
             "Not installed".to_owned(),
             BadgeTone::Muted,
-            "Not bundled with Zinc's Apache-2.0 release. Download automatically (~195 KB) to enable Zotero's exact JS formatter immediately — no restart needed.".to_owned(),
+            "Not bundled with Zinc's Apache-2.0 release. Download automatically (~3 MB) to enable Zotero's exact citation formatter immediately — no restart needed.".to_owned(),
         ),
     }
 }

@@ -197,21 +197,19 @@ if ($env:ZN_BUNDLE_ZOTERO_TRANSLATORS -eq "1") {
     Write-Host "[bundle-standalone] Skipping optional Zotero translators (native Rust HTML metadata extraction is built in; set ZN_BUNDLE_ZOTERO_TRANSLATORS=1 to bundle)"
 }
 
-# 8b. Precompile any shipped JavaScript (optional citeproc-js and/or optional translators) to QuickJS bytecode
-#     with the freshly built binary. Bytecode must match the linked QuickJS exactly, so it is generated
-#     here on the packaging machine, never checked in. A failure means the binary is broken.
-if ($StagedCiteproc -or $StagedTranslators -gt 0) {
-    Write-Host "[bundle-standalone] Precompiling JavaScript to QuickJS bytecode"
+# 8b. Precompile any shipped translator JavaScript to QuickJS bytecode with the freshly built
+#     binary. Bytecode must match the linked QuickJS exactly, so it is generated here on the
+#     packaging machine, never checked in. A failure means the binary is broken.
+#     (The standalone citeproc-js worker is already AOT-compiled; no .qbc or .v8snap is produced.)
+if ($StagedTranslators -gt 0) {
+    Write-Host "[bundle-standalone] Precompiling translator JavaScript to QuickJS bytecode"
     # Release builds are Windows GUI programs: PowerShell waits for one (and sets $LASTEXITCODE) only when its output is piped.
     & (Join-Path $BundleDir "zinc-gpui.exe") --precompile-js $VendorDir | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0) {
         throw "'zinc-gpui.exe --precompile-js' failed (exit code $LASTEXITCODE); the built binary cannot precompile its JavaScript. Refusing to package."
     }
-    if ($StagedCiteproc -and -not (Test-Path -LiteralPath (Join-Path $VendorDir "citeproc_commonjs.qbc") -PathType Leaf)) {
-        throw "vendor\citeproc_commonjs.qbc was not produced."
-    }
 } else {
-    Write-Host "[bundle-standalone] Skipping QuickJS bytecode precompilation (no shipped JS staged; citeproc-rs and native HTML metadata extraction are built in)"
+    Write-Host "[bundle-standalone] Skipping QuickJS bytecode precompilation (no shipped translators staged; citeproc-rs and native HTML metadata extraction are built in)"
 }
 
 # 9. Copy window icon (icon.ico)

@@ -1,4 +1,4 @@
-//! Document citation sessions on the desktop QuickJS worker: after any random sequence of
+//! Document citation sessions on the desktop Static Hermes worker: after any random sequence of
 //! insert / edit / delete / move operations, the session's clusters and bibliography must equal a
 //! full `format_document` of the final document (disambiguation, ibid./subsequent forms in note
 //! styles, renumbering in numeric styles). The same property is checked in the browser glue by
@@ -295,8 +295,8 @@ fn run_random(
     (ops, rebuilt_total)
 }
 
-/// One runtime per JavaScript engine built in (V8 with the `v8` feature, and QuickJS); empty
-/// locally when citeproc-js is missing, and fails fast under `CI` or `ZN_PARITY_REQUIRE_JS`.
+/// One runtime per JavaScript engine built in (`StaticHermes`); empty locally when
+/// `zinc-citeproc-worker` is missing, and fails fast under `CI` or `ZN_PARITY_REQUIRE_JS`.
 fn runtimes() -> Vec<CiteRuntime> {
     let mut out = Vec::new();
     for backend in CiteJsBackend::built_in() {
@@ -306,13 +306,13 @@ fn runtimes() -> Vec<CiteRuntime> {
                 || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some()
             {
                 panic!(
-                    "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
-                     (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+                    "zinc-citeproc-worker not found while CI or ZN_PARITY_REQUIRE_JS is set \
+                     (set ZN_CITEPROC_WORKER or install zinc-citeproc-worker)"
                 );
             }
             if out.is_empty() {
                 eprintln!(
-                    "citeproc_commonjs.js not found; skipping (set ZN_PARITY_REQUIRE_JS=1 to fail)"
+                    "zinc-citeproc-worker not found; skipping (set ZN_PARITY_REQUIRE_JS=1 to fail)"
                 );
             }
             return Vec::new();
@@ -353,7 +353,7 @@ fn run_locators_style(name: &str, xml: &str) {
 
 // Split per style (and per seed for the two heavy note styles, chicago-note and oscola) so
 // cargo-nextest runs every slice in parallel across cores instead of serializing ~190 s of
-// QuickJS/V8 work on a single worker thread.
+// Static Hermes work on a single sidecar worker process.
 
 #[test]
 fn session_matches_full_format_document_for_random_edits_apa() {

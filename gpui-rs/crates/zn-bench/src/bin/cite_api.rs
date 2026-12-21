@@ -3,15 +3,15 @@
 //! running Zinc without touching anyone's library.
 //!
 //!   cargo run --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench \
-//!     --features zn-cite-runtime/v8 --bin zinc-cite-api -- [--port 0]
+//!     --bin zinc-cite-api -- [--port 0]
 //!
 //! Prints `listening on http://127.0.0.1:<port>` once it answers, then serves until it is killed.
-//! Build it with the `zn-cite-runtime/v8` feature to run citeproc-js on V8 as the app does
-//! (without it, citeproc-js runs on the slower QuickJS).
+//! Set `ZN_CITEPROC_WORKER` (or install the optional standalone `citeproc-js` worker) to run
+//! `citeproc-js` parity timings; otherwise the built-in `citeproc-rs` engine is used.
 //!
 //! For timings (`word/sidebar/test/word-e2e-timing.test.ts`). The sidebar's correctness tests use
 //! the ignored test `serve_for_word_sidebar_tests` in `zn-ui-tests`, which runs the app's full
-//! services on a temp library (citeproc-js on QuickJS there, so not for timings).
+//! services on a temp library.
 
 use anyhow::{Result, bail};
 use std::io::Write;

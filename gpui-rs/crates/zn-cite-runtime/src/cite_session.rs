@@ -5,8 +5,8 @@
 //! forms and disambiguation included).
 //!
 //! Backends, chosen when a session is opened:
-//! - `citeproc-js` on the desktop V8 or QuickJS worker (`cite_session_v8` / `cite_session_qjs`)
-//!   or the browser page's JS engine (`cite_session_web`), all running `js/citeproc_session.js`;
+//! - `citeproc-js` on the desktop Static Hermes sidecar worker (`shermes_worker`)
+//!   or the browser page's JS engine (`cite_session_web`), both running `js/citeproc_session.js`;
 //! - `citeproc-rs` via a persistent [`citeproc::ZincDocSession`] kept per document in Rust;
 //! - otherwise (Hayagriva, citeproc-js missing, an old page script without session support, or a
 //!   fallback after a persistent `citeproc-rs` session fails) a session kept here in Rust that
@@ -14,7 +14,7 @@
 //!   difference, so callers see one API.
 //!
 //! Sessions are keyed by [`CiteSessionKey`] (document + style + locale + output format) and
-//! evicted least-recently-used beyond [`DEFAULT_SESSION_CAP`]; the QuickJS worker also drops
+//! evicted least-recently-used beyond [`DEFAULT_SESSION_CAP`]; the Static Hermes worker also drops
 //! sessions under memory pressure. A request for a session that is gone fails with an error
 //! for which [`session_error_kind`] returns [`CiteSessionErrorKind::Missing`]; the caller then
 //! re-opens the session with the whole document.
@@ -32,7 +32,7 @@ use crate::{
     guard_citeproc_rs, items_to_citeproc_rs_map,
 };
 
-/// Session glue shared by the QuickJS worker and the browser page (after `citeproc_helpers.js`).
+/// Session glue shared by the Static Hermes worker and the browser page (after `citeproc_helpers.js`).
 pub const CITEPROC_SESSION_JS: &str = include_str!("../js/citeproc_session.js");
 
 /// Most documents kept open at once (each citeproc-js session holds its own `CSL.Engine`).
@@ -391,7 +391,7 @@ struct FullSession {
 
 #[derive(Clone)]
 enum Backend {
-    /// Lives in the JS engine (QuickJS worker or browser page).
+    /// Lives in the JS engine (Static Hermes worker or browser page).
     Js,
     /// Persistent citeproc-rs session; the mutex serializes edits on one document.
     Rs(Arc<Mutex<RsSession>>),

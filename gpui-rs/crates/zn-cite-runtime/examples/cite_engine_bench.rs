@@ -1,11 +1,8 @@
-//! Memory and latency of citeproc-js inside Zinc's citation runtime, one engine per process:
+//! Memory and latency of citeproc-js via the Static Hermes (`zinc-citeproc-worker`) sidecar:
 //!
-//! `ZN_CITE_JS_ENGINE=v8|quickjs cargo run --release -p zn-cite-runtime --features v8 --example cite_engine_bench`
+//! `ZN_CITEPROC_WORKER=/path/to/zinc-citeproc-worker cargo run -p zn-cite-runtime --example cite_engine_bench`
 //!
 //! Linux only for memory (reads `/proc/self/status`; resets the peak through `clear_refs`).
-//! `ZN_V8_FLAGS` passes V8 flags; `ZN_CITE_V8_WARM_SNAPSHOT=apa` + `ZN_JS_CACHE_DIR` use a
-//! snapshot with the APA engine built; a `citeproc_commonjs.v8snap` next to `ZN_CITEPROC_JS`
-//! (see `zinc-gpui --precompile-js`) is used when present.
 
 use std::time::Instant;
 
@@ -152,12 +149,13 @@ fn main() {
     let rss_idle = rss_mb();
     let peak_all = peak_mb();
 
+    println!("engine={backend:?}");
     println!(
-        "engine={backend:?} flags={:?} warm_snapshot={:?}",
-        std::env::var("ZN_V8_FLAGS").unwrap_or_default(),
-        std::env::var("ZN_CITE_V8_WARM_SNAPSHOT").unwrap_or_default()
+        "  worker: {}",
+        std::env::var("ZN_CITEPROC_WORKER")
+            .or_else(|_| std::env::var("ZN_CITEPROC_JS"))
+            .unwrap_or_default()
     );
-    println!("  citeproc-js: {}", std::env::var("ZN_CITEPROC_JS").unwrap_or_default());
     println!("  RSS start {rss_start:.0} MB | after engine init {rss_init:.0} MB (init {init_ms:.0} ms)");
     println!("  first APA citation {first_apa:.0} ms (cold total incl. init {first_total:.0} ms) | RSS after APA engine {rss_apa:.0} MB");
     println!("  warm 3-item APA {warm:.1} ms | first Vancouver {first_vancouver:.0} ms | RSS after APA+Vancouver {rss_apa_vanc:.0} MB");

@@ -1,6 +1,6 @@
-//! JavaScript glue shared by every `citeproc-js` host: the desktop worker (Brimstone / V8) and
-//! the browser edition (page JS engine). Both hosts load the same wrapper and the same helpers, so
-//! both editions format identically.
+//! JavaScript glue shared by every `citeproc-js` host: the browser edition (page JS engine) and
+//! reference tests. The desktop Static Hermes sidecar (`zinc-citeproc-worker`) compiles these
+//! files ahead of time.
 
 use serde::Deserialize;
 

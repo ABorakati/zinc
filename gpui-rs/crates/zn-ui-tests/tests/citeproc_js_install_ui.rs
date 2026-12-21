@@ -14,17 +14,23 @@ use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
 
 struct UnsetCiteprocEnvGuard {
-    prev: Option<String>,
+    prev_worker: Option<String>,
+    prev_js: Option<String>,
 }
 
 impl UnsetCiteprocEnvGuard {
     fn enter() -> Self {
-        let prev = std::env::var("ZN_CITEPROC_JS").ok();
+        let prev_worker = std::env::var("ZN_CITEPROC_WORKER").ok();
+        let prev_js = std::env::var("ZN_CITEPROC_JS").ok();
         // SAFETY: Called only while `EnvIsolationGuard` holds `GPUI_TEST_LOCK`.
         unsafe {
+            std::env::remove_var("ZN_CITEPROC_WORKER");
             std::env::remove_var("ZN_CITEPROC_JS");
         }
-        Self { prev }
+        Self {
+            prev_worker,
+            prev_js,
+        }
     }
 }
 
@@ -32,7 +38,11 @@ impl Drop for UnsetCiteprocEnvGuard {
     fn drop(&mut self) {
         // SAFETY: Restored before `EnvIsolationGuard` releases `GPUI_TEST_LOCK`.
         unsafe {
-            match &self.prev {
+            match &self.prev_worker {
+                Some(v) => std::env::set_var("ZN_CITEPROC_WORKER", v),
+                None => std::env::remove_var("ZN_CITEPROC_WORKER"),
+            }
+            match &self.prev_js {
                 Some(v) => std::env::set_var("ZN_CITEPROC_JS", v),
                 None => std::env::remove_var("ZN_CITEPROC_JS"),
             }
@@ -82,7 +92,7 @@ fn settings_cite_renders_citeproc_js_installer_hot_reloads_and_removes(cx: &mut 
         assert!(vcx.debug_bounds("settings-remove-citeproc-js").is_none());
     }
 
-    // 2. Simulate installing user-managed citeproc_commonjs.js into <ZN_DATA_DIR>/vendor/
+    // 2. Simulate installing user-managed citeproc-js worker into <ZN_DATA_DIR>/vendor/
     //    and hot-reloading CiteRuntime (no restart).
     let vendor_dir = user_vendor_dir();
     fs::create_dir_all(&vendor_dir).expect("create isolated vendor dir");
@@ -91,7 +101,7 @@ fn settings_cite_renders_citeproc_js_installer_hot_reloads_and_removes(cx: &mut 
         &user_js,
         b"// test citeproc-js\nvar CSL = {}; CSL.Engine = function() {};\n",
     )
-    .expect("write synthetic citeproc_commonjs.js");
+    .expect("write synthetic citeproc-js worker");
 
     state.update(vcx, |s, cx| {
         s.refresh_citeproc_js_runtime(cx);
@@ -121,7 +131,7 @@ fn settings_cite_renders_citeproc_js_installer_hot_reloads_and_removes(cx: &mut 
 
     assert!(
         !user_js.exists(),
-        "clicking Remove should delete user-managed citeproc_commonjs.js"
+        "clicking Remove should delete user-managed citeproc-js worker"
     );
     vcx.read(|cx| {
         let s = state.read(cx);

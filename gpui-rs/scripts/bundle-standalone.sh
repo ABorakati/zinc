@@ -249,22 +249,18 @@ else
   echo "[bundle-standalone] Skipping optional Zotero translators (native Rust HTML metadata extraction is built in; set ZN_BUNDLE_ZOTERO_TRANSLATORS=1 to bundle)"
 fi
 
-# 8b. Precompile any shipped JavaScript (optional citeproc-js and/or optional translators) to QuickJS
-#     bytecode with the freshly built binary. Bytecode must match the linked QuickJS exactly, so
-#     it is generated here on the packaging machine, never checked in. A failure means the binary
-#     is broken.
-if [ "$STAGED_CITEPROC" -eq 1 ] || [ "$TRANSLATORS_COUNT" -gt 0 ]; then
-  echo "[bundle-standalone] Precompiling JavaScript to QuickJS bytecode"
+# 8b. Precompile any shipped translator JavaScript to QuickJS bytecode with the freshly built
+#     binary. Bytecode must match the linked QuickJS exactly, so it is generated here on the
+#     packaging machine, never checked in. A failure means the binary is broken.
+#     (The standalone citeproc-js worker is already AOT-compiled; no .qbc or .v8snap is produced.)
+if [ "$TRANSLATORS_COUNT" -gt 0 ]; then
+  echo "[bundle-standalone] Precompiling translator JavaScript to QuickJS bytecode"
   if ! "$BUNDLE_DIR/zinc-gpui" --precompile-js "$VENDOR_DIR"; then
     echo "Error: 'zinc-gpui --precompile-js' failed; the built binary cannot precompile its JavaScript. Refusing to package." >&2
     exit 1
   fi
-  if [ "$STAGED_CITEPROC" -eq 1 ] && [ ! -f "$VENDOR_DIR/citeproc_commonjs.qbc" ]; then
-    echo "Error: vendor/citeproc_commonjs.qbc was not produced." >&2
-    exit 1
-  fi
 else
-  echo "[bundle-standalone] Skipping QuickJS bytecode precompilation (no shipped JS staged; citeproc-rs and native HTML metadata extraction are built in)"
+  echo "[bundle-standalone] Skipping QuickJS bytecode precompilation (no shipped translators staged; citeproc-rs and native HTML metadata extraction are built in)"
 fi
 
 # 9. Copy window icons (icon.ico + icon.png)

@@ -1,18 +1,17 @@
-//! Liveness, per-request time limit and failure reporting shared by the desktop citeproc-js
-//! workers (`quickjs_worker` on Brimstone, `v8_worker` on V8).
+//! Liveness, per-request time limit and failure reporting for the desktop Static Hermes
+//! citeproc-js worker (`shermes_worker`).
 //!
-//! Each worker runs one request at a time. [`WorkerHealth`] records when the current request
-//! started; past the time limit V8 stops it in-place (`terminate_execution` from a watchdog
-//! thread, failing with [`FailureKind::TimedOut`]). Callers never block forever: they wait in
-//! short slices and give up when the worker thread is gone or a request has run past the limit
-//! without returning ([`FailureKind::Wedged`]), in which case the worker is marked dead and the
-//! runtime starts a new one.
+//! Each worker runs one request at a time over NDJSON v1 stdin/stdout. [`WorkerHealth`] records
+//! when the current request started; past the time limit a watchdog thread kills the child process
+//! (failing with [`FailureKind::TimedOut`]). Callers never block forever: they wait in short
+//! slices and give up when the worker thread is gone or a request has run past the limit without
+//! returning ([`FailureKind::Wedged`]), in which case the worker is marked dead and the runtime
+//! starts a new one.
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-#[cfg(any(feature = "v8", test))]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,9 +20,8 @@ use std::time::{Duration, Instant};
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a waiting caller checks the worker's health.
 const REPLY_POLL: Duration = Duration::from_millis(200);
-/// After a request was stopped, the worker may run a little clean-up script; if that runs
-/// past this too, it is stopped again (and so on).
-#[cfg(any(feature = "v8", test))]
+/// After a request was stopped, repeat the stop callback if the worker has not exited after this
+/// delay.
 const STOP_AGAIN_AFTER: Duration = Duration::from_secs(2);
 /// How long a caller whose reply channel closed waits for a stopping worker thread to finish
 /// exiting, to tell a clean exit ([`FailureKind::Stopped`]) from a crashed request.
@@ -46,15 +44,14 @@ pub(crate) fn request_timeout_from_env() -> Duration {
 /// items being formatted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureKind {
-    /// The worker thread is not running (it stopped, or never started).
+    /// The worker thread or child process is not running (it stopped, or never started).
     Stopped,
     /// The request panicked on the worker thread; the worker itself carries on.
     Crashed,
-    /// The request ran past the time limit and was stopped; the worker carries on.
-    #[cfg_attr(not(any(feature = "v8", test)), allow(dead_code))]
+    /// The request ran past the time limit and the worker was stopped.
     TimedOut,
-    /// A request ran far past the time limit and the engine did not stop it: the worker is
-    /// abandoned (marked dead) so a new one is started.
+    /// A request ran far past the time limit and the worker did not stop: it is abandoned
+    /// (marked dead) so a new one is started.
     Wedged,
 }
 
@@ -79,7 +76,6 @@ impl EngineFailure {
         )
     }
 
-    #[cfg_attr(not(feature = "v8"), allow(dead_code))]
     pub fn timed_out(limit: Duration) -> anyhow::Error {
         Self::new(
             FailureKind::TimedOut,
@@ -106,20 +102,13 @@ pub(crate) fn engine_failure(err: &anyhow::Error) -> Option<FailureKind> {
         .map(|f| f.kind)
 }
 
-/// The engine hit its heap limit (V8 reports "out of memory"; Brimstone reports "Ran out of heap
-/// memory" and our error formatter also prefixes "out of memory").
+/// The engine hit its heap limit (matches Static Hermes and generic OOM messages).
 pub(crate) fn is_out_of_memory(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}");
-    msg.contains("out of memory") || msg.contains("out of heap memory")
-}
-
-/// Message of a caught panic payload.
-pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic".to_owned())
+    msg.contains("out of memory")
+        || msg.contains("out of heap memory")
+        || msg.contains("JS heap")
+        || msg.contains("allocation failed")
 }
 
 struct Slot {
@@ -129,8 +118,7 @@ struct Slot {
     started: Option<Instant>,
     /// How often the running request was stopped (its time limit fired).
     fires: u32,
-    /// A stop the worker has not cleared yet (V8: `cancel_terminate_execution`).
-    #[cfg(any(feature = "v8", test))]
+    /// A stop the worker has not cleared yet.
     pending: bool,
     /// The first stop was already turned into an error for the request.
     reported: bool,
@@ -140,14 +128,13 @@ struct Slot {
 
 impl Slot {
     /// When the running request is (next) due to be stopped.
-    #[cfg(any(feature = "v8", test))]
     fn due(&self) -> Option<Instant> {
         self.started
             .map(|t| t + self.timeout + STOP_AGAIN_AFTER * self.fires)
     }
 }
 
-/// Shared between a worker thread, its handle (callers) and, on V8, its watchdog thread.
+/// Shared between a worker thread, its handle (callers), and its watchdog thread.
 pub(crate) struct WorkerHealth {
     slot: Mutex<Slot>,
     changed: Condvar,
@@ -161,7 +148,6 @@ impl WorkerHealth {
                 timeout,
                 started: None,
                 fires: 0,
-                #[cfg(any(feature = "v8", test))]
                 pending: false,
                 reported: false,
                 stopped: false,
@@ -179,13 +165,6 @@ impl WorkerHealth {
         self.lock().timeout
     }
 
-    /// Change the time limit (applies to the running request too).
-    #[cfg(test)]
-    pub fn set_timeout(&self, timeout: Duration) {
-        self.lock().timeout = timeout;
-        self.changed.notify_all();
-    }
-
     /// Whether the worker still serves requests (its thread runs and it is not wedged).
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
@@ -194,6 +173,17 @@ impl WorkerHealth {
     /// Give up on the worker (it is replaced on the next request).
     pub fn mark_dead(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        self.changed.notify_all();
+    }
+
+    /// Wait up to `max_wait` for the worker thread to finish exiting. Returns `true` if stopped.
+    pub fn wait_stopped(&self, max_wait: Duration) -> bool {
+        let s = self.lock();
+        let (s, _) = self
+            .changed
+            .wait_timeout_while(s, max_wait, |s| !s.stopped)
+            .unwrap_or_else(|e| e.into_inner());
+        s.stopped
     }
 
     /// Worker side: a request starts now.
@@ -201,25 +191,18 @@ impl WorkerHealth {
         let mut s = self.lock();
         s.started = Some(Instant::now());
         s.fires = 0;
-        #[cfg(any(feature = "v8", test))]
-        {
-            s.pending = false;
-        }
+        s.pending = false;
         s.reported = false;
         self.changed.notify_all();
     }
 
-    /// Worker side: the request finished. Returns whether its time limit fired (the engine
-    /// must then clear any pending stop and drop state the stopped script may have left).
+    /// Worker side: the request finished. Returns whether its time limit fired.
     pub fn end(&self) -> bool {
         let mut s = self.lock();
         s.started = None;
         let fired = s.fires > 0;
         s.fires = 0;
-        #[cfg(any(feature = "v8", test))]
-        {
-            s.pending = false;
-        }
+        s.pending = false;
         s.reported = false;
         self.changed.notify_all();
         fired
@@ -227,7 +210,7 @@ impl WorkerHealth {
 
     /// Worker side, during a request: `true` once, after the time limit first fired, so the
     /// request reports [`FailureKind::TimedOut`] exactly once.
-    #[cfg_attr(not(any(feature = "v8", test)), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn take_timeout(&self) -> bool {
         let mut s = self.lock();
         if s.fires > 0 && !s.reported {
@@ -238,9 +221,8 @@ impl WorkerHealth {
         }
     }
 
-    /// V8 worker: whether a stop was requested since the last call (it must be cancelled
-    /// before JS can run again).
-    #[cfg(any(feature = "v8", test))]
+    /// Worker side: whether a stop was requested since the last call.
+    #[allow(dead_code)]
     pub fn take_stop(&self) -> bool {
         std::mem::take(&mut self.lock().pending)
     }
@@ -297,9 +279,8 @@ impl WorkerHealth {
         }
     }
 
-    /// Start a watchdog thread calling `stop` whenever a request runs past the limit (V8:
-    /// `IsolateHandle::terminate_execution`). It ends when the worker thread exits.
-    #[cfg(any(feature = "v8", test))]
+    /// Start a watchdog thread calling `stop` whenever a request runs past the limit (e.g.,
+    /// killing the sidecar child process). It ends when the worker thread exits.
     pub fn spawn_watchdog(
         self: &Arc<Self>,
         name: &str,
@@ -319,11 +300,6 @@ impl WorkerHealth {
                         Some(deadline) => {
                             let now = Instant::now();
                             if now >= deadline {
-                                // Decided and applied under the lock, for the request running
-                                // now (`due` was just read for it): `end` cannot run in between.
-                                // V8 may act on the stop lazily, so the worker cancels any stop
-                                // after a stopped request and before every request (see
-                                // `v8_worker`): a stop can never reach a later request.
                                 s.fires += 1;
                                 s.pending = true;
                                 stop();
@@ -423,5 +399,14 @@ mod tests {
         health.begin();
         assert!(!health.end());
         drop(alive);
+    }
+
+    #[test]
+    fn is_out_of_memory_matches_hermes_messages() {
+        assert!(is_out_of_memory(&anyhow::anyhow!("out of memory")));
+        assert!(is_out_of_memory(&anyhow::anyhow!("Ran out of heap memory")));
+        assert!(is_out_of_memory(&anyhow::anyhow!("JS heap exhausted")));
+        assert!(is_out_of_memory(&anyhow::anyhow!("allocation failed")));
+        assert!(!is_out_of_memory(&anyhow::anyhow!("style syntax error")));
     }
 }

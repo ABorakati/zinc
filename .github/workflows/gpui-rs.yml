@@ -494,15 +494,6 @@ jobs:
             echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Fetch optional citeproc_commonjs.js (for citeproc-js tests)
-        if: steps.cite-scope.outputs.run_cite_runtime != 'false'
-        shell: bash
-        # A relative folder: Git Bash's tar reads the drive letter of a Windows path ("D:\...") as a remote host.
-        run: |
-          mkdir -p gpui-rs/target/citeproc
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
-          echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
-
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         id: workspace-tests
         shell: bash
@@ -535,9 +526,9 @@ jobs:
             fi
           fi
 
-  # Workspace feature unification turns on zn-gpui-app's default `v8` and `velopack` features;
-  # run the default-off Brimstone-only and signed-feed checks in parallel with `test` instead of
-  # adding ~7.5 minutes serially onto test (ubuntu-24.04).
+  # Workspace feature unification turns on zn-gpui-app's default `velopack` feature;
+  # run the default-off checks in parallel with `test` instead of adding them serially onto
+  # test (ubuntu-24.04).
   no-default-features:
     name: test --no-default-features (ubuntu-24.04)
     needs: [gate]
@@ -572,13 +563,6 @@ jobs:
       - *cache-cargo-registry
       - *cache-forge-native
       - *install-forge
-
-      - name: Fetch optional citeproc_commonjs.js (for Brimstone citeproc-js tests)
-        shell: bash
-        run: |
-          mkdir -p gpui-rs/target/citeproc
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
-          echo "ZN_CITEPROC_JS=$GITHUB_WORKSPACE/gpui-rs/target/citeproc/citeproc_commonjs.js" >> "$GITHUB_ENV"
 
       - name: Check & test --no-default-features (zn-cite-runtime, zn-services, zn-ui-settings)
         shell: bash
@@ -722,10 +706,9 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C linker-flavor=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # Lucide SVGs are checked into gpui-rs/assets/icons; citeproc-rs and native Rust HTML
-      # metadata extraction are compiled in so default release bundles do not fetch or ship
-      # citeproc-2.4.63.tgz or AGPL Zotero translators (users can still drop in optional
-      # citeproc_commonjs.js or translators at runtime, or opt in via ZN_BUNDLE_CITEPROC_JS=1 /
-      # ZN_BUNDLE_ZOTERO_TRANSLATORS=1).
+      # metadata extraction are compiled in so default release bundles do not fetch or ship the
+      # optional citeproc-js worker or AGPL Zotero translators (users can still install them at
+      # runtime, or opt in via ZN_BUNDLE_CITEPROC_JS=1 / ZN_BUNDLE_ZOTERO_TRANSLATORS=1).
       - name: Verify static vendor assets (icons from gpui-rs/assets/icons)
         shell: bash
         run: test -d gpui-rs/assets/icons
@@ -896,20 +879,12 @@ jobs:
             echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Fetch optional citeproc_commonjs.js (for citeproc-js tests)
-        if: needs.gate.outputs.macos_test == 'true' && steps.cite-scope.outputs.run_cite_runtime != 'false'
-        shell: bash
-        run: |
-          mkdir -p gpui-rs/target/citeproc
-          curl -fsSL https://registry.npmjs.org/citeproc/-/citeproc-2.4.63.tgz | tar -xz -C gpui-rs/target/citeproc --strip-components=1 package/citeproc_commonjs.js
-
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         if: needs.gate.outputs.macos_test == 'true'
         id: workspace-tests
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
-          ZN_CITEPROC_JS: ${{ steps.cite-scope.outputs.run_cite_runtime != 'false' && format('{0}/gpui-rs/target/citeproc/citeproc_commonjs.js', github.workspace) || '' }}
           RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
           RUN_FUZZ_RUST: ${{ steps.cite-scope.outputs.run_fuzz_rust }}
         run: |

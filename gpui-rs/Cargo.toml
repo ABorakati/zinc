@@ -56,14 +56,6 @@ hayro = "0.10"
 hayro-syntax = "0.10"
 memmap2 = "0.9"
 pic-scale = { version = "0.7.17", default-features = false, features = ["avx", "neon", "sse"] }
-# Pure-Rust JS engine (copying tracing GC, OS mmap/VirtualAlloc 4 GiB-aligned heap) for optional citeproc-js on desktop.
-brimstone_core = { git = "https://github.com/ABorakati/brimstone", rev = "d756f875c53ac36452cf736cf16ae8ca184544fb", default-features = false, features = ["no_jemalloc", "alloc_error"] }
-# Unicode collation (CLDR data compiled in) for citeproc-js sorting on desktop.
-# Pinned to 2.2.0 to match brimstone_icu_collections's baked ICU4X 2.2.0 data files.
-icu_collator = "=2.2.0"
-icu_locale_core = "=2.2.0"
-# V8 (rusty_v8, prebuilt static library) for citeproc-js on desktop; see zn-cite-runtime `v8`.
-v8 = { version = "150.4.0", default-features = false, features = ["use_custom_libcxx"] }
 wasmtime = { version = "51.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
 tiny_http = "0.12"
 ureq = "3"
@@ -112,14 +104,6 @@ incremental = true
 # CPU-bound JS/WASM/CSL interpreters, PDF rasterizers, image codecs, and text shapers below.
 [profile.dev.package."*"]
 opt-level = 0
-debug = 0
-
-# brimstone_core clamps MAX_DISPATCH_DEPTH to 32 under debug_assertions (too shallow for
-# citeproc-js's recursive buildStyle) and its debug_assert! on NonNull::is_null() is
-# constant-folded away when combined with opt-level = 2.
-[profile.dev.package.brimstone_core]
-opt-level = 2
-debug-assertions = false
 debug = 0
 
 # Citation, WASM plugin, and PDF engines
@@ -303,4 +287,3 @@ hayro-syntax = { path = "third_party/hayro_syntax" }
 hayro-interpret = { path = "third_party/hayro_interpret" }
 vello = { path = "third_party/vello" }
 vello_shaders = { path = "third_party/vello_shaders" }
-indexmap-allocator-api = { git = "https://github.com/Hans-Halverson/indexmap-allocator-api.git", rev = "36852f985c01fb9f58f2d9e510655ca1dbb1f4d0" }

@@ -43,8 +43,8 @@ fn runtime_and_engines() -> (CiteRuntime, Vec<CiteRuntimeEngine>) {
         || std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some()
     {
         panic!(
-            "citeproc_commonjs.js not found while CI or ZN_PARITY_REQUIRE_JS is set \
-             (set ZN_CITEPROC_JS or install citeproc_commonjs.js)"
+            "zinc-citeproc-worker not found while CI or ZN_PARITY_REQUIRE_JS is set \
+             (set ZN_CITEPROC_WORKER or install zinc-citeproc-worker)"
         );
     }
     (rt, engines)

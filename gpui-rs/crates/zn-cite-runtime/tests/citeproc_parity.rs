@@ -24,7 +24,7 @@
 //!
 //! Environment:
 //! * `ZN_PARITY_REQUIRE_JS=1` (implied when `CI` is set): fail instead of skipping when
-//!   `citeproc_commonjs.js` / the citeproc-js worker is unavailable.
+//!   `zinc-citeproc-worker` / the citeproc-js worker is unavailable.
 //! * `ZN_PARITY_STRICT=1`: also fail when a [`KNOWN`] entry no longer matches any difference
 //!   (keeps the allowlist from rotting).
 //!
@@ -1060,7 +1060,7 @@ fn run_parity_group(group: &str, styles: &[StyleSpec]) {
         let required = std::env::var_os("ZN_PARITY_REQUIRE_JS").is_some()
             || std::env::var_os("CI").is_some();
         if required {
-            panic!("citeproc-js is unavailable (citeproc_commonjs.js not found); parity cannot be measured");
+            panic!("citeproc-js is unavailable (zinc-citeproc-worker not found); parity cannot be measured");
         }
         eprintln!("citeproc_parity: citeproc-js unavailable, skipping (set ZN_PARITY_REQUIRE_JS=1 to fail)");
         return;
@@ -1156,7 +1156,7 @@ fn run_parity_group(group: &str, styles: &[StyleSpec]) {
 }
 
 // Split into 5 balanced style groups so cargo-nextest runs all 18 styles in parallel across cores
-// (~20–24 s per group on V8) instead of serializing ~90 s on one worker thread.
+// (~20–24 s per group on the worker) instead of serializing ~90 s on one worker process.
 
 #[test]
 fn citeproc_js_and_citeproc_rs_agree_xml_fixtures() {
