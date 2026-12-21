@@ -407,9 +407,7 @@ impl AppState {
     fn after_collection_membership_change(&mut self, cx: &mut Context<Self>) {
         self.services.acknowledge_db_self_write();
         // Collection counts in the sidebar change as well as the open item.
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
-        cx.notify();
+        self.reload_after_write(cx);
     }
 }
 

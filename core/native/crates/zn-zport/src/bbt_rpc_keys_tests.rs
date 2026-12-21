@@ -13,7 +13,8 @@ use zn_db::db::items::{list_items, ListOptions};
 
 use super::test_support::*;
 use super::{
-    ensure_keys, flush_dirty, formula_version, get_bbt_settings, items_for_citekey, refresh_keys,
+    ensure_keys, fill_stored_citation_keys, flush_dirty, formula_version, get_bbt_settings,
+    items_for_citekey, refresh_keys,
 };
 
 const D1: &str = "2024-01-01T00:00:00Z";
@@ -376,6 +377,42 @@ fn writes_that_bypass_the_api_are_picked_up_too() {
     )
     .expect("raw pin");
     assert_eq!(info_of(&db, "SYNCED01"), pinned("synced-pin"));
+}
+
+#[test]
+fn pinning_a_key_another_item_generated_gives_that_item_a_new_one() {
+    let db = mem();
+    add_item(&db, "ITM00001", smith(), D1);
+    add_item(
+        &db,
+        "ITM00002",
+        smith_with(json!({ "title": "Unrelated" })),
+        D2,
+    );
+    assert_eq!(key_of(&db, "ITM00001").as_deref(), Some(KEY_A));
+
+    patch(&db, "ITM00002", json!({ "citationKey": KEY_A }));
+    flush_dirty(&db).expect("one flush is enough");
+
+    assert_eq!(info_of(&db, "ITM00002"), pinned(KEY_A));
+    let other = key_of(&db, "ITM00001").expect("key");
+    assert_ne!(other, KEY_A);
+}
+
+#[test]
+fn stored_keys_fill_item_objects_that_have_none() {
+    let db = mem();
+    add_item(&db, "ITM00001", smith(), D1);
+    add_item(&db, "ITM00002", smith(), D2);
+    let mut items = [
+        json!({ "key": "ITM00002" }),
+        json!({ "key": "ITM00001", "citationKey": "keptAsIs" }),
+    ];
+
+    fill_stored_citation_keys(&db, &mut items).expect("fill");
+
+    assert_eq!(items[0]["citationKey"], format!("{KEY_A}a"));
+    assert_eq!(items[1]["citationKey"], "keptAsIs");
 }
 
 #[test]

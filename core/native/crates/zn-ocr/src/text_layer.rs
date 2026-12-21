@@ -39,10 +39,6 @@ pub struct Type3FontDef {
 /// embedded into a PDF by `zn-pdf-annot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Type3TextLayer {
-    /// Glyph codes `1..=glyph_count` mapped in `/Encoding` and `/CharProcs` for the primary font.
-    pub glyph_count: u16,
-    /// Complete `/ToUnicode` CMap stream bytes for the primary font (UTF-16BE `beginbfchar` blocks).
-    pub to_unicode_cmap: Vec<u8>,
     /// All glyphless Type 3 sub-fonts referenced by `content_stream` (1 font when `<= 254` unique
     /// characters, multiple `/ZnOcr0`, `/ZnOcr1`, ... fonts when `> 254` unique characters).
     pub fonts: Vec<Type3FontDef>,
@@ -197,8 +193,6 @@ pub fn build_type3_ocr_layer(
         || !(page_width_pt > 0.0 && page_height_pt > 0.0)
     {
         return Type3TextLayer {
-            glyph_count: 0,
-            to_unicode_cmap: Vec::new(),
             fonts: Vec::new(),
             content_stream: Vec::new(),
         };
@@ -351,14 +345,7 @@ pub fn build_type3_ocr_layer(
     }
     stream.push_str("ET\nQ\n");
 
-    let (glyph_count, to_unicode_cmap) = fonts
-        .first()
-        .map(|f| (f.glyph_count, f.to_unicode_cmap.clone()))
-        .unwrap_or((0, Vec::new()));
-
     Type3TextLayer {
-        glyph_count,
-        to_unicode_cmap,
         fonts,
         content_stream: stream.into_bytes(),
     }
@@ -385,7 +372,7 @@ mod tests {
             mk_word("😀", 90.0, 20.0, 114.0, 44.0, 0),
         ];
         let layer = build_type3_ocr_layer(612.0, 792.0, 612, 792, &words);
-        let cmap = String::from_utf8(layer.to_unicode_cmap).expect("CMap must be UTF-8");
+        let cmap = String::from_utf8(layer.fonts[0].to_unicode_cmap.clone()).expect("CMap must be UTF-8");
         let stream = String::from_utf8(layer.content_stream).expect("content stream must be UTF-8");
 
         assert!(cmap.contains("beginbfchar"));

@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 zn-base = { path = "../zn-base" }
+zn-epub.workspace = true
 zn-io = { path = "../zn-io" }
 zn-db = { path = "../zn-db" }
 zn-search = { path = "../zn-search" }

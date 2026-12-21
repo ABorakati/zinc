@@ -6,6 +6,8 @@
 //! minute). It is made once per folder: when any such file is already there, the library is
 //! not copied again, so every later start only opens it. A library file that does not exist
 //! yet has nothing to copy (it is created and migrated), and an in-memory library is skipped.
+//! The copy is written under a `.partial` name and renamed when complete, so a copy cut short
+//! by killing the app is never taken for a backup.
 //!
 //! Opening stops when the copy cannot be made: a failed backup never costs the person their
 //! library, and `open_internal` returns the error instead of opening the file for writing.
@@ -21,6 +23,9 @@ pub const BACKUP_PREFIX: &str = "library.backup-gpui-";
 
 /// Tiny hidden marker recording the confirmed backup filename so repeat launches skip `read_dir`.
 const BACKUP_MARKER: &str = ".library.backup-gpui";
+
+/// Added to a backup's name while it is being written.
+const PARTIAL_SUFFIX: &str = ".partial";
 
 /// The backup file name for a fixed stamp.
 pub fn backup_file_name(stamp: &str) -> String {
@@ -60,6 +65,25 @@ fn write_backup_marker(dir: &Path, backup_path: &Path) {
     if let Some(name) = backup_path.file_name().and_then(|n| n.to_str()) {
         if is_backup_name(name) {
             let _ = std::fs::write(dir.join(BACKUP_MARKER), name);
+        }
+    }
+}
+
+/// Delete the half-written copies an interrupted backup left behind.
+fn remove_partial_backups(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(PARTIAL_SUFFIX))
+            .is_some_and(is_backup_name);
+        if stale {
+            // One that cannot be deleted makes the `VACUUM INTO` below fail if the names meet.
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -157,20 +181,27 @@ fn backup_once_inner(db_path: &str, make_stamp: impl FnOnce() -> String) -> Core
     let stamp = make_stamp();
     let dir = library_dir(db_path);
     let out = dir.join(backup_file_name(&stamp));
-    let out_str = out.to_string_lossy().into_owned();
-    let src = RusqliteBackend::open_readonly(db_path).map_err(|e| {
+    let partial = dir.join(format!("{}{PARTIAL_SUFFIX}", backup_file_name(&stamp)));
+    remove_partial_backups(dir);
+    let failed = |e: &dyn std::fmt::Display| {
         CoreError::Io(format!(
             "could not back up the library before opening it: {e}. The library was not opened."
         ))
-    })?;
-    if let Err(e) = src.execute("VACUUM INTO ?", &[SqlValue::Text(out_str.clone())]) {
-        drop(src);
-        let _ = std::fs::remove_file(&out);
-        return Err(CoreError::Io(format!(
-            "could not back up the library before opening it: {e}. The library was not opened."
-        )));
-    }
+    };
+    let src = RusqliteBackend::open_readonly(db_path).map_err(|e| failed(&e))?;
+    let copied = src.execute(
+        "VACUUM INTO ?",
+        &[SqlValue::Text(partial.to_string_lossy().into_owned())],
+    );
     drop(src);
+    let renamed = match copied {
+        Ok(_) => std::fs::rename(&partial, &out).map_err(|e| failed(&e)),
+        Err(e) => Err(failed(&e)),
+    };
+    if let Err(e) = renamed {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
     write_backup_marker(dir, &out);
     Ok(Some(out))
 }
@@ -253,6 +284,26 @@ mod tests {
                 )
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_half_written_copy_is_never_taken_for_a_backup() {
+        let tmp = TempDir::new("partial");
+        let db = library(&tmp.0);
+        // What a process killed during `VACUUM INTO` leaves behind.
+        let stale = tmp
+            .0
+            .join("library.backup-gpui-20240101-0000.sqlite.partial");
+        std::fs::write(&stale, b"half a database").unwrap();
+        assert_eq!(existing_backup(&db), None);
+        let out = backup_once_with(&db, "20241203-1200").unwrap().unwrap();
+        assert!(!stale.exists(), "the stale copy is removed");
+        assert_eq!(backups_in(&db), vec![out]);
+        assert!(
+            !tmp.0
+                .join("library.backup-gpui-20241203-1200.sqlite.partial")
+                .exists()
         );
     }
 

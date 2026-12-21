@@ -4,12 +4,13 @@
 //! dynamic execution, out-of-process `ZhwBridge` NDJSON client, and
 //! Wizer-preinitialized QuickJS translator execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -20,7 +21,10 @@ use wasmtime::component::{
     Component, ComponentExportIndex, Func, Linker as ComponentLinker, LinkerInstance,
     ResourceDynamic, ResourceType, Type, Val,
 };
-use wasmtime::{AsContextMut, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{
+    AsContextMut, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder,
+    UpdateDeadline,
+};
 use zn_plugin_sup::{
     Grants, NdjsonFramer, WireError, WireResult, encode_rpc_message, max_frame_bytes,
 };
@@ -174,7 +178,16 @@ pub(crate) struct ComponentStoreState {
     import_calls: u64,
     max_import_calls: u64,
     dispatcher: Arc<dyn ComponentImportDispatcher>,
+    /// Set by the watchdog of this store's own call. The engine epoch is shared by all plugin
+    /// stores, so a tick alone does not say whose deadline passed.
+    deadline_passed: Arc<AtomicBool>,
+    /// Imports that failed and have no way to say so, already logged for this plugin.
+    unanswered: HashSet<String>,
 }
+
+/// Epoch ticks an instantiation from [`WasmSandboxEngine::instantiate_raw`] may take. Calls of
+/// other documents advance that engine's clock meanwhile, so one tick is not enough.
+const RAW_INSTANTIATE_TICKS: u64 = 1200;
 
 impl ComponentStoreState {
     /// Starts a new call's count of host import calls (the per-call cap of
@@ -417,6 +430,8 @@ impl WasmSandboxEngine {
             import_calls: 0,
             max_import_calls: DEFAULT_MAX_IMPORT_CALLS,
             dispatcher,
+            deadline_passed: Arc::default(),
+            unanswered: HashSet::new(),
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
@@ -424,6 +439,13 @@ impl WasmSandboxEngine {
             .set_fuel(fuel)
             .map_err(|e| anyhow::anyhow!("failed to set component store fuel: {e:#}"))?;
         store.set_epoch_deadline(1);
+        store.epoch_deadline_callback(|ctx| {
+            Ok(if ctx.data().deadline_passed.load(Ordering::SeqCst) {
+                UpdateDeadline::Interrupt
+            } else {
+                UpdateDeadline::Continue(1)
+            })
+        });
 
         let inst = pre
             .instantiate(&mut store)
@@ -494,7 +516,8 @@ impl WasmSandboxEngine {
 
     /// Makes one instance from a [`Self::pre_instantiate`] result, in a store limited to
     /// `memory_limit_bytes` of linear memory. Fuel is not set (use it with an engine from
-    /// [`Self::for_document_formats`]); the epoch deadline starts at one tick.
+    /// [`Self::for_document_formats`]); the caller sets the epoch deadline before each call, and
+    /// reaching it traps.
     pub(crate) fn instantiate_raw(
         &self,
         plugin_id: &str,
@@ -519,10 +542,12 @@ impl WasmSandboxEngine {
             import_calls: 0,
             max_import_calls: DEFAULT_MAX_IMPORT_CALLS,
             dispatcher,
+            deadline_passed: Arc::default(),
+            unanswered: HashSet::new(),
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
-        store.set_epoch_deadline(1);
+        store.set_epoch_deadline(RAW_INSTANTIATE_TICKS);
         let instance = pre
             .instantiate(&mut store)
             .map_err(|e| anyhow::anyhow!("failed to instantiate component '{plugin_id}': {e:#}"))?;
@@ -1022,7 +1047,19 @@ fn define_component_import_func(
                     };
                     results[0] = Val::Result(Err(p));
                 } else {
-                    wasmtime::bail!("host import {iface}#{f} returned WIT error: {payload}");
+                    // The WIT gives this function no way to fail, and a trap would stop the
+                    // plugin: it gets an empty value.
+                    if let (Some(slot), Some(ty)) = (results.first_mut(), rtys.first()) {
+                        *slot = empty_val(ty).ok_or_else(|| {
+                            wasmtime::format_err!("host import {iface}#{f} failed: {payload}")
+                        })?;
+                    }
+                    if cx.data_mut().unanswered.insert(format!("{iface}#{f}")) {
+                        log::warn!(
+                            target: "zinc_plugin",
+                            "[{plugin_id}] {iface}#{f} failed and was answered with an empty value: {payload}"
+                        );
+                    }
                 }
             }
             Err(ComponentImportError::Trap(msg)) => {
@@ -1030,6 +1067,49 @@ fn define_component_import_func(
             }
         }
         Ok(())
+    })
+}
+
+/// The empty value of a type: false, zero, "", an empty list, `none`, the first case. `None` for a
+/// resource handle, which cannot be made up.
+fn empty_val(ty: &Type) -> Option<Val> {
+    Some(match ty {
+        Type::Bool => Val::Bool(false),
+        Type::S8 => Val::S8(0),
+        Type::U8 => Val::U8(0),
+        Type::S16 => Val::S16(0),
+        Type::U16 => Val::U16(0),
+        Type::S32 => Val::S32(0),
+        Type::U32 => Val::U32(0),
+        Type::S64 => Val::S64(0),
+        Type::U64 => Val::U64(0),
+        Type::Float32 => Val::Float32(0.0),
+        Type::Float64 => Val::Float64(0.0),
+        Type::Char => Val::Char('\0'),
+        Type::String => Val::String(String::new()),
+        Type::List(_) => Val::List(Vec::new()),
+        Type::Option(_) => Val::Option(None),
+        Type::Flags(_) => Val::Flags(Vec::new()),
+        Type::Enum(e) => Val::Enum(e.names().next()?.to_owned()),
+        Type::Record(r) => Val::Record(
+            r.fields()
+                .map(|f| Some((f.name.to_owned(), empty_val(&f.ty)?)))
+                .collect::<Option<_>>()?,
+        ),
+        Type::Tuple(t) => Val::Tuple(t.types().map(|t| empty_val(&t)).collect::<Option<_>>()?),
+        Type::Variant(v) => {
+            let case = v.cases().next()?;
+            let payload = match case.ty {
+                Some(t) => Some(Box::new(empty_val(&t)?)),
+                None => None,
+            };
+            Val::Variant(case.name.to_owned(), payload)
+        }
+        Type::Result(r) => Val::Result(Ok(match r.ok() {
+            Some(t) => Some(Box::new(empty_val(&t)?)),
+            None => None,
+        })),
+        _ => return None,
     })
 }
 
@@ -2099,5 +2179,96 @@ fn is_cache_fresh(wasm_path: &Path, cache_path: &Path) -> bool {
     match (wasm_meta.modified(), cache_meta.modified()) {
         (Ok(w_mod), Ok(c_mod)) => c_mod >= w_mod,
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wasm_encoder::{
+        CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
+        FunctionSection, ImportSection, Instruction as I, Module as CoreModule, TypeSection,
+        ValType,
+    };
+    use wit_component::{ComponentEncoder, StringEncoding, metadata};
+    use wit_parser::{Resolve, UnresolvedPackageGroup};
+
+    use super::*;
+
+    struct NothingWired;
+
+    impl ComponentImportDispatcher for NothingWired {
+        fn call_import(
+            &self,
+            _plugin_id: &str,
+            _iface: &str,
+            _func: &str,
+            _args: &[Value],
+        ) -> std::result::Result<Value, ComponentImportError> {
+            Err(ComponentImportError::unavailable("not wired"))
+        }
+    }
+
+    #[test]
+    fn an_unwired_import_without_a_result_does_not_trap() {
+        let mut resolve = Resolve::new();
+        let group = UnresolvedPackageGroup::parse(
+            "probe.wit",
+            "package test:probe@0.1.0;\ninterface host { count: func() -> u32; }\n\
+             interface guest { run: func() -> u32; }\nworld w { import host; export guest; }\n",
+        )
+        .unwrap();
+        let package = resolve.push_group(group).unwrap();
+        let world = resolve.select_world(&[package], Some("w")).unwrap();
+        let types_section =
+            metadata::encode(&resolve, world, StringEncoding::UTF8, None, false).unwrap();
+
+        // `run` returns what the imported `count` answered.
+        let mut module = CoreModule::new();
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I32]);
+        module.section(&types);
+        let mut imports = ImportSection::new();
+        imports.import("test:probe/host@0.1.0", "count", EntityType::Function(0));
+        module.section(&imports);
+        let mut functions = FunctionSection::new();
+        functions.function(0);
+        module.section(&functions);
+        let mut exports = ExportSection::new();
+        exports.export("test:probe/guest@0.1.0#run", ExportKind::Func, 1);
+        module.section(&exports);
+        let mut code = CodeSection::new();
+        let mut run = Function::new([]);
+        run.instruction(&I::Call(0));
+        run.instruction(&I::End);
+        code.function(&run);
+        module.section(&code);
+        module.section(&CustomSection {
+            name: "component-type:w".into(),
+            data: types_section.as_slice().into(),
+        });
+        let bytes = ComponentEncoder::default()
+            .module(&module.finish())
+            .unwrap()
+            .validate(true)
+            .encode()
+            .unwrap();
+
+        let engine = WasmSandboxEngine::new().unwrap();
+        let comp = Component::new(engine.engine(), &bytes).unwrap();
+        let mut handle = engine
+            .instantiate_component(
+                "probe",
+                &comp,
+                SandboxPolicy::default(),
+                Arc::new(NothingWired),
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let result = handle.call_export("test:probe/guest", "run", &[]);
+            assert!(
+                matches!(&result, WireResult::Ok(v) if *v == json!(0)),
+                "{result:?}"
+            );
+        }
     }
 }

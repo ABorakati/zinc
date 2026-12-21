@@ -9,8 +9,8 @@ How Zinc is built, tested and released.
 - [The core HTTP API](http-api.md)
 - [Zotero port compatibility & background daemon](zotero-port-compat.md): ports 23119 & 23116, Local Web API v3, LibreOffice/WordCraft TCP protocol, `--serve` daemon and system tray
 - [The translators runtime](translators.md)
-- [Releasing](releasing.md): installer, update feed, signing hooks, AppImage and disk image
-- [Releasing the browser extension](extension-release.md): the connector's two zips, the workflow, store updates
+- [Releasing](releasing.md): what a release builds, the checklist, update feeds and signing
+- [Releasing the browser extension](extension-release.md): the workflow, the extension id, store uploads
 - [WASM plugins](wasm-plugins/README.md): the plugin system's design, [writing a plugin](wasm-plugins/writing-a-plugin.md), and [agent skills for plugin authors](wasm-plugins/agent-skills.md)
 - [Contributing](contributing.md)
 

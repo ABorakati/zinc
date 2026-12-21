@@ -974,7 +974,7 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "input_path": { "type": "string", "description": "Path to a local .docx, .odt, .rtf, .md, or .txt file" },
-                    "output_path": { "type": "string", "description": "Optional destination path (defaults to <stem> (cited).<ext>)" },
+                    "output_path": { "type": "string", "description": "Optional destination in the same folder and of the same kind as input_path; it must not exist yet (defaults to the first free name: <stem> (cited).<ext>, <stem> (cited 2).<ext>, and so on)" },
                     "content": { "type": "string", "description": "Inline Markdown or RTF text when input_path is omitted" },
                     "kind": {
                         "type": "string",
@@ -1101,6 +1101,65 @@ pub fn call_builtin_tool(
         Ok(res) => res,
         Err(e) => ToolResult::fail(error_message(&e)),
     }
+}
+
+/// The document kind of a file the citation scan reads or writes, by its extension.
+fn scan_file_kind(path: &str) -> CoreResult<&'static str> {
+    let file = std::path::Path::new(path);
+    let extension = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let kind = match extension.as_deref() {
+        Some("docx") => Some("docx"),
+        Some("odt") => Some("odt"),
+        Some("rtf") => Some("rtf"),
+        Some("md" | "markdown" | "txt") => Some("markdown"),
+        _ => None,
+    };
+    // On Windows `name:stream` addresses a hidden stream of another file.
+    let stream = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains(':'));
+    kind.filter(|_| !stream).ok_or_else(|| {
+        CoreError::InvalidInput(format!(
+            "{path}: only .docx, .odt, .rtf, .md and .txt files can be scanned or written"
+        ))
+    })
+}
+
+/// The files a citation scan may touch. The caller may be an assistant that has just read
+/// untrusted text, so it can only write a document of the input's kind next to the input.
+fn check_scan_paths(
+    input: Option<&str>,
+    output: Option<&str>,
+    kind: Option<&str>,
+    in_place: bool,
+) -> CoreResult<()> {
+    let refuse = |why: &str| Err(CoreError::InvalidInput(why.to_owned()));
+    let Some(input) = input else {
+        return match output {
+            Some(_) => refuse("output_path requires input_path; without it the text is returned"),
+            None => Ok(()),
+        };
+    };
+    let input_kind = scan_file_kind(input)?;
+    if kind.is_some_and(|kind| kind != input_kind) {
+        return refuse("kind does not match the extension of input_path");
+    }
+    if let Some(output) = output {
+        if scan_file_kind(output)? != input_kind {
+            return refuse("output_path must be the same kind of document as input_path");
+        }
+        if std::path::Path::new(output).parent() != std::path::Path::new(input).parent() {
+            return refuse("output_path must be in the same folder as input_path");
+        }
+        if in_place && std::path::Path::new(output) != std::path::Path::new(input) {
+            return refuse("in_place rewrites input_path; leave output_path out");
+        }
+    }
+    Ok(())
 }
 
 fn error_message(e: &CoreError) -> String {
@@ -2122,6 +2181,12 @@ fn dispatch_builtin(
                     "in_place requires input_path".into(),
                 ));
             }
+            check_scan_paths(
+                input_path.as_deref(),
+                output_path.as_deref(),
+                kind.as_deref(),
+                in_place,
+            )?;
             let Some(cite) = opts.cite else {
                 return Ok(ToolResult::fail(CITE_RUNTIME_REQUIRED));
             };
@@ -3163,6 +3228,31 @@ mod tests {
             assert!(msg.contains(expected), "{msg}");
             assert!(guard.seen_scan.borrow().is_none());
         }
+
+        // A scan cannot be turned into "write any text to any file".
+        for bad_args in [
+            json!({ "content": "calc", "output_path": "/home/a/Startup/run.bat" }),
+            json!({ "content": "calc", "output_path": "/home/a/notes.md" }),
+            json!({ "input_path": "/home/a/.ssh/id_rsa" }),
+            json!({ "input_path": "/home/a/doc.md", "output_path": "/home/a/run.bat" }),
+            json!({ "input_path": "/home/a/doc.md", "output_path": "/etc/doc.md" }),
+            json!({ "input_path": "/home/a/doc.md", "output_path": "/home/a/x.bat:s.md" }),
+            json!({ "input_path": "/home/a/doc.md", "output_path": "/home/a/o.md", "in_place": true }),
+            json!({ "input_path": "/home/a/doc.docx", "kind": "markdown" }),
+        ] {
+            let guard = FakeUniversalFormatter::default();
+            let (msg, is_err) =
+                call_with_cite(Some(&guard), "scan_document_citations", bad_args.clone())?;
+            assert!(is_err, "{bad_args}: {msg}");
+            assert!(guard.seen_scan.borrow().is_none(), "{bad_args}");
+        }
+        let guard = FakeUniversalFormatter::default();
+        let (msg, is_err) = call_with_cite(
+            Some(&guard),
+            "scan_document_citations",
+            json!({ "input_path": "/home/a/doc.md", "output_path": "/home/a/doc cited.txt" }),
+        )?;
+        assert!(!is_err, "{msg}");
 
         let (def_msg, def_err) = call_with_cite(
             Some(&BibliographyOnly),

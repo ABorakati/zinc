@@ -15,6 +15,7 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::SqlBackend;
 use zn_db::db::collections::Collection;
 use zn_db::db::items::{list_items, ExtraFilter, ItemSummary, ListOptions};
+use zn_db::db::libraries::USER_LIBRARY;
 use zn_search::searches::eval::{
     compile_saved_search_def, compile_search, compile_search_for_level, CompiledSearch,
 };
@@ -307,6 +308,9 @@ impl AppState {
                 ToastKind::Error,
                 cx,
             );
+            return;
+        }
+        if !self.guard_library_writable(USER_LIBRARY, cx) {
             return;
         }
 

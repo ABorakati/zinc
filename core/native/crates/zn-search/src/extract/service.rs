@@ -16,6 +16,9 @@ use zn_base::traits::{Clock, FsBackend, SqlBackend, SqlValue};
 /// Maximum attachment file size accepted for extraction (300 MiB).
 pub const MAX_BYTES: u64 = 300 * 1024 * 1024;
 
+/// A PDF page with fewer characters than this, whitespace aside, has no text of its own.
+pub const SCANNED_CHARS_PER_PAGE: usize = 25;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExtractErrorCode {
@@ -225,6 +228,43 @@ fn classify_pdf_error(err: CoreError) -> ExtractError {
     }
 }
 
+/// Extraction reads only the text a PDF carries, so pages without any take what OCR stored for
+/// them. Both texts separate pages with form feeds; `total_pages` is the file's page count, which
+/// can exceed the pages in `native` under a page limit. `None` when OCR adds nothing.
+fn keep_ocr_pages(native: &str, ocr: &str, total_pages: usize) -> Option<String> {
+    let scanned = |page: &str| {
+        page.chars()
+            .filter(|c| !c.is_whitespace())
+            .nth(SCANNED_CHARS_PER_PAGE - 1)
+            .is_none()
+    };
+    let mut pages: Vec<&str> = native.split('\u{000C}').collect();
+    let mut used = false;
+    if total_pages > 1 && !ocr.contains('\u{000C}') {
+        // Stored before OCR text had one part per page: which pages it came from is unknown.
+        if !ocr.trim().is_empty()
+            && let Some(page) = pages.iter_mut().find(|page| scanned(page))
+        {
+            *page = ocr;
+            used = true;
+        }
+    } else {
+        for (index, earlier) in ocr.split('\u{000C}').take(total_pages).enumerate() {
+            if earlier.trim().is_empty() {
+                continue;
+            }
+            if index >= pages.len() {
+                pages.resize(index + 1, "");
+            }
+            if scanned(pages[index]) {
+                pages[index] = earlier;
+                used = true;
+            }
+        }
+    }
+    used.then(|| pages.join("\u{000C}"))
+}
+
 /// Extract full text for an attachment and store it in SQLite `fulltext`,
 /// then re-index the parent item in FTS5 (`crate::search::fts::index_item`).
 pub fn extract_fulltext_with(
@@ -328,23 +368,45 @@ pub fn extract_fulltext_with(
                     return Err(ExtractError::worker("pdf-hayro feature is disabled"));
                 }
             }
-            Kind::Html => (extract_html_text(&String::from_utf8_lossy(&bytes), None), None),
+            Kind::Html => (
+                extract_html_text(&zn_epub::decode_snapshot_bytes(&bytes, None).html, None),
+                None,
+            ),
             Kind::Epub => (super::epub::extract_text(&bytes, limits.characters)?, None),
             Kind::Text => (String::from_utf8_lossy(&bytes).into_owned(), None),
         }
     };
     let mut text = clean_extracted_text_exact(&raw_text);
-    if let Some((byte, _)) = text.char_indices().nth(limits.characters) {
-        text.truncate(byte);
-    }
-    let chars = text.chars().count();
     let indexed_at = clock.now_iso();
+    let mut chars = 0;
 
     // If an attachment was replaced or removed during extraction, leave that new state alone.
     let stored = with_tx(db, || {
+        let mut source = "document-worker";
+        if kind == Kind::Pdf {
+            let rows = db.query_rows(
+                "SELECT content FROM fulltext WHERE attachment_key = ? AND source = 'ocr'",
+                &[SqlValue::Text(attachment_key.to_owned())],
+            )?;
+            if let Some(ocr) = rows.first().and_then(|r| r.get_str("content")) {
+                // With PDF indexing turned off there is nothing to merge: the OCR text stays.
+                if disabled {
+                    return Ok(true);
+                }
+                let total_pages = pages.unwrap_or(0) as usize;
+                if let Some(merged) = keep_ocr_pages(&text, ocr, total_pages) {
+                    text = merged;
+                    source = "ocr";
+                }
+            }
+        }
+        if let Some((byte, _)) = text.char_indices().nth(limits.characters) {
+            text.truncate(byte);
+        }
+        chars = text.chars().count();
         let changed = db.execute(
             "INSERT INTO fulltext(attachment_key, content, source, indexed_at)
-             SELECT item_key, ?1, 'document-worker', ?2 FROM attachments
+             SELECT item_key, ?1, ?6, ?2 FROM attachments
              WHERE item_key = ?3 AND path = ?4 AND content_type IS ?5
              ON CONFLICT(attachment_key) DO UPDATE SET
                content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
@@ -356,6 +418,7 @@ pub fn extract_fulltext_with(
                 row.get_str("content_type")
                     .map(|s| SqlValue::Text(s.to_owned()))
                     .unwrap_or(SqlValue::Null),
+                SqlValue::Text(source.to_owned()),
             ],
         )?;
         if changed > 0 {
@@ -575,6 +638,39 @@ mod tests {
         let hits = search_items(&db, "quokka cohort", SearchOpts::default()).unwrap();
         assert_eq!(hits.total, 1);
         assert_eq!(hits.hits[0].key, "PAPER001");
+    }
+
+    #[test]
+    fn forced_extraction_keeps_ocr_text_for_pages_without_their_own() {
+        let (db, fs) = setup();
+        fs.write("/mem/ocr.pdf", &tiny_pdf(&[""]));
+        add_att(&db, "ATTOCR01", "PAPER001", "application/pdf", Some("/mem/ocr.pdf"));
+        db.execute(
+            "INSERT INTO fulltext(attachment_key, content, source, indexed_at) \
+             VALUES('ATTOCR01', 'scanned narwhal page', 'ocr', '2023-01-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        extract_fulltext_with(
+            &db,
+            &fs,
+            &FixedClock,
+            None,
+            "ATTOCR01",
+            ExtractOptions { force: true },
+        )
+        .unwrap();
+        assert_eq!(search_items(&db, "narwhal", SearchOpts::default()).unwrap().total, 1);
+
+        let native = "a page with plenty of its own text\u{000C}\u{000C}";
+        assert_eq!(
+            keep_ocr_pages(native, "ocr one\u{000C}ocr two\u{000C}ocr three\u{000C}stale", 3),
+            Some("a page with plenty of its own text\u{000C}ocr two\u{000C}ocr three".to_owned())
+        );
+        assert_eq!(
+            keep_ocr_pages(native, "older unpaged text", 3),
+            Some("a page with plenty of its own text\u{000C}older unpaged text\u{000C}".to_owned())
+        );
     }
 
     #[test]

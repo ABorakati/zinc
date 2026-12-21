@@ -1929,7 +1929,8 @@ pub(crate) fn render_cards_view(
             LibraryView::Duplicates => "No duplicate items",
             _ => "No items",
         };
-        let all_selected = !is_empty && crate::toolbar::are_all_items_selected(st);
+        // Only the checkboxes show this, and `all_items_selected` reuses the selection cache.
+        let all_selected = !is_empty && st.show_list_checkboxes && st.all_items_selected();
         (
             key,
             show_loading_skeleton,
@@ -2703,7 +2704,7 @@ fn render_card_row(
                 .overflow_hidden()
                 .text_size(px(m.abs_font))
                 .line_height(px(m.abs_lh))
-                .text_color(with_alpha(theme.muted_foreground, 0.90))
+                .text_color(theme.muted_foreground)
                 .when(abs_dir == Dir::Rtl, |d| d.text_right())
                 .child(abs_display),
         );
@@ -3033,7 +3034,7 @@ fn render_source_line(
                 .min_w_0()
                 .text_size(meta_size)
                 .line_height(px(m.meta_lh))
-                .text_color(with_alpha(theme.muted_foreground, 0.75))
+                .text_color(theme.muted_foreground)
                 .truncate()
                 .child(bidi_isolate(host, Dir::Ltr)),
         );
@@ -3083,7 +3084,7 @@ fn meta_pill(text: &str, max_w: f32, accent: bool, m: &CardMetrics, theme: &Them
         (
             theme.border_soft,
             with_alpha(theme.muted, 0.75),
-            with_alpha(theme.muted_foreground, 0.92),
+            theme.muted_foreground,
         )
     };
     div()
@@ -3773,7 +3774,7 @@ fn render_card_child_row(
                 .id(("card-child-open", row_idx))
                 .flex()
                 .flex_none()
-                .h(px(26.))
+                .h(px(theme.fixed_height(26.)))
                 .items_center()
                 .gap(px(5.))
                 .rounded(px(theme.radius_md))
@@ -3792,13 +3793,13 @@ fn render_card_child_row(
                 .child(icon(
                     open_icon(child.content_type.as_deref().unwrap_or("")),
                     13.,
-                    mix_hsla(theme.orange, 0.72, theme.foreground),
+                    theme.open_pill_fg,
                 ))
                 .child(
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(mix_hsla(theme.orange, 0.72, theme.foreground))
+                        .text_color(theme.open_pill_fg)
                         .whitespace_nowrap()
                         .child("Open"),
                 ),
@@ -3882,7 +3883,7 @@ fn card_action_btn(
         ActionTint::Orange => (
             mix_hsla(theme.orange, 0.11, theme.card),
             mix_hsla(theme.orange, 0.32, theme.card),
-            mix_hsla(theme.orange, 0.72, theme.foreground),
+            theme.open_pill_fg,
             mix_hsla(theme.orange, 0.17, theme.card),
         ),
         ActionTint::Blue => (

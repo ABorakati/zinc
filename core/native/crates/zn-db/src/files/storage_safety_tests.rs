@@ -9,10 +9,12 @@ use zn_base::error::CoreResult;
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 
 use super::storage::{
-    copy_verified_with, delete_managed_files_with, managed_linked_files, resolve_stored_path,
-    resolve_stored_path_with_base, stored_form_for_new_link, to_stored_path,
-    to_stored_path_with_base, FilesConfig, NativeFs, StorageConfig, RELATIVE_PREFIX,
+    copy_verified_with, delete_managed_files_with, managed_linked_files, plan_relocate,
+    resolve_stored_path, resolve_stored_path_with_base, run_move, stored_form_for_new_link,
+    to_stored_path, to_stored_path_with_base, FilesConfig, MoveHooks, MoveItem, MovePlan,
+    MoveTarget, NativeFs, RelocateOptions, StorageConfig, RELATIVE_PREFIX,
 };
+use super::zotmoov::{plan_rename_with, run_rename};
 use crate::db::rusqlite_backend::RusqliteBackend;
 
 struct TempDir(PathBuf);
@@ -396,6 +398,158 @@ impl FsBackend for DamagingFs {
 
     fn file_size(&self, path: &str) -> CoreResult<u64> {
         NativeFs.file_size(path)
+    }
+}
+
+fn folder_names(dir: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn attachment_path(db: &dyn SqlBackend, key: &str) -> String {
+    let rows = db
+        .query_rows(
+            "SELECT path FROM attachments WHERE item_key = ?",
+            &[SqlValue::Text(key.to_owned())],
+        )
+        .unwrap();
+    rows[0].get_str("path").unwrap().to_owned()
+}
+
+/// A junction on Windows (needs no special rights), a symbolic link elsewhere.
+fn link_folder(target: &str, link: &str) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let done = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", link, target])
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+}
+
+#[test]
+fn a_capitalization_only_rename_keeps_the_file_and_changes_its_name_on_disk() {
+    let tmp = TempDir::new("zn-case-rename");
+    let from = tmp.write("files/paper.pdf", b"only copy");
+    let db = library();
+    add_linked(&db, "ATTCASE2", &from);
+
+    let (_, report) =
+        run_rename(&db, None, None, &["ATTCASE2".to_owned()], Some("Paper")).unwrap();
+
+    assert_eq!(report.moved, 1, "{:?}", report.failed);
+    assert_eq!(folder_names(&tmp.join("files")), ["Paper.pdf"]);
+    assert_eq!(std::fs::read(tmp.join("files/Paper.pdf")).unwrap(), b"only copy");
+    assert!(attachment_path(&db, "ATTCASE2").ends_with("Paper.pdf"));
+}
+
+#[test]
+fn moving_into_a_linked_folder_that_points_back_keeps_the_file() {
+    let tmp = TempDir::new("zn-link-back");
+    let from = tmp.write("real/paper.pdf", b"only copy");
+    let alias = tmp.join("alias");
+    link_folder(&tmp.join("real"), &alias);
+    let db = library();
+    add_linked(&db, "ATTLINK1", &from);
+    let cfg = config(&alias, None, None);
+
+    let plan = plan_relocate(
+        &db,
+        &cfg,
+        None,
+        None,
+        &RelocateOptions::default(),
+        &|p| Path::new(p).exists(),
+        &|_| false,
+        &|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+    )
+    .unwrap();
+    assert_eq!(plan.count, 0);
+    assert_eq!(plan.skipped[0].reason, "already in the right folder");
+
+    // A plan that names the same file by its other path must not delete it either.
+    let to = Path::new(&alias).join("paper.pdf").to_string_lossy().into_owned();
+    let plan = MovePlan {
+        target: MoveTarget {
+            dir: alias.clone(),
+            subfolder: String::new(),
+            linked: true,
+        },
+        items: vec![MoveItem {
+            key: "ATTLINK1".to_owned(),
+            kind: "linked".to_owned(),
+            from_mode: "linked_file".to_owned(),
+            from: from.clone(),
+            to: to.clone(),
+            size: 9,
+            becomes_linked: false,
+            copy_only: false,
+            to_own: false,
+            title: None,
+            tag: None,
+        }],
+        count: 1,
+        total_bytes: 9,
+        skipped: Vec::new(),
+        online_only: 0,
+        sample: Vec::new(),
+    };
+    let report = run_move(&db, None, None, &plan, MoveHooks::default()).unwrap();
+
+    assert_eq!(report.moved, 1, "{:?}", report.failed);
+    assert_eq!(folder_names(&tmp.join("real")), ["paper.pdf"]);
+    assert_eq!(std::fs::read(&from).unwrap(), b"only copy");
+    assert_eq!(attachment_path(&db, "ATTLINK1"), to);
+}
+
+#[test]
+fn attachments_reaching_one_file_through_a_linked_folder_are_not_moved_or_renamed() {
+    let tmp = TempDir::new("zn-shared-link");
+    let real = tmp.write("real/paper.pdf", b"only copy");
+    link_folder(&tmp.join("real"), &tmp.join("alias"));
+    let alias = tmp.join("alias/paper.pdf");
+    let db = library();
+    add_linked(&db, "ATTREAL1", &real);
+    add_linked(&db, "ATTALIA1", &alias);
+    let exists = |p: &str| Path::new(p).exists();
+    let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+
+    let rename = plan_rename_with(
+        &db,
+        &FilesConfig::default(),
+        None,
+        None,
+        &["ATTREAL1".to_owned()],
+        Some("Renamed"),
+        &exists,
+        &size,
+    )
+    .unwrap();
+    let relocate = plan_relocate(
+        &db,
+        &config(&tmp.join("elsewhere"), None, None),
+        None,
+        None,
+        &RelocateOptions {
+            keys: Some(vec!["ATTREAL1".to_owned()]),
+            ..Default::default()
+        },
+        &exists,
+        &|_| false,
+        &size,
+    )
+    .unwrap();
+
+    for plan in [rename, relocate] {
+        assert_eq!(plan.count, 0);
+        assert_eq!(plan.skipped[0].reason, "the same file is used by another attachment");
     }
 }
 

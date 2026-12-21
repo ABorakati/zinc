@@ -407,6 +407,9 @@ mod native {
         "library.read",
         "library.write",
         "library.fulltext.read",
+        "library.fulltext.write",
+        "annotations.read",
+        "annotations.write",
         "attachments.read",
         "fulltext.read",
     ];

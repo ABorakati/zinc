@@ -10,8 +10,10 @@ use serde_json::{Map, Value};
 
 use zn_db::db::keys::{derive_columns, resolve_now_iso};
 use zn_base::error::{CoreError, CoreResult};
+use zn_db::db::attachments::RELATIVE_PREFIX;
 use zn_db::files::storage::{
-    FilesConfig, join_rel, relative_under_platform, stored_form_for_new_link,
+    FilesConfig, effective_base_dir, join_rel, relative_under_platform,
+    resolve_stored_path_with_base, stored_form_for_new_link,
 };
 use zn_search::search::fts::index_item;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
@@ -20,7 +22,8 @@ use crate::websync::client::{
 };
 use crate::websync::convert::annotation_from_remote;
 use crate::websync::library::{LibraryRef, set_web_versions, user_ref, web_versions};
-use crate::websync::state::{get_state, set_state};
+use crate::websync::state::{LINK_PATH_PREFIX, ZOTERO_LOCAL_SOURCE_KEY, get_state, set_state};
+use zn_db::db::libraries::USER_LIBRARY;
 
 const BATCH: usize = 50;
 const MAX_RESTARTS: usize = 4;
@@ -101,6 +104,9 @@ pub struct ApplyReport {
     pub collisions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed: Option<Vec<FailedEntity>>,
+    /// Remote deletions that could not be applied; the pull version must not pass them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undeleted: Vec<FailedEntity>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +258,76 @@ fn is_existing_storage_file(key: &str, p: &str, fs: &dyn FsBackend) -> bool {
     fs.exists(p)
 }
 
+/// The folder that zotero.org's `attachments:` paths are relative to, as this computer knows it:
+/// Zotero's linked-attachment base directory, else the one chosen in Zinc.
+pub(crate) fn link_sync_base(cfg: &FilesConfig, zotero_base: Option<&str>) -> Option<String> {
+    zotero_base
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| effective_base_dir(cfg, zotero_base))
+}
+
+/// True when the part after `attachments:` cannot name anything outside the base folder.
+fn stays_in_base(rel: &str) -> bool {
+    let drive = matches!(rel.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    !rel.is_empty()
+        && !rel.starts_with(['/', '\\'])
+        && !drive
+        && !rel.contains('\0')
+        && !rel.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// The path to store for a linked file after a pull: `remote` is zotero.org's, `existing` ours.
+fn linked_file_path(
+    cfg: &FilesConfig,
+    zotero_base: Option<&str>,
+    fs: &dyn FsBackend,
+    remote: &str,
+    existing: Option<&str>,
+) -> Option<String> {
+    let kept = || existing.map(str::to_owned);
+    let here = effective_base_dir(cfg, zotero_base);
+    if let Some(rel) = remote.strip_prefix(RELATIVE_PREFIX) {
+        if !stays_in_base(rel) {
+            return kept();
+        }
+        let base = link_sync_base(cfg, zotero_base);
+        // Without any base folder the remote path cannot be opened here: a path that leads to
+        // a file stays.
+        if base.is_none()
+            && existing
+                .and_then(|old| resolve_stored_path_with_base(Some(old), None))
+                .is_some_and(|file| fs.exists(&file))
+        {
+            return kept();
+        }
+        // Kept as sent when it resolves against the same folder here, or against none yet.
+        if base == here {
+            return Some(remote.to_owned());
+        }
+        return resolve_stored_path_with_base(Some(remote), base.as_deref())
+            .map(|abs| stored_form_for_new_link(cfg, zotero_base, &abs))
+            .or_else(kept);
+    }
+    if !is_abs_path(remote) {
+        return kept();
+    }
+    let stored = stored_form_for_new_link(cfg, zotero_base, remote);
+    if let Some(old) = existing.filter(|old| *old != stored) {
+        // The disk is asked only when the two differ: another computer's path must not replace
+        // one that leads to a file here.
+        let old_file = resolve_stored_path_with_base(Some(old), here.as_deref());
+        if old_file.as_deref() != Some(remote)
+            && !fs.exists(remote)
+            && old_file.is_some_and(|f| fs.exists(&f))
+        {
+            return kept();
+        }
+    }
+    Some(stored)
+}
+
+/// The path to store for an attachment that is not a linked file.
 fn attachment_path(
     data_dir: &str,
     fs: &dyn FsBackend,
@@ -259,18 +335,10 @@ fn attachment_path(
     data: &Map<String, Value>,
     existing: Option<&str>,
 ) -> Option<String> {
-    let link_mode = data.get("linkMode").and_then(Value::as_str).unwrap_or("");
-    if link_mode == "linked_url" {
+    if data.get("linkMode").and_then(Value::as_str) == Some("linked_url") {
         return None;
     }
     let raw = data.get("path").and_then(Value::as_str).unwrap_or("");
-    if link_mode == "linked_file" {
-        return if is_abs_path(raw) {
-            Some(raw.to_owned())
-        } else {
-            existing.map(str::to_owned)
-        };
-    }
     let mut kept = existing.map(str::to_owned);
     if let Some(ref e) = kept {
         if !in_storage(data_dir, e) && !is_existing_storage_file(key, e, fs) {
@@ -326,7 +394,8 @@ struct ApplyCtx<'a> {
     deferred: HashSet<(EntityType, String)>,
 }
 
-fn safely<F>(c: &mut ApplyCtx<'_>, id: Option<(EntityType, &str)>, f: F)
+/// Runs one change in its own savepoint; `false` when it was rolled back.
+fn safely<F>(c: &mut ApplyCtx<'_>, id: Option<(EntityType, &str)>, f: F) -> bool
 where
     F: FnOnce(&mut ApplyCtx<'_>) -> CoreResult<()>,
 {
@@ -338,20 +407,14 @@ where
     };
     if c.db.execute_batch("SAVEPOINT ws_apply_sp").is_err() {
         defer(c);
-        return;
+        return false;
     }
-    match f(c) {
-        Ok(()) => {
-            if c.db.execute_batch("RELEASE SAVEPOINT ws_apply_sp").is_err() {
-                let _ = c.db.execute_batch("ROLLBACK TO SAVEPOINT ws_apply_sp; RELEASE SAVEPOINT ws_apply_sp");
-                defer(c);
-            }
-        }
-        Err(_) => {
-            let _ = c.db.execute_batch("ROLLBACK TO SAVEPOINT ws_apply_sp; RELEASE SAVEPOINT ws_apply_sp");
-            defer(c);
-        }
+    let applied = f(c).is_ok() && c.db.execute_batch("RELEASE SAVEPOINT ws_apply_sp").is_ok();
+    if !applied {
+        let _ = c.db.execute_batch("ROLLBACK TO SAVEPOINT ws_apply_sp; RELEASE SAVEPOINT ws_apply_sp");
+        defer(c);
     }
+    applied
 }
 
 fn collides(c: &mut ApplyCtx<'_>, table: &str, key: &str) -> CoreResult<bool> {
@@ -951,17 +1014,20 @@ fn upsert_item(
             &[SqlValue::Text(key.to_owned())],
         )?;
         let old_path = old_rows.first().and_then(|r| r.get_str("path"));
-        let abs = attachment_path(c.data_dir, c.fs, key, &item_data, old_path);
         let link_mode = item_data
             .get("linkMode")
             .and_then(Value::as_str)
             .unwrap_or("imported_file");
-        let path = match abs {
-            Some(p) if link_mode == "linked_file" => {
-                Some(stored_form_for_new_link(&c.files_config, c.zotero_base, &p))
-            }
-            other => other,
+        let path = if link_mode == "linked_file" {
+            let remote = item_data.get("path").and_then(Value::as_str).unwrap_or("");
+            linked_file_path(&c.files_config, c.zotero_base, c.fs, remote, old_path)
+        } else {
+            attachment_path(c.data_dir, c.fs, key, &item_data, old_path)
         };
+        if link_mode == "linked_file" {
+            // What is stored here now agrees with zotero.org; a push leaves it out until it changes.
+            set_state(c.db, &format!("{LINK_PATH_PREFIX}{key}"), path.as_deref())?;
+        }
         let content_type = item_data
             .get("contentType")
             .and_then(Value::as_str)
@@ -1371,19 +1437,14 @@ pub fn apply_changes(
                     safely(&mut c, id, |ctx| upsert_annotation(ctx, &u.key, &u.data, &u.date_modified));
                 }
             }
-            for d in &deletes {
-                if d.entity_type == EntityType::Annotation {
-                    safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key));
-                }
-            }
-            for d in &deletes {
-                if d.entity_type == EntityType::Item {
-                    safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key));
-                }
-            }
-            for d in &deletes {
-                if d.entity_type == EntityType::Collection {
-                    safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key));
+            for kind in [EntityType::Annotation, EntityType::Item, EntityType::Collection] {
+                for d in deletes.iter().filter(|d| d.entity_type == kind) {
+                    if !safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key)) {
+                        c.report.undeleted.push(FailedEntity {
+                            entity_type: d.entity_type,
+                            key: d.key.clone(),
+                        });
+                    }
                 }
             }
             Ok(())
@@ -1901,14 +1962,19 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
     let mut to_forget = Vec::new();
     for g in &gone {
         let lib = library_of(db, g.entity_type, &g.key)?;
-        if lib.is_none() || lib == Some(ref_lib.id) {
+        if (lib.is_none() || lib == Some(ref_lib.id))
+            && !report.undeleted.iter().any(|f| f.key == g.key)
+        {
             to_forget.push(g.clone());
         }
     }
     forget_versions(db, &to_forget)?;
 
     set_retry(db, ref_lib.id, report.failed.as_deref().unwrap_or(&[]))?;
-    set_web_versions(db, ref_lib.id, Some(lib_v), Some(lib_v))?;
+    // `/deleted` lists only what was erased after `since`: keep it where it was until every
+    // deletion has been applied, so the next pull is told about the rest again.
+    let pulled = report.undeleted.is_empty().then_some(lib_v);
+    set_web_versions(db, ref_lib.id, pulled, Some(lib_v))?;
 
     Ok(PullAttempt::Done(PullResult {
         applied: report.applied,
@@ -1924,6 +1990,19 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
 
 /// One full pull. Restarts from the old version when the library changes under it.
 pub fn pull_once(ctx: &PullContext<'_>) -> CoreResult<PullResult> {
+    if ctx.ref_lib.as_ref().is_none_or(|r| r.id == USER_LIBRARY) {
+        // My Library now holds objects that Zotero on this computer may never have had.
+        set_state(ctx.db, ZOTERO_LOCAL_SOURCE_KEY, None)?;
+    }
+    // Libraries synced before paths were recorded: a synced item with nothing queued is as it was.
+    ctx.db.execute(
+        "INSERT OR IGNORE INTO sync_state(name, value)
+         SELECT ?1 || a.item_key, a.path FROM attachments a
+         JOIN websync_versions v ON v.type = 'item' AND v.key = a.item_key
+         WHERE a.link_mode = 'linked_file' AND a.path <> ''
+           AND NOT EXISTS (SELECT 1 FROM sync_outbox o WHERE o.type = 'item' AND o.key = a.item_key)",
+        &[SqlValue::Text(LINK_PATH_PREFIX.to_owned())],
+    )?;
     for _ in 0..MAX_RESTARTS {
         match attempt(ctx)? {
             PullAttempt::Done(res) => return Ok(res),
@@ -2169,6 +2248,101 @@ mod tests {
         assert_eq!(parent_of("NOTE0001").as_deref(), Some("PARENTB1"));
         assert!(retry_keys(&db, 1).unwrap().is_empty());
         assert_eq!(known_versions(&db, EntityType::Item).unwrap().get("NOTE0001"), Some(&2));
+    }
+
+    #[test]
+    fn a_remote_deletion_that_fails_is_listed_again_by_the_next_pull() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute(
+            "INSERT INTO items(key, library_id, item_type, title, data, date_added, date_modified) \
+             VALUES('GONE0001', 1, 'journalArticle', 'Gone', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[],
+        )
+        .unwrap();
+        db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no_delete BEFORE DELETE ON items BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+        )
+        .unwrap();
+        set_web_versions(&db, 1, Some(3), Some(3)).unwrap();
+
+        let client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let http = TestHttp {
+            handler: Box::new(|req| {
+                let mut headers = BTreeMap::new();
+                headers.insert("Last-Modified-Version".into(), "7".into());
+                let body = if req.url.contains("/deleted") {
+                    br#"{"items":["GONE0001"],"collections":[]}"#.to_vec()
+                } else {
+                    b"[]".to_vec()
+                };
+                HttpResponse {
+                    status: 200,
+                    headers,
+                    body,
+                }
+            }),
+        };
+        let ctx = PullContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: "/tmp",
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+        pull_once(&ctx).unwrap();
+        assert_eq!(web_versions(&db, 1).unwrap().pull, 3);
+
+        db.execute_batch("DROP TRIGGER no_delete").unwrap();
+        assert_eq!(pull_once(&ctx).unwrap().deleted, 1);
+        assert_eq!(web_versions(&db, 1).unwrap().pull, 7);
+    }
+
+    #[test]
+    fn a_remote_linked_path_replaces_ours_only_when_it_can_name_a_file() {
+        let dir = std::env::temp_dir().join(format!("zn-websync-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, b"%PDF").unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let here = file("here.pdf");
+        let also_here = file("also.pdf");
+        let elsewhere = dir.join("gone").join("other.pdf").to_string_lossy().into_owned();
+        let cfg = FilesConfig::default();
+        let pulled = |base: Option<&str>, remote: &str, ours: Option<&str>| {
+            linked_file_path(&cfg, base, &NativeFs, remote, ours)
+        };
+
+        assert_eq!(pulled(None, &elsewhere, Some(&here)), Some(here.clone()));
+        assert_eq!(pulled(None, &also_here, Some(&here)), Some(also_here.clone()));
+        assert_eq!(pulled(None, &elsewhere, None), Some(elsewhere.clone()));
+        // without a base folder a relative path only stands in for one that leads nowhere
+        let relative = "attachments:x.pdf";
+        assert_eq!(pulled(None, relative, Some(&here)), Some(here.clone()));
+        assert_eq!(pulled(None, relative, Some(&elsewhere)), Some(relative.to_owned()));
+        assert_eq!(pulled(None, relative, None), Some(relative.to_owned()));
+        for bad in [
+            "attachments:",
+            "attachments:../x.pdf",
+            "attachments:a/../../x.pdf",
+            "attachments:/x.pdf",
+            "attachments:C:/x.pdf",
+            r"attachments:\\host\share\x.pdf",
+        ] {
+            assert_eq!(pulled(Some("/base"), bad, Some(&here)), Some(here.clone()), "{bad}");
+            assert_eq!(pulled(None, bad, None), None, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

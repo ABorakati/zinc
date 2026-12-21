@@ -126,12 +126,62 @@ impl PluginInstallPrompt {
 }
 
 /// What the user reads for a permission id: `net.hosts:api.crossref.org` becomes
-/// "Connect to api.crossref.org".
+/// "Connect to api.crossref.org", `library.erase` "Permanently delete items in your library".
 pub fn permission_label(id: &str) -> String {
-    match id.strip_prefix(zn_plugin_sup::NET_PREFIX) {
-        Some(host) => format!("Connect to {host}"),
-        None => id.to_owned(),
+    if let Some(host) = id.strip_prefix(zn_plugin_sup::NET_PREFIX) {
+        return match host {
+            "*" => "Connect to any website".to_owned(),
+            host => format!("Connect to {host}"),
+        };
     }
+    capability_label(id).unwrap_or(id).to_owned()
+}
+
+/// What a capability lets a plugin do: the ids of `plugin-api/manifest.schema.json` and the
+/// extra names the host accepts for some of them.
+fn capability_label(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "library.read" => "Read your library",
+        // The host also lets this one delete for good.
+        "library.write" => "Add, change and delete items in your library",
+        "library.trash" => "Move items to the Trash",
+        "library.erase" => "Permanently delete items in your library",
+        "library.files.read" | "attachments.read" => "Read your attached files",
+        "library.files.write" => "Change or replace your attached files",
+        "library.files.paths" => "See where your files are stored on this computer",
+        "library.files.open" => "Open your attached files in other apps",
+        "library.fulltext.read" | "fulltext.read" => "Read the text of your documents",
+        "library.fulltext.write" => "Change the searchable text of your documents",
+        "library.cite" | "cite.format" => "Create citations and bibliographies",
+        "library.cite.styles" => "Use your citation styles",
+        "library.translate" | "translate.run" => "Turn web pages and files into library items",
+        "library.sync" => "Start syncing your library",
+        "clipboard.read" => "Read what you have copied",
+        "clipboard.write" => "Copy text to your clipboard",
+        "shell.open-url" | "shell.open" => "Open web links",
+        "shell.open-file" => "Open files on your computer",
+        "shell.reveal" => "Show files in their folder",
+        "plugins.read" => "See which plugins you have installed",
+        "prefs.app-read" => "Read your Zinc settings",
+        "secrets.use" => "Save passwords and keys for the services it uses",
+        "ui.webview" => "Show web pages inside Zinc",
+        "ui.windows" => "Open its own windows",
+        "ui.theme" => "Use Zinc's colors and theme",
+        "ui.drop" => "Receive files you drop onto Zinc",
+        "ui.navigate" => "Change what Zinc is showing, such as the selected item",
+        "reader.read" => "See what you are reading",
+        "reader.control" => "Turn pages and move around in the reader",
+        "reader.ui" => "Add buttons and panels to the reader",
+        "reader.themes" => "Add color themes to the reader",
+        "annotations.read" => "Read your highlights and comments on documents",
+        "annotations.write" => "Add and change highlights and comments on documents",
+        "note-editor.read" => "Read the note you are editing",
+        "note-editor.write" => "Change the note you are editing",
+        "note-editor.control" => "Move the cursor and selection in the note editor",
+        "note-editor.ui" => "Add buttons to the note editor",
+        "mcp.expose" => "Offer its tools to AI assistants",
+        _ => return None,
+    })
 }
 
 /// The plain text of a manifest permission reason. A reason without a space is a Fluent id, which
@@ -412,7 +462,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(500.))
+                    .max_w(px(crate::grow(theme.scale, 500.)))
                     .max_h(px(560.))
                     .overflow_y_scroll()
                     .rounded(px(12.))
@@ -534,7 +584,14 @@ mod tests {
             permission_label("net.hosts:api.crossref.org"),
             "Connect to api.crossref.org"
         );
-        assert_eq!(permission_label("library.read"), "library.read");
+        assert_eq!(permission_label("net.hosts:*"), "Connect to any website");
+        assert_eq!(
+            permission_label("library.erase"),
+            "Permanently delete items in your library"
+        );
+        for id in zn_plugin_sup::known_capabilities() {
+            assert!(capability_label(id).is_some(), "`{id}` would show as an id");
+        }
         assert_eq!(
             reason_text(Some("Notes are saved to disk")).as_deref(),
             Some("Notes are saved to disk")

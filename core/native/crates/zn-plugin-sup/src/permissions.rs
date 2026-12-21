@@ -1293,7 +1293,8 @@ mod tests {
         assert!(!is_known_capability("net.hosts"));
 
         assert_eq!(capability_tier("library.read"), Some(RiskTier::Low));
-        assert_eq!(capability_tier("shell.open-url"), Some(RiskTier::Low));
+        // A URL can carry library data out without any `net.hosts` grant.
+        assert_eq!(capability_tier("shell.open-url"), Some(RiskTier::Medium));
         assert_eq!(capability_tier("library.write"), Some(RiskTier::Medium));
         assert_eq!(capability_tier("mcp.expose"), Some(RiskTier::Medium));
         assert_eq!(capability_tier("clipboard.read"), Some(RiskTier::High));

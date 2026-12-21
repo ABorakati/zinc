@@ -34,16 +34,20 @@ namespace ZoteroNext.Word
         static readonly Regex BiblCode = new Regex(@"^\s*ADDIN\s+ZOTERO_BIBL\b");
 
         readonly dynamic _app;
-        public WordDoc(object app) { _app = app; }
+        /// <summary>The Word window (its handle) whose sidebar this WordDoc serves, or 0 for none. Its calls then act on the
+        /// document that window shows, whichever window is in front: a sidebar waits on Zinc and on the user between reading
+        /// the fields and writing them, and the user may switch windows meanwhile.</summary>
+        readonly long _window;
+        public WordDoc(object app, long window = 0) { _app = app; _window = window; }
 
         /// <summary>
-        /// The document the calls act on: its full path (set by SetTarget), or null for Word's active document, which is what
-        /// the sidebar always uses. The agent API (MCP) has its own WordDoc, so a target never leaks into the sidebar.
+        /// The document the calls act on: its full path (set by SetTarget), or null for the document of this WordDoc's window
+        /// (Word's active one without a window). The agent API (MCP) has its own WordDoc, so a target never leaks into a sidebar.
         /// </summary>
         public string Target;
 
-        /// <summary>A second WordDoc over the same Word, with its own target and its own batch/undo state.</summary>
-        public WordDoc Clone() { return new WordDoc((object)_app); }
+        /// <summary>A second WordDoc over the same Word, with its own window, target and batch/undo state.</summary>
+        public WordDoc Clone(long window = 0) { return new WordDoc((object)_app, window); }
 
         void NeedWord() { if (_app == null) throw new InvalidOperationException("Word is not available (no Word instance behind this bridge)."); }
 
@@ -54,7 +58,19 @@ namespace ZoteroNext.Word
                 NeedWord();
                 if ((int)_app.Documents.Count == 0) throw new InvalidOperationException("No document is open in Word.");
                 if (!string.IsNullOrEmpty(Target)) return FindDocument(Target);
-                return _app.ActiveDocument;
+                return _window == 0 ? _app.ActiveDocument : Window.Document;
+            }
+        }
+
+        /// <summary>The window the calls act in: the target document's, else this WordDoc's own, else Word's active one.</summary>
+        dynamic Window
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(Target)) return Doc.ActiveWindow;
+                if (_window == 0) return _app.ActiveWindow;
+                foreach (dynamic w in _app.Windows) if ((long)(int)w.Hwnd == _window) return w;
+                throw new InvalidOperationException("The document this sidebar belongs to was closed.");
             }
         }
 
@@ -63,8 +79,8 @@ namespace ZoteroNext.Word
         {
             get
             {
-                if (string.IsNullOrEmpty(Target)) return _app.Selection;
-                try { return Doc.ActiveWindow.Selection; }
+                if (string.IsNullOrEmpty(Target)) return _window == 0 ? _app.Selection : Window.Selection;
+                try { return Window.Selection; }
                 catch { throw new InvalidOperationException("The document has no window, so it has no cursor. Insert at the end or after some text instead."); }
             }
         }
@@ -1052,7 +1068,11 @@ namespace ZoteroNext.Word
         /// <summary>
         /// Move a citation to another place: inline text, a footnote or an endnote (what Zotero does when the note type or
         /// the style class changes). A new field with the same code and the same visible text is created where the field, or the note's reference mark,
-        /// was, and only then the old one is deleted (with its whole note when the note holds nothing else). The caller refreshes afterwards. p = {ref:{story,idx,kind,cid}, target: inline|footnote|endnote, code?}.
+        /// was, and only then the old one is deleted (with its whole note when the note holds nothing else). A citation in a
+        /// note that has other text is the user's own footnote text: it stays, and the answer says kept. Out of a note the new
+        /// field goes just AFTER the reference mark: the sidebar converts last first, so each citation of one note lands in
+        /// front of the ones already moved and they keep their order. The caller refreshes afterwards.
+        /// p = {ref:{story,idx,kind,cid}, target: inline|footnote|endnote, code?}.
         /// </summary>
         public object ConvertField(Dictionary<string, object> p)
         {
@@ -1074,7 +1094,7 @@ namespace ZoteroNext.Word
             dynamic res = f.Result;
             string text = "";
             try { text = (string)res.Text ?? ""; } catch { }
-            int fStart = (int)codeRange.Start - 1, fEnd = (int)res.End + 1;
+            int fStart = (int)codeRange.Start - 1;
             int anchor;
             dynamic note = null;
             bool wholeNote = false;
@@ -1085,13 +1105,12 @@ namespace ZoteroNext.Word
                 // res.Footnotes.Item(1) / res.Endnotes.Item(1) resolves the containing note in O(1) (Zotero's field.cpp:631-644),
                 // avoiding an O(N^2) Coll.Item(i) scan per citation on note -> inline style switches.
                 anchor = -1;
-                int noteStart = 0, noteEnd = 0;
                 try
                 {
                     dynamic nt = (fromStory == "fn" ? res.Footnotes : res.Endnotes).Item(1);
                     dynamic nr = nt.Range;
                     int ns = (int)nr.Start, ne = (int)nr.End;
-                    if (fStart >= ns - 1 && fStart <= ne) { note = nt; noteStart = ns; noteEnd = ne; anchor = (int)nt.Reference.Start; }
+                    if (fStart >= ns - 1 && fStart <= ne) { note = nt; anchor = (int)nt.Reference.End; }
                 }
                 catch { }
                 if (anchor < 0)
@@ -1101,12 +1120,13 @@ namespace ZoteroNext.Word
                     {
                         dynamic nr = nt.Range;
                         int ns = (int)nr.Start, ne = (int)nr.End;
-                        if (fStart >= ns - 1 && fStart <= ne) { note = nt; noteStart = ns; noteEnd = ne; anchor = (int)nt.Reference.Start; break; }
+                        if (fStart >= ns - 1 && fStart <= ne) { note = nt; anchor = (int)nt.Reference.End; break; }
                     }
                 }
                 if (anchor < 0) throw new InvalidOperationException("Could not find the note this citation is in.");
-                // a note holding only this citation (plus its leading space) goes away with it; any other text keeps the note
-                wholeNote = (noteEnd - noteStart) - (fEnd - fStart) <= 2;
+                int citations = CitationsAlone((object)note.Range);
+                if (citations < 0) return Json.Map("ok", true, "story", fromStory, "kept", true);
+                wholeNote = citations <= 1;   // the note goes with its last citation
             }
             // the replacement is created first and the original removed only once it exists, so a failure here never loses the citation
             dynamic range = d.Range(anchor, anchor);
@@ -1129,6 +1149,34 @@ namespace ZoteroNext.Word
             }
             if (fromStory != "main" && wholeNote) note.Delete(); else f.Delete();
             return Json.Map("ok", true, "story", targetStory);
+        }
+
+        /// <summary>
+        /// How many Zotero citations a note holds when it holds nothing else (white space aside), or -1 when it has anything
+        /// of the user's: text, punctuation, another field.
+        /// </summary>
+        static int CitationsAlone(object noteRange)
+        {
+            dynamic note = noteRange;
+            dynamic gap = note.Duplicate;
+            int at = (int)note.Start, end = (int)note.End, citations = 0;
+            foreach (dynamic f in note.Fields)
+            {
+                dynamic code = f.Code;
+                if (KindOf((string)code.Text) != "item") continue;   // any other field stays in the text that is checked
+                int start = (int)code.Start - 1;
+                if (start > at) { gap.SetRange(at, start); if (!IsBlank((string)gap.Text)) return -1; }
+                at = (int)f.Result.End + 1;
+                citations++;
+            }
+            if (end > at) { gap.SetRange(at, end); if (!IsBlank((string)gap.Text)) return -1; }
+            return citations;
+        }
+
+        /// <summary>White space, Word's note reference mark (2) and zero-width spaces only.</summary>
+        static bool IsBlank(string s)
+        {
+            return s == null || s.All(c => char.IsWhiteSpace(c) || c == '\u0002' || c == '\u200B' || c == '\uFEFF');
         }
 
         /// <summary>The whole story the selection is in. Word's Selection has no StoryRange property.</summary>
@@ -1297,8 +1345,9 @@ namespace ZoteroNext.Word
         {
             dynamic f = FieldByRef(Json.Obj(Json.Get(p, "ref")));
             dynamic r = f.Result;
-            _app.Selection.SetRange((int)r.Start, (int)r.End);
-            try { _app.ActiveWindow.ScrollIntoView(_app.Selection.Range, true); } catch { }
+            dynamic sel = Sel;
+            sel.SetRange((int)r.Start, (int)r.End);
+            try { Window.ScrollIntoView(sel.Range, true); } catch { }
             return Json.Map("ok", true);
         }
 
@@ -1379,10 +1428,12 @@ namespace ZoteroNext.Word
         {
             LastResult = null;
             if ((int)_app.Documents.Count == 0) return Json.Map("hasDoc", false);
-            dynamic d = _app.ActiveDocument;
-            dynamic sel = _app.Selection;
+            dynamic d = Doc;
+            dynamic sel = Sel;
             int st = (int)sel.StoryType, s = (int)sel.Start, e = (int)sel.End;
             var res = Json.Map("hasDoc", true, "doc", (string)d.FullName, "start", s, "end", e, "story", st, "inField", false);
+            // the window the cursor is in: each sidebar takes only its own window's cursor
+            try { res["window"] = (int)Window.Hwnd; } catch { }
             try
             {
                 // a field ref names the main text, the footnotes or the endnotes: a field anywhere else cannot be named
@@ -1566,7 +1617,7 @@ namespace ZoteroNext.Word
                 {
                     if ((int)_app.Windows.Count > 0)
                     {
-                        win = string.IsNullOrEmpty(Target) ? _app.ActiveWindow : Doc.ActiveWindow;
+                        win = Window;
                         if (win != null) view = win.View;
                     }
                 }

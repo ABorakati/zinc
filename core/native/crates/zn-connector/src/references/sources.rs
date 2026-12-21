@@ -17,7 +17,7 @@ use crate::references::ids::{
 };
 use crate::references::parse::parse_bibliography;
 use zn_search::search::fts::index_item;
-use zn_base::traits::{FsBackend, HttpBackend, HttpRequest, SqlBackend, SqlValue};
+use zn_base::traits::{FsBackend, HttpBackend, HttpRequest, HttpResponse, SqlBackend, SqlValue};
 
 pub const USER_AGENT: &str = "zinc/0.1 (local reference manager)";
 pub const CACHE_MAX_AGE_MS: i64 = 30 * 24 * 3600 * 1000;
@@ -341,6 +341,11 @@ fn sleep_ms(ms: u64) {
     }
 }
 
+/// Text of a fetched web page, read with the charset the server or the page declares.
+pub(crate) fn decode_page(res: &HttpResponse) -> zn_epub::DecodedSnapshot {
+    zn_epub::decode_snapshot_bytes(&res.body, header_ci(&res.headers, "content-type"))
+}
+
 /// GET a URL with retries on 429/5xx/transport errors. Returns `Ok(None)` on 404.
 pub fn http_get_bytes(
     http: &dyn HttpBackend,
@@ -348,6 +353,16 @@ pub fn http_get_bytes(
     accept: &str,
     opts: &NetOptions,
 ) -> CoreResult<Option<Vec<u8>>> {
+    Ok(http_get(http, url, accept, opts)?.map(|res| res.body))
+}
+
+/// [`http_get_bytes`] with the response headers.
+pub(crate) fn http_get(
+    http: &dyn HttpBackend,
+    url: &str,
+    accept: &str,
+    opts: &NetOptions,
+) -> CoreResult<Option<HttpResponse>> {
     let mut last_err: Option<CoreError> = None;
     let host = url_host(url).to_owned();
     for attempt in 0..=opts.retries {
@@ -390,7 +405,7 @@ pub fn http_get_bytes(
                         format!("{} from {host}", res.status),
                     ));
                 }
-                return Ok(Some(res.body));
+                return Ok(Some(res));
             }
             Err(e) => {
                 if matches!(e, CoreError::Unsupported(_)) {

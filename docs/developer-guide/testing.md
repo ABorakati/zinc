@@ -224,7 +224,7 @@ The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNE
 | `word` | `windows-latest`, 20 min timeout | install `core` and `word/sidebar`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
 | `commit-messages` | `ubuntu-latest`, 5 min timeout | the commit-message rules and the workflows' own rules (`scripts/commit-lint.test.ts`, `scripts/workflows.test.ts`); on a pull request, its title and commits |
 
-CI no longer runs the legacy TypeScript `core` and `gpui-ui` suites or the legacy UI harness; run them locally if you change that code. `desktop-packages.yml` remains for legacy `gpui-ui` packaging; see [Releasing](releasing.md#linux-and-macos-packages).
+CI no longer runs the legacy TypeScript `core` and `gpui-ui` suites or the legacy UI harness; run them locally if you change that code.
 
 ### Native smoke test (legacy `gpui-ui`)
 

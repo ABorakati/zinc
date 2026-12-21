@@ -11,10 +11,12 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
+import { writeZip } from "../build.ts";
+import { moveBrowserLibrary, type MovePort } from "../src/move_library.ts";
 import { FramedPortClient, decodeUtf8, encodeUtf8 } from "../src/protocol.ts";
 import { ZincTransport } from "../src/transport.ts";
 import { DEFAULT_SETTINGS, type ExtensionSettings, type PortLike } from "../src/types.ts";
@@ -68,6 +70,9 @@ class NativeStdioPort implements PortLike {
 			env: {
 				...process.env,
 				ZN_DB: dbPath,
+				// The test's own one-file translator folder. Without it the host reads every vendored translator in the
+				// repository to answer a status request, which takes longer than the request timeout on a cold disk.
+				ZN_TRANSLATORS_DIR: join(dirname(dbPath), "translators"),
 				// Never forward to a running desktop app during isolated contract tests.
 				ZNH_APP_PORT: "0",
 			},
@@ -196,6 +201,11 @@ describeContract("Native-Host contract: ZincTransport <-> real zinc-host (framed
 	beforeAll(() => {
 		tmpDir = mkdtempSync(join(tmpdir(), "zinc-native-host-contract-"));
 		dbPath = join(tmpDir, "library.sqlite");
+		mkdirSync(join(tmpDir, "translators"));
+		writeFileSync(
+			join(tmpDir, "translators", "contract.js"),
+			'{\n\t"translatorID": "00000000-0000-4000-8000-000000000000",\n\t"label": "Contract test",\n\t"translatorType": 4\n}\n',
+		);
 		transport = new ZincTransport({
 			fetch: (async () => {
 				throw new TypeError("fetch disabled in native host contract test");
@@ -332,7 +342,47 @@ describeContract("Native-Host contract: ZincTransport <-> real zinc-host (framed
 		expect(pageRes.itemType).toBe("newspaperArticle");
 		expect(pageRes.title).toBe("Breakthrough in battery storage");
 
-		// 5. Verify GET /api/translators/status is allowlisted on the real native host.
+		// 5. "Move your browser library into Zinc": a library export, framed as `importBrowserLibrary`, is merged into
+		// another library. The export is the one the host just filled, zipped as the browser library zips its own.
+		const exported = join(tmpDir, "export.sqlite");
+		const source = new Database(dbPath);
+		try {
+			source.run(`VACUUM INTO '${exported.replaceAll("'", "''")}'`);
+		} finally {
+			source.close();
+		}
+		const zip = writeZip([{ name: "library.sqlite", data: new Uint8Array(readFileSync(exported)) }]);
+		const targetPath = join(tmpDir, "target.sqlite");
+		const movePort = new NativeStdioPort(HOST_BIN!, targetPath);
+		spawnedPorts.push(movePort);
+		const moveClient = new FramedPortClient(movePort, { uploadThresholdBytes: 1024 });
+		const browser: MovePort = {
+			hello: () => moveClient.hello(),
+			request: async (req) => ({
+				status: 200,
+				headers: {},
+				body:
+					req.path === "/api/browser/export"
+						? zip
+						: encodeUtf8(JSON.stringify({ items: 2, collections: 1, dataVersion: 1 })),
+			}),
+		};
+		try {
+			const outcome = await moveBrowserLibrary(browser, moveClient);
+			if (outcome.kind !== "moved") throw new Error("expected a move");
+			expect(outcome.result.topLevelItems).toBeGreaterThan(0);
+			const target = new Database(targetPath, { readonly: true });
+			try {
+				const titles = target.query("SELECT title FROM items").all() as { title: string }[];
+				expect(titles.map((r) => r.title)).toContain("Global health outcomes in 2026");
+			} finally {
+				target.close();
+			}
+		} finally {
+			moveClient.close();
+		}
+
+		// 6. Verify GET /api/translators/status is allowlisted on the real native host.
 		const statusPort = new NativeStdioPort(HOST_BIN!, dbPath);
 		spawnedPorts.push(statusPort);
 		const statusClient = new FramedPortClient(statusPort);

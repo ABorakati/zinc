@@ -7,9 +7,11 @@ Zinc runs on Windows, Linux, macOS, and directly in your browser. Each release o
 | Windows 10 or 11, 64-bit | `Zinc-win-Setup.exe` | `Zinc-win-Portable.zip` | Nothing else. No administrator rights. |
 | Linux, 64-bit (x86-64) | `Zinc-linux-x64.AppImage` | `Zinc-<version>-linux-x64.tar.gz` | X11 or Wayland. Optional `libwebkit2gtk-4.1-0` for embedded web tabs. |
 | macOS 13+, Apple Silicon | `Zinc-osx-arm64-Setup.pkg` | `Zinc-osx-arm64-Portable.zip` | Nothing else. Intel Macs are not supported. |
-| Browser / Web (All OS) | `Zinc-Web-Chrome-<version>.zip` / `Zinc-Web-Firefox-<version>.xpi` | `Zinc-Web-v<version>.zip` | Chrome, Edge, Brave, Vivaldi, or Firefox. Zero local server required for the extension. |
+| Browser / Web (All OS) | `Zinc-Web-Chrome-<version>.zip` / `Zinc-Web-Firefox-<version>.xpi` | [Host the web app yourself](#host-the-web-app-yourself) | Chrome, Edge, Brave, Vivaldi, or Firefox. Zero local server required for the extension. |
 
 On Windows, Linux, and macOS, Zinc works with the unified **Zinc Web** browser extension (supporting both Desktop connector mode and standalone browser-only WASM mode), the bundled **`zinc-host`** native-messaging host (`org.zinc.connector_host`, kept up to date automatically on Desktop startup), the official Zotero Connector (`:23119`), LibreOffice Writer / WordCraft (`:23116`), Better BibTeX tools, and Zotero 10 Local API tools — including with the window closed when the background daemon or system tray is enabled (see [Existing Zotero plugins & tools](zotero-plugins.md)). The Microsoft Word COM add-in is Windows-only; on macOS and Linux, use LibreOffice/WordCraft, Quick Cite Anywhere (`Cmd+Shift+Y` / `Ctrl+Alt+K`), or the Document Citation Scanner.
+
+If Zinc is already running, starting it again brings the open window to the front.
 
 ## Windows
 
@@ -21,7 +23,7 @@ The Velopack installer places Zinc in `%LOCALAPPDATA%\Zinc` without administrato
 
 ### Upgrading & Uninstalling
 
-Zinc checks for and applies Velopack delta updates automatically ([Updates](updates.md)). You can also run a newer `Zinc-win-Setup.exe` over an existing install. To uninstall, use **Apps & features** (the entry is **Zinc**) — your library files are never removed.
+Zinc checks for and applies updates automatically ([Updates](updates.md)). You can also run a newer `Zinc-win-Setup.exe` over an existing install. To uninstall, use **Apps & features** (the entry is **Zinc**) — your library files are never removed.
 
 ## Linux
 
@@ -29,7 +31,7 @@ The AppImage is a single file that runs without root or administrator rights.
 
 1. Download `Zinc-linux-x64.AppImage`.
 2. Make it executable: `chmod +x Zinc-linux-x64.AppImage`, or enable *Allow executing file as program* in your file manager.
-3. Run it. If FUSE is unavailable, download `Zinc-<version>-linux-x64.tar.gz`, extract it, and run `./Zinc/zinc-gpui`.
+3. Run it. If FUSE is unavailable, download `Zinc-<version>-linux-x64.tar.gz`, extract it, and run `./zinc-<version>-linux-x64/zinc-gpui`.
 
 To add Zinc to your applications menu, keep the AppImage in a permanent folder (such as `~/AppImages` or `~/Applications`) and use Gear Lever, AppImageLauncher, or a `.desktop` launcher. PDFs, citations, and imports are 100% built-in; embedded web tabs use WebKitGTK (`libwebkit2gtk-4.1-0`).
 
@@ -47,32 +49,32 @@ Zinc updates itself via Velopack ([Updates](updates.md)). Settings and logs stay
 
 ### Browser Extension (Recommended default)
 
-`Zinc-Extension-<version>.zip` ships the unified **Zinc Web** clean-room MV3 browser extension for **Chrome, Edge, Brave, Vivaldi, and Firefox**. It works in two modes:
+**Zinc Web** is a clean-room MV3 browser extension: `Zinc-Web-Chrome-<version>.zip` for **Chrome, Edge, Brave and Vivaldi**, and `Zinc-Web-Firefox-<version>.xpi` for **Firefox**. It works in two modes:
 
-- **Standalone browser-only WASM mode** (zero desktop install or local server): runs the full pure-Rust WebAssembly Zinc app (library, PDF reader, reading view, Read Aloud, and `citeproc-rs` citations) directly in a browser tab with IndexedDB persistence.
+- **Standalone browser-only mode** (zero desktop install or local server): saves into a library kept in the browser. **Open Zinc library** shows it in a tab with the PDF reader, reading view and citations. The tab is read-only.
 - **Desktop connector mode**: when Desktop Zinc is installed, saves straight into your Desktop library (over HTTP when open, or through `zinc-host` when closed) and adds **Open in Zinc** and **Open in Web** buttons right in the popup for pages already in your library.
 
 To install the extension:
 
-1. Download `Zinc-Extension-<version>.zip` from the **Releases** page and extract it to a permanent folder (for example `~/Applications/Zinc-Extension` or `%LOCALAPPDATA%\Zinc\extension`). Do not delete this folder after loading it.
+1. Download the file for your browser from the **Releases** page. For Chrome, Edge, Brave or Vivaldi, extract the zip to a permanent folder (for example `~/Applications/Zinc-Extension` or `%LOCALAPPDATA%\Zinc\extension`). Do not delete this folder after loading it.
 2. Open your browser's extensions page:
    - Chrome / Brave / Vivaldi: `chrome://extensions`
    - Edge: `edge://extensions`
-   - Firefox: `about:debugging#/runtime/this-firefox`
-3. In Chromium browsers, enable **Developer mode** and click **Load unpacked**, then choose the extracted folder. (In Firefox, click **Load Temporary Add-on** and select `manifest.json`.)
-4. Pin the **Zinc** toolbar button. Click it on any journal article, preprint, or PDF to save (or jump directly to the saved item via **Open in Zinc** / **Open in Web**); right-click it and choose **Open Zinc library** to open your library in a browser tab.
+   - Firefox: `about:addons`
+3. In Chromium browsers, enable **Developer mode** and click **Load unpacked**, then choose the extracted folder. In Firefox, open the gear menu, click **Install Add-on From File…** and choose the `.xpi`. If Firefox says the file is not verified, use `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** instead.
+4. Pin the **Zinc** toolbar button. Click it on any journal article, preprint, or PDF to save (or jump directly to the saved item via **Open in Zinc** / **Open in Web**); right-click it and choose **Open Zinc library** to open your library in a browser tab. The tab is read-only: make changes in the desktop app.
 
 #### Native messaging host (`zinc-host`) auto-update
 
 Every Desktop installer (Linux AppImage, macOS `.app` / `.pkg`, and Windows Setup) bundles **`zinc-host`** (`org.zinc.connector_host`), the native-messaging helper that lets the extension talk to your Desktop library while the app is closed. Register it once from **Settings > Integrations > Install browser connector**. On every Desktop startup afterwards, Zinc automatically keeps the installed host (such as `~/.local/bin/zinc-host` on Linux, outside the AppImage mount) and your browser native-messaging manifests up to date — while preserving any custom or unpacked extension IDs you registered.
 
-### Self-Hosted Static Web Bundle (`Zinc-Web-v<version>.zip`)
+### Host the web app yourself
 
-If you want to host Zinc on a static web server, university intranet, or `localhost`:
+Releases do not include the web app as a download. To host it on a static web server, university intranet, or `localhost`:
 
-1. Download `Zinc-Web-v<version>.zip` and unzip it.
-2. Upload the unzipped folder to any static host (GitHub Pages, Cloudflare Pages, Netlify, Nginx, Caddy) or run `python3 -m http.server 8080` inside the folder and open `http://localhost:8080` (browsers block WebAssembly over `file://`; no COOP/COEP headers are required).
-3. Your library persists in that origin's IndexedDB (`zinc-web-storage`). Append `?open=demo` to jump into the reader or `?theme=system` to follow OS light/dark mode.
+1. Build it from the source code: `bash gpui-rs/scripts/build-wasm-app.sh --release`, or `gpui-rs/scripts/build-wasm-app.ps1 -Release` on Windows. The result is in `gpui-rs/dist/web`.
+2. Upload that folder to any static host (GitHub Pages, Cloudflare Pages, Netlify, Nginx, Caddy) or run `python3 -m http.server 8080` inside the folder and open `http://localhost:8080` (browsers block WebAssembly over `file://`; no COOP/COEP headers are required).
+3. Your library persists in that origin's IndexedDB (`zinc-web-storage`). Only one tab saves it: a second tab opens read-only. Append `?open=demo` to jump into the reader or `?theme=system` to follow OS light/dark mode.
 
 ## Install with an AI agent
 
@@ -83,8 +85,8 @@ The steps below are written for the agent.
 1. **Detect the platform.** Identify whether the user is on Windows (x64), Linux (x86-64), macOS (Apple Silicon), or wants a browser-only install (any OS, including ChromeOS / Intel Mac). If the user wants a desktop build on an unsupported CPU (such as Intel Mac or Linux ARM64), tell them and offer the Browser Extension instead.
 2. **Ask the user what they want installed.**
    - **Desktop app + Browser Extension** (recommended default on Windows, Linux, and macOS),
-   - **Browser Extension only** (`Zinc-Extension-*.zip`, works offline in Chrome/Edge/Firefox with zero local server), or
-   - **Desktop app only** (plus optional self-hosted `Zinc-Web-*.zip` if they ask for it).
+   - **Browser Extension only** (works offline in Chrome/Edge/Firefox with zero local server), or
+   - **Desktop app only**.
    - On Windows, if they plan to set up the Microsoft Word COM add-in, ask them to close Word first.
 3. **Download the release asset(s)** from the latest release, https://github.com/ABorakati/zinc/releases/latest (public, no sign-in needed). With the GitHub CLI:
 
@@ -94,9 +96,8 @@ The steps below are written for the agent.
    #   Linux:   "Zinc-linux-x64.AppImage" (or "Zinc-*-linux-x64.tar.gz")
    #   macOS:   "Zinc-osx-arm64-Setup.pkg" (or "Zinc-osx-arm64-Portable.zip")
    # Browser Extension (recommended default for browser/web):
-   #   All OS:  "Zinc-Extension-*.zip"
-   # Optional self-hosted static web bundle:
-   #   All OS:  "Zinc-Web-*.zip"
+   #   Chrome, Edge, Brave, Vivaldi: "Zinc-Web-Chrome-*.zip"
+   #   Firefox:                      "Zinc-Web-Firefox-*.xpi"
    gh release download --repo ABorakati/zinc --pattern "<pattern>" --dir <temporary folder> --clobber
    ```
 
@@ -121,30 +122,28 @@ The steps below are written for the agent.
 
      Do not strip quarantine flags or change Gatekeeper settings. Tell the user to open Zinc the first time with right-click → **Open** (or **System Settings → Privacy & Security → Open Anyway** on macOS 15+).
 
-5. **Extract the Browser Extension** (if selected — recommended on all platforms):
-   - Extract `Zinc-Extension-*.zip` into a **permanent** directory (never leave it in `/tmp`, because Chrome/Edge reads unpacked extensions from disk on every launch):
+5. **Extract the Browser Extension** (if selected — recommended on all platforms; for Firefox, keep the `.xpi` in a permanent folder instead):
+   - Extract `Zinc-Web-Chrome-*.zip` into a **permanent** directory (never leave it in `/tmp`, because Chrome/Edge reads unpacked extensions from disk on every launch):
      - **Linux / macOS**: `~/Applications/Zinc-Extension` (or `~/.local/share/zinc-extension`)
      - **Windows**: `%LOCALAPPDATA%\Zinc\extension`
    - Verify `manifest.json` exists directly inside that folder:
 
      ```sh
      mkdir -p ~/Applications/Zinc-Extension
-     unzip -qo <temporary folder>/Zinc-Extension-*.zip -d ~/Applications/Zinc-Extension
+     unzip -qo <temporary folder>/Zinc-Web-Chrome-*.zip -d ~/Applications/Zinc-Extension
      test -f ~/Applications/Zinc-Extension/manifest.json
      ```
 
      ```powershell
      $extDir = "$env:LOCALAPPDATA\Zinc\extension"
      New-Item -ItemType Directory -Force -Path $extDir | Out-Null
-     Expand-Archive -Path (Get-ChildItem <temporary folder> -Filter "Zinc-Extension-*.zip" | Select-Object -First 1).FullName -DestinationPath $extDir -Force
+     Expand-Archive -Path (Get-ChildItem <temporary folder> -Filter "Zinc-Web-Chrome-*.zip" | Select-Object -First 1).FullName -DestinationPath $extDir -Force
      Test-Path "$extDir\manifest.json"
      ```
 
-   - If the user also requested the optional **self-hosted static Web bundle** (`Zinc-Web-*.zip`), extract it to a permanent folder they choose and show them the static server command (`python3 -m http.server 8080`).
-
 6. **Never touch security settings.** Do not change SmartScreen, Gatekeeper, browser policies, or any OS security setting.
 7. **Hand over the final browser & first-run steps to the user.** Browsers do not allow external scripts to sideload unpacked extensions, so tell the user the exact path you extracted and these steps:
-   - **Load the Browser Extension:** open `chrome://extensions` or `edge://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the permanent extension folder (for Firefox, open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and choose `manifest.json` inside that folder). Pin the Zinc toolbar icon to save pages or right-click → **Open Zinc library** to use Zinc in a browser tab with zero server.
+   - **Load the Browser Extension:** open `chrome://extensions` or `edge://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the permanent extension folder (for Firefox, open `about:addons` → gear menu → **Install Add-on From File…** and choose the `.xpi`). Pin the Zinc toolbar icon to save pages or right-click → **Open Zinc library** to browse the library in a browser tab (read-only) with zero server.
    - **Start Desktop Zinc** (if installed) and complete the 4-step **First-Run Setup** wizard (choose or import a library, pick a citation engine, register Word / LibreOffice / browser native-messaging connectors, and optionally connect Zotero Sync). Do not copy, move, or edit the user's Zotero data folder or existing library files yourself.
 8. **Connect the agent to the library via MCP (optional).** Ask the user first. When Desktop Zinc is running, its MCP server listens on `http://127.0.0.1:23120/mcp` (and stdio is available via `--mcp-stdio`) on Windows, Linux, and macOS:
 
@@ -157,7 +156,7 @@ The steps below are written for the agent.
 
 ## Checking a download
 
-All desktop packages, `Zinc-Extension-<version>.zip`, and `Zinc-Web-v<version>.zip` are built in GitHub Actions and ship with GitHub build provenance attestations (and `.sha256` checksum files for desktop binaries). Verify any downloaded file with the [GitHub CLI](https://cli.github.com/):
+All desktop packages, `Zinc-Web-Chrome-<version>.zip`, and `Zinc-Web-Firefox-<version>.xpi` are built in GitHub Actions and ship with GitHub build provenance attestations (and `.sha256` checksum files for desktop binaries). Verify any downloaded file with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
 gh attestation verify Zinc-linux-x64.AppImage -R ABorakati/zinc

@@ -9,9 +9,13 @@
     `--silent`, and prints the exact steps to test Settings > Updates against the local folder
     feed (`ZN_VELOPACK_SOURCE`).
 
+    Zinc installs only packages listed in a signed `zinc-packages.json`, so -SigningKey signs the releases folder
+    with a test key. Make one first and build -Build1 (the copy that checks the update) with its public half:
+        $env:ZN_UPDATE_PUBKEY = bun gpui-rs/scripts/sign-update-list.ts new-key C:\tmp\velo\test-key.json
+
     Uses PackId `ZincTrial` by default so nothing collides with a real Zinc install.
 .EXAMPLE
-    pwsh -NoProfile -File gpui-rs/scripts/velopack-trial.ps1 -Build1 C:\tmp\velo\b1 -Build2 C:\tmp\velo\b2
+    pwsh -NoProfile -File gpui-rs/scripts/velopack-trial.ps1 -Build1 C:\tmp\velo\b1 -Build2 C:\tmp\velo\b2 -SigningKey C:\tmp\velo\test-key.json
 #>
 [CmdletBinding()]
 param(
@@ -20,6 +24,9 @@ param(
 
     [Parameter(Mandatory = $true)]
     [string]$Build2,
+
+    [Parameter(Mandatory = $true)]
+    [string]$SigningKey,
 
     [string]$Version1 = "0.3.2-trial.1",
     [string]$Version2 = "0.3.2-trial.2",
@@ -152,6 +159,11 @@ Copy-Item -LiteralPath $SetupCandidates[0].FullName -Destination $V1SetupCopy -F
 # 4. Pack version 2 into the same releases directory so vpk builds a delta package
 $Icon2 = Resolve-PackIcon -StageDir $Stage2
 Invoke-VpkPack -Version $Version2 -PackDir $Stage2 -IconPath $Icon2
+
+& bun (Join-Path $ScriptDir "sign-update-list.ts") sign $SigningKey $ReleasesDir
+if ($LASTEXITCODE -ne 0) {
+    throw "Signing the releases folder failed with exit code $LASTEXITCODE"
+}
 
 # 5. Report generated artifacts
 Write-Host ""

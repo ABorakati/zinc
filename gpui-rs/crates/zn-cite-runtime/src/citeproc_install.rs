@@ -28,28 +28,27 @@ use sha2::{Digest, Sha256};
 /// Pinned upstream `citeproc-js` version compiled into `zinc-citeproc-worker`.
 pub const CITEPROC_JS_VERSION: &str = "2.4.63";
 
-/// Platform-specific GitHub Release archive URL for `zinc-citeproc-worker` v0.1.0.
+/// Platform-specific GitHub Release archive URL for `zinc-citeproc-worker` v0.1.0. Empty where
+/// the release has no archive: see [`citeproc_js_download_available`].
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-x86_64-pc-windows-msvc.zip";
-#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-aarch64-pc-windows-msvc.zip";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-aarch64-apple-darwin.tar.gz";
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-x86_64-apple-darwin.tar.gz";
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-aarch64-unknown-linux-gnu.tar.gz";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-x86_64-unknown-linux-gnu.tar.gz";
 #[cfg(not(any(
     all(target_os = "windows", target_arch = "x86_64"),
-    all(target_os = "windows", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64"),
 )))]
-pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-x86_64-unknown-linux-gnu.tar.gz";
+pub const CITEPROC_JS_TARBALL_URL: &str = "";
 
 /// Verified SHA-256 hex digest of the `zinc-citeproc-worker` v0.1.0 release archive for this
 /// target (from `ABorakati/zinc-citeproc-worker` `v0.1.0` `SHA256SUMS.txt` / `manifest.json`).
+/// Empty where the release has no archive.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub const CITEPROC_JS_TARBALL_SHA256: &str =
     "bdea87f731edd3989085252a6f52524bb8999eca4d60f36fa47c2e7e918bdfcc";
@@ -69,6 +68,11 @@ pub const CITEPROC_JS_TARBALL_SHA256: &str =
     all(target_os = "linux", target_arch = "x86_64"),
 )))]
 pub const CITEPROC_JS_TARBALL_SHA256: &str = "";
+
+/// Whether there is a `zinc-citeproc-worker` download for this platform.
+pub fn citeproc_js_download_available() -> bool {
+    !CITEPROC_JS_TARBALL_URL.is_empty()
+}
 
 /// Canonical worker binary filename expected by Zinc's discovery logic.
 #[cfg(windows)]
@@ -285,15 +289,31 @@ fn read_source_info(vendor_dir: &Path) -> Option<CiteprocSourceInfo> {
     serde_json::from_str(&raw).ok()
 }
 
+/// The digest a download must match. Without one (a platform with no download, see
+/// [`citeproc_js_download_available`]) nothing is installed: the archive holds a program Zinc
+/// runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn known_sha256(expected: Option<&str>) -> Result<&str> {
+    expected
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context(
+            "There is no citeproc-js download for this type of computer yet. Zinc uses its \
+             built-in formatter.",
+        )
+}
+
 /// Download the `zinc-citeproc-worker` release archive (default [`CITEPROC_JS_TARBALL_URL`]),
-/// verify `expected_sha256` when supplied, extract `zinc-citeproc-worker[.exe]`, and install it
-/// atomically into `dest_vendor_dir/zinc-citeproc-worker[.exe]`.
+/// verify it against `expected_sha256` (required), extract `zinc-citeproc-worker[.exe]`, and
+/// install it atomically into `dest_vendor_dir/zinc-citeproc-worker[.exe]`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download_and_install_citeproc_js(
     dest_vendor_dir: &Path,
     source_url: &str,
     expected_sha256: Option<&str>,
 ) -> Result<CiteprocJsInstallResult> {
+    // Checked first: a platform with no download has an empty URL as well as no digest.
+    let expected = known_sha256(expected_sha256)?;
     let trimmed = source_url.trim();
     if !(trimmed.starts_with("https://")
         || trimmed.starts_with("http://127.0.0.1")
@@ -329,7 +349,7 @@ pub fn download_and_install_citeproc_js(
     install_citeproc_js_from_tarball_bytes(
         &archive,
         dest_vendor_dir,
-        expected_sha256,
+        Some(expected),
         Some(trimmed),
         Some(CITEPROC_JS_VERSION),
     )
@@ -355,10 +375,9 @@ pub fn install_citeproc_js_from_tarball_bytes(
         );
     }
 
+    let expected = known_sha256(expected_sha256)?;
     let actual_sha256 = sha256_hex(archive_bytes);
-    if let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty())
-        && !actual_sha256.eq_ignore_ascii_case(expected)
-    {
+    if !actual_sha256.eq_ignore_ascii_case(expected) {
         bail!(
             "citeproc-js worker archive SHA-256 mismatch (expected {}, got {})",
             expected.to_ascii_lowercase(),
@@ -846,7 +865,7 @@ mod tests {
         let res = install_citeproc_js_from_tarball_bytes(
             &zip_bytes,
             &vendor_dir,
-            None,
+            Some(&sha256_hex(&zip_bytes)),
             Some("https://example.test/worker.zip"),
             Some("2.4.63"),
         )
@@ -863,24 +882,47 @@ mod tests {
         let tmp = unique_tmp("bad");
         let vendor_dir = tmp.join("vendor");
 
-        let missing_tgz = make_synthetic_tgz(&[("README.md", b"hello")]);
-        assert!(
-            install_citeproc_js_from_tarball_bytes(&missing_tgz, &vendor_dir, None, None, None)
+        for archive in [
+            make_synthetic_tgz(&[("README.md", b"hello")]),
+            make_synthetic_tgz(&[(CITEPROC_WORKER_FILENAME, b"")]),
+            make_synthetic_zip(&[("README.md", b"hello")]),
+        ] {
+            let digest = sha256_hex(&archive);
+            assert!(
+                install_citeproc_js_from_tarball_bytes(
+                    &archive,
+                    &vendor_dir,
+                    Some(&digest),
+                    None,
+                    None,
+                )
                 .is_err()
-        );
+            );
+        }
 
-        let empty_tgz = make_synthetic_tgz(&[(CITEPROC_WORKER_FILENAME, b"")]);
-        assert!(
-            install_citeproc_js_from_tarball_bytes(&empty_tgz, &vendor_dir, None, None, None)
-                .is_err()
-        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
-        let missing_zip = make_synthetic_zip(&[("README.md", b"hello")]);
-        assert!(
-            install_citeproc_js_from_tarball_bytes(&missing_zip, &vendor_dir, None, None, None)
-                .is_err()
+    #[test]
+    fn refuses_to_install_without_a_known_checksum() {
+        // A platform has both an archive and its digest, or neither.
+        assert_eq!(
+            citeproc_js_download_available(),
+            !CITEPROC_JS_TARBALL_SHA256.is_empty()
         );
-
+        let tmp = unique_tmp("nosum");
+        let vendor_dir = tmp.join("vendor");
+        let archive = make_synthetic_tgz(&[(CITEPROC_WORKER_FILENAME, b"worker")]);
+        for digest in [None, Some("")] {
+            assert!(
+                install_citeproc_js_from_tarball_bytes(&archive, &vendor_dir, digest, None, None)
+                    .is_err()
+            );
+            // Refused before the URL (empty on a platform with no download) is looked at.
+            let err = download_and_install_citeproc_js(&vendor_dir, "", digest).unwrap_err();
+            assert!(format!("{err:#}").contains("no citeproc-js download"), "{err:#}");
+        }
+        assert!(!vendor_dir.join(CITEPROC_WORKER_FILENAME).exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 

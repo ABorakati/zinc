@@ -12,6 +12,8 @@
 mod api_routes;
 #[cfg(not(target_arch = "wasm32"))]
 mod cite_document_api;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod cite_items;
 pub mod connector_server;
 pub mod bbt_service;
 pub mod db_watcher;
@@ -61,10 +63,13 @@ pub use connector_server::{
 pub use db_watcher::DbSelfWriteState;
 pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher, DbSelfWriteGuard};
 #[cfg(not(target_arch = "wasm32"))]
-pub use doc_watch_service::{atomic_write_bytes, has_office_lock_file, stat_and_hash_file};
+pub use doc_watch_service::{
+    atomic_write_bytes, has_office_lock_file, stat_and_hash_file, write_scan_output,
+};
 pub use doc_watch_service::{
     DEFAULT_SETTLE_MS, DocFileMeta, DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode,
     DocWatchPollEvent, default_live_cited_output_path, fnv1a_hash, is_watchable_document_path,
+    scan_output_path,
 };
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
@@ -495,6 +500,11 @@ impl ServicesManager {
     /// Consume a pending CLI / IPC request to open the Universal floating citation picker.
     pub fn take_open_cite_picker_requested(&self) -> bool {
         self.ui_selection.take_open_cite_picker_requested()
+    }
+
+    /// Consume a request from a second Zinc launch to bring this window to the front.
+    pub fn take_show_window_requested(&self) -> bool {
+        self.ui_selection.take_show_window_requested()
     }
 
     /// Returns `true` when an interactive word-processor integration transaction is currently in

@@ -92,6 +92,20 @@ jobs:
       - name: Build pure-Rust zn-gpui-web WebAssembly app
         run: bash gpui-rs/scripts/build-wasm-app.sh --release
 
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Run headless browser smoke test (bootstrap.js, persistence, second-tab read-only)
+        env:
+          PLAYWRIGHT_VERSION: 1.52.0
+        run: |
+          mkdir -p /tmp/pw-smoke
+          (cd /tmp/pw-smoke && bun add "playwright-core@${PLAYWRIGHT_VERSION}")
+          /tmp/pw-smoke/node_modules/.bin/playwright-core install chromium --with-deps
+          PLAYWRIGHT_MODULE=/tmp/pw-smoke/node_modules/playwright-core \
+            bun gpui-rs/crates/zn-ui-tests/e2e-render/web-smoke.ts --web-dir gpui-rs/dist/web
+
       - name: Build pure-Rust citeproc-rs WASM module for Word demo
         run: cargo rustc --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-cite-runtime --lib --target wasm32-unknown-unknown --release --locked --crate-type cdylib
 
@@ -102,10 +116,6 @@ jobs:
           path: gpui-rs/dist/web
           retention-days: 7
           if-no-files-found: error
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Cache bun packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -733,14 +733,24 @@ describe("locate, non-nesting insert, convert, unlink, select, cursor and deboun
 		expect(env.footnotes.length).toBe(0);
 		expect(env.endnotes.length).toBe(1);
 
-		// Add user prose to the endnote: converting endnote -> inline must KEEP the endnote for the user's prose
+		// Add user prose to the endnote: the citation is part of the user's sentence there, so it stays
 		env.endnotes[0]!.body.paragraphs[0]!.segments.unshift({ kind: "text", text: "See also: " });
+		expect(await call("doc.convert", { ref: { story: "en", idx: 1, kind: "item", cid: "conv1" }, target: "inline" })).toEqual({
+			ok: true,
+			story: "en",
+			kept: true,
+		});
+		expect(env.endnotes.length).toBe(1);
+		expect(bodyPlainText(env.endnotes[0]!.body)).toBe("See also: (1)");
+		expect((await call("doc.fields", {})).map((f: { story: string }) => f.story)).toEqual(["en"]);
+
+		// without the prose the note holds only the citation: it moves and the note goes
+		env.endnotes[0]!.body.paragraphs[0]!.segments.shift();
 		expect(await call("doc.convert", { ref: { story: "en", idx: 1, kind: "item", cid: "conv1" }, target: "inline" })).toEqual({
 			ok: true,
 			story: "main",
 		});
-		expect(env.endnotes.length).toBe(1);
-		expect(bodyPlainText(env.endnotes[0]!.body)).toBe("See also: ");
+		expect(env.endnotes.length).toBe(0);
 
 		// Failure while creating replacement leaves the original citation intact
 		env.failWriterOnCall = (env as any).writerCallSeq + 1;
@@ -750,6 +760,23 @@ describe("locate, non-nesting insert, convert, unlink, select, cursor and deboun
 		env.failWriterOnCall = null;
 		expect(env.footnotes.length).toBe(0);
 		expect((await call("doc.fields", {})).length).toBe(1);
+	});
+
+	test("two citations moved out of one footnote, last first, keep their order after the reference mark", async () => {
+		for (const target of ["inline", "endnote"] as const) {
+			const { env, call } = setup(["Claim "]);
+			env.addExistingField({ story: "fn", code: makeItemCode("first1"), text: "(1)", wrapped: true });
+			env.addExistingField({ story: "fn", noteIndex: 0, code: makeItemCode("second2"), text: "(2)", wrapped: true });
+			await call("doc.convert", { ref: { story: "fn", idx: 2, kind: "item", cid: "second2" }, target });
+			await call("doc.convert", { ref: { story: "fn", idx: 1, kind: "item", cid: "first1" }, target });
+			expect(env.footnotes.length).toBe(0);
+			const fields = await call("doc.fields", {});
+			expect(fields.map((f: { story: string; text: string }) => [f.story, f.text])).toEqual(
+				target === "inline"
+					? [["main", "(1)"], ["main", "(2)"]]
+					: [["en", "(1)"], ["en", "(2)"]],
+			);
+		}
 	});
 
 	test("doc.unlink keeps visible text and removes field codes and ZINC wrappers", async () => {

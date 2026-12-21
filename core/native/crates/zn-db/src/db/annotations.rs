@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::db::attachments::require_attachment;
-use crate::db::keys::{in_tx, resolve_now_iso};
+use crate::db::keys::{generate_key, in_tx, resolve_now_iso, KEY_CHARS};
 use crate::db::libraries::assert_item_writable;
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
@@ -27,6 +27,72 @@ pub fn get_annotations(db: &dyn SqlBackend, attachment_key: &str) -> CoreResult<
         sa.cmp(sb)
     });
     Ok(anns)
+}
+
+/// The attachment that owns the annotation `key`. Keys are unique across the whole library.
+fn annotation_owner(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<String>> {
+    let rows = db.query_rows(
+        "SELECT attachment_key FROM annotations WHERE key = ?",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.get_str("attachment_key"))
+        .map(str::to_owned))
+}
+
+/// A random key for a new annotation that no stored annotation uses.
+pub fn new_annotation_key(db: &dyn SqlBackend) -> CoreResult<String> {
+    loop {
+        let key = generate_key();
+        if annotation_owner(db, &key)?.is_none() {
+            return Ok(key);
+        }
+    }
+}
+
+/// The library key of an annotation found inside the PDF of `attachment_key` under `file_id`.
+///
+/// The file's id is kept unless another attachment already uses it (two copies of one PDF) or
+/// `made_up` says the file gave the annotation no id of its own. Then a key derived from the
+/// attachment and the file's id stands in; it is the same every time the file is opened.
+pub fn embedded_annotation_key(
+    db: &dyn SqlBackend,
+    attachment_key: &str,
+    file_id: &str,
+    made_up: bool,
+) -> CoreResult<String> {
+    let owner = annotation_owner(db, file_id)?;
+    if owner.as_deref() == Some(attachment_key) {
+        return Ok(file_id.to_owned());
+    }
+    let scoped = scoped_annotation_key(attachment_key, file_id);
+    if owner.is_none()
+        && !made_up
+        && annotation_owner(db, &scoped)?.as_deref() != Some(attachment_key)
+    {
+        return Ok(file_id.to_owned());
+    }
+    Ok(scoped)
+}
+
+/// FNV-1a of the attachment and the file's id, written as eight characters of the key alphabet.
+fn scoped_annotation_key(attachment_key: &str, file_id: &str) -> String {
+    let mut hash = attachment_key
+        .bytes()
+        .chain([0])
+        .chain(file_id.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let base = KEY_CHARS.len() as u64;
+    (0..8)
+        .map(|_| {
+            let c = KEY_CHARS[(hash % base) as usize] as char;
+            hash /= base;
+            c
+        })
+        .collect()
 }
 
 pub fn upsert_annotations_at(
@@ -181,6 +247,35 @@ mod tests {
         upsert_annotations(&db, "ATT00001", &[ann("VICTIM01", "two")]).unwrap();
         let updated = get_annotations(&db, "ATT00001").unwrap();
         assert_eq!(updated[0]["comment"], "two");
+    }
+
+    #[test]
+    fn embedded_annotation_of_a_second_copy_gets_its_own_key_and_saves() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        make_attachment(&db, "ATT00001", 1);
+        make_attachment(&db, "ATT00002", 1);
+
+        // The first copy of the PDF keeps the file's id.
+        let first = embedded_annotation_key(&db, "ATT00001", "ZOTKEY01", false).unwrap();
+        assert_eq!(first, "ZOTKEY01");
+        upsert_annotations(&db, "ATT00001", &[ann(&first, "one")]).unwrap();
+
+        // The second copy must not be refused for using it too.
+        let second = embedded_annotation_key(&db, "ATT00002", "ZOTKEY01", false).unwrap();
+        assert_ne!(second, first);
+        upsert_annotations(&db, "ATT00002", &[ann(&second, "two")]).unwrap();
+        assert_eq!(
+            embedded_annotation_key(&db, "ATT00002", "ZOTKEY01", false).unwrap(),
+            second
+        );
+        assert_eq!(
+            embedded_annotation_key(&db, "ATT00001", "ZOTKEY01", false).unwrap(),
+            first
+        );
+        assert_ne!(
+            embedded_annotation_key(&db, "ATT00001", "made-up", true).unwrap(),
+            embedded_annotation_key(&db, "ATT00002", "made-up", true).unwrap()
+        );
     }
 
     #[test]

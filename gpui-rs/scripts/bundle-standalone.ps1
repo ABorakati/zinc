@@ -41,11 +41,10 @@ if (-not $SkipBuild) {
     if ($Release) { $cargoArgs += "--release" }
     if ($Offline) { $cargoArgs += "--offline" }
 
-    $buildCargo = if ($env:ZN_CARGO) { $env:ZN_CARGO } else { "cargo" }
-    Write-Host "[bundle-standalone] Running: $buildCargo $($cargoArgs -join ' ')"
-    & $buildCargo @cargoArgs
+    Write-Host "[bundle-standalone] Running: cargo $($cargoArgs -join ' ')"
+    & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "$buildCargo build failed with exit code $LASTEXITCODE"
+        throw "cargo build failed with exit code $LASTEXITCODE"
     }
 }
 

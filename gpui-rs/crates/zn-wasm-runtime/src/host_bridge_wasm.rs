@@ -1,7 +1,6 @@
 //! WebAssembly (`wasm32-unknown-unknown`) counterpart for `host_bridge`.
 //!
-//! Preserves all public types (`PluginHostContext`, `PluginReaderSnapshot`,
-//! `PluginReaderCommand`, `HostCallMeta`) and pure helper functions
+//! Preserves all public types (`PluginHostContext`, `HostCallMeta`) and pure helper functions
 //! (`is_supported_host_capability`, `validate_external_shell_url`, `substitute_fluent_vars`)
 //! without desktop SQLite, filesystem, or blocking HTTP dependencies.
 
@@ -9,10 +8,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zn_cite_runtime::CiteRuntime;
-use zn_pdf_annot as _;
 use zn_plugin_sup::{Grants, PluginManifest, is_known_capability};
 
 use crate::sandbox::ComponentImportError;
@@ -36,59 +33,6 @@ pub fn is_supported_host_capability(cap: &str) -> bool {
     is_known_capability(cap) || EXTENDED_HOST_CAPABILITIES.contains(&cap)
 }
 
-/// Queued command sent from a plugin via `reader.control` to the active reader view.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "kebab-case")]
-pub enum PluginReaderCommand {
-    Jump {
-        page: usize,
-    },
-    Zoom {
-        zoom: f64,
-    },
-    Highlight {
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        page: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        color: Option<String>,
-    },
-    Custom {
-        name: String,
-        #[serde(default)]
-        payload: Value,
-    },
-}
-
-/// Live reader state snapshot shared between the UI reader pane and `reader.*` plugin imports.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginReaderSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_attachment_key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_item_key: Option<String>,
-    pub page: usize,
-    pub zoom: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selection_text: Option<String>,
-    #[serde(default)]
-    pub pending_commands: Vec<PluginReaderCommand>,
-}
-
-impl Default for PluginReaderSnapshot {
-    fn default() -> Self {
-        Self {
-            active_attachment_key: None,
-            active_item_key: None,
-            page: 0,
-            zoom: 1.0,
-            selection_text: None,
-            pending_commands: Vec::new(),
-        }
-    }
-}
-
 /// Shared host context injected into [`crate::PluginHostRuntime`].
 #[derive(Clone)]
 pub struct PluginHostContext {
@@ -96,8 +40,6 @@ pub struct PluginHostContext {
     pub cite_runtime: Arc<CiteRuntime>,
     pub attachments_base_dir: Option<PathBuf>,
     pub secrets_dir: Option<PathBuf>,
-    pub reader_state: Arc<Mutex<PluginReaderSnapshot>>,
-    pub clipboard: Arc<Mutex<String>>,
     pub locale: Arc<Mutex<String>>,
     memory_secrets: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     pub shell_open_handler: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
@@ -137,8 +79,6 @@ impl PluginHostContext {
             cite_runtime,
             attachments_base_dir,
             secrets_dir,
-            reader_state: Arc::new(Mutex::new(PluginReaderSnapshot::default())),
-            clipboard: Arc::new(Mutex::new(String::new())),
             locale: Arc::new(Mutex::new("en-US".to_owned())),
             memory_secrets: Arc::new(Mutex::new(BTreeMap::new())),
             shell_open_handler: None,
@@ -150,7 +90,7 @@ impl PluginHostContext {
         Self::default()
     }
 
-    /// Replaces the custom `shell.open-external` handler.
+    /// Replaces the custom `shell.open-url` handler.
     pub fn with_shell_open_handler<F>(mut self, handler: F) -> Self
     where
         F: Fn(&str) -> Result<(), String> + Send + Sync + 'static,
@@ -172,32 +112,6 @@ impl PluginHostContext {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "en-US".to_owned())
-    }
-
-    /// Updates the active reader tab snapshot (preserving pending plugin control commands).
-    pub fn set_reader_active(
-        &self,
-        attachment_key: Option<String>,
-        item_key: Option<String>,
-        page: usize,
-        zoom: f64,
-        selection_text: Option<String>,
-    ) {
-        if let Ok(mut g) = self.reader_state.lock() {
-            g.active_attachment_key = attachment_key;
-            g.active_item_key = item_key;
-            g.page = page;
-            g.zoom = zoom;
-            g.selection_text = selection_text;
-        }
-    }
-
-    /// Drains all pending [`PluginReaderCommand`] items queued by plugins via `reader.control`.
-    pub fn drain_reader_commands(&self) -> Vec<PluginReaderCommand> {
-        self.reader_state
-            .lock()
-            .map(|mut g| std::mem::take(&mut g.pending_commands))
-            .unwrap_or_default()
     }
 
     /// Redacts any secret values stored in memory for `plugin_id` from `text`.

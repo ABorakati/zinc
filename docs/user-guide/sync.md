@@ -18,7 +18,7 @@ With the source set to Local Zotero, Zinc reads your Zotero library from its dat
 
 - **Reading is always on.** Changes made in Zotero appear in Zinc. While Zotero is running, Zinc reads from a snapshot copy of its database, so it never disturbs Zotero.
 - **Writing is opt-in.** The **Write changes into Zotero** switch starts off. Turned on, edits made in Zinc are written directly into Zotero's database and storage folder, but only while Zotero is closed. While Zotero is open, your changes wait in a queue ("changes waiting to write") and are written the next time Zotero is closed and Zinc syncs.
-- **Backups.** Before every write session Zinc makes a backup of `zotero.sqlite` in its own backup folder inside the Zotero data folder, and keeps the last two (each one is as big as your Zotero library). When you turn writing on you are asked to confirm that you have a backup ("I have a backup, turn on"); a backup of the whole Zotero data folder of your own is still sensible.
+- **Backups.** Before every write session Zinc makes a backup of `zotero.sqlite` in its own backup folder inside the Zotero data folder, and keeps the last two, plus the first of each of the last five days of writing (each one is as big as your Zotero library). When you turn writing on you are asked to confirm that you have a backup ("I have a backup, turn on"); a backup of the whole Zotero data folder of your own is still sensible.
 - **Checks.** After a write session the database is checked for integrity, and on any error the changes are rolled back and sync pauses with a visible error.
 
 The **Zotero library** row in Settings shows the state of the data folder, when it was last read, how many changes are waiting and how many conflicts there are, and has a **Sync now** button. The **Zotero data folder** row shows which folder is in use; change it under [Files and folders](settings.md#files-and-folders) (**Find Zotero**, **Browse...**, **Validate**).
@@ -45,7 +45,7 @@ To sync straight with zotero.org:
 3. In the **zotero.org account** row, paste the key and click **Connect**. The key is checked with zotero.org, and the row then shows "Connected as <username> (user <id>)". The paste field masks what you type.
 4. The first sync starts. **Sync now** in the **zotero.org status** row runs one on demand.
 
-**Where the key is kept.** The API key is stored in the operating system's secret store: Windows Credential Manager, the macOS Keychain, or the Secret Service on Linux (libsecret, for example GNOME Keyring or KWallet). It is never kept in the library database, logs or the app's API responses. After you click Connect the field is cleared and the key is never shown again. **Remove key** forgets it; **Replace key** swaps it for a different one. If the key is read-only the row says so (sending changes needs write access); if it has no file access, attachment files cannot be synced.
+**Where the key is kept.** On Windows and macOS the API key is stored in the operating system's secret store: Windows Credential Manager or the macOS Keychain. On Linux it is a file in Zinc's settings folder that only your user account can read (mode 0600); the file is not encrypted. The key is never kept in the library database, logs or the app's API responses. After you click Connect the field is cleared and the key is never shown again. **Remove key** forgets it; **Replace key** swaps it for a different one. If the key is read-only the row says so (sending changes needs write access); if it has no file access, attachment files cannot be synced.
 
 ### Reading and sending
 

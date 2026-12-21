@@ -1,10 +1,10 @@
 # Updates
 
-Zinc can check a signed feed, download the update, verify it and install it: on Windows it runs the installer silently, on Linux it replaces its AppImage file, and on macOS it replaces Zinc.app.
+Zinc can check for a new release, download the update, check the download and install it: on Windows it runs the installer silently, on Linux it replaces its AppImage file, and on macOS it replaces Zinc.app.
 
-Releases are signed with a release key, and the app has the matching public key built in. The feed it reads by default is the latest GitHub release (`https://github.com/ABorakati/zinc/releases/latest/download/latest.json`), so there is nothing to set up. Downloads need no GitHub sign-in.
+Zinc reads the latest GitHub release (`https://github.com/ABorakati/zinc/releases/latest/download`), so there is nothing to set up. Downloads need no GitHub sign-in.
 
-Versions 0.1.11 and later update themselves. Earlier versions cannot: install a newer release over them by hand ([Install](install.md)). You can always install by hand. A build without the public key never updates.
+Versions 0.1.11 and later update themselves. Earlier versions cannot: install a newer release over them by hand ([Install](install.md)). You can always install by hand.
 
 ## Settings
 
@@ -13,7 +13,7 @@ Under **Settings > Updates**:
 | Setting | Meaning |
 | --- | --- |
 | Current version | The version of Zinc installed on this computer. |
-| Update channel | **Stable** receives verified releases; **Beta** receives early previews of new features. |
+| Update channel | **Stable** receives verified releases; **Beta** follows GitHub pre-releases of upcoming features. Going back to **Stable** waits for a newer stable release. |
 | Check for updates | Checks now. This works even when automatic checks are off. |
 | Automatic update check | On by default. Checks on startup and once daily. Off means nothing is requested. |
 | Automatic downloads | Off by default. Downloads an update in the background as soon as one is found; it still installs only when you restart Zinc. |
@@ -40,15 +40,13 @@ If Zinc cannot replace itself (it is not running from an AppImage, or the folder
 
 After an update, the new version uses its own files (the PDF library, the translators and the reader pages), not those of the install it replaced.
 
-The browser connector has its own signed feed, `latest-extension.json`, separate from the app's.
+The browser extension updates separately: see [Releasing the browser extension](../developer-guide/extension-release.md#updates).
 
 ## Safety
 
-- The feed is a manifest signed with an Ed25519 key. The app only accepts a manifest that verifies against the public key built into it.
-- The download is resumable. Zinc saves it in its `updates` folder under `%LOCALAPPDATA%` on Windows or `~/Library/Application Support` on macOS. On Linux it goes next to the AppImage. Its size and SHA-256 must match the signed manifest, or the file is deleted. It is checked again right before it is installed.
-- Each platform has its own signed manifest, and Zinc refuses a manifest meant for another platform.
-- A manifest can mark an older install as too old to update in place; it is then told to install by hand.
+- Installed copies accept only releases whose list of update packages, `zinc-packages.json`, is signed with the release key. The download's size and SHA-256 must match that list, or Zinc does not install it.
+- Zinc downloads the full package each time, not only the changed parts.
 - Your library is migrated when the new version first opens it. A backup `library.backup-v<from>-to-v<to>-<time>.sqlite` is made next to the library first (the last 3 are kept). A library that is newer than the app understands is refused, unchanged.
 - Update events are logged under the `update` area ([Logs](logs-and-reports.md)).
 
-How releases are made and the feed is hosted: [Releasing](../developer-guide/releasing.md).
+How releases are made: [Releasing](../developer-guide/releasing.md).

@@ -45,7 +45,7 @@ pub(crate) fn glue_present() -> bool {
         if ok {
             log::info!("citeproc-js glue found in the page; using citeproc-js for citations");
         } else {
-            log::info!("citeproc-js glue not found in the page; citations will use Hayagriva");
+            log::info!("citeproc-js glue not found in the page; citations will use citeproc-rs");
         }
         ok
     })

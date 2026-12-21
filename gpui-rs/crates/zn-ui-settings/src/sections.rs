@@ -409,7 +409,10 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         group: None,
         label: "Text size",
         description: Some("Base size of interface text. The default is 13 px."),
-        keywords: &["font size", "zoom", "larger", "smaller", "scale", "12px", "13px", "14px", "15px"],
+        keywords: &[
+            "font size", "zoom", "larger", "smaller", "scale", "12px", "13px", "14px", "15px",
+            "16px", "18px", "20px",
+        ],
     },
     SettingMeta {
         id: "appearance.card_surface",
@@ -1730,33 +1733,10 @@ pub struct ShortcutEntry {
     pub keywords: &'static str,
 }
 
-/// Fixed shortcuts (not changeable).
+/// Fixed shortcuts (not changeable). Every row has a handler, and none repeats the keys of a
+/// changeable command.
 pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
     // ---- Library
-    ShortcutEntry {
-        group: "Library",
-        label: "New item",
-        keys: "Ctrl+N",
-        keywords: "create add item reference",
-    },
-    ShortcutEntry {
-        group: "Library",
-        label: "Add item by identifier (DOI / ISBN / PMID)",
-        keys: "Ctrl+Shift+I",
-        keywords: "doi isbn pmid arxiv magic wand identifier",
-    },
-    ShortcutEntry {
-        group: "Library",
-        label: "Import library file (BibTeX / RIS / CSL-JSON)",
-        keys: "Ctrl+Shift+M",
-        keywords: "import bibtex ris csl json",
-    },
-    ShortcutEntry {
-        group: "Library",
-        label: "Export library or collection",
-        keys: "Ctrl+Shift+E",
-        keywords: "export bibtex ris csl",
-    },
     ShortcutEntry {
         group: "Library",
         label: "Open item PDF or primary attachment",
@@ -1769,19 +1749,13 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         keys: "Delete",
         keywords: "trash delete remove",
     },
+    ShortcutEntry {
+        group: "Library",
+        label: "Mark selected items read or unread",
+        keys: "Space / M",
+        keywords: "read unread dot mark",
+    },
     // ---- Navigation
-    ShortcutEntry {
-        group: "Navigation",
-        label: "Focus quick search",
-        keys: "Ctrl+F",
-        keywords: "search find filter",
-    },
-    ShortcutEntry {
-        group: "Navigation",
-        label: "Open command palette",
-        keys: "Ctrl+Shift+K",
-        keywords: "command palette quick jump",
-    },
     ShortcutEntry {
         group: "Navigation",
         label: "Move through items or sidebar rows",
@@ -1802,9 +1776,33 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
     },
     ShortcutEntry {
         group: "Navigation",
+        label: "Open / close all attachments or collections",
+        keys: "+ / -",
+        keywords: "tree expand collapse all children",
+    },
+    ShortcutEntry {
+        group: "Navigation",
         label: "Jump to first / last row",
         keys: "Home / End",
         keywords: "top bottom first last",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Rename the selected collection or saved search",
+        keys: "F2",
+        keywords: "rename sidebar collection saved search",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Go to tab 1–9 (9 is the last tab)",
+        keys: "Ctrl+1–9",
+        keywords: "tab switch number",
+    },
+    ShortcutEntry {
+        group: "Navigation",
+        label: "Search open and recently closed tabs",
+        keys: "Ctrl+;",
+        keywords: "tabs switcher list",
     },
     // ---- Tags 1-9
     ShortcutEntry {
@@ -1812,12 +1810,6 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         label: "Toggle coloured tag at position 1–9",
         keys: "1–9",
         keywords: "tags colour color slot quick tag",
-    },
-    ShortcutEntry {
-        group: "Tags 1–9",
-        label: "Focus tag filter box",
-        keys: "Ctrl+Shift+G",
-        keywords: "tag selector filter",
     },
     ShortcutEntry {
         group: "Tags 1–9",
@@ -1844,49 +1836,31 @@ pub const ALL_SHORTCUTS: &[ShortcutEntry] = &[
         keys: "PageUp / PageDown",
         keywords: "page scroll navigate pdf",
     },
-    ShortcutEntry {
-        group: "Reader",
-        label: "Toggle highlight annotation tool",
-        keys: "H",
-        keywords: "highlight annotate pdf",
-    },
-    ShortcutEntry {
-        group: "Reader",
-        label: "Toggle reflowed Reading view",
-        keys: "Ctrl+Shift+R",
-        keywords: "reading view reflow article pdf",
-    },
-    ShortcutEntry {
-        group: "Reader",
-        label: "Close active reader tab",
-        keys: "Ctrl+W",
-        keywords: "close tab pdf reader",
-    },
     // ---- Notes
-    ShortcutEntry {
-        group: "Notes",
-        label: "Create child note for selected item",
-        keys: "Ctrl+Shift+N",
-        keywords: "note markdown child add",
-    },
     ShortcutEntry {
         group: "Notes",
         label: "Bold / italic in note editor",
         keys: "Ctrl+B / Ctrl+I",
         keywords: "bold italic formatting markdown",
     },
-    ShortcutEntry {
-        group: "Notes",
-        label: "Save note edits",
-        keys: "Ctrl+S",
-        keywords: "save note persist",
-    },
     // ---- Window / Layout
     ShortcutEntry {
         group: "Window / Layout",
-        label: "Toggle light / dark theme",
+        label: "Undo / redo",
+        keys: "Ctrl+Z / Ctrl+Y",
+        keywords: "undo redo revert",
+    },
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Reopen the last closed tab",
         keys: "Ctrl+Shift+T",
-        keywords: "theme light dark appearance",
+        keywords: "tab reopen restore closed",
+    },
+    ShortcutEntry {
+        group: "Window / Layout",
+        label: "Open a new window",
+        keys: "Ctrl+Alt+N",
+        keywords: "window new second",
     },
 ];
 
@@ -2013,6 +1987,28 @@ mod tests {
                     .any(|m| m.id == "files.watched_enabled" || m.id == "files.watched_folders"),
                 "expected query '{query}' to match watched folders settings under Files & Storage"
             );
+        }
+    }
+
+    #[test]
+    fn fixed_shortcuts_never_repeat_a_changeable_command() {
+        let registry = zn_ui_state::ShortcutRegistry::new();
+        // "Undo a pane move" applies only while rearranging; Ctrl+Z is plain undo otherwise.
+        let taken: Vec<String> = zn_ui_state::COMMANDS
+            .iter()
+            .filter(|cmd| cmd.id != "layout.undo")
+            .flat_map(|cmd| registry.chords(cmd.id))
+            .map(|chord| chord.display_for(false))
+            .collect();
+        // The note editor has its own meaning for Ctrl+B while it has the keyboard.
+        for entry in ALL_SHORTCUTS.iter().filter(|e| e.group != "Notes") {
+            for keys in entry.keys.split(" / ") {
+                assert!(
+                    !taken.iter().any(|t| t == keys),
+                    "\"{}\" repeats {keys}",
+                    entry.label
+                );
+            }
         }
     }
 

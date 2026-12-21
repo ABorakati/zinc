@@ -106,7 +106,9 @@ The palette button in the toolbar tints the pages: **Normal**, **Dark** (embedde
 
 ## Annotations
 
-Annotations are stored in the Zotero reader format, so Zotero and the other Zotero readers see the same ones. When written back into the PDF file, Zinc generates standard embedded appearance streams and smooth curved ink strokes so highlights, notes, and ink look consistent in external PDF viewers (Preview, Acrobat, Chrome, Edge, and others), including encrypted PDFs and digital-signature-preserving saves.
+Annotations are stored in the Zotero reader format, so Zotero and the other Zotero readers see the same ones. When written back into the PDF file, Zinc generates standard embedded appearance streams and smooth curved ink strokes so highlights, notes, and ink look consistent in external PDF viewers (Preview, Acrobat, Chrome, Edge, and others), including encrypted PDFs and digital-signature-preserving saves. Saving into the PDF writes only annotations you added or changed. Stamps, shapes and lines stay as they are. In a read-only library, annotations can be read but not changed.
+
+An annotation you delete from a PDF stays hidden on this computer. **Save to PDF** removes it from the file, so it also disappears in other programs and on your other computers.
 
 ### Making annotations
 

@@ -103,6 +103,32 @@ def run_spans(runs):
     return out
 
 
+def field_positions(fields):
+    """(start, end) for each (container, offset in that container, length), given in document order. The sidebar merges two
+    neighbours when the second starts at or before the first's end, so a change of container always leaves a gap; inside
+    one container the distances stay as measured."""
+    out = []
+    shift, end, last = 0, -1, None
+    for container, offset, length in fields:
+        if container != last:
+            last, shift = container, max(0, end + 1 - offset)
+        start = shift + offset
+        end = start + length
+        out.append((start, end))
+    return out
+
+
+def holds_only(text, parts):
+    """True when text is nothing but the parts, in this order, and white space."""
+    at = 0
+    for part in parts:
+        i = text.find(part, at)
+        if i < 0 or text[at:i].strip():
+            return False
+        at = i + len(part)
+    return not text[at:].strip()
+
+
 def cell_order(cell_name):
     """'B12' -> (12, 2): rows first, then columns (Zotero's tie-break between table cells)."""
     m = re.match(r"^([A-Za-z]+)(\d+)", cell_name or "")

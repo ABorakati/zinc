@@ -14,6 +14,10 @@
 //!    `current\` (preserving the downloaded `.nupkg`) and permits updates when `CodeBase`
 //!    lives outside `current\`.
 //! 5. Pre-existing verified `.nupkg` in `packages/` skips redundant HTTP fetches on retry.
+//! 6. An update is refused without a key, or without a package list signed by that key that
+//!    names the offered version and hash.
+//!
+//! The lists are signed with a key made for the test run.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,18 +25,20 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 use tiny_http::{Header, Response, Server, StatusCode};
 use velopack::locator::VelopackLocatorConfig;
+use zn_services::http_client::encode_base64;
 use zn_services::velopack_update::{
-    check_external_addin_lock_in_dir, check_for_update_from, download_update_with_locator,
-    wait_exit_then_apply_with_options,
+    SIGNED_PACKAGES_FILE, SIGNED_PACKAGES_SIGNATURE_FILE, check_external_addin_lock_in_dir,
+    check_for_update_from, download_update_with_locator, wait_exit_then_apply_with_options,
 };
-use zn_services::{UpdateCheckOutcome, UpdateError, sha256_hex};
+use zn_services::{Sha256, UpdateCheckOutcome, UpdateError, sha256_hex};
 
 /// Serialize tests sharing `velopack_update`'s process-global `STAGED_UPDATE` slot.
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
@@ -599,6 +605,51 @@ fn setup_fake_install(root: &Path, version: &str) -> FakeInstall {
     }
 }
 
+/// A signing key made for this test run; it has nothing to do with the release key.
+static TEST_KEY: LazyLock<SigningKey> = LazyLock::new(|| new_key("release"));
+
+fn new_key(label: &str) -> SigningKey {
+    let mut seed = Sha256::new();
+    seed.update(label.as_bytes());
+    seed.update(&std::process::id().to_le_bytes());
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    seed.update(&now.to_le_bytes());
+    SigningKey::from_bytes(&seed.finalize())
+}
+
+fn public_key() -> String {
+    encode_base64(TEST_KEY.verifying_key().as_bytes())
+}
+
+/// The package list a release carries, and its signature.
+#[derive(Clone)]
+struct SignedList {
+    list: String,
+    signature: String,
+}
+
+fn sign_list(key: &SigningKey, version: &str, file_name: &str, nupkg: &[u8]) -> SignedList {
+    let list = json!({
+        "packages": [{
+            "file": file_name,
+            "version": version,
+            "size": nupkg.len() as u64,
+            "sha256": sha256_hex(nupkg),
+        }]
+    })
+    .to_string();
+    let signature = encode_base64(&key.sign(list.as_bytes()).to_bytes());
+    SignedList { list, signature }
+}
+
+/// The list the release process signs for the 0.6.0 package.
+fn signed_060(nupkg: &[u8]) -> SignedList {
+    sign_list(&TEST_KEY, NEW_VERSION, PKG_FILENAME_060, nupkg)
+}
+
 struct FeedServer {
     base_url: String,
     nupkg_hits: Arc<AtomicUsize>,
@@ -607,7 +658,12 @@ struct FeedServer {
 }
 
 impl FeedServer {
-    fn start(feed_json: String, nupkg_name: String, nupkg_bytes: Vec<u8>) -> Self {
+    fn start(
+        feed_json: String,
+        nupkg_name: String,
+        nupkg_bytes: Vec<u8>,
+        signed: Option<SignedList>,
+    ) -> Self {
         let server = Server::http("127.0.0.1:0").expect("bind loopback feed server");
         let port = server
             .server_addr()
@@ -628,7 +684,16 @@ impl FeedServer {
                     continue;
                 };
                 let url = req.url().split('?').next().unwrap_or(req.url());
-                if url == feed_path {
+                let release_file = url.strip_prefix('/');
+                if let Some(signed) = &signed
+                    && release_file == Some(SIGNED_PACKAGES_FILE)
+                {
+                    let _ = req.respond(Response::from_string(signed.list.clone()));
+                } else if let Some(signed) = &signed
+                    && release_file == Some(SIGNED_PACKAGES_SIGNATURE_FILE)
+                {
+                    let _ = req.respond(Response::from_string(signed.signature.clone()));
+                } else if url == feed_path {
                     let mut resp = Response::from_string(feed_json.clone());
                     if let Ok(hdr) = Header::from_bytes("Content-Type", "application/json") {
                         resp = resp.with_header(hdr);
@@ -710,9 +775,18 @@ fn e2e_http_feed_0_5_5_to_0_6_0_check_download_wait_pid_apply_and_up_to_date() {
     let notes = "Fix silent Velopack updates";
     let nupkg = build_nupkg_bytes(NEW_VERSION, notes);
     let feed = build_feed_json(NEW_VERSION, PKG_FILENAME_060, &nupkg, notes);
-    let server = FeedServer::start(feed, PKG_FILENAME_060.to_owned(), nupkg.clone());
+    let server = FeedServer::start(
+        feed,
+        PKG_FILENAME_060.to_owned(),
+        nupkg.clone(),
+        Some(signed_060(&nupkg)),
+    );
 
-    let outcome = check_for_update_from(&server.base_url, Some(install.locator.clone()));
+    let outcome = check_for_update_from(
+        &server.base_url,
+        Some(install.locator.clone()),
+        Some(&public_key()),
+    );
     let UpdateCheckOutcome::UpdateAvailable(manifest) = outcome else {
         panic!("expected UpdateAvailable for 0.6.0, got {outcome:?}");
     };
@@ -792,11 +866,89 @@ fn e2e_http_feed_0_5_5_to_0_6_0_check_download_wait_pid_apply_and_up_to_date() {
         "expected updated sq.version to contain 0.6.0, got: {updated_manifest}"
     );
 
-    let after = check_for_update_from(&server.base_url, Some(install.locator));
+    let after = check_for_update_from(
+        &server.base_url,
+        Some(install.locator),
+        Some(&public_key()),
+    );
     assert!(
         matches!(after, UpdateCheckOutcome::UpToDate),
         "expected UpToDate after apply, got {after:?}"
     );
+}
+
+#[test]
+fn e2e_updates_without_a_matching_signed_list_are_refused() {
+    let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TestDir::new("unsigned");
+    let install = setup_fake_install(tmp.path(), OLD_VERSION);
+
+    let notes = "signed release";
+    let nupkg = build_nupkg_bytes(NEW_VERSION, notes);
+    let feed = build_feed_json(NEW_VERSION, PKG_FILENAME_060, &nupkg, notes);
+    let key = public_key();
+
+    // A different package under the same name, with a feed that matches it.
+    let swapped = build_nupkg_bytes(NEW_VERSION, "swapped");
+    let swapped_feed = build_feed_json(NEW_VERSION, PKG_FILENAME_060, &swapped, notes);
+    // The real 0.6.0 package and its real list, offered as a later version.
+    let replayed_feed = build_feed_json("0.7.0", PKG_FILENAME_060, &nupkg, notes);
+
+    let other_key = new_key("attacker");
+    let cases = [
+        ("no signature", &feed, &nupkg, None, Some(key.as_str()), "signature"),
+        (
+            "wrong key",
+            &feed,
+            &nupkg,
+            Some(sign_list(&other_key, NEW_VERSION, PKG_FILENAME_060, &nupkg)),
+            Some(key.as_str()),
+            "signature",
+        ),
+        (
+            "changed package hash",
+            &swapped_feed,
+            &swapped,
+            Some(signed_060(&nupkg)),
+            Some(key.as_str()),
+            "not in the signed package list",
+        ),
+        (
+            "list of another version",
+            &replayed_feed,
+            &nupkg,
+            Some(signed_060(&nupkg)),
+            Some(key.as_str()),
+            "not in the signed package list",
+        ),
+        (
+            "no key in the build",
+            &feed,
+            &nupkg,
+            Some(signed_060(&nupkg)),
+            None,
+            "no update key",
+        ),
+    ];
+    for (case, feed, package, signed, key, expected) in cases {
+        let server = FeedServer::start(
+            feed.clone(),
+            PKG_FILENAME_060.to_owned(),
+            package.clone(),
+            signed,
+        );
+        let outcome =
+            check_for_update_from(&server.base_url, Some(install.locator.clone()), key);
+        let UpdateCheckOutcome::Error(message) = outcome else {
+            panic!("{case}: expected a refusal, got {outcome:?}");
+        };
+        assert!(message.contains(expected), "{case}: {message}");
+        assert!(
+            download_update_with_locator(Some(install.locator.clone()), &mut |_, _| {}).is_err(),
+            "{case}: nothing may be staged"
+        );
+        assert_eq!(server.nupkg_request_count(), 0, "{case}");
+    }
 }
 
 #[test]
@@ -807,15 +959,20 @@ fn e2e_tampered_sha256_nupkg_is_rejected_before_staging_in_packages() {
 
     let valid_nupkg = build_nupkg_bytes(NEW_VERSION, "valid");
     let feed = build_feed_json(NEW_VERSION, PKG_FILENAME_060, &valid_nupkg, "valid");
+    let signed = signed_060(&valid_nupkg);
 
     // Flip one byte while keeping the exact same byte length so SHA-256 verification catches it.
     let mut tampered = valid_nupkg;
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0xFF;
 
-    let server = FeedServer::start(feed, PKG_FILENAME_060.to_owned(), tampered);
+    let server = FeedServer::start(feed, PKG_FILENAME_060.to_owned(), tampered, Some(signed));
 
-    let outcome = check_for_update_from(&server.base_url, Some(install.locator.clone()));
+    let outcome = check_for_update_from(
+        &server.base_url,
+        Some(install.locator.clone()),
+        Some(&public_key()),
+    );
     assert!(
         matches!(outcome, UpdateCheckOutcome::UpdateAvailable(_)),
         "expected UpdateAvailable, got {outcome:?}"
@@ -853,9 +1010,17 @@ fn e2e_file_source_local_directory_feed_updates_0_5_5_to_0_6_0() {
     fs::write(releases_dir.join(format!("releases.{CHANNEL}.json")), feed)
         .expect("write local releases json");
     fs::write(releases_dir.join(PKG_FILENAME_060), &nupkg).expect("write local nupkg");
+    let signed = signed_060(&nupkg);
+    fs::write(releases_dir.join(SIGNED_PACKAGES_FILE), signed.list).expect("write list");
+    fs::write(
+        releases_dir.join(SIGNED_PACKAGES_SIGNATURE_FILE),
+        signed.signature,
+    )
+    .expect("write signature");
 
     let source = releases_dir.to_string_lossy().into_owned();
-    let outcome = check_for_update_from(&source, Some(install.locator.clone()));
+    let outcome =
+        check_for_update_from(&source, Some(install.locator.clone()), Some(&public_key()));
     let UpdateCheckOutcome::UpdateAvailable(manifest) = outcome else {
         panic!("expected UpdateAvailable from FileSource, got {outcome:?}");
     };
@@ -873,7 +1038,7 @@ fn e2e_file_source_local_directory_feed_updates_0_5_5_to_0_6_0() {
     assert_eq!(receipt.get("silent").map(String::as_str), Some("true"));
     assert_eq!(receipt.get("norestart").map(String::as_str), Some("true"));
 
-    let after = check_for_update_from(&source, Some(install.locator));
+    let after = check_for_update_from(&source, Some(install.locator), Some(&public_key()));
     assert!(
         matches!(after, UpdateCheckOutcome::UpToDate),
         "expected UpToDate after FileSource apply, got {after:?}"
@@ -934,13 +1099,22 @@ fn e2e_already_downloaded_verified_package_skips_redundant_network_fetch() {
 
     let nupkg = build_nupkg_bytes(NEW_VERSION, "already downloaded");
     let feed = build_feed_json(NEW_VERSION, PKG_FILENAME_060, &nupkg, "already downloaded");
-    let server = FeedServer::start(feed, PKG_FILENAME_060.to_owned(), nupkg.clone());
+    let server = FeedServer::start(
+        feed,
+        PKG_FILENAME_060.to_owned(),
+        nupkg.clone(),
+        Some(signed_060(&nupkg)),
+    );
 
     // Pre-populate packages/Zinc-0.6.0-full.nupkg (simulates retrying after closing Word).
     let staged_pkg = install.packages_dir.join(PKG_FILENAME_060);
     fs::write(&staged_pkg, &nupkg).expect("pre-populate staged nupkg");
 
-    let outcome = check_for_update_from(&server.base_url, Some(install.locator.clone()));
+    let outcome = check_for_update_from(
+        &server.base_url,
+        Some(install.locator.clone()),
+        Some(&public_key()),
+    );
     assert!(
         matches!(outcome, UpdateCheckOutcome::UpdateAvailable(_)),
         "expected UpdateAvailable, got {outcome:?}"
@@ -959,7 +1133,11 @@ fn e2e_already_downloaded_verified_package_skips_redundant_network_fetch() {
         .expect("apply reused package");
     let _receipt = wait_for_receipt(&install.receipt_path, Duration::from_secs(15));
 
-    let after = check_for_update_from(&server.base_url, Some(install.locator));
+    let after = check_for_update_from(
+        &server.base_url,
+        Some(install.locator),
+        Some(&public_key()),
+    );
     assert!(
         matches!(after, UpdateCheckOutcome::UpToDate),
         "expected UpToDate after applying reused package, got {after:?}"

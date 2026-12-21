@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::search::fold::fold_search_text;
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::migrations::search_text::segment_cjk;
 
 pub const MAX_QUERY_TERMS: usize = 32;
 pub const SNIPPET_SQL: &str = "snippet(search, -1, '<mark>', '</mark>', '…', 16) AS snippet";
@@ -119,10 +120,11 @@ fn split_alnum_words(raw: &str) -> String {
 }
 
 pub fn term_to_fts(t: &Term) -> String {
+    let text = segment_cjk(&t.text);
     if t.prefix {
-        format!("\"{}\"*", t.text)
+        format!("\"{text}\"*")
     } else {
-        format!("\"{}\"", t.text)
+        format!("\"{text}\"")
     }
 }
 
@@ -256,7 +258,8 @@ mod tests {
         assert_eq!(sanitize_query("ﬁancée"), "\"fiancee\"");
         assert_eq!(sanitize_query("can’t"), sanitize_query("can't"));
         assert_eq!(sanitize_query("co–op"), sanitize_query("co-op"));
-        assert_eq!(sanitize_query("ばね"), "\"ばね\"");
+        // Each CJK character is its own word (zero-width space between them); ば stays one character.
+        assert_eq!(sanitize_query("ばね"), "\"ば\u{200b}ね\"");
         assert_ne!(sanitize_query("ばね"), sanitize_query("はね"));
     }
 }

@@ -521,8 +521,7 @@ impl AppState {
 
         self.reindex_item(&item_key);
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
 
         let field_count = selected.len();
         let (is_single, all_done, single_title) = if let Some(ref mut sess) = self.reference_updates
@@ -636,8 +635,7 @@ impl AppState {
 
         if applied_now > 0 {
             self.services.acknowledge_db_self_write();
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
+            self.reload_after_write(cx);
         }
         self.finish_reference_updates_session(cx);
         applied_now

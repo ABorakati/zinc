@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 
 use unicode_normalization::UnicodeNormalization;
+use zn_db::migrations::search_text::is_cjk_char;
 
 /// Classification of a UTF-8 byte slice for the fast path of [`fold_search_text`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,25 +233,6 @@ pub fn is_combining_mark(ch: char) -> bool {
             | '\u{1DC0}'..='\u{1DFF}'
             | '\u{20D0}'..='\u{20FF}'
             | '\u{FE20}'..='\u{FE2F}'
-    )
-}
-
-/// Returns `true` for CJK ideographs, Japanese kana, Korean Hangul, and Bopomofo.
-#[inline]
-pub fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{1100}'..='\u{11FF}' // Hangul Jamo
-            | '\u{3040}'..='\u{309F}' // Hiragana
-            | '\u{30A0}'..='\u{30FF}' // Katakana
-            | '\u{3100}'..='\u{312F}' // Bopomofo
-            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
-            | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
-            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
-            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
-            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
-            | '\u{20000}'..='\u{2CEAF}' // CJK Unified Ideographs Extensions B-F
-            | '\u{30000}'..='\u{323AF}' // CJK Unified Ideographs Extensions G-I
     )
 }
 

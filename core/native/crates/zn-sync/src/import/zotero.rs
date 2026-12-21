@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use zn_base::error::{CoreError, CoreResult};
-use zn_search::extract::html::strip_html;
+use zn_search::search::fts::rebuild_search_index;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::files::storage::{
     find_base_attachment_path, now_iso_utc, path_dirname, resolve_path_native,
@@ -409,144 +409,6 @@ fn build_item_data(
         Value::String(date_modified.to_owned()),
     );
     data
-}
-
-pub fn rebuild_search_index(db: &dyn SqlBackend) -> CoreResult<()> {
-    let has_quick = !db
-        .query_rows(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'quick_search'",
-            &[],
-        )?
-        .is_empty();
-    let mut tags_by_item: HashMap<String, Vec<String>> = HashMap::new();
-    for r in db.query_rows("SELECT item_key, tag FROM item_tags", &[])? {
-        if let (Some(k), Some(t)) = (r.get_str("item_key"), r.get_str("tag")) {
-            tags_by_item.entry(k.to_owned()).or_default().push(t.to_owned());
-        }
-    }
-    let mut notes_by_parent: HashMap<String, Vec<String>> = HashMap::new();
-    for r in db.query_rows(
-        "SELECT parent_key, data FROM items WHERE parent_key IS NOT NULL AND item_type = 'note' AND deleted = 0",
-        &[],
-    )? {
-        if let Some(pk) = r.get_str("parent_key") {
-            let nd: Value = r
-                .get_str("data")
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
-            let txt = match nd.get("note") {
-                Some(Value::String(s)) => strip_html(s),
-                _ => String::new(),
-            };
-            if !txt.is_empty() {
-                notes_by_parent.entry(pk.to_owned()).or_default().push(txt);
-            }
-        }
-    }
-    let mut ft_by_parent: HashMap<String, String> = HashMap::new();
-    for r in db.query_rows(
-        "SELECT a.parent_key, group_concat(f.content, ' ') AS t
-         FROM items a JOIN fulltext f ON f.attachment_key = a.key
-         WHERE a.parent_key IS NOT NULL AND a.deleted = 0
-         GROUP BY a.parent_key",
-        &[],
-    )? {
-        if let (Some(pk), Some(t)) = (r.get_str("parent_key"), r.get_str("t")) {
-            ft_by_parent.insert(pk.to_owned(), t.to_owned());
-        }
-    }
-
-    let rows = db.query_rows(
-        "SELECT rowid, key, title, publication, data FROM items
-         WHERE parent_key IS NULL AND item_type NOT IN ('attachment', 'note', 'annotation')",
-        &[],
-    )?;
-
-    db.execute_batch("BEGIN")?;
-    let res: CoreResult<()> = (|| {
-        if has_quick {
-            zn_db::migrations::rebuild_quick_index(db)?;
-        }
-        db.execute("DELETE FROM search", &[])?;
-        for r in rows {
-            let rowid = r.get_i64("rowid").unwrap_or(0);
-            let key = r.get_str("key").unwrap_or("");
-            let title = r.get_str("title").unwrap_or("");
-            let publication = r.get_str("publication").unwrap_or("");
-            let data: Value = r
-                .get_str("data")
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or(Value::Null);
-            let s_val = |v: Option<&Value>| -> String {
-                match v {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(Value::Number(n)) => n.to_string(),
-                    _ => String::new(),
-                }
-            };
-            let creators = data
-                .get("creators")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|c| {
-                            let obj = c.as_object()?;
-                            let name = s_val(obj.get("name"));
-                            if !name.is_empty() {
-                                return Some(name);
-                            }
-                            let fnm = s_val(obj.get("firstName"));
-                            let lnm = s_val(obj.get("lastName"));
-                            let combined = [fnm, lnm]
-                                .into_iter()
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            if combined.is_empty() {
-                                None
-                            } else {
-                                Some(combined)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .unwrap_or_default();
-
-            let tags = tags_by_item
-                .get(key)
-                .map(|v| v.join(" "))
-                .unwrap_or_default();
-            let notes = notes_by_parent
-                .get(key)
-                .map(|v| v.join(" "))
-                .unwrap_or_default();
-            let fulltext = ft_by_parent.get(key).cloned().unwrap_or_default();
-            let abstract_note = s_val(data.get("abstractNote"));
-
-            db.execute(
-                "INSERT INTO search(rowid, title, creators, abstract, publication, tags, notes, fulltext) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                &[
-                    SqlValue::Integer(rowid),
-                    SqlValue::Text(title.to_owned()),
-                    SqlValue::Text(creators),
-                    SqlValue::Text(abstract_note),
-                    SqlValue::Text(publication.to_owned()),
-                    SqlValue::Text(tags),
-                    SqlValue::Text(notes),
-                    SqlValue::Text(fulltext),
-                ],
-            )?;
-        }
-        Ok(())
-    })();
-    match res {
-        Ok(()) => db.commit(),
-        Err(e) => {
-            let _ = db.rollback();
-            Err(e)
-        }
-    }
 }
 
 struct SrcItem {
@@ -1696,6 +1558,29 @@ pub(crate) mod tests {
             "Ed"
         );
         assert_eq!(creators_summary(&[]), "");
+    }
+
+    #[test]
+    fn imported_annotation_comments_are_searchable() {
+        let tmp = TempDir::new("zn-zimp-search");
+        let (zdir, base, target) = build_zotero_fixture(&tmp.0);
+        import_zotero(
+            &ImportOptions {
+                zotero_dir: zdir,
+                target_db_path: target.clone(),
+                base_attachment_path: Some(base.clone()),
+                search_roots: Some(vec![base]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+        // The app always opens a library this way, which brings an imported file up to date.
+        let db = RusqliteBackend::open_library(&target).unwrap();
+        let found =
+            zn_search::search::fts::search_items(&db, "comment", Default::default()).unwrap();
+        assert!(found.hits.iter().any(|hit| hit.key == "ITEM0001"));
     }
 
     #[test]

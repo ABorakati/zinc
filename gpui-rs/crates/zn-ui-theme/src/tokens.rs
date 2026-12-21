@@ -271,7 +271,7 @@ impl BasePalette {
             (Self::Slate, true) => (0x0E1117, 0x8B98AC),
             (Self::Sepia, false) => (0xECE4D5, 0x6B5E4C),
             (Self::Sepia, true) => (0x14110E, 0xA09382),
-            (Self::RosePine, false) => (0xF2E9E1, 0x907AA9),
+            (Self::RosePine, false) => (0xF2E9E1, 0x736287),
             (Self::RosePine, true) => (0x191724, 0xC4A7E7),
             (Self::Oled, false) => (0xF0F0F3, 0x55555E),
             (Self::Oled, true) => (0x000000, 0x92929D),
@@ -655,6 +655,10 @@ pub struct ThemeTokens {
     pub border: Hsla,
     pub border_soft: Hsla,
     pub input: Hsla,
+    /// Track of a switch that is off: visible on its surface and against its knob.
+    pub switch_off: Hsla,
+    /// Text and icon colour of the orange "Open PDF" pills.
+    pub open_pill_fg: Hsla,
     pub secondary: Hsla,
     pub secondary_foreground: Hsla,
     pub accent: Hsla,
@@ -750,7 +754,7 @@ impl ThemeTokens {
             ThemeMode::Light => false,
             ThemeMode::System => system_dark,
         };
-        let scale = (base_size / 13.0).clamp(0.85, 1.35);
+        let scale = (base_size / 13.0).clamp(0.85, 20.0 / 13.0);
 
         let ct = appearance.custom_theme.as_ref();
         let base_palette = ct
@@ -825,6 +829,9 @@ impl ThemeTokens {
                 border: rgb(0xE4E1DA).into(),
                 border_soft: rgb(0xECE9E3).into(),
                 input: rgb(0xD2CEC5).into(),
+                // Derived from the finished palette below.
+                switch_off: Hsla::transparent_black(),
+                open_pill_fg: Hsla::transparent_black(),
                 secondary: rgb(0xF1EFEA).into(),
                 secondary_foreground: rgb(0x3B3934).into(),
                 accent: rgb(0xF1EFEA).into(),
@@ -880,6 +887,9 @@ impl ThemeTokens {
                 border: rgb(0x35332F).into(),
                 border_soft: rgb(0x2C2A27).into(),
                 input: rgb(0x47443E).into(),
+                // Derived from the finished palette below.
+                switch_off: Hsla::transparent_black(),
+                open_pill_fg: Hsla::transparent_black(),
                 secondary: rgb(0x2A2926).into(),
                 secondary_foreground: rgb(0xE4E1DA).into(),
                 accent: rgb(0x2A2926).into(),
@@ -893,7 +903,7 @@ impl ThemeTokens {
                 primary_deep: rgb(0xA9C4F0).into(),
                 header_tint: rgb(0x1B212D).into(),
                 journal: rgb(0x55C2A0).into(),
-                destructive: rgb(0xE06055).into(),
+                destructive: rgb(0xE56B60).into(),
                 destructive_foreground: rgb(0x1A0F0E).into(),
                 success: rgb(0x1B3B28).into(),
                 success_foreground: rgb(0x74D498).into(),
@@ -944,7 +954,8 @@ impl ThemeTokens {
         if high_contrast {
             t.border = mix_hsla(t.foreground, 0.32, t.border);
             t.border_soft = mix_hsla(t.foreground, 0.22, t.border_soft);
-            t.input = mix_hsla(t.foreground, 0.30, t.input);
+            let input = mix_hsla(t.foreground, 0.30, t.input);
+            t.input = ensure_contrast(input, &t.surfaces(), PART_CONTRAST);
             t.muted_foreground = mix_hsla(t.muted_foreground, 0.28, t.foreground);
             t.primary_line = mix_hsla(t.primary, 0.55, t.background);
             if journal_color == JournalColorStyle::Muted {
@@ -964,7 +975,27 @@ impl ThemeTokens {
             Self::apply_mode_overrides(&mut t, &ov, high_contrast, journal_color);
         }
 
+        t.switch_off = mix_hsla(t.muted_foreground, 0.8, t.card);
+        // The darkest fill the pill takes is its hover fill.
+        t.open_pill_fg = ensure_contrast(
+            mix_hsla(t.orange, 0.72, t.foreground),
+            &[mix_hsla(t.orange, 0.18, t.card)],
+            TEXT_CONTRAST,
+        );
+
         t
+    }
+
+    /// The opaque fills that text and controls sit on, the main background first.
+    fn surfaces(&self) -> [Hsla; 6] {
+        [
+            self.background,
+            self.card,
+            self.canvas,
+            self.topbar,
+            self.muted,
+            self.popover,
+        ]
     }
 
     fn apply_base_palette(t: &mut Self, palette: BasePalette, scheme: ColorSchemeId) {
@@ -1055,7 +1086,7 @@ impl ThemeTokens {
                 t.input = rgb(0xCECACD).into();
                 t.foreground = rgb(0x575279).into();
                 t.popover_foreground = t.foreground;
-                t.muted_foreground = rgb(0x797593).into();
+                t.muted_foreground = rgb(0x6A6781).into();
                 t.secondary = rgb(0xF2E9E1).into();
                 t.secondary_foreground = t.foreground;
                 t.accent = rgb(0xF4EDE8).into();
@@ -1063,10 +1094,11 @@ impl ThemeTokens {
                 t.journal = rgb(0x286983).into(); // Pine
                 t.orange = rgb(0xD7827E).into(); // Rose
                 if scheme == ColorSchemeId::Paper {
-                    let iris: Hsla = rgb(0x907AA9).into();
+                    // Iris, darkened until it reads as text and under white button labels.
+                    let iris: Hsla = rgb(0x736287).into();
                     t.primary = iris;
                     t.ring = iris;
-                    t.primary_deep = rgb(0x796294).into();
+                    t.primary_deep = rgb(0x6A5683).into();
                     t.header_tint = rgb(0xF4EEF7).into();
                     t.primary_soft = mix_hsla(iris, 0.08, t.background);
                     t.primary_tint = mix_hsla(iris, 0.15, t.background);
@@ -1145,8 +1177,18 @@ impl ThemeTokens {
     }
 
     fn apply_primary_accent(t: &mut Self, p: Hsla) {
+        // The accent is also text (links, active labels), so it is darkened or lightened
+        // until it reads on every surface. An accent that already does is kept as chosen.
+        let p = ensure_contrast(p, &t.surfaces(), TEXT_CONTRAST);
         t.primary = p;
         t.ring = p;
+        let white: Hsla = rgb(0xFFFFFF).into();
+        let ink: Hsla = rgb(0x0E121C).into();
+        t.primary_foreground = if contrast_ratio(white, p) >= contrast_ratio(ink, p) {
+            white
+        } else {
+            ink
+        };
         t.header_tint = mix_hsla(p, 0.04, t.background);
         t.primary_soft = mix_hsla(p, 0.08, t.background);
         t.primary_tint = mix_hsla(p, 0.15, t.background);
@@ -1205,7 +1247,7 @@ impl ThemeTokens {
         if let Some(p) = parse(&ov.primary) {
             Self::apply_primary_accent(t, p);
             if high_contrast {
-                t.primary_line = mix_hsla(p, 0.55, t.background);
+                t.primary_line = mix_hsla(t.primary, 0.55, t.background);
             }
             if journal_color == JournalColorStyle::Accent {
                 t.journal = t.primary_deep;
@@ -1305,6 +1347,12 @@ impl ThemeTokens {
             dark: mode_colors(dark),
         };
         serde_json::to_string_pretty(&export).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// The height of a fixed-height control or row that holds text: `base` up to a 15 px text
+    /// size, taller above it so a line is not cut.
+    pub fn fixed_height(&self, base: f32) -> f32 {
+        base * (self.scale / 1.2).max(1.0)
     }
 
     pub fn sp(&self, v: f32) -> gpui::Pixels {
@@ -1626,6 +1674,60 @@ pub fn mix_hsla(a: Hsla, t: f32, b: Hsla) -> Hsla {
         a: alpha,
     };
     out.into()
+}
+
+/// WCAG contrast that text needs against its background.
+const TEXT_CONTRAST: f32 = 4.5;
+/// WCAG contrast that a part of a control (a switch track, a field border) needs.
+const PART_CONTRAST: f32 = 3.0;
+
+/// WCAG contrast ratio of two opaque colours, from 1 to 21.
+fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let luminance = |c: Hsla| {
+        let c: gpui::Rgba = c.into();
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+    };
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// `color`, moved toward black or white only as far as needed to reach `min` contrast on every
+/// one of `surfaces`. When no such shade exists (custom surfaces that are both very light and
+/// very dark), `color` is returned as it is.
+fn ensure_contrast(color: Hsla, surfaces: &[Hsla], min: f32) -> Hsla {
+    let reads = |c: Hsla| surfaces.iter().all(|s| contrast_ratio(c, *s) >= min);
+    if reads(color) {
+        return color;
+    }
+    let white: Hsla = rgb(0xFFFFFF).into();
+    let black: Hsla = rgb(0x000000).into();
+    let first = surfaces.first().copied().unwrap_or(white);
+    let end = if contrast_ratio(white, first) > contrast_ratio(black, first) {
+        white
+    } else {
+        black
+    };
+    (1..=50)
+        .map(|step| {
+            // Whole 8-bit channels, so the shade survives a theme export as hex.
+            let mixed: gpui::Rgba = mix_hsla(end, step as f32 / 50.0, color).into();
+            let whole = |v: f32| (v * 255.0).round() / 255.0;
+            Hsla::from(gpui::Rgba {
+                r: whole(mixed.r),
+                g: whole(mixed.g),
+                b: whole(mixed.b),
+                a: 1.0,
+            })
+        })
+        .find(|c| reads(*c))
+        .unwrap_or(color)
 }
 
 pub fn parse_hex_color(s: &str) -> Option<Hsla> {
@@ -2114,11 +2216,11 @@ mod tests {
         assert_eq!(rp_light.border, rgb(0xDFDAD9).into());
         assert_eq!(rp_light.border_soft, rgb(0xF4EDE8).into());
         assert_eq!(rp_light.foreground, rgb(0x575279).into());
-        assert_eq!(rp_light.muted_foreground, rgb(0x797593).into());
+        assert_eq!(rp_light.muted_foreground, rgb(0x6A6781).into());
         assert_eq!(rp_light.journal, rgb(0x286983).into());
         assert_eq!(rp_light.orange, rgb(0xD7827E).into());
-        assert_eq!(rp_light.primary, rgb(0x907AA9).into());
-        assert_eq!(rp_light.primary_deep, rgb(0x796294).into());
+        assert_eq!(rp_light.primary, rgb(0x736287).into());
+        assert_eq!(rp_light.primary_deep, rgb(0x6A5683).into());
         assert_eq!(rp_light.header_tint, rgb(0xF4EEF7).into());
 
         let rp_dark = ThemeTokens::build_with_appearance(
@@ -2361,6 +2463,105 @@ mod tests {
             },
         );
         assert_eq!(j_fallback.journal, rgb(0x1F7A62).into());
+    }
+
+    #[test]
+    fn every_palette_mode_and_accent_keeps_text_and_switches_readable() {
+        let accents: Vec<(ColorSchemeId, &str)> = ColorSchemeId::ALL
+            .iter()
+            .map(|&scheme| (scheme, "#2f6fdc"))
+            .chain(
+                ["#ffd000", "#1a237e", "#ffffff", "#000000", "#808080"]
+                    .map(|hex| (ColorSchemeId::Custom, hex)),
+            )
+            .collect();
+        let mut failures = Vec::new();
+        for &base_palette in BasePalette::ALL {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                for &(scheme, custom) in &accents {
+                    for &contrast in ContrastLevel::ALL {
+                        let t = ThemeTokens::build_with_appearance(
+                            mode,
+                            false,
+                            scheme,
+                            custom,
+                            FontChoice::Inter,
+                            13.0,
+                            ThemeAppearance {
+                                base_palette,
+                                contrast,
+                                ..ThemeAppearance::default()
+                            },
+                        );
+                        let case = format!(
+                            "{base_palette:?} {mode:?} {scheme:?} {custom} {contrast:?}"
+                        );
+                        let mut check = |what: &str, fg: Hsla, bg: Hsla, min: f32| {
+                            let ratio = contrast_ratio(fg, bg);
+                            if ratio < min {
+                                failures.push(format!("{case}: {what} {ratio:.2} < {min}"));
+                            }
+                        };
+
+                        for (i, surface) in t.surfaces().into_iter().enumerate() {
+                            for (name, text) in [
+                                ("foreground", t.foreground),
+                                ("muted", t.muted_foreground),
+                                ("primary", t.primary),
+                            ] {
+                                check(&format!("{name} on surface {i}"), text, surface, 4.5);
+                            }
+                        }
+                        for (name, fg, bg) in [
+                            ("secondary", t.secondary_foreground, t.secondary),
+                            ("accent", t.accent_foreground, t.accent),
+                            ("popover", t.popover_foreground, t.popover),
+                            ("primary label", t.primary_foreground, t.primary),
+                            ("danger label", t.destructive_foreground, t.destructive),
+                            ("success", t.success_foreground, t.success),
+                            ("warning", t.warning_foreground, t.warning),
+                            ("error", t.error_foreground, t.error),
+                            ("deep on background", t.primary_deep, t.background),
+                            ("deep on soft", t.primary_deep, t.primary_soft),
+                            ("deep on tint", t.primary_deep, t.primary_tint),
+                            ("header text", t.foreground, t.header_tint),
+                            ("header muted", t.muted_foreground, t.header_tint),
+                            ("journal on background", t.journal, t.background),
+                            ("journal on card", t.journal, t.card),
+                        ] {
+                            check(name, fg, bg, 4.5);
+                        }
+                        for fill in [0.10, 0.11, 0.17, 0.18] {
+                            let pill = mix_hsla(t.orange, fill, t.card);
+                            check("open pill", t.open_pill_fg, pill, 4.5);
+                        }
+                        for surface in [t.background, t.card, t.popover] {
+                            for (name, text) in [
+                                ("destructive", t.destructive),
+                                ("error text", t.error_foreground),
+                                ("warning text", t.warning_foreground),
+                                ("success text", t.success_foreground),
+                            ] {
+                                check(name, text, surface, 4.5);
+                            }
+                            check("switch off track", t.switch_off, surface, 3.0);
+                            check("switch on track", t.primary, surface, 3.0);
+                            if contrast == ContrastLevel::High {
+                                check("field border", t.input, surface, 3.0);
+                            }
+                        }
+                        check("knob on off track", t.background, t.switch_off, 3.0);
+                        check("knob on on track", t.background, t.primary, 3.0);
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} unreadable pairs:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 
     #[test]

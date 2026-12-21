@@ -5,16 +5,16 @@
 //!   full Zotero HTML metadata round-tripping via `zn_richtext::html::{parse_note, serialize_note}`.
 //! - **Read**: distraction-free editorial reader in a centered `760px` column with comfortable
 //!   typography, clickable citations, links, and PDF annotation back-links.
-//! - **Source**: plain Markdown/HTML source editing via multiline [`ZnTextInput`], synced with
-//!   [`parse_note_source`] and [`serialize_zotero_note_html`].
+//! - **Source**: the note's text in a multiline [`ZnTextInput`], as Markdown when that can hold
+//!   everything in it, else as its HTML ([`note_editable_source`]).
 //!
 //! If a note cannot be parsed by the rich editor, the tab opens cleanly in **Source** mode.
 //! Notes saved by a newer Zotero schema (`data-schema-version` above the editor's own) open
 //! read-only so unknown content is never overwritten.
 //!
-//! Persistence goes through `AppState::save_note_html` (which writes the patch, reindexes the
-//! note, acknowledges the self-write, and updates the item pane/list in place) and
-//! `AppState::save_note_copy` if the note changed elsewhere since it was opened.
+//! Persistence goes through [`write_note`]: `AppState::save_note_html`, or
+//! `AppState::save_note_copy` if the note changed elsewhere since it was opened, after which the
+//! tab moves to that copy. A tab without unsaved edits reloads a note changed elsewhere.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{HashMap, HashSet};
@@ -47,14 +47,16 @@ use zn_ui_theme::{
     parse_hex_color, with_alpha,
 };
 
-use crate::native_note::{NoteSaveOutcome, citation_labels};
+use crate::native_note::{
+    NoteSaveOutcome, NoteWrite, citation_labels, is_detail_deleted, stored_note_html, write_note,
+};
 use crate::note_toolbar::{
     HIGHLIGHT_PALETTE, NotePanel, TEXT_PALETTE, ToolbarState, cited_item_key,
     normalize_link_target,
 };
 use crate::rich_note::{
-    NoteBlock, NoteInline, is_rich_zotero_html, parse_note_source, parse_zotero_note_html,
-    serialize_zotero_note_html,
+    NoteBlock, NoteInline, note_editable_source, note_html_from_source, parse_note_source,
+    parse_zotero_note_html, serialize_zotero_note_html,
 };
 use crate::util::{first_note_title, open_external_url_in_app, parse_css_color};
 
@@ -82,6 +84,10 @@ pub struct NoteTabView {
     editor: Option<Entity<RichTextEditor>>,
     editor_sub: Option<Subscription>,
     source_input: Entity<ZnTextInput>,
+    /// `source_input` holds the note's HTML rather than Markdown.
+    source_is_html: bool,
+    /// What [`change_stamp`] returned when the stored note was last looked at.
+    seen: (u64, bool),
     link_input: Entity<ZnTextInput>,
     meta: Option<NoteMeta>,
     loaded_html: String,
@@ -135,10 +141,14 @@ impl NoteTabView {
         });
         let sub_quit = cx.on_app_quit(|this: &mut Self, cx| {
             hot_call(|| {
-                this.flush_pending_edits(cx);
+                this.flush_pending(cx);
             });
             async {}
         });
+        let sub_state = cx.observe_in(&state, window, |this, _state, window, cx| {
+            hot_call(|| this.on_state_changed(window, cx))
+        });
+        let seen = change_stamp(state.read(cx), &note_key);
 
         // Load initial note HTML and optional parent item title from the database.
         let (missing, loaded_html, parent_key, parent_title, is_readonly_lib) = {
@@ -199,6 +209,8 @@ impl NoteTabView {
             editor: None,
             editor_sub: None,
             source_input,
+            source_is_html: false,
+            seen,
             link_input,
             meta: None,
             loaded_html,
@@ -219,7 +231,7 @@ impl NoteTabView {
             pending_link_open: false,
             reader_scroll: ScrollHandle::new(),
             source_scroll: ScrollHandle::new(),
-            _subs: vec![sub_source, sub_link, sub_quit],
+            _subs: vec![sub_source, sub_link, sub_quit, sub_state],
         };
 
         if !view.missing {
@@ -234,8 +246,49 @@ impl NoteTabView {
         &self.note_key
     }
 
-    pub fn flush_pending_edits(&mut self, cx: &mut Context<Self>) {
+    /// Save unsaved edits now. Called when the window closes, when Zinc quits and before this
+    /// view goes away.
+    pub fn flush_pending(&mut self, cx: &mut Context<Self>) {
         let _ = self.flush_internal(true, cx);
+    }
+
+    /// Show what the note holds now after it was changed elsewhere (sync, the item pane) while
+    /// this tab had no unsaved edits.
+    fn on_state_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let seen = change_stamp(self.state.read(cx), &self.note_key);
+        if seen == self.seen {
+            return;
+        }
+        self.seen = seen;
+        if self.dirty || self.missing {
+            return;
+        }
+        let Some(stored) = stored_note_html(self.state.read(cx), &self.note_key) else {
+            return;
+        };
+        if stored == self.loaded_html {
+            return;
+        }
+        self.loaded_html = stored;
+        self.title = first_note_title(&self.loaded_html);
+        self.word_count = count_note_words(&self.loaded_html);
+        self.sync_tab_title(cx);
+        if self.editor.is_some() {
+            let _ = self.reload_editor_doc(false, window, cx);
+        }
+        if self.editor.is_none() || self.mode == NoteTabMode::Source {
+            self.fill_source(cx);
+        }
+        cx.notify();
+    }
+
+    /// Show the stored note in the source box.
+    fn fill_source(&mut self, cx: &mut Context<Self>) {
+        let (source, is_html) = note_editable_source(&self.loaded_html);
+        self.source_is_html = is_html;
+        self.source_input.update(cx, |inp, cx| {
+            inp.set_text(source, cx);
+        });
     }
 
     fn init_editor_from_loaded_html(
@@ -292,18 +345,19 @@ impl NoteTabView {
                 self.meta = None;
                 self.newer_schema = false;
                 self.mode = NoteTabMode::Source;
-                let src = editable_note_source(&self.loaded_html);
-                self.word_count = count_plain_words(&src);
-                self.source_input.update(cx, |inp, cx| {
-                    inp.set_text(src, cx);
-                });
+                self.fill_source(cx);
                 let fh = self.source_input.read(cx).focus_handle(cx);
                 window.focus(&fh, cx);
             }
         }
     }
 
-    fn reload_editor_doc(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn reload_editor_doc(
+        &mut self,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let is_readonly_lib = self.state.read(cx).is_active_library_readonly();
         match parse_note(&self.loaded_html) {
             Ok((doc, meta)) => {
@@ -331,7 +385,7 @@ impl NoteTabView {
                         );
                     });
                     self.sel = editor.read(cx).selection_state();
-                    if !read_only {
+                    if focus && !read_only {
                         let fh = editor.focus_handle(cx);
                         window.focus(&fh, cx);
                     }
@@ -454,9 +508,12 @@ impl NoteTabView {
     }
 
     fn refresh_metrics_from_source(&mut self, source: &str, cx: &mut Context<Self>) {
-        let blocks = parse_note_source(source);
-        let html = serialize_zotero_note_html(&blocks);
-        let (plain, extracted_title) = zn_notes::note_plain_text_and_title(&html);
+        let (plain, extracted_title) = if self.source_is_html {
+            zn_notes::note_plain_text_and_title(source)
+        } else {
+            let html = serialize_zotero_note_html(&parse_note_source(source));
+            zn_notes::note_plain_text_and_title(&html)
+        };
         self.word_count = count_plain_words(&plain);
         let new_title = if extracted_title.is_empty() {
             "Untitled note".to_owned()
@@ -493,9 +550,8 @@ impl NoteTabView {
 
     fn current_serialized_html(&self, cx: &Context<Self>) -> Option<String> {
         if self.dirty_from_source || self.editor.is_none() {
-            let source = self.source_input.read(cx).text().to_owned();
-            let blocks = parse_note_source(&source);
-            Some(serialize_zotero_note_html(&blocks))
+            let source = self.source_input.read(cx).text();
+            Some(note_html_from_source(source, self.source_is_html))
         } else {
             let editor = self.editor.as_ref()?;
             let meta = self.meta.as_ref()?;
@@ -511,84 +567,15 @@ impl NoteTabView {
             return NoteSaveOutcome::Nothing;
         };
 
-        let key = self.note_key.clone();
-        let stored_detail = {
-            let st = self.state.read(cx);
-            zn_db::db::items::get_item_detail(st.db(), &key)
-                .ok()
-                .flatten()
-        };
-        let Some(detail) = stored_detail else {
-            self.dirty = false;
-            self.missing = true;
-            return NoteSaveOutcome::Nothing;
-        };
-        if is_detail_deleted(&detail.data) {
-            self.dirty = false;
-            self.missing = true;
-            return NoteSaveOutcome::Nothing;
-        }
-
-        let stored = detail
-            .data
-            .get("note")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-
-        if html == stored {
-            self.dirty = false;
-            self.save_error = None;
-            self.loaded_html = stored;
-            return NoteSaveOutcome::Nothing;
-        }
-
-        if stored != self.loaded_html {
-            let copy = self
-                .state
-                .update(cx, |st, cx| st.save_note_copy(&key, html.clone(), cx));
-            return match copy {
-                Ok(_copy_key) => {
-                    self.loaded_html = html;
-                    self.dirty = false;
-                    self.save_error = None;
-                    self.state.update(cx, |st, cx| {
-                        st.toast(
-                            "This note was changed somewhere else",
-                            Some(
-                                "Your edits were saved as a separate note next to it, so both \
-                                 versions are kept."
-                                    .to_owned(),
-                            ),
-                            ToastKind::Info,
-                            cx,
-                        );
-                    });
-                    cx.notify();
-                    NoteSaveOutcome::SavedAsCopy
-                }
-                Err(reason) => {
-                    self.record_save_error(&reason, closing, cx);
-                    NoteSaveOutcome::Failed
-                }
-            };
-        }
-
-        match self
-            .state
-            .update(cx, |st, cx| st.save_note_html(&key, html.clone(), cx))
-        {
-            Ok(()) => {
-                // Re-read the stored value so the next save compares like with like.
-                let fresh_html = {
-                    let st = self.state.read(cx);
-                    zn_db::db::items::get_item_detail(st.db(), &key)
-                        .ok()
-                        .flatten()
-                        .and_then(|d| d.data.get("note").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or(html)
-                };
-                self.loaded_html = fresh_html;
+        match write_note(&self.state, &self.note_key, &self.loaded_html, html, closing, cx) {
+            NoteWrite::Unchanged(stored) => {
+                self.dirty = false;
+                self.save_error = None;
+                self.loaded_html = stored;
+                NoteSaveOutcome::Nothing
+            }
+            NoteWrite::Saved(stored) => {
+                self.loaded_html = stored;
                 self.dirty = false;
                 self.save_error = None;
                 self.title = first_note_title(&self.loaded_html);
@@ -597,27 +584,47 @@ impl NoteTabView {
                 cx.notify();
                 NoteSaveOutcome::Saved
             }
-            Err(reason) => {
-                self.record_save_error(&reason, closing, cx);
+            NoteWrite::Copied { key, html } => {
+                self.loaded_html = html;
+                self.dirty = false;
+                self.save_error = None;
+                self.title = first_note_title(&self.loaded_html);
+                self.retarget(key, cx);
+                cx.notify();
+                NoteSaveOutcome::SavedAsCopy
+            }
+            NoteWrite::Gone => {
+                self.dirty = false;
+                self.missing = true;
+                NoteSaveOutcome::Nothing
+            }
+            NoteWrite::Failed(reason) => {
+                self.save_error = Some(reason);
                 NoteSaveOutcome::Failed
             }
         }
     }
 
-    fn record_save_error(&mut self, reason: &str, closing: bool, cx: &mut Context<Self>) {
-        self.save_error = Some(reason.to_owned());
-        let detail = if closing {
-            format!("{reason} Your latest changes to this note were not kept.")
-        } else {
-            format!("{reason} Your changes are still in the editor.")
-        };
+    /// The edits went into the separate note `copy`: point this view and its tab at it, so later
+    /// saves go there too and do not make another copy each time.
+    fn retarget(&mut self, copy: String, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.note_key, copy);
+        let (key, title, parent) = (
+            self.note_key.clone(),
+            self.title.clone(),
+            self.parent_key.clone(),
+        );
         self.state.update(cx, |st, cx| {
-            st.toast(
-                "Your note could not be saved",
-                Some(detail),
-                ToastKind::Error,
-                cx,
-            );
+            // The tab is already gone when the save is the one made while closing it.
+            if !st.note_tabs.iter().any(|t| t.id == old) {
+                return;
+            }
+            let active = st.active_tab.clone();
+            st.open_note_tab(&key, &title, parent, None, cx);
+            st.close_note_tab(&old, cx);
+            if active != ActiveTab::Note(old) {
+                st.active_tab = active;
+            }
         });
     }
 
@@ -640,9 +647,9 @@ impl NoteTabView {
             NoteTabMode::Edit => {
                 if self.newer_schema {
                     self.mode = NoteTabMode::Edit;
-                    let _ = self.reload_editor_doc(window, cx);
+                    let _ = self.reload_editor_doc(true, window, cx);
                 } else if prev == NoteTabMode::Source || self.editor.is_none() {
-                    if self.reload_editor_doc(window, cx) {
+                    if self.reload_editor_doc(true, window, cx) {
                         self.mode = NoteTabMode::Edit;
                         self.dirty_from_source = false;
                     } else {
@@ -677,10 +684,7 @@ impl NoteTabView {
                 self.reader_scroll.set_offset(gpui::point(px(0.), px(0.)));
             }
             NoteTabMode::Source => {
-                let src = editable_note_source(&self.loaded_html);
-                self.source_input.update(cx, |inp, cx| {
-                    inp.set_text(src, cx);
-                });
+                self.fill_source(cx);
                 self.mode = NoteTabMode::Source;
                 if !self.is_read_only(cx) {
                     let fh = self.source_input.read(cx).focus_handle(cx);
@@ -786,7 +790,7 @@ impl NoteTabView {
         let Some(pk) = self.parent_key.clone() else {
             return;
         };
-        self.flush_pending_edits(cx);
+        self.flush_pending(cx);
         self.state.update(cx, |st, cx| {
             st.active_tab = ActiveTab::Library;
             let index = st.items.iter().position(|i| i.key == pk).unwrap_or(0);
@@ -795,7 +799,7 @@ impl NoteTabView {
     }
 
     fn close_tab(&mut self, cx: &mut Context<Self>) {
-        self.flush_pending_edits(cx);
+        self.flush_pending(cx);
         let key = self.note_key.clone();
         self.state.update(cx, |st, cx| {
             st.close_note_tab(&key, cx);
@@ -949,7 +953,7 @@ impl NoteTabView {
                             .id(SharedString::from(format!("note-tab-save-{note_key}")))
                             .flex()
                             .flex_none()
-                            .h(px(24.))
+                            .h(px(theme.fixed_height(24.)))
                             .items_center()
                             .gap(px(4.))
                             .rounded(px(5.))
@@ -1008,7 +1012,7 @@ impl NoteTabView {
                     .id(SharedString::from(format!("note-tab-close-{note_key}")))
                     .flex()
                     .flex_none()
-                    .h(px(24.))
+                    .h(px(theme.fixed_height(24.)))
                     .items_center()
                     .gap(px(4.))
                     .rounded(px(5.))
@@ -1067,7 +1071,7 @@ impl NoteTabView {
             .id(SharedString::from(format!("note-tab-mode-{slug}-{}", self.note_key)))
             .debug_selector(move || selector.into())
             .flex()
-            .h(px(24.))
+            .h(px(theme.fixed_height(24.)))
             .items_center()
             .gap(px(5.))
             .rounded(px(5.))
@@ -1490,7 +1494,12 @@ impl NoteTabView {
 
     fn render_read_body(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let blocks = if self.dirty && self.dirty_from_source {
-            parse_note_source(self.source_input.read(cx).text())
+            let source = self.source_input.read(cx).text();
+            if self.source_is_html {
+                parse_zotero_note_html(source)
+            } else {
+                parse_note_source(source)
+            }
         } else if let (true, Some(editor), Some(meta)) =
             (self.dirty, self.editor.as_ref(), self.meta.as_ref())
         {
@@ -2455,7 +2464,7 @@ fn tb_text_btn(
         .id(id.into())
         .flex()
         .flex_none()
-        .h(px(26.))
+        .h(px(theme.fixed_height(26.)))
         .min_w(px(28.))
         .items_center()
         .justify_center()
@@ -2500,7 +2509,7 @@ fn tb_wide_btn(
         .id(id.into())
         .flex()
         .flex_none()
-        .h(px(24.))
+        .h(px(theme.fixed_height(24.)))
         .items_center()
         .gap(px(4.))
         .px(px(7.))
@@ -2542,20 +2551,13 @@ fn tb_sep(theme: &ThemeTokens) -> Div {
 // Note text / HTML helpers
 // ---------------------------------------------------------------------------
 
-fn is_detail_deleted(data: &serde_json::Map<String, Value>) -> bool {
-    match data.get("deleted") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
-        _ => false,
-    }
-}
-
-fn editable_note_source(html: &str) -> String {
-    if is_rich_zotero_html(html) {
-        html.trim().to_owned()
-    } else {
-        zn_notes::html_to_markdown(html)
-    }
+/// What can change the stored note behind an open tab: a library reload, or a visit to another
+/// tab (the item pane edits notes too).
+fn change_stamp(state: &AppState, note_key: &str) -> (u64, bool) {
+    (
+        state.items_revision,
+        matches!(&state.active_tab, ActiveTab::Note(id) if id == note_key),
+    )
 }
 
 fn count_plain_words(text: &str) -> usize {
@@ -2752,4 +2754,69 @@ fn read_capped(path: &Path, cap: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(cap + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= cap).then_some(bytes)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+    use serde_json::json;
+    use zn_db::db::items::{CreateItemOptions, create_item, patch_item};
+
+    use super::*;
+
+    #[gpui::test]
+    fn after_an_edit_conflict_the_tab_keeps_saving_into_the_one_copy(cx: &mut TestAppContext) {
+        let wrap = |text: &str| format!("<div data-schema-version=\"9\"><p>{text}</p></div>");
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        let original = state.update(cx, |st, cx| {
+            let data = json!({"itemType": "note", "note": wrap("opened")});
+            let key = create_item(
+                st.db(),
+                data.as_object().expect("note data"),
+                Some(st.library_id),
+                CreateItemOptions::default(),
+            )
+            .expect("create note")
+            .data["key"]
+                .as_str()
+                .expect("key")
+                .to_owned();
+            st.open_note_tab(&key, "opened", None, None, cx);
+            key
+        });
+        let (st, key) = (state.clone(), original.clone());
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| NoteTabView::new(key, st, window, cx));
+        // Changed behind the tab's back.
+        state.update(cx, |st, _| {
+            let mut patch = serde_json::Map::new();
+            patch.insert("note".to_owned(), json!(wrap("changed elsewhere")));
+            patch_item(st.db(), &original, &patch).expect("change note");
+        });
+        let mut type_and_save = |text: &str| {
+            view.update(cx, |v, cx| {
+                v.source_is_html = false;
+                v.source_input
+                    .update(cx, |inp, cx| inp.set_text(text.to_owned(), cx));
+                v.dirty = true;
+                v.dirty_from_source = true;
+                v.flush_pending(cx);
+                v.note_key().to_owned()
+            })
+        };
+
+        let first = type_and_save("first edit");
+        let second = type_and_save("second edit");
+
+        assert_ne!(first, original);
+        assert_eq!(second, first, "the second save made another copy");
+        cx.read(|cx| {
+            let st = state.read(cx);
+            let stored = |key: &str| stored_note_html(st, key).expect("note");
+            assert!(stored(&first).contains("second edit"));
+            assert!(stored(&original).contains("changed elsewhere"));
+            let tabs: Vec<&str> = st.note_tabs.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(tabs, [first.as_str()]);
+        });
+    }
 }

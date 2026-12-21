@@ -18,6 +18,9 @@ pub mod pages;
 pub mod read;
 pub mod write;
 
+/// Starts the id [`read_pdf_annotations`] makes up for an annotation the file gives none.
+pub const DERIVED_ID_PREFIX: &str = "zn-pdf-";
+
 pub use atomic::atomic_write_verified_pdf;
 pub use pages::{
     OcrFontSpec, OcrPageLayerSpec, crop_pages, delete_pages, embed_ocr_text_layers, extract_pages,
@@ -562,6 +565,24 @@ mod tests {
         assert_eq!(result.page_count, 2);
         assert!(result.has_any_annotations);
         assert_annotations_roundtrip(&input, &result.annotations);
+    }
+
+    #[test]
+    fn annotation_without_an_id_gets_a_stable_one_that_the_writer_matches() {
+        let mut unnamed = sample_annotations(0).swap_remove(0);
+        unnamed.id = String::new();
+        let base_pdf = write_pdf_annotations(&build_synthetic_pdf(1), &[unnamed]).unwrap();
+
+        let id = read_pdf_annotations(&base_pdf).unwrap()[0].id.clone();
+        assert!(id.starts_with(DERIVED_ID_PREFIX), "{id}");
+        assert_eq!(read_pdf_annotations(&base_pdf).unwrap()[0].id, id);
+
+        let opts = WriteAnnotationsOptions {
+            deleted_ids: vec![id],
+            ..Default::default()
+        };
+        let removed = sync_pdf_annotations(&base_pdf, &[], &opts).unwrap();
+        assert!(read_pdf_annotations(&removed).unwrap().is_empty());
     }
 
     #[test]

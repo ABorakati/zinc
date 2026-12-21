@@ -12,6 +12,10 @@ const IDB_VERSION = 1;
 const IDB_STORE = "databases";
 const IDB_KEY = "main";
 const PERSIST_DEBOUNCE_MS = 250;
+// A failed save (storage full or blocked) is tried again after this long.
+const PERSIST_RETRY_MS = 10000;
+// Held by the one tab that may write the stored library.
+const STORAGE_LOCK = "zinc-web-storage";
 const BRIDGE_REFRESH_DEBOUNCE_MS = 250;
 // A tab refocus re-checks the library snapshot at most this often (an unchanged snapshot is a cheap 304).
 const VISIBILITY_REFRESH_MIN_INTERVAL_MS = 5000;
@@ -79,8 +83,24 @@ function showStartupError(err) {
 }
 
 // ---------------------------------------------------------------------------
-// IndexedDB SQLite persistence (fails silently to pure :memory: if blocked)
+// IndexedDB SQLite persistence (a failed save is reported and tried again)
 // ---------------------------------------------------------------------------
+
+// Each tab keeps the whole database in memory and writes it back under one key, so a second writer would erase
+// the first one's changes. Resolves true when this tab holds the lock, which it keeps until the page goes away.
+// Browsers without Web Locks (and plain-http pages) cannot tell, and keep saving.
+function claimStorage() {
+  const locks = globalThis.navigator?.locks;
+  if (!locks?.request) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    locks
+      .request(STORAGE_LOCK, { ifAvailable: true }, (lock) => {
+        resolve(Boolean(lock));
+        return lock ? new Promise(() => {}) : undefined;
+      })
+      .catch(() => resolve(true));
+  });
+}
 
 function openPersistenceDb() {
   return new Promise((resolve) => {
@@ -325,12 +345,22 @@ function bindSqlParams(stmt, paramsJson) {
 
 async function setupSqliteBridge(opts = {}) {
   const skipIdbLoad = Boolean(opts.skipIdbLoad);
+  // The extension's library tab never stores its copy, so it does not compete for the stored library.
+  const ownsStorage = !skipIdbLoad && (await claimStorage());
+  // Read by the Rust app at startup: a tab that does not own the stored library opens it read-only.
+  globalThis.js_library_owned_elsewhere = () => !skipIdbLoad && !ownsStorage;
   const params = new URLSearchParams(window.location.search);
   const resetParam = params.get("reset");
-  const shouldReset = resetParam === "1" || resetParam === "true";
+  let shouldReset = false;
 
-  if (shouldReset) {
-    await idbDeleteBytes(IDB_KEY);
+  if (resetParam === "1" || resetParam === "true") {
+    if (ownsStorage) {
+      // A link can carry ?reset=1: never delete a stored library without asking.
+      shouldReset =
+        !(await idbLoadBytes(IDB_KEY)) ||
+        window.confirm("Delete the library stored in this browser? This cannot be undone.");
+      if (shouldReset) await idbDeleteBytes(IDB_KEY);
+    }
     try {
       params.delete("reset");
       const nextSearch = params.toString();
@@ -360,10 +390,11 @@ async function setupSqliteBridge(opts = {}) {
     }
   }
 
-  let persistEnabled = !skipIdbLoad;
+  let persistEnabled = ownsStorage;
   let persistTimer = null;
   let persistDirty = false;
   let persistInFlight = false;
+  let saveFailureShown = false;
 
   const setPersistEnabled = (enabled) => {
     persistEnabled = Boolean(enabled);
@@ -493,32 +524,40 @@ async function setupSqliteBridge(opts = {}) {
 
     persistDirty = false;
     persistInFlight = true;
+    let saved = false;
     try {
       const snapshot = exportMainBytes();
-      if (snapshot.byteLength > 0) {
-        return await idbSaveBytes(snapshot, IDB_KEY);
-      }
-      return false;
+      saved = snapshot.byteLength > 0 && (await idbSaveBytes(snapshot, IDB_KEY));
     } catch {
-      return false;
+      saved = false;
     } finally {
       persistInFlight = false;
-      if (persistDirty && persistEnabled) {
-        schedulePersist();
-      }
     }
+    if (saved) {
+      saveFailureShown = false;
+      if (persistDirty) schedulePersist();
+    } else if (persistEnabled) {
+      // Still unsaved: keep it dirty, say so once, and try again.
+      if (!saveFailureShown) {
+        saveFailureShown = notifyWasmToast(
+          "Your changes are not saved",
+          "This browser could not store the library. Zinc keeps trying. Free up storage space and keep this tab open.",
+          "error",
+        );
+      }
+      schedulePersist(PERSIST_RETRY_MS);
+    }
+    return saved;
   };
 
-  const schedulePersist = () => {
+  const schedulePersist = (delayMs = PERSIST_DEBOUNCE_MS) => {
     if (!persistEnabled) return;
     persistDirty = true;
-    if (persistTimer !== null) {
-      clearTimeout(persistTimer);
-    }
+    clearTimeout(persistTimer);
     persistTimer = setTimeout(() => {
       persistTimer = null;
       void flushPersistence();
-    }, PERSIST_DEBOUNCE_MS);
+    }, delayMs);
   };
 
   const flushOnHide = () => {
@@ -531,6 +570,14 @@ async function setupSqliteBridge(opts = {}) {
     }
   };
   window.addEventListener("pagehide", flushOnHide);
+  // A save started while the page unloads may not finish, so ask before leaving with unsaved changes.
+  window.addEventListener("beforeunload", (event) => {
+    if (persistEnabled && (persistDirty || persistInFlight)) {
+      event.preventDefault();
+      event.returnValue = "";
+      flushOnHide();
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") {
       flushOnHide();
@@ -538,6 +585,7 @@ async function setupSqliteBridge(opts = {}) {
   });
 
   const resetDemoDb = async (opts = {}) => {
+    if (!ownsStorage) return { ok: false, cleared: false };
     if (persistTimer !== null) {
       clearTimeout(persistTimer);
       persistTimer = null;
@@ -1192,10 +1240,13 @@ function flushPendingRevealItem() {
   }
 }
 
+/** Returns whether the app was ready to show it. */
 function notifyWasmToast(title, detail, kind = "info") {
   if (wasmReady && typeof znWasm.zinc_notify_toast === "function") {
     znWasm.zinc_notify_toast(title, detail || undefined, kind);
+    return true;
   }
+  return false;
 }
 
 function installWebMetadataBridge() {

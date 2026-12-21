@@ -2,14 +2,38 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
+use serde::Deserialize as _;
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
 use ureq::Agent;
 #[cfg(not(target_arch = "wasm32"))]
-use ureq::http::{Method, Request as HttpCrateRequest};
+use ureq::config::Config;
+#[cfg(not(target_arch = "wasm32"))]
+use ureq::http::{Method, Request as HttpCrateRequest, Uri};
+#[cfg(not(target_arch = "wasm32"))]
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+#[cfg(not(target_arch = "wasm32"))]
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::util::netguard::{
+    ParsedUrl, SystemResolver, is_loopback_or_unspecified, is_private_address, normalize_host,
+    send_public_trusting,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_base::util::platform_dirs::{DirInput, config_dir, config_dir_override};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::fulltext_sources::FullTextSettings;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::proxies::{ProxyConfig, ProxyRule};
 
 /// Default response body cap (64 MiB) for outbound HTTP calls.
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,6 +45,136 @@ const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 pub struct UreqHttpBackend {
     agent: Agent,
     user_agent: String,
+    /// Set for a public-only backend: every request and redirect goes through
+    /// [`send_public_trusting`] with these hosts.
+    public_only: Option<Trusted>,
+}
+
+/// The local hosts a public-only backend still reaches: those the person named in Zinc.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+enum Trusted {
+    /// Read from the settings when needed, so a change takes effect at once.
+    Settings,
+    #[cfg(test)]
+    Fixed(Vec<String>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Trusted {
+    fn hosts(&self) -> Vec<String> {
+        match self {
+            // tests never read the real settings
+            Self::Settings if cfg!(test) => Vec::new(),
+            Self::Settings => zinc_config_dir().map_or_else(Vec::new, |dir| configured_hosts(&dir)),
+            #[cfg(test)]
+            Self::Fixed(hosts) => hosts.clone(),
+        }
+    }
+}
+
+/// The folder that holds `prefs.json` and `proxies.json`.
+#[cfg(not(target_arch = "wasm32"))]
+fn zinc_config_dir() -> Option<PathBuf> {
+    config_dir_override().or_else(|| {
+        let base = config_dir(&DirInput::default());
+        (!base.is_empty()).then(|| Path::new(&base).join("zotero-next-gpui"))
+    })
+}
+
+/// The hosts typed into Zinc's settings that pages and PDFs are fetched through: the library
+/// proxy rules, the institution's proxy address and the OpenURL resolver.
+#[cfg(not(target_arch = "wasm32"))]
+fn configured_hosts(config_dir: &Path) -> Vec<String> {
+    /// The host of an address; a proxy template names the proxy server.
+    fn host_of(address: &str) -> Option<String> {
+        let address = address.trim();
+        if address.is_empty() {
+            return None;
+        }
+        let host = ProxyRule::proxy_host(address).or_else(|| {
+            let url = if address.contains("://") {
+                address.to_owned()
+            } else {
+                format!("https://{address}")
+            };
+            ParsedUrl::parse(&url).ok().map(|url| url.hostname)
+        })?;
+        let host = normalize_host(&host);
+        (!host.is_empty()).then_some(host)
+    }
+    let mut hosts = Vec::new();
+    if let Some(prefs) = std::fs::read(config_dir.join("prefs.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    {
+        hosts.extend(prefs["openurl_resolver"].as_str().and_then(host_of));
+        if let Ok(settings) = FullTextSettings::deserialize(&prefs["fulltext_settings"])
+            && let Some(prefix) = settings
+                .configured_institution()
+                .and_then(|institution| institution.proxy_prefix.as_deref())
+        {
+            hosts.extend(host_of(prefix));
+        }
+    }
+    let proxies = ProxyConfig::load(config_dir);
+    if proxies.enabled {
+        hosts.extend(proxies.proxies.iter().filter_map(|rule| host_of(&rule.scheme)));
+    }
+    hosts
+}
+
+/// Whether `url` is on a host the person named in Zinc's settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_configured_address(url: &str) -> bool {
+    ParsedUrl::parse(url).is_ok_and(|url| {
+        matches!(url.scheme.as_str(), "http" | "https")
+            && Trusted::Settings
+                .hosts()
+                .contains(&normalize_host(&url.hostname))
+    })
+}
+
+/// The browser build reads no settings file.
+#[cfg(target_arch = "wasm32")]
+pub fn is_configured_address(_url: &str) -> bool {
+    false
+}
+
+/// Looks names up as usual, then refuses local and private addresses, except for the hosts the
+/// person named, which may be anywhere but on this computer. The connection goes to the
+/// addresses checked here, so a name cannot answer differently for the check and the
+/// connection.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct PublicAddresses(Trusted);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Resolver for PublicAddresses {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addresses = DefaultResolver::default().resolve(uri, config, timeout)?;
+        // A proxy is the person's own setting, and is usually on their own network.
+        let is_proxy = config.proxy().is_some_and(|p| uri.host() == Some(p.host()));
+        if !is_proxy
+            && addresses.iter().any(|a| is_private_address(&a.ip().to_string()))
+            && (addresses
+                .iter()
+                .any(|a| is_loopback_or_unspecified(&a.ip().to_string()))
+                || !uri
+                    .host()
+                    .is_some_and(|host| self.0.hosts().contains(&normalize_host(host))))
+        {
+            return Err(ureq::Error::Io(std::io::Error::other(
+                "the address is on this computer or the local network",
+            )));
+        }
+        Ok(addresses)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,6 +201,32 @@ impl UreqHttpBackend {
         Self {
             agent: Agent::new_with_config(config),
             user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
+            public_only: None,
+        }
+    }
+
+    /// A backend for addresses that come from web pages or from requests to the local server:
+    /// only public `http`/`https` hosts and the ones named in Zinc's settings, checked at every
+    /// redirect, so a page cannot point Zinc at this computer or the local network.
+    pub fn public_web() -> Self {
+        Self::public_web_with(Trusted::Settings)
+    }
+
+    fn public_web_with(trusted: Trusted) -> Self {
+        let config = Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build();
+        Self {
+            agent: Agent::with_parts(
+                config,
+                DefaultConnector::default(),
+                PublicAddresses(trusted.clone()),
+            ),
+            user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
+            public_only: Some(trusted),
         }
     }
 
@@ -147,6 +327,32 @@ impl UreqHttpBackend {
 #[cfg(not(target_arch = "wasm32"))]
 impl HttpBackend for UreqHttpBackend {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        match &self.public_only {
+            Some(trusted) => send_public_trusting(
+                req,
+                &SystemResolver::default(),
+                &OneHop(self),
+                &trusted.hosts(),
+            ),
+            None => self.send_once(req),
+        }
+    }
+}
+
+/// One request of a public-only backend; [`send_public_trusting`] follows the redirects.
+#[cfg(not(target_arch = "wasm32"))]
+struct OneHop<'a>(&'a UreqHttpBackend);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HttpBackend for OneHop<'_> {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        self.0.send_once(req)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UreqHttpBackend {
+    fn send_once(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let method = Method::from_bytes(req.method.as_bytes()).map_err(|e| {
             CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method))
         })?;
@@ -299,4 +505,64 @@ pub fn encode_base64(bytes: &[u8]) -> String {
         i += 3;
     }
     out
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_public_backend_never_connects_to_this_computer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("address").port();
+        let backend = UreqHttpBackend::public_web();
+
+        // The agent itself, past the check of the URL: the addresses of the name are refused.
+        for host in ["127.0.0.1", "localhost"] {
+            let url = format!("http://{host}:{port}/");
+            assert!(backend.agent().get(&url).call().is_err(), "{url}");
+        }
+        let request = HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("http://127.0.0.1:{port}/"),
+            headers: Default::default(),
+            body: None,
+            timeout_ms: Some(1_000),
+        };
+        assert!(backend.send(request).is_err());
+        assert!(listener.accept().is_err(), "nothing connected");
+
+        // naming this computer in the settings does not open it
+        let trusted = ["127.0.0.1", "localhost"].map(str::to_owned).to_vec();
+        let backend = UreqHttpBackend::public_web_with(Trusted::Fixed(trusted));
+        for host in ["127.0.0.1", "localhost"] {
+            let url = format!("http://{host}:{port}/");
+            assert!(backend.agent().get(&url).call().is_err(), "{url}");
+        }
+        assert!(listener.accept().is_err(), "nothing connected");
+    }
+
+    #[test]
+    fn the_hosts_named_in_settings_are_the_proxy_and_the_resolver() {
+        let dir = std::env::temp_dir().join(format!("zn-trusted-hosts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("prefs.json"),
+            r#"{"openurl_resolver":"http://Resolver.Uni.lan:8080/openurl?x=1",
+                "fulltext_settings":{"institution":{"name":"Uni","proxyPrefix":"https://login.proxy.uni.lan/login?url="}}}"#,
+        )
+        .expect("prefs");
+        std::fs::write(
+            dir.join("proxies.json"),
+            r#"{"enabled":true,"auto_detect":true,"proxies":[{"scheme":"%h.ez.uni.lan/%p","hosts":[],"auto_associate":false}]}"#,
+        )
+        .expect("proxies");
+        assert_eq!(
+            configured_hosts(&dir),
+            ["resolver.uni.lan", "login.proxy.uni.lan", "ez.uni.lan"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

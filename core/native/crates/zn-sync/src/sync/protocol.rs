@@ -5,6 +5,8 @@ use serde_json::{Map, Value};
 
 use zn_base::error::{CoreError, CoreResult};
 
+use crate::zotero_db::reader::KnownKeys;
+
 pub type ZoteroJson = Map<String, Value>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -130,6 +132,14 @@ pub struct ZoteroChanges {
     pub at: String,
     pub upserts: Vec<ZoteroUpsert>,
     pub deletes: Vec<ZoteroDelete>,
+    /// Keys the caller knows that Zotero's library no longer has and its delete log does not list
+    /// (Zotero clears the log once zotero.org has the deletions). `None` when this read, of a copy
+    /// made while Zotero runs, cannot tell.
+    #[serde(default)]
+    pub missing: Option<Vec<ZoteroDelete>>,
+    /// Zotero's `localUserKey`: tells one Zotero database from another.
+    #[serde(default)]
+    pub database: String,
 }
 
 /// Writes into a CLOSED Zotero library.
@@ -140,7 +150,16 @@ pub trait ZoteroWriter {
 
 /// Reads Zotero's library (directly when closed, from a snapshot copy when running).
 pub trait ZoteroReader {
-    fn changes_since(&self, since: Option<&str>) -> CoreResult<ZoteroChanges>;
+    /// `known` names objects the caller has seen in Zotero, so that erased ones can be found.
+    fn changes_since_with_known(
+        &self,
+        since: Option<&str>,
+        known: Option<&KnownKeys>,
+    ) -> CoreResult<ZoteroChanges>;
+
+    fn changes_since(&self, since: Option<&str>) -> CoreResult<ZoteroChanges> {
+        self.changes_since_with_known(since, None)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

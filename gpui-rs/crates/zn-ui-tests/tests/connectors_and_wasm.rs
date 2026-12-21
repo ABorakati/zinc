@@ -22,7 +22,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{render_into, RenderCache, RenderSettings};
 use serde_json::{json, Map, Value};
-use zn_base::traits::SqlBackend;
+use zn_base::traits::{SqlBackend, SqlValue};
 use zn_cite::{
     hayagriva_clear_cache, hayagriva_format_doc_json, hayagriva_format_json, hayagriva_preview_json,
 };
@@ -1923,6 +1923,37 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
         .expect("write snapshot html");
         fs::write(&snap_css, "h1 { color: #2B5FA8; }").expect("write snapshot css");
 
+        // `/reader/*` serves only files of library attachments.
+        let epub_path = fixture.dir.join("monograph.epub");
+        {
+            let db = fixture.open_db().expect("open fixture db");
+            for (path, content_type) in
+                [(&snap_html, "text/html"), (&epub_path, "application/epub+zip")]
+            {
+                let attachment = json!({
+                    "itemType": "attachment",
+                    "title": "Reader file",
+                    "linkMode": "linked_file",
+                    "contentType": content_type,
+                });
+                let item = create_item(
+                    &db,
+                    attachment.as_object().expect("object"),
+                    None,
+                    CreateItemOptions::default(),
+                )
+                .expect("attachment item");
+                db.execute(
+                    "UPDATE attachments SET path = ? WHERE item_key = ?",
+                    &[
+                        SqlValue::Text(path.to_string_lossy().into_owned()),
+                        SqlValue::Text(item.data["key"].as_str().expect("key").to_owned()),
+                    ],
+                )
+                .expect("record the path");
+            }
+        }
+
         let enc_snap = percent_encode_query_value(&snap_html.to_string_lossy());
         let snap_resp = agent
             .get(&format!("{base}/reader/snapshot?path={enc_snap}"))
@@ -1974,7 +2005,6 @@ fn test_3_web_browser_connector_e2e_against_live_headless_gpui_app_state(cx: &mu
             },
         ])
         .expect("build minimal EPUB zip");
-        let epub_path = fixture.dir.join("monograph.epub");
         fs::write(&epub_path, &epub_bytes).expect("write epub");
 
         let enc_epub = percent_encode_query_value(&epub_path.to_string_lossy());

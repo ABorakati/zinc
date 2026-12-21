@@ -17,6 +17,7 @@ use crate::db::keys::{derive_columns, generate_key, in_tx, is_valid_key, resolve
 use crate::db::libraries::{
     USER_LIBRARY, assert_writable, item_uri, library_of_collection, library_of_item,
 };
+use crate::migrations::search_text::segment_cjk;
 use crate::migrations::{has_quick_all, has_tag_trigram};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::schema::{canonical_field, convert_item_type, has_item_type};
@@ -274,6 +275,7 @@ const MAX_QUICK_TERMS: usize = 16;
 const ANY_SKIP: &str = "('key', 'itemType', 'parentItem', 'dateAdded', 'dateModified', 'version', 'linkMode', 'contentType', 'md5', 'mtime')";
 
 fn fulltext_prefix(term: &str) -> Option<String> {
+    let term = segment_cjk(term);
     let mut words = term
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty());

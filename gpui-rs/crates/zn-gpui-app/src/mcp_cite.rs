@@ -15,7 +15,7 @@ use zn_cite_runtime::{
     CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
     ScanDocumentKind, ScanDocumentOptions, StyleDownloadError, UniversalCiteFormat,
     UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, encode_zn_cite_href,
-    generate_bbt_citekey, normalize_latex_command, preview_document_bytes,
+    normalize_latex_command, preview_document_bytes,
     refresh_clipboard_citations, scan_document_bytes,
 };
 use zn_mcp::mcp::tools::{
@@ -23,7 +23,8 @@ use zn_mcp::mcp::tools::{
     DocumentBibliographyEntry, DocumentCitation, DocumentFormatted, DocumentRequest,
     RefreshRichFormatted, RefreshRichRequest, ScanDocumentRequest, ScanDocumentToolResult,
 };
-use zn_services::{atomic_write_bytes, default_live_cited_output_path, has_office_lock_file};
+use zn_services::cite_items::{ensure_item_citekey, load_citable_items, resolve_cite_item};
+use zn_services::{has_office_lock_file, scan_output_path, write_scan_output};
 use zn_ui_state::PersistedPrefs;
 use zn_ui_state::backend::runtime_engine;
 
@@ -390,7 +391,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
 
         for input in &req.items {
             let query = input.key_or_citekey.trim();
-            match resolve_cite_cluster_item(db, query, &mut library_cache)? {
+            match resolve_cite_item(db, query, &mut library_cache)? {
                 None => {
                     if !missing.iter().any(|m| m == query) {
                         missing.push(query.to_owned());
@@ -506,11 +507,12 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let dest_path = resolve_scan_output_path(
+        let dest_path = scan_output_path(
             input_path.as_deref(),
             req.output_path.as_deref(),
             req.in_place,
-        );
+            req.dry_run,
+        )?;
 
         if !req.dry_run
             && let Some(ref dest) = dest_path
@@ -538,7 +540,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             inline_content.unwrap_or("").as_bytes().to_vec()
         };
 
-        let library_items = load_all_citable_items(db)?;
+        let library_items = load_citable_items(db)?;
         let options = ScanDocumentOptions {
             style_id: style.clone(),
             locale,
@@ -580,7 +582,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
         .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
 
         let written_path = if let Some(ref dest) = dest_path {
-            atomic_write_bytes(dest, &out_bytes)
+            write_scan_output(dest, &out_bytes, req.in_place)
                 .map_err(|e| CoreError::Io(format!("failed to write {}: {e}", dest.display())))?;
             Some(dest.to_string_lossy().into_owned())
         } else {
@@ -634,7 +636,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
         let runtime = self.runtime.get_or_init(CiteRuntime::new);
         runtime.set_include_paper_urls(prefs.include_paper_urls);
         self.ensure_style(runtime, &style)?;
-        let library_items = load_all_citable_items(db)?;
+        let library_items = load_citable_items(db)?;
         let options = ScanDocumentOptions {
             style_id: style,
             locale,
@@ -865,107 +867,6 @@ fn extract_year_str(item: &Value) -> String {
     String::new()
 }
 
-fn ensure_item_citekey(item: &mut Value) -> String {
-    if let Some(existing) = item
-        .get("citationKey")
-        .or_else(|| item.get("citation_key"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return existing.to_owned();
-    }
-    let generated = generate_bbt_citekey(item, None);
-    if !generated.trim().is_empty()
-        && let Some(obj) = item.as_object_mut()
-    {
-        obj.insert("citationKey".to_owned(), Value::String(generated.clone()));
-    }
-    generated
-}
-
-fn normalize_citekey_lookup(raw: &str) -> String {
-    raw.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-fn load_all_citable_items(db: &dyn SqlBackend) -> CoreResult<Vec<Value>> {
-    let rows = db.query_rows(
-        "SELECT key, data FROM items \
-         WHERE deleted = 0 \
-           AND (parent_key IS NULL OR parent_key = '') \
-           AND item_type NOT IN ('attachment', 'note', 'annotation') \
-         ORDER BY date_added, key",
-        &[],
-    )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let Some(key) = r.get_str("key") else {
-            continue;
-        };
-        let Some(raw) = r.get_str("data") else {
-            continue;
-        };
-        let Ok(mut map) = serde_json::from_str::<Map<String, Value>>(raw) else {
-            continue;
-        };
-        map.insert("key".to_owned(), Value::String(key.to_owned()));
-        let mut val = Value::Object(map);
-        let _ = ensure_item_citekey(&mut val);
-        out.push(val);
-    }
-    Ok(out)
-}
-
-fn resolve_cite_cluster_item(
-    db: &dyn SqlBackend,
-    raw_query: &str,
-    library_cache: &mut Option<Vec<Value>>,
-) -> CoreResult<Option<Value>> {
-    let q = raw_query.trim();
-    if q.is_empty() {
-        return Ok(None);
-    }
-    if let Some(row) = resolve_top_level_row(db, q)? {
-        let mut val = row_to_item(row)?;
-        let _ = ensure_item_citekey(&mut val);
-        return Ok(Some(val));
-    }
-    if library_cache.is_none() {
-        *library_cache = Some(load_all_citable_items(db)?);
-    }
-    let items = library_cache.as_deref().unwrap_or(&[]);
-    let q_lower = q.to_ascii_lowercase();
-    for item in items {
-        for field in ["key", "citationKey", "citation_key", "id"] {
-            if item
-                .get(field)
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&q_lower))
-            {
-                return Ok(Some(item.clone()));
-            }
-        }
-    }
-    let q_norm = normalize_citekey_lookup(&q_lower);
-    if !q_norm.is_empty() {
-        for item in items {
-            for field in ["citationKey", "citation_key", "key"] {
-                if item
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| normalize_citekey_lookup(s) == q_norm)
-                {
-                    return Ok(Some(item.clone()));
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
 fn parse_scan_kind(raw: Option<&str>) -> CoreResult<Option<ScanDocumentKind>> {
     match raw
         .map(str::trim)
@@ -993,22 +894,6 @@ fn scan_kind_name(kind: ScanDocumentKind) -> &'static str {
     }
 }
 
-fn resolve_scan_output_path(
-    input_path: Option<&Path>,
-    explicit_output: Option<&str>,
-    in_place: bool,
-) -> Option<PathBuf> {
-    if let Some(out) = explicit_output.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(out));
-    }
-    let input = input_path?;
-    if in_place {
-        Some(input.to_path_buf())
-    } else {
-        Some(default_live_cited_output_path(input))
-    }
-}
-
 fn format_unmatched_marker(m: UnmatchedMarker) -> String {
     if m.raw_marker.trim().is_empty() {
         m.query
@@ -1027,6 +912,7 @@ mod tests {
     use zn_db::db::items::create_item;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_mcp::mcp::stdio::serve_reader_writer;
+    use zn_services::default_live_cited_output_path;
     use zn_mcp::mcp::tools::{
         CiteClusterItemInput, DocumentCitationItem, DocumentCluster, McpOptions,
     };
@@ -2016,6 +1902,38 @@ mod tests {
             .unwrap();
         assert_eq!(latex.plain, "\\parencite[p. 12]{smith2020}");
         assert_eq!(latex.html, None);
+    }
+
+    #[test]
+    fn cite_cluster_finds_the_suffixed_key_the_app_stores() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let first = seed_item(&db, "Jane", "Smith", "Graft survival", "2020");
+        let second = seed_item(&db, "Jane", "Smith", "Graft survival", "2020");
+        let stored = |key: &str| {
+            zn_services::bbt_service::key_info(&db, key)
+                .unwrap()
+                .unwrap()
+                .key
+        };
+        let (first_key, second_key) = (stored(&first), stored(&second));
+        assert_ne!(first_key, second_key);
+
+        let latex = test_formatter()
+            .cite_cluster(
+                &db,
+                &CiteClusterRequest {
+                    items: vec![CiteClusterItemInput {
+                        key_or_citekey: second_key.clone(),
+                        ..Default::default()
+                    }],
+                    format: "latex".into(),
+                    style: Some("apa".into()),
+                    locale: None,
+                    latex_command: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(latex.plain, format!("\\cite{{{second_key}}}"));
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub fn render_fulltext_view(
     let selected_bg = theme.glass.row_selected;
     let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
     let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
-    let open_pdf_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
+    let open_pdf_fg = theme.open_pill_fg;
     let open_pdf_hover = mix_hsla(theme.orange, 0.18, theme.card);
 
     let mut scroll = div()

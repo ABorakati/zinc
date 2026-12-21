@@ -99,7 +99,7 @@ Zinc ships its own unified, clean-room Manifest V3 browser extension (**Zinc Web
 To register the native-messaging host or load an unpacked copy of the extension, open **Settings > Integrations** and use **Browser connector**:
 
 1. Click **Install browser connector** (one click on Windows, Linux or macOS). This installs `zinc-host` and writes the native-messaging manifests for your browsers.
-2. Load the unpacked `Zinc-Extension-<version>.zip` folder in Chrome/Edge/Brave/Vivaldi (`chrome://extensions` / `edge://extensions` → Developer mode → **Load unpacked**) or Firefox (`about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** → `manifest.json`). See [Install](install.md#browser-extension-recommended-default).
+2. In Chrome/Edge/Brave/Vivaldi, unzip `Zinc-Web-Chrome-<version>.zip` and load the folder (`chrome://extensions` / `edge://extensions` → Developer mode → **Load unpacked**). In Firefox, add `Zinc-Web-Firefox-<version>.xpi`. See [Install](install.md#browser-extension-recommended-default).
 3. **Uninstall** removes the native-messaging host and manifests. Remove the extension in the browser as well.
 
 #### Saving with the popup, Open in Zinc, and Open in Web
@@ -120,15 +120,16 @@ Click the Zinc button in the browser's toolbar. The extension detects bibliograp
 
 Right-click the Zinc button and choose **Open Zinc library**, or click **Open in Web** in the popup. Your library opens in a browser tab running the same pure-Rust GPUI interface compiled to WebAssembly:
 
-- **With Desktop Zinc installed**: the tab reads and writes your Desktop library through Desktop HTTP or `zinc-host`, so it works even with Desktop Zinc closed. Changes made in the Desktop app appear automatically.
-- **Standalone browser-only mode (no Desktop app)**: the extension runs a complete local-first Zinc library inside the browser's IndexedDB with zero local server, including search, collections, tags, notes, PDF reading, annotations, Read Aloud (`speechSynthesis`) and `citeproc-rs` citations.
-- **One library per computer**: if you start in standalone browser mode and install Desktop Zinc later, the library tab offers **Move your browser library into Zinc** to copy items, collections, notes, annotations, tags and files into the Desktop library without duplicates.
+- **The tab is read-only.** It shows a copy of your library, and changes made there could not be saved. Make changes in the desktop app.
+- **With Desktop Zinc installed**: the tab shows your Desktop library, read through Desktop HTTP or `zinc-host`, so it works even with Desktop Zinc closed. Changes made in the Desktop app appear automatically.
+- **Standalone browser-only mode (no Desktop app)**: the tab shows the library kept in the browser, with search, collections, tags, notes, PDF reading, Read Aloud (`speechSynthesis`) and `citeproc-rs` citations. Save new items with the Zinc button.
+- **Moving a browser library into the app**: if you start in the browser and install Desktop Zinc later, install the browser connector (**Settings > Integrations**), then open the extension's settings page and click **Move your browser library into Zinc**. Items, collections, notes, annotations, tags and files are copied into the desktop library; items already there are skipped. The browser copy stays until you click **Delete the browser copy**.
 
 When connected to Desktop Zinc through `zinc-host`, the helper limits what the browser tab can do: it refuses account routes (sync and integrations), routes that act on the computer (reveal a file, launch external programs, Mendeley import), and requests naming raw local paths. Use the Desktop app for those.
 
-The standalone static web bundle (`Zinc-Web-v<version>.zip`) also runs full offline IndexedDB libraries when self-hosted over HTTP/HTTPS (see [Install](install.md#self-hosted-static-web-bundle-zinc-web-vversionzip)).
+You can also host the web app yourself, with a library you can edit (see [Install](install.md#host-the-web-app-yourself)).
 
-**PDFs, EPUBs and snapshots in the browser tab.** Double-click a PDF attachment to read and annotate it (highlights, underlines, notes, ink, zoom, rotate, search, outline, thumbnails, and Read Aloud via browser `speechSynthesis`). Annotations save back to your library and sync like those made on Desktop. EPUBs and saved web snapshots open in Zinc's clean-room reader inside the extension.
+**PDFs, EPUBs and snapshots in the browser tab.** Double-click a PDF attachment to read it (zoom, rotate, search, outline, thumbnails, and Read Aloud via browser `speechSynthesis`). PDFs cannot be annotated in this tab. EPUBs and saved web snapshots open in Zinc's clean-room reader inside the extension.
 
 Desktop-only features not available in the browser tab:
 
@@ -148,7 +149,7 @@ The native host's design, protocol and test setup are described in the repositor
 
 If you installed the Zinc Connector from a browser store (Chrome Web Store, Edge Add-ons), the browser updates it by itself and you see no notice.
 
-If you loaded it unpacked from a folder, the browser cannot update it. The extension checks a signed update feed about once a day and when the browser starts. When a newer version exists, the save popup shows "Zinc <version> is available. Download". The link opens the zip in a new tab. To update, unzip it over your folder, then reload the extension in `chrome://extensions` (or `edge://extensions`). A feed that is unsigned or wrongly signed is ignored, and a failed check shows nothing.
+If you loaded it unpacked from a folder, the browser cannot update it. To update, unzip the new release's zip over your folder, then reload the extension in `chrome://extensions` (or `edge://extensions`).
 
 ## After adding
 

@@ -1364,7 +1364,7 @@ fn the_popup_never_grows_past_the_window_and_scrolls_when_it_must(cx: &mut TestA
             .unwrap()
             .active_items()
             .to_vec();
-        let full = zn_ui_state::full_height(&items);
+        let full = zn_ui_state::full_height(&items, 1.0);
         assert!(full > 400.0, "More is a long menu ({full}px)");
         for window_h in [260.0_f32, 420.0, 600.0, 900.0] {
             for click_y in [0.0, 40.0, window_h / 2.0, window_h - 20.0, window_h + 50.0] {

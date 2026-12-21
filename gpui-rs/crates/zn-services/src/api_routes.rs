@@ -31,7 +31,7 @@ mod files;
 pub(crate) mod integration;
 mod library;
 mod sync;
-mod zotero_local_api;
+pub(crate) mod zotero_local_api;
 #[cfg(test)]
 pub(crate) mod test_support;
 

@@ -690,6 +690,9 @@ impl AppState {
 
     /// Copy tag colours or saved searches from the Zotero library in `zotero_dir` into this library.
     pub fn run_zotero_import(&mut self, job: ZoteroImportJob, zotero_dir: &Path, cx: &mut Context<Self>) {
+        if !self.guard_library_writable(zn_db::db::libraries::USER_LIBRARY, cx) {
+            return;
+        }
         match job {
             ZoteroImportJob::TagColors => {
                 let result = zotero_tag_colors(zotero_dir)

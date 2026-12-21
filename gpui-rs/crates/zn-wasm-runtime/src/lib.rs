@@ -65,8 +65,8 @@ pub use events::{
 };
 pub use host_bridge::{
     dispatch_host_import, is_supported_host_capability, substitute_fluent_vars,
-    validate_external_shell_url, HostCallMeta, PluginHostContext, PluginReaderCommand,
-    PluginReaderSnapshot, EXTENDED_HOST_CAPABILITIES, FORBIDDEN_PLUGIN_PORTS,
+    validate_external_shell_url, HostCallMeta, PluginHostContext, EXTENDED_HOST_CAPABILITIES,
+    FORBIDDEN_PLUGIN_PORTS,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_extend::{ExtendRegistry, SharedExtendRegistry};
@@ -174,9 +174,21 @@ mod tests {
         0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
     ];
 
+    /// The translators in the source tree only: `TranslatorCatalog::discover` reads the user's synced folder first.
+    fn vendored_catalog() -> TranslatorCatalog {
+        let dir = std::env::var_os("ZN_TRANSLATORS_DIR").map_or_else(
+            || {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../core/vendor/zotero/translators")
+            },
+            std::path::PathBuf::from,
+        );
+        TranslatorCatalog::from_dir(dir)
+    }
+
     #[test]
     fn translator_catalog_discovers_real_zotero_translators() {
-        let catalog = TranslatorCatalog::discover();
+        let catalog = vendored_catalog();
         let repo_translators =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../core/vendor/zotero/translators");
         if repo_translators.is_dir() {
@@ -328,7 +340,16 @@ mod tests {
 
     #[test]
     fn plugin_host_runtime_discovers_sample_manifests_via_zn_plugin_sup() {
-        let host = PluginHostRuntime::discover();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let folders = std::env::temp_dir().join(format!("zn-wasm-runtime-discover-{nanos}"));
+        let host = PluginHostRuntime::discover_in(
+            Some(folders.join("plugins")),
+            Some(folders.join("old-plugins")),
+            folders.join("cache"),
+        );
         let samples_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../plugin-api/samples");
         if samples_dir.is_dir() {
             let plugins = host.list_plugins();
@@ -398,6 +419,7 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&isolated_cache);
         }
+        let _ = std::fs::remove_dir_all(&folders);
     }
 
     #[test]
@@ -573,7 +595,7 @@ mod tests {
     }
 
     fn require_catalog() -> Option<TranslatorCatalog> {
-        let catalog = TranslatorCatalog::discover();
+        let catalog = vendored_catalog();
         if catalog.is_empty() {
             if std::env::var_os("CI").is_some() {
                 panic!(

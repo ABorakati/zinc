@@ -1,5 +1,6 @@
-// A ribbon command reaches the sidebar of one Word window only. Real PaneControl objects (never shown, so not loaded and not
-// visible) in the C# harness; no Word is started. Skipped when the harness is not built (pwsh word/build.ps1 -Harness, or ZN_WORD_DIST).
+// A ribbon command reaches the sidebar of one Word window only, and a sidebar acts on its own window's document. Real
+// PaneControl objects (never shown, so not loaded and not visible) and a stand-in Word in the C# harness; no Word is
+// started. Skipped when the harness is not built (pwsh word/build.ps1 -Harness, or ZN_WORD_DIST).
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -45,5 +46,17 @@ d("ribbon command routing without Word", () => {
 	test("a sidebar whose window is not known is included, since it cannot be told from the right one", async () => {
 		const r = await send([0, 2002, 3003], 2002);
 		expect(r.got).toEqual([0, 1]);
+	});
+
+	test("a sidebar acts on the document of its own window, not the one in front", async () => {
+		const windows = [
+			[1001, "A.docx"],
+			[2002, "B.docx"],
+		];
+		const doc = async (window: number) => (await h.call<{ name: string }>("h.paneDoc", { windows, active: 1, window })).name;
+		expect(await doc(1001)).toBe("A.docx");
+		expect(await doc(2002)).toBe("B.docx");
+		expect(await doc(0)).toBe("B.docx"); // a window not known: the active document
+		await expect(doc(3003)).rejects.toThrow(/was closed/);
 	});
 });

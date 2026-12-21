@@ -272,7 +272,7 @@ impl Render for DocumentScannerDialog {
                     .id(("doc-scan-style", idx))
                     .debug_selector(move || format!("doc-scan-style-{idx}"))
                     .flex()
-                    .h(px(25.))
+                    .h(px(crate::grow(theme.scale, 25.)))
                     .items_center()
                     .rounded(px(6.))
                     .border_1()

@@ -3405,7 +3405,7 @@ fn encode_uri_component(s: &str) -> String {
     out
 }
 
-fn effective_attachment_base_dir(db_path: Option<&str>) -> Option<String> {
+pub(crate) fn effective_attachment_base_dir(db_path: Option<&str>) -> Option<String> {
     let f = db_path?;
     let cfg = read_config(Some(f));
     let zb = configured_zotero_data_dir(f, None);

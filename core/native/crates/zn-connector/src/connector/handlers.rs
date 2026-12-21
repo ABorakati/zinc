@@ -15,6 +15,7 @@ use crate::connector::targets::{
     ResolvedTarget,
 };
 use crate::references::ids::item_doi;
+use crate::references::sources::decode_page;
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::http::header;
 use zn_base::traits::{Clock, FsBackend, HttpBackend, HttpRequest, SqlBackend, SqlValue};
@@ -27,6 +28,7 @@ use zn_db::files::storage::{path_dirname, FilesConfig, StorageView};
 use zn_io::bibtex::parse_bibtex_json;
 use zn_io::csljson::parse_csl_json;
 use zn_io::csv::parse_csv_json;
+use zn_io::decode::{decode_text, decode_windows_1252};
 use zn_io::detect::detect_format;
 use zn_io::endnote::parse_endnote_xml_json;
 use zn_io::enw::parse_enw_json;
@@ -187,25 +189,6 @@ fn read_json_map(req: &ApiRequest) -> Result<Map<String, Value>, ApiResponse> {
 }
 
 // ---------------------------------------------------------------- RFC 2047 decoding
-
-fn decode_windows_1252(bytes: &[u8]) -> String {
-    const CP1252_EXTRA: [char; 32] = [
-        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
-        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
-        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
-        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
-        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
-    ];
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        if (0x80..=0x9f).contains(&b) {
-            out.push(CP1252_EXTRA[(b - 0x80) as usize]);
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
-}
 
 fn decode_charset(charset: &str, bytes: &[u8]) -> Option<String> {
     match charset.to_ascii_lowercase().as_str() {
@@ -905,7 +888,12 @@ pub fn save_single_file(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse
             timeout_ms: None,
         }) {
             if (200..300).contains(&resp.status) {
-                html = String::from_utf8_lossy(&resp.body).into_owned();
+                let page = decode_page(&resp);
+                html = page.html;
+                if page.charset != "utf-8" {
+                    // the copy is stored as UTF-8: a byte order mark outranks the page's own claim
+                    html.insert(0, '\u{FEFF}');
+                }
             }
         }
     }
@@ -1322,7 +1310,7 @@ struct ParsedEntry {
 }
 
 pub fn import_handler(ctx: &ConnectorCtx<'_>, req: &ApiRequest) -> ApiResponse {
-    let text = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[])).into_owned();
+    let text = decode_text(req.body.as_deref().unwrap_or_default().to_vec());
     let Some(format) = detect_format(&text) else {
         return reply(400, None, None);
     };

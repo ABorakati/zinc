@@ -1140,6 +1140,40 @@ fn date_compare(c: &mut Ctx<'_>, norm: &str, sym: &str, v: &str) -> String {
     )
 }
 
+/// Dates typed as words ("May 1, 2020") reach [`norm_date`] only as their year. Adds those whose
+/// full form passes `hit` to `own`, so "is" and "is in the last" still find them.
+fn or_written_dates(
+    c: &mut Ctx<'_>,
+    a: &str,
+    spec: &FieldSpec,
+    own: String,
+    hit: impl Fn(&str) -> bool,
+) -> CoreResult<String> {
+    let Some(db) = c.db.filter(|_| spec.year_fallback) else {
+        return Ok(own);
+    };
+    let rows = db.query_rows(
+        &format!(
+            "SELECT DISTINCT d FROM (SELECT {} AS d FROM items) WHERE d <> '' AND d NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]*'",
+            spec.expr("items")
+        ),
+        &[],
+    )?;
+    let hits: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r.get_str("d"))
+        .filter(|raw| parse_date_value(raw).is_ok_and(|date| hit(&date)))
+        .collect();
+    if hits.is_empty() {
+        return Ok(own);
+    }
+    let p = c.push_text(serde_json::to_string(&hits)?);
+    Ok(format!(
+        "({own} OR {} IN (SELECT value FROM json_each({p})))",
+        spec.expr(a)
+    ))
+}
+
 fn date_pred(
     c: &mut Ctx<'_>,
     a: &str,
@@ -1163,14 +1197,27 @@ fn date_pred(
             let p = c.push_text(cutoff);
             return Ok(format!("{a}.{} >= {p}", spec.col));
         }
-        return Ok(date_compare(c, &norm, ">=", &cutoff[..10]));
+        // A date without a month or day counts from its first day, so "2026" is not within
+        // the last week only because this year is.
+        let day = &cutoff[..10];
+        let p = c.push_text(day);
+        let own = format!("substr({norm} || '-01-01', 1, 10) >= {p}");
+        return or_written_dates(c, a, spec, own, |date| {
+            format!("{date}-01-01").get(..10).is_some_and(|d| d >= day)
+        });
     }
-    let sym = match op {
-        Operator::Is => "=",
-        Operator::IsBefore => "<",
-        _ => ">",
-    };
     let parsed = parse_date_value(v)?;
+    if op == Operator::Is {
+        // A stored date less precise than the query is not that date.
+        let len = parsed.len();
+        let p = c.push_text(parsed.as_str());
+        let own = format!("substr({norm}, 1, {len}) = {p}");
+        if len == 4 {
+            return Ok(own);
+        }
+        return or_written_dates(c, a, spec, own, |date| date.starts_with(&parsed));
+    }
+    let sym = if op == Operator::IsBefore { "<" } else { ">" };
     Ok(date_compare(c, &norm, sym, &parsed))
 }
 
@@ -1299,29 +1346,49 @@ fn collection_pred(c: &mut Ctx<'_>, a: &str, v: &str) -> CoreResult<String> {
     ))
 }
 
-fn fts_pred(c: &mut Ctx<'_>, column: &str, v: &str) -> String {
-    let q = sanitize_query(v);
-    if q.is_empty() {
-        return "0".to_owned();
+/// Substring test of one stored note or annotation text.
+fn note_text_contains(c: &mut Ctx<'_>, expr: &str, v: &str) -> CoreResult<String> {
+    if c.has_zn_funcs && v.is_ascii() && !v.contains('\0') {
+        let p = c.push_text(v.to_ascii_lowercase());
+        return Ok(format!("zn_icontains({expr}, {p})"));
     }
-    let p = c.push_text(format!("{{{column}}} : ({q})"));
-    format!("i.rowid IN (SELECT rowid FROM search WHERE search MATCH {p})")
+    text_match(c, expr, Operator::Contains, v)
 }
 
-fn note_pred(c: &mut Ctx<'_>, v: &str) -> String {
-    let fts = if c.opts.top_level_only {
-        String::new()
+/// "Note contains" for the item `a`: its own note text, its child notes, or the text and
+/// comments of its annotations, matched as substrings. Child notes and annotations also match
+/// through the word index, which ignores accents and formatting tags. Standalone notes are not
+/// in that index.
+fn note_pred(c: &mut Ctx<'_>, a: &str, v: &str) -> CoreResult<String> {
+    // Each call binds its value, so these must stay in the order the SQL uses them.
+    let own = note_text_contains(c, &format!("json_extract({a}.data, '$.note')"), v)?;
+    let own = format!("({a}.item_type = 'note' AND {own})");
+    if c.opts.top_level_only {
+        return Ok(own);
+    }
+    let (note_live, file_live) = if c.opts.include_trash {
+        ("", "")
     } else {
-        format!("{} OR ", fts_pred(c, "notes", v))
+        ("AND n.deleted = 0 ", "AND nf.deleted = 0 ")
     };
-    let standalone = if c.has_zn_funcs && v.is_ascii() && !v.contains('\0') {
-        let p = c.push_text(v.to_ascii_lowercase());
-        format!("(i.item_type = 'note' AND zn_icontains(json_extract(i.data, '$.note'), {p}))")
+    let child = note_text_contains(c, "json_extract(n.data, '$.note')", v)?;
+    let text = note_text_contains(c, "json_extract(na.data, '$.text')", v)?;
+    let comment = note_text_contains(c, "json_extract(na.data, '$.comment')", v)?;
+    // The index drops symbols, which would turn "C++" into the word "c": substring only then.
+    let words_only = fold_search_text(v)
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch.is_whitespace() || matches!(ch, '-' | '\''));
+    let indexed = if words_only {
+        fts_pred_for(c, "notes", v, a)
     } else {
-        let p = c.push_text(format!("%{}%", like_esc(v)));
-        format!("(i.item_type = 'note' AND json_extract(i.data, '$.note') LIKE {p} {ESC})")
+        "0".to_owned()
     };
-    format!("({fts}{standalone})")
+    Ok(format!(
+        "({own} \
+         OR {a}.key IN (SELECT n.parent_key FROM items n WHERE n.item_type = 'note' AND n.parent_key IS NOT NULL {note_live}AND {child}) \
+         OR {a}.key IN (SELECT COALESCE(nf.parent_key, nf.key) FROM annotations na JOIN items nf ON nf.key = na.attachment_key WHERE ({text} OR {comment}) {file_live}) \
+         OR {indexed})"
+    ))
 }
 
 fn file_type_test(lower: &str) -> Option<&'static str> {
@@ -1748,7 +1815,7 @@ fn predicate(
                 let mt = text_match(c, "json_extract(an.data, '$.text')", op, v)?;
                 Ok(format!("(COALESCE({mc}, 0) OR COALESCE({mt}, 0))"))
             } else {
-                Ok(note_pred(c, v))
+                note_pred(c, a, v)
             }
         }
         FieldKind::FileType => file_type_pred_for(c, v, a),
@@ -4202,6 +4269,67 @@ mod tests {
         let no_db_sql = compile_any_field_contains("ml", &mut params).unwrap();
         assert!(!no_db_sql.contains("zn_icontains"), "no_db_sql={no_db_sql}");
         assert!(no_db_sql.contains("LIKE"), "no_db_sql={no_db_sql}");
+    }
+
+    #[test]
+    fn note_contains_matches_part_of_a_word_in_child_and_standalone_notes() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, note, parent) in [
+            ("AAAAAAA1", "", None),
+            ("BBBBBBB2", "<p>A neuroscience primer in C++</p>", Some("AAAAAAA1")),
+            ("CCCCCCC3", "<p>neuroimaging</p>", None),
+            ("DDDDDDD4", "<p>about c</p>", None),
+            ("EEEEEEE5", "", None),
+            ("FFFFFFF6", "<p>Un café on <b>deep</b> learning, about c</p>", Some("EEEEEEE5")),
+        ] {
+            let item_type = if note.is_empty() { "book" } else { "note" };
+            insert_item(
+                &db,
+                json!({ "key": key, "itemType": item_type, "note": note, "parentItem": parent }),
+                parent,
+                0,
+            );
+        }
+        rebuild_search_index(&db).unwrap();
+        let run = |op, value| run_eval(&db, vec![cond("note", op, value)], DEFAULT_OPTIONS);
+        for (value, with, without) in [
+            ("neuro", k(&[1, 3]), k(&[4, 5])),
+            ("cafe", k(&[5]), k(&[1, 3, 4])),
+            ("café", k(&[5]), k(&[1, 3, 4])),
+            ("deep learning", k(&[5]), k(&[1, 3, 4])),
+            ("C++", k(&[1]), k(&[3, 4, 5])),
+            ("+++", k(&[]), k(&[1, 3, 4, 5])),
+        ] {
+            assert_eq!(run(Operator::Contains, value), with, "contains {value}");
+            assert_eq!(run(Operator::DoesNotContain, value), without, "does not contain {value}");
+        }
+    }
+
+    #[test]
+    fn a_full_date_does_not_match_a_year_alone() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, date) in [
+            ("AAAAAAA1", "2026"),
+            ("BBBBBBB2", "2026-03-28"),
+            ("CCCCCCC3", "March 29, 2026"),
+            ("DDDDDDD4", "2024"),
+        ] {
+            insert_item(
+                &db,
+                json!({ "key": key, "itemType": "book", "date": date }),
+                None,
+                0,
+            );
+        }
+        let run = |op, value| run_eval(&db, vec![cond("date", op, value)], DEFAULT_OPTIONS);
+        assert_eq!(run(Operator::Is, "2026-03-28"), k(&[2]));
+        assert_eq!(run(Operator::IsNot, "2026-03-28"), k(&[1, 3, 4]));
+        assert_eq!(run(Operator::Is, "2026-03-29"), k(&[3]));
+        assert_eq!(run(Operator::Is, "2026-03"), k(&[2, 3]));
+        assert_eq!(run(Operator::Is, "2026"), k(&[1, 2, 3]));
+        // NOW_MS is 2026-03-31.
+        assert_eq!(run(Operator::IsInTheLast, "7 days"), k(&[2, 3]));
+        assert_eq!(run(Operator::IsInTheLast, "5 years"), k(&[1, 2, 3, 4]));
     }
 
     #[test]

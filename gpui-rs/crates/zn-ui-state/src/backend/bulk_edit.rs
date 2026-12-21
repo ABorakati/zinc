@@ -175,8 +175,7 @@ impl AppState {
         }
         self.reindex_items(keys);
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         self.toast(
             format!("Removed tag \"{tag}\" from {count} item(s)"),
             None,
@@ -231,8 +230,7 @@ impl AppState {
         }
         self.reindex_items(keys);
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         let message = if clearing {
             format!("Cleared \"{label}\" on {count} item(s)")
         } else {
@@ -350,8 +348,7 @@ impl AppState {
             );
             self.reindex_items(&touched_keys);
             self.services.acknowledge_db_self_write();
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
+            self.reload_after_write(cx);
         }
         let message = match mode {
             BulkFieldEditMode::Set => format!("Set \"{label}\" on {count} item(s)"),

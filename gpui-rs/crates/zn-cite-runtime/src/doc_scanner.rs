@@ -317,43 +317,57 @@ impl<'a> LibraryIndex<'a> {
         }
     }
 
-    pub(crate) fn resolve(&self, item: &ScannedCitationItem) -> Option<&IndexedItem<'a>> {
-        if let Some(ref ck) = item.citekey {
+    /// The library item a marker names: by its key when it has one, else by author and year when
+    /// exactly one item matches. The error is what to report for a marker left unformatted.
+    pub(crate) fn resolve(&self, item: &ScannedCitationItem) -> Result<&IndexedItem<'a>, String> {
+        if let Some(ck) = &item.citekey {
+            // An explicit key that is not in the library never falls back to author and year:
+            // that could cite a different work.
             let lower = ck.trim().to_ascii_lowercase();
-            if let Some(&idx) = self.by_exact_key.get(&lower) {
-                return self.items.get(idx);
-            }
-            let norm = normalize_key(&lower);
-            if !norm.is_empty()
-                && let Some(&idx) = self.by_norm_key.get(&norm)
-            {
-                return self.items.get(idx);
-            }
+            let found = self.by_exact_key.get(&lower).or_else(|| {
+                let norm = normalize_key(&lower);
+                self.by_norm_key.get(&norm).filter(|_| !norm.is_empty())
+            });
+            return found
+                .and_then(|&idx| self.items.get(idx))
+                .ok_or_else(|| ck.clone());
         }
 
-        // Fallback: (Author, Year) match when #citekey is omitted or absent.
-        if let (Some(author_hint), Some(year_hint)) =
+        let (Some(author_hint), Some(year_hint)) =
             (item.author_hint.as_deref(), item.year_hint.as_deref())
-        {
-            let target_year = year_hint.trim();
-            let target_surname = first_surname_token_lower(author_hint);
-            if !target_surname.is_empty() && !target_year.is_empty() {
-                // First prefer exact first-author surname + year.
-                if let Some(found) = self.items.iter().find(|it| {
-                    it.year == target_year && it.first_surname_lower == target_surname
-                }) {
-                    return Some(found);
-                }
-                // Next allow any author surname + year.
-                if let Some(found) = self.items.iter().find(|it| {
+        else {
+            return Err(item.raw_segment.clone());
+        };
+        let target_year = year_hint.trim();
+        let target_surname = first_surname_token_lower(author_hint);
+        if target_surname.is_empty() || target_year.is_empty() {
+            return Err(item.raw_segment.clone());
+        }
+        // First-author matches win over matches on any author.
+        let mut matches: Vec<&IndexedItem<'a>> = self
+            .items
+            .iter()
+            .filter(|it| it.year == target_year && it.first_surname_lower == target_surname)
+            .collect();
+        if matches.is_empty() {
+            matches = self
+                .items
+                .iter()
+                .filter(|it| {
                     it.year == target_year
                         && it.all_surnames_lower.iter().any(|s| s == &target_surname)
-                }) {
-                    return Some(found);
-                }
-            }
+                })
+                .collect();
         }
-        None
+        match matches.as_slice() {
+            [only] => Ok(*only),
+            [] => Err(item.raw_segment.clone()),
+            several => Err(format!(
+                "{} (ambiguous: {} library items match; add #citekey)",
+                item.raw_segment,
+                several.len()
+            )),
+        }
     }
 }
 
@@ -1544,24 +1558,23 @@ fn preview_text_document(
         let mut unmatched_queries = Vec::new();
 
         for item in &cluster.items {
-            if let Some(found) = index.resolve(item) {
-                matched_keys.push(found.item_key.clone());
-                matched_titles.push(if found.title.is_empty() {
-                    found.item_key.clone()
-                } else {
-                    found.title.clone()
-                });
-            } else {
-                let query = item
-                    .citekey
-                    .clone()
-                    .unwrap_or_else(|| item.raw_segment.clone());
-                unmatched_queries.push(query.clone());
-                unmatched_markers.push(UnmatchedMarker {
-                    line: cluster.line,
-                    raw_marker: cluster.raw_marker.clone(),
-                    query,
-                });
+            match index.resolve(item) {
+                Ok(found) => {
+                    matched_keys.push(found.item_key.clone());
+                    matched_titles.push(if found.title.is_empty() {
+                        found.item_key.clone()
+                    } else {
+                        found.title.clone()
+                    });
+                }
+                Err(query) => {
+                    unmatched_queries.push(query.clone());
+                    unmatched_markers.push(UnmatchedMarker {
+                        line: cluster.line,
+                        raw_marker: cluster.raw_marker.clone(),
+                        query,
+                    });
+                }
             }
         }
 
@@ -1726,36 +1739,35 @@ impl CiteRuntime {
             let mut resolved_values: HashMap<String, Value> = HashMap::new();
 
             for item in &cluster.items {
-                if let Some(found) = index.resolve(item) {
-                    matched_keys.push(found.item_key.clone());
-                    matched_titles.push(if found.title.is_empty() {
-                        found.item_key.clone()
-                    } else {
-                        found.title.clone()
-                    });
-                    resolved_values
-                        .entry(found.item_key.clone())
-                        .or_insert_with(|| found.value.clone());
-                    csl_items.push(CiteClusterItem {
-                        id: found.item_key.clone(),
-                        locator: item.locator.clone(),
-                        label: item.label.clone(),
-                        prefix: item.prefix.clone(),
-                        suffix: item.suffix.clone(),
-                        suppress_author: item.suppress_author,
-                        author_only: false,
-                    });
-                } else {
-                    let query = item
-                        .citekey
-                        .clone()
-                        .unwrap_or_else(|| item.raw_segment.clone());
-                    unmatched_queries.push(query.clone());
-                    unmatched_markers.push(UnmatchedMarker {
-                        line: cluster.line,
-                        raw_marker: cluster.raw_marker.clone(),
-                        query,
-                    });
+                match index.resolve(item) {
+                    Ok(found) => {
+                        matched_keys.push(found.item_key.clone());
+                        matched_titles.push(if found.title.is_empty() {
+                            found.item_key.clone()
+                        } else {
+                            found.title.clone()
+                        });
+                        resolved_values
+                            .entry(found.item_key.clone())
+                            .or_insert_with(|| found.value.clone());
+                        csl_items.push(CiteClusterItem {
+                            id: found.item_key.clone(),
+                            locator: item.locator.clone(),
+                            label: item.label.clone(),
+                            prefix: item.prefix.clone(),
+                            suffix: item.suffix.clone(),
+                            suppress_author: item.suppress_author,
+                            author_only: false,
+                        });
+                    }
+                    Err(query) => {
+                        unmatched_queries.push(query.clone());
+                        unmatched_markers.push(UnmatchedMarker {
+                            line: cluster.line,
+                            raw_marker: cluster.raw_marker.clone(),
+                            query,
+                        });
+                    }
                 }
             }
 
@@ -2342,6 +2354,22 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         assert_eq!(res.matched_clusters, 0);
         assert_eq!(res.partial_clusters, 1);
         assert_eq!(res.output, rtf);
+    }
+
+    #[test]
+    fn markers_that_do_not_name_exactly_one_item_are_left_untouched() {
+        let rt = CiteRuntime::new();
+        // Two "Smith 2020" items, and a key the library does not have.
+        for marker in ["{Smith, 2020}", "{Jones, 2021 #gone}"] {
+            let doc = format!("Claim {marker}.\n");
+            let res = scan_apa(&rt, &doc, "ambiguous.md");
+            assert_eq!(res.matched_clusters, 0, "{marker}");
+            assert_eq!(res.unmatched_markers.len(), 1, "{marker}");
+            assert_eq!(res.output, doc, "{marker}");
+        }
+        let res = scan_apa(&rt, "Claim {Smith, 2020}.\n", "ambiguous.md");
+        let query = &res.unmatched_markers[0].query;
+        assert!(query.contains("2 library items"), "{query}");
     }
 
     #[test]

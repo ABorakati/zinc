@@ -25,6 +25,8 @@ use zn_ui_theme::{
     icon, parse_hex_color, sidebar_glow_layer, with_alpha,
 };
 
+use crate::top_bar::topbar_tooltip;
+
 const TAG_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,9 +183,22 @@ impl SidebarView {
                 &st.collection_styles,
                 &st.expanded_collections,
             );
-            for row in rows {
-                if let CollectionListRow::Item(item) = row {
-                    targets.push(SidebarNavTarget::Collection(item.col.key));
+            // A pinned collection has a second row at the top. Only one of the two may be a
+            // step, or Down from the row above the tree one jumps back up and never passes it.
+            let in_tree: HashSet<&str> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    CollectionListRow::Item(item) if !item.pinned_copy => {
+                        Some(item.col.key.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for row in &rows {
+                if let CollectionListRow::Item(item) = row
+                    && !(item.pinned_copy && in_tree.contains(item.col.key.as_str()))
+                {
+                    targets.push(SidebarNavTarget::Collection(item.col.key.clone()));
                 }
             }
         }
@@ -246,63 +261,170 @@ impl SidebarView {
             return;
         }
 
-        match ev.keystroke.key.as_str() {
-            "up" | "down" => {
-                let delta: isize = if ev.keystroke.key == "up" { -1 } else { 1 };
-                let next_target = {
+        if self.handle_tree_key(ev.keystroke.key.as_str(), mods.shift, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The keys of the library and collection tree, as `docs/user-guide/library.md` lists them.
+    /// Returns `true` when the sidebar took the key.
+    fn handle_tree_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
+        match key {
+            "up" | "down" | "home" | "end" => {
+                let target = {
                     let st = self.state.read(cx);
                     let targets = self.build_nav_targets(st);
-                    let cur = Self::current_nav_target(st);
-                    step_nav_target(&targets, &cur, delta)
+                    match key {
+                        "home" => targets.first().cloned(),
+                        "end" => targets.last().cloned(),
+                        _ => step_nav_target(
+                            &targets,
+                            &Self::current_nav_target(st),
+                            if key == "up" { -1 } else { 1 },
+                        ),
+                    }
                 };
-                if let Some(target) = next_target {
-                    cx.stop_propagation();
-                    self.state.update(cx, |st, cx| match target {
-                        SidebarNavTarget::Special(view) => {
-                            if st.library_id != 1 {
-                                st.switch_library(1, view, cx);
-                            } else {
-                                st.set_view(view, cx);
-                            }
-                        }
-                        SidebarNavTarget::SavedSearch(key) => {
-                            st.set_view(LibraryView::SavedSearch(key), cx);
-                        }
-                        SidebarNavTarget::Collection(key) => {
-                            st.set_view(LibraryView::Collection(key), cx);
-                        }
-                        SidebarNavTarget::GroupLibrary(lib_id) => {
-                            st.switch_library(lib_id, LibraryView::MyLibrary, cx);
-                        }
-                    });
-                }
-            }
-            "right" | "left" => {
-                let expand = ev.keystroke.key == "right";
-                let active_col = match &self.state.read(cx).view {
-                    LibraryView::Collection(k) => Some(k.clone()),
-                    _ => None,
+                let Some(target) = target else {
+                    return false;
                 };
-                if let Some(col_key) = active_col {
-                    cx.stop_propagation();
-                    self.state.update(cx, |st, cx| {
-                        let has_children = st
-                            .collections
-                            .iter()
-                            .any(|c| c.parent_key.as_deref() == Some(col_key.as_str()));
-                        if has_children {
-                            if expand {
-                                st.expanded_collections.insert(col_key);
-                            } else {
-                                st.expanded_collections.remove(&col_key);
-                            }
-                            cx.notify();
-                        }
-                    });
-                }
+                self.show_nav_target(target, cx);
+                true
             }
-            _ => {}
+            "left" | "right" => self.step_tree(key == "right", cx),
+            // `=` is the same key as `+` without Shift.
+            "+" | "=" => {
+                self.state.update(cx, |st, cx| {
+                    st.expanded_collections
+                        .extend(st.collections.iter().filter_map(|c| c.parent_key.clone()));
+                    cx.notify();
+                });
+                true
+            }
+            "-" => {
+                self.state.update(cx, |st, cx| {
+                    st.expanded_collections.clear();
+                    cx.notify();
+                });
+                true
+            }
+            "f2" if !shift => self.act_on_selected_row(false, cx),
+            // Mac keyboards send "backspace" for their Delete key.
+            "delete" | "backspace" if !shift => self.act_on_selected_row(true, cx),
+            _ => false,
         }
+    }
+
+    fn show_nav_target(&mut self, target: SidebarNavTarget, cx: &mut Context<Self>) {
+        self.state.update(cx, |st, cx| match target {
+            SidebarNavTarget::Special(view) => {
+                if st.library_id != 1 {
+                    st.switch_library(1, view, cx);
+                } else {
+                    st.set_view(view, cx);
+                }
+            }
+            SidebarNavTarget::SavedSearch(key) => {
+                st.set_view(LibraryView::SavedSearch(key), cx);
+            }
+            SidebarNavTarget::Collection(key) => {
+                st.set_view(LibraryView::Collection(key), cx);
+            }
+            SidebarNavTarget::GroupLibrary(lib_id) => {
+                st.switch_library(lib_id, LibraryView::MyLibrary, cx);
+            }
+        });
+    }
+
+    /// Right opens a closed collection, then moves to its first subcollection. Left closes an
+    /// open one, otherwise moves to the parent.
+    fn step_tree(&mut self, right: bool, cx: &mut Context<Self>) -> bool {
+        let st = self.state.read(cx);
+        let LibraryView::Collection(key) = &st.view else {
+            return false;
+        };
+        let has_children = st
+            .collections
+            .iter()
+            .any(|c| c.parent_key.as_deref() == Some(key.as_str()));
+        let open = has_children && st.expanded_collections.contains(key);
+        if has_children && right != open {
+            let key = key.clone();
+            self.state.update(cx, |st, cx| {
+                if right {
+                    st.expanded_collections.insert(key);
+                } else {
+                    st.expanded_collections.remove(&key);
+                }
+                cx.notify();
+            });
+            return true;
+        }
+        let target = if !right {
+            st.collections
+                .iter()
+                .find(|c| c.key == *key)
+                .and_then(|c| c.parent_key.clone())
+        } else if open {
+            build_collection_rows(
+                &st.collections,
+                &st.collection_styles,
+                &st.expanded_collections,
+            )
+            .into_iter()
+            .find_map(|row| match row {
+                CollectionListRow::Item(item)
+                    if !item.pinned_copy && item.col.parent_key.as_ref() == Some(key) =>
+                {
+                    Some(item.col.key)
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            self.show_nav_target(SidebarNavTarget::Collection(target), cx);
+        }
+        true
+    }
+
+    /// F2 (rename) and Delete on the selected collection or saved search. Both send the action
+    /// of the row's context menu, so the keyboard asks the same questions as the mouse.
+    fn act_on_selected_row(&mut self, delete: bool, cx: &mut Context<Self>) -> bool {
+        let st = self.state.read(cx);
+        if st.selected_views.len() >= 2 {
+            return false;
+        }
+        let action = match &st.view {
+            LibraryView::Collection(key) => {
+                let Some(col) = st.collections.iter().find(|c| c.key == *key) else {
+                    return false;
+                };
+                let (key, name) = (col.key.clone(), col.name.clone());
+                if delete {
+                    MenuAction::ConfirmDeleteCollection { key, name }
+                } else {
+                    MenuAction::OpenRenameCollectionDialog { key, current: name }
+                }
+            }
+            LibraryView::SavedSearch(key) => {
+                let Some(search) = st.saved_searches.iter().find(|s| s.key == *key) else {
+                    return false;
+                };
+                if delete {
+                    MenuAction::DeleteSavedSearch(search.key.clone())
+                } else {
+                    MenuAction::OpenRenameSavedSearchDialog {
+                        key: search.key.clone(),
+                        current: search.name.clone(),
+                    }
+                }
+            }
+            _ => return false,
+        };
+        self.state
+            .update(cx, |st, cx| st.run_menu_action(action, cx));
+        true
     }
 
     fn on_split_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -823,13 +945,14 @@ impl SidebarView {
         let add_search_btn = div()
             .id("sidebar-new-saved-search-btn")
             .flex()
-            .size(px(20.))
+            .size(px(24.))
             .flex_none()
             .items_center()
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
+            .tooltip(topbar_tooltip("New saved search"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.run_menu_action(MenuAction::OpenSavedSearchBuilderForSave, cx);
@@ -1033,13 +1156,14 @@ impl SidebarView {
         let sort_btn = div()
             .id("sidebar-col-sort-btn")
             .flex()
-            .size(px(20.))
+            .size(px(24.))
             .flex_none()
             .items_center()
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
+            .tooltip(topbar_tooltip("Sort collections"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
@@ -1074,13 +1198,14 @@ impl SidebarView {
         let group_btn = div()
             .id("sidebar-col-group-btn")
             .flex()
-            .size(px(20.))
+            .size(px(24.))
             .flex_none()
             .items_center()
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
+            .tooltip(topbar_tooltip("Group collections"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
@@ -1125,13 +1250,14 @@ impl SidebarView {
         let add_btn = div()
             .id("sidebar-new-collection-btn")
             .flex()
-            .size(px(20.))
+            .size(px(24.))
             .flex_none()
             .items_center()
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
+            .tooltip(topbar_tooltip("New collection"))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.state.update(cx, |st, cx| {
                     st.open_dialog = Some(ActiveDialog::NewCollection {
@@ -1731,6 +1857,11 @@ impl SidebarView {
                             disabled: false,
                             action: MenuAction::ConfirmDeleteCollectionAndItems { key: k, name: n },
                         });
+                        #[cfg(not(target_arch = "wasm32"))]
+                        menu.extend(st.plugin_collection_menu_items(
+                            library_id,
+                            &LibraryView::Collection(key_for_menu.clone()),
+                        ));
 
                         st.open_popup_menu(pos, 225., menu, cx);
                     });
@@ -1913,13 +2044,14 @@ impl SidebarView {
         let menu_btn = div()
             .id("sidebar-tags-menu-btn")
             .flex()
-            .size(px(20.))
+            .size(px(24.))
             .flex_none()
             .items_center()
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
             .hover(move |s| s.bg(accent))
+            .tooltip(topbar_tooltip("Tag options"))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
@@ -1995,7 +2127,7 @@ impl SidebarView {
         let mut search_bar = div()
             .mb(px(6.))
             .flex()
-            .h(px(26.))
+            .h(px(crate::grow(theme.scale, 26.)))
             .flex_none()
             .w_full()
             .items_center()
@@ -2099,7 +2231,7 @@ impl SidebarView {
                     .debug_selector(move || format!("sidebar-tag-pill-{idx}"))
                     .flex()
                     .flex_none()
-                    .h(px(24.))
+                    .h(px(crate::grow(theme.scale, 24.)))
                     .max_w_full()
                     .items_center()
                     .gap(px(5.))
@@ -2204,7 +2336,7 @@ impl SidebarView {
 
                 pill = pill.child(
                     div()
-                        .max_w(px(200.))
+                        .max_w(px(crate::grow(theme.scale, 200.)))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -2245,7 +2377,7 @@ impl SidebarView {
                 wrap = wrap.child(
                     div()
                         .flex()
-                        .h(px(24.))
+                        .h(px(crate::grow(theme.scale, 24.)))
                         .items_center()
                         .px(px(6.))
                         .text_size(px(12. * theme.scale))
@@ -2753,6 +2885,73 @@ fn step_nav_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn tree_keys_move_open_rename_and_delete_as_the_guide_says(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.new(|_| AppState::open(None, true).expect("demo library"));
+        state.update(cx, |st, cx| {
+            st.library_section_open = true;
+            st.collections_section_open = true;
+            st.expanded_collections.clear();
+            st.set_view(LibraryView::Collection("COL00001".into()), cx);
+        });
+        let sidebar = cx.new(|cx| SidebarView::new(state.clone(), cx));
+        let press = |cx: &mut TestAppContext, key: &str| {
+            sidebar.update(cx, |view, cx| view.handle_tree_key(key, false, cx));
+            state.read_with(cx, |st, _| st.view.clone())
+        };
+        let col = |key: &str| LibraryView::Collection(key.to_owned());
+        let expanded =
+            |cx: &mut TestAppContext| state.read_with(cx, |st, _| st.expanded_collections.len());
+
+        assert_eq!(press(cx, "right"), col("COL00001"), "first Right only opens");
+        assert_eq!(expanded(cx), 1);
+        assert_eq!(press(cx, "right"), col("COL00002"), "then moves to the child");
+        assert_eq!(press(cx, "left"), col("COL00001"), "Left on a leaf goes up");
+        assert_eq!(press(cx, "left"), col("COL00001"), "Left on an open one closes");
+        assert_eq!(expanded(cx), 0);
+        press(cx, "+");
+        assert_eq!(expanded(cx), 1);
+        press(cx, "-");
+        assert_eq!(expanded(cx), 0);
+        assert_eq!(press(cx, "home"), LibraryView::MyLibrary);
+        assert_eq!(press(cx, "end"), col("COL00004"));
+
+        press(cx, "f2");
+        assert!(state.read_with(cx, |st, _| matches!(
+            &st.open_dialog,
+            Some(ActiveDialog::RenameCollection { key, .. }) if key == "COL00004"
+        )));
+        state.update(cx, |st, _| st.open_dialog = None);
+        press(cx, "delete");
+        assert!(state.read_with(cx, |st, _| matches!(
+            &st.open_dialog,
+            Some(ActiveDialog::ConfirmDeleteCollection { key, .. }) if key == "COL00004"
+        )));
+
+        state.update(cx, |st, _| st.open_dialog = None);
+        press(cx, "home");
+        press(cx, "delete");
+        assert!(state.read_with(cx, |st, _| st.open_dialog.is_none()));
+
+        state.update(cx, |st, cx| {
+            st.saved_searches.push(SavedSearchInfo {
+                key: "SEARCH01".into(),
+                name: "Recent".into(),
+            });
+            st.set_view(LibraryView::SavedSearch("SEARCH01".into()), cx);
+        });
+        press(cx, "delete");
+        assert!(
+            state.read_with(cx, |st, _| matches!(
+                &st.open_dialog,
+                Some(ActiveDialog::ConfirmDeleteSavedSearch { key, .. }) if key == "SEARCH01"
+            )),
+            "deleting a saved search asks first"
+        );
+    }
 
     #[test]
     fn sidebar_arrow_navigation_steps_across_views_and_collections() {

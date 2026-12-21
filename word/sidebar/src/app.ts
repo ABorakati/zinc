@@ -83,11 +83,20 @@ export interface FieldInfo {
 	/** The field code holds tracked changes of its own (an earlier rewrite made with Track Changes on): `code` is how it
 	 * reads with them accepted, and the next refresh rewrites it untracked so the old JSON leaves the document. */
 	tracked?: boolean;
+	/** Which text the field sits in (body, a table cell, a frame, one note), from a host whose story positions do not tell
+	 * them apart (LibreOffice): fields of different containers never touch. Hosts that send none compare as equal. */
+	container?: string;
 }
 export interface DocField extends FieldInfo {
 	parsed: ParsedField;
 }
 type ItemField = DocField & { parsed: { kind: "item"; data: CitationData } };
+/** Citations that touch each other: what Refresh folds into `first`, and what `first` then holds. */
+interface MergeRun {
+	first: ItemField;
+	rest: ItemField[];
+	data: CitationData;
+}
 
 /** One item in the "Add citation" tray. */
 export interface Pick {
@@ -140,8 +149,25 @@ export interface RefreshReport {
 	merged?: number;
 	/** hand-edited citations left alone (their text is not rewritten) */
 	kept?: number;
+	/** citations a style or note-type change left in their footnote or endnote, because the note has other text */
+	stayedInNotes?: number;
+	/** Zotero fields whose code cannot be read: they take no part in numbering or the bibliography */
+	unreadable?: UnreadableField[];
 	/** true when a slow automatic update (>15 s) suggests offering to turn off automatic updates for this document */
 	suggestDelayUpdates?: boolean;
+}
+
+/** A damaged field, as doc.select takes it. */
+export interface UnreadableField {
+	story: FieldInfo["story"];
+	idx: number;
+	kind: FieldInfo["kind"];
+}
+
+/** What formatting the planned document before an edit reported; the refresh inside the edit must still write it. */
+interface Ahead {
+	changedIds: Set<string> | null;
+	bibChanged?: boolean;
 }
 
 /** A citation whose text in the document differs from what was last written there (the user typed into it). */
@@ -158,8 +184,9 @@ export type ModifiedChoice = "keep" | "overwrite";
 
 /** Where and how insertCitation puts a new citation. */
 export interface InsertOptions {
-	/** document position (from the host's doc.locate) to insert at instead of the cursor */
-	at?: number;
+	/** where to insert instead of at the cursor (a position from the host's doc.locate; undefined: the cursor), asked when
+	 * the field is about to be written: formatting comes first, and a position taken before it could be stale by then */
+	at?: () => Promise<number | undefined>;
 	/** the new field's citationID (default: a fresh one), so the caller can find the field again */
 	citationID?: string;
 }
@@ -314,6 +341,10 @@ export class App {
 	delayPromptTimeoutMs: number = DELAY_PROMPT_TIMEOUT_MS;
 	/** Optional UI callback fired when a slow automatic update suggests turning off automatic updates. */
 	onSuggestDelayUpdates?: (docName: string) => void;
+	/** Optional UI callback fired by every full format of the document with its damaged fields (none: an empty list). */
+	onUnreadable?: (fields: UnreadableField[]) => void;
+	/** Names the undo records of the edits, for a caller that names them itself (the agent tools: "Zinc: <tool>"). */
+	undoName: string | undefined;
 
 	constructor(readonly host: Host) {
 		this.cite = (action, body) => host.call("cite.document", { action, body });
@@ -321,6 +352,11 @@ export class App {
 
 	private docKey(st: DocState): string {
 		return st.fullName ?? st.name ?? "document";
+	}
+
+	/** The name of a document's session in the app. */
+	private sessionId(st: DocState): string {
+		return `${this.instance}:${this.docKey(st)}`;
 	}
 
 	/** `light`: skip the probe of a running zotero-next app (the agent API never needs it). */
@@ -771,13 +807,13 @@ export class App {
 		const placement = note ? (prefs.noteType === 2 ? "endnote" : "footnote") : "inline";
 		const citationID = opts.citationID ?? newCitationID();
 		const data = this.citationDataFromPicks(picks, citationID);
-		const where = opts.at === undefined ? {} : { at: { pos: opts.at } };
-		await this.beginEdit({ name: "Insert citation" });
-		try {
-			if (prefs.delayCitationUpdates) {
-				const p = await this.previewCitation(data, f);
-				data.properties = { ...data.properties, formattedCitation: wrapDelayedRtf(p.rtf), plainCitation: p.plain, noteIndex: p.noteIndex };
+		if (prefs.delayCitationUpdates) {
+			// formatted before the edit, so Word keeps painting while Zinc works
+			const p = await this.previewCitation(data, f);
+			data.properties = { ...data.properties, formattedCitation: wrapDelayedRtf(p.rtf), plainCitation: p.plain, noteIndex: p.noteIndex };
+			return this.edit("Insert citation", async () => {
 				await this.checkDelayedDirtyBeforeEdit(st);
+				const where = await atPosition(opts.at);
 				await this.host.call("doc.insert", { kind: "item", code: buildItemCode(data), runs: markRunsDelayed(p.runs), placement, ...where });
 				if (prefsDirty) await this.writePrefs(prefs, st.prefsXml);
 				const bibNotice = await this.markDelayedEdit(st, prefs, { fieldsChanged: true });
@@ -789,20 +825,26 @@ export class App {
 					style: styleUrlToId(prefs.styleId),
 					changed: ["item#new:preview", ...(bibNotice ? ["bibl:notice"] : [])],
 				};
-			}
-			const startedAt = this.now();
+			});
+		}
+		const startedAt = this.now();
+		const fields = await this.readFields({ checkTracked: true });
+		// the app may have been closed or restarted since it last saw this document: found out now, not inside the edit
+		await f.ensureSession(this.sessionId(st));
+		// where the new citation comes among the others is known only once Word has it, so it is not in the plan
+		return this.editAfterFormatting("Insert citation", { fields, state: st, prefs }, async (ahead) => {
+			const where = await atPosition(opts.at);
 			await this.host.call("doc.insert", { kind: "item", code: buildItemCode(data), text: "…", placement, ...where });
-			return await this.refreshAllInternal({
+			return this.refreshAllInternal({
 				mode: "edit",
+				ahead,
 				state: st,
 				prefs,
 				prefsDirty,
 				touchedIds: new Set([citationID]),
 				startedAt,
 			});
-		} finally {
-			await this.host.call("doc.end");
-		}
+		});
 	}
 
 	/**
@@ -824,12 +866,11 @@ export class App {
 			const { data: origData, fields: fallbackFields } = await this.readSingleCitation(ref, citationID, { code: opts.code });
 			const old = origData.properties;
 			const data = this.citationDataFromPicks(picks, citationID, old.noteIndex ?? 0, prepareForEditing(old));
-			await this.beginEdit({ name: "Edit citation" });
-			try {
+			const f = await this.formatter(styleUrlToId(prefs.styleId), prefs.locale);
+			const p = await this.previewCitation(data, f);
+			data.properties = { ...data.properties, formattedCitation: wrapDelayedRtf(p.rtf), plainCitation: p.plain };
+			return this.edit("Edit citation", async () => {
 				if (prefsDirty) await this.writePrefs(prefs, st.prefsXml);
-				const f = await this.formatter(styleUrlToId(prefs.styleId), prefs.locale);
-				const p = await this.previewCitation(data, f);
-				data.properties = { ...data.properties, formattedCitation: wrapDelayedRtf(p.rtf), plainCitation: p.plain };
 				await this.checkDelayedDirtyBeforeEdit(st);
 				await this.host.call("doc.set", {
 					ref: { ...ref, kind: "item", cid: citationID },
@@ -845,9 +886,7 @@ export class App {
 					style: styleUrlToId(prefs.styleId),
 					changed: ["item#" + ref.idx + ":preview", ...(bibNotice ? ["bibl:notice"] : [])],
 				};
-			} finally {
-				await this.host.call("doc.end");
-			}
+			});
 		}
 		const startedAt = this.now();
 		const fields = await this.readFields({ checkTracked: true });
@@ -858,24 +897,22 @@ export class App {
 		const origData = cur.parsed.data;
 		const old = origData.properties;
 		const data = this.citationDataFromPicks(picks, citationID, old.noteIndex ?? 0, prepareForEditing(old));
-		await this.beginEdit({ name: "Edit citation" });
-		try {
-			// patch the edited citation in memory so refreshAllInternal formats and writes it in one doc.setMany without a second scan or double write
-			const patched: DocField = { ...cur, parsed: { kind: "item", data } };
-			const nextFields = fields.slice();
-			nextFields[curIdx] = patched;
-			return await this.refreshAllInternal({
+		// patch the edited citation in memory so refreshAllInternal formats and writes it in one doc.setMany without a second scan or double write
+		const patched: DocField = { ...cur, parsed: { kind: "item", data } };
+		const nextFields = fields.slice();
+		nextFields[curIdx] = patched;
+		return this.editAfterFormatting("Edit citation", { fields: nextFields, state: st, prefs }, (ahead) =>
+			this.refreshAllInternal({
 				mode: "edit",
+				ahead,
 				fields: nextFields,
 				state: st,
 				prefs,
 				prefsDirty,
 				origItemData: new Map([[patched, origData]]),
 				startedAt,
-			});
-		} finally {
-			await this.host.call("doc.end");
-		}
+			}),
+		);
 	}
 
 	/** A multi-item citation becomes one citation per item, one after another (locator, prefix and suffix stay with their item). */
@@ -890,15 +927,19 @@ export class App {
 		let curData: CitationData;
 		let visibleText: string;
 		let startedAt: number | undefined;
+		let scan: { fields: DocField[]; at: number } | undefined;
 		if (prefs.delayCitationUpdates) {
 			const hit = await this.readSingleCitation(ref, citationID, { code: opts.code, text: opts.text, needText: !opts.allowProtected });
 			curData = hit.data;
 			visibleText = hit.text;
 		} else {
 			startedAt = this.now();
-			const cur = (await this.readFields({ checkTracked: true })).find((f) => f.story === ref.story && f.idx === ref.idx);
+			const fields = await this.readFields({ checkTracked: true });
+			const at = fields.findIndex((f) => f.story === ref.story && f.idx === ref.idx);
+			const cur = fields[at];
 			if (!cur || cur.parsed?.kind !== "item" || cur.parsed.data.citationID !== citationID)
 				throw new Error("The document changed under the sidebar. Refresh and try again.");
+			scan = { fields, at };
 			curData = cur.parsed.data;
 			visibleText = cur.text;
 		}
@@ -923,8 +964,7 @@ export class App {
 				delayedRuns.push(markRunsDelayed(p.runs));
 			}
 		}
-		await this.beginEdit({ name: "Split citation" });
-		try {
+		const write = async (ahead?: Ahead): Promise<RefreshReport> => {
 			// the new fields are inserted first and the original is rewritten last, so until the very end the original is intact
 			let inserted = 0;
 			try {
@@ -967,17 +1007,21 @@ export class App {
 					changed: [...parts.map((_, i) => `item#split${i}:preview`), ...(bibNotice ? ["bibl:notice"] : [])],
 				};
 			}
-			return await this.refreshAllInternal({
+			return this.refreshAllInternal({
 				mode: "edit",
+				ahead,
 				state: st,
 				prefs,
 				prefsDirty,
 				touchedIds: new Set(parts.map((p) => p.citationID)),
 				startedAt,
 			});
-		} finally {
-			await this.host.call("doc.end");
-		}
+		};
+		if (!scan) return this.edit("Split citation", write);
+		const { fields, at } = scan;
+		const split = parts.map((data): DocField => ({ ...fields[at]!, parsed: { kind: "item", data } }));
+		const planned = [...fields.slice(0, at), ...split, ...fields.slice(at + 1)];
+		return this.editAfterFormatting("Split citation", { fields: planned, state: st, prefs }, write);
 	}
 
 	/** Rollback of a failed split: delete the fields just inserted after `ref` (matched by their citation IDs, highest index first). */
@@ -994,70 +1038,37 @@ export class App {
 			});
 	}
 
-	/**
-	 * Fold citations that touch each other into the first of them (Zotero's merge on Refresh). Returns how many fields were
-	 * removed. fields: the document's fields as just read (the refresh reuses that read when nothing was merged).
-	 */
-	private async mergeAdjacent(fields: DocField[]): Promise<number> {
-		const mergeable = (f: DocField): f is ItemField =>
-			f.parsed?.kind === "item" &&
-			!f.parsed.data.properties.dontUpdate &&
-			!f.parsed.data.properties.custom &&
-			!isHandEdited(f.parsed.data.properties, f.text);
-		const groups: ItemField[][] = [];
-		let cur: ItemField[] = [];
-		for (const f of fields) {
-			const last = cur[cur.length - 1];
-			if (mergeable(f) && last && f.story === last.story && (f.note ?? 0) === (last.note ?? 0) && f.start <= last.end) cur.push(f);
-			else {
-				if (cur.length > 1) groups.push(cur);
-				cur = mergeable(f) ? [f] : [];
-			}
-		}
-		if (cur.length > 1) groups.push(cur);
-		if (!groups.length) return 0;
-		await this.beginEdit({ name: "Merge citations" });
+	/** Write the merges, inside an edit. Returns how many fields were removed. */
+	private async writeMerges(runs: MergeRun[]): Promise<number> {
+		const doomed: ItemField[] = [];
+		const rewritten: ItemField[] = [];
 		try {
-			const doomed: ItemField[] = [];
-			const rewritten: ItemField[] = [];
-			try {
-				for (const g of groups) {
-					const [first, ...rest] = g as [ItemField, ...ItemField[]];
-					const merged = mergeCitationData(
-						first.parsed.data,
-						rest.map((r) => r.parsed.data),
-					);
-					merged.properties = prepareForEditing(merged.properties);
-					await this.host.call("doc.set", {
-						ref: { story: first.story, idx: first.idx, kind: "item", cid: first.parsed.data.citationID },
-						code: buildItemCode(merged),
-					});
-					rewritten.push(first);
-					doomed.push(...rest);
-				}
-				// deletions last, highest index first, so no pending index moves
-				doomed.sort((a, b) => b.idx - a.idx);
-				for (const f of doomed)
-					await this.host.call("doc.delete", {
-						ref: { story: f.story, idx: f.idx, kind: "item", cid: f.parsed.data.citationID },
-					});
-			} catch (e) {
-				// put the first citation of each group back as it was: nothing is lost, the touching citations simply stay separate
-				for (const first of rewritten)
-					await this.host
-						.call("doc.set", {
-							ref: { story: first.story, idx: first.idx, kind: "item", cid: first.parsed.data.citationID },
-							code: first.code,
-						})
-						.catch(() => { });
-				throw new Error(
-					`Merging adjacent citations failed (${e instanceof Error ? e.message : String(e)}); the citations were left as they were. Ctrl+Z in Word undoes anything partial.`,
-				);
+			for (const { first, rest, data } of runs) {
+				await this.host.call("doc.set", {
+					ref: { story: first.story, idx: first.idx, kind: "item", cid: first.parsed.data.citationID },
+					code: buildItemCode(data),
+				});
+				rewritten.push(first);
+				doomed.push(...rest);
 			}
-			return doomed.length;
-		} finally {
-			await this.host.call("doc.end");
+			// deletions last, highest index first, so no pending index moves
+			doomed.sort((a, b) => b.idx - a.idx);
+			for (const f of doomed)
+				await this.host.call("doc.delete", { ref: { story: f.story, idx: f.idx, kind: "item", cid: f.parsed.data.citationID } });
+		} catch (e) {
+			// put the first citation of each run back as it was: nothing is lost, the touching citations simply stay separate
+			for (const first of rewritten)
+				await this.host
+					.call("doc.set", {
+						ref: { story: first.story, idx: first.idx, kind: "item", cid: first.parsed.data.citationID },
+						code: first.code,
+					})
+					.catch(() => { });
+			throw new Error(
+				`Merging adjacent citations failed (${e instanceof Error ? e.message : String(e)}); the citations were left as they were. Ctrl+Z in Word undoes anything partial.`,
+			);
 		}
+		return doomed.length;
 	}
 
 	/** Unlink every Zotero field (citations and bibliographies): the visible text stays, the codes go. Preferences are kept. */
@@ -1079,31 +1090,33 @@ export class App {
 	}
 
 	/**
-	 * Move every citation to where the document's note setting wants it (inline, footnote or endnote). Citations marked
-	 * dontUpdate and bibliographies are left alone. The caller refreshes afterwards. Returns how many were moved.
+	 * Move every citation of `fields` to where the document's note setting wants it (inline, footnote or endnote). Citations
+	 * marked dontUpdate and bibliographies are left alone, and so is a citation in a note that has other text: it is part of
+	 * what the user wrote there (the add-in answers `kept`). The caller refreshes afterwards.
 	 */
-	async convertCitations(target: "inline" | "footnote" | "endnote"): Promise<number> {
-		return (await this.convertCitationsInternal(target)).converted;
-	}
-
-	private async convertCitationsInternal(
+	private async convertCitations(
 		target: "inline" | "footnote" | "endnote",
-	): Promise<{ converted: number; fields: DocField[] }> {
+		fields: DocField[],
+	): Promise<{ converted: number; kept: number }> {
 		const want = target === "inline" ? "main" : target === "footnote" ? "fn" : "en";
-		const fields = await this.readFields({ checkTracked: true });
 		const todo = fields.filter(
 			(f) => f.parsed?.kind === "item" && f.story !== want && !f.parsed.data.properties.dontUpdate,
 		);
-		if (!todo.length) return { converted: 0, fields };
-		await this.beginEdit({ name: "Convert citations" });
-		try {
+		if (!todo.length) return { converted: 0, kept: 0 };
+		let kept = 0;
+		await this.edit("Convert citations", async () => {
 			// last first: converting a citation only renumbers fields after it, never the ones still waiting
 			let done = 0;
 			for (const f of [...todo].reverse()) {
 				const cid = f.parsed?.kind === "item" ? f.parsed.data.citationID : undefined;
 				try {
 					// the add-in creates the replacement first and removes the original only then, so a failure leaves this citation as it was
-					await this.host.call("doc.convert", { ref: { story: f.story, idx: f.idx, kind: "item", cid }, target, code: f.code });
+					const r = await this.host.call<{ kept?: boolean }>("doc.convert", {
+						ref: { story: f.story, idx: f.idx, kind: "item", cid },
+						target,
+						code: f.code,
+					});
+					if (r?.kept) kept++;
 				} catch (e) {
 					throw new Error(
 						`Moving citations failed after ${done} of ${todo.length} (${e instanceof Error ? e.message : String(e)}). The failing citation was not changed; Ctrl+Z in Word undoes the ones already moved.`,
@@ -1111,18 +1124,15 @@ export class App {
 				}
 				done++;
 			}
-		} finally {
-			await this.host.call("doc.end");
-		}
-		return { converted: todo.length, fields };
+		});
+		return { converted: todo.length - kept, kept };
 	}
 
 	async deleteCitation(ref: { story: string; idx: number }, citationID: string): Promise<RefreshReport> {
 		const st = await this.docState();
 		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
-		await this.beginEdit({ name: "Delete citation" });
-		try {
-			if (prefs.delayCitationUpdates) {
+		if (prefs.delayCitationUpdates) {
+			return this.edit("Delete citation", async () => {
 				await this.checkDelayedDirtyBeforeEdit(st);
 				await this.host.call("doc.delete", { ref: { ...ref, kind: "item", cid: citationID } });
 				const bibNotice = await this.markDelayedEdit(st, prefs, { fieldsChanged: true });
@@ -1134,17 +1144,18 @@ export class App {
 					style: styleUrlToId(prefs.styleId),
 					changed: ["item#" + ref.idx + ":delete", ...(bibNotice ? ["bibl:notice"] : [])],
 				};
-			}
-			const startedAt = this.now();
-			await this.host.call("doc.delete", { ref: { ...ref, kind: "item", cid: citationID } });
-			return await this.refreshAllInternal({ mode: "edit", state: st, prefs, startedAt });
-		} finally {
-			await this.host.call("doc.end");
+			});
 		}
+		const startedAt = this.now();
+		const planned = (await this.readFields({ checkTracked: true })).filter((f) => f.story !== ref.story || f.idx !== ref.idx);
+		return this.editAfterFormatting("Delete citation", { fields: planned, state: st, prefs }, async (ahead) => {
+			await this.host.call("doc.delete", { ref: { ...ref, kind: "item", cid: citationID } });
+			return this.refreshAllInternal({ mode: "edit", ahead, state: st, prefs, startedAt });
+		});
 	}
 
 	/** Insert the bibliography at the cursor (or refresh it when the document already has one). */
-	async insertBibliography(opts: { at?: number } = {}): Promise<RefreshReport> {
+	async insertBibliography(opts: { at?: InsertOptions["at"] } = {}): Promise<RefreshReport> {
 		const startedAt = this.now();
 		const fields = await this.readFields({ checkTracked: true });
 		const st = await this.docState();
@@ -1152,26 +1163,23 @@ export class App {
 		const prefsDirty = !st.prefs;
 		const mode = prefs.delayCitationUpdates ? "refresh" : "edit";
 		if (!fields.some((f) => f.kind === "bibl")) {
-			await this.beginEdit({ name: "Insert bibliography" });
-			try {
-				await this.host.call("doc.insert", {
-					kind: "bibl",
-					code: buildBiblCode(),
-					text: "…",
-					...(opts.at === undefined ? {} : { at: { pos: opts.at } }),
-				});
+			const code = buildBiblCode();
+			// where the bibliography goes changes nothing about how the document is formatted, so this plan is exact
+			const bibl: DocField = { story: "main", idx: 0, kind: "bibl", code, text: "", start: 0, end: 0, parsed: parseFieldCode(code) };
+			return this.editAfterFormatting("Insert bibliography", { fields: [...fields, bibl], state: st, prefs }, async (ahead) => {
+				const where = await atPosition(opts.at);
+				await this.host.call("doc.insert", { kind: "bibl", code, text: "…", ...where });
 				prefs.hasBibliography = true;
-				return await this.refreshAllInternal({
+				return this.refreshAllInternal({
 					mode,
+					ahead,
 					state: st,
 					prefs,
 					prefsDirty: true,
 					forceBib: true,
 					startedAt,
 				});
-			} finally {
-				await this.host.call("doc.end");
-			}
+			});
 		}
 		return this.refreshAllInternal({ mode, fields, state: st, prefs, prefsDirty, startedAt });
 	}
@@ -1189,29 +1197,29 @@ export class App {
 		const isNote = f.style.xclass === "note";
 		prefs.noteType = isNote ? prefs.noteType || 1 : 0;
 		const startedAt = this.now();
-		await this.beginEdit({ name: "Change citation style" });
-		try {
+		const fields = await this.readFields({ checkTracked: true });
+		return this.editAfterFormatting("Change citation style", { fields, state: st, prefs }, async (ahead) => {
 			// switching between an in-text and a note style moves the existing citations into / out of the notes. Only then: within
 			// a class a citation stays where the user put it (an in-text citation inside their own footnote). The preferences are
 			// written after the move, in the same edit: a move that fails leaves the old class in the document, so asking again
 			// sees the change of class again and moves what is left.
-			let fields: DocField[] | undefined;
-			if (wasNote !== isNote) {
-				const conv = await this.convertCitationsInternal(!isNote ? "inline" : prefs.noteType === 2 ? "endnote" : "footnote");
-				if (conv.converted === 0) fields = conv.fields;
-			}
-			return await this.refreshAllInternal({
+			const conv =
+				wasNote !== isNote
+					? await this.convertCitations(!isNote ? "inline" : prefs.noteType === 2 ? "endnote" : "footnote", fields)
+					: { converted: 0, kept: 0 };
+			const report = await this.refreshAllInternal({
 				mode: "style",
-				fields,
+				ahead,
+				fields: conv.converted ? undefined : fields,
 				state: st,
 				prefs,
 				prefsDirty: true,
 				forceBib: true,
 				startedAt,
 			});
-		} finally {
-			await this.host.call("doc.end");
-		}
+			if (conv.kept) report.stayedInNotes = conv.kept;
+			return report;
+		});
 	}
 
 	/** Footnotes or endnotes for a note style: existing citations are converted, then everything is reformatted. In-text styles ignore it. */
@@ -1222,20 +1230,21 @@ export class App {
 		if (f.style.xclass !== "note") return null;
 		prefs.noteType = noteType;
 		const startedAt = this.now();
-		await this.beginEdit({ name: "Change note type" });
-		try {
-			const conv = await this.convertCitationsInternal(noteType === 2 ? "endnote" : "footnote");
-			return await this.refreshAllInternal({
+		const fields = await this.readFields({ checkTracked: true });
+		return this.editAfterFormatting("Change note type", { fields, state: st, prefs }, async (ahead) => {
+			const conv = await this.convertCitations(noteType === 2 ? "endnote" : "footnote", fields);
+			const report = await this.refreshAllInternal({
 				mode: "style",
-				fields: conv.converted === 0 ? conv.fields : undefined,
+				ahead,
+				fields: conv.converted ? undefined : fields,
 				state: st,
 				prefs,
 				prefsDirty: true,
 				startedAt,
 			});
-		} finally {
-			await this.host.call("doc.end");
-		}
+			if (conv.kept) report.stayedInNotes = conv.kept;
+			return report;
+		});
 	}
 
 	/** "Automatically update citations": off means a new or edited citation is formatted on its own and only Refresh updates the rest. */
@@ -1390,7 +1399,7 @@ export class App {
 		// the app keeps the document's engine between refreshes, so the next one sends only what changed. Read-only passes
 		// (popup labels, bibliography editor) use a suffix of their own so they do not advance the live document's session.
 		const suffix = opts.sessionSuffix ?? (opts.probes ? "#labels" : "");
-		const docId = `${this.instance}:${st.fullName ?? st.name ?? "document"}${suffix}`;
+		const docId = this.sessionId(st) + suffix;
 		const out = await fmt.formatDocument(docId, docCitations, cslById, uncitedIds, opts.wantBib ?? bibls.length > 0, {
 			omitted,
 			custom,
@@ -1401,7 +1410,40 @@ export class App {
 	/** Start one undoable edit of the document (doc.begin); the cached popup labels no longer hold once it changes. */
 	private async beginEdit(p: { name: string }): Promise<void> {
 		this.labelCache = null;
-		await this.host.call("doc.begin", p);
+		await this.host.call("doc.begin", { name: this.undoName ?? p.name });
+	}
+
+	/** `write` as one undoable edit of the document. */
+	private async edit<T>(name: string, write: () => Promise<T>): Promise<T> {
+		await this.beginEdit({ name });
+		try {
+			return await write();
+		} finally {
+			await this.host.call("doc.end");
+		}
+	}
+
+	/**
+	 * One undoable edit that ends in a reformat. The app formats the document as the edit will leave it (`plan`: the fields
+	 * as read, changed in memory) before doc.begin, so Word keeps painting while the app starts or works through a long
+	 * document; inside the edit, the refresh then asks it only for what the plan could not know. `write` gets what that
+	 * first pass reported and hands it to the refresh (`ahead`), which would otherwise miss those changes.
+	 */
+	private async editAfterFormatting<T>(
+		name: string,
+		plan: { fields: DocField[]; state: DocState; prefs: DocPrefs },
+		write: (ahead: Ahead | undefined) => Promise<T>,
+	): Promise<T> {
+		const d = await this.formatDocument(plan);
+		try {
+			return await this.edit(name, () =>
+				write(d.out ? { changedIds: d.out.changedIds ?? null, bibChanged: d.out.bibChanged } : undefined),
+			);
+		} catch (e) {
+			// the app's session is ahead of the document: the next format starts from the whole of it
+			if (d.fmt && d.docId) await d.fmt.close(d.docId).catch(() => { });
+			throw e;
+		}
 	}
 
 	private labelCache: {
@@ -1459,21 +1501,54 @@ export class App {
 
 	/** Re-read every Zotero field, re-resolve the items from the library, reformat the whole document and rewrite what changed. */
 	async refreshAll(opts: RefreshOptions = {}): Promise<RefreshReport> {
-		return this.refreshAllInternal(opts);
+		return opts.merge ? this.refreshMerging(opts) : this.refreshAllInternal(opts);
+	}
+
+	/**
+	 * A Refresh that also folds touching citations into the first of them (Zotero's merge): one undoable edit, with the
+	 * document as it will read after the merge formatted before it opens. Hand-edited citations are asked about first, so
+	 * no question waits while the edit is open.
+	 */
+	private async refreshMerging(opts: RefreshOptions): Promise<RefreshReport> {
+		const fields = await this.readFields({ checkTracked: true });
+		const runs = mergeRuns(fields);
+		if (!runs.length) return this.refreshAllInternal({ ...opts, fields });
+		// a merge never takes a hand-edited citation, so the answer still holds for the merged document
+		const edited = fields.filter(
+			(f): f is ItemField =>
+				f.parsed?.kind === "item" && !f.parsed.data.properties.dontUpdate && isHandEdited(f.parsed.data.properties, f.text),
+		);
+		const onModified = edited.length ? await askModified(edited, opts.onModified) : "keep";
+		const startedAt = this.now();
+		const st = await this.docState();
+		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
+		const prefsDirty = !st.prefs;
+		const gone = new Set<DocField>(runs.flatMap((r) => r.rest));
+		const merged = new Map<DocField, CitationData>(runs.map((r) => [r.first, r.data]));
+		const planned = fields.flatMap((f): DocField[] => {
+			if (gone.has(f)) return [];
+			const data = merged.get(f);
+			return [data ? { ...f, parsed: { kind: "item", data } } : f];
+		});
+		return this.editAfterFormatting("Refresh citations", { fields: planned, state: st, prefs }, async (ahead) => {
+			const removed = await this.writeMerges(runs);
+			const report = await this.refreshAllInternal({ ahead, state: st, prefs, prefsDirty, onModified, startedAt });
+			report.merged = removed;
+			return report;
+		});
 	}
 
 	private async refreshAllInternal(opts: InternalRefreshOptions = {}): Promise<RefreshReport> {
 		const startedAt = opts.startedAt ?? this.now();
 		let pausedMs = 0;
 		const mode = opts.mode ?? "refresh";
-		// one field read for the whole refresh (each costs Word a few calls per field), unless a merge changed the fields.
+		// one field read for the whole refresh (each costs Word a few calls per field).
 		// Always check tracked changes so fields deleted under Track Changes are excluded (Word skips lookups when a story has no revisions).
-		let fields = opts.fields ?? (await this.readFields({ checkTracked: true }));
-		const merged = opts.merge ? await this.mergeAdjacent(fields) : 0;
-		if (merged) fields = await this.readFields({ checkTracked: true });
+		const fields = opts.fields ?? (await this.readFields({ checkTracked: true }));
 		const d = await this.formatDocument({ fields, state: opts.state, prefs: opts.prefs });
 		const { items, bibls, st, prefs, resolved, docCitations, engineIds, out } = d;
 		const docKey = this.docKey(st);
+		const unreadable = fields.filter((f) => !f.parsed).map((f) => ({ story: f.story, idx: f.idx, kind: f.kind }));
 		const report: RefreshReport = {
 			citations: items.length,
 			updated: 0,
@@ -1481,9 +1556,11 @@ export class App {
 			missing: d.missing,
 			style: d.styleId,
 			changed: [],
-			merged,
+			merged: 0,
 			kept: 0,
+			...(unreadable.length ? { unreadable } : {}),
 		};
+		this.onUnreadable?.(unreadable);
 		if (!out) {
 			// e.g. setStyle on an empty document: still persist the updated preferences once
 			if (opts.prefsDirty) await this.writePrefs(prefs, st.prefsXml);
@@ -1495,7 +1572,14 @@ export class App {
 		try {
 			// citations whose text the user typed into: never overwritten silently.
 			// In "edit" mode (Zotero's FORCE_CITATIONS_FALSE), untouched citations are not rewritten so they are not flagged either.
-			const changedIds = out.changedIds ?? null;
+			// what formatting the planned document already reported still has to be written (see editAfterFormatting)
+			const ahead = opts.ahead;
+			let changedIds = out.changedIds ?? null;
+			let bibChanged = out.bibChanged;
+			if (ahead) {
+				changedIds = changedIds && ahead.changedIds ? new Set([...ahead.changedIds, ...changedIds]) : null;
+				bibChanged = ahead.bibChanged || bibChanged ? true : ahead.bibChanged;
+			}
 			const origItemData = opts.origItemData;
 			const touchedIds = opts.touchedIds;
 			const edited = items.filter((f, idx) => {
@@ -1516,24 +1600,9 @@ export class App {
 			});
 			let choice: ModifiedChoice = "keep";
 			if (edited.length) {
-				const on = opts.onModified ?? "keep";
-				if (typeof on === "function") {
-					const p0 = this.now();
-					try {
-						choice = await on(
-							edited.map((f) => ({
-								ref: { story: f.story, idx: f.idx },
-								citationID: f.parsed.data.citationID,
-								was: f.parsed.data.properties.plainCitation ?? "",
-								now: f.text,
-							})),
-						);
-					} finally {
-						pausedMs += this.now() - p0;
-					}
-				} else {
-					choice = on;
-				}
+				const p0 = this.now();
+				choice = await askModified(edited, opts.onModified);
+				pausedMs += this.now() - p0;
 			}
 			const editedSet = new Set(edited);
 
@@ -1640,8 +1709,8 @@ export class App {
 						!!b.tracked ||
 						withStyle ||
 						!!opts.forceBib ||
-						out.bibChanged === true ||
-						(newCode !== undefined && out.bibChanged === undefined);
+						bibChanged === true ||
+						(newCode !== undefined && bibChanged === undefined);
 					if (!writeCode && !writeRuns) continue;
 					const item: Record<string, unknown> = {
 						ref: { story: b.story, idx: b.idx, kind: "bibl" },
@@ -1750,19 +1819,17 @@ export class App {
 			if (!jsonEqual(orig, data)) bibCodes.set(updated, buildBiblCode(data));
 			return updated;
 		});
-		await this.beginEdit({ name: "Edit bibliography" });
-		try {
-			return await this.refreshAllInternal({
+		return this.editAfterFormatting("Edit bibliography", { fields: patchedFields, state: st, prefs }, (ahead) =>
+			this.refreshAllInternal({
 				mode: prefs.delayCitationUpdates ? "refresh" : "edit",
+				ahead,
 				fields: patchedFields,
 				state: st,
 				prefs,
 				bibCodes,
 				startedAt,
-			});
-		} finally {
-			await this.host.call("doc.end");
-		}
+			}),
+		);
 	}
 
 	// ---- opening in zotero-next ------------------------------------------------------------------------------
@@ -1781,6 +1848,58 @@ export class App {
 			return "";
 		}
 	}
+}
+
+/** The doc.insert parameters of an insert somewhere else than at the cursor. */
+async function atPosition(at: InsertOptions["at"]): Promise<{ at?: { pos: number } }> {
+	const pos = await at?.();
+	return pos === undefined ? {} : { at: { pos } };
+}
+
+/** What to do with citations the user typed into. Default: keep them. */
+async function askModified(edited: ItemField[], on: RefreshOptions["onModified"] = "keep"): Promise<ModifiedChoice> {
+	if (typeof on !== "function") return on;
+	return on(
+		edited.map((f) => ({
+			ref: { story: f.story, idx: f.idx },
+			citationID: f.parsed.data.citationID,
+			was: f.parsed.data.properties.plainCitation ?? "",
+			now: f.text,
+		})),
+	);
+}
+
+/** The runs of touching citations in `fields`. Custom, frozen and hand-edited text never merges. */
+function mergeRuns(fields: DocField[]): MergeRun[] {
+	const mergeable = (f: DocField): f is ItemField =>
+		f.parsed?.kind === "item" &&
+		!f.parsed.data.properties.dontUpdate &&
+		!f.parsed.data.properties.custom &&
+		!isHandEdited(f.parsed.data.properties, f.text);
+	const runs: MergeRun[] = [];
+	let cur: ItemField[] = [];
+	const close = () => {
+		const [first, ...rest] = cur;
+		if (!first || !rest.length) return;
+		const data = mergeCitationData(
+			first.parsed.data,
+			rest.map((r) => r.parsed.data),
+		);
+		data.properties = prepareForEditing(data.properties);
+		runs.push({ first, rest, data });
+	};
+	for (const f of fields) {
+		const last = cur[cur.length - 1];
+		const touches =
+			!!last && f.story === last.story && f.container === last.container && (f.note ?? 0) === (last.note ?? 0) && f.start <= last.end;
+		if (mergeable(f) && touches) cur.push(f);
+		else {
+			close();
+			cur = mergeable(f) ? [f] : [];
+		}
+	}
+	close();
+	return runs;
 }
 
 /** The citation-engine form of a cited item (the CSL id plus what the cluster says about it). */
@@ -1818,6 +1937,8 @@ interface InternalRefreshOptions extends RefreshOptions {
 	mode?: "refresh" | "style" | "edit";
 	/** Already-read document fields to reuse instead of scanning Word again. */
 	fields?: DocField[];
+	/** What the format of the planned document reported before the edit (see editAfterFormatting). */
+	ahead?: Ahead;
 	/** Already-read document state to reuse instead of calling doc.state again. */
 	state?: DocState;
 	/** Updated preferences to format with and write once at the end of the refresh. */

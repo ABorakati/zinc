@@ -1,14 +1,14 @@
 //! ZotMoov-style filename/subfolder pattern engine and organize commands
 //! (`core/src/files/{pattern,organize}.ts` and `baseNameFor` from `maintenance/rename-files.ts`).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::files::storage::{
-    FilesConfig, MoveItem, MovePlan, MoveSample, MoveSkip, MoveTarget, RelocateOptions,
+    FileUses, FilesConfig, MoveItem, MovePlan, MoveSample, MoveSkip, MoveTarget, RelocateOptions,
     StorageView, ext_allowed, is_inside, now_iso_utc, plan_relocate, resolve_stored_path,
     safe_filename, stored_form_for_new_link,
 };
@@ -1116,6 +1116,7 @@ pub fn run_organize(
 pub fn plan_rename_with(
     db: &dyn SqlBackend,
     cfg: &FilesConfig,
+    own_dir: Option<&str>,
     zotero_base: Option<&str>,
     keys: &[String],
     new_name: Option<&str>,
@@ -1142,12 +1143,10 @@ pub fn plan_rename_with(
         &[],
     )?;
 
-    let mut uses: HashMap<String, usize> = HashMap::new();
+    let mut uses = FileUses::default();
     for r in &rows {
         if let Some(path) = resolve_stored_path(cfg, zotero_base, r.get_str("path")) {
-            *uses
-                .entry(crate::files::storage::path_cmp_key(&path))
-                .or_insert(0) += 1;
+            uses.add(&path);
         }
     }
 
@@ -1206,12 +1205,15 @@ pub fn plan_rename_with(
             );
             continue;
         }
-        if uses
-            .get(&crate::files::storage::path_cmp_key(&from))
-            .copied()
-            .unwrap_or(0)
-            > 1
-        {
+        // A stored file outside Zinc's own storage is Zotero's, which would lose track of it.
+        if link_mode != "linked_file" && !own_dir.is_some_and(|o| is_inside(&from, o)) {
+            push_skip(
+                "stored in Zotero's own folder; Zinc leaves it where Zotero keeps it",
+                &from,
+            );
+            continue;
+        }
+        if uses.is_shared(&from) {
             push_skip("the same file is used by another attachment", &from);
             continue;
         }
@@ -1340,10 +1342,12 @@ pub fn plan_rename(
     new_name: Option<&str>,
 ) -> CoreResult<MovePlan> {
     let cfg = crate::files::storage::read_config(db_file);
+    let own = own_storage_dir(db_file);
     let z_base = crate::files::storage::zotero_base_pref(profiles_dir);
     plan_rename_with(
         db,
         &cfg,
+        own.as_deref(),
         z_base.as_deref(),
         keys,
         new_name,
@@ -2372,6 +2376,48 @@ mod tests {
     }
 
     #[test]
+    fn rename_leaves_stored_files_in_zoteros_folder_alone() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, path) in [
+            ("ATTZOT01", "/data/zotero/storage/ATTZOT01/paper.pdf"),
+            ("ATTOWN01", "/data/zinc/storage/ATTOWN01/paper.pdf"),
+        ] {
+            db.execute(
+                "INSERT INTO items(key, item_type, title, data, date_added, date_modified)
+                 VALUES(?, 'attachment', 'Paper', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                &[
+                    SqlValue::Text(key.to_owned()),
+                    SqlValue::Text(format!(r#"{{"key":"{key}","itemType":"attachment"}}"#)),
+                ],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'imported_file', 'application/pdf', ?)",
+                &[SqlValue::Text(key.to_owned()), SqlValue::Text(path.to_owned())],
+            )
+            .unwrap();
+        }
+
+        let plan = plan_rename_with(
+            &db,
+            &FilesConfig::default(),
+            Some("/data/zinc/storage"),
+            None,
+            &["ATTZOT01".to_owned(), "ATTOWN01".to_owned()],
+            Some("Renamed"),
+            &|p| p.ends_with("paper.pdf"),
+            &|_| 128,
+        )
+        .unwrap();
+
+        let planned: Vec<&str> = plan.items.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(planned, ["ATTOWN01"]);
+        assert_eq!(plan.skipped.len(), 1);
+        assert_eq!(plan.skipped[0].key, "ATTZOT01");
+        assert!(plan.skipped[0].reason.contains("Zotero's own folder"));
+    }
+
+    #[test]
     fn rename_plan_respects_case_sensitive_paths_on_linux_and_insensitive_on_windows() {
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         let upper = "/tmp/zn-case-test/Paper.pdf";
@@ -2398,6 +2444,7 @@ mod tests {
         let plan = plan_rename_with(
             &db,
             &cfg,
+            None,
             None,
             &["ATTUP001".to_owned()],
             Some("Renamed.pdf"),

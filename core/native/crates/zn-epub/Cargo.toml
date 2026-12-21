@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 flate2.workspace = true
 crc32fast.workspace = true
+encoding_rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

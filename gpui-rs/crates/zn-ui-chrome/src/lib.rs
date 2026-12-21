@@ -19,7 +19,13 @@ pub use overlays::integration_dialog::{
 };
 pub use overlays::OverlayHostView;
 pub use sidebar::SidebarView;
-pub use top_bar::{DragTabGhost, DragTabPayload, TopBarView};
+pub use top_bar::{DragTabGhost, DragTabPayload, TopBarView, top_bar_height};
+
+/// A size in pixels for a box that holds text: unchanged up to a `theme.scale` of 1.2 (a text
+/// size of about 16), then growing with the text, as the item table's rows do.
+pub(crate) fn grow(scale: f32, size: f32) -> f32 {
+    size * (scale / 1.2).max(1.0)
+}
 
 /// Internal bridge allowing a tag context menu's "Remove colour" action to target
 /// the right-clicked tag without modifying `zn-ui-state`'s `MenuAction` enum.

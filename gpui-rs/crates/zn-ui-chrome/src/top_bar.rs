@@ -6,7 +6,7 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use zn_ui_state::{
-    ActiveTab, AppState, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
+    ActiveDialog, ActiveTab, AppState, LibraryTabInfo, MenuAction, NoteTabInfo, PopupMenuItem, ReaderTabInfo,
     SplitTabOrientation, TabSplitState, ViewMode,
 };
 use zn_ui_theme::{
@@ -45,7 +45,7 @@ impl Render for DragTabGhost {
             .child(icon(self.icon, 14., theme.primary))
             .child(
                 div()
-                    .max_w(px(200.))
+                    .max_w(px(crate::grow(theme.scale, 200.)))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
@@ -55,6 +55,16 @@ impl Render for DragTabGhost {
                     .child(self.title.clone()),
             )
     }
+}
+
+/// Height of the menu bar row and of the row with the tabs, before [`crate::grow`].
+const MENU_BAR_H: f32 = 28.0;
+const MAIN_ROW_H: f32 = 40.0;
+
+/// How tall the top bar is at this `theme.scale`, for layout that must leave room for it.
+pub fn top_bar_height(scale: f32, show_menubar: bool) -> f32 {
+    let menu_bar = if show_menubar { MENU_BAR_H } else { 0.0 };
+    crate::grow(scale, menu_bar + MAIN_ROW_H)
 }
 
 pub struct TopBarView {
@@ -102,6 +112,7 @@ impl TopBarView {
             right_open,
             active_custom_titlebar,
             top_chrome_override,
+            read_only_notice,
         ) = {
             let st = self.state.read(cx);
             (
@@ -119,6 +130,14 @@ impl TopBarView {
                 st.right_open,
                 st.active_custom_titlebar,
                 st.top_chrome_override,
+                // The first-run page explains the state itself.
+                (st.library_read_only
+                    && !matches!(st.open_dialog, Some(ActiveDialog::FirstRun)))
+                .then(|| {
+                    st.library_read_only_reason
+                        .clone()
+                        .unwrap_or_else(|| "This library is read-only.".to_owned())
+                }),
             )
         };
 
@@ -158,12 +177,12 @@ impl TopBarView {
             ));
         }
 
-        root.child(
+        let root = root.child(
             div()
                 .id("topbar-main-row")
                 .debug_selector(|| "topbar-main-row".into())
                 .flex()
-                .h(px(40.))
+                .h(px(crate::grow(theme.scale, MAIN_ROW_H)))
                 .flex_none()
                 .w_full()
                 .min_w_0()
@@ -242,12 +261,15 @@ impl TopBarView {
                     cx,
                 ))
                 .when(main_win_buttons, |row| {
-                    row.child(windows_caption_buttons(window, 40.0, is_narrow, &theme))
+                    let height = crate::grow(theme.scale, MAIN_ROW_H);
+                    row.child(windows_caption_buttons(window, height, is_narrow, &theme))
                 })
                 .when(main_linux_buttons, |row| {
                     row.child(window_control_buttons(window, &theme))
                 }),
-        )
+        );
+
+        root.children(read_only_notice.map(|text| read_only_banner(text, &theme)))
     }
 
     fn render_menubar(
@@ -272,12 +294,14 @@ impl TopBarView {
         let is_win = matches!(chrome, TopChromePlatform::Windows);
         let is_linux_csd = matches!(chrome, TopChromePlatform::LinuxClient);
         let hover_bg = with_alpha(theme.foreground, 0.05);
+        let bar_h = crate::grow(theme.scale, MENU_BAR_H);
+        let item_h = crate::grow(theme.scale, 24.0);
         let mut row = div()
             .id("topbar-menubar")
             .debug_selector(|| "topbar-menubar".into())
             .flex()
-            .when(is_win, |d| d.h(px(28.)).overflow_hidden())
-            .when(!is_win, |d| d.flex_wrap().min_h(px(28.)))
+            .when(is_win, |d| d.h(px(bar_h)).overflow_hidden())
+            .when(!is_win, |d| d.flex_wrap().min_h(px(bar_h)))
             .flex_none()
             .w_full()
             .min_w_0()
@@ -296,7 +320,7 @@ impl TopBarView {
                     .debug_selector(|| "topbar-macos-traffic-spacer".into())
                     .flex_none()
                     .w(px(MACOS_TRAFFIC_LIGHTS_INSET_PX))
-                    .h(px(28.)),
+                    .h(px(bar_h)),
             );
         }
 
@@ -305,7 +329,7 @@ impl TopBarView {
                 div()
                     .id(SharedString::from(format!("menubar-{menu_id}")))
                     .flex()
-                    .h(px(24.))
+                    .h(px(item_h))
                     .flex_none()
                     .items_center()
                     .rounded(px(4.))
@@ -316,7 +340,7 @@ impl TopBarView {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                             let items = this.build_menubar_items(menu_id, cx);
-                            let pos = point(ev.position.x, px(28.));
+                            let pos = point(ev.position.x, px(bar_h));
                             let width = if menu_id == "file" { 290. } else { 244. };
                             this.state.update(cx, |st, cx| {
                                 st.open_popup_menu(pos, width, items, cx);
@@ -339,12 +363,12 @@ impl TopBarView {
                     .debug_selector(|| "menubar-drag-area".into())
                     .flex_1()
                     .min_w(px(24.))
-                    .h(px(if is_win { 28. } else { 24. })),
+                    .h(px(if is_win { bar_h } else { item_h })),
             );
         }
 
         if is_win {
-            row = row.child(windows_caption_buttons(window, 28.0, is_narrow, theme));
+            row = row.child(windows_caption_buttons(window, bar_h, is_narrow, theme));
         } else if is_linux_csd {
             row = row.child(window_control_buttons(window, theme));
         }
@@ -764,7 +788,11 @@ impl TopBarView {
                     .filter(|m| m.location.is_empty() || m.location == "tools")
                     .cloned()
                     .collect();
-                if !plugin_tools.is_empty() {
+                #[cfg(not(target_arch = "wasm32"))]
+                let plugin_menu = st.plugin_tools_menu_items();
+                #[cfg(target_arch = "wasm32")]
+                let plugin_menu: Vec<PopupMenuItem> = Vec::new();
+                if !plugin_tools.is_empty() || !plugin_menu.is_empty() {
                     items.push(PopupMenuItem::Separator);
                     items.push(PopupMenuItem::Heading("Plugins".into()));
                     for entry in plugin_tools {
@@ -781,6 +809,7 @@ impl TopBarView {
                             },
                         });
                     }
+                    items.extend(plugin_menu);
                 }
 
                 items.push(PopupMenuItem::Separator);
@@ -1109,7 +1138,7 @@ impl TopBarView {
                 .id(chip_id)
                 .group(chip_group)
                 .flex()
-                .h(px(30.))
+                .h(px(crate::grow(theme.scale, 30.)))
                 .items_center()
                 .rounded(px(6.))
                 .border_1()
@@ -1402,7 +1431,7 @@ impl TopBarView {
                 .debug_selector(move || dbg_id.clone())
                 .group(chip_group)
                 .flex()
-                .h(px(30.))
+                .h(px(crate::grow(theme.scale, 30.)))
                 .min_w(px(56.))
                 .max_w(px(tab_max_w))
                 .flex_shrink(1.0)
@@ -1644,6 +1673,34 @@ fn close_tab(st: &mut AppState, tab: &ActiveTab, cx: &mut Context<AppState>) {
     }
 }
 
+/// Says why nothing in this library can be changed, under the top bar.
+fn read_only_banner(text: String, theme: &ThemeTokens) -> impl IntoElement + use<> {
+    let fg = theme.warning_foreground;
+    div()
+        .debug_selector(|| "read-only-banner".into())
+        .flex()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(7.))
+        .border_b_1()
+        .border_color(with_alpha(fg, 0.25))
+        .bg(theme.warning)
+        .child(icon("lock", 14., fg))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12. * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(text),
+        )
+}
+
 fn reader_tab_icon(content_type: &str) -> &'static str {
     if is_web_snapshot_content_type(content_type) {
         return "globe";
@@ -1706,9 +1763,38 @@ impl Render for TopBarTooltip {
     }
 }
 
-fn topbar_tooltip(
+pub(crate) fn topbar_tooltip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
     move |_window, cx| cx.new(|_| TopBarTooltip(text.clone())).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{size, TestAppContext};
+
+    #[gpui::test]
+    fn a_read_only_library_shows_a_banner_except_on_the_first_run_page(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.new(|_| AppState::open(None, true).expect("demo library"));
+        let (bar, vcx) = cx.add_window_view(|_, cx| TopBarView::new(state.clone(), cx));
+        let mut shown_after = |change: fn(&mut AppState)| {
+            state.update(vcx, |st, cx| {
+                change(st);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            let view = bar.clone();
+            vcx.draw(point(px(0.), px(0.)), size(px(1200.), px(200.)), move |_, _| {
+                view.into_element()
+            });
+            vcx.debug_bounds("read-only-banner").is_some()
+        };
+
+        assert!(!shown_after(|_| {}));
+        assert!(shown_after(|st| st.library_read_only = true));
+        assert!(!shown_after(|st| st.open_dialog = Some(ActiveDialog::FirstRun)));
+    }
 }

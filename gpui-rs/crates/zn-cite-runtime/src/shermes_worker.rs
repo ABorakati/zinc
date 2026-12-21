@@ -4,7 +4,7 @@
 //! dedicated worker thread that enforces per-request timeouts through [`WorkerHealth`]. On timeout,
 //! the watchdog kills the child immediately (via a kill handle independent of the I/O streams so
 //! it can never deadlock); `read_line` unblocks with EOF, the worker reports
-//! [`FailureKind::TimedOut`] and marks itself dead, and `CiteRuntime` falls back to Hayagriva and
+//! [`FailureKind::TimedOut`] and marks itself dead, and `CiteRuntime` falls back to citeproc-rs and
 //! lazily respawns a fresh binary on the next request.
 
 use std::io::{BufRead, BufReader, Read, Write};

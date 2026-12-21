@@ -321,7 +321,7 @@ pub(super) fn preview_one_engine(
             String::new(),
             String::new(),
             Some(
-                "citeproc-js could not start, so citations are being formatted with Hayagriva instead."
+                "citeproc-js could not start, so citations are being formatted with citeproc-rs instead."
                     .to_owned(),
             ),
         ),
@@ -389,24 +389,43 @@ pub fn compute_cite_preview(
     )
 }
 
-/// Format `details` for the clipboard (plain text, plus HTML when `want_html`), falling back to a
-/// simple built-in format when the engine fails or returns nothing. Blocking; call it off the UI
-/// thread.
-pub(super) fn format_copy_payload(
+/// Text formatted for the clipboard.
+#[derive(Debug)]
+struct CopiedText {
+    plain: String,
+    /// Empty unless HTML was asked for.
+    html: String,
+    /// The chosen formatter could not run and another one made the text.
+    fallback: bool,
+}
+
+/// Said with a copy when [`CopiedText::fallback`] is set (only citeproc-js has a stand-in).
+const FALLBACK_NOTE: &str = "Zotero's formatter (citeproc-js) could not run, so Zinc's built-in \
+                             formatter (citeproc-rs) was used.";
+
+/// Title of the toast when a citation cannot be made.
+const COPY_FAILED: &str = "Could not format the citation";
+
+/// Format `details` for the clipboard (plain text, plus HTML when `want_html`). When the style
+/// cannot produce the text, the error says why: nothing is made up in its place. Blocking; call it
+/// off the UI thread.
+fn format_copy_payload(
     runtime: &CiteRuntime,
     engine: CiteRuntimeEngine,
     style: &str,
     details: &[ItemDetail],
     bibliography: bool,
     want_html: bool,
-) -> (String, String) {
-    if details.is_empty() {
-        return (String::new(), String::new());
-    }
+) -> Result<CopiedText, String> {
     let items: Vec<Value> = details
         .iter()
         .map(|d| Value::Object(d.data.clone()))
         .collect();
+    let run = |engine, output| {
+        runtime
+            .format_items(engine, style, &items, output)
+            .map_err(|e| format!("{e:#}"))
+    };
     let pick = |f: zn_cite_runtime::FormattedCitation| {
         if bibliography {
             f.bibliography
@@ -414,30 +433,35 @@ pub(super) fn format_copy_payload(
             f.citation
         }
     };
-    if let Ok(txt) = runtime.format_items(engine, style, &items, CiteOutputFormat::Text) {
-        let plain = pick(txt);
-        if !plain.trim().is_empty() {
-            if !want_html {
-                return (plain, String::new());
-            }
-            if let Ok(htm) = runtime.format_items(engine, style, &items, CiteOutputFormat::Html) {
-                return (plain, pick(htm));
-            }
+    let mut text = run(engine, CiteOutputFormat::Text)?;
+    let mut html = String::new();
+    if want_html {
+        let rich = run(text.engine_used, CiteOutputFormat::Html)?;
+        // The formatter may have stopped between the two calls: both must come from one.
+        if rich.engine_used != text.engine_used {
+            text = run(rich.engine_used, CiteOutputFormat::Text)?;
         }
+        html = pick(rich);
     }
-    let mut plain_parts = Vec::new();
-    let mut html_parts = Vec::new();
-    for det in details {
-        let s = format_quick_citation(det, bibliography);
-        if want_html {
-            html_parts.push(format!(
-                "<div class=\"csl-entry\">{}</div>",
-                html_escape(&s)
-            ));
+    let fallback = text.engine_used != engine;
+    let plain = pick(text);
+    if plain.trim().is_empty() {
+        let no_reference_list = bibliography
+            && runtime
+                .style_summary(style, None)
+                .is_ok_and(|s| !s.has_bibliography);
+        return Err(if no_reference_list {
+            "This citation style has no reference list, only in-text citations."
+        } else {
+            "The citation style produced no text."
         }
-        plain_parts.push(s);
+        .to_owned());
     }
-    (plain_parts.join("\n"), html_parts.join("\n"))
+    Ok(CopiedText {
+        plain,
+        html,
+        fallback,
+    })
 }
 
 /// Combine a highlighted PDF quote and its formatted in-text citation (plus optional page locator).
@@ -612,14 +636,43 @@ impl AppState {
         );
     }
 
-    /// Format the requested items in the background, then put the text on the clipboard and show
-    /// a toast. Nothing is copied if no item could be loaded.
-    pub fn copy_citations(&mut self, request: CitationCopy, cx: &mut Context<Self>) {
-        let details: Vec<ItemDetail> = request
-            .keys
-            .iter()
+    fn citation_details(&self, keys: &[String]) -> Vec<ItemDetail> {
+        keys.iter()
             .filter_map(|k| get_item_detail(&*self.db, k).ok().flatten())
-            .collect();
+            .collect()
+    }
+
+    /// Start dragging the reference-list entries of `keys` out of the app. A drag has to begin
+    /// straight away, so this formats on the calling thread; clipboard copies go through
+    /// [`Self::copy_citations`], which formats in the background.
+    pub fn trigger_quick_copy_drag(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let details = self.citation_details(keys);
+        if details.is_empty() {
+            return;
+        }
+        match format_copy_payload(
+            &self.cite_runtime,
+            self.cite_runtime_engine(),
+            &self.cite_style,
+            &details,
+            true,
+            true,
+        ) {
+            Ok(copied) => {
+                if copied.fallback {
+                    self.toast_copied("Bibliography ready to drag", None, true, cx);
+                }
+                self.pending_drag_out = Some((copied.plain, copied.html));
+                cx.notify();
+            }
+            Err(err) => self.toast(COPY_FAILED, Some(err), ToastKind::Error, cx),
+        }
+    }
+
+    /// Format the requested items in the background, then put the text on the clipboard and show
+    /// a toast. Nothing is copied if no item could be loaded or the style cannot format them.
+    pub fn copy_citations(&mut self, request: CitationCopy, cx: &mut Context<Self>) {
+        let details = self.citation_details(&request.keys);
         if details.is_empty() {
             return;
         }
@@ -632,10 +685,8 @@ impl AppState {
             format_copy_payload(&runtime, engine, &style, &details, bibliography, want_html)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let (plain, html) = job.await;
-            let _ = this.update(cx, |st, cx| {
-                st.finish_citation_copy(request, plain, html, cx)
-            });
+            let result = job.await;
+            let _ = this.update(cx, |st, cx| st.finish_citation_copy(request, result, cx));
         })
         .detach();
     }
@@ -732,24 +783,28 @@ impl AppState {
         let style = self.cite_style.clone();
         let quote = quote.to_owned();
         let job = cx.background_spawn(async move {
-            let (plain, _) = format_copy_payload(
+            format_copy_payload(
                 &runtime,
                 engine,
                 &style,
                 std::slice::from_ref(&detail),
                 false,
                 false,
-            );
-            format_quote_with_citation(&quote, &plain, page_label.as_deref())
+            )
+            .map(|copied| {
+                let combined =
+                    format_quote_with_citation(&quote, &copied.plain, page_label.as_deref());
+                (combined, copied.fallback)
+            })
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let combined = job.await;
-            let _ = this.update(cx, |st, cx| {
-                if combined.trim().is_empty() {
-                    return;
+            let result = job.await;
+            let _ = this.update(cx, |st, cx| match result {
+                Ok((combined, fallback)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(combined.clone()));
+                    st.toast_copied(toast_title, Some(combined), fallback, cx);
                 }
-                cx.write_to_clipboard(ClipboardItem::new_string(combined.clone()));
-                st.toast(toast_title, Some(combined), ToastKind::Success, cx);
+                Err(err) => st.toast(COPY_FAILED, Some(err), ToastKind::Error, cx),
             });
         })
         .detach();
@@ -758,23 +813,42 @@ impl AppState {
     fn finish_citation_copy(
         &mut self,
         request: CitationCopy,
-        plain: String,
-        html: String,
+        result: Result<CopiedText, String>,
         cx: &mut Context<Self>,
     ) {
-        if plain.trim().is_empty() {
+        let copied = match result {
+            Ok(copied) => copied,
+            Err(err) => {
+                self.toast(COPY_FAILED, Some(err), ToastKind::Error, cx);
+                return;
+            }
+        };
+        if request.start_drag {
+            self.pending_drag_out = Some((copied.plain.clone(), copied.html));
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(copied.plain.clone()));
+        let text = request.show_text.then_some(copied.plain);
+        self.toast_copied(request.toast_title, text, copied.fallback, cx);
+    }
+
+    /// The toast after a copy or drag; it also says when another formatter than the chosen one
+    /// made the text.
+    fn toast_copied(
+        &mut self,
+        title: impl Into<String>,
+        text: Option<String>,
+        fallback: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !fallback {
+            self.toast(title, text, ToastKind::Success, cx);
             return;
         }
-        if request.start_drag {
-            self.pending_drag_out = Some((plain.clone(), html));
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(plain.clone()));
-        self.toast(
-            request.toast_title,
-            request.show_text.then_some(plain),
-            ToastKind::Success,
-            cx,
-        );
+        let detail = match text {
+            Some(text) => format!("{FALLBACK_NOTE}\n{text}"),
+            None => FALLBACK_NOTE.to_owned(),
+        };
+        self.toast(title, Some(detail), ToastKind::Info, cx);
     }
 }
 
@@ -1027,6 +1101,63 @@ mod tests {
 
         let fallback = sample_preview_items(CitePreviewSample::Selected, None);
         assert_eq!(fallback, vec![sample_preview_item()]);
+    }
+
+    fn sample_detail() -> ItemDetail {
+        let Value::Object(data) = sample_preview_item() else {
+            unreachable!("the sample item is a JSON object")
+        };
+        ItemDetail {
+            data,
+            children: Vec::new(),
+            collections: Vec::new(),
+            tags: Vec::new(),
+            related: None,
+        }
+    }
+
+    #[test]
+    fn copy_reports_a_failure_instead_of_inventing_a_citation() {
+        const NOTE_ONLY: &str = r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
+  <info><title>Note only</title><id>http://example.org/note-only</id><updated>2020-01-01T00:00:00+00:00</updated></info>
+  <citation><layout><text variable="title"/></layout></citation>
+</style>"#;
+        let runtime = CiteRuntime::new();
+        let details = [sample_detail()];
+        let copy = |style, bibliography| {
+            format_copy_payload(
+                &runtime,
+                CiteRuntimeEngine::CiteprocRs,
+                style,
+                &details,
+                bibliography,
+                false,
+            )
+        };
+        assert!(copy("no-such-style-anywhere", false).is_err());
+        let err = copy(NOTE_ONLY, true).expect_err("the style has no reference list");
+        assert!(err.contains("no reference list"), "{err}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn copy_says_when_another_formatter_than_the_chosen_one_was_used() {
+        let runtime = CiteRuntime::new();
+        runtime.set_citeproc_path(Some(
+            std::env::temp_dir().join("zn-no-such-citeproc-worker"),
+        ));
+        let details = [sample_detail()];
+        let copy = |engine| {
+            format_copy_payload(&runtime, engine, "apa", &details, false, true)
+                .expect("APA formats the sample item")
+        };
+        let chosen_js = copy(CiteRuntimeEngine::CiteprocJs);
+        let built_in = copy(CiteRuntimeEngine::CiteprocRs);
+        assert!(chosen_js.fallback && !built_in.fallback);
+        assert_eq!(
+            (chosen_js.plain, chosen_js.html),
+            (built_in.plain, built_in.html)
+        );
     }
 
     #[test]

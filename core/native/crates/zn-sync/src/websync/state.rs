@@ -13,6 +13,14 @@ use zn_base::traits::{SqlBackend, SqlValue};
 /// `sync_state` key storing a human-readable storage quota exceeded warning (with manage URL).
 pub const STORAGE_QUOTA_STATE_KEY: &str = "web_storage_quota_exceeded";
 
+/// `sync_state` key naming the Zotero database that the local sync baselines were checked against.
+/// Syncing with zotero.org clears it: its baselines name objects that database may never have had.
+pub const ZOTERO_LOCAL_SOURCE_KEY: &str = "zotero_local_source";
+
+/// Prefix of the `sync_state` keys that hold a linked file's stored path as of the last time this
+/// library and zotero.org agreed on its item.
+pub const LINK_PATH_PREFIX: &str = "web_link_path:";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SyncModeName {
     #[default]

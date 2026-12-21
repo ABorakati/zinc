@@ -307,7 +307,7 @@ pub(crate) fn render_first_run_page(
                 .flex_col()
                 .gap(px(14.))
                 .w_full()
-                .max_w(px(580.))
+                .max_w(px(crate::grow(theme.scale, 580.)))
                 .max_h_full()
                 .overflow_y_scroll()
                 .child(
@@ -486,6 +486,10 @@ fn render_step_citation_engine(
         )
     };
     let citeproc_installed = citeproc_status.installed;
+    // Some computers have no citeproc-js build to download. The browser edition loads its own.
+    let no_download = !cfg!(target_arch = "wasm32")
+        && !citeproc_installed
+        && !zn_ui_state::citeproc_js_download_available();
     #[cfg(not(target_arch = "wasm32"))]
     let citeproc_removable = citeproc_status.source == CiteprocJsSource::UserVendor;
     let citeproc_badge: (SharedString, PillTone) = if installing {
@@ -497,6 +501,8 @@ fn render_step_citation_engine(
             .map(|v| format!("Installed · {v}"))
             .unwrap_or_else(|| "Installed".to_owned());
         (SharedString::from(ver), PillTone::Success)
+    } else if no_download {
+        (SharedString::from("Not available"), PillTone::Neutral)
     } else {
         (
             SharedString::from("Optional Download (~195 KB)"),
@@ -641,7 +647,7 @@ fn render_step_citation_engine(
         .pl(px(44.));
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if !citeproc_installed {
+        if !citeproc_installed && !no_download {
             let dl_label = if installing {
                 "Downloading citeproc-js…"
             } else {
@@ -695,7 +701,7 @@ fn render_step_citation_engine(
         );
     }
 
-    let citeproc_extra = if !cfg!(target_arch = "wasm32") {
+    let citeproc_extra = if !cfg!(target_arch = "wasm32") && !no_download {
         Some(citeproc_controls)
     } else {
         None
@@ -724,7 +730,11 @@ fn render_step_citation_engine(
             "Zotero's Formatter (citeproc-js)",
             citeproc_badge.0,
             citeproc_badge.1,
-            "Optional official citeproc-js engine for 100% byte-for-byte parity with Zotero's quirks. Downloaded on demand into your user folder — never bundled.",
+            if no_download {
+                "There is no citeproc-js download for this type of computer yet. Zinc uses its built-in formatter."
+            } else {
+                "Optional official citeproc-js engine for 100% byte-for-byte parity with Zotero's quirks. Downloaded on demand into your user folder — never bundled."
+            },
             active_engine == CiteEngine::Citeproc,
             citeproc_installed,
             CiteEngine::Citeproc,

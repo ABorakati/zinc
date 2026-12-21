@@ -10717,6 +10717,7 @@ dependencies = [
  "zn-base",
  "zn-core-workspace-hack",
  "zn-db",
+ "zn-epub",
  "zn-io",
  "zn-ops",
  "zn-search",
@@ -10726,6 +10727,7 @@ dependencies = [
 name = "zn-connector-host"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "zn-core",
@@ -10806,6 +10808,7 @@ name = "zn-epub"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "serde",
  "serde_json",
@@ -11169,6 +11172,7 @@ dependencies = [
  "zn-base",
  "zn-core-workspace-hack",
  "zn-db",
+ "zn-epub",
  "zn-pdf",
 ]
 
@@ -11513,7 +11517,6 @@ dependencies = [
  "zn-gpui-workspace-hack",
  "zn-io",
  "zn-ops",
- "zn-pdf-annot",
  "zn-plugin-sup",
  "zn-search",
 ]

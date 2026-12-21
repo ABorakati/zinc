@@ -441,9 +441,8 @@ impl AppState {
         attachment_key: String,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_writable(cx) {
-            return;
-        }
+        // Before the write guard: in the extension's library tab this copy is read-only, and the
+        // browser hook does the write in the real library.
         #[cfg(target_arch = "wasm32")]
         if self.metadata_http_hook.is_none() {
             let hook = *WEB_RETRIEVE_METADATA_FROM_CHILD_HOOK
@@ -455,6 +454,9 @@ impl AppState {
                     return;
                 }
             }
+        }
+        if !self.guard_writable(cx) {
+            return;
         }
 
         let cached_text = self
@@ -743,23 +745,20 @@ impl AppState {
     /// Look up metadata for one or more standalone PDF attachments off the UI thread, creating
     /// parent items in the same library and collections and moving each PDF under its parent.
     pub fn retrieve_metadata_for_pdfs(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
-            return;
-        }
-        let inputs = self.collect_pdf_lookup_inputs(&keys);
-        if inputs.is_empty() {
-            self.toast("No standalone PDFs selected", None, ToastKind::Info, cx);
-            return;
-        }
-
+        // Before the write guard: in the extension's library tab this copy is read-only, and the
+        // browser hook does the write in the real library.
         #[cfg(target_arch = "wasm32")]
         if self.metadata_http_hook.is_none() {
             let hook = *WEB_RETRIEVE_METADATA_HOOK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(dispatch) = hook {
-                let att_keys: Vec<String> = inputs.iter().map(|i| i.key.clone()).collect();
-                if dispatch(&att_keys) {
+                let att_keys: Vec<String> = self
+                    .collect_pdf_lookup_inputs(&keys)
+                    .into_iter()
+                    .map(|i| i.key)
+                    .collect();
+                if !att_keys.is_empty() && dispatch(&att_keys) {
                     let title = if att_keys.len() == 1 {
                         "Retrieving metadata for PDF…".to_owned()
                     } else {
@@ -769,6 +768,14 @@ impl AppState {
                     return;
                 }
             }
+        }
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let inputs = self.collect_pdf_lookup_inputs(&keys);
+        if inputs.is_empty() {
+            self.toast("No standalone PDFs selected", None, ToastKind::Info, cx);
+            return;
         }
 
         let total = inputs.len();

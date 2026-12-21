@@ -5,8 +5,9 @@
 // bundles the SDK and then calls it), loads each into Zinc's own plugin runtime (the Rust crate zn-wasm-runtime, the same Wasmtime
 // host the app uses; see tools/plugin-kit/src/runner.ts) and checks that startup registers what the plugin should and that its
 // main exports do their job. The imports a test names (`answers`) are stubs defined here and every call is recorded; an import
-// without a stub runs Zinc's real handler against a throwaway in-memory library. Output goes to %TEMP%\zn-wasm-samples and is
-// deleted at the end (`--keep` keeps it).
+// without a stub runs Zinc's real handler against a throwaway in-memory library. Only what needs a window (menus, dialogs,
+// toasts, reader listeners) is stubbed: every library, full text and annotation call runs for real on seeded items.
+// Output goes to %TEMP%\zn-wasm-samples and is deleted at the end (`--keep` keeps it).
 //
 // First build the runner once (debug profile; the script also works through `cargo run`, slower on the first start):
 //   cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-wasm-runtime --example plugin_run
@@ -48,28 +49,14 @@ const calledWith = (p: PluginRun, name: string): RecordedCall[] => p.calledWith(
 /** A plugin that trapped is switched off and answers every call with an error: a harmless export still working proves it runs. */
 const stillRunning = async (p: PluginRun) => p.info.failure === null && (await p.call("events", "on-locale-changed", ["en-US"]).then(() => true, () => false));
 
-/** Records for a jco `item-summary`. All fields are required by the lowering; options may be undefined. */
-const summary = (key: string, over: Record<string, unknown> = {}) => ({
-	key,
-	library: 1,
-	itemType: "journalArticle",
-	title: `Item ${key}`,
-	creatorsSummary: "",
-	year: undefined,
-	publication: undefined,
-	dateAdded: "2026-01-01 00:00:00",
-	dateModified: "2026-01-01 00:00:00",
-	parentKey: undefined,
-	bestAttachment: undefined,
-	attachmentCount: 0,
-	noteCount: 0,
-	inTrash: false,
-	fields: [],
-	creators: [],
-	tags: [],
-	collections: [],
-	...over,
-});
+/** Calls a host import on the throwaway library with library access, to seed it and to look at what a plugin wrote. */
+const host = (p: PluginRun, iface: string, fn: string, args: unknown[]) => p.importHost(iface, fn, args, { elevate: true });
+const create = (key: string, data: Record<string, unknown>) => ({ tag: "create-item", val: { key, data: JSON.stringify(data) } });
+const paper = (key: string, tags: string[] = []) => create(key, { itemType: "journalArticle", title: `Item ${key}`, tags: tags.map((tag) => ({ tag })) });
+const pdf = (key: string, parentItem: string) => create(key, { itemType: "attachment", parentItem, linkMode: "imported_file", contentType: "application/pdf", title: "paper.pdf" });
+const seed = (p: PluginRun, changes: unknown[]) => host(p, "library", "apply", [changes, { skipNotify: false }]);
+const tagsOf = async (p: PluginRun, keys: string[]) =>
+	((await host(p, "library", "get-summaries", [keys, [], { tags: true }, false])) as { tags: { name: string }[] }[]).map((s) => s.tags.map((t) => t.name).sort());
 const emptyCtx = (over: Record<string, unknown> = {}) => ({
 	window: 1,
 	tab: { id: "library", kind: "library", subtype: undefined },
@@ -101,7 +88,6 @@ const samples: Sample[] = [
 		name: "word-count",
 		build: (out) => buildPlugin({ dir: join(here, "word-count"), out, log: (l) => console.error("   ", l) }),
 		async run(out) {
-			const texts_: Record<string, string> = { ATT00001: "The quick brown fox jumps", ATT00003: "page 12 of 40 and then some" };
 			const p = await open(out, {
 				"extend.register-column": ok,
 				"extend.register-section": ok,
@@ -110,11 +96,12 @@ const samples: Sample[] = [
 				"ui.refresh": ok,
 				"prefs.observe": () => 1,
 				"prefs.get": () => undefined, // countNumbers unset: numbers are not words
-				"library.get-summaries": (keys: string[]) =>
-					keys.map((k) => (k === "AAAA1111" ? summary(k, { bestAttachment: "ATT00001" }) : k === "CCCC3333" ? summary(k, { bestAttachment: "ATT00003" }) : summary(k))),
-				"fulltext.get-content": (att: string) => (texts_[att] ? { text: texts_[att], source: "test", indexedAt: "2026-01-01" } : undefined),
 			});
 			try {
+				await seed(p, [paper("AAAA1111"), paper("BBBB2222"), paper("CCCC3333"), pdf("ATT00001", "AAAA1111"), pdf("ATT00003", "CCCC3333")]);
+				await host(p, "fulltext", "set-content", ["ATT00001", "The quick brown fox jumps"]);
+				await host(p, "fulltext", "set-content", ["ATT00003", "page 12 of 40 and then some"]);
+
 				// startup registers a column, a section and a preference pane, and watches its preference
 				eq(calledWith(p, "extend.register-column").map((c) => (c.args[0] as any).dataKey), ["word-count"], "registers the word-count column");
 				eq(calledWith(p, "extend.register-section").map((c) => (c.args[0] as any).paneId), ["word-count-section"], "registers the item pane section");
@@ -134,7 +121,7 @@ const samples: Sample[] = [
 				const mounted = (await p.call("ui-events", "mount", [1n, viewContext("word-count-section", { itemKey: "AAAA1111" })])) as any;
 				eq(mounted?.content?.tag, "json", "section mount returns a JSON tree");
 				check(String(mounted?.content?.val).includes("5 words"), "section shows 5 words", mounted?.content?.val);
-				texts_.ATT00001 = "The quick brown fox jumps over the lazy dog";
+				await host(p, "fulltext", "set-content", ["ATT00001", "The quick brown fox jumps over the lazy dog"]);
 				const recounted = (await p.call("ui-events", "on-event", [1n, uiEvent("recount")])) as any;
 				check(String(recounted?.content?.val).includes("9 words"), "recount button re-reads the text (9 words)", recounted?.content?.val);
 
@@ -166,9 +153,12 @@ const samples: Sample[] = [
 				"extend.list-selected-items": (_w: unknown, _o: number, limit: number) => Array.from({ length: Math.min(limit, 3) }, (_, i) => `KEY0000${i}`),
 				"ui.open-dialog": () => (lastDialogId = nextDialogId++),
 				"ui.show-toast": () => 5n,
-				"library.apply": () => ({ created: [], changed: 2 }),
 			});
 			try {
+				await seed(p, ["AAAA1111", "BBBB2222", "KEY00000", "KEY00001", "KEY00002"].map((key) => paper(key)));
+				const seeded = calledWith(p, "library.apply").length;
+				const applies = () => calledWith(p, "library.apply").slice(seeded);
+
 				const reg = calledWith(p, "extend.register-menu")[0]?.args[0] as any;
 				eq(reg?.menuId, "quick-tags-menu", "registers a menu");
 				eq(reg?.target, "library-item", "on the item context menu");
@@ -186,8 +176,10 @@ const samples: Sample[] = [
 				eq(dialog?.buttons?.map((b: any) => b.id), ["cancel", "ok"], "and Cancel / OK buttons");
 
 				await sendDialogClose(p, lastDialogId, "ok", [{ name: "tags", value: { tag: "text", val: " alpha, beta;gamma ,, alpha " } }]);
-				const applied = calledWith(p, "library.apply");
+				const applied = applies();
 				eq(applied.length, 1, "one library.apply call");
+				eq([applied[0]?.error, (applied[0]?.result as any)?.changed], [undefined, 2], "the library took the change");
+				eq(await tagsOf(p, ["AAAA1111", "BBBB2222"]), [["alpha", "beta", "gamma"], ["alpha", "beta", "gamma"]], "the items carry the tags");
 				const change = (applied[0]?.args[0] as any[])?.[0];
 				eq(change?.tag, "add-tags", "a add-tags change");
 				eq(change?.val?.items, ["AAAA1111", "BBBB2222"], "for the selected items");
@@ -198,14 +190,15 @@ const samples: Sample[] = [
 				// cancel: nothing is written
 				await p.call("extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, ctx]);
 				await sendDialogClose(p, lastDialogId, "cancel", []);
-				eq(calledWith(p, "library.apply").length, 1, "cancel writes nothing");
+				eq(applies().length, 1, "cancel writes nothing");
 
 				// another menu or entry is ignored; a truncated selection is fetched through extend.list-selected-items
 				await p.call("extend-handlers", "on-menu-command", ["other-menu", "x", undefined, ctx]);
 				await p.call("extend-handlers", "on-menu-command", ["quick-tags-menu", "quick-tags.add", undefined, emptyCtx({ items: ["AAAA1111"], itemCount: 3, itemsTruncated: true })]);
 				await sendDialogClose(p, lastDialogId, "ok", [{ name: "tags", value: { tag: "text", val: "z" } }]);
-				const last = (calledWith(p, "library.apply")[1]?.args[0] as any[])?.[0];
+				const last = (applies()[1]?.args[0] as any[])?.[0];
 				eq(last?.val?.items, ["KEY00000", "KEY00001", "KEY00002"], "truncated selection is completed");
+				eq(await tagsOf(p, ["KEY00002"]), [["z"]], "and tagged");
 				// functions it does not implement answer with defaults
 				eq(await p.call("extend-handlers", "on-tab-closing", ["t"]), true, "defaults for the rest (on-tab-closing)");
 				check(await stillRunning(p), "plugin is still running");
@@ -216,18 +209,12 @@ const samples: Sample[] = [
 	},
 	{
 		// The plugin's own tool code: startup registers the run-time tool with a valid definition, and `mcp-handler.on-mcp-call` runs
-		// both tools against a stubbed library. The server side (consent switch, tool list, argument checks, grants) belongs to the
+		// both tools against the throwaway library. The server side (consent switch, tool list, argument checks, grants) belongs to the
 		// runtime and its tests, not to this plugin.
 		name: "mcp-tools",
 		build: (out) => buildJsPlugin({ dir: join(here, "mcp-tools"), out, log: (l) => console.error("   ", l) }),
 		async run(out) {
-			const tagged: Record<string, number> = { imaging: 2, ml: 1 };
-			const known = new Set(["BBBBBBB2"]);
-			const p = await open(out, {
-				"library.count-items": (query: { tags?: string[] }) => tagged[query.tags?.[0] ?? ""] ?? 0,
-				"library.get-summaries": (keys: string[]) => keys.map((k) => (known.has(k) ? summary(k) : undefined)),
-				"library.apply": () => ({ created: [], changed: 1 }),
-			});
+			const p = await open(out, {});
 			try {
 				check(p.info.failure === null, "plugin runs");
 				const reg = calledWith(p, "mcp.register-tool")[0];
@@ -238,6 +225,7 @@ const samples: Sample[] = [
 				eq(schema?.required, ["item", "tag"], "input schema comes from register-tool");
 				eq(tool?.annotations?.readOnly ?? tool?.annotations?.readOnlyHint ?? false, false, "add_tag is not read-only");
 
+				await seed(p, [paper("IMG00001", ["imaging"]), paper("IMG00002", ["imaging", "ml"]), paper("BBBBBBB2")]);
 				const call = async (name: string, a: unknown) => JSON.parse(String(await p.call("mcp-handler", "on-mcp-call", [name, JSON.stringify(a)])));
 				eq(await call("count_tagged", { tag: "imaging" }), { tag: "imaging", count: 2 }, "count_tagged counts the items that have the tag");
 				eq((await call("count_tagged", { tag: "ml" })).count, 1, "another tag");
@@ -245,6 +233,8 @@ const samples: Sample[] = [
 
 				const added = await call("add_tag", { item: "BBBBBBB2", tag: "from-agent" });
 				eq(added, { item: "BBBBBBB2", tag: "from-agent", added: true }, "add_tag result");
+				eq(await tagsOf(p, ["BBBBBBB2"]), [["from-agent"]], "the item carries the tag");
+				// the last library.apply is the plugin's own: the seeding one came before it
 				const change = (calledWith(p, "library.apply").at(-1)?.args[0] as any[])?.[0];
 				eq(change?.tag, "add-tags", "add_tag writes an add-tags change");
 				eq([change?.val?.items, change?.val?.tags], [["BBBBBBB2"], [{ name: "from-agent", kind: "manual" }]], "for that item and tag");
@@ -290,11 +280,23 @@ const samples: Sample[] = [
 			const p = await open(out, {
 				"reader.register-listener": ok,
 				"reader.unregister": ok,
-				"annotations.list-annotations": () => all,
-				"library.apply": () => ({ created: ["NOTE0001"], changed: 1 }),
 				"ui.show-toast": () => 1n,
 			});
 			try {
+				await seed(p, [paper("PARENT01"), pdf("ATT00001", "PARENT01")]);
+				await host(p, "annotations", "create-annotations", [
+					{ library: 1, key: "ATT00001" },
+					all.map((a) => ({ key: a.key, kind: a.kind, color: a.color, text: a.text, comment: a.comment, pageLabel: a.pageLabel, sortIndex: a.sortIndex, position: a.position, tags: [], isExternal: false })),
+				]);
+				const seeded = calledWith(p, "library.apply").length;
+				const applies = () => calledWith(p, "library.apply").slice(seeded);
+				/** The data of the note the n-th export wrote, read back from the library. */
+				const note = async (n: number) => {
+					const key = (applies()[n]?.result as any)?.created?.[0];
+					const [json] = (await host(p, "library", "get-items", [key ? [key] : [], { includeChildren: false, includeTrashed: false }])) as string[];
+					return JSON.parse(json ?? "{}");
+				};
+
 				const regs = calledWith(p, "reader.register-listener").map((c) => c.args[0] as any);
 				eq(regs.map((r) => r.id), ["highlight-export.toolbar", "highlight-export.annotation"], "registers two reader listeners");
 				eq(regs[0]?.target, { tag: "slot", val: "toolbar" }, "the first is a toolbar button");
@@ -304,9 +306,8 @@ const samples: Sample[] = [
 				const reader = { id: "reader-1", kind: "pdf", attachment: { library: 1, key: "ATT00001" }, parentItem: "PARENT01", tabId: "tab-1", window: 1, title: "A <Paper>", readOnly: false, selected: true };
 				// toolbar: all highlights/underlines of the attachment become one note under the parent
 				await p.call("reader-events", "on-menu-command", ["highlight-export.toolbar", "export-all", { reader, params: { tag: "view" } }]);
-				const first = (calledWith(p, "library.apply")[0]?.args[0] as any[])?.[0];
-				eq(first?.tag, "create-item", "toolbar creates an item");
-				const data = JSON.parse(first?.val?.data ?? "{}");
+				eq((applies()[0]?.args[0] as any[])?.[0]?.tag, "create-item", "toolbar creates an item");
+				const data = await note(0);
 				eq([data.itemType, data.parentItem], ["note", "PARENT01"], "a note under the parent");
 				check(data.note?.includes("<h1>Annotations: A &lt;Paper&gt;</h1>"), "note title is escaped", data.note);
 				check(data.note?.indexOf("First highlight") < data.note?.indexOf("Second &lt;highlight&gt; &amp; more"), "annotations are in reading order", data.note);
@@ -323,12 +324,11 @@ const samples: Sample[] = [
 					"export-selected",
 					{ reader, params: { tag: "annotation", val: { annotations: [all[2]], current: "ANN00003", fromView: true, popup: false } } },
 				]);
-				const second = (calledWith(p, "library.apply")[1]?.args[0] as any[])?.[0];
-				check(JSON.parse(second?.val?.data ?? "{}").note?.includes("a sticky note"), "context menu exports the chosen annotations");
+				check((await note(1)).note?.includes("a sticky note"), "context menu exports the chosen annotations");
 				eq(calledWith(p, "ui.show-toast").length, 2, "shows a second toast after context menu export");
 				// other listener ids and commands do nothing
 				await p.call("reader-events", "on-menu-command", ["someone-else", "export-all", { reader, params: { tag: "view" } }]);
-				eq(calledWith(p, "library.apply").length, 2, "unknown listener is ignored");
+				eq(applies().length, 2, "unknown listener is ignored");
 				check(await stillRunning(p), "plugin is still running");
 			} finally {
 				await p.shutdown();

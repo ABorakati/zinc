@@ -74,6 +74,10 @@ pub trait FileOps {
     fn stage_copy(&mut self, key: &str, src: &str, filename: &str) -> Result<(), WriteErr>;
     fn stage_mark(&self) -> usize;
     fn drop_staged(&mut self, mark: usize);
+    /// Moves the files staged since `mark` into their storage folders, keeping any file they replace
+    /// until the transaction ends.
+    fn place_staged(&mut self, mark: usize) -> Result<(), WriteErr>;
+    /// Discards the replaced files once the transaction is committed.
     fn commit_staged(&mut self);
     fn queue_remove_dir(&mut self, dir: String);
     fn after_commit_mark(&self) -> usize;
@@ -93,6 +97,9 @@ impl FileOps for NoopFileOps {
         0
     }
     fn drop_staged(&mut self, _mark: usize) {}
+    fn place_staged(&mut self, _mark: usize) -> Result<(), WriteErr> {
+        Ok(())
+    }
     fn commit_staged(&mut self) {}
     fn queue_remove_dir(&mut self, _dir: String) {}
     fn after_commit_mark(&self) -> usize {
@@ -2159,7 +2166,12 @@ pub fn apply_writes_in_open_tx(
         db.execute_batch("SAVEPOINT w")?;
         let mark = session.files.stage_mark();
         let commit_mark = session.files.after_commit_mark();
-        match session.apply_one(w) {
+        // Before RELEASE: a file that cannot be put in place takes its database rows back with it.
+        let outcome = match session.apply_one(w) {
+            Ok(res) => session.files.place_staged(mark).map(|()| res),
+            Err(e) => Err(e),
+        };
+        match outcome {
             Ok(res) => {
                 db.execute_batch("RELEASE w")?;
                 results[i] = Some(res);
@@ -2317,10 +2329,35 @@ mod native_writer {
         dest: String,
     }
 
+    struct PlacedFile {
+        dest: String,
+        /// Where the file that was at `dest` waits until the transaction ends.
+        replaced: Option<String>,
+    }
+
+    /// Moves `stage` to `dest` and returns where an existing `dest` file went.
+    fn place_file(stage: &str, dest: &str) -> std::io::Result<Option<String>> {
+        let replaced = if Path::new(dest).is_file() {
+            let aside = format!("{dest}.zn-old");
+            std::fs::rename(dest, &aside)?;
+            Some(aside)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(stage, dest) {
+            if let Some(aside) = &replaced {
+                let _ = std::fs::rename(aside, dest);
+            }
+            return Err(e);
+        }
+        Ok(replaced)
+    }
+
     struct NativeFileOps {
         data_dir: String,
         file_undo: Vec<FileUndo>,
         staged: Vec<StagedFile>,
+        placed: Vec<PlacedFile>,
         after_commit: Vec<String>,
     }
 
@@ -2330,6 +2367,7 @@ mod native_writer {
                 data_dir,
                 file_undo: Vec::new(),
                 staged: Vec::new(),
+                placed: Vec::new(),
                 after_commit: Vec::new(),
             }
         }
@@ -2368,12 +2406,29 @@ mod native_writer {
             }
         }
 
+        fn place_staged(&mut self, mark: usize) -> Result<(), WriteErr> {
+            for s in self.staged.drain(mark..) {
+                match place_file(&s.stage, &s.dest) {
+                    Ok(replaced) => self.placed.push(PlacedFile {
+                        dest: s.dest,
+                        replaced,
+                    }),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&s.stage);
+                        return Err(WriteErr::Soft(format!(
+                            "could not put the attachment file in place: {}: {e}",
+                            s.dest
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+
         fn commit_staged(&mut self) {
-            for s in self.staged.drain(..) {
-                if std::fs::rename(&s.stage, &s.dest).is_err()
-                    && std::fs::copy(&s.stage, &s.dest).is_ok()
-                {
-                    let _ = std::fs::remove_file(&s.stage);
+            for p in self.placed.drain(..) {
+                if let Some(aside) = p.replaced {
+                    let _ = std::fs::remove_file(aside);
                 }
             }
         }
@@ -2397,6 +2452,12 @@ mod native_writer {
         }
 
         fn rollback_files(&mut self) {
+            for p in self.placed.drain(..).rev() {
+                let _ = std::fs::remove_file(&p.dest);
+                if let Some(aside) = p.replaced {
+                    let _ = std::fs::rename(aside, &p.dest);
+                }
+            }
             for s in self.staged.drain(..) {
                 let _ = std::fs::remove_file(&s.stage);
             }
@@ -2409,6 +2470,10 @@ mod native_writer {
             }
         }
     }
+
+    /// The first backup of each of the last this many days of writing is kept besides the newest
+    /// ones: writes can be minutes apart, so the newest alone leave no copy from before a bad one.
+    const DAILY_BACKUPS: usize = 5;
 
     pub struct ZoteroDbWriter {
         pub data_dir: String,
@@ -2477,10 +2542,17 @@ mod native_writer {
                         }
                     })
                     .collect();
-                backups.sort();
-                backups.reverse();
-                for old in backups.into_iter().skip(keep) {
-                    let _ = std::fs::remove_file(join_path(&dir, &[&old]));
+                backups.sort(); // the names carry the UTC time: oldest first
+                // "zotero-YYYY-MM-DD" says which day a backup is from
+                let firsts: Vec<usize> = (0..backups.len())
+                    .filter(|&i| i == 0 || backups[i].get(..17) != backups[i - 1].get(..17))
+                    .collect();
+                let daily = &firsts[firsts.len().saturating_sub(DAILY_BACKUPS)..];
+                let older = backups.len().saturating_sub(keep);
+                for (i, old) in backups.iter().enumerate().take(older) {
+                    if !daily.contains(&i) {
+                        let _ = std::fs::remove_file(join_path(&dir, &[old]));
+                    }
                 }
             }
             Ok(path)
@@ -2959,9 +3031,13 @@ mod tests {
             }])
             .unwrap();
         assert!(!dir.join("storage").join("ATT00001").exists());
-        let ch2 = reader.changes_since_with_known(None, Some(&known)).unwrap();
-        assert!(ch2.deletes.iter().any(|d| d.entity_type == EntityType::Annotation && d.key == "ANN00001"));
-        assert!(ch2.deletes.iter().any(|d| d.entity_type == EntityType::Item && d.key == "ART00001"));
+        let missing = reader
+            .changes_since_with_known(None, Some(&known))
+            .unwrap()
+            .missing
+            .expect("Zotero is closed, so its database was read directly");
+        assert!(missing.iter().any(|d| d.entity_type == EntityType::Annotation && d.key == "ANN00001"));
+        assert!(missing.iter().any(|d| d.entity_type == EntityType::Item && d.key == "ART00001"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3038,6 +3114,69 @@ mod tests {
             Some("changing itemType (webpage -> note) is not supported")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_put_in_place_fails_its_write() {
+        let dir = create_minimal_zotero_dir();
+        let writer = ZoteroDbWriter::new(opts(&dir));
+        let source = dir.join("incoming.pdf");
+        std::fs::write(&source, b"%PDF").unwrap();
+        // a folder sits where the attachment file has to go
+        let slot = dir.join("storage").join("ATT00001");
+        std::fs::create_dir_all(slot.join("paper.pdf")).unwrap();
+
+        let out = writer
+            .apply(&[ZoteroWrite {
+                entity_type: EntityType::Item,
+                op: WriteOp::Upsert,
+                key: "ATT00001".into(),
+                data: Some(obj(json!({ "itemType": "attachment", "linkMode": "imported_file" }))),
+                file: Some(ZoteroWriteFile {
+                    path: source.to_string_lossy().into_owned(),
+                    filename: "paper.pdf".into(),
+                    content_type: "application/pdf".into(),
+                }),
+                baseline: None,
+            }])
+            .unwrap();
+        assert!(!out.results[0].ok, "{:?}", out.results[0]);
+        assert!(!slot.join("paper.pdf.zn-stage").exists());
+        let written = ZoteroDbReader::new(opts(&dir)).changes_since(None).unwrap();
+        assert!(written.upserts.iter().all(|u| u.key != "ATT00001"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backups_keep_the_first_of_each_recent_day() {
+        let dir = create_minimal_zotero_dir();
+        let backups = dir.join("zotero-next-backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let name = |day: u32, hour: u32| format!("zotero-2020-01-0{day}T{hour:02}-00-00-000Z.sqlite");
+        for day in 1..=8 {
+            std::fs::write(backups.join(name(day, 0)), b"").unwrap();
+        }
+        std::fs::write(backups.join(name(8, 1)), b"").unwrap();
+
+        let out = ZoteroDbWriter::new(opts(&dir)) // keep_backups: Some(2)
+            .apply(&[ZoteroWrite {
+                entity_type: EntityType::Collection,
+                op: WriteOp::Upsert,
+                key: "BACKUP01".into(),
+                data: Some(obj(json!({ "name": "c" }))),
+                file: None,
+                baseline: None,
+            }])
+            .unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let new = Path::new(&out.backup_path).file_name().unwrap().to_string_lossy().into_owned();
+        // the last five days with a backup (01-05..01-08 and today), plus the two newest
+        assert_eq!(left, [name(5, 0), name(6, 0), name(7, 0), name(8, 0), name(8, 1), new]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

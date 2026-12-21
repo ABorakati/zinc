@@ -1,8 +1,7 @@
 //! Putting a verified update in place: "Restart to Update".
 //!
 //! Ports the install half of the old updater (`gpui-ui/src/update/service.ts` actions,
-//! `core/src/update/updater.ts` install now, `core/src/update/replace.ts`, and
-//! `core/native/crates/zn-mcp/src/update/platform.rs` `SelfReplace`):
+//! `core/src/update/updater.ts` install now and `core/src/update/replace.ts`):
 //! - The download is verified again (exact size, then SHA-256) right before it runs. A mismatch
 //!   deletes the file, reports an error, and the old version keeps running.
 //! - Windows: the NSIS installer (cargo-packager) runs silently with the same components as
@@ -21,6 +20,9 @@
 //! version running.
 
 #[cfg(not(target_arch = "wasm32"))]
+mod self_replace;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::collections::BTreeMap;
     use std::fs::{self, File};
@@ -30,12 +32,10 @@ mod native {
 
     use serde_json::Value;
 
-    use zn_mcp::update::manifest::{Manifest, UpdateError as PlatformError};
-    use zn_mcp::update::platform::{
-        SelfReplace, UpdatePlatform, detect_self_replace, host_platform,
+    use super::self_replace::{SelfReplace, detect_self_replace};
+    use crate::updater::{
+        Sha256, UpdateError, UpdateManifest, current_platform, default_updates_dir,
     };
-
-    use crate::updater::{Sha256, UpdateError, UpdateManifest, default_updates_dir};
 
     /// Environment variable that overrides the Windows installer arguments (JSON string array).
     pub const INSTALLER_ARGS_ENV: &str = "ZN_INSTALLER_ARGS";
@@ -155,7 +155,7 @@ mod native {
     /// Detect how this copy replaces itself (Windows uses the installer, so it has no
     /// `SelfReplace`). Desktop only: the browser build never installs anything.
     fn detect() -> Detected {
-        let Some(platform) = host_platform() else {
+        let Some(platform) = current_platform() else {
             return Detected {
                 replace: None,
                 manual_reason: Some(
@@ -163,7 +163,7 @@ mod native {
                 ),
             };
         };
-        if platform == UpdatePlatform::WinX64 {
+        if platform == "win-x64" {
             return Detected {
                 replace: None,
                 manual_reason: None,
@@ -178,8 +178,7 @@ mod native {
             .map(|exe| exe.to_string_lossy().into_owned());
         match detect_self_replace(
             &updates_dir.to_string_lossy(),
-            std::env::consts::OS,
-            std::env::consts::ARCH,
+            platform,
             &env,
             exec_path.as_deref(),
         ) {
@@ -220,14 +219,14 @@ mod native {
         manifest: &UpdateManifest,
         file: impl Into<PathBuf>,
     ) -> Result<InstallPlan, UpdateError> {
-        let platform = host_platform();
+        let platform = current_platform();
         if let Some(platform) = platform {
-            crate::updater::assert_manifest_platform(manifest, platform.as_str())?;
+            crate::updater::assert_manifest_platform(manifest, platform)?;
         }
         let detected = detect();
         let (method, replace) = match detected.manual_reason {
             Some(reason) => (InstallMethod::Manual(reason), None),
-            None if platform == Some(UpdatePlatform::WinX64) => {
+            None if platform == Some("win-x64") => {
                 (InstallMethod::WindowsInstaller, None)
             }
             None => match detected.replace {
@@ -287,24 +286,6 @@ mod native {
         Ok(())
     }
 
-    fn platform_manifest(manifest: &UpdateManifest) -> Manifest {
-        Manifest {
-            version: manifest.version.clone(),
-            released_at: manifest.released_at.clone(),
-            notes: manifest.notes.clone(),
-            url: manifest.url.clone(),
-            sha256: manifest.sha256.clone(),
-            size: manifest.size,
-            min_version: manifest.min_version.clone(),
-            platform: manifest.platform.clone(),
-            signature: manifest.signature.clone(),
-        }
-    }
-
-    fn installer_error(err: PlatformError) -> UpdateError {
-        UpdateError::Installer(err.message)
-    }
-
     impl InstallPlan {
         /// How this copy puts the download in place.
         pub fn method(&self) -> &InstallMethod {
@@ -330,11 +311,8 @@ mod native {
             }
             let prepared = self.verify().and_then(|()| match &self.replace {
                 Some(replace) if matches!(self.method, InstallMethod::SelfReplace) => replace
-                    .prepare(
-                        &self.file.to_string_lossy(),
-                        &platform_manifest(&self.manifest),
-                    )
-                    .map_err(installer_error),
+                    .prepare(&self.file.to_string_lossy(), &self.manifest.sha256)
+                    .map_err(UpdateError::Installer),
                 _ => Ok(()),
             });
             if prepared.is_err() {
@@ -369,7 +347,7 @@ mod native {
                 InstallMethod::SelfReplace => match &self.replace {
                     Some(replace) => replace
                         .apply(&self.file.to_string_lossy(), true, pid)
-                        .map_err(installer_error),
+                        .map_err(UpdateError::Installer),
                     None => Err(UpdateError::Installer(
                         "The update was downloaded, but this copy cannot replace itself."
                             .to_owned(),
@@ -418,11 +396,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
-    use zn_mcp::update::manifest::{Manifest, UpdateError as PlatformError};
-    use zn_mcp::update::platform::{
-        AppImageReplace, MacAppReplace, NativeReplaceOps, ReplaceOps, SelfReplace, UpdatePlatform,
+    use super::self_replace::{
+        AppImageReplace, MacAppReplace, NativeReplaceOps, ReplaceOps, SelfReplace,
     };
-
     use crate::updater::{UpdateError, UpdateManifest, sha256_hex};
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -444,20 +420,6 @@ mod tests {
             min_version: None,
             platform: None,
             signature: "AAAA".to_owned(),
-        }
-    }
-
-    fn platform_manifest(manifest: &UpdateManifest) -> Manifest {
-        Manifest {
-            version: manifest.version.clone(),
-            released_at: manifest.released_at.clone(),
-            notes: manifest.notes.clone(),
-            url: manifest.url.clone(),
-            sha256: manifest.sha256.clone(),
-            size: manifest.size,
-            min_version: manifest.min_version.clone(),
-            platform: manifest.platform.clone(),
-            signature: manifest.signature.clone(),
         }
     }
 
@@ -667,20 +629,16 @@ mod tests {
     }
 
     impl SelfReplace for FakeReplace {
-        fn platform(&self) -> UpdatePlatform {
-            UpdatePlatform::LinuxX64
-        }
-
         fn manual_reason(&self) -> Option<String> {
             self.reason.clone()
         }
 
-        fn prepare(&self, _file: &str, _m: &Manifest) -> Result<(), PlatformError> {
+        fn prepare(&self, _file: &str, _sha256: &str) -> Result<(), String> {
             *self.state.prepared.borrow_mut() += 1;
             Ok(())
         }
 
-        fn apply(&self, _file: &str, _relaunch: bool, _pid: u32) -> Result<(), PlatformError> {
+        fn apply(&self, _file: &str, _relaunch: bool, _pid: u32) -> Result<(), String> {
             *self.state.applied.borrow_mut() += 1;
             Ok(())
         }
@@ -764,7 +722,7 @@ mod tests {
         assert_eq!(replace.manual_reason(), None);
 
         replace
-            .prepare(&file.to_string_lossy(), &platform_manifest(&manifest))
+            .prepare(&file.to_string_lossy(), &manifest.sha256)
             .expect("the AppImage download is made executable");
         replace
             .apply(&file.to_string_lossy(), false, 4242)
@@ -796,7 +754,7 @@ mod tests {
         let err = replace
             .apply(&file.to_string_lossy(), false, 4242)
             .expect_err("a missing download cannot be swapped in");
-        assert_eq!(err.code.as_str(), "installer", "{err}");
+        assert!(!err.is_empty());
         assert_eq!(
             fs::read(&appimage).expect("read old appimage"),
             b"old appimage"
@@ -838,9 +796,6 @@ mod tests {
     impl ReplaceOps for FakeOps {
         fn exists(&self, path: &str) -> bool {
             std::path::Path::new(path).exists()
-        }
-        fn is_dir(&self, path: &str) -> bool {
-            std::path::Path::new(path).is_dir()
         }
         fn can_write(&self, _path: &str) -> bool {
             true
@@ -913,13 +868,12 @@ mod tests {
         let replace = MacAppReplace::new(
             app.to_string_lossy().into_owned(),
             updates.to_string_lossy().into_owned(),
-            UpdatePlatform::DarwinArm64,
             ops.clone(),
         );
         assert_eq!(replace.manual_reason(), None);
 
         replace
-            .prepare(&file.to_string_lossy(), &platform_manifest(&manifest))
+            .prepare(&file.to_string_lossy(), &manifest.sha256)
             .expect("the new bundle is unpacked");
         assert!(
             replace.script().ends_with("apply.sh"),
@@ -960,14 +914,13 @@ mod tests {
         let replace = MacAppReplace::new(
             app.to_string_lossy().into_owned(),
             updates.to_string_lossy().into_owned(),
-            UpdatePlatform::DarwinArm64,
             ops,
         );
         let err = replace
-            .prepare(&file.to_string_lossy(), &platform_manifest(&manifest))
+            .prepare(&file.to_string_lossy(), &manifest.sha256)
             .expect_err("stale zotero-next-gpui binary must fail prepare");
         assert!(
-            err.message.contains("Contents/MacOS/zinc-gpui"),
+            err.contains("Contents/MacOS/zinc-gpui"),
             "unexpected error: {err}"
         );
 
@@ -983,13 +936,12 @@ mod tests {
         let replace = MacAppReplace::new(
             app.to_string_lossy().into_owned(),
             dir.join("updates").to_string_lossy().into_owned(),
-            UpdatePlatform::DarwinArm64,
             ops.clone(),
         );
         let err = replace
             .apply("irrelevant.zip", true, 4242)
             .expect_err("nothing was prepared");
-        assert!(err.message.contains("was not prepared"), "{err}");
+        assert!(err.contains("was not prepared"), "{err}");
         assert!(ops.spawns().is_empty());
 
         let _ = fs::remove_dir_all(&dir);

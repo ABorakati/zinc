@@ -8,6 +8,7 @@
 // Options:
 //   --out <dir>           Output directory (default: extension/dist)
 //   --firefox             Transform staged manifest.json for Firefox MV3 (no offscreen, background.scripts)
+//   --store               Drop the manifest "key" for a Chrome Web Store / Edge Add-ons upload
 //   --update-url <url>    Set Firefox browser_specific_settings.gecko.update_url (requires --firefox, HTTPS)
 //   --updates-json <file> Write Mozilla WebExtensions updates.json for the packaged --zip/.xpi archive
 //   --download-url <url>  HTTPS update_link written into --updates-json
@@ -41,6 +42,7 @@ export interface BuildOptions {
 	outDir: string;
 	readerOnly: boolean;
 	firefox?: boolean;
+	store?: boolean;
 	libraryDir?: string;
 	version?: string;
 	zipPath?: string;
@@ -127,7 +129,7 @@ export function buildFirefoxUpdatesManifest(
  * Transform the canonical MV3 manifest for the requested browser target.
  *
  * - `"chrome"`: keeps Chrome/Edge MV3 `service_worker` and `"offscreen"` permission.
- * - `"firefox"`: removes Chrome-only `"offscreen"` from `permissions`, converts
+ * - `"firefox"`: removes Chrome-only `"key"` and `"offscreen"` from `permissions`, converts
  *   `background: { service_worker, type }` to Firefox MV3
  *   `background: { scripts: ["background.js"], type: "module" }`, omits Chrome-only
  *   `version_name` to avoid AMO validator warnings, preserves `browser_specific_settings.gecko`,
@@ -140,6 +142,7 @@ export function transformManifestForTarget(
 ): Record<string, unknown> {
 	const out = structuredClone(manifest) as Record<string, unknown>;
 	if (target === "firefox") {
+		delete out.key;
 		if (Array.isArray(out.permissions)) {
 			out.permissions = out.permissions.filter((perm) => perm !== "offscreen");
 		}
@@ -271,6 +274,7 @@ function usage(): string {
 Options:
   --out <dir>           Output directory (default: extension/dist)
   --firefox             Stage Firefox MV3 manifest (background.scripts, no offscreen permission)
+  --store               Drop the manifest "key" for a Chrome Web Store / Edge Add-ons upload
   --update-url <url>    Set Firefox gecko.update_url (requires --firefox, HTTPS)
   --updates-json <file> Write Mozilla updates.json for the packaged --zip/.xpi archive
   --download-url <url>  HTTPS update_link written into --updates-json
@@ -286,6 +290,7 @@ export function parseArgs(argv: string[]): BuildOptions {
 	let outDir = join(EXT_DIR, "dist");
 	let readerOnly = false;
 	let firefox = false;
+	let store = false;
 	let libraryDir: string | undefined;
 	let version: string | undefined;
 	let zipPath: string | undefined;
@@ -301,6 +306,8 @@ export function parseArgs(argv: string[]): BuildOptions {
 			process.exit(0);
 		} else if (arg === "--firefox") {
 			firefox = true;
+		} else if (arg === "--store") {
+			store = true;
 		} else if (arg === "--reader-only") {
 			readerOnly = true;
 		} else if (arg === "--minify") {
@@ -374,6 +381,7 @@ export function parseArgs(argv: string[]): BuildOptions {
 		outDir,
 		readerOnly,
 		firefox,
+		store,
 		libraryDir,
 		version,
 		zipPath,
@@ -684,6 +692,8 @@ export async function buildExtension(opts: BuildOptions): Promise<void> {
 
 	const target: ExtensionTarget = opts.firefox ? "firefox" : "chrome";
 	manifest = transformManifestForTarget(manifest, target, opts.updateUrl);
+	// The key pins the id of unpacked installs; the stores assign their own and refuse a manifest that has one.
+	if (opts.store) delete manifest.key;
 
 	rmSync(opts.outDir, { recursive: true, force: true });
 	mkdirSync(opts.outDir, { recursive: true });

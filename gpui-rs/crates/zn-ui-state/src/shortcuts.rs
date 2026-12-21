@@ -7,7 +7,11 @@
 //!
 //! Chords are stored as text such as `ctrl-shift-l`. `ctrl` means "the main shortcut key": Ctrl on
 //! Windows and Linux, Cmd on macOS. Only the shortcuts a person has changed are saved, so new
-//! defaults reach everyone who has not customised that command.
+//! defaults reach everyone who has not customised that command, except where the person already
+//! uses the chord for something else.
+//!
+//! No default may type a character: Windows and Linux report AltGr as Ctrl+Alt, so Ctrl+Alt
+//! defaults need Shift, and a letter that AltGr+Shift types on a common layout is not usable.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -40,6 +44,13 @@ pub const GROUP_NAVIGATION: &str = "Navigation";
 pub const GROUP_READER: &str = "Reader";
 pub const GROUP_WINDOW: &str = "Window / Layout";
 
+/// Zotero's Ctrl+Shift+Alt+I. Only macOS gets it: AltGr+Shift+I types "Í" on the UK, Irish and
+/// US-International layouts.
+#[cfg(target_os = "macos")]
+const IMPORT_CLIPBOARD_DEFAULTS: &[&str] = &["ctrl-alt-shift-i"];
+#[cfg(not(target_os = "macos"))]
+const IMPORT_CLIPBOARD_DEFAULTS: &[&str] = &[];
+
 /// Every command with a changeable shortcut.
 pub const COMMANDS: &[CommandDef] = &[
     CommandDef {
@@ -54,14 +65,14 @@ pub const COMMANDS: &[CommandDef] = &[
         label: "Copy citation for the selected items",
         group: GROUP_LIBRARY,
         keywords: "quick copy cite in-text citation clipboard",
-        defaults: &["ctrl-shift-c"],
+        defaults: &["ctrl-shift-a"],
     },
     CommandDef {
         id: "library.copy_bibliography",
         label: "Copy bibliography for the selected items",
         group: GROUP_LIBRARY,
         keywords: "quick copy bibliography reference clipboard",
-        defaults: &["ctrl-shift-a"],
+        defaults: &["ctrl-shift-c"],
     },
     CommandDef {
         id: "library.advanced_search",
@@ -90,6 +101,27 @@ pub const COMMANDS: &[CommandDef] = &[
         group: GROUP_LIBRARY,
         keywords: "add identifier doi isbn pmid arxiv lookup",
         defaults: &["ctrl-shift-n"],
+    },
+    CommandDef {
+        id: "library.new_note",
+        label: "New standalone note",
+        group: GROUP_LIBRARY,
+        keywords: "new note create standalone write",
+        defaults: &["ctrl-shift-o"],
+    },
+    CommandDef {
+        id: "library.import",
+        label: "Import files",
+        group: GROUP_LIBRARY,
+        keywords: "import file bibtex ris zotero mendeley",
+        defaults: &["ctrl-shift-i"],
+    },
+    CommandDef {
+        id: "library.import_clipboard",
+        label: "Import from the clipboard",
+        group: GROUP_LIBRARY,
+        keywords: "import clipboard paste bibtex ris",
+        defaults: IMPORT_CLIPBOARD_DEFAULTS,
     },
     CommandDef {
         id: "tabs.next",
@@ -146,6 +178,13 @@ pub const COMMANDS: &[CommandDef] = &[
         group: GROUP_NAVIGATION,
         keywords: "focus pane sidebar list details cycle back",
         defaults: &["shift-f6"],
+    },
+    CommandDef {
+        id: "app.focus_sidebar",
+        label: "Go to the left sidebar",
+        group: GROUP_NAVIGATION,
+        keywords: "focus sidebar collections libraries tree",
+        defaults: &["ctrl-shift-l"],
     },
     CommandDef {
         id: "reader.find",
@@ -215,7 +254,7 @@ pub const COMMANDS: &[CommandDef] = &[
         label: "Rearrange the panes",
         group: GROUP_WINDOW,
         keywords: "layout edit dock move panes arrange",
-        defaults: &["ctrl-shift-l"],
+        defaults: &["ctrl-shift-m"],
     },
     CommandDef {
         id: "layout.undo",
@@ -482,7 +521,8 @@ impl ShortcutRegistry {
         &self.overrides
     }
 
-    /// The chords for a command (empty when it has been switched off).
+    /// The chords for a command (empty when it has none). A default the person has given to
+    /// another command is left to that command.
     pub fn chords(&self, id: &str) -> Vec<Chord> {
         if let Some(saved) = self.overrides.get(id) {
             return saved.iter().filter_map(|c| Chord::parse(c)).collect();
@@ -492,9 +532,19 @@ impl ShortcutRegistry {
                 def.defaults
                     .iter()
                     .filter_map(|c| Chord::parse(c))
+                    .filter(|chord| !self.is_taken_by_person(chord))
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn is_taken_by_person(&self, chord: &Chord) -> bool {
+        if self.overrides.is_empty() {
+            return false;
+        }
+        // Overrides are kept in the storage form.
+        let stored = chord.to_storage();
+        self.overrides.values().flatten().any(|c| *c == stored)
     }
 
     /// GPUI key binding text for a command on this computer.
@@ -589,11 +639,12 @@ impl ShortcutRegistry {
     /// Put a command back to its default keys. Any other command that now holds one of those
     /// keys loses it; they are returned so the page can say so.
     pub fn reset(&mut self, id: &str) -> Vec<&'static CommandDef> {
-        if command(id).is_none() {
+        let Some(def) = command(id) else {
             return Vec::new();
-        }
+        };
         self.overrides.remove(id);
-        let defaults = self.chords(id);
+        // Every default, also those another command holds now: it is about to lose them.
+        let defaults: Vec<Chord> = def.defaults.iter().filter_map(|c| Chord::parse(c)).collect();
         let mut displaced = Vec::new();
         for other in COMMANDS.iter().filter(|c| c.id != id) {
             let current = self.chords(other.id);
@@ -649,7 +700,11 @@ mod tests {
         let mut seen: Vec<(Chord, &str)> = Vec::new();
         for def in COMMANDS {
             assert!(ids.insert(def.id), "duplicate id {}", def.id);
-            assert!(!def.defaults.is_empty(), "{} has no default", def.id);
+            assert!(
+                !def.defaults.is_empty() || def.id == "library.import_clipboard",
+                "{} has no default",
+                def.id
+            );
             for d in def.defaults {
                 let c =
                     Chord::parse(d).unwrap_or_else(|| panic!("{} default {d} unreadable", def.id));
@@ -659,6 +714,33 @@ mod tests {
                 seen.push((c, def.id));
             }
         }
+    }
+
+    #[test]
+    fn no_default_uses_ctrl_alt_without_shift() {
+        // Windows and Linux report AltGr as Ctrl+Alt, so such a chord fires while typing.
+        // The one exception is a shipped, documented default: the details pane's Ctrl+Alt+R.
+        for def in COMMANDS.iter().filter(|def| def.id != "app.toggle_item_pane") {
+            for d in def.defaults {
+                let c = chord(d);
+                assert!(!(c.primary && c.alt && !c.shift), "{} default {d}", def.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_chord_the_person_already_uses_is_not_given_to_a_new_default() {
+        // Saved before Ctrl+Shift+M became the default for rearranging the panes.
+        let mut saved = BTreeMap::new();
+        saved.insert("app.sync_now".to_owned(), vec!["ctrl-shift-m".to_owned()]);
+        let reg = ShortcutRegistry::from_overrides(&saved);
+        assert_eq!(
+            reg.command_for(&ks("ctrl-shift-m")).map(|c| c.id),
+            Some("app.sync_now")
+        );
+        assert!(!reg.matches("app.layout_edit", &ks("ctrl-shift-m")));
+        assert!(reg.gpui_keystrokes("app.layout_edit").is_empty());
+        assert_eq!(reg.display("app.layout_edit"), "Not set");
     }
 
     #[test]
@@ -845,21 +927,22 @@ mod tests {
     #[test]
     fn platform_chord_formatting_matches_macos_and_non_macos_conventions() {
         let reg = ShortcutRegistry::new();
+        // Zotero's mapping: Shift+A copies the citation, Shift+C the bibliography.
         assert_eq!(
             reg.display_for("library.copy_citation", false),
-            "Ctrl+Shift+C"
-        );
-        assert_eq!(
-            reg.display_for("library.copy_citation", true),
-            "Cmd+Shift+C"
-        );
-        assert_eq!(
-            reg.display_for("library.copy_bibliography", false),
             "Ctrl+Shift+A"
         );
         assert_eq!(
-            reg.display_for("library.copy_bibliography", true),
+            reg.display_for("library.copy_citation", true),
             "Cmd+Shift+A"
+        );
+        assert_eq!(
+            reg.display_for("library.copy_bibliography", false),
+            "Ctrl+Shift+C"
+        );
+        assert_eq!(
+            reg.display_for("library.copy_bibliography", true),
+            "Cmd+Shift+C"
         );
         assert_eq!(
             reg.display_for("app.toggle_item_pane", false),

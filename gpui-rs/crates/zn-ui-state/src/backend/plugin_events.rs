@@ -1,10 +1,10 @@
 //! Plugin events and lifecycle from the app's side: the timer pump on GPUI's executor, the
 //! main-window hooks, `app-shutdown`, and the toast that says a plugin was turned off.
 //!
-//! The plugin host runs events under the UI thread's lock, so the app calls it from small
-//! methods only: one pump step per wake, one hook per call. A trapping plugin comes back as a
-//! failed report, its record is disabled, and the app shows a toast; the other plugins keep
-//! their timers and subscriptions.
+//! Events and window hooks run under the host's lock on another thread, in the order the app
+//! sent them, so the UI thread never runs plugin code for them. A trapping plugin comes back as
+//! a failed report through the pump, its record is disabled, and the app shows a toast; the
+//! other plugins keep their timers and subscriptions.
 //!
 //! Wiring: [`AppState::wire_plugin_lifecycle`] is called once the main window exists. Tests
 //! pump by hand with [`AppState::pump_plugin_events`] so no test waits on wall-clock time.
@@ -16,7 +16,7 @@ use gpui::{Context, WeakEntity};
 use serde_json::Value;
 use zn_wasm_runtime::{
     EventOutcome, LifecycleReason, PluginEvent, PluginEventBus, PluginEventReport, PluginHook,
-    monotonic_now_ms,
+    PluginHostRuntime, monotonic_now_ms,
 };
 
 use super::*;
@@ -46,7 +46,7 @@ impl AppState {
                 zn_ui_theme::hot_call(|| st.plugin_app_shutdown(cx));
                 async {}
             }));
-        self.plugin_main_window_loaded(1, cx);
+        self.plugin_main_window_loaded(1);
         self.spawn_plugin_event_pump(cx);
     }
 
@@ -66,23 +66,17 @@ impl AppState {
     }
 
     /// `main-window-load` for a library window that finished loading.
-    pub fn plugin_main_window_loaded(&mut self, window: u32, cx: &mut Context<Self>) {
-        let reports = self
-            .plugin_host
-            .lock()
-            .map(|mut ph| ph.call_window_hook(window, PluginHook::MainWindowLoad))
-            .unwrap_or_default();
-        self.apply_plugin_event_reports(reports, cx);
+    pub fn plugin_main_window_loaded(&self, window: u32) {
+        PluginHostRuntime::queue_dispatch(&self.plugin_host, move |host| {
+            host.call_window_hook(window, PluginHook::MainWindowLoad)
+        });
     }
 
     /// `main-window-unload` for a library window that is closing.
-    pub fn plugin_main_window_unloaded(&mut self, window: u32, cx: &mut Context<Self>) {
-        let reports = self
-            .plugin_host
-            .lock()
-            .map(|mut ph| ph.call_window_hook(window, PluginHook::MainWindowUnload))
-            .unwrap_or_default();
-        self.apply_plugin_event_reports(reports, cx);
+    pub fn plugin_main_window_unloaded(&self, window: u32) {
+        PluginHostRuntime::queue_dispatch(&self.plugin_host, move |host| {
+            host.call_window_hook(window, PluginHook::MainWindowUnload)
+        });
     }
 
     /// The app quits: `main-window-unload`, then `shutdown` with `app-shutdown`.
@@ -96,77 +90,45 @@ impl AppState {
         self.apply_plugin_event_reports(reports, cx);
     }
 
-    /// Dispatches one event to the plugins that subscribed to it.
-    pub fn dispatch_plugin_event(&mut self, event: PluginEvent, cx: &mut Context<Self>) -> usize {
-        let reports = self
-            .plugin_host
-            .lock()
-            .map(|mut ph| ph.dispatch_plugin_event(event))
-            .unwrap_or_default();
-        let count = reports.len();
-        self.apply_plugin_event_reports(reports, cx);
-        count
+    /// Sends one event to the plugins that subscribed to it, after the events sent before.
+    pub fn dispatch_plugin_event(&self, event: PluginEvent) {
+        PluginHostRuntime::queue_dispatch(&self.plugin_host, move |host| {
+            host.dispatch_plugin_event(event)
+        });
     }
 
     /// The user granted or revoked a permission in Settings > Plugins: tell every running
     /// plugin (`events.on-permission-changed`).
-    pub fn notify_plugin_permission_changed(
-        &mut self,
-        permission: &str,
-        granted: bool,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        self.dispatch_plugin_event(
-            PluginEvent::PermissionChanged {
-                permission: permission.to_owned(),
-                granted,
-            },
-            cx,
-        )
+    pub fn notify_plugin_permission_changed(&self, permission: &str, granted: bool) {
+        self.dispatch_plugin_event(PluginEvent::PermissionChanged {
+            permission: permission.to_owned(),
+            granted,
+        });
     }
 
     /// The UI language changed (`events.on-locale-changed`).
-    pub fn notify_plugin_locale_changed(&mut self, locale: &str, cx: &mut Context<Self>) -> usize {
-        self.dispatch_plugin_event(
-            PluginEvent::LocaleChanged {
-                locale: locale.to_owned(),
-            },
-            cx,
-        )
+    pub fn notify_plugin_locale_changed(&self, locale: &str) {
+        self.dispatch_plugin_event(PluginEvent::LocaleChanged {
+            locale: locale.to_owned(),
+        });
     }
 
     /// A library change batch: for one `notifier.subscribe` subscription, or for every
     /// subscription that accepts it when `subscription` is none.
-    pub fn notify_plugin_library_batch(
-        &mut self,
-        subscription: Option<u32>,
-        batch: Value,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        self.dispatch_plugin_event(
-            PluginEvent::LibraryBatch {
-                subscription,
-                batch,
-            },
-            cx,
-        )
+    pub fn notify_plugin_library_batch(&self, subscription: Option<u32>, batch: Value) {
+        self.dispatch_plugin_event(PluginEvent::LibraryBatch {
+            subscription,
+            batch,
+        });
     }
 
     /// A reader event, already shaped as the WIT `reader-event` variant
     /// (`events.on-reader-event`); the reader owns that record.
-    pub fn notify_plugin_reader_event(
-        &mut self,
-        kind: &str,
-        event: Value,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        self.dispatch_plugin_event(
-            PluginEvent::ReaderEvent {
-                kind: kind.to_owned(),
-                event,
-            },
-            cx,
-        )
+    pub fn notify_plugin_reader_event(&self, kind: &str, event: Value) {
+        self.dispatch_plugin_event(PluginEvent::ReaderEvent {
+            kind: kind.to_owned(),
+            event,
+        });
     }
 
     /// Fires the plugin timers due at `now_ms` and the events their imports queued.

@@ -1000,8 +1000,7 @@ impl AppState {
             }
         }
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         self.toast(
             if publish {
                 format!("Added {} to My Publications", plural(changed, "item", "items"))

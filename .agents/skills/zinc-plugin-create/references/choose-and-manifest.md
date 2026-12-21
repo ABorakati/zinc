@@ -42,7 +42,7 @@ No permission needed: registering menus, columns, sections, panes, shortcuts, to
 | full text of attachments | `library.fulltext.read` (low), `.write` (medium) |
 | file bytes, paths, open | `library.files.read` / `.paths` (medium), `.write` / `.open` (high) |
 | citations, translators, sync | `library.cite`, `library.cite.styles`, `library.translate`, `library.sync` |
-| clipboard, URLs | `clipboard.write` (low), `clipboard.read` (high); `shell.open-url`, `shell.reveal` (low), `shell.open-file` (high) |
+| clipboard, URLs | `clipboard.write` (low), `clipboard.read` (high); `shell.reveal` (low), `shell.open-url` (medium), `shell.open-file` (high) |
 | tabs, side panels, extra windows | `ui.windows`; drops: `ui.drop`; move selection / open items: `ui.navigate`; theme: `ui.theme` |
 | reader menus, toolbar, overlays | `reader.ui`; read reader state `reader.read`; control `reader.control` |
 | annotations | `annotations.read`, `annotations.write` |
@@ -50,6 +50,8 @@ No permission needed: registering menus, columns, sections, panes, shortcuts, to
 | other plugins, app prefs | `plugins.read`, `prefs.app-read` |
 | tools for AI agents (MCP) | `mcp.expose` (medium); the tools' own needs (`library.read`, `library.write`, ...) come on top. Agents see nothing until the user also turns on the plugin's switch in Settings > Plugins |
 | web hosts | `permissions.net.hosts`, not an id |
+
+Not wired yet, so the call answers `unavailable` (or an empty value when the function cannot fail): the clipboard, reader state and control, `net.send-streamed` / `download`, cookie jars and retries, saved-search scopes and changes, locators and prefixes in `cite.format`, and `util` / `data-utils` helpers. Do not build a feature on these.
 
 Net hosts: `"api.example.org"` (https assumed), `"*.example.org"`, `"http://localhost:11434"` (http and private hosts must be written out, exact host and port), `"*"` (any public host: shown as high risk, avoid). A redirect to an unlisted host is refused.
 

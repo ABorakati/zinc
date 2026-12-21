@@ -141,6 +141,8 @@ function reportOut(r: RefreshReport) {
 		style: r.style,
 		missingItems: r.missing,
 		keptHandEdited: r.kept ?? 0,
+		keptInNotes: r.stayedInNotes ?? 0,
+		damagedFields: r.unreadable?.length ?? 0,
 	};
 }
 
@@ -162,7 +164,7 @@ export class Agent {
 
 	/**
 	 * Run one tool. Calls are queued one after another (two agents must not interleave edits of one document). A tool that
-	 * changes the document runs inside one Word undo record named "Zinc: <tool>".
+	 * changes the document does so in one Word undo record named "Zinc: <tool>", which opens only after Zinc has formatted.
 	 */
 	call(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
 		const def = this.tools.get(name);
@@ -187,11 +189,13 @@ export class Agent {
 		const writes = def.annotations?.readOnlyHint === false;
 		if (!writes) return handler(this, args);
 		if (st.readOnly) throw new Error(`The document ${st.name ?? ""} is read-only.`);
-		await this.host.call("doc.begin", { name: "Zinc: " + name });
+		// the write comes only after Zinc has formatted, and the user may switch windows meanwhile: stay on this document
+		if (!args.document) await this.host.call("doc.target", { document: st.fullName });
+		this.app.undoName = "Zinc: " + name;
 		try {
 			return await handler(this, args);
 		} finally {
-			await this.host.call("doc.end");
+			this.app.undoName = undefined;
 		}
 	}
 
@@ -353,9 +357,8 @@ const HANDLERS: Record<string, Handler> = {
 
 	async insert_citation(a, args: { items: ItemArg[]; position?: Position }) {
 		const picks = await a.picks(args.items);
-		const at = await a.resolvePosition(args.position, "cursor");
 		const id = newCitationID();
-		const report = await a.app.insertCitation(picks, { at, citationID: id });
+		const report = await a.app.insertCitation(picks, { at: () => a.resolvePosition(args.position, "cursor"), citationID: id });
 		const { list } = await a.citations();
 		const mine = list.find((c) => c.fieldId === id);
 		return { inserted: mine ?? null, report: reportOut(report) };
@@ -378,8 +381,7 @@ const HANDLERS: Record<string, Handler> = {
 
 	async insert_bibliography(a, args: { position?: Position }) {
 		const had = (await a.app.readFields()).some((f) => f.kind === "bibl");
-		const at = had ? undefined : await a.resolvePosition(args.position, "end");
-		const report = await a.app.insertBibliography({ at });
+		const report = await a.app.insertBibliography({ at: () => a.resolvePosition(args.position, "end") });
 		const bib = (await a.app.readFields()).find((f) => f.kind === "bibl");
 		return {
 			created: !had,

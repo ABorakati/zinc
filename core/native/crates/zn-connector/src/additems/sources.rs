@@ -27,8 +27,8 @@ use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_ops::maintenance::{rename_files_with_fs, RenameOptions, RenameStatus};
 use crate::references::ids::{item_doi, normalize_doi};
 use crate::references::sources::{
-    compact_map, crossref_query, crossref_work, encode_uri_component, get_json, http_get_bytes,
-    strip_markup, with_mailto, NetOptions,
+    compact_map, crossref_query, crossref_work, decode_page, encode_uri_component, get_json,
+    http_get, http_get_bytes, strip_markup, with_mailto, NetOptions,
 };
 use zn_search::search::fts::index_item;
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
@@ -1956,7 +1956,7 @@ pub fn fetch_url_metadata(
     enrich: bool,
 ) -> CoreResult<UrlMetadataResult> {
     let normalized_url = validate_fetch_url(url)?;
-    let Some(bytes) = http_get_bytes(
+    let Some(res) = http_get(
         http,
         &normalized_url,
         "text/html, application/xhtml+xml, application/pdf, application/xml;q=0.9, */*;q=0.8",
@@ -1965,19 +1965,18 @@ pub fn fetch_url_metadata(
     else {
         return Err(CoreError::http(404, "page not found"));
     };
-    if looks_like_pdf_bytes(&bytes) {
+    if looks_like_pdf_bytes(&res.body) {
         return Ok(extract_and_enrich_pdf_bytes(
             http,
-            &bytes,
+            &res.body,
             &normalized_url,
             mailto,
             opts,
             enrich,
         ));
     }
-    let raw_html = String::from_utf8_lossy(&bytes);
-    let html = raw_html.strip_prefix('\u{FEFF}').unwrap_or(&raw_html);
-    extract_and_enrich_html(http, html, &normalized_url, mailto, opts, enrich)
+    let page = decode_page(&res);
+    extract_and_enrich_html(http, &page.html, &normalized_url, mailto, opts, enrich)
 }
 
 /// Capture an item into the library from a web URL and/or pre-fetched HTML document,
@@ -3801,6 +3800,37 @@ mod tests {
         assert_eq!(
             res.extracted.pdf_url.as_deref(),
             Some("https://example.org/files/Clinical_Protocol_2026.pdf")
+        );
+    }
+
+    #[test]
+    fn fetch_url_metadata_reads_the_charset_the_page_is_served_with() {
+        struct Latin1Page;
+        impl HttpBackend for Latin1Page {
+            fn send(
+                &self,
+                _req: zn_base::traits::HttpRequest,
+            ) -> CoreResult<zn_base::traits::HttpResponse> {
+                let mut headers = BTreeMap::new();
+                headers.insert("Content-Type".to_owned(), "text/html; charset=ISO-8859-1".to_owned());
+                Ok(zn_base::traits::HttpResponse {
+                    status: 200,
+                    headers,
+                    body: b"<html><head><title>\xc9tude des d\xe9cisions</title></head></html>".to_vec(),
+                })
+            }
+        }
+        let res = fetch_url_metadata(
+            &Latin1Page,
+            "https://example.org/etude",
+            None,
+            &NetOptions::default(),
+            false,
+        )
+        .expect("page fetch succeeds");
+        assert_eq!(
+            res.item.get("title").and_then(Value::as_str),
+            Some("Étude des décisions")
         );
     }
 

@@ -13,7 +13,8 @@ use std::collections::HashMap;
 
 use zn_base::error::{CoreError, CoreResult};
 
-use crate::search::fold::{fold_search_text, is_cjk_char};
+use crate::search::fold::fold_search_text;
+use zn_db::migrations::search_text::is_cjk_char;
 
 /// Embedding dimensionality used by Zotero `#6012` (`bekko-embedding-v1-*` Matryoshka slice).
 pub const EMBED_DIM: usize = 256;

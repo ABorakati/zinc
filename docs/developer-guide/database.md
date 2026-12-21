@@ -76,7 +76,7 @@ Exactly one sync route runs per library; `sync_state` records which (`zotero-loc
 
 ## Migrations
 
-The code is `core/src/migrations/`: `index.ts` (the runner), `list.ts` (the ordered list), `types.ts`, `baseline.ts` (migration 1) and one file per later migration (`venues.ts` is migration 2, `quick-search.ts` is migration 3, `change-log.ts` is migration 5, `year-added-index.ts` is migration 6 and `quick-search-all.ts` is migration 7). Migration 8 (`tag-trigram`) exists only in the Rust core. `meta.schema_version` holds the id of the last migration applied. `SCHEMA_HEAD` is the id of the last migration in the list.
+The code is `core/src/migrations/`: `index.ts` (the runner), `list.ts` (the ordered list), `types.ts`, `baseline.ts` (migration 1) and one file per later migration (`venues.ts` is migration 2, `quick-search.ts` is migration 3, `change-log.ts` is migration 5, `year-added-index.ts` is migration 6 and `quick-search-all.ts` is migration 7). Migration 8 (`tag-trigram`) exists only in the Rust core. Migration 9 (`cjk-search-index`), Rust core only, rewrites CJK rows of the `search` table. `meta.schema_version` holds the id of the last migration applied. `SCHEMA_HEAD` is the id of the last migration in the list.
 
 What `migrate(db, path)` does:
 

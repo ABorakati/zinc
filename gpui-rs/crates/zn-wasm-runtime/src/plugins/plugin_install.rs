@@ -234,6 +234,7 @@ impl PluginHostRuntime {
                 .with_context(|| format!("failed to read {}", manifest_path.display()))?;
             let (manifest, full_json, _wasm_rel) =
                 validate_plugin_manifest_json(&raw_manifest, &source_root)?;
+            self.ensure_id_has_own_folders(&manifest.id)?;
 
             let prev_manifest = self.plugins.get(&manifest.id).map(|r| r.manifest.clone());
             let seen = self
@@ -419,6 +420,7 @@ impl PluginHostRuntime {
             let (manifest, _full_json, _wasm_rel) =
                 validate_plugin_manifest_json(&raw_manifest, &source_root)?;
             let id = manifest.id.clone();
+            self.ensure_id_has_own_folders(&id)?;
 
             let dest_dir = plugins_dir.join(safe_plugin_filename(&id));
             let same_dir = fs::canonicalize(&source_root)
@@ -561,6 +563,28 @@ impl PluginHostRuntime {
         result
     }
 
+    /// Refuses an id whose folders and files are another installed plugin's: names on disk drop case (Windows,
+    /// macOS) and turn `+` into `_`, so installing it would replace that plugin and read its data and keys.
+    fn ensure_id_has_own_folders(&self, id: &str) -> Result<()> {
+        let folder = |id: &str| {
+            safe_plugin_filename(id)
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        };
+        let wanted = folder(id);
+        if let Some(other) = self
+            .plugins
+            .keys()
+            .find(|other| other.as_str() != id && folder(other) == wanted)
+        {
+            bail!(
+                "\"{id}\" cannot be installed: its name is too close to the installed plugin \"{other}\". \
+                 Uninstall that plugin first."
+            );
+        }
+        Ok(())
+    }
+
     /// Uninstalls a plugin, keeping its `data/<id>` folder, secrets and temp files when
     /// `keep_data` is set (the old `uninstall(id, { keepData })`).
     ///
@@ -583,8 +607,8 @@ impl PluginHostRuntime {
             .lock()
             .map(|st| {
                 (
-                    st.data_root.clone().map(|d| d.join(id)),
-                    st.temp_root.clone().map(|d| d.join(id)),
+                    st.data_root.clone().map(|d| d.join(safe_plugin_filename(id))),
+                    st.temp_root.clone().map(|d| d.join(safe_plugin_filename(id))),
                     st.secrets_dir.clone(),
                 )
             })
@@ -862,5 +886,105 @@ mod tests {
         assert!(format!("{err:#}").contains("unsupported plugin file"));
         assert!(runtime.list_plugins().is_empty(), "nothing was installed");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("zinc-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn package(dir: &Path, id: &str, version: &str) {
+        fs::create_dir_all(dir).unwrap();
+        let manifest = json!({
+            "manifest_version": 1,
+            "id": id,
+            "name": "Folder names",
+            "version": version,
+            "zinc": { "api_version": "0.1" },
+            "main": { "wasm": "plugin.wasm", "world": "plugin" }
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(dir.join("plugin.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    }
+
+    /// A runtime that keeps everything under `root/installed-here`.
+    fn runtime_in(root: &Path) -> PluginHostRuntime {
+        let home = root.join("home");
+        PluginHostRuntime::discover_with_options(
+            &[(home.clone(), false)],
+            root.join("cache"),
+            Some(home.join("state.json")),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_id_differing_only_in_case_or_plus_cannot_replace_another_plugin() {
+        let root = temp_dir("id-collision");
+        package(&root.join("first"), "a_b@zinc.test", "1.0.0");
+        package(&root.join("case"), "A_b@zinc.test", "1.0.0");
+        package(&root.join("plus"), "a+b@zinc.test", "1.0.0");
+        let mut runtime = runtime_in(&root);
+        runtime.install_plugin_from_path(&root.join("first")).unwrap();
+
+        for other in ["case", "plus"] {
+            assert!(runtime.plan_plugin_install(&root.join(other)).is_err());
+            assert!(runtime
+                .install_plugin_from_path(&root.join(other))
+                .is_err());
+        }
+        let manifest = fs::read_to_string(root.join("home/a_b@zinc.test/manifest.json")).unwrap();
+        assert!(manifest.contains("a_b@zinc.test"), "the first plugin is untouched");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uninstall_removes_the_folders_the_plugin_wrote_to() {
+        let root = temp_dir("uninstall-data");
+        package(&root.join("plus"), "a+b@zinc.test", "1.0.0");
+        let mut runtime = runtime_in(&root);
+        runtime.install_plugin_from_path(&root.join("plus")).unwrap();
+        // `fs` writes of the plugin go to the file-safe name.
+        let folders = [root.join("home/data/a_b@zinc.test"), root.join("home/temp/a_b@zinc.test")];
+        for folder in &folders {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("note.txt"), b"x").unwrap();
+        }
+
+        runtime.uninstall_plugin("a+b@zinc.test").unwrap();
+        assert!(folders.iter().all(|f| !f.exists()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_manifest_id_that_is_a_path_is_not_listed() {
+        let root = temp_dir("path-id");
+        package(&root.join("home/sneaky"), "../../outside", "1.0.0");
+        assert!(runtime_in(&root).list_plugins().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_build_plugins_are_copied_once_and_never_override_or_return() {
+        let root = temp_dir("legacy-import");
+        let (legacy, current) = (root.join("legacy"), root.join("home"));
+        package(&legacy.join("installed/old@zinc.test"), "old@zinc.test", "1.0.0");
+        package(&legacy.join("installed/new@zinc.test"), "new@zinc.test", "1.0.0");
+        package(&current.join("new@zinc.test"), "new@zinc.test", "2.0.0");
+
+        import_legacy_plugins(&legacy, &current);
+        let version = |id: &str| runtime_in(&root).get_plugin(id).map(|p| p.version);
+        assert_eq!(version("old@zinc.test").as_deref(), Some("1.0.0"));
+        assert_eq!(version("new@zinc.test").as_deref(), Some("2.0.0"));
+
+        fs::remove_dir_all(current.join("old@zinc.test")).unwrap();
+        import_legacy_plugins(&legacy, &current);
+        assert_eq!(version("old@zinc.test"), None, "an uninstalled plugin stays gone");
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -55,7 +55,8 @@ const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
 const LOOP_TICK: Duration = Duration::from_millis(500);
 /// A write that keeps failing quietly (Zotero open, locked file) is tried again this often.
 const PUSH_RETRY: Duration = Duration::from_secs(300);
-/// Backups of `zotero.sqlite` kept next to it (`zotero-next-backups`); each is as big as the library.
+/// Newest backups of `zotero.sqlite` kept next to it (`zotero-next-backups`), besides the first one
+/// of each recent day that the writer keeps; each is as big as the library.
 const KEEP_BACKUPS: usize = 2;
 
 // ------------------------------------------------------------------------------------ view types
@@ -739,13 +740,14 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
         let result = (|| -> CoreResult<()> {
             let running = run_probe(cfg.probe);
             running_now = running;
-            if pulling && pulled_files != Some(files_before) {
+            // Zotero closing is a reason to read its database itself (the copy read while it ran
+            // cannot tell what was erased) and to try writing again; so is an edit and the timer.
+            let closed_now = last_running == Some(true) && !running;
+            last_running = Some(running);
+            if closed_now || (pulling && pulled_files != Some(files_before)) {
                 svc.pull(&db)?;
                 pulled_files = last_read_was_clean(&db).then_some(files_before);
             }
-            // Zotero closing is a reason to try writing again; so is an edit and the retry timer.
-            let closed_now = last_running == Some(true) && !running;
-            last_running = Some(running);
             let try_push = pushing
                 || closed_now
                 || (poll_due && last_push_try.elapsed() >= PUSH_RETRY);

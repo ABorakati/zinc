@@ -79,6 +79,11 @@ Each entry in the list shows its path, format, scope, trigger, status ("Up to da
 
 With **Two-way sync** enabled on a `.bib` automatic export, Zinc both writes your Zinc changes out to the `.bib` file and polls for external edits made to that `.bib` file (from LaTeX editors, git pulls, or collaborators), ingesting additions, edits and updates back into the linked collection.
 
+- Turning on two-way sync keeps what your file already says. Zinc changes a value only after you change it in Zinc.
+- Only what you change in the file is copied into Zinc.
+- While the file is empty or has an unfinished entry, sync pauses: Zinc does not remove or write anything, and tells you.
+- If more than five entries disappear at once, Zinc keeps the items and tells you.
+
 On change waits for the **Auto-export delay (seconds)** after the last edit; When idle waits for **Auto-export idle time (seconds)** of quiet. Auto-exports and two-way polling run while Desktop Zinc is running.
 
 ### Loss-minimizing round-trip engine
@@ -87,7 +92,7 @@ Both standalone `.bib` mode and two-way linked `.bib` collections use Zinc's los
 
 - **Preserves file structure**: `@preamble` directives, `@string` macro definitions, and `%` comments stay intact.
 - **Byte-identical untouched entries**: entries you did not modify in Zinc are kept byte-for-byte identical, keeping git diffs minimal.
-- **Preserves unknown and custom fields**: tool-specific and custom BibTeX fields that Zinc does not map natively (such as `bdsk-url-1`, `file`, `groups`, or custom LaTeX/JabRef/BibDesk fields) are preserved when you edit other fields on an entry.
+- **Preserves unknown and custom fields**: tool-specific and custom BibTeX fields that Zinc does not map natively (such as `bdsk-url-1`, `file`, `groups`, or custom LaTeX/JabRef/BibDesk fields) are preserved when you edit other fields on an entry. A field that Zinc wrote and you later clear in Zinc is also removed from the file. Other fields in the file are kept.
 
 ## HTTP endpoints
 

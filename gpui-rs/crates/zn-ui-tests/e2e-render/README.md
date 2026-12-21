@@ -1,8 +1,20 @@
-# Native note editor: real-render screenshots (browser edition)
+# Browser edition: real-render screenshots and headless smoke test
 
 `drive-web.ts` drives the real Zinc UI (the `zn-gpui-web` WebAssembly build, drawn by GPUI on a canvas)
-with Playwright from Bun, and writes review screenshots. It uses coordinates and the keyboard because
-the UI is canvas-drawn. Coordinates are for a 1600x1100 window and the demo library (`?reset=1`).
+with Playwright from Bun, and writes review screenshots. It also exports the shared Playwright, static-server,
+and SQLite-query helpers reused by `web-smoke.ts`.
+
+`web-smoke.ts` runs the real browser-edition JavaScript (`bootstrap.js`, `extension-bridge.js`, `offscreen.js`,
+`db-worker.js`, and `extension/src/options/options.ts` + `move_library.ts`) in headless Chromium:
+- `--web-dir <dir>` (used by `.github/workflows/web.yml`): loads `gpui-rs/dist/web`, trashes the selected item
+  via `Shift+Delete`, reloads and verifies the edit survived in IndexedDB, opens a second tab in the same
+  browser context and verifies it is read-only and refuses edits, then closes tab 1 and verifies lock hand-off.
+- `--extension-dir <dir>` (used by `.github/workflows/extension.yml`): loads unpacked `extension/dist` in
+  headless Chromium, exercises real `offscreen.js` + `db-worker.js` + OPFS + `zn-core-wasm`, verifies the
+  extension's `library/library.html` hydrates and refuses edits, and exercises "Move your browser library into
+  Zinc" and "Delete the browser copy" on `options/options.html`.
+
+Coordinates in `drive-web.ts` are for a 1600x1100 window and the demo library (`?reset=1`).
 
 ## Run
 

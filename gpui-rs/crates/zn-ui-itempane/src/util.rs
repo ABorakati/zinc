@@ -382,7 +382,9 @@ pub fn venue_rest_parts(detail: &ItemDetail) -> Vec<String> {
     }
     if let Some(d) = parse_date(data_str(detail, "date")) {
         let when = match d.month {
-            Some(m) if (1..=12).contains(&m) => format!("{} {}", MONTH_ABBR[m - 1], d.year),
+            Some(m) if (1..=12).contains(&m) => {
+                format!("{}\u{00A0}{}", MONTH_ABBR[m - 1], d.year)
+            }
             _ => d.year,
         };
         parts.push(when);
@@ -624,144 +626,6 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn sanitize_filename_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut last_space = false;
-    for ch in raw.chars() {
-        let forbidden =
-            matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control();
-        if forbidden {
-            if !last_space && !out.is_empty() {
-                out.push(' ');
-                last_space = true;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !last_space && !out.is_empty() {
-                out.push(' ');
-                last_space = true;
-            }
-        } else {
-            out.push(ch);
-            last_space = false;
-        }
-    }
-    out.trim_matches(|c: char| c == ' ' || c == '.').to_owned()
-}
-
-fn first_author_lastname(detail: &ItemDetail) -> String {
-    let Some(arr) = detail.data.get("creators").and_then(Value::as_array) else {
-        return String::new();
-    };
-    let pick = arr
-        .iter()
-        .find(|c| c.get("creatorType").and_then(Value::as_str) == Some("author"))
-        .or_else(|| arr.first());
-    let Some(creator) = pick else {
-        return String::new();
-    };
-    let raw = creator
-        .get("lastName")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            creator
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .or_else(|| {
-            creator
-                .get("firstName")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or("");
-    sanitize_filename_segment(raw)
-}
-
-fn attachment_extension(att: &ChildSummary) -> String {
-    if let Some(ext) = Path::new(&att.title).extension().and_then(|e| e.to_str()) {
-        let clean: String = ext
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if !clean.is_empty() && clean.len() <= 6 {
-            return clean;
-        }
-    }
-    let ct = att
-        .content_type
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if ct.contains("pdf") {
-        "pdf".into()
-    } else if ct.contains("epub") {
-        "epub".into()
-    } else if ct.contains("html") {
-        "html".into()
-    } else if ct.contains("png") {
-        "png".into()
-    } else if ct.contains("jpeg") || ct.contains("jpg") {
-        "jpg".into()
-    } else {
-        "pdf".into()
-    }
-}
-
-/// Generates a canonical cross-platform-safe Zotero attachment filename:
-/// `FirstAuthor - Year - ShortTitle.ext`.
-pub fn canonical_attachment_filename(detail: &ItemDetail, att: &ChildSummary) -> String {
-    let author = first_author_lastname(detail);
-    let year = parse_date(data_str(detail, "date"))
-        .map(|d| d.year)
-        .unwrap_or_default();
-    let title_clean = sanitize_filename_segment(data_str(detail, "title"));
-    let short_title: String = if title_clean.chars().count() > 64 {
-        let mut s: String = title_clean.chars().take(64).collect();
-        if let Some(pos) = s.rfind(' ') {
-            if pos >= 24 {
-                s.truncate(pos);
-            }
-        }
-        s.trim_end_matches(|c: char| c == ' ' || c == '-' || c == '.')
-            .to_owned()
-    } else {
-        title_clean
-    };
-
-    let mut parts = Vec::new();
-    if !author.is_empty() {
-        parts.push(author);
-    }
-    if !year.is_empty() {
-        parts.push(year);
-    }
-    if !short_title.is_empty() {
-        parts.push(short_title);
-    }
-    let stem = if parts.is_empty() {
-        let raw_stem = Path::new(&att.title)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&att.title);
-        let fallback = sanitize_filename_segment(raw_stem);
-        if fallback.is_empty() {
-            "Attachment".to_owned()
-        } else {
-            fallback
-        }
-    } else {
-        parts.join(" - ")
-    };
-
-    let ext = attachment_extension(att);
-    format!("{stem}.{ext}")
-}
-
 // ---------------------------------------------------------------------------
 // Locate / OpenURL Engine URL Builders & OS Launchers
 // ---------------------------------------------------------------------------
@@ -898,53 +762,7 @@ pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Map};
-
-    fn sample_detail() -> ItemDetail {
-        let mut data = Map::new();
-        data.insert("key".into(), json!("ABCD1234"));
-        data.insert("itemType".into(), json!("journalArticle"));
-        data.insert(
-            "title".into(),
-            json!("Liver Transplant: Outcomes <2025> / A*B?C|D"),
-        );
-        data.insert("date".into(), json!("2025-04-12"));
-        data.insert("DOI".into(), json!("https://doi.org/10.1056/NEJMoa2400123"));
-        data.insert("url".into(), json!("https://example.org/paper/123"));
-        data.insert(
-            "publicationTitle".into(),
-            json!("New England Journal of Medicine"),
-        );
-        data.insert("volume".into(), json!("392"));
-        data.insert("issue".into(), json!("14"));
-        data.insert("pages".into(), json!("1201-1215"));
-        data.insert(
-            "creators".into(),
-            json!([
-                { "creatorType": "author", "firstName": "Jane", "lastName": "Smith" },
-                { "creatorType": "author", "firstName": "Alan", "lastName": "Jones" }
-            ]),
-        );
-        ItemDetail {
-            data,
-            children: Vec::new(),
-            collections: Vec::new(),
-            tags: Vec::new(),
-            related: None,
-        }
-    }
-
-    fn sample_att(title: &str, ct: &str) -> ChildSummary {
-        ChildSummary {
-            key: "ATT12345".into(),
-            item_type: "attachment".into(),
-            title: title.into(),
-            content_type: Some(ct.into()),
-            link_mode: Some("imported_file".into()),
-            has_file: true,
-            annotation_count: 0,
-        }
-    }
+    use serde_json::json;
 
     #[test]
     fn creator_names_join_split_and_round_trip_modes() {
@@ -987,39 +805,4 @@ mod tests {
         assert_eq!(primary_creator_type("patent"), "inventor");
     }
 
-    #[test]
-    fn canonical_filename_sanitizes_windows_chars() {
-        let det = sample_detail();
-        let att = sample_att("download.pdf", "application/pdf");
-        let name = canonical_attachment_filename(&det, &att);
-        assert_eq!(
-            name,
-            "Smith - 2025 - Liver Transplant Outcomes 2025 A B C D.pdf"
-        );
-        for bad in ['<', '>', ':', '"', '/', '\\', '|', '?', '*'] {
-            assert!(
-                !name.contains(bad),
-                "filename contained forbidden char {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn canonical_filename_handles_missing_metadata() {
-        let mut data = Map::new();
-        data.insert("key".into(), json!("EMPTY001"));
-        data.insert("itemType".into(), json!("document"));
-        let det = ItemDetail {
-            data,
-            children: Vec::new(),
-            collections: Vec::new(),
-            tags: Vec::new(),
-            related: None,
-        };
-        let att = sample_att("report:final?.epub", "application/epub+zip");
-        assert_eq!(
-            canonical_attachment_filename(&det, &att),
-            "report final.epub"
-        );
-    }
 }

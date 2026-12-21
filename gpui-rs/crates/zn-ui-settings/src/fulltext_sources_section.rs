@@ -589,7 +589,7 @@ impl FullTextSection {
                 .id("fulltext-institution-search-online")
                 .flex()
                 .flex_none()
-                .h(px(28.))
+                .h(px(theme.fixed_height(28.)))
                 .items_center()
                 .gap(px(6.))
                 .rounded(px(7.))

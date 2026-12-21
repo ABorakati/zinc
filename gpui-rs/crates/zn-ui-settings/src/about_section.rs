@@ -388,7 +388,7 @@ impl AboutSection {
             .gap(px(8.))
             .flex_1()
             .min_w_0()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .rounded(px(6.))
             .border_1()
             .border_color(theme.input)

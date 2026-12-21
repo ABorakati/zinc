@@ -574,6 +574,15 @@ internal static class Program
                     }
                     finally { PaneControl.Deliver = old; foreach (var c in made) c.Dispose(); }
                 }
+            case "h.paneDoc":
+                {
+                    // the document a sidebar's WordDoc acts on, over a stand-in Word with one window per document: needs no Word.
+                    // windows: [[hwnd, name]]; active: index of the window in front; window: the sidebar's own.
+                    var windows = Json.Arr(Json.Get(p, "windows")).Select(x => Json.Arr(x))
+                        .Select(x => new FakeWindow { Hwnd = Convert.ToInt32(x[0]), Document = new FakeDocument { Name = (string)x[1] } }).ToArray();
+                    var app = new FakeWordApp { Windows = windows, ActiveDocument = windows[Json.Int(p, "active")].Document };
+                    return new WordDoc(app).Clone(Convert.ToInt64(Json.Get(p, "window"))).State();
+                }
             case "h.pane":
                 {
                     // The real sidebar control (WebView2 + bundled page + bridge) in an off-screen, never-activated window.
@@ -863,4 +872,31 @@ internal static class Program
         res["public.types"] = asm.GetExportedTypes().Select(t => t.Name).Where(n => n == "Connect" || n == "PaneControl").OrderBy(x => x).ToList();
         return res;
     }
+}
+
+// What h.paneDoc stands in for Word with. Public: the add-in binds to them late, from its own assembly.
+public sealed class FakeDocument
+{
+    public string Name { get; set; }
+    public string FullName { get { return Name; } }
+    public bool ReadOnly { get { return false; } }
+    public int ProtectionType { get { return -1; } }
+}
+
+public sealed class FakeWindow
+{
+    public int Hwnd { get; set; }
+    public FakeDocument Document { get; set; }
+}
+
+public sealed class FakeDocuments
+{
+    public int Count { get; set; }
+}
+
+public sealed class FakeWordApp
+{
+    public FakeWindow[] Windows { get; set; }
+    public FakeDocument ActiveDocument { get; set; }
+    public FakeDocuments Documents { get { return new FakeDocuments { Count = Windows.Length }; } }
 }

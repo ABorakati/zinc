@@ -49,16 +49,165 @@ fn special_cmd(name: &str) -> Option<&'static str> {
         "DJ" => Some("\u{0110}"),
         "ng" => Some("\u{014b}"),
         "NG" => Some("\u{014a}"),
+        "S" => Some("\u{00a7}"),
+        "copyright" => Some("\u{00a9}"),
+        "pounds" => Some("\u{00a3}"),
+        "textregistered" => Some("\u{00ae}"),
+        "textdegree" => Some("\u{00b0}"),
         _ => None,
     }
 }
 
-fn skip_empty_braces(s: &str, pos: usize) -> usize {
-    let b = s.as_bytes();
-    let mut p = pos;
+fn skip_spaces(b: &[u8], mut p: usize) -> usize {
     while p < b.len() && b[p].is_ascii_whitespace() {
         p += 1;
     }
+    p
+}
+
+/// Index just past the brace group that opens at `open`.
+fn group_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The command starting with the backslash at `s[p]`, after the escape and accent passes:
+/// writes what it stands for to `out` and returns where to continue, or `None` to keep it.
+/// A formatting command only loses its name; the brace pass removes its braces, however
+/// deeply they nest.
+fn command_at(s: &str, p: usize, out: &mut String) -> Option<usize> {
+    const SPECIALS: [&str; 26] = [
+        "ss", "oe", "OE", "ae", "AE", "aa", "AA", "dh", "DH", "dj", "DJ", "th", "TH", "ng", "NG", "o", "O", "l",
+        "L", "i", "j", "S", "copyright", "pounds", "textregistered", "textdegree",
+    ];
+    // The math-mode symbols Zinc's own export writes: `$\pm$`, `$\times$`, `$\mu$`.
+    const MATH_SYMS: [(&str, &str); 3] = [("pm", "\u{00b1}"), ("times", "\u{00d7}"), ("mu", "\u{00b5}")];
+    const TEXT_SYMS: [(&str, &str); 9] = [
+        ("textendash", "\u{2013}"),
+        ("textemdash", "\u{2014}"),
+        ("ldots", "\u{2026}"),
+        ("dots", "\u{2026}"),
+        ("textquoteright", "\u{2019}"),
+        ("textquotesingle", "'"),
+        ("textquoteleft", "\u{2018}"),
+        ("textquotedblleft", "\u{201c}"),
+        ("textquotedblright", "\u{201d}"),
+    ];
+    const UNWRAP_CMDS: [&str; 17] = [
+        "textsuperscript",
+        "textsubscript",
+        "textnormal",
+        "textit",
+        "textbf",
+        "textsc",
+        "texttt",
+        "textrm",
+        "textsf",
+        "mathrm",
+        "mathit",
+        "emph",
+        "mbox",
+        "text",
+        "path",
+        "url",
+        "href",
+    ];
+
+    let bytes = s.as_bytes();
+    let next = *bytes.get(p + 1)?;
+    let rest = &s[p + 1..];
+
+    // SPECIAL_CMD
+    for &sp in &SPECIALS {
+        if rest.starts_with(sp) {
+            let after = p + 1 + sp.len();
+            if after >= bytes.len() || !bytes[after].is_ascii_alphabetic() {
+                if let Some(rep) = special_cmd(sp) {
+                    out.push_str(rep);
+                }
+                return Some(if after + 1 < bytes.len() && bytes[after] == b'{' && bytes[after + 1] == b'}' {
+                    after + 2
+                } else if after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after + 1
+                } else {
+                    after
+                });
+            }
+        }
+    }
+
+    for &(sym, rep) in &MATH_SYMS {
+        if out.ends_with('$') && rest.strip_prefix(sym).is_some_and(|tail| tail.starts_with('$')) {
+            out.pop();
+            out.push_str(rep);
+            return Some(p + 2 + sym.len());
+        }
+    }
+
+    // text symbols
+    for &(sym, rep) in &TEXT_SYMS {
+        if rest.starts_with(sym) {
+            out.push_str(rep);
+            return Some(skip_empty_braces(s, p + 1 + sym.len()));
+        }
+    }
+
+    // unwrap formatting commands & \href{url}{text}
+    for &cmd in &UNWRAP_CMDS {
+        if !rest.starts_with(cmd) {
+            continue;
+        }
+        let open = skip_spaces(bytes, p + 1 + cmd.len());
+        if bytes.get(open) != Some(&b'{') {
+            continue;
+        }
+        if cmd != "href" {
+            return Some(open);
+        }
+        // the address goes, the text stays
+        if let Some(end) = group_end(bytes, open) {
+            let text = skip_spaces(bytes, end);
+            if bytes.get(text) == Some(&b'{') {
+                return Some(text);
+            }
+        }
+    }
+
+    // \newline / \par
+    for kw in ["newline", "par"] {
+        if rest.starts_with(kw) {
+            let after = p + 1 + kw.len();
+            if after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_') {
+                out.push('\n');
+                return Some(skip_spaces(bytes, after));
+            }
+        }
+    }
+
+    // \[ ,;:!] -> " " and \\ -> "\n"
+    match next {
+        b' ' | b',' | b';' | b':' | b'!' => out.push(' '),
+        b'\\' => out.push('\n'),
+        _ => return None,
+    }
+    Some(p + 2)
+}
+
+fn skip_empty_braces(s: &str, pos: usize) -> usize {
+    let b = s.as_bytes();
+    let p = skip_spaces(b, pos);
     if p + 1 < b.len() && b[p] == b'{' && b[p + 1] == b'}' {
         p + 2
     } else {
@@ -117,8 +266,18 @@ fn compose_accent(letter: char, mark: char, out: &mut String) {
     }
 }
 
-/// Exact port of `fromLatex` in `core/src/io/latex.ts`.
+/// LaTeX source of a BibTeX field -> Unicode text (`fromLatex` in `core/src/io/latex.ts`).
 pub(crate) fn from_latex(input: &str) -> String {
+    decode_latex(input, true)
+}
+
+/// `from_latex` for addresses and identifiers: escapes and commands are read, but `--`,
+/// quotes and `~` stay as written.
+pub(crate) fn from_latex_verbatim(input: &str) -> String {
+    decode_latex(input, false)
+}
+
+fn decode_latex(input: &str, typography: bool) -> String {
     if !input.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'{' | b'}' | b'~' | b'-' | b'`' | b'\'')) {
         // Fast path: only whitespace normalization
         return finish_ws(input);
@@ -266,41 +425,6 @@ pub(crate) fn from_latex(input: &str) -> String {
 
     // Pass 4: special commands \ss \oe \OE ... + text symbols + macros + spacing
     {
-        const SPECIALS: [&str; 21] = [
-            "ss", "oe", "OE", "ae", "AE", "aa", "AA", "dh", "DH", "dj", "DJ", "th", "TH", "ng", "NG", "o", "O", "l",
-            "L", "i", "j",
-        ];
-        const TEXT_SYMS: [(&str, &str); 9] = [
-            ("textendash", "\u{2013}"),
-            ("textemdash", "\u{2014}"),
-            ("ldots", "\u{2026}"),
-            ("dots", "\u{2026}"),
-            ("textquoteright", "\u{2019}"),
-            ("textquotesingle", "'"),
-            ("textquoteleft", "\u{2018}"),
-            ("textquotedblleft", "\u{201c}"),
-            ("textquotedblright", "\u{201d}"),
-        ];
-        const UNWRAP_CMDS: [&str; 17] = [
-            "textsuperscript",
-            "textsubscript",
-            "textnormal",
-            "textit",
-            "textbf",
-            "textsc",
-            "texttt",
-            "textrm",
-            "textsf",
-            "mathrm",
-            "mathit",
-            "emph",
-            "mbox",
-            "text",
-            "path",
-            "url",
-            "href",
-        ];
-
         let mut out = String::with_capacity(s.len());
         let bytes = s.as_bytes();
         let mut p = 0;
@@ -314,160 +438,47 @@ pub(crate) fn from_latex(input: &str) -> String {
                 out.push_str(&s[p..hit_pos]);
             }
             p = hit_pos;
-            if p + 1 < bytes.len() {
-                let rest = &s[p + 1..];
-
-                // SPECIAL_CMD
-                let mut hit = false;
-                for &sp in &SPECIALS {
-                    if rest.starts_with(sp) {
-                        let after = p + 1 + sp.len();
-                        if after >= bytes.len() || !bytes[after].is_ascii_alphabetic() {
-                            if let Some(rep) = special_cmd(sp) {
-                                out.push_str(rep);
-                            }
-                            if after + 1 < bytes.len() && bytes[after] == b'{' && bytes[after + 1] == b'}' {
-                                p = after + 2;
-                            } else if after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                                p = after + 1;
-                            } else {
-                                p = after;
-                            }
-                            hit = true;
-                            break;
-                        }
-                    }
-                }
-                if hit {
-                    continue;
-                }
-
-                // text symbols
-                for &(sym, rep) in &TEXT_SYMS {
-                    if rest.starts_with(sym) {
-                        out.push_str(rep);
-                        p = skip_empty_braces(&s, p + 1 + sym.len());
-                        hit = true;
-                        break;
-                    }
-                }
-                if hit {
-                    continue;
-                }
-
-                // unwrap formatting commands & \href{url}{text}
-                for &cmd in &UNWRAP_CMDS {
-                    if rest.starts_with(cmd) {
-                        let mut q = p + 1 + cmd.len();
-                        while q < bytes.len() && bytes[q].is_ascii_whitespace() {
-                            q += 1;
-                        }
-                        if q < bytes.len() && bytes[q] == b'{' {
-                            let inner_start = q + 1;
-                            if let Some(rel_close) = memchr::memchr2(b'{', b'}', &bytes[inner_start..]) {
-                                if bytes[inner_start + rel_close] == b'}' {
-                                    let close1 = inner_start + rel_close;
-                                    if cmd == "href" {
-                                        let mut q2 = close1 + 1;
-                                        while q2 < bytes.len() && bytes[q2].is_ascii_whitespace() {
-                                            q2 += 1;
-                                        }
-                                        if q2 < bytes.len() && bytes[q2] == b'{' {
-                                            let inner2 = q2 + 1;
-                                            if let Some(rel2) = memchr::memchr2(b'{', b'}', &bytes[inner2..]) {
-                                                if bytes[inner2 + rel2] == b'}' {
-                                                    out.push_str(&s[inner2..inner2 + rel2]);
-                                                    p = inner2 + rel2 + 1;
-                                                    hit = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        out.push_str(&s[inner_start..close1]);
-                                        p = close1 + 1;
-                                        hit = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if hit {
-                    continue;
-                }
-
-                // \newline / \par
-                for kw in ["newline", "par"] {
-                    if rest.starts_with(kw) {
-                        let after = p + 1 + kw.len();
-                        if after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_') {
-                            out.push('\n');
-                            let mut q = after;
-                            while q < bytes.len() && bytes[q].is_ascii_whitespace() {
-                                q += 1;
-                            }
-                            p = q;
-                            hit = true;
-                            break;
-                        }
-                    }
-                }
-                if hit {
-                    continue;
-                }
-
-                // \[ ,;:!] -> " " and \\ -> "\n"
-                if matches!(bytes[p + 1], b' ' | b',' | b';' | b':' | b'!') {
-                    out.push(' ');
-                    p += 2;
-                    continue;
-                }
-                if bytes[p + 1] == b'\\' {
-                    out.push('\n');
-                    p += 2;
-                    continue;
-                }
+            if let Some(next) = command_at(&s, p, &mut out) {
+                p = next;
+                continue;
             }
-
             out.push('\\');
             p += 1;
         }
         s = out;
     }
 
-    // Pass 5: --- / -- / `` / '' / remove {} / ~ -> space / restore placeholders
+    // Pass 5: --- / -- / `` / '' / ` / ~ -> space (text only), remove {}, restore placeholders
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut p = 0;
     while p < bytes.len() {
-        if bytes[p] == b'-' {
-            if p + 2 < bytes.len() && bytes[p + 1] == b'-' && bytes[p + 2] == b'-' {
-                out.push('\u{2014}');
-                p += 3;
-                continue;
-            }
-            if p + 1 < bytes.len() && bytes[p + 1] == b'-' {
-                out.push('\u{2013}');
-                p += 2;
-                continue;
-            }
-        } else if bytes[p] == b'`' && p + 1 < bytes.len() && bytes[p + 1] == b'`' {
-            out.push('\u{201c}');
-            p += 2;
-            continue;
-        } else if bytes[p] == b'\'' && p + 1 < bytes.len() && bytes[p + 1] == b'\'' {
-            out.push('\u{201d}');
-            p += 2;
-            continue;
-        } else if bytes[p] == b'{' || bytes[p] == b'}' {
+        if bytes[p] == b'{' || bytes[p] == b'}' {
             p += 1;
             continue;
-        } else if bytes[p] == b'~' {
-            out.push(' ');
-            p += 1;
-            continue;
+        }
+        if typography {
+            let tail = &bytes[p..];
+            let ligature = if tail.starts_with(b"---") {
+                Some(('\u{2014}', 3))
+            } else if tail.starts_with(b"--") {
+                Some(('\u{2013}', 2))
+            } else if tail.starts_with(b"``") {
+                Some(('\u{201c}', 2))
+            } else if tail.starts_with(b"''") {
+                Some(('\u{201d}', 2))
+            } else if tail[0] == b'`' {
+                Some(('\u{2018}', 1))
+            } else if tail[0] == b'~' {
+                Some((' ', 1))
+            } else {
+                None
+            };
+            if let Some((ch, len)) = ligature {
+                out.push(ch);
+                p += len;
+                continue;
+            }
         }
 
         let Some(ch) = s[p..].chars().next() else {
@@ -666,148 +677,15 @@ mod tests {
 
         // Pass 4 (scalar reference)
         {
-            const SPECIALS: [&str; 21] = [
-                "ss", "oe", "OE", "ae", "AE", "aa", "AA", "dh", "DH", "dj", "DJ", "th", "TH", "ng", "NG", "o", "O", "l",
-                "L", "i", "j",
-            ];
-            const TEXT_SYMS: [(&str, &str); 9] = [
-                ("textendash", "\u{2013}"),
-                ("textemdash", "\u{2014}"),
-                ("ldots", "\u{2026}"),
-                ("dots", "\u{2026}"),
-                ("textquoteright", "\u{2019}"),
-                ("textquotesingle", "'"),
-                ("textquoteleft", "\u{2018}"),
-                ("textquotedblleft", "\u{201c}"),
-                ("textquotedblright", "\u{201d}"),
-            ];
-            const UNWRAP_CMDS: [&str; 17] = [
-                "textsuperscript",
-                "textsubscript",
-                "textnormal",
-                "textit",
-                "textbf",
-                "textsc",
-                "texttt",
-                "textrm",
-                "textsf",
-                "mathrm",
-                "mathit",
-                "emph",
-                "mbox",
-                "text",
-                "path",
-                "url",
-                "href",
-            ];
-
             let mut out = String::with_capacity(s.len());
             let bytes = s.as_bytes();
             let mut p = 0;
             while p < bytes.len() {
-                if bytes[p] == b'\\' && p + 1 < bytes.len() {
-                    let rest = &s[p + 1..];
-                    let mut hit = false;
-                    for &sp in &SPECIALS {
-                        if rest.starts_with(sp) {
-                            let after = p + 1 + sp.len();
-                            if after >= bytes.len() || !bytes[after].is_ascii_alphabetic() {
-                                out.push_str(special_cmd(sp).unwrap());
-                                if after + 1 < bytes.len() && bytes[after] == b'{' && bytes[after + 1] == b'}' {
-                                    p = after + 2;
-                                } else if after < bytes.len() && bytes[after].is_ascii_whitespace() {
-                                    p = after + 1;
-                                } else {
-                                    p = after;
-                                }
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    if hit {
-                        continue;
-                    }
-                    for &(sym, rep) in &TEXT_SYMS {
-                        if rest.starts_with(sym) {
-                            out.push_str(rep);
-                            p = skip_empty_braces(&s, p + 1 + sym.len());
-                            hit = true;
-                            break;
-                        }
-                    }
-                    if hit {
-                        continue;
-                    }
-                    for &cmd in &UNWRAP_CMDS {
-                        if rest.starts_with(cmd) {
-                            let mut q = p + 1 + cmd.len();
-                            while q < bytes.len() && bytes[q].is_ascii_whitespace() {
-                                q += 1;
-                            }
-                            if q < bytes.len() && bytes[q] == b'{' {
-                                let inner_start = q + 1;
-                                if let Some(rel_close) = bytes[inner_start..].iter().position(|&c| c == b'{' || c == b'}') {
-                                    if bytes[inner_start + rel_close] == b'}' {
-                                        let close1 = inner_start + rel_close;
-                                        if cmd == "href" {
-                                            let mut q2 = close1 + 1;
-                                            while q2 < bytes.len() && bytes[q2].is_ascii_whitespace() {
-                                                q2 += 1;
-                                            }
-                                            if q2 < bytes.len() && bytes[q2] == b'{' {
-                                                let inner2 = q2 + 1;
-                                                if let Some(rel2) = bytes[inner2..].iter().position(|&c| c == b'{' || c == b'}') {
-                                                    if bytes[inner2 + rel2] == b'}' {
-                                                        out.push_str(&s[inner2..inner2 + rel2]);
-                                                        p = inner2 + rel2 + 1;
-                                                        hit = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            out.push_str(&s[inner_start..close1]);
-                                            p = close1 + 1;
-                                            hit = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if hit {
-                        continue;
-                    }
-                    for kw in ["newline", "par"] {
-                        if rest.starts_with(kw) {
-                            let after = p + 1 + kw.len();
-                            if after >= bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_') {
-                                out.push('\n');
-                                let mut q = after;
-                                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
-                                    q += 1;
-                                }
-                                p = q;
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    if hit {
-                        continue;
-                    }
-                    if matches!(bytes[p + 1], b' ' | b',' | b';' | b':' | b'!') {
-                        out.push(' ');
-                        p += 2;
-                        continue;
-                    }
-                    if bytes[p + 1] == b'\\' {
-                        out.push('\n');
-                        p += 2;
-                        continue;
-                    }
+                if bytes[p] == b'\\'
+                    && let Some(next) = command_at(&s, p, &mut out)
+                {
+                    p = next;
+                    continue;
                 }
                 let ch = s[p..].chars().next().unwrap();
                 out.push(ch);
@@ -845,6 +723,10 @@ mod tests {
                 continue;
             } else if bytes[p] == b'~' {
                 out.push(' ');
+                p += 1;
+                continue;
+            } else if bytes[p] == b'`' {
+                out.push('\u{2018}');
                 p += 1;
                 continue;
             }
@@ -893,5 +775,17 @@ mod tests {
             from_latex(r#"caf\'e \"u \c{c} \v{s} {\ss} \textbackslash{} \{ok\}"#),
             r"café ü ç š ß \ {ok}"
         );
+    }
+
+    #[test]
+    fn formatting_commands_with_nested_braces_and_exported_symbols_read_back() {
+        assert_eq!(from_latex(r"\textit{{Drosophila}}"), "Drosophila");
+        assert_eq!(from_latex(r"\emph{Homo {sapiens}}"), "Homo sapiens");
+        assert_eq!(from_latex(r"\href{https://example.org/{a}}{the {DNA} atlas}"), "the DNA atlas");
+        // every symbol `to_latex` writes comes back
+        let symbols = "25 °C ± 3 × 5 µm © ® £ § ‘quoted’ “twice” … – —";
+        assert_eq!(from_latex(&crate::export::to_latex(symbols)), symbols.replace('’', "'"));
+        assert_eq!(from_latex(r"$5 \Sigma$"), r"$5 \Sigma$");
+        assert_eq!(from_latex_verbatim(r"\url{https://example.org/a--b\_c/~d}"), "https://example.org/a--b_c/~d");
     }
 }

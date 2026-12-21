@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 zn-core = { path = "../zn-core" }
 zn-ops = { path = "../zn-ops" }
+base64 = "0.22"
 serde.workspace = true
 serde_json.workspace = true
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }

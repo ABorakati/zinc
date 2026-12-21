@@ -1092,7 +1092,7 @@ fn scope_dropdown(
         .id("settings-bbt-add-scope")
         .flex()
         .flex_row()
-        .h(px(28.))
+        .h(px(theme.fixed_height(28.)))
         .w(px(220.))
         .items_center()
         .justify_between()

@@ -385,6 +385,17 @@ export class AppFormatter {
 		return this.formatDocument(ONE_OFF_DOC, citations, items, uncited, wantBibliography, edits);
 	}
 
+	/**
+	 * Make sure the app is running and still has this document's session, so that the next format is a small request. A
+	 * session the app no longer has is forgotten here, and the next format sends the whole document.
+	 */
+	async ensureSession(docId: string): Promise<void> {
+		const res = this.sessions.has(docId)
+			? await this.send("bibliography", this.key(docId))
+			: await this.send("style", { style: this.styleRef, ...(this.locale ? { locale: this.locale } : {}) });
+		if (res.status === 409) this.sessions.delete(docId);
+	}
+
 	/** Forget a document's session here and in the app. */
 	async close(docId: string): Promise<void> {
 		if (!this.sessions.delete(docId)) return;

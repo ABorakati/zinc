@@ -1,7 +1,17 @@
 // Sidebar UI (vanilla DOM). All logic lives in app.ts; this file renders and wires events.
 // Panels: search + citation tray, "Cited here" card (edit / split / delete), bibliography editor (exclude, edit text,
 // add uncited), settings (style, note type, automatic updates, library, unlink citations).
-import { App, type BibEditorEntry, type CitationView, type LibRow, type ModifiedCitation, type Pick, changesFromEntries } from "./app";
+import {
+	App,
+	type BibEditorEntry,
+	type CitationView,
+	type LibRow,
+	type ModifiedCitation,
+	type Pick,
+	type RefreshReport,
+	type UnreadableField,
+	changesFromEntries,
+} from "./app";
 import { createWebViewHost, type Host } from "./host";
 import { createMockHost } from "./mockhost";
 import { htmlToRuns, isHandEdited, parseFieldCode, runsToHtml, styleUrlToId, type Run } from "./fields";
@@ -101,11 +111,13 @@ async function busy<T>(label: string, fn: () => Promise<T>): Promise<T | undefin
 	}
 }
 
-function fmtReport(r: { citations: number; updated: number; missing: string[]; merged?: number; kept?: number }): string {
+function fmtReport(r: RefreshReport): string {
 	const miss = r.missing.length ? `, ${r.missing.length} item(s) not found in the library or the document` : "";
 	const merged = r.merged ? `, ${r.merged} adjacent citation(s) merged` : "";
 	const kept = r.kept ? `, ${r.kept} hand-edited citation(s) left as they are` : "";
-	return `${r.citations} citation(s), ${r.updated} updated${miss}${merged}${kept}`;
+	const stayed = r.stayedInNotes ? `, ${r.stayedInNotes} citation(s) left in notes that have other text` : "";
+	const damaged = r.unreadable ? `, ${r.unreadable.length} damaged field(s) left out` : "";
+	return `${r.citations} citation(s), ${r.updated} updated${miss}${merged}${kept}${stayed}${damaged}`;
 }
 
 /** Refresh asks once when citations were typed into: keep the edits (they are flagged so Refresh leaves them alone) or overwrite them. */
@@ -115,10 +127,52 @@ async function askAboutEdits(items: ModifiedCitation[]): Promise<"keep" | "overw
 		.slice(0, 3)
 		.map((i) => `"${i.now}"`)
 		.join(", ");
-	const keep = window.confirm(
-		`${n} citation${n === 1 ? " was" : "s were"} edited by hand (${which}${n > 3 ? ", ..." : ""}).\n\nKeep your edits? OK keeps them, Cancel replaces them with the formatted citation.`,
+	// OK is the destructive choice: Escape and closing the dialog answer false, which must leave the user's text alone
+	const replace = window.confirm(
+		`${n} citation${n === 1 ? " was" : "s were"} edited by hand (${which}${n > 3 ? ", ..." : ""}).\n\nReplace your edits with the formatted citation? OK replaces them, Cancel keeps them.`,
 	);
-	return keep ? "keep" : "overwrite";
+	return replace ? "overwrite" : "keep";
+}
+
+// ---------------------------------------------------------------- damaged citation fields
+
+let unreadableEl: HTMLElement | null = null;
+
+/** Damaged fields are left out of the numbering and the bibliography: say so until they are gone, and offer to show one. */
+function showUnreadable(fields: UnreadableField[]) {
+	unreadableEl?.remove();
+	unreadableEl = null;
+	const first = fields[0];
+	if (!first) return;
+	const one = fields.length === 1;
+	unreadableEl = h(
+		"section",
+		{ id: "unreadable", class: "card", role: "alert" },
+		h("h3", {}, "Damaged citation fields"),
+		h(
+			"div",
+			{ class: "small" },
+			`${fields.length} ${one ? "field" : "fields"} in this document cannot be read, so ${one ? "it is" : "they are"} left out of the numbering and the bibliography. Delete ${one ? "it" : "them"} in the document and insert again.`,
+		),
+		h(
+			"div",
+			{ class: "row", style: "margin-top:8px" },
+			h(
+				"button",
+				{
+					class: "primary",
+					onclick: () =>
+						void app.host.call("doc.select", { ref: first }).catch((e) => toast(e instanceof Error ? e.message : String(e), true)),
+				},
+				one ? "Show it" : "Show the first one",
+			),
+			h("button", { class: "ghost", onclick: () => showUnreadable([]) }, "Dismiss"),
+		),
+	);
+	const header = document.querySelector("#app > header");
+	if (header) header.after(unreadableEl);
+	else $("app").prepend(unreadableEl);
+	if (isBusy) lockButtons(unreadableEl);
 }
 
 // ---------------------------------------------------------------- slow-update prompt (Zotero 15 s delay prompt)
@@ -626,6 +680,7 @@ async function onCursor(c: any) {
 		cursorDoc = null;
 		cursorView = null;
 		hideDelayPrompt();
+		showUnreadable([]);
 		renderDocLine();
 		renderCited();
 		return;
@@ -634,6 +689,7 @@ async function onCursor(c: any) {
 	if (doc !== cursorDoc) {
 		cursorDoc = doc;
 		hideDelayPrompt();
+		showUnreadable([]);
 		void refreshDocState();
 	}
 	let view: CitationView | null = null;
@@ -1058,6 +1114,7 @@ async function main() {
 	}
 	app = new App(host);
 	app.onSuggestDelayUpdates = () => showDelayPrompt();
+	app.onUnreadable = showUnreadable;
 	// the search box and buttons work at once; the first calls answer in parallel (calls that do not need Word run on a
 	// worker thread in the add-in). Light init: no item count and no Zinc probe, which is asked afterwards.
 	const ready = app.init(true).catch((e) => toast(e instanceof Error ? e.message : String(e), true, 10000));

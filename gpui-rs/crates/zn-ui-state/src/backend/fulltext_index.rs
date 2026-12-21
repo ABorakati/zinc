@@ -141,6 +141,11 @@ mod native {
     ) -> CoreResult<IndexReport> {
         use zn_search::extract::service::ExtractSkip;
 
+        {
+            // Annotation edits a killed Zinc never got to index.
+            let _lock = INDEX_WRITES.lock().unwrap_or_else(|error| error.into_inner());
+            crate::backend::reader_annotations::index_stale_annotations(db)?;
+        }
         let rows = db.query_rows(
             "SELECT a.item_key FROM attachments a JOIN items i ON i.key = a.item_key
              WHERE a.path IS NOT NULL AND a.path <> '' AND i.deleted = 0

@@ -12,11 +12,17 @@ use zn_base::http::{error_response, json_response, read_json_body};
 use crate::sync::apply::{RemoteChanges, apply_changes_with};
 use crate::sync::build::{build_push_with, complete_push, main_db_file, pending_count};
 use crate::sync::protocol::{
-    ZoteroAppState, ZoteroReader, ZoteroWriter, is_zotero_locked_error,
+    ZoteroAppState, ZoteroDelete, ZoteroReader, ZoteroWriter, is_zotero_locked_error,
 };
+use crate::websync::state::ZOTERO_LOCAL_SOURCE_KEY;
+use crate::zotero_db::reader::KnownKeys;
 use zn_base::traits::{Clock, FsBackend, SqlBackend, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_base::util::platform_dirs::join_path;
+
+/// `sync_state` key: `type:key` of baselines that the Zotero database in use may never have had. A
+/// read that does not find them says nothing about a deletion.
+const UNSEEN_KEY: &str = "zotero_local_unseen";
 
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
@@ -271,15 +277,84 @@ impl SyncService {
         }
     }
 
+    /// My Library's objects that `sync_base` says were once the same here and in Zotero.
+    fn known_keys(&self, db: &dyn SqlBackend) -> CoreResult<KnownKeys> {
+        let unseen = self.get_state(db, UNSEEN_KEY)?;
+        let rows = db.query_rows(
+            "SELECT b.type, b.key FROM sync_base b
+             WHERE b.type || ':' || b.key NOT IN (SELECT value FROM json_each(?))
+               AND CASE b.type
+                 WHEN 'item' THEN EXISTS (SELECT 1 FROM items WHERE key = b.key AND library_id = 1)
+                 WHEN 'collection' THEN EXISTS (SELECT 1 FROM collections WHERE key = b.key AND library_id = 1)
+                 ELSE EXISTS (SELECT 1 FROM annotations a JOIN items i ON i.key = a.attachment_key
+                              WHERE a.key = b.key AND i.library_id = 1)
+               END",
+            &[SqlValue::Text(unseen.unwrap_or_else(|| "[]".to_owned()))],
+        )?;
+        let mut known = KnownKeys::default();
+        for row in &rows {
+            let (Some(kind), Some(key)) = (row.get_str("type"), row.get_str("key")) else {
+                continue;
+            };
+            let set = match kind {
+                "item" => &mut known.item,
+                "collection" => &mut known.collection,
+                _ => &mut known.annotation,
+            };
+            set.insert(key.to_owned());
+        }
+        Ok(known)
+    }
+
+    /// The part of `missing` that Zotero erased. That is so only while the reads stay with one
+    /// database: after another data folder, a new database or a zotero.org sync, what is missing
+    /// may never have been there, so it is set aside for good.
+    fn erased_in_zotero(
+        &self,
+        db: &dyn SqlBackend,
+        database: &str,
+        missing: Option<Vec<ZoteroDelete>>,
+    ) -> CoreResult<Vec<ZoteroDelete>> {
+        let source = format!("{}\n{database}", self.opts.data_dir);
+        let same = self.get_state(db, ZOTERO_LOCAL_SOURCE_KEY)?.as_deref() == Some(source.as_str());
+        match missing {
+            Some(missing) if same => return Ok(missing),
+            Some(missing) => {
+                if !missing.is_empty() {
+                    let mut unseen: Vec<String> = match self.get_state(db, UNSEEN_KEY)? {
+                        Some(raw) => serde_json::from_str(&raw)?,
+                        None => Vec::new(),
+                    };
+                    unseen.extend(
+                        missing
+                            .iter()
+                            .map(|d| format!("{}:{}", d.entity_type.as_str(), d.key)),
+                    );
+                    self.set_state(db, UNSEEN_KEY, Some(&serde_json::to_string(&unseen)?))?;
+                }
+                self.set_state(db, ZOTERO_LOCAL_SOURCE_KEY, Some(&source))?;
+            }
+            // A copy of another database: baselines from now on no longer all come from one.
+            None if !same => self.set_state(db, ZOTERO_LOCAL_SOURCE_KEY, None)?,
+            None => {}
+        }
+        Ok(Vec::new())
+    }
+
     /// Read Zotero's changes into Zinc. Reader/apply failures land in `pull_error`.
     pub fn pull(&self, db: &dyn SqlBackend) -> CoreResult<()> {
         self.enter_active();
         let res = (|| -> CoreResult<()> {
             let since = self.get_state(db, "last_pull_at")?;
-            let ch = self.reader.changes_since(since.as_deref())?;
+            let known = self.known_keys(db)?;
+            let ch = self
+                .reader
+                .changes_since_with_known(since.as_deref(), Some(&known))?;
+            let mut deletes = ch.deletes;
+            deletes.extend(self.erased_in_zotero(db, &ch.database, ch.missing)?);
             let remote = RemoteChanges {
                 upserts: ch.upserts,
-                deletes: ch.deletes,
+                deletes,
             };
             let now = self.now_iso(db);
             let report = {
@@ -791,11 +866,18 @@ mod tests {
         batches: Vec<Vec<ZoteroWrite>>,
         running: bool,
         zotero_dir: String,
+        /// Item keys the next reads no longer find in Zotero.
+        gone: Vec<String>,
+        database: &'static str,
     }
 
     struct FakeReader(Rc<RefCell<FakeState>>);
     impl ZoteroReader for FakeReader {
-        fn changes_since(&self, since: Option<&str>) -> CoreResult<ZoteroChanges> {
+        fn changes_since_with_known(
+            &self,
+            since: Option<&str>,
+            known: Option<&KnownKeys>,
+        ) -> CoreResult<ZoteroChanges> {
             let mut st = self.0.borrow_mut();
             st.since.push(since.map(str::to_owned));
             if let Some(err) = &st.fail {
@@ -805,10 +887,22 @@ mod tests {
             let at = format!("at-{}", st.seq);
             let upserts = std::mem::take(&mut st.upserts);
             let deletes = std::mem::take(&mut st.deletes);
+            let missing: Option<Vec<ZoteroDelete>> = known.map(|k| {
+                st.gone
+                    .iter()
+                    .filter(|key| k.item.contains(*key))
+                    .map(|key| ZoteroDelete {
+                        entity_type: EntityType::Item,
+                        key: key.clone(),
+                    })
+                    .collect()
+            });
             Ok(ZoteroChanges {
                 at,
                 upserts,
                 deletes,
+                missing,
+                database: st.database.to_owned(),
             })
         }
     }
@@ -917,6 +1011,8 @@ mod tests {
             batches: Vec::new(),
             running: false,
             zotero_dir: zotero_dir.clone(),
+            gone: Vec::new(),
+            database: "first",
         }));
         let clock_ms = Rc::new(RefCell::new(1_780_308_000_000)); // 2026-06-01T10:00:00Z approx
 
@@ -1194,6 +1290,38 @@ mod tests {
                 .exists()
         );
         assert!(outbox(&r.db).is_empty());
+    }
+
+    #[test]
+    fn an_item_gone_from_zotero_without_a_log_entry_is_erased_here() {
+        let r = make_rig();
+        for key in ["ERASED01", "KEPT0001", "OTHER001"] {
+            push_item(
+                &r.fake,
+                key,
+                json!({ "itemType": "journalArticle", "title": key }),
+                "2026-06-01T10:00:00Z",
+            );
+        }
+        r.svc.pull(&r.db).unwrap();
+        let here = |key: &str| {
+            !r.db
+                .query_rows("SELECT 1 FROM items WHERE key = ?", &[SqlValue::Text(key.into())])
+                .unwrap()
+                .is_empty()
+        };
+
+        r.fake.borrow_mut().gone = vec!["ERASED01".into()];
+        r.svc.pull(&r.db).unwrap();
+        assert!(!here("ERASED01"));
+        assert!(here("KEPT0001"));
+
+        // another Zotero database never had it: that is not a deletion, then or later
+        r.fake.borrow_mut().database = "second";
+        r.fake.borrow_mut().gone = vec!["OTHER001".into()];
+        r.svc.pull(&r.db).unwrap();
+        r.svc.pull(&r.db).unwrap();
+        assert!(here("OTHER001"));
     }
 
     #[test]

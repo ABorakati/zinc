@@ -17,7 +17,10 @@ use zn_base::error::{CoreError, CoreResult};
 
 use crate::appearance::{AppearanceSpec, build_appearance_stream};
 use crate::crypt::StreamKind;
-use crate::read::{PdfDocument, PdfObject, dict_get, dict_set, has_digital_signature, normalize_rect, round3};
+use crate::read::{
+    PdfDocument, PdfObject, dict_get, dict_set, has_digital_signature, identified_annotation,
+    normalize_rect, round3,
+};
 use crate::{PdfAnnotation, WriteAnnotationsOptions};
 
 /// Append annotations onto `pdf_bytes` via a PDF incremental update with `/AP /N` appearances.
@@ -110,19 +113,16 @@ pub(crate) fn sync_annotations(
                     if !incoming_ids.is_empty() || !deleted_keys.is_empty() {
                         if let Ok(existing_obj) = doc.deref(&item) {
                             if let Some(existing_dict) = existing_obj.as_dict().map(<[_]>::to_vec) {
-                                if let Some(id) = doc.extract_annotation_id(&existing_dict) {
+                                let id = doc.extract_annotation_id(&existing_dict).or_else(|| {
+                                    identified_annotation(&mut doc, &existing_dict, page)
+                                        .map(|a| a.id)
+                                });
+                                if let Some(id) = id {
                                     let norm = id.strip_prefix("Zotero-").unwrap_or(&id);
                                     if incoming_ids.contains(norm)
                                         || deleted_keys.contains(&id)
                                         || deleted_keys.contains(norm)
                                     {
-                                        should_remove = true;
-                                    }
-                                } else if let Some(nm) = dict_get(&existing_dict, "NM")
-                                    .and_then(PdfObject::as_bytes)
-                                    .map(crate::read::decode_pdf_string)
-                                {
-                                    if deleted_keys.contains(&nm) {
                                         should_remove = true;
                                     }
                                 }

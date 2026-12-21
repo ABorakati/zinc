@@ -920,9 +920,7 @@ pub(crate) fn read_annotations_result_with_password(
                 has_any_annotations = true;
             }
 
-            if let Some(mut ann) =
-                extract_single_annotation(&mut doc, &annot_dict, subtype, page.page_index, page.view)
-            {
+            if let Some(mut ann) = identified_annotation(&mut doc, &annot_dict, page) {
                 if let Some(label) = page_labels.get(page.page_index) {
                     ann.page_label = Some(label.clone());
                 }
@@ -959,6 +957,47 @@ fn is_markup_subtype(subtype: &str) -> bool {
             | "Sound"
             | "Redact"
     )
+}
+
+/// The supported annotation `dict` on `page`, with an id even when the file gives it none.
+pub(crate) fn identified_annotation(
+    doc: &mut PdfDocument<'_>,
+    dict: &[(String, PdfObject)],
+    page: &PageInfo,
+) -> Option<PdfAnnotation> {
+    let subtype = dict_get(dict, "Subtype").and_then(PdfObject::as_name)?;
+    let mut annotation =
+        extract_single_annotation(doc, dict, subtype, page.page_index, page.view)?;
+    if annotation.id.is_empty() {
+        annotation.id = derived_annotation_id(page, subtype, &annotation);
+    }
+    Some(annotation)
+}
+
+/// An id that stays the same on every read: the page, then a hash of the type, place and note.
+/// The page is named by its object number, which survives removing other pages.
+fn derived_annotation_id(page: &PageInfo, subtype: &str, annotation: &PdfAnnotation) -> String {
+    let page_ref = if page.obj_num == 0 {
+        page.page_index as u64
+    } else {
+        u64::from(page.obj_num)
+    };
+    let position = &annotation.position;
+    let numbers = position
+        .rects
+        .iter()
+        .flatten()
+        .flatten()
+        .chain(position.paths.iter().flatten().flatten());
+    // FNV-1a.
+    let hash = subtype
+        .bytes()
+        .chain(numbers.flat_map(|n| n.to_bits().to_le_bytes()))
+        .chain(annotation.comment.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{}{page_ref}-{hash:016x}", crate::DERIVED_ID_PREFIX)
 }
 
 fn extract_single_annotation(

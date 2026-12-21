@@ -89,6 +89,16 @@ pub fn integration_dialog_desired_size(
     }
 }
 
+/// Padding (16 + 16) and border (1 + 1) around the content of the standalone window.
+const ROOT_FRAME_H: f32 = 34.0;
+
+/// The standalone window's height on a screen with `screen_h` usable pixels: `wanted`, or less
+/// so that the window and a title bar still fit.
+fn fit_window_height(wanted: f32, screen_h: Option<f32>) -> f32 {
+    const TITLE_BAR_H: f32 = 40.0;
+    screen_h.map_or(wanted, |screen| wanted.min(screen - TITLE_BAR_H))
+}
+
 const MAX_CITATION_RESULTS: usize = 40;
 const MAX_ANNOTATION_RESULTS: usize = 60;
 const MAX_LIBRARY_BROWSER_ITEMS: usize = 200;
@@ -312,6 +322,9 @@ pub struct IntegrationDialogView {
     standalone: bool,
     last_window_title: Option<&'static str>,
     last_window_size: Option<(f32, f32)>,
+    /// Set while the screen is too short for the standalone window: the height its content
+    /// keeps, and scrolls in.
+    scrolled_content_h: Option<f32>,
     /// Where the desktop draws no title bar (GNOME on Wayland), the strip along the top of the
     /// standalone window moves it.
     window_drag: WindowDragState,
@@ -395,6 +408,7 @@ impl IntegrationDialogView {
             standalone,
             last_window_title: None,
             last_window_size: None,
+            scrolled_content_h: None,
             window_drag: WindowDragState::default(),
         }
     }
@@ -609,25 +623,43 @@ impl Render for IntegrationDialogView {
                         window.set_window_title(title);
                         self.last_window_title = Some(title);
                     }
-                    let desired = integration_dialog_desired_size(&p.kind, has_cluster, has_bib);
+                    let (w, h) = integration_dialog_desired_size(&p.kind, has_cluster, has_bib);
+                    // The window grows with large interface text, so its rows still fit.
+                    let desired = (crate::grow(theme.scale, w), crate::grow(theme.scale, h));
                     if self.last_window_size != Some(desired) {
+                        let screen_h = window
+                            .display(cx)
+                            .map(|d| f32::from(d.visible_bounds().size.height));
+                        let height = fit_window_height(desired.1, screen_h);
+                        self.scrolled_content_h =
+                            (height < desired.1).then_some(desired.1 - ROOT_FRAME_H);
                         let cur = window.viewport_size();
                         let cur_w = f32::from(cur.width);
                         let cur_h = f32::from(cur.height);
-                        if (cur_w - desired.0).abs() > 2.0 || (cur_h - desired.1).abs() > 2.0 {
-                            window.resize(gpui::size(px(desired.0), px(desired.1)));
+                        if (cur_w - desired.0).abs() > 2.0 || (cur_h - height).abs() > 2.0 {
+                            window.resize(gpui::size(px(desired.0), px(height)));
                         }
                         self.last_window_size = Some(desired);
                     }
                     let payload_json = p.payload.to_string();
-                    self.render_integration_dialog(
+                    let content = self.render_integration_dialog(
                         &p.id,
                         &p.secret,
                         &p.kind,
                         &payload_json,
                         &theme,
                         cx,
-                    )
+                    );
+                    match self.scrolled_content_h {
+                        Some(full_h) => div()
+                            .id("integration-dialog-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(div().flex().flex_col().h(px(full_h)).child(content))
+                            .into_any_element(),
+                        None => content,
+                    }
                 }
                 None => div()
                     .flex()
@@ -1880,7 +1912,7 @@ impl IntegrationDialogView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .h(px(26.))
+                                .h(px(crate::grow(theme.scale, 26.)))
                                 .px(px(8.))
                                 .rounded(px(theme.radius_md))
                                 .border_1()
@@ -1911,7 +1943,7 @@ impl IntegrationDialogView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .h(px(26.))
+                                .h(px(crate::grow(theme.scale, 26.)))
                                 .px(px(8.))
                                 .rounded(px(theme.radius_md))
                                 .border_1()
@@ -1947,7 +1979,7 @@ impl IntegrationDialogView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .h(px(26.))
+                                .h(px(crate::grow(theme.scale, 26.)))
                                 .px(px(8.))
                                 .rounded(px(theme.radius_md))
                                 .border_1()
@@ -2167,7 +2199,7 @@ impl IntegrationDialogView {
                         .items_center()
                         .justify_center()
                         .gap(px(4.))
-                        .h(px(26.))
+                        .h(px(crate::grow(theme.scale, 26.)))
                         .px(px(8.))
                         .rounded(px(6.))
                         .cursor_pointer()
@@ -2278,7 +2310,7 @@ impl IntegrationDialogView {
                     .items_center()
                     .justify_center()
                     .gap(px(5.))
-                    .h(px(24.))
+                    .h(px(crate::grow(theme.scale, 24.)))
                     .px(px(8.))
                     .rounded(px(5.))
                     .cursor_pointer()
@@ -2374,7 +2406,7 @@ impl IntegrationDialogView {
                         .flex()
                         .items_center()
                         .gap(px(6.))
-                        .h(px(26.))
+                        .h(px(crate::grow(theme.scale, 26.)))
                         .pl(px(8.))
                         .pr(px(4.))
                         .rounded(px(6.))
@@ -2388,7 +2420,7 @@ impl IntegrationDialogView {
                         }))
                         .child(
                             div()
-                                .max_w(px(220.))
+                                .max_w(px(crate::grow(theme.scale, 220.)))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -2449,7 +2481,7 @@ impl IntegrationDialogView {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .h(px(24.))
+                        .h(px(crate::grow(theme.scale, 24.)))
                         .pl(px(7.))
                         .pr(px(3.))
                         .rounded(px(6.))
@@ -2465,7 +2497,7 @@ impl IntegrationDialogView {
                         )
                         .child(
                             div()
-                                .max_w(px(200.))
+                                .max_w(px(crate::grow(theme.scale, 200.)))
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
@@ -2591,7 +2623,7 @@ impl IntegrationDialogView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .h(px(20.))
+                                .h(px(crate::grow(theme.scale, 20.)))
                                 .px(px(6.))
                                 .rounded_full()
                                 .border_1()
@@ -2949,7 +2981,7 @@ impl IntegrationDialogView {
                     .flex()
                     .flex_col()
                     .flex_none()
-                    .w(px(185.))
+                    .w(px(crate::grow(theme.scale, 185.)))
                     .gap(px(2.))
                     .when(self.standalone, |d| d.h_full().min_h(px(120.)))
                     .when(!self.standalone, |d| d.max_h(px(220.)))
@@ -3385,7 +3417,7 @@ impl IntegrationDialogView {
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .h(px(21.))
+                        .h(px(crate::grow(theme.scale, 21.)))
                         .px(px(7.))
                         .rounded_full()
                         .border_1()
@@ -3857,7 +3889,7 @@ impl IntegrationDialogView {
                 div()
                     .id(("integration-locale", idx))
                     .flex()
-                    .h(px(26.))
+                    .h(px(crate::grow(theme.scale, 26.)))
                     .items_center()
                     .rounded(px(6.))
                     .border_1()
@@ -3955,7 +3987,7 @@ impl IntegrationDialogView {
                                 div()
                                     .id("integration-note-footnotes")
                                     .flex()
-                                    .h(px(26.))
+                                    .h(px(crate::grow(theme.scale, 26.)))
                                     .items_center()
                                     .rounded(px(6.))
                                     .px(px(10.))
@@ -3984,7 +4016,7 @@ impl IntegrationDialogView {
                                 div()
                                     .id("integration-note-endnotes")
                                     .flex()
-                                    .h(px(26.))
+                                    .h(px(crate::grow(theme.scale, 26.)))
                                     .items_center()
                                     .rounded(px(6.))
                                     .px(px(10.))
@@ -5678,6 +5710,13 @@ mod tests {
             creators: None,
             tags: None,
         }
+    }
+
+    #[test]
+    fn the_standalone_window_is_never_taller_than_the_screen() {
+        assert_eq!(fit_window_height(660.0, Some(1040.0)), 660.0);
+        assert_eq!(fit_window_height(846.0, Some(728.0)), 688.0);
+        assert_eq!(fit_window_height(846.0, None), 846.0);
     }
 
     #[test]

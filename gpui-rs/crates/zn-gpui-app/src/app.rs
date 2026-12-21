@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::{
     actions, div, prelude::*, px, relative, rgba, Action, AnyElement, App, ClickEvent, Context,
     CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString,
-    Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Render, SharedString, Window,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_chrome::{
@@ -71,6 +71,10 @@ actions!(
         OpenShortcutHelp,
         SyncNow,
         OpenSyncStatus,
+        FocusSidebar,
+        NewNote,
+        ImportLibrary,
+        ImportClipboard,
     ]
 );
 
@@ -86,6 +90,10 @@ const ACTION_COMMANDS: &[&str] = &[
     "app.toggle_sidebar",
     "app.toggle_item_pane",
     "app.toggle_menubar",
+    "app.focus_sidebar",
+    "library.new_note",
+    "library.import",
+    "library.import_clipboard",
 ];
 
 fn action_for_command(id: &str) -> Option<Box<dyn Action>> {
@@ -99,6 +107,10 @@ fn action_for_command(id: &str) -> Option<Box<dyn Action>> {
         "app.toggle_sidebar" => Box::new(ToggleSidebar),
         "app.toggle_item_pane" => Box::new(ToggleItemPane),
         "app.toggle_menubar" => Box::new(ToggleMenubar),
+        "app.focus_sidebar" => Box::new(FocusSidebar),
+        "library.new_note" => Box::new(NewNote),
+        "library.import" => Box::new(ImportLibrary),
+        "library.import_clipboard" => Box::new(ImportClipboard),
         _ => return None,
     })
 }
@@ -302,6 +314,78 @@ fn tab_icon_and_title(tab: &ActiveTab, st: &AppState) -> (&'static str, SharedSt
 /// A window's should-close checks: `true` lets the window close.
 pub type CloseRequest = Rc<dyn Fn(&mut Window, &mut App) -> bool>;
 
+/// Why the window shows no library, in the words the person reads.
+pub struct StartupError {
+    pub title: &'static str,
+    /// The library file concerned.
+    pub path: String,
+    pub reason: String,
+}
+
+/// Escape: close whatever is open on top (notifications, a menu, the tab switcher, a question, a
+/// dialog). Returns `false` when nothing is open.
+fn dismiss_overlay(
+    state: &Entity<AppState>,
+    overlay_host: &Entity<OverlayHostView>,
+    cx: &mut App,
+) -> bool {
+    let mut closed = false;
+    let mut dialog_open = false;
+    state.update(cx, |s, cx| {
+        if s.notification_tray_open {
+            s.close_notification_tray(cx);
+            closed = true;
+        } else if s.open_menu.take().is_some() {
+            closed = true;
+            cx.notify();
+        } else if s.tabs_switcher_open {
+            s.close_tabs_switcher(cx);
+            closed = true;
+        } else if s.pending_group_attachment_confirm.is_some() {
+            s.cancel_pending_external_attachment(cx);
+            closed = true;
+        } else {
+            dialog_open = s.open_dialog.is_some();
+        }
+    });
+    if dialog_open {
+        // The dialog's own cancel rules: the first-run page stays until a library is chosen, and
+        // whoever asked a question is told it was cancelled.
+        overlay_host.update(cx, |host, cx| host.close_dialog(cx));
+    }
+    closed || dialog_open
+}
+
+/// Run `task` from a foreground task of its own, outside the borrow of the app that is held now.
+/// For calls that run a message loop of their own, such as the Windows drag-and-drop: GPUI's tasks
+/// run inside that loop and each of them borrows the app.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_after_app_borrow(cx: &mut App, task: impl FnOnce() + 'static) {
+    cx.spawn(async move |_| task()).detach();
+}
+
+/// Tooltip of the status bar's local connection indicator.
+struct StatusTooltip(SharedString);
+
+impl Render for StatusTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<ThemeTokens>();
+        div()
+            .max_w(px(320.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(theme.radius_md))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.sm_shadow())
+            .font_family(theme.font_sans.clone())
+            .text_size(px(11.5 * theme.scale))
+            .text_color(theme.popover_foreground)
+            .child(self.0.clone())
+    }
+}
+
 /// Maximum number of inactive, still-open PDF tabs kept warm in memory (parsed PDF +
 /// `DocumentIntelligence` + `ReadingViewCache` + currently visible page bitmaps) for instant
 /// tab switches.
@@ -369,6 +453,8 @@ pub struct ZincApp {
     /// The checks the desktop's close button runs (`Window::on_window_should_close`), run by the
     /// close button Zinc draws when the desktop draws no title bar. `None` closes straight away.
     close_request: Option<CloseRequest>,
+    /// Shown in place of the library until another one is chosen.
+    startup_error: Option<StartupError>,
     /// Standalone floating OS window hosting the active word-processor dialog (`Add Citation`,
     /// `Document Preferences`, `Edit Bibliography`) so the main library window stays hidden/behind.
     #[cfg(not(target_arch = "wasm32"))]
@@ -702,10 +788,10 @@ pub fn open_secondary_main_window(
             })
             .detach();
 
-        let pane = view.item_pane().downgrade();
+        let app_view = cx.entity().downgrade();
         let should_close: CloseRequest = Rc::new(move |_window, cx| {
             hot_call(|| {
-                let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+                let _ = app_view.update(cx, |view, cx| view.flush_pending_edits(cx));
                 if open_main_window_count(cx) <= 1 {
                     state_close.update(cx, |st, _| st.stop_services());
                 }
@@ -1216,7 +1302,13 @@ impl ZincApp {
                 };
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((plain, html)) = drag {
-                    let _ = crate::win_native::begin_ole_quick_copy_drag(&plain, &html);
+                    start_after_app_borrow(cx, move || {
+                        if let Err(err) =
+                            crate::win_native::begin_ole_quick_copy_drag(&plain, &html)
+                        {
+                            log::warn!("zinc-gpui: drag out failed: {err}");
+                        }
+                    });
                 }
                 #[cfg(target_arch = "wasm32")]
                 let _ = drag;
@@ -1269,6 +1361,7 @@ impl ZincApp {
             #[cfg(not(target_arch = "wasm32"))]
             explicit_quit: None,
             close_request: None,
+            startup_error: None,
             #[cfg(not(target_arch = "wasm32"))]
             integration_dialog_window: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1313,6 +1406,7 @@ impl ZincApp {
         #[cfg(not(target_arch = "wasm32"))]
         cx.on_app_quit(|this: &mut Self, cx| {
             hot_call(|| {
+                this.flush_pending_edits(cx);
                 zn_ui_reader::session_and_ops::flush_reader_sessions_now();
                 this.state
                     .update(cx, |st, _| st.flush_standalone_bib_on_quit());
@@ -1944,34 +2038,59 @@ impl ZincApp {
         });
     }
 
-    fn on_dismiss_overlay(&mut self, _: &DismissOverlay, _: &mut Window, cx: &mut Context<Self>) {
-        let mut closed_overlay = false;
+    fn on_focus_sidebar(&mut self, _: &FocusSidebar, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
-            if s.notification_tray_open {
-                s.close_notification_tray(cx);
-                closed_overlay = true;
-                return;
+            let library_shown = match &s.tab_split {
+                Some(split) => {
+                    split.primary == ActiveTab::Library || split.secondary == ActiveTab::Library
+                }
+                None => s.active_tab == ActiveTab::Library,
+            };
+            if !library_shown {
+                let tab = s.active_library_tab_id.clone();
+                s.activate_library_tab(tab.as_deref(), cx);
             }
-            if s.open_menu.take().is_some() {
-                closed_overlay = true;
-                cx.notify();
-                return;
-            }
-            if s.tabs_switcher_open {
-                s.close_tabs_switcher(cx);
-                closed_overlay = true;
-                return;
-            }
-            if s.pending_group_attachment_confirm.is_some() {
-                s.cancel_pending_external_attachment(cx);
-                closed_overlay = true;
-                return;
-            }
-            if s.open_dialog.take().is_some() {
-                closed_overlay = true;
+            if !s.left_open {
+                s.left_open = true;
+                s.save_prefs_now();
                 cx.notify();
             }
         });
+        // A narrow window shows one side pane at a time: make it this one, and do not let the
+        // next frame read the change above as a second toggle.
+        if self.last_viewport_narrow {
+            self.narrow_open_pane = Some(PaneSlot::Sidebar);
+            self.last_observed_left_open = true;
+        }
+        let handle = self.focus_handle_for_slot(PaneSlot::Sidebar, cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn on_new_note(&mut self, _: &NewNote, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.create_and_open_note_tab(None, None, cx);
+        });
+    }
+
+    fn on_import_library(&mut self, _: &ImportLibrary, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.run_menu_action(MenuAction::OpenImportDialog, cx);
+        });
+    }
+
+    fn on_import_clipboard(&mut self, _: &ImportClipboard, _: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.import_from_clipboard(cx);
+        });
+    }
+
+    fn on_dismiss_overlay(&mut self, _: &DismissOverlay, _: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.state.update(cx, |st, cx| st.dismiss_plugin_ui(cx)) {
+            return;
+        }
+        let closed_overlay = dismiss_overlay(&self.state, &self.overlay_host, cx);
         if !closed_overlay && self.dock_layout.edit_mode {
             self.dock_layout.edit_mode = false;
             self.sync_section_state(cx);
@@ -3143,7 +3262,7 @@ impl ZincApp {
         };
         let show_layout_label = eff_w >= 640.0;
         let show_sync_label = eff_w >= 500.0;
-        let show_conn_label = eff_w >= 430.0;
+        let show_conn_label = eff_w >= 560.0;
         let tight = eff_w < 500.0;
 
         let count_text = {
@@ -3164,10 +3283,17 @@ impl ZincApp {
         } else {
             with_alpha(theme.muted_foreground, 0.45)
         };
-        let conn_label = if services_connected {
-            "Connected"
+        // This is about the server on this computer only, not the network or sync.
+        let (conn_label, conn_hint) = if services_connected {
+            (
+                "Browser & Word ready",
+                "The browser connector and word processors can reach Zinc.",
+            )
         } else {
-            "Offline"
+            (
+                "Browser & Word unavailable",
+                "The browser connector and word processors cannot reach Zinc.",
+            )
         };
 
         let mut conn_pill = div()
@@ -3181,6 +3307,7 @@ impl ZincApp {
             .px(px(if show_conn_label { 7. } else { 5. }))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
+            .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(conn_hint.into())).into())
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                 this.state.update(cx, |s, cx| {
                     s.open_settings(Some("integrations"), cx);
@@ -3868,7 +3995,7 @@ impl ZincApp {
             SplitTabOrientation::Vertical => (viewport_w - divider_px).max(200.0),
             SplitTabOrientation::Horizontal => {
                 let viewport_h: f32 = window.viewport_size().height.into();
-                let topbar_h = if show_menubar { 68.0 } else { 40.0 };
+                let topbar_h = zn_ui_chrome::top_bar_height(theme.scale, show_menubar);
                 let status_h = 24.0;
                 (viewport_h - topbar_h - status_h - divider_px).max(160.0)
             }
@@ -4121,8 +4248,13 @@ impl ZincApp {
                 self.section_panes.insert(section, view);
             }
         }
-        self.section_panes
-            .retain(|k, _| docked_sections.contains(k));
+        self.section_panes.retain(|section, pane| {
+            let docked = docked_sections.contains(section);
+            if !docked {
+                pane.update(cx, |pane, cx| pane.flush_pending_edits(cx));
+            }
+            docked
+        });
 
         let theme = cx.global::<ThemeTokens>().clone();
         let (
@@ -4272,7 +4404,7 @@ impl ZincApp {
                 .collect();
             for closed_id in closed_notes {
                 if let Some(nv) = self.note_tab_views.remove(&closed_id) {
-                    nv.update(cx, |v, cx| v.flush_pending_edits(cx));
+                    nv.update(cx, |v, cx| v.flush_pending(cx));
                 }
             }
             for vtab in &visible_tabs {
@@ -4703,6 +4835,16 @@ impl ZincApp {
             }
         };
 
+        // Choosing a library replaces the in-memory state, and the notice goes with it.
+        if self.startup_error.is_some() && self.state.read(cx).db_path != ":memory:" {
+            self.startup_error = None;
+        }
+        let startup_notice = self
+            .startup_error
+            .as_ref()
+            .map(|error| Self::render_startup_error(error, &theme, cx));
+
+        // Below the top bar, so the window can still be moved and closed.
         let main_area = div()
             .relative()
             .flex()
@@ -4715,7 +4857,8 @@ impl ZincApp {
             .child(main_content)
             .when(tab_drag_possible && tab_split.is_none(), |area| {
                 area.child(self.render_unsplit_tab_drop_zones(&active_tab, &theme, cx))
-            });
+            })
+            .when_some(startup_notice, |area, notice| area.child(notice));
 
         let close_request = self.close_request.clone();
         let root = div()
@@ -4739,6 +4882,10 @@ impl ZincApp {
             .on_action(cx.listener(Self::on_open_shortcut_help))
             .on_action(cx.listener(Self::on_sync_now))
             .on_action(cx.listener(Self::on_open_sync_status))
+            .on_action(cx.listener(Self::on_focus_sidebar))
+            .on_action(cx.listener(Self::on_new_note))
+            .on_action(cx.listener(Self::on_import_library))
+            .on_action(cx.listener(Self::on_import_clipboard))
             .on_action(cx.listener(Self::on_dismiss_overlay))
             // The window's own close button (see `window_frame`). Not a `cx.listener`: the
             // should-close checks read this view.
@@ -4793,6 +4940,98 @@ impl ZincApp {
     /// as the desktop's close button.
     pub fn set_close_request(&mut self, close_request: CloseRequest) {
         self.close_request = Some(close_request);
+    }
+
+    /// Save every edit still waiting for its save delay: the item pane, the panels of sections
+    /// moved out of it, and the note tabs.
+    pub fn flush_pending_edits(&mut self, cx: &mut Context<Self>) {
+        for pane in std::iter::once(&self.item_pane).chain(self.section_panes.values()) {
+            pane.update(cx, |pane, cx| pane.flush_pending_edits(cx));
+        }
+        for note in self.note_tab_views.values() {
+            note.update(cx, |note, cx| note.flush_pending(cx));
+        }
+    }
+
+    /// Say why no library is shown, until the person chooses one.
+    pub fn show_startup_error(&mut self, error: StartupError) {
+        self.startup_error = Some(error);
+    }
+
+    fn choose_other_library(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a library file".into()),
+        });
+        let state = self.state.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.first()
+            {
+                // The app reports a library it cannot open in a message of its own.
+                let _ = state.update(cx, |st, cx| {
+                    st.open_first_run_library(&path.to_string_lossy(), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn render_startup_error(
+        error: &StartupError,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let actions = div().flex().flex_wrap().justify_center().gap(px(8.)).child(
+            button(
+                "startup-error-choose",
+                "Choose another library…",
+                None,
+                ButtonVariant::Primary,
+                30.,
+                theme,
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| this.choose_other_library(cx))),
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        let actions = actions.child(
+            button(
+                "startup-error-log",
+                "Open log",
+                None,
+                ButtonVariant::Outline,
+                30.,
+                theme,
+            )
+            .on_click(|_, _, cx| {
+                cx.open_with_system(&zn_ui_theme::telemetry::log_file_path());
+            }),
+        );
+        let line = |text: String| div().max_w(px(560.)).child(text);
+        div()
+            .id("startup-error")
+            .debug_selector(|| "startup-error".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .px(px(32.))
+            .bg(theme.background)
+            .child(
+                div()
+                    .text_size(px(18. * theme.scale))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(error.title),
+            )
+            .child(line(error.path.clone()).text_color(theme.muted_foreground))
+            .child(line(error.reason.clone()))
+            .child(actions)
     }
 }
 
@@ -5552,6 +5791,47 @@ mod tests {
         );
         assert!(tiny_sidebar.left_open && !tiny_sidebar.right_open);
         assert!((tiny_sidebar.sidebar_w - (440.0 * 0.36)).abs() < 0.01);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn drag_out_starts_only_after_the_app_borrow_is_released(cx: &mut gpui::TestAppContext) {
+        let started = Rc::new(std::cell::Cell::new(false));
+        cx.update(|cx| {
+            let flag = started.clone();
+            start_after_app_borrow(cx, move || flag.set(true));
+            assert!(
+                !started.get(),
+                "a message loop started here would run with the app borrowed"
+            );
+        });
+        cx.run_until_parked();
+        assert!(started.get());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn escape_keeps_the_first_run_page_until_a_library_is_chosen(cx: &mut gpui::TestAppContext) {
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:")
+            .expect("in-memory library");
+        let mut app_state =
+            AppState::open_with_backend(Box::new(db), ":memory:".to_owned(), true, false)
+                .expect("app state");
+        app_state.open_dialog = Some(ActiveDialog::FirstRun);
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let host = cx.update(|cx| cx.new(|cx| OverlayHostView::new(state.clone(), cx)));
+
+        assert!(cx.update(|cx| dismiss_overlay(&state, &host, cx)));
+        assert!(cx.read(|cx| matches!(
+            state.read(cx).open_dialog,
+            Some(ActiveDialog::FirstRun)
+        )));
+
+        state.update(cx, |st, _| st.open_dialog = Some(ActiveDialog::ShortcutHelp));
+        assert!(cx.update(|cx| dismiss_overlay(&state, &host, cx)));
+        assert!(cx.read(|cx| state.read(cx).open_dialog.is_none()));
+        assert!(!cx.update(|cx| dismiss_overlay(&state, &host, cx)));
     }
 
     #[test]

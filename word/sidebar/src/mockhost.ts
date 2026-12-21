@@ -79,6 +79,10 @@ export interface MockField {
 	start: number;
 	end: number;
 	note?: number;
+	/** the text the field sits in, when the host names it (LibreOffice) */
+	container?: string;
+	/** the field's note has text of the user's own, so doc.convert leaves the citation in it */
+	ownNoteText?: boolean;
 	/** characters of body text between the previous field of the same story and this one (default 1 in the main text, 3 between notes; 0 = touching) */
 	gap?: number;
 	/** document position the field was inserted at (doc.insert `at`); cursor inserts go last */
@@ -260,6 +264,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 					start: f.start,
 					end: f.end,
 					note: f.note ?? 0,
+					...(f.container === undefined ? {} : { container: f.container }),
 					...(f.tracked ? { tracked: true } : {}),
 				}));
 		},
@@ -355,11 +360,23 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 		"doc.convert": (p) => {
 			const f = find(p.ref);
 			if (f.kind !== "item") throw new Error("only citations can be converted");
+			if (f.story !== "main" && f.ownNoteText) return { ok: true, story: f.story, kept: true };
+			if (f.story !== "main") {
+				// as the add-ins: the new field goes just after the note's reference mark, so behind the citations still in the note
+				const at = fields.indexOf(f);
+				let last = at;
+				while (fields[last + 1]?.story === f.story && fields[last + 1]!.gap === 0) last++;
+				if (last > at) fields.splice(last, 0, ...fields.splice(at, 1));
+			}
 			f.story = storyOf(p.target === "inline" ? undefined : p.target);
 			if (p.code !== undefined) f.code = String(p.code).trim();
 			f.gap = f.story === "main" ? 1 : 3;
 			reindex();
 			return { ok: true, story: f.story };
+		},
+		"doc.select": (p) => {
+			state.cursor = fields.indexOf(find(p.ref));
+			return { ok: true };
 		},
 		"doc.getPrefs": () => ({ xml: state.prefsXml }),
 		"doc.setPrefs": (p) => {

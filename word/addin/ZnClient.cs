@@ -127,6 +127,11 @@ namespace ZoteroNext.Word
                 {
                     throw new InvalidOperationException("Could not reach Zinc at " + Settings.ApiBase() + " to format citations: " + e.Message);
                 }
+                catch (OperationCanceledException)   // HttpClient's timeout
+                {
+                    throw new InvalidOperationException("Zinc did not answer within " + (int)CiteHttp.Timeout.TotalSeconds +
+                        " s while formatting citations. Check that Zinc is not stuck, then try again.");
+                }
             }
         }
 

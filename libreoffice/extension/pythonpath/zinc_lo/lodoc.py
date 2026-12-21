@@ -25,6 +25,8 @@ CHAR_PROPS = ("CharCaseMap", "CharEscapement", "CharEscapementHeight", "CharPost
 STORY_CODE = {"main": 1, "fn": 2, "en": 3}
 BIBL_PARA_STYLE = "Bibliography 1"
 MM100_PER_PT = 2540.0 / 72.0
+NO_CITATION_HERE = "Citations and the bibliography cannot go in a header or footer. Move the cursor to the body text, a table, a frame or a note."
+NO_NOTE_HERE = "A footnote or endnote cannot be created in a frame, header or footer. Move the cursor to the body text or a table."
 
 
 def _pv(name, value):
@@ -39,13 +41,14 @@ def _err(msg):
 
 
 class _Entry:
-    __slots__ = ("name", "kind", "code", "section", "obj", "anchor", "text", "impl", "story", "container", "order", "tie", "note", "idx", "start", "end", "string")
+    __slots__ = ("name", "kind", "code", "section", "obj", "anchor", "text", "impl", "story", "container", "host", "spot", "order", "tie", "note", "idx", "start", "end", "string")
 
     def __init__(self, name, kind, code, section, obj, anchor):
         self.name, self.kind, self.code, self.section, self.obj, self.anchor = name, kind, code, section, obj, anchor
         self.text = anchor.getText()
         self.impl = self.text.getImplementationName()
-        self.story, self.container, self.order, self.tie, self.note = "main", "body", None, (0, 0, 0), 0
+        # container: the text the entry is in; host, spot: the same outside any note, and the entry's (or its note's) place there
+        self.story, self.container, self.host, self.spot, self.order, self.tie, self.note = "main", "body", "body", anchor, None, (0, 0), 0
         self.idx, self.start, self.end, self.string = 0, 0, 0, ""
 
 
@@ -208,33 +211,38 @@ class LoDoc:
         for _ in range(4):
             if impl == "SwXBodyText":
                 e.order = r
-                return
+                break
             if impl == "SwXFootnote":
-                if e.order is None and e.story == "main":
+                if e.story == "main":
                     endnote = t.supportsService("com.sun.star.text.Endnote")
                     e.story = "en" if endnote else "fn"
-                    e.container = (e.story, t.ReferenceId)
+                    e.container = "%s:%d" % (e.story, t.ReferenceId)
                     e.note = note_ids.get((e.story, t.ReferenceId), 0)
-                    e.tie = (1, 0, 0)
+                    e.spot = t.getAnchor()
                 r = t.getAnchor()
             elif impl == "SwXCell":
                 c = t.createTextCursorByRange(r)
                 table, cell = c.TextTable, c.Cell
-                if e.container == "body":
-                    row, col = codes.cell_order(cell.CellName)
-                    e.container = ("cell", table.getName(), cell.CellName)
-                    e.tie = (0, row, col)
+                if e.host == "body":
+                    e.host = "cell:%s:%s" % (table.getName(), cell.CellName)
+                    e.tie = codes.cell_order(cell.CellName)
                 r = table.getAnchor()
             elif impl == "SwXTextFrame":
-                if e.container == "body":
-                    e.container = ("frame", t.getName())
+                if e.host == "body":
+                    e.host = "frame:" + t.getName()
                 r = t.getAnchor()
+                if r is None:  # a frame fixed to a page: after everything else
+                    break
             else:
-                e.order = None  # header, footer, ...: after everything else, like Zotero
-                return
+                # header, footer, ...: after everything else, like Zotero. Each entry is walked on its own, since
+                # every header and footer is a separate text.
+                if e.host == "body":
+                    e.host = "other:" + e.name
+                break
             t = r.getText()
             impl = t.getImplementationName()
-        e.order = None
+        if e.story == "main":
+            e.container = e.host
 
     def _note_ids(self, d):
         ids = {}
@@ -260,21 +268,25 @@ class LoDoc:
             r = body.compareRegionStarts(a.order, b.order)
             if r:
                 return -r
+            if a.tie != b.tie:
+                return (a.tie > b.tie) - (a.tie < b.tie)
             if a.container == b.container:
                 return -a.text.compareRegionStarts(a.anchor, b.anchor)
-            return (a.tie > b.tie) - (a.tie < b.tie)
+            if a.host == b.host:  # notes of one table cell or frame: by where their anchors are
+                r = a.spot.getText().compareRegionStarts(a.spot, b.spot)
+                if r:
+                    return -r
+            return (a.story != "main") - (b.story != "main")
 
         entries.sort(key=functools.cmp_to_key(cmp))
         # per-story numbering (Word's Fields.Item index) and character positions: each container is walked once,
         # measuring only the text between one field and the next
         counters = {}
-        bases = {}
         walkers = {}
+        spans = []
         for e in entries:
             counters[e.story] = counters.get(e.story, 0) + 1
             e.idx = counters[e.story]
-            if e.container not in bases:
-                bases[e.container] = 0 if e.container == "body" or e.story != "main" else 1_000_000_000 * len(bases)
             w = walkers.get(e.container)
             if w is None:
                 cur = e.text.createTextCursor()
@@ -284,16 +296,18 @@ class LoDoc:
             cur.gotoRange(e.anchor.getStart(), True)
             w[1] += codes.clen(cur.getString())
             e.string = e.anchor.getString()
-            e.start = bases[e.container] + w[1]
-            e.end = e.start + codes.clen(e.string)
-            w[1] += codes.clen(e.string)
+            length = codes.clen(e.string)
+            spans.append((e.container, w[1], length))
+            w[1] += length
             cur.gotoRange(e.anchor.getEnd(), False)
+        for e, pos in zip(entries, codes.field_positions(spans)):
+            e.start, e.end = pos
         self._entries = entries
         return entries
 
     def fields(self, p=None):
         return [
-            {"story": e.story, "idx": e.idx, "kind": e.kind, "code": e.code, "text": codes.word_text(e.string), "start": e.start, "end": e.end, "note": e.note}
+            {"story": e.story, "idx": e.idx, "kind": e.kind, "code": e.code, "text": codes.word_text(e.string), "start": e.start, "end": e.end, "note": e.note, "container": e.container}
             for e in self._scan()
         ]
 
@@ -659,6 +673,28 @@ class LoDoc:
 
     # ------------------------------------------------------------------ inserting
 
+    @staticmethod
+    def _text_chain(text, rng):
+        """Implementation names from the text holding rng outwards, through tables and frames, to the body, note or header."""
+        chain = [text.getImplementationName()]
+        while chain[-1] in ("SwXCell", "SwXTextFrame"):
+            rng = text.createTextCursorByRange(rng).TextTable.getAnchor() if chain[-1] == "SwXCell" else text.getAnchor()
+            if rng is None:  # a frame fixed to a page
+                break
+            text = rng.getText()
+            chain.append(text.getImplementationName())
+        return chain
+
+    def _check_citable(self, text, rng):
+        if self._text_chain(text, rng)[-1] not in ("SwXBodyText", "SwXFootnote", "SwXTextFrame"):
+            raise _err(NO_CITATION_HERE)
+
+    def _check_note_host(self, text, rng):
+        """Writer creates footnotes and endnotes in the body and its tables only."""
+        chain = self._text_chain(text, rng)
+        if chain[-1] != "SwXBodyText" or "SwXTextFrame" in chain:
+            raise _err(NO_NOTE_HERE)
+
     def insert(self, p):
         d = self.doc()
         kind = p.get("kind") or "item"
@@ -674,6 +710,7 @@ class LoDoc:
             if kind != "item":
                 raise _err("only citations can be inserted after another field")
             prev = self._find(after)
+            self._check_citable(prev.text, prev.anchor)
             cur = prev.text.createTextCursorByRange(prev.anchor.getEnd())
             self._insert_runs(d, cur, runs)
             self._new_mark(d, cur, code)
@@ -688,11 +725,13 @@ class LoDoc:
             cur = vc.getText().createTextCursorByRange(vc.getEnd())
         cur = self._out_of_field(d, cur)
         text = cur.getText()
+        self._check_citable(text, cur)
         story = self._story_of_text(text)
         if kind == "bibl":
             self._insert_bibl(d, cur, code, runs, p.get("format"))
             return {"ok": True, "story": story}
-        if placement in ("footnote", "endnote") and story == "main" and text.getImplementationName() == "SwXBodyText":
+        if placement in ("footnote", "endnote") and story == "main":
+            self._check_note_host(text, cur)
             note = d.createInstance("com.sun.star.text.Footnote" if placement == "footnote" else "com.sun.star.text.Endnote")
             text.insertTextContent(cur, note, False)
             nc = note.createTextCursor()
@@ -731,7 +770,8 @@ class LoDoc:
 
     def convert(self, p):
         """Move a citation between inline text, a footnote and an endnote, keeping its code and text: the new field is made
-        where the field (or its note's anchor) is, and only then the old one goes (with its note when that holds nothing else)."""
+        where the field (or its note's anchor) is, and only then the old one goes (with its note after its last citation).
+        A citation in a note with other text is part of what the user wrote there: it stays, and the answer says kept."""
         d = self.doc()
         target = p.get("target")
         if target not in ("inline", "footnote", "endnote"):
@@ -750,9 +790,16 @@ class LoDoc:
             anchor = e.anchor.getStart()
         else:
             note = e.text
-            anchor = note.getAnchor().getStart()
-            whole = note.getString().strip() == e.anchor.getString().strip()
+            items = [x for x in self._entries if x.kind == "item" and x.container == e.container]
+            if not codes.holds_only(note.getString(), [x.anchor.getString() for x in items]):
+                return {"ok": True, "story": e.story, "kept": True}
+            whole = len(items) <= 1
+            # just after the note's anchor, not before it: the sidebar converts last first, so each citation lands in front
+            # of those already taken out of this note, and they keep their order
+            anchor = note.getAnchor().getEnd()
         body = anchor.getText()
+        if target != "inline":
+            self._check_note_host(body, anchor)
         cur = body.createTextCursorByRange(anchor)
         new_note = None
         try:

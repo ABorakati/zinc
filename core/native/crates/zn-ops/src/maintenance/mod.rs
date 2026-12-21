@@ -11,6 +11,9 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::html::strip_html;
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 use zn_base::util::venue::venue_of;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::files::storage::rename_file;
+use zn_db::files::storage::same_on_disk;
 
 pub const USER_LIBRARY: i64 = 1;
 pub const RELATIVE_PREFIX: &str = "attachments:";
@@ -1877,49 +1880,48 @@ pub fn plan_rename_files(
         };
         let ext = path_extname(&current);
         let dir = path_dirname(&current);
+        let current_name = path_basename(&current);
         let mut name = format!("{base}{ext}");
-        if name == path_basename(&current) {
-            out.push(RenamePlanItem::Skip {
-                key,
-                reason: "already named from parent metadata".to_owned(),
-            });
-            continue;
-        }
-        if let Some(fs) = fs {
+        if let Some(fs) = fs
+            && name != current_name
+        {
+            // The file itself under another capitalization does not take the name.
+            let taken = |name: &str| {
+                let path = path_join(dir, name);
+                fs.exists(&path)
+                    && !(name.to_lowercase() == current_name.to_lowercase()
+                        && same_on_disk(&current, &path))
+            };
             let mut n = 2usize;
-            while n < 100 && fs.exists(&path_join(dir, &name)) {
+            while n < 100 && taken(&name) {
                 name = format!("{base} ({n}){ext}");
                 n += 1;
             }
-            let target = path_join(dir, &name);
-            if fs.exists(&target) {
+            if taken(&name) {
                 out.push(RenamePlanItem::Skip {
                     key,
                     reason: "target name already exists".to_owned(),
                 });
                 continue;
             }
-            out.push(RenamePlanItem::Rename(PlannedRename {
-                key,
-                from_path: current,
-                to_path: target,
-                new_filename: name,
-                linked,
-                was_relative,
-                data_json: att.get_str("data").unwrap_or("{}").to_owned(),
-            }));
-        } else {
-            let target = path_join(dir, &name);
-            out.push(RenamePlanItem::Rename(PlannedRename {
-                key,
-                from_path: current,
-                to_path: target,
-                new_filename: name,
-                linked,
-                was_relative,
-                data_json: att.get_str("data").unwrap_or("{}").to_owned(),
-            }));
         }
+        if name == current_name {
+            out.push(RenamePlanItem::Skip {
+                key,
+                reason: "already named from parent metadata".to_owned(),
+            });
+            continue;
+        }
+        let target = path_join(dir, &name);
+        out.push(RenamePlanItem::Rename(PlannedRename {
+            key,
+            from_path: current,
+            to_path: target,
+            new_filename: name,
+            linked,
+            was_relative,
+            data_json: att.get_str("data").unwrap_or("{}").to_owned(),
+        }));
     }
 
     Ok(out)
@@ -1984,6 +1986,13 @@ pub fn rename_files_with_fs(
                 path: None,
             }),
             RenamePlanItem::Rename(p) => {
+                // One file under another capitalization: copying it onto itself and then
+                // removing the old name would delete it.
+                #[cfg(not(target_arch = "wasm32"))]
+                if same_on_disk(&p.from_path, &p.to_path) {
+                    out.push(rename_on_disk(db, p, opts.base_dir, &now));
+                    continue;
+                }
                 let bytes = match fs.read_bytes(&p.from_path) {
                     Ok(b) => b,
                     Err(e) => {
@@ -2034,7 +2043,44 @@ pub fn rename_files_with_fs(
     Ok(out)
 }
 
-/// Native convenience wrapper using atomic `std::fs::rename`.
+/// Renames one planned file where it is and records the new name; renames it back when
+/// the library cannot be updated.
+#[cfg(not(target_arch = "wasm32"))]
+fn rename_on_disk(
+    db: &dyn SqlBackend,
+    p: PlannedRename,
+    base_dir: Option<&str>,
+    now: &str,
+) -> RenameResult {
+    let failure = match rename_file(&p.from_path, &p.to_path) {
+        Err(e) => Some(format!("rename failed: {e}")),
+        Ok(()) => apply_rename_db(db, &p, base_dir, now).err().map(|e| {
+            match rename_file(&p.to_path, &p.from_path) {
+                Ok(()) => format!("could not update the library: {e}"),
+                Err(back) => format!(
+                    "could not update the library: {e}; the file is now at {} ({back})",
+                    p.to_path
+                ),
+            }
+        }),
+    };
+    match failure {
+        Some(reason) => RenameResult {
+            key: p.key,
+            status: RenameStatus::Skipped,
+            reason: Some(reason),
+            path: None,
+        },
+        None => RenameResult {
+            key: p.key,
+            status: RenameStatus::Renamed,
+            reason: None,
+            path: Some(p.to_path),
+        },
+    }
+}
+
+/// Native convenience wrapper that renames in place.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn rename_files(
     db: &dyn SqlBackend,
@@ -2057,33 +2103,7 @@ pub fn rename_files(
                 reason: Some(reason),
                 path: None,
             }),
-            RenamePlanItem::Rename(p) => {
-                if let Err(e) = std::fs::rename(&p.from_path, &p.to_path) {
-                    out.push(RenameResult {
-                        key: p.key,
-                        status: RenameStatus::Skipped,
-                        reason: Some(format!("rename failed: {e}")),
-                        path: None,
-                    });
-                    continue;
-                }
-                if let Err(e) = apply_rename_db(db, &p, opts.base_dir, &now) {
-                    let _ = std::fs::rename(&p.to_path, &p.from_path);
-                    out.push(RenameResult {
-                        key: p.key,
-                        status: RenameStatus::Skipped,
-                        reason: Some(format!("could not update the library: {e}")),
-                        path: None,
-                    });
-                    continue;
-                }
-                out.push(RenameResult {
-                    key: p.key,
-                    status: RenameStatus::Renamed,
-                    reason: None,
-                    path: Some(p.to_path),
-                });
-            }
+            RenamePlanItem::Rename(p) => out.push(rename_on_disk(db, p, opts.base_dir, &now)),
         }
     }
     Ok(out)
@@ -2695,6 +2715,49 @@ mod tests {
             again[0].reason.as_deref(),
             Some("already named from parent metadata")
         );
+    }
+
+    #[test]
+    fn a_capitalization_only_rename_changes_the_name_and_keeps_the_file() {
+        const WANTED: &str = "Smith and Jones - 2020 - Deep learning for radiology.pdf";
+        let fx = build_fixture();
+        let storage = fx.dir.path().join("storage");
+        let att_dir = storage.join("ATT00002");
+        fs::create_dir_all(&att_dir).unwrap();
+        let storage = storage.to_string_lossy().into_owned();
+        let lower = att_dir.join(WANTED.to_lowercase());
+        let keys = ["ATT00002".to_owned()];
+        let opts = RenameOptions {
+            own_storage_dir: Some(&storage),
+            ..Default::default()
+        };
+
+        // Both appliers: in place, and the portable one that copies and removes.
+        for portable in [false, true] {
+            let _ = fs::remove_file(att_dir.join(WANTED));
+            fs::write(&lower, b"only copy").unwrap();
+            fx.db
+                .execute(
+                    "UPDATE attachments SET path = ? WHERE item_key = 'ATT00002'",
+                    &[SqlValue::Text(lower.to_string_lossy().into_owned())],
+                )
+                .unwrap();
+
+            let results = if portable {
+                rename_files_with_fs(&fx.db, &StdFs, &keys, &opts)
+            } else {
+                rename_files(&fx.db, &keys, Some(&storage))
+            }
+            .unwrap();
+
+            assert_eq!(results[0].status, RenameStatus::Renamed, "{:?}", results[0].reason);
+            let names: Vec<String> = fs::read_dir(&att_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, [WANTED]);
+            assert_eq!(fs::read(att_dir.join(WANTED)).unwrap(), b"only copy");
+        }
     }
 
     #[test]

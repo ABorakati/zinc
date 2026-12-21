@@ -39,8 +39,8 @@ use gpui::{
 use serde_json::{Map, Value, json};
 use zn_db::db::items::{CreateItemOptions, add_related, create_item, remove_related};
 use zn_ui_state::{
-    AppState, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction, PopupMenuItem,
-    SectionDestination, ToastKind,
+    AppState, ItemFieldSnapshot, ItemPaneHeaderMode, ItemSection, LibraryView, MenuAction,
+    PopupMenuItem, SectionDestination, ToastKind, UndoAction,
 };
 use zn_ui_theme::{
     ElasticScroll, ScrollEdges, ScrollInertia, TextInputEvent, ThemeTokens, ZnTextInput,
@@ -51,7 +51,7 @@ use crate::note_toolbar::NotePanel;
 use crate::header::{
     pane_vertical_scrollbar, render_header, render_header_splitter, render_section_tabs,
 };
-use crate::rich_note::{is_rich_zotero_html, parse_note_source, serialize_zotero_note_html};
+use crate::rich_note::{is_newer_note, note_editable_source, note_html_from_source};
 use crate::sections::{
     render_abstract_section, render_attachments_section, render_collections_section,
     render_info_section, render_notes_section, render_plugin_sections, render_related_section,
@@ -109,6 +109,17 @@ pub(crate) enum AttachFormMode {
     LinkedUrl,
 }
 
+/// The note `note_input` was filled from.
+pub(crate) struct NoteDraft {
+    pub key: String,
+    /// The stored HTML the text came from, or was last saved as.
+    pub stored_html: String,
+    /// The text as filled, or as last saved.
+    pub text: String,
+    /// The box holds the note's HTML rather than Markdown.
+    pub is_html: bool,
+}
+
 pub struct ItemPaneView {
     pub(crate) state: Entity<AppState>,
     pub(crate) field_input: Entity<ZnTextInput>,
@@ -126,7 +137,8 @@ pub struct ItemPaneView {
     pub(crate) open_note_key: Option<String>,
     pub(crate) note_view_mode: NoteViewMode,
     pub(crate) note_color_panel: NoteColorPanel,
-    pub(crate) note_draft_key: Option<String>,
+    /// What `note_input` was filled with, so typed text is written only when it was changed.
+    pub(crate) note_draft: Option<NoteDraft>,
     pub(crate) expanded_creators: bool,
     pub(crate) header_authors_expanded: bool,
     pub(crate) header_height: f32,
@@ -206,6 +218,8 @@ pub struct ItemPaneView {
     pub(crate) note_html_cache: RefCell<HashMap<String, (String, String)>>,
     /// Per-pane cache of parsed note title/backlinks (`note_key -> (cache_stamp, preview)`).
     pub(crate) note_preview_cache: RefCell<HashMap<String, (String, sections::CachedNotePreview)>>,
+    /// File path and web address of the selected item's attachments, looked up once per change.
+    pub(crate) attachment_targets: RefCell<sections::AttachmentTargets>,
     last_item_key: Option<String>,
     last_observe_snapshot: ItemPaneObserveSnapshot,
     _subscriptions: Vec<Subscription>,
@@ -327,7 +341,7 @@ impl ItemPaneView {
         // Edits made within the save delay are written before Zinc quits.
         let sub_quit = cx.on_app_quit(|this: &mut Self, cx| {
             hot_call(|| {
-                this.flush_pending_note_edits(cx);
+                this.flush_pending_edits(cx);
             });
             async {}
         });
@@ -348,7 +362,7 @@ impl ItemPaneView {
             open_note_key: None,
             note_view_mode: NoteViewMode::Rich,
             note_color_panel: NoteColorPanel::None,
-            note_draft_key: None,
+            note_draft: None,
             expanded_creators: false,
             header_authors_expanded: false,
             header_height: init_header_h,
@@ -405,6 +419,7 @@ impl ItemPaneView {
             attachment_previews: previews::AttachmentPreviews::default(),
             note_html_cache: RefCell::new(HashMap::new()),
             note_preview_cache: RefCell::new(HashMap::new()),
+            attachment_targets: RefCell::default(),
             last_item_key: initial_key,
             last_observe_snapshot: initial_observe_snapshot,
             _subscriptions: vec![
@@ -452,7 +467,9 @@ impl ItemPaneView {
                     _ => None,
                 }
             });
-            // Save the rich editor's pending edits before the pane moves to another item.
+            // Save both note editors' pending edits before the pane moves to another item.
+            self.save_note_draft(true, cx);
+            self.note_draft = None;
             self.drop_native_editor(cx);
             self.last_item_key = cur_key;
             self.attachment_previews.on_item_switch();
@@ -460,7 +477,6 @@ impl ItemPaneView {
             self.open_note_key = None;
             self.note_view_mode = NoteViewMode::Rich;
             self.note_color_panel = NoteColorPanel::None;
-            self.note_draft_key = None;
             self.expanded_creators = false;
             self.header_authors_expanded = false;
             self.last_header_mode = cur_mode;
@@ -498,12 +514,9 @@ impl ItemPaneView {
             self.creator_suggest_index = None;
             self.related_tab = related_discovery::RelatedSubTab::Linked;
 
-            if let Some((edit_item_key, edit_field, initial_val)) = pending {
-                if prev_key.as_deref() == Some(edit_item_key.as_str()) {
-                    let typed = self.edit_snapshot(&edit_field, cx);
-                    if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
-                        self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
-                    }
+            if let Some(edit) = pending {
+                if prev_key.as_deref() == Some(edit.0.as_str()) {
+                    self.save_edit(edit, cx);
                 }
             }
         } else {
@@ -511,11 +524,8 @@ impl ItemPaneView {
                 should_notify = true;
                 self.field_suggest_index = None;
                 self.creator_suggest_index = None;
-                if let Some((edit_item_key, edit_field, initial_val)) = self.active_edit.take() {
-                    let typed = self.edit_snapshot(&edit_field, cx);
-                    if should_autosave_snapshot(&edit_field, &typed, &initial_val) {
-                        self.apply_field_or_creator_patch(&edit_item_key, &edit_field, typed, cx);
-                    }
+                if let Some(edit) = self.active_edit.take() {
+                    self.save_edit(edit, cx);
                 }
             }
             if cur_mode != self.last_header_mode {
@@ -540,10 +550,9 @@ impl ItemPaneView {
                 should_notify = true;
                 let dm = self.note_date_modified_for(&nk, cx);
                 let html = self.load_note_html_cached(&nk, &dm, cx);
-                let src = Self::note_editable_source(&html);
                 self.open_note_key = Some(nk.clone());
                 self.note_view_mode = NoteViewMode::Split;
-                self.sync_note_input_text(&nk, &src, cx);
+                self.fill_note_input(&nk, &html, cx);
                 if self.only_section.is_none() {
                     self.jump_to_section(ItemSection::Notes.id(), cx);
                 } else {
@@ -716,6 +725,8 @@ impl ItemPaneView {
                 cx.notify();
             }
             TextInputEvent::Cancel => {
+                // Escape discards what was typed.
+                self.note_draft = None;
                 self.note_view_mode = NoteViewMode::Rich;
                 self.note_color_panel = NoteColorPanel::None;
                 cx.notify();
@@ -784,12 +795,9 @@ impl ItemPaneView {
         cx: &mut Context<Self>,
     ) {
         // Auto-save any previously open inline edit before switching to another field.
-        if let Some((prev_key, prev_field, prev_initial)) = self.active_edit.take() {
-            if prev_field != field {
-                let typed = self.edit_snapshot(&prev_field, cx);
-                if should_autosave_snapshot(&prev_field, &typed, &prev_initial) {
-                    self.apply_field_or_creator_patch(&prev_key, &prev_field, typed, cx);
-                }
+        if let Some(previous) = self.active_edit.take() {
+            if previous.1 != field {
+                self.save_edit(previous, cx);
             }
         }
 
@@ -827,6 +835,29 @@ impl ItemPaneView {
             s.editing_field = Some(field.to_owned());
             cx.notify();
         });
+    }
+
+    /// Write an inline edit (`item key, field, text it started with`) that is being closed, if
+    /// its text was changed.
+    fn save_edit(&mut self, (item_key, field, initial): (String, String, String), cx: &mut Context<Self>) {
+        let typed = self.edit_snapshot(&field, cx);
+        if should_autosave_snapshot(&field, &typed, &initial) {
+            self.apply_field_or_creator_patch(&item_key, &field, typed, cx);
+        }
+    }
+
+    /// Write everything typed but not yet confirmed: an open field edit, the note's text box and
+    /// the note editor. Called when the window closes, when Zinc quits and before this view moves.
+    pub fn flush_pending_edits(&mut self, cx: &mut Context<Self>) {
+        if let Some(edit) = self.active_edit.take() {
+            self.save_edit(edit, cx);
+            self.state.update(cx, |s, cx| {
+                s.editing_field = None;
+                cx.notify();
+            });
+        }
+        self.save_note_draft(true, cx);
+        self.flush_native_note_closing(cx, true);
     }
 
     pub(crate) fn commit_field_edit(&mut self, cx: &mut Context<Self>) {
@@ -1535,25 +1566,110 @@ impl ItemPaneView {
         self.note_preview_cache.borrow_mut().clear();
     }
 
-    pub(crate) fn note_editable_source(html: &str) -> String {
-        if is_rich_zotero_html(html) {
-            html.trim().to_owned()
-        } else {
-            zn_notes::html_to_markdown(html)
-        }
-    }
-
-    pub(crate) fn sync_note_input_text(
+    /// Fill the note's text box from `stored_html`. Text typed for the note the box held is
+    /// written first; text typed for this note and not yet written stays.
+    pub(crate) fn fill_note_input(
         &mut self,
         note_key: &str,
-        source: &str,
+        stored_html: &str,
         cx: &mut Context<Self>,
     ) {
-        self.note_draft_key = Some(note_key.to_owned());
-        let src = source.to_owned();
+        if self
+            .note_draft
+            .as_ref()
+            .is_some_and(|d| d.key == note_key && self.note_input.read(cx).text() != d.text)
+        {
+            return;
+        }
+        self.save_note_draft(false, cx);
+        let (text, is_html) = note_editable_source(stored_html);
         self.note_input.update(cx, |inp, cx| {
-            inp.set_text(src, cx);
+            inp.set_text(text.clone(), cx);
         });
+        self.note_draft = Some(NoteDraft {
+            key: note_key.to_owned(),
+            stored_html: stored_html.to_owned(),
+            text,
+            is_html,
+        });
+    }
+
+    /// Write what was typed in the note's text box, if it was changed.
+    pub(crate) fn save_note_draft(
+        &mut self,
+        closing: bool,
+        cx: &mut Context<Self>,
+    ) -> native_note::NoteSaveOutcome {
+        use native_note::{NoteSaveOutcome, NoteWrite};
+        let Some(mut draft) = self.note_draft.take() else {
+            return NoteSaveOutcome::Nothing;
+        };
+        let text = self.note_input.read(cx).text();
+        if text == draft.text {
+            self.note_draft = Some(draft);
+            return NoteSaveOutcome::Nothing;
+        }
+        let text = text.to_owned();
+        if is_newer_note(&draft.stored_html) {
+            native_note::report_unsaved(
+                &self.state,
+                "It was saved by a newer version of Zotero, so it can't be changed here yet.",
+                closing,
+                cx,
+            );
+            self.note_draft = Some(draft);
+            return NoteSaveOutcome::Failed;
+        }
+        let html = note_html_from_source(&text, draft.is_html);
+        let outcome = match native_note::write_note(
+            &self.state,
+            &draft.key,
+            &draft.stored_html,
+            html,
+            closing,
+            cx,
+        ) {
+            NoteWrite::Unchanged(stored) => {
+                draft.stored_html = stored;
+                draft.text = text;
+                NoteSaveOutcome::Nothing
+            }
+            NoteWrite::Saved(stored) => {
+                self.invalidate_note_cache(&draft.key);
+                let before = std::mem::replace(&mut draft.stored_html, stored);
+                draft.text = text;
+                let change = ItemFieldSnapshot {
+                    item_key: draft.key.clone(),
+                    field: "note".to_owned(),
+                    before: Some(Value::String(before)),
+                    after: Some(Value::String(draft.stored_html.clone())),
+                };
+                self.state.update(cx, |s, _| {
+                    s.undo_stack.push(
+                        "Edit note",
+                        UndoAction::ItemFieldEdits {
+                            changes: vec![change],
+                        },
+                    );
+                });
+                NoteSaveOutcome::Saved
+            }
+            NoteWrite::Copied { key, html } => {
+                self.invalidate_note_cache(&draft.key);
+                // The box now holds the copy, so the pane shows it too.
+                if self.open_note_key.as_ref() == Some(&draft.key) {
+                    self.open_note_key = Some(key.clone());
+                }
+                draft.key = key;
+                draft.stored_html = html;
+                draft.text = text;
+                NoteSaveOutcome::SavedAsCopy
+            }
+            NoteWrite::Gone => return NoteSaveOutcome::Nothing,
+            NoteWrite::Failed(_) => NoteSaveOutcome::Failed,
+        };
+        self.note_draft = Some(draft);
+        outcome
     }
 
     pub(crate) fn open_note_with_mode(
@@ -1564,12 +1680,12 @@ impl ItemPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entering = !self.is_note_editing() || self.note_draft_key.as_deref() != Some(note_key);
+        let entering = !self.is_note_editing()
+            || self.note_draft.as_ref().is_none_or(|d| d.key != note_key);
         self.open_note_key = Some(note_key.to_owned());
         self.note_view_mode = mode;
         if entering {
-            let src = Self::note_editable_source(raw_html);
-            self.sync_note_input_text(note_key, &src, cx);
+            self.fill_note_input(note_key, raw_html, cx);
         }
         if mode != NoteViewMode::Rich {
             if self.only_section.is_none() {
@@ -1648,37 +1764,32 @@ impl ItemPaneView {
                 }
             })
         });
-        if let Some(nk) = target_key {
-            if self.native_editing(&nk) {
-                match self.flush_native_note(cx) {
-                    // The edits stay in the editor, and the failure has been reported.
-                    native_note::NoteSaveOutcome::Failed => {}
-                    // Already explained by its own message.
-                    native_note::NoteSaveOutcome::SavedAsCopy => {
-                        self.state.update(cx, |s, _| s.editing_note_key = None);
-                    }
-                    // A note that can only be viewed: nothing to save, so say nothing.
-                    native_note::NoteSaveOutcome::Nothing if self.native.newer_schema => {
-                        self.state.update(cx, |s, _| s.editing_note_key = None);
-                    }
-                    native_note::NoteSaveOutcome::Nothing | native_note::NoteSaveOutcome::Saved => {
-                        self.state.update(cx, |s, cx| {
-                            s.editing_note_key = None;
-                            s.toast("Note saved", None, ToastKind::Success, cx);
-                        });
-                    }
-                }
-                return;
+        let Some(nk) = target_key else {
+            return;
+        };
+        let native = self.native_editing(&nk);
+        let outcome = if native {
+            self.flush_native_note(cx)
+        } else {
+            self.save_note_draft(false, cx)
+        };
+        match outcome {
+            // The edits stay in the editor, and the failure has been reported.
+            native_note::NoteSaveOutcome::Failed => {}
+            // Already explained by its own message.
+            native_note::NoteSaveOutcome::SavedAsCopy => {
+                self.state.update(cx, |s, _| s.editing_note_key = None);
             }
-            let source = self.note_input.read(cx).text().to_owned();
-            let blocks = parse_note_source(&source);
-            let html = serialize_zotero_note_html(&blocks);
-            self.invalidate_note_cache(&nk);
-            self.state.update(cx, |s, cx| {
-                s.patch_item_field(&nk, "note", Value::String(html), cx);
-                s.editing_note_key = None;
-                s.toast("Note saved", None, ToastKind::Success, cx);
-            });
+            // A note that can only be viewed: nothing to save, so say nothing.
+            native_note::NoteSaveOutcome::Nothing if native && self.native.newer_schema => {
+                self.state.update(cx, |s, _| s.editing_note_key = None);
+            }
+            native_note::NoteSaveOutcome::Nothing | native_note::NoteSaveOutcome::Saved => {
+                self.state.update(cx, |s, cx| {
+                    s.editing_note_key = None;
+                    s.toast("Note saved", None, ToastKind::Success, cx);
+                });
+            }
         }
     }
 
@@ -3099,5 +3210,141 @@ mod tests {
         });
         assert_eq!(p2, p1);
         assert_eq!(parses, 1);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod pane_tests {
+    use gpui::{
+        AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size,
+    };
+    use serde_json::{Value, json};
+    use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
+    use zn_ui_state::{AppState, ItemSection};
+
+    use super::ItemPaneView;
+
+    fn demo_state(cx: &mut TestAppContext) -> Entity<AppState> {
+        cx.update(|cx| {
+            let mut state = AppState::open(None, true).expect("demo state");
+            state.native_note_editor = false;
+            cx.new(|_| state)
+        })
+    }
+
+    fn add_item(state: &Entity<AppState>, cx: &mut TestAppContext, data: Value) -> String {
+        state.update(cx, |s, _| {
+            let data = data.as_object().expect("item data");
+            let key = create_item(s.db(), data, Some(s.library_id), CreateItemOptions::default())
+                .expect("create item")
+                .data["key"]
+                .as_str()
+                .expect("key")
+                .to_owned();
+            s.reload_items_sync();
+            key
+        })
+    }
+
+    fn select(state: &Entity<AppState>, cx: &mut VisualTestContext, key: &str) {
+        state.update(cx, |s, cx| {
+            let index = s.items.iter().position(|i| i.key == key).unwrap_or(0);
+            s.select_item(key.to_owned(), index, false, false, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn field(state: &Entity<AppState>, cx: &VisualTestContext, key: &str, name: &str) -> String {
+        cx.read(|cx| {
+            get_item_detail(state.read(cx).db(), key)
+                .expect("read item")
+                .expect("item exists")
+                .data
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+    }
+
+    #[gpui::test]
+    fn flush_writes_a_field_typed_but_not_confirmed(cx: &mut TestAppContext) {
+        let state = demo_state(cx);
+        let key = add_item(
+            &state,
+            cx,
+            json!({"itemType": "journalArticle", "title": "T", "abstractNote": "old"}),
+        );
+        let st = state.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| ItemPaneView::new(st, cx));
+        select(&state, cx, &key);
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_field_edit("abstractNote", "old".to_owned(), 13.0, window, cx);
+                v.field_input
+                    .update(cx, |input, cx| input.set_text("new abstract", cx));
+                v.flush_pending_edits(cx);
+            })
+        });
+        assert_eq!(field(&state, cx, &key, "abstractNote"), "new abstract");
+    }
+
+    #[gpui::test]
+    fn selecting_another_item_saves_the_typed_note_text(cx: &mut TestAppContext) {
+        let state = demo_state(cx);
+        let html = "<div data-schema-version=\"9\"><p>before</p></div>";
+        let note = add_item(&state, cx, json!({"itemType": "note", "note": html}));
+        let other = add_item(&state, cx, json!({"itemType": "book", "title": "Other"}));
+        let st = state.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| ItemPaneView::new(st, cx));
+        select(&state, cx, &note);
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_note_for_editing(&note, html, window, cx);
+                v.note_input
+                    .update(cx, |input, cx| input.set_text("before and typed", cx));
+            })
+        });
+        select(&state, cx, &other);
+        let saved = field(&state, cx, &note, "note");
+        assert!(saved.contains("before and typed"), "{saved}");
+    }
+
+    #[gpui::test]
+    fn stored_copy_button_runs_the_file_conversion_and_not_a_relabel(cx: &mut TestAppContext) {
+        let state = demo_state(cx);
+        let parent = add_item(&state, cx, json!({"itemType": "book", "title": "Parent"}));
+        let attachment = add_item(
+            &state,
+            cx,
+            json!({
+                "itemType": "attachment",
+                "parentItem": parent.clone(),
+                "linkMode": "linked_file",
+                "title": "paper.pdf",
+                "path": "/nowhere/paper.pdf",
+                "contentType": "application/pdf",
+            }),
+        );
+        let st = state.clone();
+        let (_view, cx) = cx.add_window_view(move |_, cx| {
+            ItemPaneView::new_section(st, ItemSection::Attachments, cx)
+        });
+        select(&state, cx, &parent);
+        cx.simulate_resize(size(px(700.), px(2000.)));
+        cx.run_until_parked();
+        let button = cx.debug_bounds("ip-att-act-store").expect("stored copy button");
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(field(&state, cx, &attachment, "linkMode"), "linked_file");
+        cx.read(|cx| {
+            let s = state.read(cx);
+            assert!(
+                s.open_dialog.is_some()
+                    || s.toasts.iter().any(|t| t.title.to_lowercase().contains("convert")),
+                "the conversion did not run"
+            );
+        });
     }
 }

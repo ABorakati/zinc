@@ -724,7 +724,11 @@ impl AppState {
                 self.watched_folders_rt.queue.push_back(cand);
             }
         }
-        if !self.watched_folders_rt.worker_busy && !self.watched_folders_rt.queue.is_empty() {
+        // Queued files wait while nothing may be added.
+        if !self.library_read_only
+            && !self.watched_folders_rt.worker_busy
+            && !self.watched_folders_rt.queue.is_empty()
+        {
             self.process_next_watched_candidate(cx);
         }
     }

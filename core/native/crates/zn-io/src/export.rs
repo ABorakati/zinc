@@ -871,7 +871,8 @@ fn bib_entry(item: &ExportItemInput, key: &str, biblatex: bool) -> String {
             .filter(|l| !l.trim().is_empty() && !is_citation_key_line(l))
             .collect();
         if !extra_lines.is_empty() {
-            put_bib(&mut fields, "note", &extra_lines.join("; "), false);
+            // one line each, so `Key: value` lines read back as such
+            put_bib(&mut fields, "note", &extra_lines.join("\n"), false);
         }
     }
     if !item.notes.is_empty() {

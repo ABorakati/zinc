@@ -144,6 +144,9 @@ extern "C" {
         identifier: &str,
         collection_key: Option<&str>,
     ) -> Result<bool, wasm_bindgen::JsValue>;
+
+    #[wasm_bindgen(catch, js_name = js_library_owned_elsewhere)]
+    fn js_library_owned_elsewhere() -> Result<bool, wasm_bindgen::JsValue>;
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -183,6 +186,44 @@ fn is_extension_context() -> bool {
         }
     }
     false
+}
+
+/// Shown in the extension's library tab, which works on a copy of the library.
+const EXTENSION_READ_ONLY_REASON: &str = "This library tab is read-only because changes made here \
+     cannot be saved. Make changes in the Zinc app. Saving pages with the Zinc button still works.";
+
+/// Shown in a second web app tab: only the first one may write the library stored in the browser.
+const SECOND_TAB_READ_ONLY_REASON: &str = "Zinc is open in another tab, so this tab is read-only. \
+     To make changes here, close the other tab and reload this page.";
+
+/// Why this page must not accept edits: nothing would save them.
+fn read_only_reason(is_extension: bool, owned_by_another_tab: bool) -> Option<&'static str> {
+    if is_extension {
+        Some(EXTENSION_READ_ONLY_REASON)
+    } else if owned_by_another_tab {
+        Some(SECOND_TAB_READ_ONLY_REASON)
+    } else {
+        None
+    }
+}
+
+fn apply_host_write_policy(state: &mut AppState, reason: Option<&str>) {
+    if let Some(reason) = reason {
+        state.library_read_only = true;
+        state.library_read_only_reason = Some(reason.to_owned());
+    }
+}
+
+/// True when `bootstrap.js` found that another tab holds the stored library.
+fn library_owned_by_another_tab() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_library_owned_elsewhere().unwrap_or(false)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
 }
 
 /// Signal the running GPUI app to reload items, collections, and tags from SQLite
@@ -349,12 +390,14 @@ pub fn run_zinc_web() {
         zn_ui_state::register_web_add_by_identifier_hook(web_add_by_identifier_dispatch);
     }
     let launch = read_launch_query();
+    let read_only = read_only_reason(is_extension, library_owned_by_another_tab());
 
     create_application()
         .with_assets(ZincAssets::from_embedded(embedded_svg_icons()))
         .run(move |cx: &mut App| {
             register_bundled_fonts(cx);
             bind_desktop_keys(cx);
+            cx.set_reduce_motion(zn_ui_theme::platform::system_reduces_motion());
 
             let app_state = cx.new(|_cx| {
                 let db = open_web_backend();
@@ -380,6 +423,7 @@ pub fn run_zinc_web() {
                 if launch.reading_view {
                     st.reader_open_reading_view = true;
                 }
+                apply_host_write_policy(&mut st, read_only);
                 st
             });
 
@@ -672,6 +716,26 @@ mod tests {
         let from_hash = parse_launch_query("#item=ITEM0002&openAttachment=ATT0010");
         assert_eq!(from_hash.item_key.as_deref(), Some("ITEM0002"));
         assert_eq!(from_hash.attachment_key.as_deref(), Some("ATT0010"));
+    }
+
+    #[test]
+    fn pages_that_cannot_save_open_read_only_and_the_first_web_tab_stays_writable() {
+        for (is_extension, owned_elsewhere, read_only) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mut state = AppState::open_with_backend(
+                open_web_backend(),
+                ":memory:".to_owned(),
+                true,
+                false,
+            )
+            .expect("in-memory library state");
+            apply_host_write_policy(&mut state, read_only_reason(is_extension, owned_elsewhere));
+            assert_eq!(state.is_active_library_readonly(), read_only);
+            assert_eq!(state.library_read_only_reason.is_some(), read_only);
+        }
     }
 
     #[test]

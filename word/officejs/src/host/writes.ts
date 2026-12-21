@@ -433,7 +433,7 @@ export async function convertDocField(
 	p: Record<string, unknown>,
 	writer: ResultWriter,
 	tracked: any[],
-): Promise<{ ok: true; story: StoryId }> {
+): Promise<{ ok: true; story: StoryId; kept?: true }> {
 	if (!p.ref || typeof p.ref !== "object") throw new Error("ref is required");
 	const target = typeof p.target === "string" ? p.target : "";
 	if (target !== "inline" && target !== "footnote" && target !== "endnote") {
@@ -470,14 +470,31 @@ export async function convertDocField(
 		noteBodyRange.load("text");
 		noteFields.load("items");
 		await ctx.sync();
+		for (const f of noteFields.items ?? []) {
+			trackObj(f, tracked);
+			f.load("code");
+			trackObj(f.result, tracked);
+			f.result.load("text");
+		}
+		await ctx.sync();
 
-		// Just before the note's reference mark, OUTSIDE it: a zero-width space inserted "Before" the mark is the anchor the
+		// a note with anything besides citations is the user's own footnote: its citations are part of its text and stay
+		let rest = noteBodyRange.text ?? "";
+		let citations = 0;
+		for (const f of noteFields.items ?? []) {
+			if (kindOf(f.code) !== "item") continue;
+			citations++;
+			rest = rest.replace(f.result.text ?? "", "");
+		}
+		if (/[^\s\u0000-\u001f\u200b\ufeff]/.test(rest)) return { ok: true, story: fromStory, kept: true };
+		wholeNote = citations <= 1;
+
+		// Just AFTER the note's reference mark, outside it: the sidebar converts last first, so each citation of one note lands
+		// in front of the ones already moved and they keep their order. A zero-width space inserted there is the anchor the
 		// new citation's content control wraps (its XML then replaces the space). A collapsed reference.getRange("Start")
 		// is not enough: in Word the content control then took the mark itself, and deleting the note took the citation with
 		// it. (reference.getRange("Before") throws InvalidArgument: "Before" is only for content controls.)
-		anchorRange = noteItem.reference.insertText("​", "After");
-		const remaining = (noteBodyRange.text ?? "").replace(cur.text, "").trim();
-		wholeNote = (noteFields.items ?? []).length <= 1 && remaining.length === 0;
+		anchorRange = noteItem.reference.insertText("\u200b", "After");
 	}
 
 	// Create the replacement first; remove the original only once the new field exists.
@@ -511,18 +528,6 @@ export async function convertDocField(
 		cur.field.delete();
 	}
 	await ctx.sync();
-	// The text comparison above can miss (Word's note text has marks and spacing of its own): once the citation is gone, a
-	// note with nothing visible left is removed too, so no empty footnote number stays behind. A note with any of the
-	// user's text is kept.
-	if (fromStory !== "main" && !wholeNote && noteItem) {
-		const rest = noteItem.body.getRange();
-		rest.load("text");
-		await ctx.sync();
-		if (!/[^\s\u0000-\u001f​﻿]/.test(rest.text ?? "")) {
-			noteItem.delete();
-			await ctx.sync();
-		}
-	}
 
 	return { ok: true, story: targetStory };
 }

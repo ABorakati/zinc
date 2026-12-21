@@ -7,6 +7,7 @@ use gpui::{
     prelude::*, px,
 };
 use serde_json::{Value, json};
+use zn_richtext::html::{parse_note, serialize_note};
 use zn_ui_state::ToastKind;
 use zn_ui_theme::bidi::{BlockAlign, Dir, bidi_isolate, block_align, block_dir};
 use zn_ui_theme::{ThemeTokens, icon, with_alpha};
@@ -1345,20 +1346,55 @@ fn serialize_inlines(runs: &[NoteInline], out: &mut String) {
 // Unified Source Parser (Zotero HTML OR Markdown + Inline Zotero Spans)
 // ---------------------------------------------------------------------------
 
-/// Detects whether stored note HTML contains rich Zotero schema elements that
-/// plain Markdown conversion would strip (annotations, colors, underlines, tables, math).
+/// The note as Zotero's note editor would save it, or `None` when it cannot read it.
+fn normalized_note(html: &str) -> Option<String> {
+    let (doc, meta) = parse_note(html).ok()?;
+    Some(serialize_note(&doc, &meta))
+}
+
+/// What a source box shows for a stored note: Markdown when converting that back gives the same
+/// note, otherwise the note's own HTML. The flag says it is HTML.
+pub fn note_editable_source(html: &str) -> (String, bool) {
+    let markdown = zn_notes::html_to_markdown(html);
+    let back = serialize_zotero_note_html(&parse_note_source(&markdown));
+    match (normalized_note(html), normalized_note(&back)) {
+        (Some(stored), Some(converted)) if stored == converted => (markdown, false),
+        _ => (html.trim().to_owned(), true),
+    }
+}
+
+/// True when Markdown cannot carry everything in the note (images, citations, annotations,
+/// colours, nested lists and so on).
 pub fn is_rich_zotero_html(html: &str) -> bool {
-    let lower = html.to_ascii_lowercase();
-    lower.contains("data-annotation")
-        || lower.contains("data-citation")
-        || lower.contains("background-color")
-        || lower.contains("style=\"color")
-        || lower.contains("<u>")
-        || lower.contains("class=\"math\"")
-        || lower.contains("<table")
-        || lower.contains("dir=\"rtl\"")
-        || lower.contains("dir=\"ltr\"")
-        || lower.contains("text-align")
+    note_editable_source(html).1
+}
+
+/// The HTML to store for what a source box holds. HTML goes through the reader and writer of
+/// Zotero's note editor, which keep images, citations and list nesting; Markdown is converted.
+pub fn note_html_from_source(source: &str, is_html: bool) -> String {
+    let source = source.trim();
+    if is_html || looks_like_block_html(source) {
+        normalized_note(source).unwrap_or_else(|| source.to_owned())
+    } else {
+        serialize_zotero_note_html(&parse_note_source(source))
+    }
+}
+
+/// True for a note written by a newer note editor, which saving here could cut down.
+pub(crate) fn is_newer_note(html: &str) -> bool {
+    parse_note(html).is_ok_and(|(_, meta)| meta.is_newer_than_editor())
+}
+
+fn looks_like_block_html(source: &str) -> bool {
+    [
+        "<div", "<p>", "<p ", "<h1", "<h2", "<h3", "<ul", "<ol", "<table", "<blockquote", "<pre",
+    ]
+    .iter()
+    .any(|tag| {
+        source
+            .get(..tag.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(tag))
+    })
 }
 
 /// Parses either Zotero HTML or Markdown (with inline HTML/Zotero tags) into `Vec<NoteBlock>`.
@@ -1367,19 +1403,7 @@ pub fn parse_note_source(source: &str) -> Vec<NoteBlock> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let looks_like_block_html = lower.starts_with("<div")
-        || lower.starts_with("<p>")
-        || lower.starts_with("<p ")
-        || lower.starts_with("<h1")
-        || lower.starts_with("<h2")
-        || lower.starts_with("<h3")
-        || lower.starts_with("<ul")
-        || lower.starts_with("<ol")
-        || lower.starts_with("<table")
-        || lower.starts_with("<blockquote")
-        || lower.starts_with("<pre");
-    if looks_like_block_html {
+    if looks_like_block_html(trimmed) {
         return parse_zotero_note_html(trimmed);
     }
 
@@ -2740,6 +2764,49 @@ mod tests {
 
         let reparsed = parse_zotero_note_html(&serialized);
         assert_eq!(reparsed, blocks);
+    }
+
+    #[test]
+    fn editing_note_html_keeps_images_citations_and_list_nesting() {
+        let item = "http%3A%2F%2Fzotero.org%2Fusers%2Flocal%2Fk%2Fitems%2FAAAA1111";
+        let items = format!(
+            "%5B%7B%22uris%22%3A%5B%22{item}%22%5D%2C%22itemData%22%3A%7B%22title%22%3A%22Book%22%7D%7D%5D"
+        );
+        let citation = format!(
+            "%7B%22citationItems%22%3A%5B%7B%22uris%22%3A%5B%22{item}%22%5D%7D%5D%2C%22properties%22%3A%7B%7D%7D"
+        );
+        let html = format!(
+            "<div data-citation-items=\"{items}\" data-schema-version=\"9\">\
+             <p><img alt=\"Fig\" width=\"300\" height=\"200\" data-attachment-key=\"IMGKEY01\"></p>\
+             <p>One <span class=\"citation\" data-citation=\"{citation}\">(Book)</span></p>\
+             <ul><li><p>outer</p><ul><li>inner</li></ul></li></ul></div>"
+        );
+        let (source, is_html) = note_editable_source(&html);
+        assert!(is_html, "Markdown cannot hold this note: {source}");
+
+        let saved = note_html_from_source(&source.replace("One", "Two"), is_html);
+        for kept in [
+            "Two",
+            "data-attachment-key=\"IMGKEY01\"",
+            "width=\"300\"",
+            "height=\"200\"",
+            "data-citation-items=",
+            "data-citation=",
+        ] {
+            assert!(saved.contains(kept), "{kept} missing: {saved}");
+        }
+        assert_eq!(saved.matches("<ul>").count(), 2, "{saved}");
+    }
+
+    #[test]
+    fn only_notes_markdown_can_hold_are_edited_as_markdown() {
+        let plain = "<div data-schema-version=\"9\"><p>Plain <strong>bold</strong></p></div>";
+        assert!(!note_editable_source(plain).1);
+        assert!(!note_editable_source("").1);
+        let nested = "<div data-schema-version=\"9\"><ul><li><p>a</p><ul><li>b</li></ul></li></ul></div>";
+        assert!(note_editable_source(nested).1);
+        let image = "<div data-schema-version=\"9\"><p><img data-attachment-key=\"IMGKEY01\"></p></div>";
+        assert!(note_editable_source(image).1);
     }
 
     #[test]

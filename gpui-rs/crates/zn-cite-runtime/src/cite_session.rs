@@ -8,10 +8,12 @@
 //! - `citeproc-js` on the desktop Static Hermes sidecar worker (`shermes_worker`)
 //!   or the browser page's JS engine (`cite_session_web`), both running `js/citeproc_session.js`;
 //! - `citeproc-rs` via a persistent [`citeproc::ZincDocSession`] kept per document in Rust;
-//! - otherwise (Hayagriva, citeproc-js missing, an old page script without session support, or a
-//!   fallback after a persistent `citeproc-rs` session fails) a session kept here in Rust that
-//!   re-formats the whole document with [`CiteRuntime::format_document`] and returns the
-//!   difference, so callers see one API.
+//! - otherwise (Hayagriva, or a fallback after a persistent `citeproc-rs` session fails) a session
+//!   kept here in Rust that re-formats the whole document and returns the difference, so callers
+//!   see one API.
+//!
+//! `citeproc-js` uses `citeproc-rs` instead when its worker is missing or fails to start or run,
+//! or an old page script has no session support. Any other error it raises is returned.
 //!
 //! Sessions are keyed by [`CiteSessionKey`] (document + style + locale + output format) and
 //! evicted least-recently-used beyond [`DEFAULT_SESSION_CAP`]; the Static Hermes worker also drops
@@ -376,7 +378,7 @@ struct RsSession {
     failed: bool,
 }
 
-/// A session formatted by re-running [`CiteRuntime::format_document`] (no incremental engine).
+/// A session formatted by re-running a whole-document pass (no incremental engine).
 #[derive(Debug, Clone)]
 struct FullSession {
     engine: CiteRuntimeEngine,
@@ -580,27 +582,26 @@ impl CiteRuntime {
                     Ok(out) => {
                         return Ok((out.into_update(CiteRuntimeEngine::CiteprocJs), Backend::Js));
                     }
-                    // A page script from before `once` existed answers "unknown session
-                    // operation" (ZN_SESSION_BAD): format in Rust instead.
-                    Err(err)
-                        if session_error_kind(&err) == Some(CiteSessionErrorKind::Bad)
-                            && !format!("{err:#}").contains("unknown session operation") =>
-                    {
-                        return Err(err);
-                    }
-                    Err(err) if citeproc_failure_falls_back(&err) => {
-                        // The engine failed (not the style): asking it again for every edit
-                        // would fail the same way, so this document uses Hayagriva until it is
-                        // re-opened.
-                        log::warn!(
-                            "citeproc-js could not format the document ({err:#}); using Hayagriva for it instead"
-                        );
-                        engine = CiteRuntimeEngine::Hayagriva;
-                    }
                     Err(err) => {
+                        // A page script from before this operation existed answers "unknown
+                        // session operation" (ZN_SESSION_BAD). Otherwise only a failure of the
+                        // engine (not of the style or items) switches engines; in the browser
+                        // every citeproc-js failure does, as for single format calls.
+                        let recoverable = match session_error_kind(&err) {
+                            Some(CiteSessionErrorKind::Bad) => {
+                                format!("{err:#}").contains("unknown session operation")
+                            }
+                            _ => cfg!(target_arch = "wasm32") || citeproc_failure_falls_back(&err),
+                        };
+                        if !recoverable {
+                            return Err(err);
+                        }
+                        // Asking citeproc-js again for every edit would fail the same way, so
+                        // this document uses citeproc-rs until it is re-opened.
                         log::warn!(
-                            "citeproc-js document session failed ({err:#}); formatting whole documents instead"
+                            "citeproc-js could not format the document ({err:#}); using citeproc-rs for it instead"
                         );
+                        engine = CiteRuntimeEngine::CiteprocRs;
                     }
                 }
             } else {
@@ -1331,7 +1332,7 @@ impl CiteRuntime {
     /// The JS side drops a session on any failure except a malformed request. When the engine
     /// itself failed (worker restarted, request stopped by the time limit, ...), the session is
     /// gone too: report it missing so the caller re-opens the document, which falls back to
-    /// Hayagriva if the engine keeps failing.
+    /// citeproc-rs if the engine keeps failing.
     fn session_failed(&self, skey: &str, err: anyhow::Error) -> anyhow::Error {
         if session_error_kind(&err) != Some(CiteSessionErrorKind::Bad) {
             self.sessions.remove(skey);
@@ -1349,33 +1350,12 @@ impl CiteRuntime {
         removed: Vec<String>,
         want_bibliography: bool,
     ) -> Result<CiteSessionUpdate> {
-        let id_lists: Vec<Vec<String>> = s
-            .clusters
-            .iter()
-            .map(|c| c.items.iter().map(|i| i.id.clone()).collect())
-            .collect();
-        let (texts, bibliography, detail, engine_used) = if s.engine == CiteRuntimeEngine::CiteprocRs
-        {
-            // Keep locators, prefixes, suffixes, suppress-author, note numbers and uncited items
-            // (a bare id list would drop them).
-            let (style_xml, lang) =
-                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-            let csl: Vec<Value> = self.library_items_to_csl(&s.items);
-            let (t, b, d) = self.format_document_citeproc_rs(
-                &style_xml,
-                &lang,
-                csl,
-                &s.clusters,
-                &s.uncited,
-                key.format,
-            )?;
-            (t, b, d, CiteRuntimeEngine::CiteprocRs)
-        } else if s.engine == CiteRuntimeEngine::Hayagriva {
-            // Preserve locators, affixes, suppress-author, note numbers and uncited items in
-            // Hayagriva document sessions as well.
-            let (style_xml, lang) =
-                self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
-            let csl: Vec<Value> = self.library_items_to_csl(&s.items);
+        // Both engines get the whole clusters: locators, prefixes, suffixes, suppress-author,
+        // note numbers and uncited items.
+        let (style_xml, lang) =
+            self.styles.resolve_style_and_locale(&key.style_id, key.locale.as_deref())?;
+        let csl: Vec<Value> = self.library_items_to_csl(&s.items);
+        let (texts, bibliography, detail) = if s.engine == CiteRuntimeEngine::Hayagriva {
             let (t, b) = self.format_document_clusters_hayagriva(
                 &style_xml,
                 &lang,
@@ -1384,16 +1364,16 @@ impl CiteRuntime {
                 &s.uncited,
                 key.format,
             )?;
-            (t, b, None, CiteRuntimeEngine::Hayagriva)
+            (t, b, None)
         } else {
-            let (t, b, e) = self.format_document_with_engine(
-                s.engine,
-                &key.style_id,
-                &s.items,
-                &id_lists,
+            self.format_document_citeproc_rs(
+                &style_xml,
+                &lang,
+                csl,
+                &s.clusters,
+                &s.uncited,
                 key.format,
-            )?;
-            (t, b, None, e)
+            )?
         };
         let mut changes = Vec::new();
         let mut next = HashMap::with_capacity(texts.len());
@@ -1411,7 +1391,7 @@ impl CiteRuntime {
         s.bibliography = bibliography;
         s.bibliography_detail = detail;
         Ok(CiteSessionUpdate {
-            engine_used,
+            engine_used: s.engine,
             changes,
             removed,
             citations: None,

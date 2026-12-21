@@ -86,7 +86,27 @@ jobs:
       macos_package: ${{ steps.check.outputs.macos_package }}
       run_package_wasm: ${{ steps.check.outputs.run_package_wasm }}
       run_package_win_portable: ${{ steps.check.outputs.run_package_win_portable }}
+      update_pubkey: ${{ steps.pubkey.outputs.update_pubkey }}
     steps:
+      # The release job signs the update package list and checks out nothing, so it gets the committed public key from
+      # here. Failing now, before the builds, when the signing key is missing saves the whole run.
+      - name: Read the update public key and require the signing key
+        id: pubkey
+        if: env.RELEASE_TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HAS_UPDATE_KEY: ${{ secrets.ZN_UPDATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_UPDATE_KEY" != true ]; then
+            echo "::error::The ZN_UPDATE_KEY secret is not set, so this release cannot be signed. Installed copies of Zinc refuse an unsigned release."
+            exit 1
+          fi
+          key="$(gh api "repos/$GH_REPO/contents/gpui-rs/assets/update-pubkey.txt?ref=$GITHUB_SHA" --jq .content | base64 -d | tr -d '[:space:]')"
+          echo "update_pubkey=$key" >> "$GITHUB_OUTPUT"
+
       - name: Check prior test status, target selection, and optional artifact promotion
         id: check
         shell: bash
@@ -156,17 +176,28 @@ jobs:
           tests_passed="false"
           verified_promote=""
 
-          # On push and pull_request, always run the full test matrix.
+          # On push and pull_request, run the full test matrix (slow citation and fuzz suites only when their paths changed).
           # On release and workflow_dispatch, skip any individual test/check job that already passed on this exact SHA.
           if [ "$is_package_event" -eq 1 ]; then
             checks_json="$(gh api --paginate "repos/$GH_REPO/commits/$GITHUB_SHA/check-runs?per_page=100" --jq '.check_runs' | jq -s 'add // []')"
-            if jq -e 'any(.[]; .name == "test (windows-latest)" and .conclusion == "success")' <<<"$checks_json" >/dev/null; then
+            # A push or pull request run passes under the same job name after leaving out the slow citation or fuzz
+            # suites, so a test job counts only when its "Full citation and fuzz suites passed" step ran.
+            full_tests_passed() {
+              local id
+              for id in $(jq -r --args '.[] | select(.conclusion == "success" and (.name | IN($ARGS.positional[]))) | .id' "$@" <<<"$checks_json"); do
+                if gh api "repos/$GH_REPO/actions/jobs/$id" | jq -e 'any(.steps[]; .name == "Full citation and fuzz suites passed" and .conclusion == "success")' >/dev/null; then
+                  return 0
+                fi
+              done
+              return 1
+            }
+            if full_tests_passed "test (windows-latest)"; then
               win_test_ok=1
             fi
-            if jq -e 'any(.[]; (.name == "test (macos-latest)" or .name == "macos (test & package)") and .conclusion == "success")' <<<"$checks_json" >/dev/null; then
+            if full_tests_passed "test (macos-latest)" "macos (test & package)"; then
               mac_test_ok=1
             fi
-            if jq -e 'any(.[]; .name == "test (ubuntu-24.04)" and .conclusion == "success")' <<<"$checks_json" >/dev/null; then
+            if full_tests_passed "test (ubuntu-24.04)"; then
               linux_test_ok=1
             fi
             if jq -e 'any(.[]; .name == "test --no-default-features (ubuntu-24.04)" and .conclusion == "success")' <<<"$checks_json" >/dev/null; then
@@ -344,40 +375,25 @@ jobs:
           restore-keys: |
             forge-native-v1-${{ runner.os }}-
 
-      # Linux, macOS, and Windows (experimental MSVC) compile with Forge (https://github.com/0xtlt/forge),
-      # a Rust code generator that replaces LLVM. A crate Forge cannot compile falls back to LLVM
-      # (one `forge: warning:` line each). Forge has its own S3 build store (`forge/`), replacing kache.
+      # Test jobs compile with Forge (https://github.com/0xtlt/forge), a Rust code generator that replaces LLVM
+      # (experimental on Windows MSVC). A crate Forge cannot compile falls back to LLVM (one `forge: warning:` line
+      # each). Release packages never use it: they are built with plain cargo and no shared build store. The store's
+      # keys are given only to the steps that run Forge (gpui-rs/scripts/ci-forge-store.sh), never to GITHUB_ENV.
       - &install-forge
         name: Install Forge (Linux, macOS)
-        if: runner.os != 'Windows'
+        # The `macos` job also packages; it needs Forge only when it runs the tests.
+        if: runner.os != 'Windows' && (github.job != 'macos' || needs.gate.outputs.macos_test == 'true')
         shell: bash
         env:
           FORGE_INSTALL_SHA: 1a743bd24ca2e8a974fd0e7007f985ef19d27873 # v0.2.3
           FORGE_VERSION: v0.2.3
-          S3_BUCKET: ${{ secrets.KACHE_S3_BUCKET }}
-          S3_ENDPOINT: ${{ secrets.KACHE_S3_ENDPOINT }}
-          S3_ACCESS_KEY_ID: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
-          S3_REGION: ${{ vars.KACHE_S3_REGION || 'auto' }}
-          S3_WRITE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
         run: |
           # The install script is pinned to the v0.2.3 commit SHA and checks the archive's SHA-256.
           curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_INSTALL_SHA/install.sh" | sh
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           {
             echo "RUSTUP_TOOLCHAIN=1.100.1" # Forge's backend plugin must match rustc exactly
-            echo "ZN_CARGO=forge"           # read by gpui-rs/scripts/bundle-standalone.sh and the test steps
             echo "FORGE_NATIVE_CACHE=1"     # persist build.rs C/C++ objects in ~/.forge/native-cache even if ccache is on PATH
-            if [ -n "$S3_BUCKET" ]; then
-              echo "FORGE_STORE_S3_BUCKET=$S3_BUCKET"
-              echo "FORGE_STORE_S3_ENDPOINT=$S3_ENDPOINT"
-              echo "FORGE_STORE_S3_REGION=$S3_REGION"
-              echo "FORGE_STORE_S3_ACCESS_KEY_ID=$S3_ACCESS_KEY_ID"
-              echo "FORGE_STORE_S3_SECRET_ACCESS_KEY=$S3_SECRET_ACCESS_KEY"
-              echo "FORGE_STORE_S3_PATH_STYLE=true"
-              echo "FORGE_STORE_S3_PREFIX=forge/shared"
-              if [ "$S3_WRITE" = true ]; then echo "FORGE_STORE_S3_READ_ONLY=false"; else echo "FORGE_STORE_S3_READ_ONLY=true"; fi
-            fi
           } >> "$GITHUB_ENV"
           "$HOME/.forge/bin/forge" doctor
 
@@ -388,12 +404,6 @@ jobs:
         env:
           FORGE_INSTALL_SHA: 1a743bd24ca2e8a974fd0e7007f985ef19d27873 # v0.2.3
           FORGE_VERSION: v0.2.3
-          S3_BUCKET: ${{ secrets.KACHE_S3_BUCKET }}
-          S3_ENDPOINT: ${{ secrets.KACHE_S3_ENDPOINT }}
-          S3_ACCESS_KEY_ID: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
-          S3_SECRET_ACCESS_KEY: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
-          S3_REGION: ${{ vars.KACHE_S3_REGION || 'auto' }}
-          S3_WRITE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
         run: |
           $script = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/0xtlt/forge/$env:FORGE_INSTALL_SHA/install.ps1"
           & ([scriptblock]::Create($script)) -Version $env:FORGE_VERSION
@@ -404,25 +414,11 @@ jobs:
           $env:FORGE_EXPERIMENTAL_WINDOWS = "1"
           @(
             "RUSTUP_TOOLCHAIN=1.100.1"
-            "ZN_CARGO=forge"
             "FORGE_EXPERIMENTAL_WINDOWS=1"
             # Short target dir keeps Forge's expanded rustc.exe argv under Windows' 32,767-char CreateProcessW limit.
             "CARGO_TARGET_DIR=D:\t"
             "ZN_TARGET_DIR=D:/t"
           ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          if ($env:S3_BUCKET) {
-            $ro = if ($env:S3_WRITE -eq "true") { "false" } else { "true" }
-            @(
-              "FORGE_STORE_S3_BUCKET=$env:S3_BUCKET"
-              "FORGE_STORE_S3_ENDPOINT=$env:S3_ENDPOINT"
-              "FORGE_STORE_S3_REGION=$env:S3_REGION"
-              "FORGE_STORE_S3_ACCESS_KEY_ID=$env:S3_ACCESS_KEY_ID"
-              "FORGE_STORE_S3_SECRET_ACCESS_KEY=$env:S3_SECRET_ACCESS_KEY"
-              "FORGE_STORE_S3_PATH_STYLE=true"
-              "FORGE_STORE_S3_PREFIX=forge/shared"
-              "FORGE_STORE_S3_READ_ONLY=$ro"
-            ) | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
           & (Join-Path $forgeBin "forge.exe") doctor
 
       - name: Configure Windows rust-lld linker
@@ -507,14 +503,22 @@ jobs:
         shell: bash
         # Shared CI runners can be slow enough that a cold citation engine build passes the
         # app's 30 s per-request limit; give the tests room so they test output, not speed.
-        env:
+        env: &forge-test-env
           ZN_CITE_JS_TIMEOUT_SECS: "120"
           ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
           RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
           RUN_FUZZ_RUST: ${{ steps.cite-scope.outputs.run_fuzz_rust }}
-        # On Linux, macOS, and Windows, `forge test --fast` does what nextest's `ci` profile does (each test in its own
-        # process, in parallel, every test run, slow tests reported after 60 s); `forge nextest` would skip Forge.
+          ZN_S3_BUCKET: &s3-bucket ${{ secrets.KACHE_S3_BUCKET }}
+          ZN_S3_ENDPOINT: &s3-endpoint ${{ secrets.KACHE_S3_ENDPOINT }}
+          ZN_S3_REGION: &s3-region ${{ vars.KACHE_S3_REGION || 'auto' }}
+          # Pull requests get a key that the store itself restricts to reading, or none.
+          ZN_S3_ACCESS_KEY_ID: &s3-key ${{ (github.event_name == 'pull_request' && secrets.KACHE_S3_READONLY_ACCESS_KEY_ID) || (github.event_name != 'pull_request' && secrets.KACHE_S3_ACCESS_KEY_ID) || '' }}
+          ZN_S3_SECRET_ACCESS_KEY: &s3-secret ${{ (github.event_name == 'pull_request' && secrets.KACHE_S3_READONLY_SECRET_ACCESS_KEY) || (github.event_name != 'pull_request' && secrets.KACHE_S3_SECRET_ACCESS_KEY) || '' }}
+          ZN_S3_WRITE: &s3-write ${{ github.ref == 'refs/heads/main' || github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
+        # `forge test --fast` does what nextest's `ci` profile does (each test in its own process, in parallel, every
+        # test run, slow tests reported after 60 s); `forge nextest` would skip Forge.
         run: |
+          source gpui-rs/scripts/ci-forge-store.sh
           TARGET_DIR="${ZN_TARGET_DIR:-gpui-rs/target}"
           EXTRA_ARGS=()
           if [ "${RUN_CITE_RUNTIME:-true}" = "false" ]; then
@@ -523,17 +527,17 @@ jobs:
           if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
             EXTRA_ARGS+=(--exclude zn-ui-tests)
           fi
-          if [ "${ZN_CARGO:-}" = forge ]; then
-            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --target-dir "$TARGET_DIR"
-            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
-              forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
-            fi
-          else
-            cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --profile ci --target-dir "$TARGET_DIR"
-            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
-              cargo nextest run --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --profile ci --target-dir "$TARGET_DIR"
-            fi
+          forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --target-dir "$TARGET_DIR"
+          if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
           fi
+
+      # The gate reuses a test job on a release only when this step ran.
+      - &full-suites-marker
+        name: Full citation and fuzz suites passed
+        if: steps.cite-scope.outputs.run_cite_runtime == 'true' && steps.cite-scope.outputs.run_fuzz_rust == 'true'
+        shell: bash
+        run: echo "zn-cite-runtime and fuzz_rust ran on this commit."
 
   # Workspace feature unification turns on zn-gpui-app's default `velopack` feature;
   # run the default-off checks in parallel with `test` instead of adding them serially onto
@@ -585,7 +589,14 @@ jobs:
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
           ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
+          ZN_S3_BUCKET: *s3-bucket
+          ZN_S3_ENDPOINT: *s3-endpoint
+          ZN_S3_REGION: *s3-region
+          ZN_S3_ACCESS_KEY_ID: *s3-key
+          ZN_S3_SECRET_ACCESS_KEY: *s3-secret
+          ZN_S3_WRITE: *s3-write
         run: |
+          source gpui-rs/scripts/ci-forge-store.sh
           forge check --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
             -p zn-cite-runtime -p zn-services -p zn-ui-settings --tests --target-dir gpui-rs/target
           forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
@@ -613,11 +624,11 @@ jobs:
       - name: Set up kache Rust build cache (wasm32)
         uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
-          s3-bucket: ${{ secrets.KACHE_S3_BUCKET }}
-          s3-region: ${{ vars.KACHE_S3_REGION || 'auto' }}
-          s3-endpoint: ${{ secrets.KACHE_S3_ENDPOINT }}
-          s3-access-key-id: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
-          s3-secret-access-key: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
+          s3-bucket: ${{ (github.event_name != 'pull_request' || secrets.KACHE_S3_READONLY_ACCESS_KEY_ID != '') && secrets.KACHE_S3_BUCKET || '' }}
+          s3-region: *s3-region
+          s3-endpoint: *s3-endpoint
+          s3-access-key-id: *s3-key
+          s3-secret-access-key: *s3-secret
           manifest-key: gpui-wasm32
           cache-key-prefix: kache-wasm32
           max-size: 1GiB
@@ -634,6 +645,7 @@ jobs:
 
   # Windows & Linux packaging run in parallel with `test`; macOS runs tests + packaging on a single
   # `macos-latest` runner in the `macos` job below so it never waits for a second macOS runner.
+  # Packages are built by plain cargo from the sources alone: no Forge, no shared build store.
   package:
     name: package (${{ matrix.os }})
     needs: [gate]
@@ -642,7 +654,7 @@ jobs:
       && needs.gate.outputs.promote_run_id == ''
       && needs.gate.outputs.package_matrix != '[]'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -706,9 +718,6 @@ jobs:
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - *cache-cargo-registry
-      - *cache-forge-native
-      - *install-forge
-      - *install-forge-windows
 
       - name: Configure Windows rust-lld linker
         if: matrix.os == 'windows-latest'
@@ -826,7 +835,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
     runs-on: macos-latest
-    timeout-minutes: 75
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -908,12 +917,9 @@ jobs:
         if: needs.gate.outputs.macos_test == 'true'
         id: workspace-tests
         shell: bash
-        env:
-          ZN_CITE_JS_TIMEOUT_SECS: "120"
-          ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
-          RUN_CITE_RUNTIME: ${{ steps.cite-scope.outputs.run_cite_runtime }}
-          RUN_FUZZ_RUST: ${{ steps.cite-scope.outputs.run_fuzz_rust }}
+        env: *forge-test-env
         run: |
+          source gpui-rs/scripts/ci-forge-store.sh
           TARGET_DIR="${ZN_TARGET_DIR:-gpui-rs/target}"
           EXTRA_ARGS=()
           if [ "${RUN_CITE_RUNTIME:-true}" = "false" ]; then
@@ -922,17 +928,12 @@ jobs:
           if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
             EXTRA_ARGS+=(--exclude zn-ui-tests)
           fi
-          if [ "${ZN_CARGO:-}" = forge ]; then
-            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --target-dir "$TARGET_DIR"
-            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
-              forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
-            fi
-          else
-            cargo nextest run --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --profile ci --target-dir "$TARGET_DIR"
-            if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
-              cargo nextest run --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --profile ci --target-dir "$TARGET_DIR"
-            fi
+          forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --workspace "${EXTRA_ARGS[@]}" --locked --target-dir "$TARGET_DIR"
+          if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
+            forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
           fi
+
+      - *full-suites-marker
 
       # --- macOS packaging steps (run immediately on the same runner after tests pass, or standalone when tests already passed) ---
       - name: Verify static vendor assets (icons from gpui-rs/assets/icons)
@@ -1187,6 +1188,45 @@ jobs:
           done
           echo "Verified all 3 Velopack feeds match release version $expected."
 
+      # Installed copies accept an update only when its package is in this list and the list is signed with the release
+      # key. The key is never printed, and the step refuses a key that does not match the one the packages embed.
+      - name: Sign the update package list
+        shell: bash
+        env:
+          ZN_UPDATE_KEY_JWK: ${{ secrets.ZN_UPDATE_KEY }} # contents of release-key.private.json
+          COMMITTED_UPDATE_PUBKEY: ${{ needs.gate.outputs.update_pubkey }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ZN_UPDATE_KEY_JWK" ]; then
+            echo "::error::The ZN_UPDATE_KEY secret is not set, so the update package list cannot be signed. Installed copies of Zinc refuse an unsigned release."
+            exit 1
+          fi
+          cd release-assets
+          for channel in win osx-arm64 linux-x64; do
+            if [ ! -f "releases.$channel.json" ]; then
+              echo "::error::releases.$channel.json is missing, so the update package list would leave that platform out."
+              exit 1
+            fi
+          done
+          jq -s '{packages: [.[].Assets[] | {file: .FileName, version: .Version, size: .Size, sha256: (.SHA256 | ascii_downcase)}]}' \
+            releases.*.json > zinc-packages.json
+          if ! seed=$(printf '%s' "$ZN_UPDATE_KEY_JWK" | jq -er .d 2>/dev/null | tr '_-' '/+'); then
+            echo "::error::ZN_UPDATE_KEY is not a private key file (JSON with a \"d\" value)."
+            exit 1
+          fi
+          while [ $(( ${#seed} % 4 )) -ne 0 ]; do seed="$seed="; done
+          umask 077
+          der=$(mktemp)
+          trap 'rm -f "$der"' EXIT
+          { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'; printf '%s' "$seed" | base64 -d; } > "$der"
+          public=$(openssl pkey -inform DER -in "$der" -pubout -outform DER | tail -c 32 | base64)
+          expected=$(printf '%s' "${ZN_UPDATE_PUBKEY:-$COMMITTED_UPDATE_PUBKEY}" | tr -d '[:space:]')
+          if [ "$public" != "$expected" ]; then
+            echo "::error::ZN_UPDATE_KEY does not belong to the public key these packages embed."
+            exit 1
+          fi
+          openssl pkeyutl -sign -rawin -keyform DER -inkey "$der" -in zinc-packages.json | base64 -w0 > zinc-packages.json.sig
+
       # a signed statement that these packages were built by this workflow from this commit: `gh attestation verify <file> -R ABorakati/zinc`
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -1217,6 +1257,8 @@ jobs:
             release-assets/*.nupkg
             release-assets/releases.*.json
             release-assets/assets.*.json
+            release-assets/zinc-packages.json
+            release-assets/zinc-packages.json.sig
             release-assets/*.sha256
             release-assets/*.version
           )

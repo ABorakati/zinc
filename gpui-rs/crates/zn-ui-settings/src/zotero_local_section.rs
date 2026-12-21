@@ -24,8 +24,9 @@ use crate::view::SettingsView;
 
 /// What the person is shown before writing into Zotero's database is switched on.
 const WRITE_WARNING: &str = "This writes directly into Zotero's database (zotero.sqlite) and storage folder, \
-only while Zotero is closed. A backup of zotero.sqlite is made before every write session (the last 2 are \
-kept in the zotero-next-backups folder). Make your own backup of the Zotero data folder first if you want \
+only while Zotero is closed. A backup of zotero.sqlite is made before every write session (the last 2, and \
+the first of each of the last 5 days of writing, are kept in the zotero-next-backups folder). Make your own \
+backup of the Zotero data folder first if you want \
 extra safety. If a write fails, nothing is changed in Zotero and syncing pauses until you press Sync now.";
 
 /// Screen-side state of the Zotero rows (the settings page keeps one of these).

@@ -15,6 +15,7 @@ use crate::search::query::{
 use crate::search::quick::rebuild_quick_index;
 use zn_base::error::CoreResult;
 use zn_base::traits::{SqlBackend, SqlValue};
+use zn_db::migrations::search_text::{CJK_BREAK, segment_cjk};
 
 const NON_INDEXED: &str = "('attachment', 'note', 'annotation')";
 
@@ -83,6 +84,16 @@ fn fold_for_fts(s: &str) -> Cow<'_, str> {
     } else {
         fold_search_text(s)
     }
+}
+
+/// A column of the `search` table: folded, then split into words the tokenizer can find.
+fn for_index(s: &str) -> String {
+    let folded = fold_for_fts(s);
+    let segmented = match segment_cjk(&folded) {
+        Cow::Owned(segmented) => Some(segmented),
+        Cow::Borrowed(_) => None,
+    };
+    segmented.unwrap_or_else(|| folded.into_owned())
 }
 
 fn insert_row(
@@ -174,25 +185,17 @@ fn insert_row(
 
     let abstract_note = val_to_string(data.get("abstractNote"));
 
-    let title_fts = fold_for_fts(title.unwrap_or(""));
-    let creators_fts = fold_for_fts(&creators);
-    let abstract_fts = fold_for_fts(&abstract_note);
-    let publication_fts = fold_for_fts(publication.unwrap_or(""));
-    let tags_fts = fold_for_fts(&tags);
-    let notes_fts = fold_for_fts(&notes);
-    let fulltext_fts = fold_for_fts(&fulltext);
-
     db.execute(
         "INSERT INTO search(rowid, title, creators, abstract, publication, tags, notes, fulltext) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             SqlValue::Integer(rowid),
-            SqlValue::Text(title_fts.into_owned()),
-            SqlValue::Text(creators_fts.into_owned()),
-            SqlValue::Text(abstract_fts.into_owned()),
-            SqlValue::Text(publication_fts.into_owned()),
-            SqlValue::Text(tags_fts.into_owned()),
-            SqlValue::Text(notes_fts.into_owned()),
-            SqlValue::Text(fulltext_fts.into_owned()),
+            SqlValue::Text(for_index(title.unwrap_or(""))),
+            SqlValue::Text(for_index(&creators)),
+            SqlValue::Text(for_index(&abstract_note)),
+            SqlValue::Text(for_index(publication.unwrap_or(""))),
+            SqlValue::Text(for_index(&tags)),
+            SqlValue::Text(for_index(&notes)),
+            SqlValue::Text(for_index(&fulltext)),
         ],
     )?;
 
@@ -525,8 +528,8 @@ pub fn search_items(db: &dyn SqlBackend, q: &str, opts: SearchOpts) -> CoreResul
             matched_in.push(MatchedIn::Fulltext);
         }
         let raw_snippet = r.get_str("snippet").unwrap_or("");
-        let snippet = if raw_snippet.contains('\x0c') {
-            raw_snippet.replace('\x0c', " ")
+        let snippet = if raw_snippet.contains(['\x0c', CJK_BREAK]) {
+            raw_snippet.replace('\x0c', " ").replace(CJK_BREAK, "")
         } else {
             raw_snippet.to_owned()
         };
@@ -1354,5 +1357,29 @@ mod tests {
         assert_eq!(hit.matched_attachment_key.as_deref(), Some("ATT2"));
         assert_eq!(hit.matched_page, Some(3));
         assert!(!hit.snippet.contains('\x0c'));
+    }
+
+    #[test]
+    fn finds_chinese_and_japanese_words_inside_a_sentence() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        // The text sits in a child note, which only the `search` table can find for the parent.
+        db.execute_batch(
+            "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified) VALUES
+               ('CJK00001', 'journalArticle', NULL, 'Paper', '{\"title\":\"Paper\"}', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z'),
+               ('CJK00002', 'note', 'CJK00001', 'Note', '{\"note\":\"本研究では深層学習を用いた。使用BERT模型。\"}', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        rebuild_search_index(&db).unwrap();
+
+        for q in ["学習", "深層学習", "模型", "BERT模型", "bert"] {
+            let res = search_items(&db, q, SearchOpts::default()).unwrap();
+            assert_eq!(res.total, 1, "{q}");
+            assert!(!res.hits[0].snippet.contains(CJK_BREAK), "{q}");
+        }
+        assert_eq!(search_items(&db, "習深", SearchOpts::default()).unwrap().total, 0);
+        let (everything, params, _) =
+            zn_db::db::items::quick_search_extended("学習", true, false, false);
+        let sql = format!("SELECT key FROM items i WHERE i.parent_key IS NULL AND {everything}");
+        assert_eq!(db.query_rows(&sql, &params).unwrap().len(), 1);
     }
 }

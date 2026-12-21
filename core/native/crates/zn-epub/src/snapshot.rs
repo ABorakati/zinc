@@ -2,6 +2,7 @@
 // Clean-room HTML web-snapshot charset decoder, lexical HTML/XHTML tokenizer,
 // CSS sanitizer, and hardened HTML sanitizer (zero external regex/HTML crates).
 
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
 
 /// Default strict Content-Security-Policy injected into sanitized web snapshots.
@@ -251,6 +252,40 @@ pub fn escape_html_text(value: &str) -> String {
         }
     }
     out
+}
+
+/// Copies a text token into sanitized HTML. A `<` in it is literal text, but dropping the
+/// token next to it (a comment, a `<base>`) would join it to what follows and start a tag.
+pub(crate) fn push_text(out: &mut String, text: &str) {
+    for (i, piece) in text.split('<').enumerate() {
+        if i > 0 {
+            out.push_str("&lt;");
+        }
+        out.push_str(piece);
+    }
+}
+
+/// Copies CSS into a `<style>` element. Inside `<svg>` or `<math>` a browser reads `<style>`
+/// content as markup, so a `<` that could open a tag is written as a CSS escape.
+pub(crate) fn push_css(out: &mut String, css: &str) {
+    for (i, piece) in css.split('<').enumerate() {
+        if i > 0 {
+            if piece.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/') {
+                out.push_str("\\3c ");
+            } else {
+                out.push('<');
+            }
+        }
+        out.push_str(piece);
+    }
+}
+
+/// Writes `</name>`. The source text of an end tag is not copied: it can hold quoted
+/// "attributes" that a browser reads past the `>` where the tokenizer stopped.
+pub(crate) fn push_end_tag(out: &mut String, name: &str) {
+    out.push_str("</");
+    out.push_str(name);
+    out.push('>');
 }
 
 /// Extracts a URI scheme prefix (`^[A-Za-z][A-Za-z0-9+.-]*:`) if present.
@@ -989,64 +1024,17 @@ fn prescan_meta_charset(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// WHATWG Windows-1252 decode table for `0x80..=0x9F`.
-const WIN1252_80_9F: [char; 32] = [
-    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
-    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
-    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
-    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
-];
-
-fn decode_windows_1252(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        if (0x80..=0x9f).contains(&b) {
-            out.push(WIN1252_80_9F[(b - 0x80) as usize]);
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
-}
-
-fn decode_iso_8859_15(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &b in bytes {
-        let ch = match b {
-            0xA4 => '\u{20AC}',
-            0xA6 => '\u{0160}',
-            0xA8 => '\u{0161}',
-            0xB4 => '\u{017D}',
-            0xB8 => '\u{017E}',
-            0xBC => '\u{0152}',
-            0xBD => '\u{0153}',
-            0xBE => '\u{0178}',
-            other => other as char,
-        };
-        out.push(ch);
-    }
-    out
-}
-
-fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
-    let start = if bytes.len() >= 2
-        && ((little_endian && bytes[0] == 0xff && bytes[1] == 0xfe)
-            || (!little_endian && bytes[0] == 0xfe && bytes[1] == 0xff))
-    {
-        2
-    } else {
-        0
+/// The encoding a charset label names: the WHATWG labels, plus a few spellings pages also use.
+fn encoding_for_label(label: &str) -> Option<&'static Encoding> {
+    let label = match label {
+        "latin-1" => "latin1",
+        "latin9" => "iso-8859-15",
+        "utf16le" => "utf-16le",
+        "utf16be" => "utf-16be",
+        other => other,
     };
-    let units = bytes[start..].as_chunks::<2>().0.iter().map(|pair| {
-        if little_endian {
-            u16::from_le_bytes([pair[0], pair[1]])
-        } else {
-            u16::from_be_bytes([pair[0], pair[1]])
-        }
-    });
-    char::decode_utf16(units)
-        .map(|res| res.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    // Without the "replacement" encoding, which would turn the whole page into one U+FFFD.
+    Encoding::for_label_no_replacement(label.as_bytes())
 }
 
 /// Detects character encoding from BOM, HTTP `Content-Type` header, or `<meta>`
@@ -1074,48 +1062,20 @@ pub fn decode_snapshot_bytes(bytes: &[u8], content_type_header: Option<&str>) ->
         detected = prescan_meta_charset(bytes);
     }
 
-    let chosen = detected.unwrap_or_else(|| "utf-8".to_owned());
-    match chosen.as_str() {
-        "utf-8" | "utf8" => {
-            let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-            DecodedSnapshot {
-                html: String::from_utf8_lossy(trimmed).into_owned(),
-                charset: "utf-8".to_owned(),
-            }
-        }
-        "utf-16le" | "utf16le" => DecodedSnapshot {
-            html: decode_utf16(bytes, true),
-            charset: "utf-16le".to_owned(),
-        },
-        "utf-16be" | "utf16be" => DecodedSnapshot {
-            html: decode_utf16(bytes, false),
-            charset: "utf-16be".to_owned(),
-        },
-        "windows-1252"
-        | "cp1252"
-        | "x-cp1252"
-        | "iso-8859-1"
-        | "iso8859-1"
-        | "iso_8859-1"
-        | "latin1"
-        | "latin-1"
-        | "l1"
-        | "us-ascii"
-        | "ascii" => DecodedSnapshot {
-            html: decode_windows_1252(bytes),
-            charset: chosen,
-        },
-        "iso-8859-15" | "iso8859-15" | "latin9" => DecodedSnapshot {
-            html: decode_iso_8859_15(bytes),
-            charset: chosen,
-        },
-        _ => {
-            let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-            DecodedSnapshot {
-                html: String::from_utf8_lossy(trimmed).into_owned(),
-                charset: "utf-8".to_owned(),
-            }
-        }
+    let known = detected.and_then(|label| encoding_for_label(&label).map(|enc| (enc, label)));
+    let (encoding, label) = match known {
+        Some((encoding, label)) => (encoding, Some(label)),
+        None => (UTF_8, None),
+    };
+    let (html, _had_errors) = encoding.decode_with_bom_removal(bytes);
+    // UTF names are reported canonically; other charsets as the page spelled them.
+    let charset = match label {
+        Some(label) if ![UTF_8, UTF_16LE, UTF_16BE].contains(&encoding) => label,
+        _ => encoding.name().to_ascii_lowercase(),
+    };
+    DecodedSnapshot {
+        html: html.into_owned(),
+        charset,
     }
 }
 
@@ -1255,28 +1215,34 @@ pub fn sanitize_snapshot_html(
         }
 
         match token {
+            // Only a real doctype, ending where a browser ends it: any other `<!…>` is a
+            // comment to a browser, over at the first `>`.
             HtmlToken::Doctype(raw) => {
-                has_doctype = true;
-                out.push_str(&raw);
+                if starts_with_ascii_ci(&raw, "<!doctype") {
+                    has_doctype = true;
+                    if raw.find('>') == Some(raw.len() - 1) {
+                        out.push_str(&raw);
+                    } else {
+                        out.push_str("<!DOCTYPE html>");
+                    }
+                }
             }
-            HtmlToken::Comment(raw) => {
-                out.push_str(&raw);
-            }
-            HtmlToken::Cdata(_) | HtmlToken::Pi(_) => {
-                // Drop XML processing instructions and raw CDATA inside HTML snapshots.
+            HtmlToken::Comment(_) | HtmlToken::Cdata(_) | HtmlToken::Pi(_) => {
+                // Drop comments (a browser ends `<!-->` earlier than the tokenizer does),
+                // XML processing instructions and raw CDATA inside HTML snapshots.
             }
             HtmlToken::Text(raw) => {
                 if in_title {
                     title_buffer.push_str(&raw);
-                    out.push_str(&raw);
+                    push_text(&mut out, &raw);
                 } else if in_style {
-                    out.push_str(&sanitize_css_text(&raw));
+                    push_css(&mut out, &sanitize_css_text(&raw));
                 } else {
-                    out.push_str(&raw);
+                    push_text(&mut out, &raw);
                 }
             }
             HtmlToken::EndTag {
-                lower_name, raw, ..
+                name, lower_name, ..
             } => {
                 if is_drop_subtree_tag(&lower_name) || is_drop_tag_only(&lower_name) {
                     continue;
@@ -1292,7 +1258,7 @@ pub fn sanitize_snapshot_html(
                 } else if lower_name == "head" && !extra_style_tag.is_empty() {
                     out.push_str(&extra_style_tag);
                 }
-                out.push_str(&raw);
+                push_end_tag(&mut out, &name);
             }
             HtmlToken::StartTag {
                 name,
@@ -1620,6 +1586,21 @@ mod tests {
         let d_unknown = decode_snapshot_bytes("ok 日本語".as_bytes(), Some("text/html; charset=x-unknown-999"));
         assert_eq!(d_unknown.charset, "utf-8");
         assert_eq!(d_unknown.html, "ok 日本語");
+    }
+
+    #[test]
+    fn decode_snapshot_bytes_decodes_shift_jis_gbk_and_windows_1251_pages() {
+        let sjis = b"<meta charset=\"Shift_JIS\"><p>\x93\xfa\x96\x7b\x8c\xea</p>";
+        let decoded = decode_snapshot_bytes(sjis, None);
+        assert_eq!(decoded.charset, "shift_jis");
+        assert!(decoded.html.ends_with("<p>日本語</p>"), "{}", decoded.html);
+
+        let gbk = decode_snapshot_bytes(b"<p>\xd6\xd0\xce\xc4</p>", Some("text/html; charset=GBK"));
+        assert_eq!(gbk.html, "<p>中文</p>");
+
+        let cyrillic = b"<meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1251\"><p>\xcf\xf0\xe8\xe2\xe5\xf2</p>";
+        let decoded = decode_snapshot_bytes(cyrillic, None);
+        assert!(decoded.html.ends_with("<p>Привет</p>"), "{}", decoded.html);
     }
 
     #[test]

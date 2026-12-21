@@ -251,8 +251,8 @@ Risk tiers (the same list is in the schema as `x-risk`):
 | Tier | Ids (lifecycle area) | Ids used by other areas as of this writing |
 |---|---|---|
 | none (always allowed) | `prefs` (own), `secrets` (own), `l10n`, `log`, `timers`, `util`, `fs` roots `data`, `bundled`, `temp` and `granted`, `app`, own `plugins.self-info`, declarative UI | extend and ui registrations |
-| low | `clipboard.write`, `shell.open-url`, `shell.reveal` | `library.read`, `library.fulltext.read`, `library.cite`, `library.cite.styles`, `ui.theme`, `ui.navigate`, `reader.ui`, `reader.themes`, `note-editor.control`, `note-editor.ui` |
-| medium | `net.hosts` (a list of named hosts), `plugins.read`, `prefs.app-read` | `library.write`, `library.trash`, `library.files.read`, `library.files.paths`, `library.translate`, `library.sync`, `library.fulltext.write`, `ui.windows`, `ui.drop`, `reader.read`, `reader.control`, `annotations.read`, `annotations.write`, `note-editor.read`, `note-editor.write` |
+| low | `clipboard.write`, `shell.reveal` | `library.read`, `library.fulltext.read`, `library.cite`, `library.cite.styles`, `ui.theme`, `ui.navigate`, `reader.ui`, `reader.themes`, `note-editor.control`, `note-editor.ui` |
+| medium | `net.hosts` (a list of named hosts), `shell.open-url` (a web address can carry data to any server), `plugins.read`, `prefs.app-read` | `library.write`, `library.trash`, `library.files.read`, `library.files.paths`, `library.translate`, `library.sync`, `library.fulltext.write`, `ui.windows`, `ui.drop`, `reader.read`, `reader.control`, `annotations.read`, `annotations.write`, `note-editor.read`, `note-editor.write` |
 | high | `net.hosts` containing `*` or a loopback or private host, `clipboard.read`, `shell.open-file` | `library.erase`, `library.files.write`, `library.files.open`, `ui.webview` |
 
 The schema's `examples` and `x-risk` hold all 36 ids (the ids of this area, the 14 `library.*`, the 5 `ui.*`, and the 10 of the reader area). They are all dotted. Removed in the reconcile because the user's pick is the consent or another id already covers it: `ui.pick-files`, `ui.file-dialogs`, `ui.clipboard-read`.

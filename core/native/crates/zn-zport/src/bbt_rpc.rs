@@ -136,7 +136,11 @@ pub fn get_bbt_settings(db: &dyn SqlBackend) -> CoreResult<BbtSettings> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    if let Ok(rows) = db.query_rows("SELECT name, value FROM bbt_settings", &[]) {
+    // `liveBib.*` rows hold two-way sync state, which can be large and is not a setting.
+    if let Ok(rows) = db.query_rows(
+        "SELECT name, value FROM bbt_settings WHERE name NOT LIKE 'liveBib.%'",
+        &[],
+    ) {
         for r in rows {
             let Some(name) = r.get_str("name") else {
                 continue;
@@ -379,6 +383,23 @@ fn sync_one(
     let pin = pinned_key_of(&data_val);
     if !pin.is_empty() {
         upsert_key_row(db, item_key, &pin, true, "", &hash)?;
+        // A generated key that is now taken by this pin has to be made again.
+        let holders = db.query_rows(
+            "SELECT k.item_key, k.key FROM bbt_keys k JOIN items i ON i.key = k.item_key
+             WHERE k.key = ?1 COLLATE NOCASE AND k.item_key <> ?2 AND k.pinned = 0 AND i.deleted = 0
+             AND i.library_id = (SELECT library_id FROM items WHERE key = ?2)",
+            &[
+                SqlValue::Text(pin.clone()),
+                SqlValue::Text(item_key.to_owned()),
+            ],
+        )?;
+        for holder in &holders {
+            let collides = s.key_case_insensitive || holder.get_str("key") == Some(pin.as_str());
+            if collides && let Some(holder) = holder.get_str("item_key") {
+                // `false` only means the formula cannot run; the old key then stays.
+                sync_one(db, holder, s, fv, compiled, cfg, false)?;
+            }
+        }
         return Ok(true);
     }
     let cur_rows = db.query_rows(
@@ -517,6 +538,42 @@ pub fn get_key_infos(
         }
     }
     Ok(out)
+}
+
+/// Give every item object that has a `key` but no `citationKey` the key stored for it, so cite
+/// tools use the same keys as the app and the exports. One lookup for the whole slice.
+pub fn fill_stored_citation_keys(db: &dyn SqlBackend, items: &mut [Value]) -> CoreResult<()> {
+    let has_key = |item: &Value| {
+        item.get("citationKey")
+            .and_then(Value::as_str)
+            .is_some_and(|k| !k.trim().is_empty())
+    };
+    let wanted: Vec<String> = items
+        .iter()
+        .filter(|item| !has_key(item))
+        .filter_map(|item| item.get("key").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let infos = get_key_infos(db, &wanted)?;
+    for item in items {
+        if has_key(item) {
+            continue;
+        }
+        let Some(info) = item
+            .get("key")
+            .and_then(Value::as_str)
+            .and_then(|k| infos.get(k))
+            .and_then(Option::as_ref)
+        else {
+            continue;
+        };
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("citationKey".to_owned(), Value::String(info.key.clone()));
+        }
+    }
+    Ok(())
 }
 
 pub fn items_for_citekey(

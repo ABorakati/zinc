@@ -61,6 +61,23 @@ class Codes(unittest.TestCase):
         self.assertEqual(codes.runs_text(runs), "Smith. Title.\r2. x")
         self.assertEqual([(o, n) for o, n, _ in codes.run_spans(runs)], [(7, 5), (17, 1)])
 
+    def test_fields_of_different_containers_never_touch(self):
+        # body, table cell, body, footnote: each measured from the start of its own text
+        pos = codes.field_positions([("body", 40, 3), ("cell:Table1:A1", 0, 3), ("body", 43, 3), ("fn:1", 0, 3)])
+        for (_, end), (start, _) in zip(pos, pos[1:]):
+            self.assertGreater(start, end)
+        # inside one container, touching fields still touch and separate ones keep their distance
+        pos = codes.field_positions([("cell:Table1:A1", 0, 3), ("body", 5, 3), ("body", 8, 3), ("body", 12, 3)])
+        self.assertEqual(pos[2][0], pos[1][1])
+        self.assertEqual(pos[3][0], pos[2][1] + 1)
+
+    def test_note_holds_only_citations(self):
+        self.assertTrue(codes.holds_only("(1) (2)\r\n", ["(1)", "(2)"]))
+        self.assertTrue(codes.holds_only("(1)(1)", ["(1)", "(1)"]))
+        self.assertFalse(codes.holds_only("See (1).", ["(1)"]))
+        self.assertFalse(codes.holds_only("(1); (2)", ["(1)", "(2)"]))
+        self.assertFalse(codes.holds_only("(1) (1)", ["(1)"]))  # the second is the user's own text
+
     def test_cell_order(self):
         self.assertLess(codes.cell_order("B1"), codes.cell_order("A2"))
         self.assertLess(codes.cell_order("A1"), codes.cell_order("B1"))

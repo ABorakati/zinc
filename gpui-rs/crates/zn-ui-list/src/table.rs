@@ -32,7 +32,12 @@ use crate::menus::{
 };
 
 const HEADER_H: f32 = 32.0;
+/// Row height up to a 15 px text size; larger text gets taller rows.
 const ROW_H: f32 = 30.0;
+
+fn row_height(theme: &ThemeTokens) -> f32 {
+    theme.fixed_height(ROW_H)
+}
 const CHECKBOX_COL_W: f32 = 32.0;
 pub const MIN_COL_WIDTH: f32 = 48.0;
 pub const MAX_COL_WIDTH: f32 = 640.0;
@@ -574,6 +579,7 @@ fn sample_item_indices_for_autofit(
     total_items: usize,
     scroll_top: f32,
     viewport_h: f32,
+    row_h: f32,
 ) -> Vec<usize> {
     if total_items == 0 {
         return Vec::new();
@@ -587,8 +593,8 @@ fn sample_item_indices_for_autofit(
     // Always include currently visible item rows first.
     if !rows.is_empty() {
         let vh = if viewport_h > 0.0 { viewport_h } else { 600.0 };
-        let first = (scroll_top.max(0.0) / ROW_H).floor() as usize;
-        let count = (vh / ROW_H).ceil() as usize + 6;
+        let first = (scroll_top.max(0.0) / row_h).floor() as usize;
+        let count = (vh / row_h).ceil() as usize + 6;
         let end = first.saturating_add(count).min(rows.len());
         for row in &rows[first.min(rows.len())..end] {
             if let TableRow::Item(idx) = *row {
@@ -989,8 +995,13 @@ impl ItemsPaneView {
             TableColumnAction::AutofitColumn(target_id) => {
                 let target_canon = canonical_column_id(&target_id);
                 let st = self.state.read(cx);
-                let sample =
-                    sample_item_indices_for_autofit(&rows, st.items.len(), scroll_top, viewport_h);
+                let sample = sample_item_indices_for_autofit(
+                    &rows,
+                    st.items.len(),
+                    scroll_top,
+                    viewport_h,
+                    row_height(theme),
+                );
                 cols.iter()
                     .find(|c| c.id == target_id || canonical_column_id(&c.id) == target_canon)
                     .map(|col| {
@@ -1001,8 +1012,13 @@ impl ItemsPaneView {
             }
             TableColumnAction::AutofitAllColumns => {
                 let st = self.state.read(cx);
-                let sample =
-                    sample_item_indices_for_autofit(&rows, st.items.len(), scroll_top, viewport_h);
+                let sample = sample_item_indices_for_autofit(
+                    &rows,
+                    st.items.len(),
+                    scroll_top,
+                    viewport_h,
+                    row_height(theme),
+                );
                 cols.iter()
                     .map(|col| {
                         let w = autofit_column_width(col, &st.items, &sample, theme, window);
@@ -1245,8 +1261,7 @@ pub(crate) fn render_table_view(
             this.scrollbar.drag_arm.clear();
         }
         let is_empty = st.items.is_empty() || this.table_rows.is_empty();
-        let all_selected =
-            st.show_list_checkboxes && crate::toolbar::are_all_items_selected(st);
+        let all_selected = st.show_list_checkboxes && st.all_items_selected();
         let some_selected =
             st.show_list_checkboxes && !st.selected_keys.is_empty() && !all_selected;
         let empty_msg = match st.view {
@@ -1358,14 +1373,14 @@ pub(crate) fn render_table_view(
         .size_full()
         .track_scroll(&scroll_handle);
 
-        // Uniform rows: the list measures one row, so use that height (30 px until measured).
+        // Uniform rows: the list measures one row, so use that height once it has.
         let row_h = scroll_handle
             .0
             .borrow()
             .last_item_size
             .map(|s| f32::from(s.item.height))
             .filter(|h| *h > 0.0)
-            .unwrap_or(ROW_H);
+            .unwrap_or_else(|| row_height(theme));
         let sb_key = (row_key, ViewMode::Table, row_h.to_bits());
         if this.scrollbar_model_key != Some(sb_key) {
             let unloaded = {
@@ -1517,7 +1532,7 @@ fn render_table_range(
                     .into_any_element()
                 } else {
                     div()
-                        .h(px(ROW_H))
+                        .h(px(row_height(&theme)))
                         .w(px(total_width))
                         .min_w(relative(1.))
                         .into_any_element()
@@ -1880,7 +1895,7 @@ fn render_table_group_row(
         .relative()
         .flex()
         .flex_none()
-        .h(px(ROW_H))
+        .h(px(row_height(theme)))
         .w(px(total_width))
         .min_w(relative(1.))
         .items_center()
@@ -2020,16 +2035,28 @@ fn render_table_row(
 
     let mut row = div()
         .id(("table-row", row_idx))
+        .relative()
         .flex()
         .flex_none()
-        .h(px(ROW_H))
+        .h(px(row_height(theme)))
         .w(px(total_width))
         .min_w(relative(1.))
         .items_center()
         .border_b_1()
         .border_color(with_alpha(theme.border, 0.40))
         .cursor_pointer()
-        .when(selected, |d| d.bg(selected_bg))
+        // The selected fill alone is too faint to see, so the row also gets an accent bar.
+        .when(selected, |d| {
+            d.bg(selected_bg).child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(2.))
+                    .bg(theme.primary),
+            )
+        })
         .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
         .when(multi_selected, |d| {
             let arm_hover = drag_arm.clone();
@@ -2487,7 +2514,7 @@ fn render_table_child_row(
         .debug_selector(|| "table-child-row".into())
         .flex()
         .flex_none()
-        .h(px(ROW_H))
+        .h(px(row_height(theme)))
         .w(px(total_width))
         .min_w(relative(1.))
         .items_center()

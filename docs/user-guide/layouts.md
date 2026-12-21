@@ -22,7 +22,7 @@ Start edit layout mode in one of these ways:
 
 - Tools menu (the wrench button) > **Edit layout**.
 - Settings > Appearance > Layout > **Customize layout** > **Customize...**.
-- A shortcut you set yourself: Settings > Shortcuts lists **Edit layout** under other commands. It has no shortcut by default.
+- **Ctrl+Shift+M** (**Cmd+Shift+M** on Mac). To change it, go to Settings > Shortcuts, where the command is **Rearrange the panes**.
 
 Zinc switches to the Library tab and shows a bar above it: *Editing layout: drag a pane by its header, or use its ⋯ menu to move, stack or hide it.* Every pane gets a header with a grip, its title, and a **⋯** button.
 

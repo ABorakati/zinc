@@ -11,9 +11,9 @@ use gpui::{
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, COLLECTION_ICONS, COLLECTION_PALETTE, CardDensity,
     CardTileMode, ConflictResolution, MenuAction, NotificationEntry, OpenMenu,
-    PendingExternalAttachment, PendingUpdateNotificationAction, PopupMenuItem, SyncState,
-    TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, UpdateNotificationPhase, ViewMode,
-    notifications_now_ms, palette_hex,
+    PendingExternalAttachment, PendingUpdateNotificationAction, PopupMenuItem, SyncConflictChoice,
+    SyncState, TOAST_VISIBLE_LIMIT, ToastKind, ToastMessage, UpdateNotificationPhase, ViewMode,
+    notifications_now_ms, palette_hex, parse_date_ms,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, ZnTextInput, button,
@@ -36,6 +36,8 @@ pub use edge_cite_sidebar::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_install;
+#[cfg(not(target_arch = "wasm32"))]
+mod plugin_host_dialogs;
 #[cfg(not(target_arch = "wasm32"))]
 use plugin_install::PluginInstallPrompt;
 use crate::duplicates_merge_pane::DuplicatesMergePane;
@@ -91,24 +93,24 @@ const IMPORT_FORMATS: &[(&str, &str)] = &[
 const ZOTERO_OAUTH_KEY_URL: &str =
     "https://www.zotero.org/settings/keys/new?name=Zinc&library_access=1&notes_access=1&write_access=1&all_groups=write";
 
-const SYNC_CONFLICT_POLICIES: &[(&str, &str, &str)] = &[
+const SYNC_CONFLICT_POLICIES: &[(SyncConflictChoice, &str, &str)] = &[
     (
-        "ask",
+        SyncConflictChoice::Ask,
         "Ask",
         "Prompt before overwriting when both local and cloud items changed.",
     ),
     (
-        "local",
+        SyncConflictChoice::Local,
         "Keep Local",
         "Prefer your local Zinc edits whenever a sync conflict occurs.",
     ),
     (
-        "remote",
+        SyncConflictChoice::Remote,
         "Keep Remote",
         "Prefer the Zotero cloud version whenever a sync conflict occurs.",
     ),
     (
-        "both",
+        SyncConflictChoice::Both,
         "Keep Both",
         "Preserve both conflicting revisions as separate library copies.",
     ),
@@ -158,8 +160,8 @@ pub struct OverlayHostView {
     /// The merge pane view, created the first time the dialog draws it.
     duplicates_pane: RefCell<Option<Entity<DuplicatesMergePane>>>,
     pub(crate) zotero_oauth_started: bool,
-    sync_conflict_policy: String,
-    sync_last_time: Option<String>,
+    /// Redraws the open Sync Status dialog so "5 minutes ago" keeps counting.
+    sync_status_tick: Option<gpui::Task<()>>,
     plugin_dialog_tabs: HashMap<String, String>,
     plugin_dialog_accordions: HashMap<String, bool>,
     plugin_dialog_selects: HashMap<String, String>,
@@ -239,6 +241,8 @@ impl OverlayHostView {
                 let tag = dialog.as_ref().map(dialog_identity_tag);
                 if this.last_dialog_tag != tag {
                     this.last_dialog_tag = tag;
+                    this.sync_status_tick = matches!(dialog, Some(ActiveDialog::SyncStatus))
+                        .then(|| redraw_every(std::time::Duration::from_secs(15), cx));
                     match dialog {
                         Some(ActiveDialog::NewCollection { initial, .. }) => {
                             this.dialog_input.update(cx, |inp, cx| {
@@ -584,8 +588,7 @@ impl OverlayHostView {
             whats_new_selected_idx: 0,
             duplicates_pane: RefCell::new(None),
             zotero_oauth_started: false,
-            sync_conflict_policy: "ask".into(),
-            sync_last_time: None,
+            sync_status_tick: None,
             plugin_dialog_tabs: HashMap::new(),
             plugin_dialog_accordions: HashMap::new(),
             plugin_dialog_selects: HashMap::new(),
@@ -638,7 +641,10 @@ impl OverlayHostView {
         self.first_run_step
     }
 
-    pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
+    /// Cancels the open dialog, with the same rules as its Cancel button and Escape in its text
+    /// box: the first-run wizard stays until a library is chosen, and a plugin or word processor
+    /// that asked a question gets its "cancelled" answer.
+    pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
         self.confirm_uninstall_plugin = None;
         let step = self.first_run_step;
         let mut close_first_run = false;
@@ -1073,7 +1079,7 @@ impl OverlayHostView {
 
     fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         #[cfg(not(target_arch = "wasm32"))]
-        self.state.update(cx, |st, cx| st.apply_plugin_toast_actions(cx));
+        self.state.update(cx, |st, cx| st.apply_plugin_ui_actions(cx));
         if self.needs_input_focus {
             self.needs_input_focus = false;
             let fh = if matches!(
@@ -1141,6 +1147,10 @@ impl OverlayHostView {
         let plugin_install_open = self.plugin_install.is_some();
         #[cfg(target_arch = "wasm32")]
         let plugin_install_open = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let plugin_dialogs = plugin_host_dialogs::layer(&self.state, window, cx);
+        #[cfg(target_arch = "wasm32")]
+        let plugin_dialogs: Option<gpui::Empty> = None;
         if open_menu.is_none() {
             // The next menu starts at the top, even when it holds the same entries.
             self.menu_identity.set(0);
@@ -1153,6 +1163,7 @@ impl OverlayHostView {
             && connector_notice.is_none()
             && !tray_open
             && !plugin_install_open
+            && plugin_dialogs.is_none()
         {
             return div();
         }
@@ -1184,6 +1195,8 @@ impl OverlayHostView {
         if let Some(prompt) = self.plugin_install.clone() {
             root = root.child(self.render_plugin_install_prompt(&prompt, &theme, cx));
         }
+
+        root = root.children(plugin_dialogs);
 
         // Temporary toasts remain visible even while the tray is open.
         if tray_open {
@@ -1351,7 +1364,7 @@ impl OverlayHostView {
 
         let vp = window.viewport_size();
         let menu_w = zn_ui_state::menu_width(menu.width, &menu.items, theme.scale);
-        let full_h = zn_ui_state::full_height(&menu.items);
+        let full_h = zn_ui_state::full_height(&menu.items, theme.scale);
         let place = zn_ui_state::place_menu(
             f32::from(menu.position.x),
             f32::from(menu.position.y),
@@ -1394,7 +1407,7 @@ impl OverlayHostView {
         self.menu_pinned_from.set(pin_from);
         let footer_h: f32 = menu.items[pin_from..]
             .iter()
-            .map(zn_ui_state::item_height)
+            .map(|item| zn_ui_state::item_height(item, theme.scale))
             .sum();
 
         // Keep the arrow-key highlight in view: the first and last entries scroll to the very
@@ -1621,21 +1634,22 @@ impl OverlayHostView {
                 let off: f32 = prev_items
                     [prev_pin_from..sub.parent_index.min(prev_items.len())]
                     .iter()
-                    .map(zn_ui_state::item_height)
+                    .map(|item| zn_ui_state::item_height(item, theme.scale))
                     .sum();
                 footer_top + off
             } else {
                 let off: f32 = prev_items[..sub.parent_index.min(prev_items.len())]
                     .iter()
-                    .map(zn_ui_state::item_height)
+                    .map(|item| zn_ui_state::item_height(item, theme.scale))
                     .sum();
                 let min_y = prev_place.top + zn_ui_state::MENU_TOP_INSET;
-                let max_y = (prev_place.top + prev_place.height - 30.0).max(min_y);
+                let last_row = crate::grow(theme.scale, 30.0);
+                let max_y = (prev_place.top + prev_place.height - last_row).max(min_y);
                 (min_y + off + prev_scroll_y).clamp(min_y, max_y)
             };
 
             let sub_w = zn_ui_state::menu_width(sub.width, &sub.items, theme.scale);
-            let sub_full_h = zn_ui_state::full_height(&sub.items);
+            let sub_full_h = zn_ui_state::full_height(&sub.items, theme.scale);
             let sub_place = zn_ui_state::place_submenu(
                 prev_place,
                 anchor_y,
@@ -1852,7 +1866,7 @@ impl OverlayHostView {
                             .px(px(8.))
                             // Exactly the height the menu was sized for (`item_height`), so
                             // the last entry is never cut off.
-                            .h(px(zn_ui_state::item_height(item)))
+                            .h(px(zn_ui_state::item_height(item, theme.scale)))
                             .child(
                                 div()
                                     .text_size(px(11. * theme.scale))
@@ -1897,7 +1911,7 @@ impl OverlayHostView {
                         .gap(px(8.))
                         .rounded(px(5.))
                         .px(px(8.))
-                        .h(px(zn_ui_state::item_height(item)))
+                        .h(px(zn_ui_state::item_height(item, theme.scale)))
                         .when(!*disabled, move |d| {
                             d.cursor_pointer()
                                 .relative()
@@ -2133,6 +2147,25 @@ impl OverlayHostView {
                         this.state.update(cx, |st, cx| {
                             st.open_dialog = None;
                             st.delete_collection(&k, cx);
+                        });
+                    }),
+                    cx,
+                )
+                .into_any_element()
+            }
+            ActiveDialog::ConfirmDeleteSavedSearch { key, name } => {
+                let key = key.clone();
+                self.render_confirm_dialog(
+                    &format!("Delete saved search \"{name}\"?"),
+                    "Its search conditions are removed for good. The items it finds stay in your library."
+                        .into(),
+                    "Delete",
+                    theme,
+                    cx.listener(move |this, _, _, cx| {
+                        let k = key.clone();
+                        this.state.update(cx, |st, cx| {
+                            st.open_dialog = None;
+                            st.delete_saved_search(&k, cx);
                         });
                     }),
                     cx,
@@ -2400,7 +2433,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(card_w.min(640.)))
+                    .max_w(px(crate::grow(theme.scale, card_w.min(640.))))
                     .max_h_full()
                     .overflow_y_scroll()
                     .rounded(px(12.))
@@ -2484,7 +2517,7 @@ impl OverlayHostView {
                 div()
                     .id(("new-item-type", idx))
                     .flex()
-                    .h(px(28.))
+                    .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
@@ -2611,7 +2644,7 @@ impl OverlayHostView {
                 div()
                     .id(("tag-swatch", idx))
                     .flex()
-                    .w(px(92.))
+                    .w(px(crate::grow(theme.scale, 92.)))
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
@@ -2948,7 +2981,7 @@ impl OverlayHostView {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .max_w(px(520.))
+                    .max_w(px(crate::grow(theme.scale, 520.)))
                     .overflow_hidden()
                     .rounded(px(12.))
                     .border_1()
@@ -3038,7 +3071,7 @@ impl OverlayHostView {
                     .flex_col()
                     .gap(px(12.))
                     .w_full()
-                    .max_w(px(440.))
+                    .max_w(px(crate::grow(theme.scale, 440.)))
                     .rounded(px(12.))
                     .border_1()
                     .border_color(theme.border)
@@ -3623,7 +3656,7 @@ impl OverlayHostView {
                     .id(("import-fmt", idx))
                     .debug_selector(move || format!("import-format-pill-{fmt_id}"))
                     .flex()
-                    .h(px(28.))
+                    .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
                     .rounded(px(7.))
@@ -3822,7 +3855,7 @@ impl OverlayHostView {
                 div()
                     .id(("export-fmt", idx))
                     .flex()
-                    .h(px(28.))
+                    .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
                     .rounded(px(7.))
@@ -4003,7 +4036,7 @@ impl OverlayHostView {
                     .id(("col-style-tab", tidx))
                     .flex()
                     .flex_1()
-                    .h(px(26.))
+                    .h(px(crate::grow(theme.scale, 26.)))
                     .items_center()
                     .justify_center()
                     .rounded(px(6.))
@@ -4223,7 +4256,7 @@ impl OverlayHostView {
                         div()
                             .id(("col-pal-swatch", idx))
                             .flex()
-                            .w(px(98.))
+                            .w(px(crate::grow(theme.scale, 98.)))
                             .flex_col()
                             .items_center()
                             .gap(px(4.))
@@ -4263,7 +4296,7 @@ impl OverlayHostView {
                     div()
                         .id("col-pal-default")
                         .flex()
-                        .w(px(98.))
+                        .w(px(crate::grow(theme.scale, 98.)))
                         .flex_col()
                         .items_center()
                         .gap(px(4.))
@@ -4385,7 +4418,7 @@ impl OverlayHostView {
                 div()
                     .id(("merge-tag-cand", idx))
                     .flex()
-                    .h(px(24.))
+                    .h(px(crate::grow(theme.scale, 24.)))
                     .items_center()
                     .rounded_full()
                     .border_1()
@@ -4850,17 +4883,20 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (sync_state, username, webdav, sync_conflicts) = {
+        let (sync_state, username, webdav, sync_conflicts, active_policy, progress, finished_at) = {
             let st = self.state.read(cx);
             (
                 st.sync_status.clone(),
                 st.service_status.zotero_username.clone(),
                 st.service_status.webdav_url.clone(),
                 st.sync_conflicts.clone(),
+                st.zotero_sync_account().settings.conflicts,
+                st.web_sync.progress().map(|p| p.label.clone()),
+                last_synced_at(st),
             )
         };
 
-        let (state_icon, state_color, badge_bg, badge_label, state_text, error_conflict) =
+        let (state_icon, state_color, badge_bg, badge_label, state_text) =
             match &sync_state {
                 SyncState::Idle => (
                     "cloud",
@@ -4868,15 +4904,13 @@ impl OverlayHostView {
                     theme.muted,
                     "Idle",
                     "Ready to sync with Zotero cloud".to_owned(),
-                    false,
                 ),
                 SyncState::Syncing => (
                     "refresh-cw",
                     theme.primary_deep,
                     theme.primary_soft,
                     "Syncing",
-                    "Synchronizing library changes…".to_owned(),
-                    false,
+                    progress.unwrap_or_else(|| "Synchronizing library changes…".to_owned()),
                 ),
                 SyncState::Synced(msg) => (
                     "circle-check",
@@ -4888,7 +4922,6 @@ impl OverlayHostView {
                     } else {
                         msg.clone()
                     },
-                    false,
                 ),
                 SyncState::Error(err) => (
                     "circle-alert",
@@ -4896,27 +4929,17 @@ impl OverlayHostView {
                     theme.error,
                     "Error",
                     format!("Sync error: {err}"),
-                    err.to_ascii_lowercase().contains("conflict"),
                 ),
             };
-        let conflict_count = if !sync_conflicts.is_empty() {
-            sync_conflicts.len()
-        } else if error_conflict {
-            1
-        } else {
-            0
-        };
+        let conflict_count = sync_conflicts.len();
         let has_conflict = conflict_count > 0;
 
-        let last_sync_display = self.sync_last_time.clone().unwrap_or_else(|| match &sync_state {
-            SyncState::Synced(msg) if !msg.trim().is_empty() => msg.clone(),
-            SyncState::Synced(_) => "Just now".into(),
-            SyncState::Syncing => "In progress…".into(),
-            SyncState::Error(_) => "Failed on last attempt".into(),
-            SyncState::Idle => "Not yet synced this session".into(),
-        });
+        let last_sync_display = last_synced_label(
+            matches!(sync_state, SyncState::Syncing),
+            finished_at.as_deref(),
+            notifications_now_ms(),
+        );
 
-        let active_policy = self.sync_conflict_policy.as_str();
         let active_policy_desc = SYNC_CONFLICT_POLICIES
             .iter()
             .find(|(id, _, _)| *id == active_policy)
@@ -4935,8 +4958,9 @@ impl OverlayHostView {
             policy_pills = policy_pills.child(
                 div()
                     .id(("sync-conflict-policy", idx))
+                    .debug_selector(move || format!("sync-conflict-policy-{}", pol_id.as_str()))
                     .flex()
-                    .h(px(27.))
+                    .h(px(crate::grow(theme.scale, 27.)))
                     .flex_none()
                     .items_center()
                     .rounded(px(7.))
@@ -4952,8 +4976,8 @@ impl OverlayHostView {
                             .hover(move |s| s.border_color(hover_border))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.sync_conflict_policy = pol_id.to_owned();
                         this.state.update(cx, |st, cx| {
+                            st.set_zotero_sync_conflicts(pol_id, cx);
                             st.toast(
                                 format!("Conflict policy: {pol_label}"),
                                 None,
@@ -5073,7 +5097,6 @@ impl OverlayHostView {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = cid_local.clone();
-                                        this.sync_last_time = Some("Just now".into());
                                         this.state.update(cx, |st, cx| {
                                             st.resolve_sync_conflict(
                                                 &id,
@@ -5094,7 +5117,6 @@ impl OverlayHostView {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = cid_remote.clone();
-                                        this.sync_last_time = Some("Just now".into());
                                         this.state.update(cx, |st, cx| {
                                             st.resolve_sync_conflict(
                                                 &id,
@@ -5115,7 +5137,6 @@ impl OverlayHostView {
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = cid_both.clone();
-                                        this.sync_last_time = Some("Just now".into());
                                         this.state.update(cx, |st, cx| {
                                             st.resolve_sync_conflict(
                                                 &id,
@@ -5129,106 +5150,6 @@ impl OverlayHostView {
                 );
             }
             list.into_any_element()
-        } else if has_conflict {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(with_alpha(theme.destructive, 0.4))
-                .bg(theme.error)
-                .p(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(icon("circle-alert", 14., theme.destructive))
-                        .child(
-                            div()
-                                .text_size(px(12. * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.destructive)
-                                .child("Unresolved sync conflict detected"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(
-                            button(
-                                "dialog-sync-resolve-local-fallback",
-                                "Keep Local",
-                                None,
-                                ButtonVariant::Outline,
-                                26.,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync_conflict_policy = "local".into();
-                                this.sync_last_time = Some("Just now".into());
-                                this.state.update(cx, |st, cx| {
-                                    st.sync_status = SyncState::Synced("Resolved (Keep Local)".into());
-                                    st.toast(
-                                        "Conflict resolved",
-                                        Some("Kept local version and queued sync.".into()),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                });
-                            })),
-                        )
-                        .child(
-                            button(
-                                "dialog-sync-resolve-remote-fallback",
-                                "Keep Remote",
-                                None,
-                                ButtonVariant::Outline,
-                                26.,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync_conflict_policy = "remote".into();
-                                this.sync_last_time = Some("Just now".into());
-                                this.state.update(cx, |st, cx| {
-                                    st.sync_status = SyncState::Synced("Resolved (Keep Remote)".into());
-                                    st.toast(
-                                        "Conflict resolved",
-                                        Some("Applied remote cloud version.".into()),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                });
-                            })),
-                        )
-                        .child(
-                            button(
-                                "dialog-sync-resolve-both-fallback",
-                                "Keep Both",
-                                None,
-                                ButtonVariant::Outline,
-                                26.,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sync_conflict_policy = "both".into();
-                                this.sync_last_time = Some("Just now".into());
-                                this.state.update(cx, |st, cx| {
-                                    st.sync_status = SyncState::Synced("Resolved (Keep Both)".into());
-                                    st.toast(
-                                        "Conflict resolved",
-                                        Some("Preserved both local and remote revisions.".into()),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                });
-                            })),
-                        ),
-                )
-                .into_any_element()
         } else {
             div()
                 .flex()
@@ -5465,11 +5386,9 @@ impl OverlayHostView {
                                     theme,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_last_time = Some("Just now".into());
                                     this.state.update(cx, |st, cx| {
                                         st.run_menu_action(MenuAction::SyncNow, cx);
                                     });
-                                    cx.notify();
                                 })),
                             ),
                     ),
@@ -6361,7 +6280,7 @@ impl OverlayHostView {
                     .py(px(2.))
                     .child(
                         div()
-                            .w(px(110.))
+                            .w(px(crate::grow(theme.scale, 110.)))
                             .flex_none()
                             .text_size(px(11.5 * theme.scale))
                             .font_weight(FontWeight::MEDIUM)
@@ -6706,7 +6625,7 @@ impl OverlayHostView {
                         .id(SharedString::from(format!("pdlg-sel-{nid}-{oidx}")))
                         .flex()
                         .flex_none()
-                        .h(px(25.))
+                        .h(px(crate::grow(theme.scale, 25.)))
                         .items_center()
                         .rounded_full()
                         .border_1()
@@ -6817,7 +6736,7 @@ impl OverlayHostView {
                             .id(SharedString::from(format!("pdlg-tab-{nid}-{tidx}")))
                             .flex()
                             .flex_none()
-                            .h(px(24.))
+                            .h(px(crate::grow(theme.scale, 24.)))
                             .items_center()
                             .rounded(px(5.))
                             .px(px(9.))
@@ -7703,7 +7622,7 @@ impl OverlayHostView {
                     div()
                         .flex()
                         .flex_none()
-                        .size(px(16.))
+                        .size(px(crate::grow(theme.scale, 16.)))
                         .items_center()
                         .justify_center()
                         .rounded_full()
@@ -7938,7 +7857,7 @@ impl OverlayHostView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .max_w(px(390.));
+            .max_w(px(crate::grow(theme.scale, 390.)));
 
         if let Some(notice) = connector_notice {
             stack = stack.child(self.render_connector_setup_notice(
@@ -8594,7 +8513,7 @@ impl OverlayHostView {
             .absolute()
             .bottom(px(28.))
             .right(px(8.))
-            .w(px(320.))
+            .w(px(crate::grow(theme.scale, 320.)))
             .flex()
             .flex_col()
             .rounded(px(8.))
@@ -8992,7 +8911,7 @@ fn card_choice_row<T: Copy + Eq + 'static>(
                 .id(id)
                 .debug_selector(move || id.into())
                 .flex()
-                .h(px(26.))
+                .h(px(crate::grow(theme.scale, 26.)))
                 .items_center()
                 .rounded(px(6.))
                 .px(px(10.))
@@ -9050,6 +8969,59 @@ fn customize_toggle_row(
         )
 }
 
+/// When the sync in use last finished, as the UTC time it recorded: Zotero on this computer
+/// when that is switched on, otherwise zotero.org.
+fn last_synced_at(st: &AppState) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let local = st.zotero_local_view();
+        if local.on {
+            return local.status.last_read_at;
+        }
+    }
+    st.web_sync.last_finished_at().map(str::to_owned)
+}
+
+/// The "Last synced" value. A running sync has no time yet; a failed one keeps the time of the
+/// last success, and the error shows in the status line above it.
+fn last_synced_label(syncing: bool, finished_at: Option<&str>, now_ms: i64) -> String {
+    match finished_at {
+        _ if syncing => "Syncing now…".to_owned(),
+        Some(at) => relative_time(now_ms, parse_date_ms(at), at.get(..10).unwrap_or(at)),
+        None => "Not yet synced this session".to_owned(),
+    }
+}
+
+/// `then_ms` seen from `now_ms`: "Just now" under a minute (also when it is ahead of this
+/// computer's clock), then minutes, hours and days, and `date` once it is over a week old.
+fn relative_time(now_ms: i64, then_ms: i64, date: &str) -> String {
+    let minutes = now_ms.saturating_sub(then_ms) / 60_000;
+    let (count, unit) = match minutes {
+        ..1 => return "Just now".to_owned(),
+        1..60 => (minutes, "minute"),
+        60..1_440 => (minutes / 60, "hour"),
+        1_440..=10_080 => (minutes / 1_440, "day"),
+        _ => return date.to_owned(),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+/// Redraws the view at each `interval` until the returned task is dropped.
+fn redraw_every(
+    interval: std::time::Duration,
+    cx: &mut Context<OverlayHostView>,
+) -> gpui::Task<()> {
+    cx.spawn(async move |this: WeakEntity<OverlayHostView>, cx: &mut AsyncApp| {
+        loop {
+            cx.background_executor().timer(interval).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                return;
+            }
+        }
+    })
+}
+
 fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
     match dialog {
         ActiveDialog::NewCollection { parent_key, .. } => format!("new-col:{parent_key:?}"),
@@ -9063,6 +9035,7 @@ fn dialog_identity_tag(dialog: &ActiveDialog) -> String {
             format!("del-col-items:{key}")
         }
         ActiveDialog::ConfirmDeleteTag { tag } => format!("del-tag:{tag}"),
+        ActiveDialog::ConfirmDeleteSavedSearch { key, .. } => format!("del-search:{key}"),
         ActiveDialog::TrashConfirm(action) => format!("trash-confirm:{}", action.identity()),
         ActiveDialog::AddItems(add) => format!("add-items:{}", add.prompt.identity()),
         ActiveDialog::CustomizeCards => "customize-cards".into(),
@@ -9803,6 +9776,51 @@ fn menu_row_presentation<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Modifiers, TestAppContext, point, size};
+
+    #[gpui::test]
+    fn a_conflict_policy_picked_in_sync_status_is_the_one_sync_uses(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.set_global(ThemeTokens::default()));
+        let state = cx.new(|_| AppState::open(None, true).expect("demo library"));
+        state.update(cx, |st, _| st.open_dialog = Some(ActiveDialog::SyncStatus));
+        let (overlay, vcx) = cx.add_window_view(|_, cx| OverlayHostView::new(state.clone(), cx));
+        let view = overlay.clone();
+        vcx.draw(point(px(0.), px(0.)), size(px(1200.), px(860.)), move |_, _| {
+            view.into_element()
+        });
+        let pill = vcx
+            .debug_bounds("sync-conflict-policy-local")
+            .expect("the policy buttons are drawn");
+
+        vcx.simulate_click(pill.center(), Modifiers::default());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            state.read_with(vcx, |st, _| st.zotero_sync_account().settings.conflicts),
+            SyncConflictChoice::Local
+        );
+    }
+
+    #[test]
+    fn last_synced_is_relative_and_shows_no_time_while_syncing() {
+        let at = "2026-12-01T10:00:00Z";
+        let then = parse_date_ms(at);
+        let after = |secs: i64| last_synced_label(false, Some(at), then + secs * 1_000);
+        assert_eq!(after(-90), "Just now");
+        assert_eq!(after(59), "Just now");
+        assert_eq!(after(60), "1 minute ago");
+        assert_eq!(after(5 * 60), "5 minutes ago");
+        assert_eq!(after(3_600), "1 hour ago");
+        assert_eq!(after(3 * 3_600), "3 hours ago");
+        assert_eq!(after(2 * 86_400), "2 days ago");
+        assert_eq!(after(7 * 86_400), "7 days ago");
+        assert_eq!(after(8 * 86_400), "2026-12-01");
+        assert_eq!(last_synced_label(true, Some(at), then), "Syncing now…");
+        assert_eq!(
+            last_synced_label(false, None, then),
+            "Not yet synced this session"
+        );
+    }
 
     #[test]
     fn plugin_dialog_identity_and_mini_json_parse_tree() {

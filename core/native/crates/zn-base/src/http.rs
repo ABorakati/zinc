@@ -120,16 +120,6 @@ fn is_loopback_host(host: &str) -> bool {
         && port.map_or(true, |port| !port.is_empty() && port.parse::<u16>().is_ok())
 }
 
-fn is_guarded_route(path: &str) -> bool {
-    path == "/api"
-        || path.starts_with("/api/")
-        || path == "/mcp"
-        || path.starts_with("/connector/")
-        || path == "/connector"
-        || path == "/better-bibtex"
-        || path.starts_with("/better-bibtex/")
-}
-
 fn is_internal_api_path(path: &str) -> bool {
     path == "/api/internal" || path.starts_with("/api/internal/")
 }
@@ -154,11 +144,12 @@ pub fn is_extension_origin(origin: Option<&str>) -> bool {
     scheme_ok && !rest.is_empty() && !rest.contains('/') && !rest.chars().any(char::is_whitespace)
 }
 
-/// CSRF / Host / Origin guard matching Zinc's local API server (`core/src/server.ts`).
+/// CSRF / Host / Origin guard matching Zinc's local API server (`core/src/server.ts`). It covers
+/// every path, known or not. Only the headers and whether there is a body are looked at, so a
+/// server can run it before it reads the body.
 pub fn api_request_rejected(req: &ApiRequest) -> Option<ApiResponse> {
-    if !is_guarded_route(&req.path) {
-        return None;
-    }
+    // A browser puts the name it looked up into `Host`, so this is what stops a web page whose
+    // name was re-pointed at 127.0.0.1 (DNS rebinding).
     if let Some(host) = header(req, "host")
         && !is_loopback_host(host)
     {
@@ -244,6 +235,20 @@ mod tests {
                 403,
                 "route family {path}"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_lookalike_hosts_on_routes_outside_the_api_too() {
+        for path in [
+            "/reader/snapshot",
+            "/reader/asset",
+            "/zotero-next/integration/dialogs",
+            "/no-such-route",
+        ] {
+            let mut req = request("GET", "attacker.example:23119", None, None);
+            req.path = path.to_owned();
+            assert_eq!(api_request_rejected(&req).map(|r| r.status), Some(403), "{path}");
         }
     }
 

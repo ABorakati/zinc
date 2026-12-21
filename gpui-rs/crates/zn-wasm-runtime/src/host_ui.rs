@@ -10,7 +10,8 @@
 //! 1. Keep one [`PluginUiHost`] (cheap to clone, thread-safe) next to the other shared import state.
 //! 2. In `call_import`, when the interface name is `ui`, call [`dispatch_ui_import`]. `Ok(None)` means "not a `ui`
 //!    function". The permission closure answers `ui.windows` and `ui.theme` for the calling plugin.
-//! 3. A GPUI view drains [`PluginUiHost::drain_actions`] on its own thread and shows each [`UiAction`].
+//! 3. The app drains [`PluginUiHost::drain_actions`] on the UI thread (toasts, dialog content mounts, programmatic
+//!    closes) and draws what [`PluginUiHost::surface_since`] reports (dialogs, alerts, confirms, prompts, menus).
 //! 4. The view reports what the user did: [`PluginUiHost::answer`] for [`UiAction::Alert`], [`UiAction::Confirm`],
 //!    [`UiAction::Prompt`] and [`UiAction::PopupMenu`]; [`PluginUiHost::dialog_button_pressed`],
 //!    [`PluginUiHost::dialog_closed`], [`PluginUiHost::toast_action_pressed`], [`PluginUiHost::toast_dismissed`] and
@@ -21,11 +22,14 @@
 //!
 //! # Blocking calls
 //!
-//! `alert`, `confirm`, `prompt` and `popup-menu` wait for the user, like the old host. The calling thread blocks until
-//! [`PluginUiHost::answer`] runs (from the UI thread), a [`UiResponder`] answers inline, the plugin is cleared, or the
-//! blocking timeout passes. A timeout answers "dismissed". Do not run plugin calls on the thread that must call
-//! `answer`. A zero timeout ([`PluginUiHost::set_blocking_timeout`]) never waits: `confirm`, `prompt` and `popup-menu`
-//! answer "dismissed" at once and are not queued. `alert` is still queued.
+//! A guest call is synchronous, so `alert`, `confirm`, `prompt` and `popup-menu` can only wait for the user when the
+//! calling thread holds no lock the app needs. Such a call runs inside [`PluginUiHost::interactive`] (dialog, toast
+//! and menu events do, see `PluginHostRuntime::queue_calls`). There the thread blocks until [`PluginUiHost::answer`]
+//! runs (from the UI thread), the plugin is cleared, or the blocking timeout passes (a timeout answers "dismissed").
+//!
+//! Everywhere else (the UI thread, or under the plugin runtime's lock) nothing ever waits: `confirm`, `prompt` and
+//! `popup-menu` answer "dismissed" at once and are not shown; `alert` is shown and returns at once. A
+//! [`UiResponder`] answers inline in both cases.
 //!
 //! # Decisions that differ from the old host
 //!
@@ -36,7 +40,8 @@
 //! * `open-window` keeps the old answer: `permission-denied("ui.windows")` without the permission, then
 //!   `unavailable` (Zinc has one window).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -81,6 +86,13 @@ pub const DEFAULT_DIALOG_WIDTH: f32 = 480.0;
 pub const SIMPLE_DIALOG_WIDTH: f32 = 440.0;
 /// How long a blocking call waits for the user by default.
 pub const DEFAULT_BLOCKING_TIMEOUT: Duration = Duration::from_secs(600);
+/// Unanswered alerts from calls that could not wait that one plugin may have on screen; more are dropped.
+pub const ALERTS_PER_PLUGIN_MAX: usize = 4;
+
+thread_local! {
+    /// The plugin (and its generation) whose call this thread may wait in. See [`PluginUiHost::interactive`].
+    static MAY_WAIT: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+}
 
 /// The 36 `types.color-token` names, in WIT order.
 pub const THEME_TOKENS: &[&str] = &[
@@ -895,6 +907,90 @@ impl UiDelivery {
     }
 }
 
+/// One open dialog as the app draws it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenDialogView {
+    pub plugin_id: String,
+    pub instance: InstanceId,
+    pub title: String,
+    /// The current content.
+    pub tree: WitUiTree,
+    /// The buttons that are not hidden.
+    pub buttons: Vec<DialogButton>,
+    pub width: f32,
+    pub modal: bool,
+    pub dismiss_on_escape: bool,
+}
+
+/// Everything plugins want on screen besides toasts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UiSurface {
+    /// Changes whenever anything below does.
+    pub revision: u64,
+    /// The oldest unanswered [`UiAction::Alert`], [`UiAction::Confirm`], [`UiAction::Prompt`] or
+    /// [`UiAction::PopupMenu`].
+    pub request: Option<UiAction>,
+    /// Open dialogs, oldest first.
+    pub dialogs: Vec<OpenDialogView>,
+}
+
+/// The named inputs of a UI tree with their initial values, in tree order.
+pub fn named_inputs(root: &Value) -> Vec<FormField> {
+    fn walk(node: &Value, out: &mut Vec<FormField>) {
+        let name = node.get("name").and_then(Value::as_str);
+        if let (Some(name), Some(kind)) = (name, node.get("type").and_then(Value::as_str)) {
+            if let Some(value) = initial_value(kind, node) {
+                if !out.iter().any(|f| f.name == name) {
+                    out.push(FormField {
+                        name: name.to_owned(),
+                        value,
+                    });
+                }
+            }
+        }
+        for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
+}
+
+/// What an input of `kind` holds before the user touches it. `None` when the node is not an input.
+pub fn initial_value(kind: &str, node: &Value) -> Option<FormValue> {
+    let text = || {
+        node.get("value")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let strings = |key: &str, field: Option<&str>| -> Vec<String> {
+        node.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| field.map_or(Some(v), |f| v.get(f)).and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    };
+    let flag = |key: &str| node.get(key).and_then(Value::as_bool).unwrap_or(false);
+    Some(match kind {
+        "text-input" | "date-input" | "radio-group" => FormValue::Text(text()),
+        "select" if flag("multiple") => FormValue::Texts(strings("values", None)),
+        "select" => FormValue::Text(text()),
+        "color-input" => FormValue::Color(text()),
+        "number-input" | "slider" => node
+            .get("value")
+            .and_then(Value::as_f64)
+            .map_or(FormValue::None, FormValue::Number),
+        "checkbox" => FormValue::Flag(flag("checked")),
+        "switch" => FormValue::Flag(flag("on")),
+        "token-input" => FormValue::Texts(strings("tokens", Some("id"))),
+        _ => return None,
+    })
+}
+
 // ------------------------------------------------------------------------------------------------------ text
 
 /// Turns a `ui-text` JSON value into display text for a plugin. The app plugs in its Fluent bundles here
@@ -965,9 +1061,13 @@ fn parse_u64_or_i64(v: &Value) -> Option<i64> {
 
 struct DialogEntry {
     plugin_id: String,
+    title: String,
+    width: f32,
     modal: bool,
+    dismiss_on_escape: bool,
     tree: WitUiTree,
     buttons: Vec<DialogButton>,
+    hidden_buttons: HashSet<String>,
 }
 
 struct ToastEntry {
@@ -1016,6 +1116,10 @@ impl PendingKind {
 struct Pending {
     plugin_id: String,
     kind: PendingKind,
+    /// What the surface shows.
+    action: UiAction,
+    /// A thread is blocked on the answer. `false` for an alert that returned at once.
+    waiting: bool,
     answer: Option<UiAnswer>,
 }
 
@@ -1027,7 +1131,12 @@ struct State {
     views: HashMap<InstanceId, String>,
     dialogs: HashMap<InstanceId, DialogEntry>,
     toasts: HashMap<InstanceId, ToastEntry>,
-    pending: HashMap<RequestId, Pending>,
+    /// Ordered, so the surface shows the oldest request first.
+    pending: BTreeMap<RequestId, Pending>,
+    /// Bumped by [`PluginUiHost::clear_plugin`]: a call that started before may no longer wait.
+    generations: HashMap<String, u64>,
+    /// Bumped whenever [`PluginUiHost::surface_since`] would answer differently.
+    revision: u64,
     form_values: HashMap<InstanceId, Vec<FormField>>,
     /// In the order they were set: the last one wins per token.
     theme_overrides: Vec<(String, ThemeOverride)>,
@@ -1057,6 +1166,27 @@ impl State {
         let id = self.next_request;
         self.next_request += 1;
         id
+    }
+
+    fn generation(&self, plugin_id: &str) -> u64 {
+        self.generations.get(plugin_id).copied().unwrap_or(0)
+    }
+
+    fn changed(&mut self) {
+        self.revision += 1;
+    }
+
+    /// The named inputs of a dialog: what the tree starts them with, overlaid with what the user entered.
+    fn dialog_form(&self, instance: InstanceId, dialog: &DialogEntry) -> Vec<FormField> {
+        let mut fields = named_inputs(&dialog.tree.root);
+        if let Some(edited) = self.form_values.get(&instance) {
+            for field in &mut fields {
+                if let Some(e) = edited.iter().find(|e| e.name == field.name) {
+                    field.value = e.value.clone();
+                }
+            }
+        }
+        fields
     }
 }
 
@@ -1101,7 +1231,9 @@ impl PluginUiHost {
             views: HashMap::new(),
             dialogs: HashMap::new(),
             toasts: HashMap::new(),
-            pending: HashMap::new(),
+            pending: BTreeMap::new(),
+            generations: HashMap::new(),
+            revision: 0,
             form_values: HashMap::new(),
             theme_overrides: Vec::new(),
             theme: ThemeSnapshot::default(),
@@ -1120,6 +1252,26 @@ impl PluginUiHost {
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ---- waiting
+
+    /// Run `f`, a call into `plugin_id`, on a thread that may block until the user answers: `alert`, `confirm`,
+    /// `prompt` and `popup-menu` wait inside it. The caller must hold no lock the UI thread takes, and must not be
+    /// the UI thread.
+    pub fn interactive<R>(&self, plugin_id: &str, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<(String, u64)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let previous = self.0.take();
+                MAY_WAIT.with(|w| *w.borrow_mut() = previous);
+            }
+        }
+        let generation = self.lock().generation(plugin_id);
+        let _restore = Restore(
+            MAY_WAIT.with(|w| w.borrow_mut().replace((plugin_id.to_owned(), generation))),
+        );
+        f()
     }
 
     // ---- configuration
@@ -1179,32 +1331,33 @@ impl PluginUiHost {
         self.lock().form_values.insert(instance, values);
     }
 
+    /// The user changed one named input of a dialog or view.
+    pub fn set_form_value(&self, instance: InstanceId, name: &str, value: FormValue) {
+        let mut st = self.lock();
+        let fields = st.form_values.entry(instance).or_default();
+        match fields.iter_mut().find(|f| f.name == name) {
+            Some(field) => field.value = value,
+            None => fields.push(FormField {
+                name: name.to_owned(),
+                value,
+            }),
+        }
+    }
+
+    /// The named inputs of an open dialog with their current values (empty when the dialog is gone).
+    pub fn dialog_form(&self, instance: InstanceId) -> Vec<FormField> {
+        let st = self.lock();
+        st.dialogs
+            .get(&instance)
+            .map(|d| st.dialog_form(instance, d))
+            .unwrap_or_default()
+    }
+
     // ---- UI side: drain actions, report what the user did
 
     /// Take every queued action, oldest first.
     pub fn drain_actions(&self) -> Vec<UiAction> {
         self.lock().actions.drain(..).collect()
-    }
-
-    /// Take toast actions without consuming dialogs, menus or mounted-view actions.
-    pub fn drain_toast_actions(&self) -> Vec<UiAction> {
-        let mut st = self.lock();
-        let mut toasts = Vec::new();
-        let mut pending = VecDeque::with_capacity(st.actions.len());
-        for action in st.actions.drain(..) {
-            if matches!(
-                &action,
-                UiAction::ShowToast { .. }
-                    | UiAction::UpdateToast { .. }
-                    | UiAction::CloseToast { .. }
-            ) {
-                toasts.push(action);
-            } else {
-                pending.push_back(action);
-            }
-        }
-        st.actions = pending;
-        toasts
     }
 
     /// Number of queued actions.
@@ -1221,7 +1374,12 @@ impl PluginUiHost {
         if p.answer.is_some() {
             return false;
         }
-        p.answer = Some(p.kind.normalize(answer));
+        if p.waiting {
+            p.answer = Some(p.kind.normalize(answer));
+        } else {
+            st.pending.remove(&request);
+        }
+        st.changed();
         drop(st);
         self.shared.answered.notify_all();
         true
@@ -1246,17 +1404,14 @@ impl PluginUiHost {
         })
     }
 
-    /// The dialog ended. `button` is the pressed button (`None` = dismissed), `form` the named inputs' values.
+    /// The dialog ended. `button` is the pressed button (`None` = dismissed).
     /// Returns the plugin's `close` events (the button, then the form when there are named inputs) and `unmount`.
-    pub fn dialog_closed(
-        &self,
-        instance: InstanceId,
-        button: Option<&str>,
-        form: &[FormField],
-    ) -> Option<UiDelivery> {
+    pub fn dialog_closed(&self, instance: InstanceId, button: Option<&str>) -> Option<UiDelivery> {
         let mut st = self.lock();
         let d = st.dialogs.remove(&instance)?;
+        let form = st.dialog_form(instance, &d);
         st.form_values.remove(&instance);
+        st.changed();
         let payload = match button {
             Some(b) => json!({ "tag": "button", "val": b }),
             None => json!({ "tag": "none" }),
@@ -1317,6 +1472,8 @@ impl PluginUiHost {
     /// requests answered "dismissed", and its theme override removed. Call it when a plugin stops, is disabled or fails.
     pub fn clear_plugin(&self, plugin_id: &str) {
         let mut st = self.lock();
+        *st.generations.entry(plugin_id.to_owned()).or_default() += 1;
+        st.changed();
         let dialogs: Vec<InstanceId> = st
             .dialogs
             .iter()
@@ -1364,7 +1521,9 @@ impl PluginUiHost {
             .map(|(r, _)| *r)
             .collect();
         for request in &requests {
-            if let Some(p) = st.pending.get_mut(request) {
+            if !st.pending.get(request).is_some_and(|p| p.waiting) {
+                st.pending.remove(request);
+            } else if let Some(p) = st.pending.get_mut(request) {
                 p.answer = Some(p.kind.dismissed());
             }
             let before = st.actions.len();
@@ -1455,7 +1614,8 @@ impl PluginUiHost {
         }
         let is_dialog = st.dialogs.contains_key(&instance);
         if let Some(d) = st.dialogs.get_mut(&instance) {
-            apply_to_dialog(d, &update.content)?;
+            apply_to_dialog(d, &update)?;
+            st.changed();
         }
         let action = if is_dialog {
             UiAction::UpdateDialog {
@@ -1522,10 +1682,13 @@ impl PluginUiHost {
         true
     }
 
-    /// `ui.form-values`: the values the view reported with [`PluginUiHost::set_form_values`] (none yet = empty).
-    /// `None` when the plugin has no such view.
+    /// `ui.form-values`: a dialog's named inputs, or the values the view reported with
+    /// [`PluginUiHost::set_form_values`] (none yet = empty). `None` when the plugin has no such view.
     pub fn form_values(&self, plugin_id: &str, instance: InstanceId) -> Option<Vec<FormField>> {
         let st = self.lock();
+        if let Some(d) = st.dialogs.get(&instance) {
+            return (d.plugin_id == plugin_id).then(|| st.dialog_form(instance, d));
+        }
         st.owns(plugin_id, instance)
             .then(|| st.form_values.get(&instance).cloned().unwrap_or_default())
     }
@@ -1580,11 +1743,16 @@ impl PluginUiHost {
             instance,
             DialogEntry {
                 plugin_id: plugin_id.to_owned(),
+                title: dialog.title.clone(),
+                width: dialog.width,
                 modal: dialog.modal,
+                dismiss_on_escape: dialog.dismiss_on_escape,
                 tree: dialog.content.clone(),
                 buttons: dialog.buttons.clone(),
+                hidden_buttons: HashSet::new(),
             },
         );
+        st.changed();
         st.actions.push_back(UiAction::OpenDialog {
             plugin_id: plugin_id.to_owned(),
             instance,
@@ -1609,13 +1777,72 @@ impl PluginUiHost {
         else {
             return Ok(false);
         };
-        apply_to_dialog(d, &update.content)?;
+        apply_to_dialog(d, &update)?;
+        st.changed();
         st.actions.push_back(UiAction::UpdateDialog {
             plugin_id: plugin_id.to_owned(),
             instance,
             update,
         });
         Ok(true)
+    }
+
+    /// Apply the render result `ui-events.mount` or `on-event` returned for an open dialog. `false` when the dialog
+    /// is gone or the value is not a usable render result.
+    pub fn apply_dialog_render_result(
+        &self,
+        plugin_id: &str,
+        instance: InstanceId,
+        result: &Value,
+    ) -> bool {
+        let hooks = self.hooks();
+        let cx = Ctx {
+            plugin_id,
+            resolver: &hooks.resolver,
+        };
+        parse_render_result(&cx, result)
+            .and_then(|update| self.update_dialog(plugin_id, instance, update))
+            .unwrap_or_else(|e| {
+                log::warn!("plugin {plugin_id}: dialog content was not applied: {e:?}");
+                false
+            })
+    }
+
+    /// What to draw, or `None` when nothing changed since `seen` (a [`UiSurface::revision`], 0 at first).
+    pub fn surface_since(&self, seen: u64) -> Option<UiSurface> {
+        let st = self.lock();
+        if st.revision == seen {
+            return None;
+        }
+        let mut dialogs: Vec<OpenDialogView> = st
+            .dialogs
+            .iter()
+            .map(|(instance, d)| OpenDialogView {
+                plugin_id: d.plugin_id.clone(),
+                instance: *instance,
+                title: d.title.clone(),
+                tree: d.tree.clone(),
+                buttons: d
+                    .buttons
+                    .iter()
+                    .filter(|b| !d.hidden_buttons.contains(&b.id))
+                    .cloned()
+                    .collect(),
+                width: d.width,
+                modal: d.modal,
+                dismiss_on_escape: d.dismiss_on_escape,
+            })
+            .collect();
+        dialogs.sort_by_key(|d| d.instance);
+        Some(UiSurface {
+            revision: st.revision,
+            request: st
+                .pending
+                .values()
+                .find(|p| p.answer.is_none())
+                .map(|p| p.action.clone()),
+            dialogs,
+        })
     }
 
     /// `ui.close-dialog`. `false` when the plugin has no such dialog. The dialog goes away when the view calls
@@ -1642,7 +1869,7 @@ impl PluginUiHost {
         true
     }
 
-    /// `ui.alert`: waits until the user closes it.
+    /// `ui.alert`: waits until the user closes it when the call may wait, else returns at once.
     pub fn alert(&self, plugin_id: &str, alert: AlertRequest) {
         let request = self.lock().alloc_request();
         let action = UiAction::Alert {
@@ -1653,7 +1880,7 @@ impl PluginUiHost {
         self.ask(plugin_id, request, action, PendingKind::Alert);
     }
 
-    /// `ui.confirm`: waits for the user. Dismissed counts as not accepted.
+    /// `ui.confirm`: waits for the user when the call may wait. Dismissed counts as not accepted.
     pub fn confirm(&self, plugin_id: &str, confirm: ConfirmRequest) -> (bool, bool) {
         let request = self.lock().alloc_request();
         let kind = PendingKind::Confirm {
@@ -1851,7 +2078,8 @@ impl PluginUiHost {
         }
     }
 
-    /// Queue a blocking action and wait for its answer (or answer inline through the responder).
+    /// Ask the user: inline through the responder, else on the surface. Waits only inside
+    /// [`PluginUiHost::interactive`].
     fn ask(
         &self,
         plugin_id: &str,
@@ -1859,32 +2087,47 @@ impl PluginUiHost {
         action: UiAction,
         kind: PendingKind,
     ) -> UiAnswer {
-        let (responder, timeout) = {
-            let st = self.lock();
-            (st.responder.clone(), st.blocking_timeout)
-        };
+        let responder = self.lock().responder.clone();
         if let Some(r) = responder {
             if let Some(a) = r.respond(plugin_id, &action) {
                 return kind.normalize(a);
             }
         }
-        if timeout.is_zero() {
-            if matches!(kind, PendingKind::Alert) {
-                self.lock().actions.push_back(action);
-                return UiAnswer::Ack;
-            }
-            return kind.dismissed();
-        }
         let mut st = self.lock();
+        let timeout = st.blocking_timeout;
+        let generation = st.generation(plugin_id);
+        let waiting = !timeout.is_zero()
+            && MAY_WAIT.with(|w| {
+                w.borrow()
+                    .as_ref()
+                    .is_some_and(|(p, g)| p == plugin_id && *g == generation)
+            });
+        if !waiting {
+            // Only an alert is worth showing when nobody will read the answer.
+            let shown = st
+                .pending
+                .values()
+                .filter(|p| !p.waiting && p.plugin_id == plugin_id)
+                .count();
+            if !matches!(kind, PendingKind::Alert) || shown >= ALERTS_PER_PLUGIN_MAX {
+                return kind.dismissed();
+            }
+        }
         st.pending.insert(
             request,
             Pending {
                 plugin_id: plugin_id.to_owned(),
                 kind: kind.clone(),
+                action: action.clone(),
+                waiting,
                 answer: None,
             },
         );
         st.actions.push_back(action);
+        st.changed();
+        if !waiting {
+            return kind.dismissed();
+        }
         let (mut st, _timed_out) = self
             .shared
             .answered
@@ -1902,6 +2145,7 @@ impl PluginUiHost {
                 if st.actions.len() == before {
                     st.actions.push_back(UiAction::CancelRequest { request });
                 }
+                st.changed();
                 kind.dismissed()
             }
         }
@@ -1923,8 +2167,8 @@ fn ui_event(handler: &str, kind: &str, payload: Value) -> WitUiEvent {
     }
 }
 
-fn apply_to_dialog(d: &mut DialogEntry, content: &ContentUpdate) -> HostResult<()> {
-    match content {
+fn apply_to_dialog(d: &mut DialogEntry, update: &RenderUpdate) -> HostResult<()> {
+    match &update.content {
         ContentUpdate::Unchanged => {}
         ContentUpdate::Json(tree) => d.tree = tree.clone(),
         ContentUpdate::Patch(patch) => {
@@ -1940,6 +2184,16 @@ fn apply_to_dialog(d: &mut DialogEntry, content: &ContentUpdate) -> HostResult<(
                 }
             })?;
             d.tree = next;
+        }
+    }
+    for state in update.meta.iter().flat_map(|m| &m.buttons) {
+        if let Some(button) = d.buttons.iter_mut().find(|b| b.id == state.id) {
+            button.disabled = state.disabled;
+        }
+        if state.hidden {
+            d.hidden_buttons.insert(state.id.clone());
+        } else {
+            d.hidden_buttons.remove(&state.id);
         }
     }
     Ok(())
@@ -3062,7 +3316,7 @@ mod tests {
         assert!(other.is_ok());
 
         // closing the first frees the modal slot
-        let d = host.dialog_closed(a, Some("ok"), &[]).expect("delivery");
+        let d = host.dialog_closed(a, Some("ok")).expect("delivery");
         assert!(d.unmount);
         call_ok(&host, "open-dialog", &[dialog_spec(true)]);
     }
@@ -3118,7 +3372,13 @@ mod tests {
     #[test]
     fn dialog_events_report_button_then_form() {
         let host = PluginUiHost::new();
-        let a = id_of(&call_ok(&host, "open-dialog", &[dialog_spec(false)]));
+        let mut spec = dialog_spec(false);
+        spec["content"] = json!(json!({ "type": "form", "children": [
+            { "type": "text-input", "name": "title", "value": "" },
+            { "type": "number-input", "name": "copies", "value": 2 },
+        ] })
+        .to_string());
+        let a = id_of(&call_ok(&host, "open-dialog", &[spec]));
         host.drain_actions();
 
         assert!(host.dialog_button_pressed(a, "missing").is_none());
@@ -3127,17 +3387,9 @@ mod tests {
         assert_eq!(press.events[0].handler, "more");
         assert!(!press.unmount);
 
-        let form = vec![
-            FormField {
-                name: "title".to_owned(),
-                value: FormValue::Text("T".to_owned()),
-            },
-            FormField {
-                name: "copies".to_owned(),
-                value: FormValue::Number(2.0),
-            },
-        ];
-        let d = host.dialog_closed(a, Some("ok"), &form).expect("close");
+        // one input edited, one left as the tree had it
+        host.set_form_value(a, "title", FormValue::Text("T".to_owned()));
+        let d = host.dialog_closed(a, Some("ok")).expect("close");
         assert!(d.unmount);
         assert_eq!(d.events.len(), 2);
         assert_eq!(d.events[0].kind, "close");
@@ -3150,11 +3402,11 @@ mod tests {
         );
         assert_eq!(d.events[1].payload["val"][1]["value"]["val"], json!(2.0));
         // gone now
-        assert!(host.dialog_closed(a, None, &[]).is_none());
+        assert!(host.dialog_closed(a, None).is_none());
 
         // dismissed without inputs: one event, payload none, empty handler
         let b = id_of(&call_ok(&host, "open-dialog", &[dialog_spec(false)]));
-        let d = host.dialog_closed(b, None, &[]).unwrap();
+        let d = host.dialog_closed(b, None).unwrap();
         assert_eq!(d.events.len(), 1);
         assert_eq!(d.events[0].handler, "");
         assert_eq!(d.events[0].payload, json!({ "tag": "none" }));
@@ -3204,7 +3456,7 @@ mod tests {
         assert!(host.drain_actions().is_empty());
 
         // unchanged content with a closed dialog is ignored
-        host.dialog_closed(a, None, &[]);
+        host.dialog_closed(a, None);
         let update = json!({ "content": { "tag": "unchanged" } });
         assert_eq!(call_ok(&host, "update-dialog", &[id, update]), Value::Null);
         assert!(host.drain_actions().is_empty());
@@ -3393,7 +3645,7 @@ mod tests {
             let host = host.clone();
             thread::spawn(move || {
                 let spec = json!({ "title": plain("Name"), "message": plain("Your name"), "value": "x", "password": false });
-                call_ok(&host, "prompt", &[spec])
+                host.interactive(P, || call_ok(&host, "prompt", &[spec]))
             })
         };
         let action = wait_for_action(&host, |a| matches!(a, UiAction::Prompt { .. }));
@@ -3420,11 +3672,13 @@ mod tests {
         let worker = {
             let host = host.clone();
             thread::spawn(move || {
-                call_ok(
-                    &host,
-                    "alert",
-                    &[plain("Oops"), plain("It broke"), json!("error")],
-                )
+                host.interactive(P, || {
+                    call_ok(
+                        &host,
+                        "alert",
+                        &[plain("Oops"), plain("It broke"), json!("error")],
+                    )
+                })
             })
         };
         let action = wait_for_action(&host, |a| matches!(a, UiAction::Alert { .. }));
@@ -3445,7 +3699,7 @@ mod tests {
         host.set_blocking_timeout(Duration::from_millis(30));
         let spec = json!({ "title": plain("t"), "message": plain("m"), "destructive": false });
         assert_eq!(
-            call_ok(&host, "confirm", &[spec.clone()]),
+            host.interactive(P, || call_ok(&host, "confirm", &[spec.clone()])),
             json!({ "accepted": false, "checkbox": false })
         );
         assert!(
@@ -3453,21 +3707,13 @@ mod tests {
             "the unanswered request is withdrawn"
         );
 
-        // zero timeout: no waiting, nothing queued, dismissed
+        // zero timeout: no waiting even where waiting is allowed
         host.set_blocking_timeout(Duration::ZERO);
         assert_eq!(
-            call_ok(&host, "confirm", &[spec]),
+            host.interactive(P, || call_ok(&host, "confirm", &[spec])),
             json!({ "accepted": false, "checkbox": false })
         );
-        let p = json!({ "title": plain("t"), "value": "", "password": false });
-        assert_eq!(call_ok(&host, "prompt", &[p]), Value::Null);
         assert!(host.drain_actions().is_empty());
-        // ... except an alert, which still shows
-        call_ok(&host, "alert", &[plain("t"), plain("m"), json!("info")]);
-        assert!(matches!(
-            host.drain_actions().as_slice(),
-            [UiAction::Alert { .. }]
-        ));
     }
 
     #[test]
@@ -3483,7 +3729,7 @@ mod tests {
             thread::spawn(move || {
                 let spec =
                     json!({ "title": plain("t"), "message": plain("m"), "destructive": false });
-                call_ok(&host, "confirm", &[spec])
+                host.interactive(P, || call_ok(&host, "confirm", &[spec]))
             })
         };
         let UiAction::Confirm { request, .. } =
@@ -3636,7 +3882,7 @@ mod tests {
             let host = host.clone();
             thread::spawn(move || {
                 let node = json!({ "tag": "node", "val": { "instance": 5, "key": "btn" } });
-                call_ok(&host, "popup-menu", &[node, menu_json()])
+                host.interactive(P, || call_ok(&host, "popup-menu", &[node, menu_json()]))
             })
         };
         let UiAction::PopupMenu { request, menu, .. } =
@@ -3927,36 +4173,76 @@ mod tests {
     }
 
     #[test]
-    fn toast_drain_preserves_dialog_actions() {
+    fn calls_that_may_not_wait_are_dismissed_at_once_and_alerts_are_capped() {
         let host = PluginUiHost::new();
-        host.set_blocking_timeout(Duration::ZERO);
-        host.alert(
-            P,
-            AlertRequest {
-                title: "Alert".to_owned(),
-                message: "Still queued".to_owned(),
-                tone: Tone::Info,
-            },
+        let started = Instant::now();
+        let spec = json!({ "title": plain("t"), "message": plain("m"), "destructive": false });
+        assert_eq!(
+            call_ok(&host, "confirm", &[spec]),
+            json!({ "accepted": false, "checkbox": false })
         );
-        host.show_toast(
-            P,
-            ToastRequest {
-                toast_id: String::new(),
-                title: Some("Toast".to_owned()),
-                lines: Vec::new(),
-                icon: None,
-                tone: Tone::Info,
-                duration_ms: None,
-                actions: Vec::new(),
-            },
-        )
-        .unwrap();
+        let p = json!({ "title": plain("t"), "value": "", "password": false });
+        assert_eq!(call_ok(&host, "prompt", &[p]), Value::Null);
+        assert_eq!(
+            call_ok(&host, "popup-menu", &[json!({ "tag": "pointer" }), menu_json()]),
+            Value::Null
+        );
+        assert!(host.drain_actions().is_empty(), "nothing was queued");
+        assert!(host.surface_since(0).is_none(), "nothing to draw");
 
-        let toasts = host.drain_toast_actions();
-        assert!(matches!(toasts.as_slice(), [UiAction::ShowToast { .. }]));
-        assert!(matches!(
-            host.drain_actions().as_slice(),
-            [UiAction::Alert { .. }]
+        for _ in 0..ALERTS_PER_PLUGIN_MAX + 2 {
+            call_ok(&host, "alert", &[plain("t"), plain("m"), json!("info")]);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "nothing waited for a user"
+        );
+        assert_eq!(host.drain_actions().len(), ALERTS_PER_PLUGIN_MAX);
+        let surface = host.surface_since(0).expect("alerts to draw");
+        let Some(UiAction::Alert { request, .. }) = surface.request else {
+            panic!("expected an alert, saw {:?}", surface.request);
+        };
+        assert!(host.answer(request, UiAnswer::Ack));
+        let next = host.surface_since(surface.revision).expect("next alert");
+        assert_ne!(next.request.and_then(|a| a.request_id()), Some(request));
+    }
+
+    #[test]
+    fn a_cleared_plugin_cannot_start_a_new_wait() {
+        let host = PluginUiHost::new();
+        let spec = json!({ "title": plain("t"), "message": plain("m"), "destructive": false });
+        host.interactive(P, || {
+            host.clear_plugin(P);
+            assert_eq!(
+                call_ok(&host, "confirm", &[spec.clone()]),
+                json!({ "accepted": false, "checkbox": false })
+            );
+        });
+        assert!(host.surface_since(0).is_some_and(|s| s.request.is_none()));
+    }
+
+    #[test]
+    fn the_surface_follows_dialog_updates_and_button_states() {
+        let host = PluginUiHost::new();
+        let id = id_of(&call_ok(&host, "open-dialog", &[dialog_spec(true)]));
+        let first = host.surface_since(0).expect("dialog to draw");
+        assert_eq!(first.dialogs.len(), 1);
+        assert!(host.surface_since(first.revision).is_none());
+        let buttons = first.dialogs[0].buttons.len();
+        let hidden = first.dialogs[0].buttons[0].id.clone();
+        assert!(host.apply_dialog_render_result(
+            P,
+            id,
+            &json!({
+                "content": { "tag": "unchanged" },
+                "meta": { "buttons": [{ "id": hidden, "disabled": false, "hidden": true }] },
+            }),
         ));
+        let next = host.surface_since(first.revision).expect("changed");
+        assert_eq!(next.dialogs[0].buttons.len(), buttons - 1);
+        assert!(host.dialog_closed(id, None).is_some());
+        assert!(host
+            .surface_since(next.revision)
+            .is_some_and(|s| s.dialogs.is_empty()));
     }
 }

@@ -1153,6 +1153,19 @@ mod wasm_stubs {
     use super::super::AppState;
 
     impl AppState {
+        pub fn rename_attachments_from_metadata(
+            &mut self,
+            _keys: Vec<String>,
+            cx: &mut Context<Self>,
+        ) {
+            self.toast(
+                "Renaming local files is not available in the browser",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+
         pub fn execute_rename_attachment_file(
             &mut self,
             _keys: Vec<String>,
@@ -1176,6 +1189,19 @@ mod wasm_stubs {
         ) {
             self.toast(
                 "Moving local files is not available in the browser",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
+
+        pub fn convert_attachments_to_stored(
+            &mut self,
+            _keys: Vec<String>,
+            cx: &mut Context<Self>,
+        ) {
+            self.toast(
+                "Converting local files is not available in the browser",
                 None,
                 ToastKind::Info,
                 cx,

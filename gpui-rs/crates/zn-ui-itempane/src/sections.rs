@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{
     Anchor, AnyElement, AsyncApp, Context, CursorStyle, Div, ElementId, Focusable, FontWeight,
@@ -6,7 +6,6 @@ use gpui::{
     Stateful, WeakEntity, Window, anchored, deferred, div, point, prelude::*, px,
 };
 use serde_json::Value;
-use zn_db::db::attachments::update_attachment_fields;
 use zn_db::db::tags::TagCount;
 use zn_ui_state::backend::item_fields::{
     CreatorSuggestion, FieldValueSuggestion, is_autosuggest_field,
@@ -32,7 +31,7 @@ use crate::plugin_view::render_plugin_section;
 use crate::related_discovery::{self, RelatedSubTab};
 use crate::rich_note::{NoteBlock, NoteInline, parse_zotero_note_html};
 use crate::util::{
-    attachment_icon_and_color, canonical_attachment_filename, collection_path,
+    attachment_icon_and_color, collection_path,
     data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
     open_external_url_in_app, parse_css_color, reader_button_icon, reveal_in_file_manager,
 };
@@ -400,7 +399,7 @@ fn render_small_action_btn(
         .id(id)
         .flex()
         .flex_none()
-        .h(px(24.))
+        .h(px(theme.fixed_height(24.)))
         .items_center()
         .gap(px(4.))
         .rounded(px(6.))
@@ -523,7 +522,7 @@ fn render_meta_row(
         .w_full()
         .child(
             div()
-                .w(px(104.))
+                .w(px(theme.fixed_height(META_LABEL_W)))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -943,12 +942,17 @@ fn creator_fields_row(
         icon_button(
             SharedString::from(format!("ip-creator-mode-{n}")),
             "arrow-left-right",
-            18.,
+            24.,
             11.,
             false,
             false,
             theme,
         )
+        .tooltip(crate::header::text_tooltip(if two_field {
+            "Use a single name field"
+        } else {
+            "Use first and last name fields"
+        }))
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             cx.stop_propagation();
             this.toggle_creator_mode(&key_mode, index, cx);
@@ -961,12 +965,13 @@ fn creator_fields_row(
             icon_button(
                 SharedString::from(format!("ip-creator-rm-{i}")),
                 "x",
-                18.,
+                24.,
                 11.,
                 false,
                 false,
                 theme,
             )
+            .tooltip(crate::header::text_tooltip("Remove creator"))
             .on_click(cx.listener(move |this, _ev, _window, cx| {
                 cx.stop_propagation();
                 this.remove_creator(&key_rm, i, cx);
@@ -1084,7 +1089,7 @@ fn render_external_chip(
         .debug_selector(move || debug_id.into())
         .flex()
         .flex_none()
-        .h(px(22.))
+        .h(px(theme.fixed_height(22.)))
         .items_center()
         .gap(px(4.))
         .rounded(px(5.))
@@ -1398,7 +1403,7 @@ fn render_type_change_warning(
                     div()
                         .id("ip-type-change-confirm")
                         .flex()
-                        .h(px(24.))
+                        .h(px(theme.fixed_height(24.)))
                         .items_center()
                         .rounded(px(6.))
                         .bg(theme.primary)
@@ -1616,7 +1621,7 @@ pub fn render_info_section(
                         .occlude()
                         .flex()
                         .flex_col()
-                        .w(px(220.))
+                        .w(px(theme.fixed_height(220.)))
                         .max_h(px(240.))
                         .overflow_y_scroll()
                         .track_scroll(&view.type_picker_scroll)
@@ -1665,7 +1670,7 @@ pub fn render_info_section(
                                 ),
                         );
                     }
-                    let mut list_wrap = div().relative().w(px(220.)).child(list);
+                    let mut list_wrap = div().relative().w(px(theme.fixed_height(220.))).child(list);
                     if let Some(thumb) = scroll_thumb_overlay(&view.type_picker_scroll, theme) {
                         list_wrap = list_wrap.child(thumb);
                     }
@@ -1911,7 +1916,7 @@ pub fn render_info_section(
                         ))
                         .child(
                             div()
-                                .w(px(104.))
+                                .w(px(theme.fixed_height(META_LABEL_W)))
                                 .flex()
                                 .flex_none()
                                 .items_center()
@@ -1991,7 +1996,7 @@ pub fn render_info_section(
                                     div()
                                         .id("ip-creator-add-save")
                                         .flex()
-                                        .h(px(22.))
+                                        .h(px(theme.fixed_height(22.)))
                                         .items_center()
                                         .rounded(px(4.))
                                         .bg(theme.primary)
@@ -2012,7 +2017,7 @@ pub fn render_info_section(
                                     div()
                                         .id("ip-creator-add-cancel")
                                         .flex()
-                                        .h(px(22.))
+                                        .h(px(theme.fixed_height(22.)))
                                         .items_center()
                                         .rounded(px(4.))
                                         .border_1()
@@ -2044,7 +2049,7 @@ pub fn render_info_section(
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .w(px(110.))
+                        .w(px(theme.fixed_height(110.)))
                         .rounded(px(5.))
                         .px(px(6.))
                         .py(px(3.))
@@ -2187,7 +2192,7 @@ pub fn render_abstract_section(
                                 div()
                                     .id("ip-abs-save")
                                     .flex()
-                                    .h(px(24.))
+                                    .h(px(theme.fixed_height(24.)))
                                     .items_center()
                                     .rounded(px(5.))
                                     .bg(theme.primary)
@@ -2208,7 +2213,7 @@ pub fn render_abstract_section(
                                 div()
                                     .id("ip-abs-cancel")
                                     .flex()
-                                    .h(px(24.))
+                                    .h(px(theme.fixed_height(24.)))
                                     .items_center()
                                     .rounded(px(5.))
                                     .border_1()
@@ -2493,8 +2498,7 @@ pub fn render_notes_section(
                                     } else {
                                         this.open_note_key = Some(nk.clone());
                                         this.note_view_mode = NoteViewMode::Rich;
-                                        let src = ItemPaneView::note_editable_source(&html);
-                                        this.sync_note_input_text(&nk, &src, cx);
+                                        this.fill_note_input(&nk, &html, cx);
                                     }
                                     cx.notify();
                                 }
@@ -2600,12 +2604,32 @@ pub fn render_notes_section(
 // 4. Attachments (Full Workflow + Inline Preview Card)
 // ---------------------------------------------------------------------------
 
+/// Resolved attachment paths and addresses. Looking one up queries the library and checks the
+/// disk, so it is kept until the library or the selected item changes.
+#[derive(Default)]
+pub(crate) struct AttachmentTargets {
+    stamp: (u64, u64),
+    by_key: HashMap<String, (Option<String>, Option<String>)>,
+}
+
 pub(crate) fn resolve_attachment_path_and_url(
     view: &ItemPaneView,
     att_key: &str,
     cx: &Context<ItemPaneView>,
 ) -> (Option<String>, Option<String>) {
-    view.state.read(cx).resolve_attachment_path_and_url(att_key)
+    let seen = &view.last_observe_snapshot;
+    let stamp = (seen.items_revision, seen.selected_detail_hash);
+    let mut targets = view.attachment_targets.borrow_mut();
+    if targets.stamp != stamp {
+        targets.stamp = stamp;
+        targets.by_key.clear();
+    }
+    if let Some(found) = targets.by_key.get(att_key) {
+        return found.clone();
+    }
+    let found = view.state.read(cx).resolve_attachment_path_and_url(att_key);
+    targets.by_key.insert(att_key.to_owned(), found.clone());
+    found
 }
 
 pub fn render_attachments_section(
@@ -2850,7 +2874,7 @@ pub fn render_attachments_section(
                                     div()
                                         .id("ip-att-form-submit")
                                         .flex()
-                                        .h(px(24.))
+                                        .h(px(theme.fixed_height(24.)))
                                         .items_center()
                                         .rounded(px(5.))
                                         .bg(theme.primary)
@@ -2875,7 +2899,7 @@ pub fn render_attachments_section(
                                     div()
                                         .id("ip-att-form-cancel")
                                         .flex()
-                                        .h(px(24.))
+                                        .h(px(theme.fixed_height(24.)))
                                         .items_center()
                                         .rounded(px(5.))
                                         .border_1()
@@ -2941,7 +2965,6 @@ pub fn render_attachments_section(
                 } else {
                     att_title.clone()
                 };
-                let canonical_name = canonical_attachment_filename(detail, att);
                 let hover_bg = theme.accent;
                 let annot_count = att.annotation_count;
 
@@ -2956,16 +2979,10 @@ pub fn render_attachments_section(
                 let open_btn_url = resolved_url.clone();
 
                 let rename_key = att_key.clone();
-                let rename_target = canonical_name.clone();
 
                 let reveal_path = resolved_path.clone();
 
-                let mode_key = att_key.clone();
-                let next_mode: &'static str = if is_linked_file {
-                    "imported_file"
-                } else {
-                    "linked_file"
-                };
+                let store_key = att_key.clone();
                 let is_snapshot = att.link_mode.as_deref() == Some("imported_url")
                     && att
                         .content_type
@@ -3102,7 +3119,7 @@ pub fn render_attachments_section(
                                 }),
                         )
                         .child(
-                            // Compact action strip: Open · Rename from Metadata · Show in Explorer · Stored ↔ Linked
+                            // Compact action strip: Open · Rename from Metadata · Show in Explorer · Stored Copy
                             div()
                                 .flex()
                                 .flex_wrap()
@@ -3161,35 +3178,27 @@ pub fn render_attachments_section(
                                         },
                                     )),
                                 )
-                                .child(
-                                    render_compact_att_action(
-                                        SharedString::from(format!("ip-att-act-rename-{att_key}")),
-                                        "file-pen",
-                                        "Rename from Metadata",
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _ev, _window, cx| {
-                                            cx.stop_propagation();
-                                            this.state.update(cx, |s, cx| {
-                                                s.patch_item_field(
-                                                    &rename_key,
-                                                    "title",
-                                                    Value::String(rename_target.clone()),
-                                                    cx,
-                                                );
-                                                s.toast(
-                                                    "Renamed from metadata",
-                                                    Some(rename_target.clone()),
-                                                    ToastKind::Success,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    )),
-                                )
                                 .when(!is_url, |strip| {
                                     strip
+                                        .child(
+                                            render_compact_att_action(
+                                                SharedString::from(format!("ip-att-act-rename-{att_key}")),
+                                                "file-pen",
+                                                "Rename from Metadata",
+                                                theme,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.rename_attachments_from_metadata(
+                                                            vec![rename_key.clone()],
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )),
+                                        )
                                         .child(
                                             render_compact_att_action(
                                                 SharedString::from(format!(
@@ -3248,53 +3257,30 @@ pub fn render_attachments_section(
                                                 }),
                                             ),
                                         )
-                                        .child(
-                                            render_compact_att_action(
-                                                SharedString::from(format!(
-                                                    "ip-att-act-mode-{att_key}"
+                                        .when(is_linked_file, |strip| {
+                                            strip.child(
+                                                render_compact_att_action(
+                                                    SharedString::from(format!(
+                                                        "ip-att-act-mode-{att_key}"
+                                                    )),
+                                                    "arrow-left-right",
+                                                    "→ Stored Copy",
+                                                    theme,
+                                                )
+                                                .debug_selector(|| "ip-att-act-store".to_owned())
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.state.update(cx, |s, cx| {
+                                                            s.convert_attachments_to_stored(
+                                                                vec![store_key.clone()],
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
                                                 )),
-                                                "arrow-left-right",
-                                                if is_linked_file {
-                                                    "→ Stored Copy"
-                                                } else {
-                                                    "→ Linked File"
-                                                },
-                                                theme,
                                             )
-                                            .on_click(
-                                                cx.listener(move |this, _ev, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.state.update(cx, |s, cx| {
-                                                        let _ = update_attachment_fields(
-                                                            s.db(),
-                                                            &mode_key,
-                                                            Some(next_mode),
-                                                            None,
-                                                            None,
-                                                        );
-                                                        s.patch_item_field(
-                                                            &mode_key,
-                                                            "linkMode",
-                                                            Value::String(next_mode.to_owned()),
-                                                            cx,
-                                                        );
-                                                        s.toast(
-                                                            "Updated storage mode",
-                                                            Some(
-                                                                if next_mode == "linked_file" {
-                                                                    "Switched to Linked File"
-                                                                } else {
-                                                                    "Switched to Stored Copy"
-                                                                }
-                                                                .into(),
-                                                            ),
-                                                            ToastKind::Success,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                            ),
-                                        )
+                                        })
                                 }),
                         ),
                 );
@@ -3316,7 +3302,7 @@ fn render_compact_att_action(
         .id(id)
         .flex()
         .flex_none()
-        .h(px(20.))
+        .h(px(theme.fixed_height(20.)))
         .items_center()
         .gap(px(3.))
         .rounded(px(4.))
@@ -3858,7 +3844,7 @@ fn render_related_sub_tab(
         .debug_selector(move || id.into())
         .flex()
         .flex_none()
-        .h(px(24.))
+        .h(px(theme.fixed_height(24.)))
         .items_center()
         .gap(px(4.))
         .rounded(px(5.))

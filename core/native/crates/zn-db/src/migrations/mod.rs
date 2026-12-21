@@ -1,6 +1,10 @@
 //! Versioned SQLite migrations (exact parity with `core/src/migrations/*`).
 //! Works over any `SqlBackend` (`RusqliteBackend` on desktop/connector-host and `WasmSqlBackend` on wasm32).
 
+pub mod search_text;
+
+use std::borrow::Cow;
+
 use serde::Serialize;
 
 use zn_base::error::{CoreError, CoreResult};
@@ -14,7 +18,7 @@ pub const BBT_SCHEMA_SQL: &str = include_str!("../../schema/bbt.sql");
 pub const SEARCHES_SCHEMA_SQL: &str = include_str!("../../schema/searches.sql");
 pub const DUPLICATES_SCHEMA_SQL: &str = include_str!("../../schema/duplicates.sql");
 
-pub const SCHEMA_HEAD: u32 = 8;
+pub const SCHEMA_HEAD: u32 = 9;
 #[cfg(not(target_arch = "wasm32"))]
 const DEFAULT_KEEP_BACKUPS: usize = 3;
 
@@ -593,6 +597,50 @@ fn up_8_tag_trigram(db: &dyn SqlBackend) -> CoreResult<()> {
     Ok(())
 }
 
+// ---- Migration 9: cjk-search-index -----------------------------------------
+
+/// Rewrites the `search` rows that hold CJK text with [`search_text::segment_cjk`], so words
+/// inside a sentence are found. One row is read at a time: full text can be large.
+fn up_9_cjk_search(db: &dyn SqlBackend) -> CoreResult<()> {
+    const COLUMNS: [&str; 7] = [
+        "title",
+        "creators",
+        "abstract",
+        "publication",
+        "tags",
+        "notes",
+        "fulltext",
+    ];
+    let select = format!("SELECT {} FROM search WHERE rowid = ?", COLUMNS.join(", "));
+    let update = format!(
+        "UPDATE search SET {} = ? WHERE rowid = ?",
+        COLUMNS.join(" = ?, ")
+    );
+    for id in db.query_rows("SELECT rowid AS id FROM search", &[])? {
+        let Some(rowid) = id.get_i64("id") else {
+            continue;
+        };
+        let rows = db.query_rows(&select, &[SqlValue::Integer(rowid)])?;
+        let Some(row) = rows.first() else {
+            continue;
+        };
+        let texts: Vec<Cow<'_, str>> = COLUMNS
+            .iter()
+            .map(|column| search_text::segment_cjk(row.get_str(column).unwrap_or("")))
+            .collect();
+        if texts.iter().all(|t| matches!(t, Cow::Borrowed(_))) {
+            continue;
+        }
+        let mut params: Vec<SqlValue> = texts
+            .into_iter()
+            .map(|t| SqlValue::Text(t.into_owned()))
+            .collect();
+        params.push(SqlValue::Integer(rowid));
+        db.execute(&update, &params)?;
+    }
+    Ok(())
+}
+
 fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
     match id {
         1 => up_1_baseline(db),
@@ -603,6 +651,7 @@ fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
         6 => up_6_year_added_index(db),
         7 => up_7_quick_all(db),
         8 => up_8_tag_trigram(db),
+        9 => up_9_cjk_search(db),
         _ => Err(CoreError::InvalidInput(format!(
             "unknown migration id {id}"
         ))),
@@ -619,6 +668,7 @@ fn migration_name(id: u32) -> &'static str {
         6 => "year-added-index",
         7 => "quick-search-all-fields",
         8 => "tag-trigram",
+        9 => "cjk-search-index",
         _ => "unknown",
     }
 }
@@ -882,7 +932,7 @@ mod tests {
         let r1 = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
         assert_eq!(r1.from, 0);
         assert_eq!(r1.to, SCHEMA_HEAD);
-        assert_eq!(r1.applied, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(r1.applied, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(read_schema_version(&db).unwrap(), SCHEMA_HEAD);
 
         // Idempotent second run
@@ -1087,7 +1137,7 @@ mod tests {
         .unwrap();
         assert!(!has_tag_trigram(&db).unwrap());
         let result = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
-        assert_eq!(result.applied, vec![8]);
+        assert_eq!(result.applied, vec![8, 9]);
         assert!(has_tag_trigram(&db).unwrap());
         assert_eq!(indexed_tags(&db), ["Botany", "Zoology", "zoology"]);
 
@@ -1111,6 +1161,43 @@ mod tests {
             "\"OLO\"",
         );
         assert_eq!(via_trigram, via_like);
+    }
+
+    #[test]
+    fn upgrade_makes_cjk_words_inside_a_sentence_findable_in_an_existing_index() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        for id in 1..=8 {
+            run_migration(id, &db).unwrap();
+        }
+        db.execute_batch(
+            "INSERT INTO meta(name, value) VALUES('schema_version', '8');
+             INSERT INTO search(rowid, title, creators, abstract, publication, tags, notes, fulltext)
+             VALUES(1, 'Latin title', '', '', '', '', '', '本研究では深層学習を用いた'),
+                   (2, 'Plain row', '', '', '', '', 'untouched note', '');",
+        )
+        .unwrap();
+        let found = |db: &dyn SqlBackend, word: &str| -> Vec<i64> {
+            db.query_rows(
+                "SELECT rowid AS id FROM search WHERE search MATCH ? ORDER BY rowid",
+                &[SqlValue::Text(format!(
+                    "\"{}\"",
+                    search_text::segment_cjk(word)
+                ))],
+            )
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get_i64("id"))
+            .collect()
+        };
+        assert!(found(&db, "学習").is_empty());
+
+        let result = migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert_eq!(result.applied, vec![9]);
+        assert_eq!(found(&db, "学習"), [1]);
+        assert_eq!(found(&db, "深層学習"), [1]);
+        assert!(found(&db, "学深").is_empty(), "characters must be adjacent");
+        assert_eq!(found(&db, "untouched"), [2]);
+        assert_eq!(found(&db, "latin"), [1]);
     }
 
     #[test]

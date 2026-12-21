@@ -13,6 +13,7 @@ pdf-hayro = ["zn-pdf/pdf-hayro"]
 [dependencies]
 zn-base = { path = "../zn-base" }
 zn-db = { path = "../zn-db" }
+zn-epub.workspace = true
 zn-pdf = { path = "../zn-pdf", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

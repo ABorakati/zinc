@@ -283,6 +283,25 @@
             </div>
           </section>
 
+          <section class="card" aria-labelledby="move-library-heading">
+            <div class="card-head">
+              <h2 id="move-library-heading" class="card-title">Browser library</h2>
+              <p class="card-desc">
+                Items saved while the Zinc app was not set up are kept in this browser. Move them into the app;
+                the copy in the browser stays until you delete it.
+              </p>
+            </div>
+            <div class="translator-actions">
+              <button id="move-library-btn" type="button" class="btn btn-secondary btn-sm">
+                Move your browser library into Zinc
+              </button>
+              <button id="empty-library-btn" type="button" class="btn btn-outline btn-sm hidden">
+                Delete the browser copy
+              </button>
+            </div>
+            <div id="move-library-status" class="feedback hidden" role="status" aria-live="polite"></div>
+          </section>
+
           <div class="actions-bar">
             <div id="options-feedback" class="feedback hidden" role="status" aria-live="polite"></div>
             <div class="actions-buttons">

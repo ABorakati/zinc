@@ -25,14 +25,14 @@ Open-access sources work out of the box (except Unpaywall, which asks for an ema
 4. If your institution is not listed—or if you want to customize a method—fill in any of the fields directly and click **Save**:
    - **OpenAthens domain** — your institution's OpenAthens domain (for example, `kcl.ac.uk`).
    - **Shibboleth / SAML entity ID** — your institution's Shibboleth Identity Provider URL (for example, `https://idp.example.edu/idp/shibboleth`).
-   - **Library proxy (EZproxy) address** — an EZproxy login URL (for example, `https://login.ezproxy.example.edu/login?url=`) or a Zotero-style proxy pattern (for example, `%h.ezproxy.example.edu/%p`).
+   - **Library proxy (EZproxy) address** — an EZproxy login URL (for example, `https://login.ezproxy.example.edu/login?url=`) or a Zotero-style proxy pattern (for example, `%h.ezproxy.example.edu/%p`). Configured proxy and resolver hosts may be on your local network (such as a campus or hospital intranet).
 5. Click **Sign in to library…** to open a sign-in tab inside Zinc, sign in with your university account so your library session is saved, and click **Done** when finished.
 
 Click **Clear** at any time to remove your selected institution.
 
 ### Browser-detected proxy rules
 
-If you want host-specific Zotero proxy rules or automatic proxy detection from the Browser Connector, click **Manage browser-detected proxies…** under **Library proxy (EZproxy) address** (or open **Settings > General > Proxies**). Find Full Text checks both your browser proxy rules and your configured institution.
+If you want host-specific Zotero proxy rules or automatic proxy detection from the Browser Connector, click **Manage browser-detected proxies…** under **Library proxy (EZproxy) address** (or open **Settings > General > Proxies**). Find Full Text checks both your browser proxy rules and your configured institution. Configured proxy and OpenURL resolver hosts may be on the local network (for example, an institutional campus network or VPN).
 
 ### Signing in for an item
 

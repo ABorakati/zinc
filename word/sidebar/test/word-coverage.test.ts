@@ -110,7 +110,7 @@ describe("numbering and bibliography follow the document", () => {
 		await app.insertCitation([a!]);
 		await app.insertCitation([b!]);
 		const c = (await app.pickFromKey("CCCC3333"))!;
-		await app.insertCitation([c], { at: 0 });
+		await app.insertCitation([c], { at: async () => 0 });
 		const order = host.fields.filter((f: any) => f.kind === "item").map((f: any) => uriToKey(citeData(f.code).citationItems[0]!.uris[0]!));
 		expect(order[0]).toBe("CCCC3333");
 		expect(texts(host)).toEqual(["(1)", "(2)", "(3)"]);

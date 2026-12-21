@@ -344,7 +344,7 @@ impl OverlayHostView {
                 div()
                     .id(("add-items-parent-type", idx))
                     .flex()
-                    .h(px(28.))
+                    .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
                     .gap(px(6.))

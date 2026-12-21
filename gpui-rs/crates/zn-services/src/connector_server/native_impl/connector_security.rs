@@ -4,7 +4,10 @@ use tiny_http::{Request, Response, Server, StatusCode};
 use zn_base::http::api_request_rejected;
 use zn_base::types::{ApiRequest, ApiResponse};
 
-const MAX_REQUEST_BODY_BYTES: u64 = 512 * 1024 * 1024;
+/// Body limit of the routes that receive files.
+const MAX_UPLOAD_BODY_BYTES: u64 = 512 * 1024 * 1024;
+/// Body limit of every other route.
+const MAX_REQUEST_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum BodyReadError {
@@ -12,16 +15,59 @@ pub(super) enum BodyReadError {
     TooLarge,
 }
 
-pub(super) fn read_body(req: &mut Request) -> Result<Vec<u8>, BodyReadError> {
+/// The largest body `path` takes.
+pub(super) fn body_limit(path: &str) -> u64 {
+    let takes_files = matches!(
+        path,
+        "/connector/saveItems"
+            | "/connector/saveSnapshot"
+            | "/connector/saveSingleFile"
+            | "/connector/saveAttachment"
+            | "/connector/saveStandaloneAttachment"
+            | "/connector/import"
+            | "/api/add/file"
+            | "/api/add/inspect-pdf"
+            | "/api/io/import"
+            | "/api/translate/import"
+    ) || (path.starts_with("/api/attachments/") && path.ends_with("/file"));
+    if takes_files {
+        MAX_UPLOAD_BODY_BYTES
+    } else {
+        MAX_REQUEST_BODY_BYTES
+    }
+}
+
+pub(super) fn read_body(req: &mut Request, limit: u64) -> Result<Vec<u8>, BodyReadError> {
+    if req.body_length().is_some_and(|len| len as u64 > limit) {
+        return Err(BodyReadError::TooLarge);
+    }
     let mut body = Vec::new();
     req.as_reader()
-        .take(MAX_REQUEST_BODY_BYTES + 1)
+        .take(limit + 1)
         .read_to_end(&mut body)
         .map_err(|_| BodyReadError::Invalid)?;
-    if body.len() as u64 > MAX_REQUEST_BODY_BYTES {
+    if body.len() as u64 > limit {
         return Err(BodyReadError::TooLarge);
     }
     Ok(body)
+}
+
+/// Answers a request whose body was not read. `tiny_http` allocates all that is left of a body in
+/// one piece when the request is dropped, so it is drained in small pieces first.
+pub(super) fn respond_unread<R: Read>(
+    mut req: Request,
+    response: Response<R>,
+) -> std::io::Result<()> {
+    if let Some(declared) = req.body_length() {
+        let drained = std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap_or(0);
+        if (declared as u64).saturating_sub(drained) > MAX_REQUEST_BODY_BYTES {
+            // The client declared far more than it sent: dropping the request could end the
+            // process, so this one connection is leaked instead.
+            std::mem::forget(req);
+            return Ok(());
+        }
+    }
+    req.respond(response)
 }
 
 pub(super) fn respond_body_error(req: Request, error: BodyReadError) -> std::io::Result<()> {
@@ -29,7 +75,10 @@ pub(super) fn respond_body_error(req: Request, error: BodyReadError) -> std::io:
         BodyReadError::Invalid => (400, b"{\"error\":\"invalid request body\"}".as_slice()),
         BodyReadError::TooLarge => (413, b"{\"error\":\"request body too large\"}".as_slice()),
     };
-    req.respond(Response::from_data(body.to_vec()).with_status_code(StatusCode(status)))
+    respond_unread(
+        req,
+        Response::from_data(body.to_vec()).with_status_code(StatusCode(status)),
+    )
 }
 
 fn is_zotero_local_api_path(path: &str) -> bool {
@@ -53,12 +102,22 @@ pub(super) fn reject_request(req: &ApiRequest) -> Option<ApiResponse> {
     {
         return zn_zport::index::gate(req);
     }
-    if is_internal_api_path(&req.path) {
-        let has_origin = zn_base::http::header(req, "origin").is_some();
+    // Internal routes are for Zinc's own processes; `/reader/*` answers with files, for the
+    // app's own pages and web view only.
+    let is_reader = req.path.starts_with("/reader/");
+    if is_reader || is_internal_api_path(&req.path) {
+        let own_origin = |origin: &str| {
+            is_reader
+                && zn_base::http::header(req, "host").is_some_and(|host| {
+                    format!("http://{host}").eq_ignore_ascii_case(origin.trim())
+                })
+        };
+        let foreign_origin =
+            zn_base::http::header(req, "origin").is_some_and(|origin| !own_origin(origin));
         let site = zn_base::http::header(req, "sec-fetch-site")
             .unwrap_or("")
             .to_ascii_lowercase();
-        if has_origin || site == "cross-site" || site == "same-site" {
+        if foreign_origin || site == "cross-site" || site == "same-site" {
             return Some(zn_base::http::json_response(
                 403,
                 &serde_json::json!({ "error": "forbidden origin" }),
@@ -328,5 +387,43 @@ mod tests {
             .status,
             403
         );
+    }
+
+    #[test]
+    fn reader_routes_answer_only_the_server_itself() {
+        let get = |path: &str, headers: &[(&str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            super::reject_request(&ApiRequest {
+                method: "GET".to_owned(),
+                path: path.to_owned(),
+                query: Default::default(),
+                headers,
+                body: None,
+            })
+            .map(|response| response.status)
+        };
+        let host = ("host", "127.0.0.1:23120");
+        for path in ["/reader/snapshot", "/reader/asset", "/reader/epub"] {
+            // The web view's own navigation, then a subresource of the page it shows.
+            assert_eq!(get(path, &[host, ("sec-fetch-site", "none")]), None);
+            assert_eq!(
+                get(
+                    path,
+                    &[
+                        host,
+                        ("sec-fetch-site", "same-origin"),
+                        ("origin", "http://127.0.0.1:23120")
+                    ]
+                ),
+                None
+            );
+            assert_eq!(get(path, &[host, ("sec-fetch-site", "cross-site")]), Some(403));
+            assert_eq!(get(path, &[host, ("sec-fetch-site", "same-site")]), Some(403));
+            assert_eq!(get(path, &[host, ("origin", "https://evil.example")]), Some(403));
+            assert_eq!(get(path, &[("host", "evil.example:23120")]), Some(403));
+        }
     }
 }

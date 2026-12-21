@@ -17,6 +17,8 @@ import {
   formatByteSize,
   requestTranslatorHostPermission,
 } from "../translators";
+import { describeMove, moveBrowserLibrary } from "../move_library";
+import { FramedPortClient } from "../protocol";
 import {
   DEFAULT_NATIVE_HOST_NAME,
   normalizeNativeHostName,
@@ -207,6 +209,75 @@ function setOptionsFeedback(
   el.className = `feedback feedback-${tone}`;
 }
 
+/** The "Move your browser library into Zinc" card. */
+function initMoveLibrary(nativeHostName: () => string | undefined): void {
+  const moveBtn = document.getElementById("move-library-btn") as HTMLButtonElement | null;
+  const emptyBtn = document.getElementById("empty-library-btn") as HTMLButtonElement | null;
+  const status = document.getElementById("move-library-status");
+  if (!moveBtn || !emptyBtn || !status) return;
+
+  let emptyBrowserLibrary: (() => Promise<void>) | null = null;
+  let clients: FramedPortClient[] = [];
+  const closeClients = () => {
+    for (const client of clients) client.close();
+    clients = [];
+  };
+  const fail = (err: unknown) => {
+    setOptionsFeedback(status, "error", err instanceof Error ? err.message : String(err));
+  };
+
+  moveBtn.addEventListener("click", () => {
+    moveBtn.disabled = true;
+    emptyBtn.classList.add("hidden");
+    closeClients();
+    setOptionsFeedback(status, "success", "Moving your library. Keep this page open.");
+    void (async () => {
+      try {
+        const runtime = globalThis.chrome?.runtime;
+        if (!runtime?.connect || !runtime.connectNative) throw new Error("Extension runtime unavailable");
+        const reply = await sendRuntimeMessage<{ ok?: boolean; error?: string }>({ zincEnsureDb: true });
+        if (!reply?.ok) throw new Error(reply?.error || "The browser library could not be opened.");
+        const browser = new FramedPortClient(runtime.connect({ name: "zinc-db" }));
+        const app = new FramedPortClient(runtime.connectNative(nativeHostName() ?? ""));
+        clients = [browser, app];
+        const outcome = await moveBrowserLibrary(browser, app);
+        if (outcome.kind === "nothing") {
+          setOptionsFeedback(status, "success", "The browser library is empty. There is nothing to move.");
+          closeClients();
+          return;
+        }
+        emptyBrowserLibrary = outcome.emptyBrowserLibrary;
+        setOptionsFeedback(status, "success", describeMove(outcome.result));
+        emptyBtn.classList.remove("hidden");
+      } catch (err) {
+        fail(err);
+        closeClients();
+      } finally {
+        moveBtn.disabled = false;
+      }
+    })();
+  });
+
+  emptyBtn.addEventListener("click", () => {
+    const empty = emptyBrowserLibrary;
+    if (!empty) return;
+    emptyBtn.disabled = true;
+    void (async () => {
+      try {
+        await empty();
+        setOptionsFeedback(status, "success", "The browser copy is deleted. Your library is in the Zinc app.");
+        emptyBtn.classList.add("hidden");
+        emptyBrowserLibrary = null;
+        closeClients();
+      } catch (err) {
+        fail(err);
+      } finally {
+        emptyBtn.disabled = false;
+      }
+    })();
+  });
+}
+
 export async function initOptions(): Promise<void> {
   const form = document.getElementById("options-form") as HTMLFormElement | null;
   const statusBadge = document.getElementById("status-badge");
@@ -236,6 +307,8 @@ export async function initOptions(): Promise<void> {
   const clearTranslatorsBtn = document.getElementById(
     "clear-translators-btn",
   ) as HTMLButtonElement | null;
+
+  initMoveLibrary(() => normalizeNativeHostName(nativeHostInput?.value ?? "") || DEFAULT_SETTINGS.nativeHostName);
 
   const saveBtn = document.getElementById("save-settings-btn") as HTMLButtonElement | null;
   const resetBtn = document.getElementById("reset-defaults-btn") as HTMLButtonElement | null;

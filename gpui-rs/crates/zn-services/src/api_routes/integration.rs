@@ -16,9 +16,9 @@
 //!   with `POST /zotero-next/integration/dialogs/:id`.
 //!
 //! The old server held the `respond` request open while a person used a dialog, and the official
-//! plugins rely on that. A `respond` that reaches a dialog is therefore held on its listener thread
-//! (up to `HOLD_MS`) until the dialog is answered from the other listener (the app window uses port
-//! 23120, Word port 23119) and then returns the command that follows. After the hold it answers
+//! plugins rely on that. A `respond` that reaches a dialog is therefore held on the listener's
+//! dialog thread, which has its own library connection, up to `HOLD_MS`, until the dialog is
+//! answered (on either port) and then returns the command that follows. After the hold it answers
 //! `202 {"waitingForDialog": id}`: the word processor repeats `respond` (any body) and is held
 //! again until the answer. There is no in-process answer function: the app window answers over HTTP.
 
@@ -33,8 +33,7 @@ use zn_base::http::{header, json_response, text_response};
 use zn_base::traits::SqlBackend;
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-    CiteSessionUpdate,
+    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteSessionKey, CiteSessionUpdate,
 };
 use zn_zport::integration::{
     handle_integration_request, html_to_runs, ClientCommand, DocCitationInput,
@@ -379,26 +378,10 @@ impl<'a> AppFormatter<'a> {
         let locale = Some(locale.trim()).filter(|l| !l.is_empty());
         let key = CiteSessionKey::new("", style_id, locale, CiteOutputFormat::Html);
         let engine = self.rt.document_engine();
-        let mut update = self
+        let update = self
             .rt
             .format_document_once(&key, engine, items, clusters, uncited, want_bibliography)
             .map_err(engine_error)?;
-        // The quick-preview engine cannot list bibliography entries one by one; citeproc-rs can.
-        if want_bibliography
-            && update.bibliography_detail.is_none()
-            && update.engine_used == CiteRuntimeEngine::Hayagriva
-        {
-            if let Ok(retry) = self.rt.format_document_once(
-                &key,
-                CiteRuntimeEngine::CiteprocRs,
-                items,
-                clusters,
-                uncited,
-                want_bibliography,
-            ) {
-                update = retry;
-            }
-        }
         Ok(update)
     }
 }

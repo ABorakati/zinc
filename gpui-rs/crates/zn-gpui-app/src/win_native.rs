@@ -196,6 +196,7 @@ mod imp {
         ) -> i32;
         fn BringWindowToTop(hwnd: *mut c_void) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn AllowSetForegroundWindow(process_id: u32) -> i32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
@@ -1006,6 +1007,16 @@ mod imp {
         }
     }
 
+    pub fn allow_foreground_handover() {
+        /// `ASFW_ANY`: any process may take the foreground.
+        const ANY_PROCESS: u32 = u32::MAX;
+        // SAFETY: `AllowSetForegroundWindow` takes a process id and touches no memory of ours.
+        // It fails when this process may not set the foreground itself, which changes nothing.
+        unsafe {
+            AllowSetForegroundWindow(ANY_PROCESS);
+        }
+    }
+
     pub fn force_show_and_lift(log_status: bool) {
         // SAFETY: Called on the GUI thread; `hwnd` is checked non-null before passing to Win32
         // windowing APIs, and `r` is a valid stack-allocated `Rect`.
@@ -1074,6 +1085,8 @@ mod imp {
         Ok(false)
     }
 
+    pub fn allow_foreground_handover() {}
+
     pub fn force_show_and_lift(_log_status: bool) {}
 
     pub fn force_show_and_lift_title(_title_prefix: &str, _log_status: bool) {}
@@ -1102,6 +1115,12 @@ pub fn set_process_app_user_model_id(aumid: &str) {
 /// and Start Menu shortcut icons after an install or update.
 pub fn notify_shell_icon_change() {
     imp::notify_shell_icon_change();
+}
+
+/// Let the Zinc that is already running come to the front when this second start asks it to:
+/// Windows only lets the process the person just started hand that right over.
+pub fn allow_foreground_handover() {
+    imp::allow_foreground_handover();
 }
 
 /// Run a native Windows OLE Quick Copy drag-out offering `CF_UNICODETEXT` and `CF_HTML`.

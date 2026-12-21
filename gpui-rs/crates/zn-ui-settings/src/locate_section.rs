@@ -9,7 +9,7 @@ use gpui::{
 };
 use zn_ui_state::AppState;
 use zn_ui_theme::{
-    button, toggle_switch, with_alpha, ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput,
+    button, toggle_switch, ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput,
 };
 
 /// The engine list and the controls under it. It keeps its own text box for a new address.
@@ -162,7 +162,7 @@ impl Render for LocateSettingsView {
                             .child(
                                 div()
                                     .text_size(px(11. * theme.scale))
-                                    .text_color(with_alpha(theme.muted_foreground, 0.9))
+                                    .text_color(theme.muted_foreground)
                                     .truncate()
                                     .child(SharedString::from(note)),
                             ),

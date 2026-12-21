@@ -10,9 +10,10 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::sync::Mutex;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Serialize;
 use serde_json::Value;
-use zn_core::update::manifest::encode_base64;
 
 /// Largest frame accepted from the extension (Chrome's own limit is 64 MiB).
 pub const MAX_IN_FRAME: usize = 64 * 1024 * 1024;
@@ -261,7 +262,7 @@ pub fn response_frames(
             t: "rc",
             id,
             seq,
-            data: encode_base64(chunk),
+            data: BASE64.encode(chunk),
         })?;
         out.extend_from_slice(&frame);
     }

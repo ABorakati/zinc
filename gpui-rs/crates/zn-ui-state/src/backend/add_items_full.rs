@@ -749,6 +749,9 @@ impl AppState {
         collection: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_library_writable(library_id, cx) {
+            return;
+        }
         let mut added = Vec::new();
         let mut downloads = Vec::new();
         let mut not_saved = 0usize;

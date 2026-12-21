@@ -1,0 +1,46 @@
+name: Dependency policy
+
+# Advisories, licences, bans and sources of both Rust workspaces, against deny.toml: when dependencies or the
+# policy change, and weekly so that new advisories are noticed.
+on:
+  push:
+    branches: [main]
+    paths: &dependency-paths
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
+  pull_request:
+    paths: *dependency-paths
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+
+      - name: Check gpui-rs
+        run: cargo deny --manifest-path gpui-rs/Cargo.toml --locked check
+
+      - name: Check core/native
+        if: success() || failure()
+        run: cargo deny --manifest-path core/native/Cargo.toml --locked check

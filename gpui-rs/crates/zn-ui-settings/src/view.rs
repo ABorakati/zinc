@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
+use std::rc::Rc;
 
 use gpui::{
     Anchor, AnyElement, App, AppContext, AsyncApp, Context, Div, ElementId, Entity, FontWeight,
@@ -23,8 +24,8 @@ use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardDensity, CardTileMode, CardViewConfig, Chord,
     CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
-    PendingUpdateNotificationAction, QuickSearchMode, ServiceStatus, SyncState, ToastKind,
-    UpdateNotificationPhase, ViewMode,
+    PendingUpdateNotificationAction, QuickSearchMode, ServiceStatus, SyncConflictChoice,
+    SyncState, ToastKind, UpdateNotificationPhase, ViewMode,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{BaseDirInfo, BaseDirMode, StoragePatch, StorageView};
@@ -84,8 +85,15 @@ enum ShortcutNotice {
     Message(String),
 }
 
-const TEXT_SIZE_OPTIONS: &[(u32, &'static str)] =
-    &[(12, "12px"), (13, "13px"), (14, "14px"), (15, "15px")];
+const TEXT_SIZE_OPTIONS: &[(u32, &'static str)] = &[
+    (12, "12px"),
+    (13, "13px"),
+    (14, "14px"),
+    (15, "15px"),
+    (16, "16px"),
+    (18, "18px"),
+    (20, "20px"),
+];
 
 const READER_ZOOM_OPTIONS: &[(&'static str, &'static str, Option<&'static str>)] = &[
     ("fit-width", "Fit width", Some("Fill viewer width")),
@@ -106,45 +114,6 @@ const READER_SCROLL_OPTIONS: &[(&'static str, &'static str)] = &[
 
 const READER_SPREAD_OPTIONS: &[(&'static str, &'static str)] =
     &[("none", "None"), ("odd", "Odd"), ("even", "Even")];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncConflictPolicy {
-    Ask,
-    Local,
-    Remote,
-    Both,
-}
-
-impl SyncConflictPolicy {
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Ask => "ask",
-            Self::Local => "local",
-            Self::Remote => "remote",
-            Self::Both => "both",
-        }
-    }
-
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "local" => Self::Local,
-            "remote" => Self::Remote,
-            "both" => Self::Both,
-            _ => Self::Ask,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask",
-            Self::Local => "Local",
-            Self::Remote => "Remote",
-            Self::Both => "Both",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpdateChannel {
@@ -286,7 +255,6 @@ pub(crate) fn friendly_update_error(raw: &str) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExtraSettings {
-    sync_conflict_policy: SyncConflictPolicy,
     update_channel: UpdateChannel,
     auto_update_check: bool,
     /// "Download automatically": fetch an available update as soon as a check finds one (off by default).
@@ -296,7 +264,6 @@ struct ExtraSettings {
 impl Default for ExtraSettings {
     fn default() -> Self {
         Self {
-            sync_conflict_policy: SyncConflictPolicy::Ask,
             update_channel: UpdateChannel::Stable,
             auto_update_check: true,
             auto_update_download: false,
@@ -308,8 +275,7 @@ impl ExtraSettings {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn serialize(&self) -> String {
         format!(
-            "sync_conflict_policy={}\nupdate_channel={}\nauto_update_check={}\nauto_update_download={}\n",
-            self.sync_conflict_policy.as_str(),
+            "update_channel={}\nauto_update_check={}\nauto_update_download={}\n",
             self.update_channel.as_str(),
             if self.auto_update_check {
                 "true"
@@ -330,9 +296,6 @@ impl ExtraSettings {
         for line in raw.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 match k.trim() {
-                    "sync_conflict_policy" => {
-                        cfg.sync_conflict_policy = SyncConflictPolicy::from_str(v);
-                    }
                     "update_channel" => {
                         cfg.update_channel = UpdateChannel::from_str(v);
                     }
@@ -673,16 +636,36 @@ struct BlockedPluginNotice {
     hard: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct SettingsSnapshot {
-    db_path: String,
-    attachments_base_dir: Option<String>,
+/// Values the page shows that cost file reads to get.
+struct DiskReads {
     /// Attachment storage settings (folder, patterns, automatic rename/move).
     #[cfg(not(target_arch = "wasm32"))]
     attachment_storage: StorageView,
     /// The linked file base directory: Zotero's, a custom folder, or none.
     #[cfg(not(target_arch = "wasm32"))]
     attachment_base_dir: BaseDirInfo,
+    citeproc_js_status: CiteprocJsStatus,
+    web_extractors: zn_ui_state::WebExtractorsStatus,
+}
+
+impl DiskReads {
+    fn read(s: &AppState) -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            attachment_storage: s.attachment_storage(),
+            #[cfg(not(target_arch = "wasm32"))]
+            attachment_base_dir: s.attachment_base_dir(),
+            citeproc_js_status: s.citeproc_js_status(),
+            web_extractors: s.web_extractors_status(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SettingsSnapshot {
+    db_path: String,
+    attachments_base_dir: Option<String>,
+    disk: Rc<DiskReads>,
     is_demo: bool,
     total_items: i64,
     collections_count: usize,
@@ -725,7 +708,6 @@ pub(crate) struct SettingsSnapshot {
     cite_engine: CiteEngine,
     cite_paper_article_urls: bool,
     cite_style: String,
-    citeproc_js_status: CiteprocJsStatus,
     citeproc_js_installing: bool,
     citeproc_js_error: Option<String>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -764,7 +746,6 @@ pub(crate) struct SettingsSnapshot {
     #[allow(dead_code)]
     plugin_blocklist_hash: u64,
     blocked_plugins: Vec<Option<BlockedPluginNotice>>,
-    web_extractors: zn_ui_state::WebExtractorsStatus,
     service_status: ServiceStatus,
     integrations_status: zn_services::IntegrationsStatus,
     integrations_loaded: bool,
@@ -787,7 +768,7 @@ pub(crate) struct SettingsSnapshot {
 }
 
 impl SettingsSnapshot {
-    fn from_state(s: &AppState) -> Self {
+    fn from_state(s: &AppState, disk: Rc<DiskReads>) -> Self {
         let (plugin_blocklist_len, plugin_blocklist_hash, blocked_plugins) = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -820,10 +801,7 @@ impl SettingsSnapshot {
         Self {
             db_path: s.db_path.clone(),
             attachments_base_dir: s.attachments_base_dir.clone(),
-            #[cfg(not(target_arch = "wasm32"))]
-            attachment_storage: s.attachment_storage(),
-            #[cfg(not(target_arch = "wasm32"))]
-            attachment_base_dir: s.attachment_base_dir(),
+            disk,
             is_demo: s.is_demo,
             total_items: s.total_items,
             collections_count: s.collections.len(),
@@ -862,7 +840,6 @@ impl SettingsSnapshot {
             cite_engine: s.cite_engine,
             cite_paper_article_urls: s.cite_paper_article_urls,
             cite_style: s.cite_style.clone(),
-            citeproc_js_status: s.citeproc_js_status(),
             citeproc_js_installing: s.citeproc_js_installing,
             citeproc_js_error: s.citeproc_js_error.clone(),
             universal_picker_hotkey_enabled: s.universal_picker_hotkey_enabled,
@@ -893,7 +870,6 @@ impl SettingsSnapshot {
             plugin_blocklist_len,
             plugin_blocklist_hash,
             blocked_plugins,
-            web_extractors: s.web_extractors_status(),
             service_status: s.service_status.clone(),
             integrations_status: s.integrations_status.clone(),
             integrations_loaded: s.integrations_loaded,
@@ -919,6 +895,9 @@ impl SettingsSnapshot {
 
 pub struct SettingsView {
     state: Entity<AppState>,
+    /// Kept between redraws so scrolling reads no files. Dropped whenever the library state
+    /// changes, which opening Settings and every action that changes these values do.
+    disk_reads: Option<Rc<DiskReads>>,
     #[cfg(not(target_arch = "wasm32"))]
     fulltext_settings: crate::fulltext_section::FulltextSettings,
     search_input: Entity<ZnTextInput>,
@@ -1149,6 +1128,7 @@ impl SettingsView {
                     | PendingUpdateNotificationAction::IgnoreForNow => {}
                 }
             }
+            this.disk_reads = None;
             // Skip work and re-renders while the Settings tab is hidden.
             let (visible, open, section) = {
                 let s = state.read(cx);
@@ -1317,12 +1297,6 @@ impl SettingsView {
                 .with_bordered()
                 .with_font_size(12.5)
         });
-        // Settings > Sync saves the conflict choice; the sync engine reads it from the library
-        // state, so the saved value is carried over before the page first draws it.
-        let saved_conflict_choice =
-            zn_ui_state::SyncConflictChoice::from_str(extra.sync_conflict_policy.as_str());
-        state.update(cx, |s, cx| s.set_zotero_sync_conflicts(saved_conflict_choice, cx));
-
         let bbt = crate::bbt_section::BbtSettingsUi::new(state.clone(), cx);
         let read_aloud = crate::read_aloud_section::ReadAloudUi::new(state.clone(), cx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1355,6 +1329,7 @@ impl SettingsView {
         }
         Self {
             state,
+            disk_reads: None,
             bbt,
             read_aloud,
             about,
@@ -2262,7 +2237,7 @@ impl SettingsView {
         let bg = cx.background_executor().spawn(async move {
             #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
             if use_velopack {
-                return zn_services::velopack_update::check_for_update();
+                return zn_services::velopack_update::check_for_update(&channel_key);
             }
             let current = current.unwrap_or_default();
             zn_services::updater::check_for_update(current, &channel_key)
@@ -2765,7 +2740,11 @@ impl SettingsView {
         } else {
             settings_pane_width(vp_w)
         };
-        let snap = SettingsSnapshot::from_state(self.state.read(cx));
+        let state = self.state.read(cx);
+        let disk = self
+            .disk_reads
+            .get_or_insert_with(|| Rc::new(DiskReads::read(state)));
+        let snap = SettingsSnapshot::from_state(state, Rc::clone(disk));
         if snap.settings_section == SectionId::Integrations && !snap.integrations_loaded {
             self.state
                 .update(cx, |s, cx| s.refresh_integrations_status(false, cx));
@@ -2998,7 +2977,7 @@ impl SettingsView {
             .max_w(px(560.))
             .flex_1()
             .min_w_0()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .rounded(px(6.))
             .border_1()
             .border_color(theme.input)
@@ -3035,7 +3014,7 @@ impl SettingsView {
                     .id("settings-mobile-nav-toggle")
                     .flex()
                     .flex_none()
-                    .h(px(30.))
+                    .h(px(theme.fixed_height(30.)))
                     .items_center()
                     .gap(px(6.))
                     .rounded(px(6.))
@@ -3383,7 +3362,7 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "appearance.size" => {
-                let current_sz = (snap.base_font_size.round() as u32).clamp(12, 15);
+                let current_sz = (snap.base_font_size.round() as u32).clamp(12, 20);
                 let ctrl = segmented(
                     "settings-text-size",
                     current_sz,
@@ -4846,37 +4825,25 @@ impl SettingsView {
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "sync.conflict_policy" => {
-                let view_handle = cx.entity();
                 let ctrl = segmented(
                     "settings-sync-conflict-policy",
-                    self.extra.sync_conflict_policy,
+                    snap.zotero_sync.settings.conflicts,
                     &[
-                        (SyncConflictPolicy::Ask, "Ask"),
-                        (SyncConflictPolicy::Local, "Local"),
-                        (SyncConflictPolicy::Remote, "Remote"),
-                        (SyncConflictPolicy::Both, "Both"),
+                        (SyncConflictChoice::Ask, "Ask"),
+                        (SyncConflictChoice::Local, "Local"),
+                        (SyncConflictChoice::Remote, "Remote"),
+                        (SyncConflictChoice::Both, "Both"),
                     ],
                     theme,
                     move |policy, _window, cx| {
-                        view_handle.update(cx, |this, cx| {
-                            this.extra.sync_conflict_policy = policy;
-                            this.extra.save();
-                            // The sync engine reads the choice from the library state.
-                            this.state.update(cx, |s, cx| {
-                                s.set_zotero_sync_conflicts(
-                                    zn_ui_state::SyncConflictChoice::from_str(policy.as_str()),
-                                    cx,
-                                );
-                            });
-                            this.state.update(cx, |s, cx| {
-                                s.toast(
-                                    format!("Conflict policy: {}", policy.label()),
-                                    None,
-                                    ToastKind::Info,
-                                    cx,
-                                );
-                            });
-                            cx.notify();
+                        state.update(cx, |s, cx| {
+                            s.set_zotero_sync_conflicts(policy, cx);
+                            s.toast(
+                                format!("Conflict policy: {}", policy.label()),
+                                None,
+                                ToastKind::Info,
+                                cx,
+                            );
                         });
                     },
                 )
@@ -5229,7 +5196,7 @@ impl SettingsView {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.linked_folder" => {
-                let view = snap.attachment_storage.clone();
+                let view = snap.disk.attachment_storage.clone();
                 let linked_text = view
                     .dir
                     .clone()
@@ -5331,7 +5298,7 @@ impl SettingsView {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.patterns" => {
-                let view = snap.attachment_storage.clone();
+                let view = snap.disk.attachment_storage.clone();
                 let name_draft = self.name_pattern_input.read(cx).text().to_owned();
                 let example = state.read(cx).attachment_name_example(&name_draft);
                 let example_text = if example.is_empty() {
@@ -5430,7 +5397,7 @@ impl SettingsView {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.auto" => {
-                let view = snap.attachment_storage.clone();
+                let view = snap.disk.attachment_storage.clone();
                 let rename = view.rename;
                 let auto = view.auto;
                 let ctrl = div()
@@ -5506,7 +5473,7 @@ impl SettingsView {
             }
             #[cfg(not(target_arch = "wasm32"))]
             "files.base_dir" => {
-                let base = snap.attachment_base_dir.clone();
+                let base = snap.disk.attachment_base_dir.clone();
                 let mode_text = match base.mode {
                     BaseDirMode::Zotero => "Zotero's folder",
                     BaseDirMode::Custom => "This folder",
@@ -5680,7 +5647,7 @@ impl SettingsView {
             "plugins.web_extractors" => crate::extractors_section::render_wasm_extractors_row(
                 meta,
                 last,
-                &snap.web_extractors,
+                &snap.disk.web_extractors,
                 theme,
                 cx,
             ),
@@ -5689,7 +5656,7 @@ impl SettingsView {
                     &state,
                     meta,
                     last,
-                    &snap.web_extractors,
+                    &snap.disk.web_extractors,
                     theme,
                     cx,
                 )
@@ -6788,7 +6755,7 @@ impl SettingsView {
             .id("settings-font-dd")
             .flex()
             .flex_row()
-            .h(px(28.))
+            .h(px(theme.fixed_height(28.)))
             .w(px(210.))
             .items_center()
             .justify_between()
@@ -7035,8 +7002,10 @@ impl SettingsView {
 
         let (citeproc_card_badge, citeproc_card_tone) = if snap.citeproc_js_installing {
             ("Downloading…", BadgeTone::Primary)
-        } else if snap.citeproc_js_status.installed {
+        } else if snap.disk.citeproc_js_status.installed {
             ("Slower · Installed", BadgeTone::Primary)
+        } else if citeproc_js_has_no_download() {
+            ("Optional", BadgeTone::Muted)
         } else {
             ("Optional · Download", BadgeTone::Muted)
         };
@@ -7176,10 +7145,11 @@ impl SettingsView {
         snap: &SettingsSnapshot,
         theme: &ThemeTokens,
     ) -> gpui::Stateful<Div> {
-        let status = &snap.citeproc_js_status;
+        let status = &snap.disk.citeproc_js_status;
         let busy = snap.citeproc_js_installing;
+        let no_download = citeproc_js_has_no_download();
         let (badge_label, badge_tone, summary_line) =
-            citeproc_js_status_presentation(status, busy);
+            citeproc_js_status_presentation(status, busy, no_download);
 
         let mut action_buttons = div()
             .flex()
@@ -7190,7 +7160,7 @@ impl SettingsView {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if !status.installed && status.source != CiteprocJsSource::EnvDisabled {
+            if !status.installed && status.source != CiteprocJsSource::EnvDisabled && !no_download {
                 let st_dl = self.state.clone();
                 let btn_label = if busy {
                     "Downloading…"
@@ -7448,7 +7418,7 @@ impl SettingsView {
             .gap(px(8.))
             .flex_1()
             .min_w_0()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .rounded(px(6.))
             .border_1()
             .border_color(theme.input)
@@ -8420,7 +8390,7 @@ impl SettingsView {
                     .flex()
                     .flex_row()
                     .flex_none()
-                    .h(px(22.))
+                    .h(px(theme.fixed_height(22.)))
                     .items_center()
                     .rounded_full()
                     .border_1()
@@ -9234,7 +9204,7 @@ impl SettingsView {
             .gap(px(8.))
             .flex_1()
             .min_w_0()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .rounded(px(6.))
             .border_1()
             .border_color(theme.input)
@@ -9455,7 +9425,7 @@ impl SettingsView {
             div()
                 .flex()
                 .items_center()
-                .h(px(22.))
+                .h(px(theme.fixed_height(22.)))
                 .px(px(8.))
                 .rounded(px(5.))
                 .border_1()
@@ -9986,7 +9956,7 @@ impl SettingsView {
             .debug_selector(|| "settings-semantic-rebuild-btn".into())
             .flex()
             .flex_none()
-            .h(px(28.))
+            .h(px(theme.fixed_height(28.)))
             .items_center()
             .gap(px(6.))
             .rounded(px(6.))
@@ -10145,7 +10115,7 @@ impl SettingsView {
                                 .debug_selector(|| "settings-semantic-download-btn".into())
                                 .flex()
                                 .flex_none()
-                                .h(px(28.))
+                                .h(px(theme.fixed_height(28.)))
                                 .items_center()
                                 .gap(px(6.))
                                 .rounded(px(6.))
@@ -11821,7 +11791,6 @@ mod tests {
     #[test]
     fn extra_settings_round_trip() {
         let orig = ExtraSettings {
-            sync_conflict_policy: SyncConflictPolicy::Remote,
             update_channel: UpdateChannel::Beta,
             auto_update_check: false,
             auto_update_download: true,
@@ -11901,12 +11870,18 @@ mod tests {
     #[test]
     fn citeproc_js_status_presentation_covers_all_states() {
         let missing = CiteprocJsStatus::default();
-        let (lbl, tone, summary) = citeproc_js_status_presentation(&missing, false);
+        let (lbl, tone, summary) = citeproc_js_status_presentation(&missing, false, false);
         assert_eq!(lbl, "Not installed");
         assert!(matches!(tone, BadgeTone::Muted));
         assert!(summary.contains("3 MB"));
+        let (_, _, unavailable) = citeproc_js_status_presentation(&missing, false, true);
+        assert_eq!(
+            unavailable,
+            "There is no download for this type of computer yet. Zinc uses its built-in formatter."
+        );
 
-        let (busy_lbl, busy_tone, busy_summary) = citeproc_js_status_presentation(&missing, true);
+        let (busy_lbl, busy_tone, busy_summary) =
+            citeproc_js_status_presentation(&missing, true, false);
         assert_eq!(busy_lbl, "Downloading…");
         assert!(matches!(busy_tone, BadgeTone::Primary));
         assert!(busy_summary.contains("worker"));
@@ -11921,7 +11896,8 @@ mod tests {
             size_bytes: Some(3_000_000),
             is_user_managed: true,
         };
-        let (ok_lbl, ok_tone, ok_summary) = citeproc_js_status_presentation(&installed, false);
+        let (ok_lbl, ok_tone, ok_summary) =
+            citeproc_js_status_presentation(&installed, false, false);
         assert_eq!(ok_lbl, "Installed · 2.4.63");
         assert!(matches!(ok_tone, BadgeTone::Success));
         assert!(ok_summary.contains("no restart"));
@@ -11932,7 +11908,7 @@ mod tests {
             is_user_managed: false,
             ..installed.clone()
         };
-        let (env_lbl, _, env_summary) = citeproc_js_status_presentation(&env_over, false);
+        let (env_lbl, _, env_summary) = citeproc_js_status_presentation(&env_over, false, false);
         assert_eq!(env_lbl, "Custom (ZN_CITEPROC_WORKER)");
         assert!(env_summary.contains("ZN_CITEPROC_WORKER"));
 
@@ -11941,7 +11917,8 @@ mod tests {
             source: CiteprocJsSource::EnvDisabled,
             ..CiteprocJsStatus::default()
         };
-        let (dis_lbl, _, dis_summary) = citeproc_js_status_presentation(&disabled, false);
+        let (dis_lbl, _, dis_summary) =
+            citeproc_js_status_presentation(&disabled, false, false);
         assert_eq!(dis_lbl, "Disabled by env");
         assert!(dis_summary.contains("ZN_CITEPROC_WORKER"));
         assert!(
@@ -12073,9 +12050,23 @@ fn citation_formatter_service_badge(
     }
 }
 
+/// True on a desktop computer that has no citeproc-js download. The browser build says
+/// "Desktop only" instead.
+fn citeproc_js_has_no_download() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        !zn_cite_runtime::citeproc_install::citeproc_js_download_available()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 fn citeproc_js_status_presentation(
     status: &CiteprocJsStatus,
     installing: bool,
+    no_download: bool,
 ) -> (String, BadgeTone, String) {
     if installing {
         return (
@@ -12119,7 +12110,12 @@ fn citeproc_js_status_presentation(
         CiteprocJsSource::NotInstalled => (
             "Not installed".to_owned(),
             BadgeTone::Muted,
-            "Not bundled with Zinc's Apache-2.0 release. Download automatically (~3 MB) to enable Zotero's exact citation formatter immediately — no restart needed.".to_owned(),
+            if no_download {
+                "There is no download for this type of computer yet. Zinc uses its built-in formatter."
+            } else {
+                "Not bundled with Zinc's Apache-2.0 release. Download automatically (~3 MB) to enable Zotero's exact citation formatter immediately — no restart needed."
+            }
+            .to_owned(),
         ),
     }
 }

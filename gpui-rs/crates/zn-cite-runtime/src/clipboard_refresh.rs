@@ -119,42 +119,39 @@ fn resolve_spans(spans: &[CitationSpan], library_items: &[Value]) -> ResolvedClu
         let mut span_unresolved: Vec<String> = Vec::new();
 
         for item in &span.items {
-            if let Some(found) = index.resolve(item) {
-                resolved_values
-                    .entry(found.item_key.clone())
-                    .or_insert_with(|| found.value.clone());
-                let label = if item.locator.is_some() {
-                    item.label.clone().or_else(|| Some("page".to_owned()))
-                } else {
-                    None
-                };
-                csl_items.push(CiteClusterItem {
-                    id: found.item_key.clone(),
-                    locator: item.locator.clone(),
-                    label: label.clone(),
-                    prefix: item.prefix.clone(),
-                    suffix: item.suffix.clone(),
-                    suppress_author: item.suppress_author,
-                    author_only: false,
-                });
-                universal_items.push(UniversalCiteItem {
-                    id: found.item_key.clone(),
-                    citekey: found.preferred_citekey.clone(),
-                    author: String::new(),
-                    year: found.year.clone(),
-                    locator: item.locator.clone(),
-                    label,
-                    prefix: item.prefix.clone(),
-                    suffix: item.suffix.clone(),
-                    suppress_author: item.suppress_author,
-                    author_only: false,
-                });
-            } else {
-                let query = item
-                    .citekey
-                    .clone()
-                    .unwrap_or_else(|| item.raw_segment.clone());
-                span_unresolved.push(query);
+            match index.resolve(item) {
+                Ok(found) => {
+                    resolved_values
+                        .entry(found.item_key.clone())
+                        .or_insert_with(|| found.value.clone());
+                    let label = if item.locator.is_some() {
+                        item.label.clone().or_else(|| Some("page".to_owned()))
+                    } else {
+                        None
+                    };
+                    csl_items.push(CiteClusterItem {
+                        id: found.item_key.clone(),
+                        locator: item.locator.clone(),
+                        label: label.clone(),
+                        prefix: item.prefix.clone(),
+                        suffix: item.suffix.clone(),
+                        suppress_author: item.suppress_author,
+                        author_only: false,
+                    });
+                    universal_items.push(UniversalCiteItem {
+                        id: found.item_key.clone(),
+                        citekey: found.preferred_citekey.clone(),
+                        author: String::new(),
+                        year: found.year.clone(),
+                        locator: item.locator.clone(),
+                        label,
+                        prefix: item.prefix.clone(),
+                        suffix: item.suffix.clone(),
+                        suppress_author: item.suppress_author,
+                        author_only: false,
+                    });
+                }
+                Err(query) => span_unresolved.push(query),
             }
         }
 

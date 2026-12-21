@@ -62,6 +62,32 @@ pub enum UndoAction {
     },
 }
 
+impl UndoAction {
+    /// The keys of the items or attachments this action writes to.
+    pub(crate) fn item_keys(&self) -> impl Iterator<Item = &str> {
+        let (changes, keys, pairs, attachment): (
+            &[ItemFieldSnapshot],
+            &[String],
+            &[(String, String)],
+            Option<&String>,
+        ) = match self {
+            Self::ItemFieldEdits { changes } => (changes, &[], &[], None),
+            Self::CollectionMembership { item_keys, .. }
+            | Self::TagMembership { item_keys, .. }
+            | Self::TrashToggle { item_keys, .. } => (&[], item_keys, &[], None),
+            Self::RelatedPairs { pairs, .. } => (&[], &[], pairs, None),
+            Self::ReaderAnnotation { att_key, .. } => (&[], &[], &[], Some(att_key)),
+            Self::PluginCustom { .. } => (&[], &[], &[], None),
+        };
+        changes
+            .iter()
+            .map(|change| change.item_key.as_str())
+            .chain(keys.iter().map(String::as_str))
+            .chain(pairs.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]))
+            .chain(attachment.map(String::as_str))
+    }
+}
+
 /// A labeled reversible action in the global undo/redo stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UndoEntry {
@@ -271,7 +297,7 @@ pub fn apply_undo_action(
                     .map_err(|e| e.to_string())?;
             } else if let Some(prev_key) = previous
                 .as_ref()
-                .and_then(|v| v.get("key"))
+                .and_then(|v| v.get("id"))
                 .and_then(Value::as_str)
             {
                 delete_annotations(db, att_key, &[prev_key.to_owned()])

@@ -489,14 +489,6 @@ export async function initExtensionBridge(options = {}) {
       }
     },
 
-    moveState() {
-      return runtime.sendMessage({ zincMoveState: true });
-    },
-
-    moveBrowserLibrary() {
-      return runtime.sendMessage({ zincMoveLibrary: true });
-    },
-
     onChanged: transport.onChanged,
   };
 

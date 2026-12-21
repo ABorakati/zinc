@@ -731,6 +731,14 @@ pub enum TableColumnAction {
 
 #[derive(Debug, Clone)]
 pub enum MenuAction {
+    /// A menu entry a plugin added. `context` is what the menu was opened on.
+    PluginMenuCommand {
+        plugin_id: String,
+        menu_id: String,
+        entry_id: String,
+        checked: Option<bool>,
+        context: serde_json::Value,
+    },
     SetQuickSearchMode(QuickSearchMode),
     SetViewMode(ViewMode),
     SetGroupBy(GroupBy),
@@ -1059,6 +1067,11 @@ pub enum ActiveDialog {
     ConfirmDeleteTag {
         tag: String,
     },
+    /// "Delete Saved Search", waiting to be accepted.
+    ConfirmDeleteSavedSearch {
+        key: String,
+        name: String,
+    },
     CustomizeCards,
     ImportFile,
     ExportLibrary {
@@ -1163,7 +1176,10 @@ pub fn default_column_widths() -> HashMap<String, f32> {
     m
 }
 
+/// What `prefs.json` holds. A field the file lacks takes its [`Default`] value, so a file from
+/// another version still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistedPrefs {
     pub theme_mode: ThemeMode,
     pub color_scheme: ColorSchemeId,

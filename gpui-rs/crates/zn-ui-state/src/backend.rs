@@ -35,7 +35,7 @@ use zn_db::db::{
         ListOptions, create_item, get_item_detail, list_item_groups, list_items, patch_item,
         set_items_deleted as db_set_items_deleted,
     },
-    libraries::{Library, USER_LIBRARY, list_libraries},
+    libraries::{Library, USER_LIBRARY, library_of_item, list_libraries},
     tags::{TagColor, TagCount, add_tags, get_tag_colors, remove_tags, set_tag_colors},
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,7 +99,7 @@ pub use cite_jobs::{
     compute_cite_preview_items, format_quote_with_citation, runtime_engine, sample_preview_item,
     sample_preview_items,
 };
-use cite_jobs::{format_copy_payload, is_cite_section};
+use cite_jobs::is_cite_section;
 mod add_identifier;
 pub(crate) mod add_items_full;
 mod bulk_edit;
@@ -138,6 +138,7 @@ mod proxies;
 pub(crate) mod trash_files;
 pub mod menus_extra;
 mod read_state;
+pub use read_state::parse_date_ms;
 pub mod sync_account;
 mod reader_annotations;
 mod duplicates_merge;
@@ -227,6 +228,12 @@ pub struct AppState {
     cite_runtime: Arc<CiteRuntime>,
     translators: TranslatorCatalog,
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
+    /// The plugin list could not be read because a plugin was running; try again.
+    plugins_ui_stale: bool,
+    /// The item pane sections of plugins have to be rendered again.
+    plugin_sections_stale: bool,
+    /// A background render of those sections is running.
+    plugin_sections_rendering: bool,
     services: ServicesManager,
 
     // Tabs & layout
@@ -614,8 +621,24 @@ pub struct AppState {
     pub pending_group_attachment_confirm: Option<PendingExternalAttachment>,
     /// Active storage-quota error message (e.g. HTTP 413 during sync) for banner rendering.
     pub storage_quota_exceeded: Option<String>,
+    /// Nothing in any library may be changed (the extension's library tab sets this).
+    pub library_read_only: bool,
+    /// Why, in words for people. Shown when a change is refused.
+    pub library_read_only_reason: Option<String>,
+    /// `prefs.json` exists but could neither be read nor moved aside: saving would destroy it.
+    #[cfg_attr(
+        target_arch = "wasm32",
+        allow(dead_code, reason = "the browser edition keeps no preferences file")
+    )]
+    prefs_save_blocked: bool,
+    /// Writes queued preference and read-mark files before the process ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    quit_flush: Option<Subscription>,
     /// Global bounded Undo / Redo history for library mutations.
     pub undo_stack: crate::undo::UndoStack,
+    /// Raised when undo or redo changes stored reader annotations: an open reader that sees a
+    /// new value reads its annotations again.
+    pub annotations_revision: u64,
     /// Active reader page labels keyed by parent `item_key` (for citation helpers).
     pub reader_tab_page_labels: HashMap<String, String>,
     /// Pinned tabs sorted to the front of the tab strip and protected from Ctrl+W.
@@ -896,6 +919,24 @@ struct BgServicesReady {
     services: ServicesManager,
 }
 
+/// What reading the preferences at start-up gave.
+struct LoadedPrefs {
+    prefs: PersistedPrefs,
+    /// A preferences file is there, usable or not.
+    existed: bool,
+    problem: Option<PrefsProblem>,
+}
+
+/// Why the preferences file could not be used.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[derive(Debug, PartialEq)]
+enum PrefsProblem {
+    /// It did not parse, and was renamed to this path so nothing in it is lost.
+    MovedAside(PathBuf),
+    /// It could not be read or renamed: it must not be overwritten.
+    Unreadable,
+}
+
 fn build_plugin_host_context(
     db_path: &str,
     is_demo: bool,
@@ -1129,10 +1170,14 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         maintenance_extra::register_library_styles(&db_path, is_demo);
 
-        let (prefs, had_existing_prefs_on_load, fulltext_settings, collection_styles) = {
+        let (prefs, had_existing_prefs_on_load, prefs_problem, fulltext_settings, collection_styles) = {
             let _span = TraceSpan::start("prefs_styles_load", "")
                 .with_slow_warn(Duration::from_millis(50));
-            let (mut prefs, had_existing_prefs_on_load) = load_prefs();
+            let LoadedPrefs {
+                mut prefs,
+                existed: had_existing_prefs_on_load,
+                problem: prefs_problem,
+            } = load_prefs(is_demo);
             let fulltext_settings = prefs.fulltext_settings.take().unwrap_or_else(|| {
                 if is_demo || db_path == ":memory:" {
                     return Default::default();
@@ -1154,6 +1199,7 @@ impl AppState {
             (
                 prefs,
                 had_existing_prefs_on_load,
+                prefs_problem,
                 fulltext_settings,
                 collection_styles,
             )
@@ -1189,23 +1235,19 @@ impl AppState {
             cite_runtime.set_document_engine(cite_jobs::runtime_engine(prefs.cite_engine));
             cite_runtime.set_include_paper_urls(prefs.cite_paper_article_urls);
             let translators = TranslatorCatalog::discover_background();
+            let plugin_context = build_plugin_host_context(
+                &db_path,
+                is_demo,
+                attachments_base_dir.as_deref(),
+                Arc::clone(&cite_runtime),
+            );
             let (plugin_host, services) = if defer_services {
                 let mut ph = PluginHostRuntime::empty();
-                ph.set_host_context(build_plugin_host_context(
-                    &db_path,
-                    is_demo,
-                    attachments_base_dir.as_deref(),
-                    Arc::clone(&cite_runtime),
-                ));
+                ph.set_host_context(plugin_context);
                 (Arc::new(Mutex::new(ph)), ServicesManager::new())
             } else {
                 let mut ph = PluginHostRuntime::discover();
-                ph.set_host_context(build_plugin_host_context(
-                    &db_path,
-                    is_demo,
-                    attachments_base_dir.as_deref(),
-                    Arc::clone(&cite_runtime),
-                ));
+                ph.set_host_context(plugin_context);
                 let _ = ph.start_enabled_plugins();
                 // File types that plugins open in the reader (DjVu, ...), kept current from now on.
                 ph.publish_document_formats();
@@ -1272,6 +1314,9 @@ impl AppState {
             cite_runtime,
             translators,
             plugin_host,
+            plugins_ui_stale: false,
+            plugin_sections_stale: false,
+            plugin_sections_rendering: false,
             services,
             active_tab: ActiveTab::Library,
             reader_tabs: Vec::new(),
@@ -1582,7 +1627,13 @@ impl AppState {
             had_existing_prefs_on_load,
             pending_group_attachment_confirm: None,
             storage_quota_exceeded: None,
+            library_read_only: false,
+            library_read_only_reason: None,
+            prefs_save_blocked: matches!(prefs_problem, Some(PrefsProblem::Unreadable)),
+            #[cfg(not(target_arch = "wasm32"))]
+            quit_flush: None,
             undo_stack: crate::undo::UndoStack::new(),
+            annotations_revision: 0,
             reader_tab_page_labels: HashMap::new(),
             pinned_tabs: HashSet::new(),
             closed_tab_history: Vec::new(),
@@ -1596,6 +1647,9 @@ impl AppState {
         };
         let initial_theme_json = state.build_theme_tokens().to_extension_theme_json();
         state.services.set_ui_theme(initial_theme_json);
+        if let Some(problem) = prefs_problem {
+            state.report_prefs_problem(&problem);
+        }
 
         #[cfg(not(target_arch = "wasm32"))]
         if fast_boot && !is_demo {
@@ -1809,7 +1863,7 @@ impl AppState {
     pub fn save_prefs_now(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.is_demo {
+            if self.is_demo || self.prefs_save_blocked {
                 return;
             }
             let prefs = PersistedPrefs {
@@ -1924,6 +1978,28 @@ impl AppState {
         cx.notify();
     }
 
+    /// Tell the user their settings file could not be used. The message stays until dismissed.
+    fn report_prefs_problem(&mut self, problem: &PrefsProblem) {
+        let detail = match problem {
+            PrefsProblem::MovedAside(kept) => format!(
+                "Zinc started with default settings. Your old file was kept as {}.",
+                kept.display()
+            ),
+            PrefsProblem::Unreadable => {
+                "Zinc started with default settings and will not save changes to them, so the old file stays as it is."
+                    .to_owned()
+            }
+        };
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.push_toast(
+            id,
+            "Your settings could not be read".to_owned(),
+            Some(detail),
+            ToastKind::Error,
+        );
+    }
+
     /// Change the active citation formatting engine, sync it to document sessions (Word,
     /// LibreOffice, Google Docs), refresh the live preview, and persist the preference.
     pub fn set_cite_engine(&mut self, engine: CiteEngine, cx: &mut Context<Self>) {
@@ -1962,6 +2038,8 @@ impl AppState {
             }
             self.citeproc_js_installing = true;
             self.citeproc_js_error = None;
+            // Windows cannot replace a program that is still running: stop the old worker.
+            self.cite_runtime.set_citeproc_path(None);
             cx.notify();
 
             let vendor_dir = zn_cite_runtime::user_vendor_dir();
@@ -2006,6 +2084,8 @@ impl AppState {
                             );
                         }
                         Err(err) => {
+                            // Go back to whatever was installed before.
+                            let _ = st.cite_runtime.reload_citeproc_js();
                             let msg = err.to_string();
                             st.citeproc_js_error = Some(msg.clone());
                             st.toast(
@@ -2041,48 +2121,74 @@ impl AppState {
             if self.citeproc_js_installing {
                 return;
             }
+            self.citeproc_js_installing = true;
+            self.citeproc_js_error = None;
+            // Windows cannot delete a program that is still running. The worker is stopped off
+            // this thread, so the removal waits for it to exit, off this thread too.
+            self.cite_runtime.set_citeproc_path(None);
+            cx.notify();
+
             let vendor_dir = zn_cite_runtime::user_vendor_dir();
-            match zn_cite_runtime::remove_user_citeproc_js(&vendor_dir) {
-                Ok(removed) => {
-                    let remaining = self.cite_runtime.reload_citeproc_js();
-                    self.service_status.citeproc_ready = self.cite_runtime.citeproc_available();
-                    self.citeproc_js_error = None;
-                    let mut reverted = false;
-                    if remaining.is_none() && self.cite_engine == CiteEngine::Citeproc {
-                        self.cite_engine = CiteEngine::CiteprocRs;
-                        self.cite_runtime
-                            .set_document_engine(runtime_engine(CiteEngine::CiteprocRs));
-                        self.save_prefs_now();
-                        reverted = true;
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let mut attempts_left = 50;
+                let result = loop {
+                    let dir = vendor_dir.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { zn_cite_runtime::remove_user_citeproc_js(&dir) })
+                        .await;
+                    attempts_left -= 1;
+                    if result.is_ok() || attempts_left == 0 {
+                        break result;
                     }
-                    self.refresh_cite_preview(cx);
-                    if removed {
-                        let detail = if reverted {
-                            "Switched formatting mode back to built-in citeproc-rs."
-                        } else {
-                            "Removed user-installed citeproc_commonjs.js."
-                        };
-                        self.toast(
-                            "Removed citeproc-js",
-                            Some(detail.to_owned()),
-                            ToastKind::Info,
-                            cx,
-                        );
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                };
+                let _ = this.update(cx, |st, cx| {
+                    st.citeproc_js_installing = false;
+                    let remaining = st.cite_runtime.reload_citeproc_js();
+                    st.service_status.citeproc_ready = st.cite_runtime.citeproc_available();
+                    match result {
+                        Ok(removed) => {
+                            let mut reverted = false;
+                            if remaining.is_none() && st.cite_engine == CiteEngine::Citeproc {
+                                st.cite_engine = CiteEngine::CiteprocRs;
+                                st.cite_runtime
+                                    .set_document_engine(runtime_engine(CiteEngine::CiteprocRs));
+                                st.save_prefs_now();
+                                reverted = true;
+                            }
+                            st.refresh_cite_preview(cx);
+                            if removed {
+                                let detail = if reverted {
+                                    "Switched formatting mode back to built-in citeproc-rs."
+                                } else {
+                                    "Removed user-installed citeproc_commonjs.js."
+                                };
+                                st.toast(
+                                    "Removed citeproc-js",
+                                    Some(detail.to_owned()),
+                                    ToastKind::Info,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            st.citeproc_js_error = Some(msg.clone());
+                            st.toast(
+                                "Could not remove citeproc-js",
+                                Some(msg),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        }
                     }
                     cx.notify();
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    self.citeproc_js_error = Some(msg.clone());
-                    self.toast(
-                        "Could not remove citeproc-js",
-                        Some(msg),
-                        ToastKind::Error,
-                        cx,
-                    );
-                    cx.notify();
-                }
-            }
+                });
+            })
+            .detach();
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2944,6 +3050,9 @@ impl AppState {
             }
             let query = self.items_query();
             let primary_selected = self.primary_selected.clone();
+            // The list may be queried again (view switch, search, sort) or edited in place while
+            // this load runs. Its rows are then older than what is on screen.
+            let list_state = (self.search_generation, self.items_revision);
 
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let loaded = cx
@@ -3081,13 +3190,21 @@ impl AppState {
                             st.duplicates_loading = false;
                             st.duplicates_loaded = false;
                         }
-                        let selecting_first = st.select_first_after_query;
-                        st.apply_items_result(items_result);
-                        st.bump_items_revision();
-                        if !selecting_first {
-                            if st.primary_selected == primary_selected {
-                                st.selected_detail = selected_detail;
-                            } else {
+                        if (st.search_generation, st.items_revision) == list_state {
+                            let selecting_first = st.select_first_after_query;
+                            st.apply_items_result(items_result);
+                            st.bump_items_revision();
+                            if !selecting_first {
+                                if st.primary_selected == primary_selected {
+                                    st.selected_detail = selected_detail;
+                                } else {
+                                    st.load_selected_detail_sync();
+                                }
+                            }
+                        } else {
+                            // Keep the sidebar data; query the list again for what it shows now.
+                            st.reload_items_async_or_sync(cx);
+                            if !st.select_first_after_query {
                                 st.load_selected_detail_sync();
                             }
                         }
@@ -3097,6 +3214,20 @@ impl AppState {
             })
             .detach();
         }
+    }
+
+    /// Refresh the sidebar, the list and the open item after a write the user made. In the app
+    /// the open item is read at once and the rest off the UI thread; headless states reload in
+    /// place.
+    pub(super) fn reload_after_write(&mut self, cx: &mut Context<Self>) {
+        if cfg!(target_arch = "wasm32") || self.async_ui_ops_ok() {
+            self.load_selected_detail_sync();
+            self.reload_all_async(cx);
+        } else {
+            self.reload_all_sync();
+            self.load_selected_detail_sync();
+        }
+        cx.notify();
     }
 
     /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
@@ -3541,17 +3672,6 @@ impl AppState {
                 self.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
                 self.services = ready.services;
-                if let Ok(mut ph) = self.plugin_host.lock() {
-                    if ph.host_context().is_none() {
-                        ph.set_host_context(build_plugin_host_context(
-                            &self.db_path,
-                            self.is_demo,
-                            self.attachments_base_dir.as_deref(),
-                            Arc::clone(&self.cite_runtime),
-                        ));
-                    }
-                    let _ = ph.start_enabled_plugins();
-                }
                 if self.services.plugin_mcp_bridge().is_none() {
                     self.services
                         .set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(
@@ -3568,16 +3688,12 @@ impl AppState {
                 self.sync_conflicts = self.services.sync_conflicts();
                 self.fulltext_progress = self.services.fulltext_progress();
                 self.sync_plugins_ui();
-                let plugin_count = self
-                    .plugin_host
-                    .lock()
-                    .map(|ph| ph.list_plugins().len())
-                    .unwrap_or(0);
                 trace_mark(
                     "bg_services_ready",
                     &format!(
                         "connector={} plugins={}",
-                        self.service_status.connector_running, plugin_count
+                        self.service_status.connector_running,
+                        self.plugins.plugins.len()
                     ),
                 );
                 true
@@ -3971,7 +4087,7 @@ impl AppState {
         self.load_selected_detail_sync();
         self.sync_services_selection();
         if !self.plugins.sections.is_empty() {
-            self.refresh_plugin_sections();
+            self.refresh_plugin_sections(cx);
         }
         cx.notify();
     }
@@ -4011,7 +4127,7 @@ impl AppState {
         self.load_selected_detail_sync();
         self.sync_services_selection();
         if !self.plugins.sections.is_empty() {
-            self.refresh_plugin_sections();
+            self.refresh_plugin_sections(cx);
         }
         cx.notify();
     }
@@ -4034,7 +4150,7 @@ impl AppState {
         self.load_selected_detail_sync();
         self.sync_services_selection();
         if !self.plugins.sections.is_empty() {
-            self.refresh_plugin_sections();
+            self.refresh_plugin_sections(cx);
         }
         cx.notify();
     }
@@ -4052,7 +4168,7 @@ impl AppState {
         self.load_selected_detail_sync();
         self.sync_services_selection();
         if !self.plugins.sections.is_empty() {
-            self.refresh_plugin_sections();
+            self.refresh_plugin_sections(cx);
         }
         cx.notify();
     }
@@ -4098,29 +4214,59 @@ impl AppState {
         }
     }
 
-    /// Returns `true` when the active library is a read-only (non-editable or removed) group library.
+    /// Returns `true` when the active library takes no changes.
     pub fn is_active_library_readonly(&self) -> bool {
-        if self.library_id == USER_LIBRARY {
-            return false;
-        }
-        self.libraries
-            .iter()
-            .find(|l| l.id == self.library_id)
-            .is_some_and(|l| !l.editable || l.removed)
+        self.is_library_readonly(self.library_id)
     }
 
-    fn guard_writable(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.is_active_library_readonly() {
-            self.toast(
-                "This group library is read-only.",
-                None,
-                ToastKind::Error,
-                cx,
-            );
+    /// Everything is read-only when [`Self::library_read_only`] is set; else a group library that
+    /// is not editable or was removed.
+    fn is_library_readonly(&self, library_id: i64) -> bool {
+        self.library_read_only
+            || (library_id != USER_LIBRARY
+                && self
+                    .libraries
+                    .iter()
+                    .find(|l| l.id == library_id)
+                    .is_some_and(|l| !l.editable || l.removed))
+    }
+
+    /// The library the item `key` lives in; the active one when there is no such item.
+    fn owning_library(&self, key: &str) -> i64 {
+        library_of_item(&*self.db, key)
+            .ok()
+            .flatten()
+            .unwrap_or(self.library_id)
+    }
+
+    fn read_only_message(&self) -> String {
+        match &self.library_read_only_reason {
+            Some(reason) if self.library_read_only => reason.clone(),
+            _ if self.library_read_only => "This library is read-only.".to_owned(),
+            _ => "This group library is read-only.".to_owned(),
+        }
+    }
+
+    /// Why an edit that the caller keeps (a note) was not saved.
+    fn read_only_save_error(&self) -> String {
+        match &self.library_read_only_reason {
+            Some(reason) if self.library_read_only => reason.clone(),
+            _ => "This library is read-only, so changes can't be saved.".to_owned(),
+        }
+    }
+
+    fn guard_library_writable(&mut self, library_id: i64, cx: &mut Context<Self>) -> bool {
+        if self.is_library_readonly(library_id) {
+            let message = self.read_only_message();
+            self.toast(message, None, ToastKind::Error, cx);
             false
         } else {
             true
         }
+    }
+
+    fn guard_writable(&mut self, cx: &mut Context<Self>) -> bool {
+        self.guard_library_writable(self.library_id, cx)
     }
 
     /// Reveal and select `key` in the Library view, clearing conflicting tag/search filters
@@ -4185,14 +4331,15 @@ impl AppState {
         self.editing_note_key = None;
         self.load_selected_detail_sync();
         self.sync_services_selection();
-        if !self.plugins.sections.is_empty() {
-            self.refresh_plugin_sections();
-        }
+        self.plugin_sections_stale = !self.plugins.sections.is_empty();
         true
     }
 
     pub fn reveal_item(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         let found = self.reveal_item_sync(key);
+        if self.plugin_sections_stale {
+            self.refresh_plugin_sections(cx);
+        }
         cx.notify();
         found
     }
@@ -4500,7 +4647,7 @@ impl AppState {
         item_keys: &[String],
         cx: &mut Context<Self>,
     ) {
-        if !(1..=9).contains(&slot_1_to_9) || item_keys.is_empty() {
+        if !(1..=9).contains(&slot_1_to_9) || item_keys.is_empty() || !self.guard_writable(cx) {
             return;
         }
         let pos = slot_1_to_9 - 1;
@@ -4533,8 +4680,7 @@ impl AppState {
         }
         self.reindex_items(item_keys);
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         self.toast(
             if all_have {
                 format!("Removed #{tag_name}")
@@ -4563,12 +4709,18 @@ impl AppState {
         } else {
             add_tags(&*self.db, key, &["Starred".into()])
         };
-        if res.is_ok() {
-            self.reindex_item(key);
-            self.services.acknowledge_db_self_write();
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
-            cx.notify();
+        match res {
+            Ok(_) => {
+                self.reindex_item(key);
+                self.services.acknowledge_db_self_write();
+                self.reload_after_write(cx);
+            }
+            Err(e) => self.toast(
+                "Could not change the star",
+                Some(e.to_string()),
+                ToastKind::Error,
+                cx,
+            ),
         }
     }
 
@@ -4728,7 +4880,9 @@ impl AppState {
         value: Value,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_writable(cx) {
+        // The item's own library decides: the item pane saves a pending edit after the user has
+        // already switched to another library.
+        if !self.guard_library_writable(self.owning_library(key), cx) {
             return;
         }
         let before = get_item_detail(&*self.db, key)
@@ -4782,8 +4936,8 @@ impl AppState {
         html: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.is_active_library_readonly() {
-            return Err("This library is read-only, so changes can't be saved.".to_owned());
+        if self.is_library_readonly(self.owning_library(note_key)) {
+            return Err(self.read_only_save_error());
         }
         let mut patch = Map::new();
         patch.insert("note".to_owned(), Value::String(html));
@@ -4807,8 +4961,9 @@ impl AppState {
         html: String,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
-        if self.is_active_library_readonly() {
-            return Err("This library is read-only, so changes can't be saved.".to_owned());
+        let library_id = self.owning_library(original_key);
+        if self.is_library_readonly(library_id) {
+            return Err(self.read_only_save_error());
         }
         let original = get_item_detail(&*self.db, original_key)
             .map_err(|e| e.to_string())?
@@ -4829,7 +4984,7 @@ impl AppState {
         let det = create_item(
             &*self.db,
             &map,
-            Some(self.library_id),
+            Some(library_id),
             CreateItemOptions::default(),
         )
         .map_err(|e| e.to_string())?;
@@ -4873,9 +5028,7 @@ impl AppState {
             }
             self.reindex_item(key);
             self.services.acknowledge_db_self_write();
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
-            cx.notify();
+            self.reload_after_write(cx);
         }
     }
 
@@ -4900,9 +5053,7 @@ impl AppState {
             }
             self.reindex_item(key);
             self.services.acknowledge_db_self_write();
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
-            cx.notify();
+            self.reload_after_write(cx);
         }
     }
 
@@ -4927,7 +5078,7 @@ impl AppState {
                 if let Some(pk) = parent_key {
                     self.expanded_collections.insert(pk.to_owned());
                 }
-                self.reload_all_sync();
+                self.reload_after_write(cx);
                 self.toast(
                     format!("Created collection \"{}\"", col.name),
                     None,
@@ -4954,10 +5105,17 @@ impl AppState {
             name: Some(name.to_owned()),
             parent_key: None,
         };
-        if update_collection(&*self.db, key, patch).is_ok() {
-            self.services.acknowledge_db_self_write();
-            self.reload_all_sync();
-            cx.notify();
+        match update_collection(&*self.db, key, patch) {
+            Ok(_) => {
+                self.services.acknowledge_db_self_write();
+                self.reload_after_write(cx);
+            }
+            Err(e) => self.toast(
+                "Could not rename collection",
+                Some(e.to_string()),
+                ToastKind::Error,
+                cx,
+            ),
         }
     }
 
@@ -4965,17 +5123,24 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        if delete_collection(&*self.db, key).is_ok() {
-            self.services.acknowledge_db_self_write();
-            self.collection_styles.forget(key);
-            let _ = self.collection_styles.save_atomic();
-            if self.view == LibraryView::Collection(key.to_owned()) {
-                self.view = LibraryView::MyLibrary;
-            }
-            self.reload_all_sync();
-            self.sync_services_selection();
-            self.toast("Deleted collection", None, ToastKind::Success, cx);
+        if let Err(e) = delete_collection(&*self.db, key) {
+            self.toast(
+                "Could not delete collection",
+                Some(e.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
         }
+        self.services.acknowledge_db_self_write();
+        self.collection_styles.forget(key);
+        let _ = self.collection_styles.save_atomic();
+        if self.view == LibraryView::Collection(key.to_owned()) {
+            self.view = LibraryView::MyLibrary;
+        }
+        self.reload_after_write(cx);
+        self.sync_services_selection();
+        self.toast("Deleted collection", None, ToastKind::Success, cx);
     }
 
     pub fn delete_collection_and_items(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -4999,51 +5164,66 @@ impl AppState {
 
         let mut item_keys = HashSet::new();
         for ck in &target_cols {
-            let opts = ListOptions {
+            let mut opts = ListOptions {
                 library: Some(self.library_id),
                 collection: Some(ck.clone()),
-                limit: Some(5000),
-                offset: Some(0),
                 ..Default::default()
             };
-            if let Ok(list) = list_items(&*self.db, &opts) {
-                for it in list.items {
-                    item_keys.insert(it.key);
-                }
-            }
+            let Some(keys) = list_every_key(&*self.db, &mut opts) else {
+                self.toast(
+                    "Could not delete collection",
+                    Some("Its items could not be read, so nothing was changed.".to_owned()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            };
+            item_keys.extend(keys);
         }
 
-        let mut patch = Map::new();
-        patch.insert("deleted".into(), json!(true));
-        let mut trashed = 0usize;
-        for ik in &item_keys {
-            if patch_item(&*self.db, ik, &patch).is_ok() {
-                self.reindex_item(ik);
-                trashed += 1;
+        let item_keys: Vec<String> = item_keys.into_iter().collect();
+        let changes = match self.write_items_deleted(&item_keys, true) {
+            Ok(changes) => changes,
+            Err(e) => {
+                self.toast(
+                    "Could not delete collection",
+                    Some(format!("Its items could not be moved to Trash: {e}")),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
             }
-        }
+        };
+        self.apply_deleted_changes_in_memory(&changes, true);
 
-        if delete_collection(&*self.db, key).is_ok() {
-            self.services.acknowledge_db_self_write();
-            for ck in &target_cols {
-                self.collection_styles.forget(ck);
-            }
-            let _ = self.collection_styles.save_atomic();
-            if let LibraryView::Collection(ref cur) = self.view {
-                if target_cols.contains(cur) {
-                    self.view = LibraryView::MyLibrary;
-                }
-            }
-            self.reload_all_sync();
-            self.load_selected_detail_sync();
-            self.sync_services_selection();
+        if let Err(e) = delete_collection(&*self.db, key) {
+            self.reload_after_write(cx);
             self.toast(
-                "Deleted collection and items",
-                Some(format!("Moved {trashed} item(s) to Trash")),
-                ToastKind::Success,
+                "Could not delete collection",
+                Some(format!("Its items are in Trash. {e}")),
+                ToastKind::Error,
                 cx,
             );
+            return;
         }
+        self.services.acknowledge_db_self_write();
+        for ck in &target_cols {
+            self.collection_styles.forget(ck);
+        }
+        let _ = self.collection_styles.save_atomic();
+        if let LibraryView::Collection(cur) = &self.view {
+            if target_cols.contains(cur) {
+                self.view = LibraryView::MyLibrary;
+            }
+        }
+        self.reload_after_write(cx);
+        self.sync_services_selection();
+        self.toast(
+            "Deleted collection and items",
+            Some(format!("Moved {} item(s) to Trash", changes.len())),
+            ToastKind::Success,
+            cx,
+        );
     }
 
     pub fn reparent_collection(
@@ -5052,6 +5232,9 @@ impl AppState {
         new_parent_key: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_writable(cx) {
+            return;
+        }
         let Some(col) = self.collections.iter().find(|c| c.key == key).cloned() else {
             return;
         };
@@ -5086,7 +5269,7 @@ impl AppState {
                         .find(|c| c.key == pk)
                         .map(|c| c.name.clone())
                 });
-                self.reload_all_sync();
+                self.reload_after_write(cx);
                 let msg = match target_label {
                     Some(pname) => format!("Moved \"{}\" into \"{pname}\"", col.name),
                     None => format!("Moved \"{}\" to top level", col.name),
@@ -5303,6 +5486,9 @@ impl AppState {
             );
             return;
         }
+        if !self.guard_library_writable(USER_LIBRARY, cx) {
+            return;
+        }
 
         let db_conds: Vec<Value> = active
             .iter()
@@ -5446,17 +5632,27 @@ impl AppState {
 
     pub fn rename_saved_search(&mut self, key: &str, new_name: &str, cx: &mut Context<Self>) {
         let clean = new_name.trim();
-        if clean.is_empty() {
+        if clean.is_empty() || !self.guard_library_writable(USER_LIBRARY, cx) {
             return;
         }
         if !key.starts_with("MEM") {
-            let _ = update_saved_search(&*self.db, key, &json!({ "name": clean }), &SystemClock);
+            if let Err(e) =
+                update_saved_search(&*self.db, key, &json!({ "name": clean }), &SystemClock)
+            {
+                self.toast(
+                    "Could not rename saved search",
+                    Some(e.to_string()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            }
             self.services.acknowledge_db_self_write();
         }
         if let Some(d) = self.saved_search_defs.iter_mut().find(|s| s.key == key) {
             d.name = clean.to_owned();
         }
-        self.reload_all_sync();
+        self.reload_after_write(cx);
         self.toast(
             format!("Renamed saved search to \"{clean}\""),
             None,
@@ -5466,15 +5662,26 @@ impl AppState {
     }
 
     pub fn delete_saved_search(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.guard_library_writable(USER_LIBRARY, cx) {
+            return;
+        }
         if !key.starts_with("MEM") {
-            let _ = delete_saved_search(&*self.db, key);
+            if let Err(e) = delete_saved_search(&*self.db, key) {
+                self.toast(
+                    "Could not delete saved search",
+                    Some(e.to_string()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            }
             self.services.acknowledge_db_self_write();
         }
         self.saved_search_defs.retain(|s| s.key != key);
         if self.view == LibraryView::SavedSearch(key.to_owned()) {
             self.view = LibraryView::MyLibrary;
         }
-        self.reload_all_sync();
+        self.reload_after_write(cx);
         self.toast("Deleted saved search", None, ToastKind::Success, cx);
     }
 
@@ -5857,24 +6064,30 @@ impl AppState {
             || sorted_by_child_count
     }
 
-    pub fn set_items_deleted(&mut self, keys: &[String], deleted: bool, cx: &mut Context<Self>) {
-        if keys.is_empty() || !self.guard_writable(cx) {
-            return;
-        }
-        let changes = db_set_items_deleted(&*self.db, keys, deleted).unwrap_or_default();
+    /// Move `keys` to Trash (or restore them) in one transaction, record the undo step and
+    /// refresh the search rows of the parents of changed child items. Keys that are missing or in
+    /// a read-only library are left out of the result.
+    fn write_items_deleted(
+        &mut self,
+        keys: &[String],
+        deleted: bool,
+    ) -> zn_base::error::CoreResult<Vec<DeletedItemChange>> {
+        let changes = db_set_items_deleted(&*self.db, keys, deleted)?;
         // FTS5 `search` filters `items.deleted = 0` at query time, so flipping `deleted` on a
         // top-level item never changes its FTS row. Only distinct parents of changed child items
         // (notes / attachments) need their aggregated notes/fulltext FTS row refreshed.
         let mut reindex_parents: Vec<String> = Vec::new();
-        let mut seen_parents: HashSet<&str> = HashSet::new();
         let mut changed_keys: Vec<String> = Vec::new();
-        for c in &changes {
-            if c.was_deleted != deleted {
-                changed_keys.push(c.key.clone());
-                if let Some(ref pk) = c.parent_key
-                    && seen_parents.insert(pk.as_str())
-                {
-                    reindex_parents.push(pk.clone());
+        {
+            let mut seen_parents: HashSet<&str> = HashSet::new();
+            for c in &changes {
+                if c.was_deleted != deleted {
+                    changed_keys.push(c.key.clone());
+                    if let Some(pk) = &c.parent_key
+                        && seen_parents.insert(pk.as_str())
+                    {
+                        reindex_parents.push(pk.clone());
+                    }
                 }
             }
         }
@@ -5897,8 +6110,34 @@ impl AppState {
             self.reindex_items(&reindex_parents);
         }
         self.services.acknowledge_db_self_write();
-        let needs_async_reload = self.apply_deleted_changes_in_memory(&changes, deleted);
-        if needs_async_reload {
+        Ok(changes)
+    }
+
+    pub fn set_items_deleted(&mut self, keys: &[String], deleted: bool, cx: &mut Context<Self>) {
+        if keys.is_empty() || !self.guard_writable(cx) {
+            return;
+        }
+        let changes = match self.write_items_deleted(keys, deleted) {
+            Ok(changes) if !changes.is_empty() => changes,
+            outcome => {
+                let detail = match outcome {
+                    Err(e) => e.to_string(),
+                    Ok(_) => "These items are read-only or no longer exist.".to_owned(),
+                };
+                self.toast(
+                    if deleted {
+                        "Could not move to Trash"
+                    } else {
+                        "Could not restore from Trash"
+                    },
+                    Some(detail),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
+            }
+        };
+        if self.apply_deleted_changes_in_memory(&changes, deleted) {
             self.reload_all_async(cx);
         }
         self.toast(
@@ -5907,7 +6146,7 @@ impl AppState {
             } else {
                 "Restored from Trash"
             },
-            Some(format!("{} item(s)", keys.len())),
+            Some(format!("{} item(s)", changes.len())),
             ToastKind::Success,
             cx,
         );
@@ -5925,6 +6164,9 @@ impl AppState {
         slot_1_to_9: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_library_writable(USER_LIBRARY, cx) {
+            return;
+        }
         let mut list: Vec<TagColor> = self.tag_colors.values().cloned().collect();
         list.sort_by_key(|c| c.position);
         list.retain(|c| c.name != tag);
@@ -5945,12 +6187,15 @@ impl AppState {
                 c.position = i;
             }
         }
-        if let Ok(val) = serde_json::to_value(&list) {
-            if set_tag_colors(&*self.db, &val).is_ok() {
+        let saved = serde_json::to_value(&list)
+            .map_err(|e| e.to_string())
+            .and_then(|val| set_tag_colors(&*self.db, &val).map_err(|e| e.to_string()));
+        match saved {
+            Ok(_) => {
                 self.services.acknowledge_db_self_write();
-                self.reload_all_sync();
-                cx.notify();
+                self.reload_after_write(cx);
             }
+            Err(e) => self.toast("Could not save tag colour", Some(e), ToastKind::Error, cx),
         }
     }
 
@@ -6388,17 +6633,6 @@ impl AppState {
             self.tab_strip_order.push(tab_ref.clone());
         }
         self.route_activated_tab_in_split(&tab_ref);
-        if let Ok(ph) = self.plugin_host.lock() {
-            if let Some(ctx) = ph.host_context() {
-                ctx.set_reader_active(
-                    Some(att_key.to_owned()),
-                    Some(item_key.to_owned()),
-                    0,
-                    1.0,
-                    None,
-                );
-            }
-        }
         cx.notify();
     }
 
@@ -6429,13 +6663,6 @@ impl AppState {
             .retain(|t| !matches!(t, ActiveTab::Reader(id) if id == att_key));
         if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
-        }
-        if was_active {
-            if let Ok(ph) = self.plugin_host.lock() {
-                if let Some(ctx) = ph.host_context() {
-                    ctx.set_reader_active(None, None, 0, 1.0, None);
-                }
-            }
         }
         cx.notify();
     }
@@ -6882,6 +7109,9 @@ impl AppState {
         replace_new_tab: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Option<String> {
+        if !self.guard_writable(cx) {
+            return None;
+        }
         let heading = initial_title.map(str::trim).filter(|s| !s.is_empty());
         let html = if let Some(h) = heading {
             let escaped = h
@@ -7400,25 +7630,52 @@ impl AppState {
         self.undo_stack.redo_label()
     }
 
-    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.guard_writable(cx) {
-            return false;
+    /// Refuse an undo or redo that would write to a read-only library. The items it changes
+    /// decide, not the library on screen.
+    fn guard_undo_target(
+        &mut self,
+        action: &crate::undo::UndoAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let any_read_only = self.library_read_only
+            || self.libraries.iter().any(|l| !l.editable || l.removed);
+        let refused = any_read_only
+            && (self.library_read_only
+                || action
+                    .item_keys()
+                    .any(|key| self.is_library_readonly(self.owning_library(key))));
+        if refused {
+            let message = self.read_only_message();
+            self.toast(message, None, ToastKind::Error, cx);
         }
+        !refused
+    }
+
+    fn note_annotation_change(&mut self, action: &crate::undo::UndoAction) {
+        if matches!(action, crate::undo::UndoAction::ReaderAnnotation { .. }) {
+            self.annotations_revision = self.annotations_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(entry) = self.undo_stack.take_undo() else {
             return false;
         };
+        if !self.guard_undo_target(&entry.action, cx) {
+            self.undo_stack.restore_undo(entry);
+            return false;
+        }
         match crate::undo::apply_undo_action(&*self.db, &entry.action, false) {
             Ok(touched) => {
+                self.note_annotation_change(&entry.action);
                 let label = entry.label.clone();
                 self.undo_stack.push_redo(entry);
                 if !touched.is_empty() {
                     self.reindex_items(&touched);
                 }
                 self.services.acknowledge_db_self_write();
-                self.reload_all_sync();
-                self.load_selected_detail_sync();
+                self.reload_after_write(cx);
                 self.toast(format!("Undid {label}"), None, ToastKind::Info, cx);
-                cx.notify();
                 true
             }
             Err(err) => {
@@ -7430,24 +7687,24 @@ impl AppState {
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.guard_writable(cx) {
-            return false;
-        }
         let Some(entry) = self.undo_stack.take_redo() else {
             return false;
         };
+        if !self.guard_undo_target(&entry.action, cx) {
+            self.undo_stack.push_redo(entry);
+            return false;
+        }
         match crate::undo::apply_undo_action(&*self.db, &entry.action, true) {
             Ok(touched) => {
+                self.note_annotation_change(&entry.action);
                 let label = entry.label.clone();
                 self.undo_stack.restore_undo(entry);
                 if !touched.is_empty() {
                     self.reindex_items(&touched);
                 }
                 self.services.acknowledge_db_self_write();
-                self.reload_all_sync();
-                self.load_selected_detail_sync();
+                self.reload_after_write(cx);
                 self.toast(format!("Redid {label}"), None, ToastKind::Info, cx);
-                cx.notify();
                 true
             }
             Err(err) => {
@@ -7583,10 +7840,12 @@ impl AppState {
     }
 
     pub fn sync_plugins_ui(&mut self) {
-        let item_ctx = self.selected_item_plugin_context();
-        let Ok(mut ph) = self.plugin_host.lock() else {
+        // A plugin call may hold the host for seconds: never wait for it on the UI thread.
+        let Ok(ph) = self.plugin_host.try_lock() else {
+            self.plugins_ui_stale = true;
             return;
         };
+        self.plugins_ui_stale = false;
         let plugins = ph
             .list_plugins()
             .into_iter()
@@ -7628,19 +7887,21 @@ impl AppState {
                     width: 110.0,
                 }),
                 ContributionKind::ItemPaneSection => {
-                    let body = match ph.render_ui_tree(
-                        &c.plugin_id,
-                        "item-pane-section",
-                        item_ctx.clone(),
-                    ) {
-                        Ok(tree) => serialize_plugin_ui_tree(&tree),
-                        Err(_) => c
-                            .metadata
-                            .get("body")
-                            .and_then(Value::as_str)
-                            .unwrap_or("Plugin section ready.")
-                            .to_owned(),
-                    };
+                    // What is on screen stays until the plugin has rendered again
+                    // (`refresh_plugin_sections`).
+                    let body = self
+                        .plugins
+                        .sections
+                        .iter()
+                        .find(|s| s.plugin_id == c.plugin_id && s.id == c.id)
+                        .map(|s| s.body.clone())
+                        .unwrap_or_else(|| {
+                            c.metadata
+                                .get("body")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Plugin section ready.")
+                                .to_owned()
+                        });
                     sections.push(PluginSectionDef {
                         plugin_id: c.plugin_id,
                         id: c.id,
@@ -7658,6 +7919,7 @@ impl AppState {
             }
         }
         drop(ph);
+        self.plugin_sections_stale = !sections.is_empty();
         self.plugins = PluginUiRegistry {
             plugins,
             menus,
@@ -7667,18 +7929,70 @@ impl AppState {
         };
     }
 
-    pub fn refresh_plugin_sections(&mut self) {
-        let item_ctx = self.selected_item_plugin_context();
-        let Ok(mut ph) = self.plugin_host.try_lock() else {
+    /// Render the plugins' item pane sections for the selected item on the background executor:
+    /// one plugin call may take seconds. A request made while a render runs is carried out when
+    /// that render ends.
+    pub fn refresh_plugin_sections(&mut self, cx: &mut Context<Self>) {
+        if self.plugin_sections_rendering {
+            self.plugin_sections_stale = true;
             return;
-        };
-        for sec in &mut self.plugins.sections {
-            if let Ok(tree) =
-                ph.render_ui_tree(&sec.plugin_id, "item-pane-section", item_ctx.clone())
-            {
-                sec.body = serialize_plugin_ui_tree(&tree);
-            }
         }
+        self.plugin_sections_stale = false;
+        if self.plugins.sections.is_empty() {
+            return;
+        }
+        self.plugin_sections_rendering = true;
+        let item_ctx = self.selected_item_plugin_context();
+        let wanted: Vec<(String, String)> = self
+            .plugins
+            .sections
+            .iter()
+            .map(|s| (s.plugin_id.clone(), s.id.clone()))
+            .collect();
+        let host = Arc::clone(&self.plugin_host);
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let bodies = cx
+                .background_executor()
+                .spawn(async move {
+                    let Ok(mut ph) = host.lock() else {
+                        return Vec::new();
+                    };
+                    wanted
+                        .into_iter()
+                        .filter_map(|(plugin_id, id)| {
+                            let tree = ph
+                                .render_ui_tree(&plugin_id, "item-pane-section", item_ctx.clone())
+                                .ok()?;
+                            Some((plugin_id, id, serialize_plugin_ui_tree(&tree)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                st.plugin_sections_rendering = false;
+                if st.plugin_sections_stale {
+                    st.refresh_plugin_sections(cx);
+                    return;
+                }
+                let mut changed = false;
+                for (plugin_id, id, body) in bodies {
+                    if let Some(sec) = st
+                        .plugins
+                        .sections
+                        .iter_mut()
+                        .find(|s| s.plugin_id == plugin_id && s.id == id)
+                        && sec.body != body
+                    {
+                        sec.body = body;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn run_plugin_ui_action(
@@ -8261,8 +8575,14 @@ impl AppState {
     }
 
     pub fn poll_service_events(&mut self, cx: &mut Context<Self>) {
+        // Signing out or shutting down ends the process without dropping anything. Every quit
+        // handler runs before any handler's future, so this flush sees their last writes too.
         #[cfg(not(target_arch = "wasm32"))]
-        self.apply_plugin_toast_actions(cx);
+        if self.quit_flush.is_none() {
+            self.quit_flush = Some(cx.on_app_quit(|_, _| async { bg_persist::flush() }));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.apply_plugin_ui_actions(cx);
         // Better BibTeX: citation keys, selection hints and automatic exports.
         self.bbt_tick(cx);
         let mut should_notify = false;
@@ -8368,6 +8688,15 @@ impl AppState {
             }
         }
 
+        // Plugin work that had to wait: the host was running a plugin, or there was no window yet.
+        if self.plugins_ui_stale {
+            self.sync_plugins_ui();
+            should_notify |= !self.plugins_ui_stale;
+        }
+        if self.plugin_sections_stale {
+            self.refresh_plugin_sections(cx);
+        }
+
         // 1b. Pick up what syncing with Zotero on this computer has done (before the file watcher
         // below, so the library writes of that background thread are not reported as outside changes).
         #[cfg(not(target_arch = "wasm32"))]
@@ -8394,6 +8723,10 @@ impl AppState {
         }
         if self.services.take_open_cite_picker_requested() {
             self.open_universal_cite_picker(cx);
+            should_notify = true;
+        }
+        if self.services.take_show_window_requested() {
+            self.pending_reveal_activate = true;
             should_notify = true;
         }
         if self.services.take_translator_sync_requested() {
@@ -9163,7 +9496,12 @@ impl AppState {
                 cx.notify();
             }
             MenuAction::DeleteSavedSearch(key) => {
-                self.delete_saved_search(&key, cx);
+                if self.guard_library_writable(USER_LIBRARY, cx)
+                    && let Some(name) = self.saved_search_def(&key).map(|def| def.name.clone())
+                {
+                    self.open_dialog = Some(ActiveDialog::ConfirmDeleteSavedSearch { key, name });
+                    cx.notify();
+                }
             }
             MenuAction::OpenRenameTagDialog(tag) => {
                 self.open_dialog = Some(ActiveDialog::RenameTag { tag });
@@ -9264,6 +9602,18 @@ impl AppState {
                 self.open_tabs_switcher(cx);
             }
             MenuAction::Extra(extra_action) => self.run_extra_action(extra_action, previous_menu, cx),
+            MenuAction::PluginMenuCommand {
+                plugin_id,
+                menu_id,
+                entry_id,
+                checked,
+                context,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.run_plugin_menu_command(&plugin_id, &menu_id, &entry_id, checked, context);
+                #[cfg(target_arch = "wasm32")]
+                let _ = (plugin_id, menu_id, entry_id, checked, context);
+            }
             MenuAction::Noop => {
                 cx.notify();
             }
@@ -9280,6 +9630,7 @@ impl AppState {
             return;
         }
         let mut added_keys = Vec::new();
+        let mut failure = None;
         for k in keys {
             if let Ok(Some(det)) = get_item_detail(&*self.db, k) {
                 let mut cols: Vec<String> = det
@@ -9297,8 +9648,9 @@ impl AppState {
                     cols.push(col_key.to_owned());
                     let mut patch = Map::new();
                     patch.insert("collections".into(), json!(cols));
-                    if patch_item(&*self.db, k, &patch).is_ok() {
-                        added_keys.push(k.clone());
+                    match patch_item(&*self.db, k, &patch) {
+                        Ok(_) => added_keys.push(k.clone()),
+                        Err(e) => failure = Some(e.to_string()),
                     }
                 }
             }
@@ -9318,14 +9670,21 @@ impl AppState {
             self.record_recent_collection(col_key);
         }
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
-        self.toast(
-            format!("Added {added} item(s) to collection"),
-            None,
-            ToastKind::Success,
-            cx,
-        );
+        self.reload_after_write(cx);
+        match failure {
+            Some(e) => self.toast(
+                "Could not add every item to the collection",
+                Some(e),
+                ToastKind::Error,
+                cx,
+            ),
+            None => self.toast(
+                format!("Added {added} item(s) to collection"),
+                None,
+                ToastKind::Success,
+                cx,
+            ),
+        }
     }
 
     /// Relate every pair of currently selected items symmetrically.
@@ -9357,8 +9716,7 @@ impl AppState {
             );
         }
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         if errors > 0 && updated == 0 {
             self.toast(
                 "Couldn't relate selected items",
@@ -9408,8 +9766,7 @@ impl AppState {
             );
         }
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         if errors > 0 && updated == 0 {
             self.toast(
                 "Couldn't unrelate selected items",
@@ -9454,8 +9811,7 @@ impl AppState {
         }
         self.reindex_items(keys);
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         self.toast(
             format!("Tagged {count} item(s) with #{tag}"),
             None,
@@ -9473,26 +9829,51 @@ impl AppState {
         self.bbt_toggle_citekey_pin(key, cx);
     }
 
-    /// Plain-text and HTML citation (or bibliography) for `keys`, formatted on the calling thread.
-    /// Used to start a quick-copy drag, which must begin straight away; clipboard copies go through
-    /// [`Self::copy_citations`], which formats in the background.
-    pub fn format_quick_copy_payload(
-        &self,
-        keys: &[String],
-        bibliography: bool,
-    ) -> (String, String) {
-        let details: Vec<ItemDetail> = keys
-            .iter()
-            .filter_map(|k| get_item_detail(&*self.db, k).ok().flatten())
-            .collect();
-        format_copy_payload(
-            &self.cite_runtime,
-            self.cite_runtime_engine(),
-            &self.cite_style,
-            &details,
-            bibliography,
-            true,
-        )
+    /// "Import from Clipboard": import the reference data on the clipboard, whatever its format.
+    pub fn import_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .filter(|t| !t.trim().is_empty());
+        let Some(text) = text else {
+            self.toast(
+                "The clipboard has no text to import",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (auto_tag, auto_attach_pdfs) = (self.auto_tag, self.auto_attach_pdfs);
+            self.import_text_with_options(
+                text,
+                None,
+                "auto",
+                auto_tag,
+                auto_attach_pdfs,
+                false,
+                Some(format!(
+                    "Clipboard import {}",
+                    &zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms())[..10]
+                )),
+                cx,
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = text;
+            self.toast(
+                "Import from Clipboard is not available in browser mode",
+                None,
+                ToastKind::Info,
+                cx,
+            );
+        }
     }
 
     pub fn import_file(&mut self, path: &str, format: &str, cx: &mut Context<Self>) {
@@ -9626,13 +10007,8 @@ impl AppState {
                 ToastKind::Info,
                 cx,
             );
-            let col_key = self.export_collection_key.take();
-            let selected_keys = (col_key.is_none() && self.selected_keys.len() > 1)
-                .then(|| self.selected_keys.clone());
-            let fallback_keys = (col_key.is_none() && selected_keys.is_none())
-                .then(|| self.items.iter().map(|i| i.key.clone()).collect::<Vec<_>>());
+            let scope = self.take_export_scope();
             let db_path = self.db_path.clone();
-            let library_id = self.library_id;
             let translators = self.translators.clone();
             let db_guard = self.services.begin_db_self_write();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -9642,22 +10018,9 @@ impl AppState {
                         let _db_guard = db_guard;
                         let db = RusqliteBackend::open_existing(&db_path)
                             .map_err(|e| ("Export failed", format!("Could not open library: {e}")))?;
-                        let keys: Vec<String> = if let Some(col_key) = col_key {
-                            let opts = ListOptions {
-                                library: Some(library_id),
-                                collection: Some(col_key),
-                                limit: Some(5000),
-                                offset: Some(0),
-                                ..Default::default()
-                            };
-                            list_items(&db, &opts)
-                                .map(|l| l.items.into_iter().map(|i| i.key).collect())
-                                .unwrap_or_default()
-                        } else if let Some(sel) = selected_keys {
-                            sel
-                        } else {
-                            fallback_keys.unwrap_or_default()
-                        };
+                        let keys = scope
+                            .keys(&db)
+                            .ok_or_else(|| ("Export failed", UNREADABLE_EXPORT.to_owned()))?;
                         let exported: Result<String, String> =
                             if format_owned == "betterbibtex" || format_owned == "betterbiblatex" {
                                 let bbt_fmt = if format_owned == "betterbiblatex" {
@@ -9723,21 +10086,15 @@ impl AppState {
             .detach();
             return;
         }
-        let keys: Vec<String> = if let Some(col_key) = self.export_collection_key.take() {
-            let opts = ListOptions {
-                library: Some(self.library_id),
-                collection: Some(col_key),
-                limit: Some(5000),
-                offset: Some(0),
-                ..Default::default()
-            };
-            list_items(&*self.db, &opts)
-                .map(|l| l.items.into_iter().map(|i| i.key).collect())
-                .unwrap_or_default()
-        } else if self.selected_keys.len() > 1 {
-            self.selected_keys.clone()
-        } else {
-            self.items.iter().map(|i| i.key.clone()).collect()
+        let scope = self.take_export_scope();
+        let Some(keys) = scope.keys(&*self.db) else {
+            self.toast(
+                "Export failed",
+                Some(UNREADABLE_EXPORT.to_owned()),
+                ToastKind::Error,
+                cx,
+            );
+            return;
         };
         let exported = if format == "betterbibtex" || format == "betterbiblatex" {
             let bbt_fmt = if format == "betterbiblatex" {
@@ -9799,6 +10156,39 @@ impl AppState {
         }
     }
 
+    /// What "Export" writes: the collection picked from its menu, else the picked items, else
+    /// everything the list shows, rows not loaded yet included.
+    fn take_export_scope(&mut self) -> ItemsToExport {
+        if let Some(col_key) = self.export_collection_key.take() {
+            return ItemsToExport::Views(vec![ListOptions {
+                library: Some(self.library_id),
+                collection: Some(col_key),
+                ..Default::default()
+            }]);
+        }
+        if self.selected_keys.len() > 1 {
+            return ItemsToExport::Keys(self.selected_keys.clone());
+        }
+        if self.is_semantic_results_mode() {
+            return ItemsToExport::Keys(
+                self.hybrid_search_hits
+                    .iter()
+                    .map(|hit| hit.key.clone())
+                    .collect(),
+            );
+        }
+        match self.items_query() {
+            filter_query::ItemsQuery::Fulltext { .. } => ItemsToExport::Keys(
+                self.fulltext_hits
+                    .iter()
+                    .map(|hit| hit.key.clone())
+                    .collect(),
+            ),
+            filter_query::ItemsQuery::List { opts, .. } => ItemsToExport::Views(vec![opts]),
+            filter_query::ItemsQuery::MultiView { views, .. } => ItemsToExport::Views(views),
+        }
+    }
+
     pub fn find_full_text_for_item(&mut self, key: &str, cx: &mut Context<Self>) {
         if self.guard_writable(cx) {
             self.find_and_attach_pdf(key.to_owned(), cx);
@@ -9807,14 +10197,6 @@ impl AppState {
 
     pub fn translator_count(&self) -> usize {
         self.translators.count()
-    }
-
-    pub fn trigger_quick_copy_drag(&mut self, keys: &[String], cx: &mut Context<Self>) {
-        let payload = self.format_quick_copy_payload(keys, true);
-        if !payload.0.is_empty() {
-            self.pending_drag_out = Some(payload);
-            cx.notify();
-        }
     }
 
     /// Parse and install a JSON plugin blocklist, auto-disabling any currently enabled plugin
@@ -9901,6 +10283,7 @@ impl AppState {
                 }
             }
             self.sync_plugins_ui();
+            self.refresh_plugin_sections(cx);
             let state_label = if next_enabled { "enabled" } else { "disabled" };
             self.toast(
                 format!("Plugin {state_label}"),
@@ -9934,6 +10317,7 @@ impl AppState {
                     Some(format!("Version {}", summary.version))
                 };
                 self.sync_plugins_ui();
+                self.refresh_plugin_sections(cx);
                 self.toast(format!("Installed {name}"), desc, ToastKind::Success, cx);
                 Ok(name)
             }
@@ -9966,6 +10350,7 @@ impl AppState {
         match uninstall_res {
             Ok(name) => {
                 self.sync_plugins_ui();
+                self.refresh_plugin_sections(cx);
                 self.toast(format!("Uninstalled {name}"), None, ToastKind::Success, cx);
                 Ok(())
             }
@@ -10105,69 +10490,6 @@ fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
-}
-
-fn format_quick_citation(det: &ItemDetail, bibliography: bool) -> String {
-    let title = det
-        .data
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or("Untitled");
-    let date = det.data.get("date").and_then(Value::as_str).unwrap_or("");
-    let year: String = date.chars().take(4).collect();
-    let pub_title = det
-        .data
-        .get("publicationTitle")
-        .or_else(|| det.data.get("bookTitle"))
-        .or_else(|| det.data.get("publisher"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let creators: Vec<String> = det
-        .data
-        .get("creators")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| {
-                    c.get("lastName")
-                        .or_else(|| c.get("name"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if !bibliography {
-        let lead = match creators.len() {
-            0 => title.chars().take(24).collect::<String>(),
-            1 => creators[0].clone(),
-            2 => format!("{} & {}", creators[0], creators[1]),
-            _ => format!("{} et al.", creators[0]),
-        };
-        if year.is_empty() {
-            format!("({lead})")
-        } else {
-            format!("({lead}, {year})")
-        }
-    } else {
-        let auth = if creators.is_empty() {
-            String::new()
-        } else {
-            format!("{}. ", creators.join(", "))
-        };
-        let yr = if year.is_empty() {
-            String::new()
-        } else {
-            format!("({year}). ")
-        };
-        let venue = if pub_title.is_empty() {
-            String::new()
-        } else {
-            format!(" {pub_title}.")
-        };
-        format!("{auth}{yr}{title}.{venue}")
-    }
 }
 
 /// Resolves a cross-platform application config directory:
@@ -10341,29 +10663,67 @@ pub fn save_read_keys_atomic(path: &Path, keys: &HashSet<String>) -> std::io::Re
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_prefs() -> (PersistedPrefs, bool) {
-    (PersistedPrefs::default(), false)
+fn load_prefs(_is_demo: bool) -> LoadedPrefs {
+    LoadedPrefs {
+        prefs: PersistedPrefs::default(),
+        existed: false,
+        problem: None,
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_prefs() -> (PersistedPrefs, bool) {
-    if let Some(path) = prefs_file_path() {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str(&raw) {
-                return (parsed, true);
-            }
-        }
+fn load_prefs(is_demo: bool) -> LoadedPrefs {
+    // A demo never saves, so it leaves a broken file for the real app to report.
+    if let Some(loaded) = prefs_file_path().and_then(|path| read_prefs_file(&path, !is_demo)) {
+        return loaded;
     }
     // Backward-compatible fallback for older Windows builds that stored prefs under zotero-next-gpui-rs.
     if let Some(legacy_dir) = platform_config_dir("zotero-next-gpui-rs") {
         let legacy_path = legacy_dir.join("prefs.json");
         if let Ok(raw) = std::fs::read_to_string(legacy_path) {
-            if let Ok(parsed) = serde_json::from_str(&raw) {
-                return (parsed, true);
+            if let Ok(prefs) = serde_json::from_str(&raw) {
+                return LoadedPrefs {
+                    prefs,
+                    existed: true,
+                    problem: None,
+                };
             }
         }
     }
-    (PersistedPrefs::default(), false)
+    LoadedPrefs {
+        prefs: PersistedPrefs::default(),
+        existed: false,
+        problem: None,
+    }
+}
+
+/// Read the preferences file at `path`; `None` when there is none. A file that does not parse is
+/// renamed to `prefs.json.bad` (with `move_aside`), so the next save cannot destroy it.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_prefs_file(path: &Path, move_aside: bool) -> Option<LoadedPrefs> {
+    let parsed = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<PersistedPrefs>(&bytes).map_err(|_| true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => Err(false),
+    };
+    let (prefs, problem) = match parsed {
+        Ok(prefs) => (prefs, None),
+        Err(_) if !move_aside => (PersistedPrefs::default(), None),
+        Err(unparsable) => {
+            let kept = path.with_extension("json.bad");
+            let problem = if unparsable && std::fs::rename(path, &kept).is_ok() {
+                PrefsProblem::MovedAside(kept)
+            } else {
+                PrefsProblem::Unreadable
+            };
+            (PersistedPrefs::default(), Some(problem))
+        }
+    };
+    Some(LoadedPrefs {
+        prefs,
+        existed: true,
+        problem,
+    })
 }
 
 /// Finds an attachment's file inside this library's own `storage/<key>/` folder (next to the
@@ -10992,6 +11352,41 @@ fn list_all_items(db: &dyn SqlBackend, opts: &mut ListOptions) -> Option<(Vec<It
         true
     })?;
     Some((items, total))
+}
+
+/// The keys of every item of the view described by `opts`. Unlike [`list_all_items`] a failed
+/// page gives `None`: a delete or an export must not act on a silently shortened list.
+fn list_every_key(db: &dyn SqlBackend, opts: &mut ListOptions) -> Option<Vec<String>> {
+    let (items, total) = list_all_items(db, opts)?;
+    (items.len() as i64 >= total).then(|| items.into_iter().map(|item| item.key).collect())
+}
+
+const UNREADABLE_EXPORT: &str = "The items to export could not all be read.";
+
+/// The items one export writes.
+enum ItemsToExport {
+    Keys(Vec<String>),
+    Views(Vec<ListOptions>),
+}
+
+impl ItemsToExport {
+    fn keys(self, db: &dyn SqlBackend) -> Option<Vec<String>> {
+        match self {
+            Self::Keys(keys) => Some(keys),
+            Self::Views(views) => {
+                let mut seen = HashSet::new();
+                let mut keys = Vec::new();
+                for mut opts in views {
+                    for key in list_every_key(db, &mut opts)? {
+                        if seen.insert(key.clone()) {
+                            keys.push(key);
+                        }
+                    }
+                }
+                Some(keys)
+            }
+        }
+    }
 }
 
 fn compute_groups_from_items(items: &[ItemSummary], group_by: GroupBy) -> Vec<ItemGroup> {
@@ -11699,6 +12094,43 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn undo_and_redo_of_a_new_annotation_reach_the_library(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            insert_test_attachment(st.db(), "ANNOTPDF", "imported_file", "", "");
+            let row = json!({
+                "id": "ANN00001",
+                "type": "highlight",
+                "sortIndex": "00000|000000|00000",
+                "position": { "pageIndex": 0 },
+                "dateModified": "2024-01-01T00:00:00Z",
+            });
+            st.save_reader_annotations("ANNOTPDF", std::slice::from_ref(&row), &[])
+                .expect("save");
+            st.record_reader_annotation_undo(
+                "Add Highlight".into(),
+                "ANNOTPDF".into(),
+                None,
+                Some(row.clone()),
+                cx,
+            );
+            let added = st.annotations_revision;
+
+            assert!(st.undo(cx));
+            assert!(st.reader_annotations("ANNOTPDF").expect("read").is_empty());
+            let undone = st.annotations_revision;
+            assert_ne!(undone, added);
+
+            assert!(st.redo(cx));
+            assert_eq!(st.reader_annotations("ANNOTPDF").expect("read"), [row]);
+            assert_ne!(st.annotations_revision, undone);
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn resolve_attachment_path_finds_local_file_without_url() {
         let st = AppState::open(None, true).expect("demo state");
@@ -12124,6 +12556,274 @@ mod tests {
             }],
         );
         assert!(!st.items.is_empty());
+    }
+
+    fn create_test_item(db: &dyn SqlBackend, data: Value) -> String {
+        let Value::Object(map) = data else {
+            panic!("item data is an object");
+        };
+        let detail = create_item(db, &map, Some(USER_LIBRARY), CreateItemOptions::default())
+            .expect("create item");
+        detail.data["key"].as_str().expect("key").to_owned()
+    }
+
+    fn item_title(db: &dyn SqlBackend, key: &str) -> String {
+        let detail = get_item_detail(db, key).expect("read").expect("item");
+        detail.data["title"].as_str().expect("title").to_owned()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn edits_are_judged_by_the_items_own_library(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use zn_db::db::libraries::LibraryType;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            let note = create_test_item(&*st.db, json!({"itemType": "note", "note": "<p>a</p>"}));
+            let article = create_test_item(
+                &*st.db,
+                json!({"itemType": "journalArticle", "title": "Old"}),
+            );
+            st.libraries.push(Library {
+                id: 42,
+                library_type: LibraryType::Group,
+                group_id: Some(9001),
+                name: "Read-only Group".into(),
+                editable: false,
+                files_editable: false,
+                removed: false,
+            });
+            // The user has switched to the group while edits of My Library are still pending.
+            st.library_id = 42;
+            st.patch_item_field(&article, "title", json!("New"), cx);
+            st.patch_item_field(&article, "title", json!("Newer"), cx);
+            assert_eq!(item_title(&*st.db, &article), "Newer");
+            assert_eq!(st.save_note_html(&note, "<p>b</p>".into(), cx), Ok(()));
+            let copy = st
+                .save_note_copy(&note, "<p>c</p>".into(), cx)
+                .expect("copy");
+            assert_eq!(
+                library_of_item(&*st.db, &copy).expect("library"),
+                Some(USER_LIBRARY)
+            );
+            assert!(st.undo(cx));
+            assert_eq!(item_title(&*st.db, &article), "New");
+
+            st.library_read_only = true;
+            st.library_read_only_reason = Some("Read-only tab.".into());
+            assert!(st.is_active_library_readonly());
+            assert_eq!(
+                st.save_note_html(&note, "<p>d</p>".into(), cx),
+                Err("Read-only tab.".to_owned())
+            );
+            assert!(!st.undo(cx));
+            st.patch_item_field(&article, "title", json!("Refused"), cx);
+            assert_eq!(item_title(&*st.db, &article), "New");
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn collection_export_and_delete_reach_past_the_first_thousand_items(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        let out = std::env::temp_dir().join(format!("zinc-bulk-{}.ris", std::process::id()));
+        state.update(cx, |st, cx| {
+            let collection = create_collection(
+                &*st.db,
+                "Bulk",
+                None,
+                Some(USER_LIBRARY),
+                CreateCollectionOptions::default(),
+            )
+            .expect("collection");
+            for i in 0..1001 {
+                create_test_item(
+                    &*st.db,
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": format!("Bulk {i}"),
+                        "collections": [collection.key.clone()],
+                    }),
+                );
+            }
+            st.export_collection_key = Some(collection.key.clone());
+            st.export_to_path(out.to_str().expect("path"), "ris", cx);
+            assert_eq!(
+                st.toasts.last().expect("toast").title,
+                "Exported 1001 item(s)"
+            );
+
+            st.delete_collection_and_items(&collection.key, cx);
+            assert_eq!(st.undo_label(), Some("Move 1001 item(s) to Trash"));
+        });
+        let _ = std::fs::remove_file(out);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn failed_trash_and_collection_writes_are_reported(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            let article = create_test_item(
+                &*st.db,
+                json!({"itemType": "journalArticle", "title": "Kept"}),
+            );
+            st.db.execute("PRAGMA query_only = 1", &[]).expect("pragma");
+            st.set_items_deleted(std::slice::from_ref(&article), true, cx);
+            let toast = st.toasts.last().expect("toast");
+            assert_eq!(
+                (toast.title.as_str(), toast.kind),
+                ("Could not move to Trash", ToastKind::Error)
+            );
+            assert_eq!(st.undo_label(), None);
+
+            let collection = st.collections[0].key.clone();
+            st.rename_collection(&collection, "Renamed", cx);
+            assert_eq!(
+                st.toasts.last().expect("toast").title,
+                "Could not rename collection"
+            );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn a_reload_that_lands_after_a_view_switch_keeps_the_new_view(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-stale-reload-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("library.sqlite").to_string_lossy().into_owned();
+        {
+            let db = RusqliteBackend::open_library(&path).expect("library");
+            create_test_item(&db, json!({"itemType": "book", "title": "Kept"}));
+            let binned = create_test_item(&db, json!({"itemType": "book", "title": "Binned"}));
+            db_set_items_deleted(&db, &[binned], true).expect("trash");
+        }
+        let state = cx.update(|cx| {
+            cx.new(|_| {
+                let mut st = AppState::open(None, true).expect("demo state");
+                // A library file, so the reload runs on a second connection.
+                st.db = Box::new(RusqliteBackend::open_library(&path).expect("open"));
+                st.db_path = path.clone();
+                st.is_demo = false;
+                st.reload_all_sync();
+                st
+            })
+        });
+        state.update(cx, |st, cx| {
+            st.reload_all_async(cx);
+            st.set_view(LibraryView::Trash, cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |st, _| {
+            let titles: Vec<&str> = st.items.iter().map(|i| i.title.as_str()).collect();
+            assert_eq!(titles, ["Binned"]);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn a_running_plugin_does_not_hold_up_reader_tabs_or_the_plugin_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            let host = Arc::clone(&st.plugin_host);
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let plugin_call = std::thread::spawn(move || {
+                let _host = host.lock().expect("plugin host");
+                held_tx.send(()).expect("test is waiting");
+                // Whether the UI calls returned while the host was still busy.
+                done_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+            });
+            held_rx.recv().expect("host held");
+            st.active_tab = ActiveTab::Reader("ATTACH01".into());
+            st.close_reader_tab("ATTACH01", cx);
+            st.sync_plugins_ui();
+            let _ = done_tx.send(());
+            assert!(
+                plugin_call.join().expect("thread"),
+                "the UI thread waited for the plugin"
+            );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn import_from_clipboard_reads_reference_text(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                "@article{doe, title={Clipboard Paper}, author={Doe, Jane}, year={2024}}".into(),
+            ));
+            // Importing must not go looking for PDFs online.
+            st.auto_attach_pdfs = false;
+            st.import_from_clipboard(cx);
+            assert!(
+                st.items
+                    .iter()
+                    .any(|i| i.title.eq_ignore_ascii_case("Clipboard Paper"))
+            );
+            assert!(
+                st.collections
+                    .iter()
+                    .any(|c| c.name.starts_with("Clipboard import "))
+            );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_unreadable_preferences_file_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-bad-prefs-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("prefs.json");
+        let written_by_a_newer_version = br#"{"theme_mode":"Chartreuse"}"#;
+        std::fs::write(&path, written_by_a_newer_version).expect("write");
+
+        let loaded = read_prefs_file(&path, true).expect("file is there");
+        let kept = dir.join("prefs.json.bad");
+        assert_eq!(loaded.problem, Some(PrefsProblem::MovedAside(kept.clone())));
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read(&kept).expect("kept"),
+            written_by_a_newer_version
+        );
+
+        // A file that lacks most fields still loads.
+        std::fs::write(&path, br#"{"show_menubar":true}"#).expect("write");
+        let loaded = read_prefs_file(&path, true).expect("file is there");
+        assert_eq!(loaded.problem, None);
+        assert!(loaded.prefs.show_menubar);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -13275,7 +13975,7 @@ mod tests {
                 "Add Highlight".into(),
                 "ATTKEY11".into(),
                 None,
-                Some(json!({ "key": "ANN00001" })),
+                Some(json!({ "id": "ANN00001" })),
                 cx,
             );
             assert_eq!(st.undo_label(), Some("Add Highlight"));

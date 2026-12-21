@@ -108,19 +108,25 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// How many numbered "(cited)" copies a scan tries before it gives up.
+const MAX_CITED_COPIES: u32 = 999;
+
 /// Returns the default sibling cited copy path `<stem> (cited).<ext>` for `source_path`.
 ///
 /// Files without an extension map cleanly to `<stem> (cited)`.
 pub fn default_live_cited_output_path(source_path: &Path) -> PathBuf {
-    let mut file_name = OsString::new();
-    match source_path.file_stem() {
-        Some(stem) => {
-            file_name.push(stem);
-            file_name.push(" (cited)");
-        }
-        None => {
-            file_name.push("document (cited)");
-        }
+    cited_copy_path(source_path, 1)
+}
+
+/// `<stem> (cited).<ext>` for the first copy, `<stem> (cited <copy>).<ext>` after that.
+fn cited_copy_path(source_path: &Path, copy: u32) -> PathBuf {
+    let mut file_name = source_path
+        .file_stem()
+        .map_or_else(|| OsString::from("document"), OsString::from);
+    if copy > 1 {
+        file_name.push(format!(" (cited {copy})"));
+    } else {
+        file_name.push(" (cited)");
     }
     if let Some(ext) = source_path.extension() {
         file_name.push(".");
@@ -130,6 +136,64 @@ pub fn default_live_cited_output_path(source_path: &Path) -> PathBuf {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
         _ => PathBuf::from(file_name),
     }
+}
+
+/// Where a citation scan writes: the named output, the input itself for `in_place`, else the
+/// first free "(cited)" copy next to it. The only file a scan replaces is its own input, in
+/// place. Write the result with [`write_scan_output`].
+pub fn scan_output_path(
+    input_path: Option<&Path>,
+    explicit_output: Option<&str>,
+    in_place: bool,
+    dry_run: bool,
+) -> zn_base::error::CoreResult<Option<PathBuf>> {
+    let destination = match (explicit_output.map(str::trim).filter(|s| !s.is_empty()), input_path) {
+        (Some(output), _) => {
+            let output = PathBuf::from(output);
+            let rewrites_input = in_place && input_path == Some(output.as_path());
+            if !dry_run && !rewrites_input && output.exists() {
+                return Err(zn_base::error::CoreError::InvalidInput(format!(
+                    "{} already exists; name another output_path, or use in_place to rewrite the input",
+                    output.display()
+                )));
+            }
+            output
+        }
+        (None, Some(input)) if in_place => input.to_path_buf(),
+        (None, Some(input)) => (1..=MAX_CITED_COPIES)
+            .map(|copy| cited_copy_path(input, copy))
+            .find(|path| !path.exists())
+            .ok_or_else(|| {
+                zn_base::error::CoreError::InvalidInput(format!(
+                    "too many cited copies of {} exist; remove some, or name an output_path",
+                    input.display()
+                ))
+            })?,
+        (None, None) => return Ok(None),
+    };
+    Ok(Some(destination))
+}
+
+/// Writes a scan result to the path [`scan_output_path`] gave. Without `in_place` the file
+/// must still not exist, so nothing made in the meantime is overwritten.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_scan_output(dest: &Path, bytes: &[u8], in_place: bool) -> std::io::Result<()> {
+    if in_place {
+        return atomic_write_bytes(dest, bytes).map(|_| ());
+    }
+    if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        cleanup_temp_file(dest);
+    }
+    written
 }
 
 /// Returns `true` when `path` has a supported watchable document extension
@@ -728,6 +792,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_second_scan_takes_the_next_free_name_and_overwrites_nothing() {
+        let dir = TempDir::new();
+        let input = dir.file("paper.md");
+        fs::write(&input, "source").unwrap();
+        let next = || {
+            scan_output_path(Some(&input), None, false, false)
+                .expect("a free name")
+                .expect("a destination")
+        };
+        for name in ["paper (cited).md", "paper (cited 2).md", "paper (cited 3).md"] {
+            let dest = next();
+            assert_eq!(dest, dir.file(name));
+            write_scan_output(&dest, name.as_bytes(), false).expect("write");
+        }
+        let first = dir.file("paper (cited).md");
+        assert!(write_scan_output(&first, b"other", false).is_err());
+        assert_eq!(fs::read_to_string(&first).unwrap(), "paper (cited).md");
+        // a named output that exists is refused, in place too unless it is the input
+        let named = first.to_string_lossy();
+        assert!(scan_output_path(Some(&input), Some(&*named), true, false).is_err());
+        let own = input.to_string_lossy();
+        assert!(scan_output_path(Some(&input), Some(&*own), true, false).is_ok());
     }
 
     #[test]

@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { App, DELAYED_BIBLIOGRAPHY_NOTICE, type ModifiedChoice, DELAY_PROMPT_TIMEOUT_MS, buildSearchArgs, changesFromEntries } from "../src/app";
 import { buildItemCode, isHandEdited, parseFieldCode, parsePrefsXml, uriToKey } from "../src/fields";
+import type { Host } from "../src/host";
 import { SAMPLE_ITEMS, createMockHost } from "./mock";
 
 const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
@@ -424,6 +425,87 @@ describe("bibliography editor", () => {
 	});
 });
 
+describe("adjacent citations and containers", () => {
+	test("fields of different containers never merge, even when their positions touch", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		// as LibreOffice reports a table cell and the body text after it
+		host.fields[0].container = "cell:Table1:A1";
+		host.fields[1].container = "body";
+		host.fields[1].gap = 0;
+		expect((await app.refreshAll({ merge: true })).merged).toBe(0);
+		expect(host.fields.length).toBe(2);
+		host.fields[1].container = "cell:Table1:A1";
+		expect((await app.refreshAll({ merge: true })).merged).toBe(1);
+		expect(host.fields.length).toBe(1);
+	});
+});
+
+describe("damaged field codes", () => {
+	test("a Refresh reports the fields it cannot read", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		host.fields[0].code = host.fields[0].code.slice(0, 80); // truncated JSON
+		const seen: unknown[] = [];
+		app.onUnreadable = (list) => seen.push(list);
+		const r = await app.refreshAll();
+		expect(r.citations).toBe(1);
+		expect(r.unreadable).toEqual([{ story: "main", idx: 1, kind: "item" }]);
+		expect(seen).toEqual([r.unreadable]);
+	});
+});
+
+describe("formatting stays outside the Word edit", () => {
+	/** The app's document actions asked for while an edit was open. */
+	function watchEdits(host: Host): string[] {
+		const real = host.call.bind(host);
+		const inside: string[] = [];
+		let depth = 0;
+		host.call = (async (method: string, params?: Record<string, unknown>) => {
+			if (method === "doc.begin") depth++;
+			if (method === "doc.end") depth--;
+			if (method === "cite.document" && depth > 0) inside.push(String(params?.action ?? ""));
+			return real(method, params);
+		}) as typeof host.call;
+		return inside;
+	}
+
+	test("edit, delete and style change format before doc.begin and still rewrite what changed", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		await app.insertBibliography();
+		const inside = watchEdits(host);
+
+		const first = citeData(host.fields[0].code).citationID;
+		await app.updateCitation({ story: "main", idx: 1 }, first, [c!]);
+		expect(inside).toEqual([]);
+		expect(biblOf(host).text).toContain("Clinical Transplantation Handbook");
+
+		await app.deleteCitation({ story: "main", idx: 1 }, first);
+		expect(inside).toEqual([]);
+		// the renumbering the first pass reported was written, though the second pass saw no change
+		expect(host.fields.filter((f) => f.kind === "item").map((f) => f.text)).toEqual(["(1)"]);
+		expect(biblOf(host).text).not.toContain("Clinical Transplantation Handbook");
+
+		await app.setStyle("apa", "en-US");
+		expect(inside).toEqual([]);
+		expect(host.fields[0].text).toContain("Chen");
+
+		// an inserted citation's place is known only afterwards: one small update, never the whole document
+		await app.insertCitation([a!]);
+		expect(inside).toEqual(["update"]);
+	});
+});
+
 describe("unlink citations", () => {
 	test("every Zotero field is unlinked (last first), the text stays and the preferences are kept", async () => {
 		const { app, host } = setup();
@@ -484,6 +566,34 @@ describe("document preferences", () => {
 		expect(host.calls.filter((c: string) => c === "doc.convert").length).toBe(n);
 		// the note type does nothing for an in-text style
 		expect(await app.setNoteType(1)).toBeNull();
+	});
+
+	test("a citation in a footnote with the user's own text stays there when the style stops using notes", async () => {
+		const { app, host } = setupNote();
+		await app.init();
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.setStyle("mininote", "en-US");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		host.fields[0].ownNoteText = true;
+		const r = await app.setStyle("vancouver", "en-US");
+		expect(host.fields.map((f) => f.story)).toEqual(["fn", "main"]);
+		expect(r.stayedInNotes).toBe(1);
+	});
+
+	test("citations moved out of one footnote keep their order", async () => {
+		const { app, host } = setupNote();
+		await app.init();
+		const [a, b] = await pickAll(app, "AAAA1111", "BBBB2222");
+		await app.setStyle("mininote", "en-US");
+		await app.insertCitation([a!]);
+		await app.insertCitation([b!]);
+		host.fields[1].gap = 0; // B joins A's note
+		await app.setStyle("vancouver", "en-US");
+		expect(host.fields.map((f) => [f.story, f.text, uriToKey(citeData(f.code).citationItems[0]!.uris![0]!)])).toEqual([
+			["main", "(1)", "AAAA1111"],
+			["main", "(2)", "BBBB2222"],
+		]);
 	});
 
 	test("a style change within the same class leaves each citation in the story the user put it in", async () => {

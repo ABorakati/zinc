@@ -79,7 +79,7 @@ When the cursor rests inside a citation and Word is the active window, a small p
 
 ### Refresh
 
-**Refresh all** re-reads every field, picks up edits you have made to the items in your library, joins adjacent citations, and rewrites what changed. If some citations were edited by hand, it asks once whether to keep your edits (they are then left alone by later refreshes) or replace them with the formatted citation. A summary reports citations updated, items not found, citations merged and hand-edited citations left alone.
+**Refresh all** re-reads every field, picks up edits you have made to the items in your library, joins adjacent citations, and rewrites what changed. If some citations were edited by hand, it asks once whether to keep your edits (they are then left alone by later refreshes) or replace them with the formatted citation. In that question, **OK** replaces your edits, and **Cancel** or **Esc** keeps them. A summary reports citations updated, items not found, citations merged and hand-edited citations left alone. Refresh also lists citations whose data is damaged, and can show you the first one.
 
 ## Document preferences
 
@@ -92,7 +92,7 @@ Click the gear button. The settings panel has three parts.
 - **Note styles use**: Footnotes or Endnotes. This only matters for note styles; existing citations move to match.
 - **Automatically update citations**: with this off, a new or edited citation is formatted on its own and shows a dashed underline, and you use **Refresh all** to update the rest. See [Delayed updates](#delayed-updates).
 
-Switching between an in-text style and a note style moves citations between the text and footnotes.
+Switching between an in-text style and a note style moves citations between the text and footnotes. When the style or note type changes, a citation in a footnote or endnote that also holds your own text stays there, and Zinc tells you how many stayed.
 
 **Library**
 

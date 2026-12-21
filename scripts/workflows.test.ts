@@ -11,6 +11,7 @@ interface Step {
 	run?: string;
 	name?: string;
 	if?: string;
+	env?: Record<string, string>;
 }
 interface Job {
 	needs?: string | string[];
@@ -71,12 +72,14 @@ describe("workflows", () => {
 				for (const s of job.steps ?? []) {
 					expect(s.uses ?? "", `${f} ${id}`).not.toMatch(/^(actions\/checkout|oven-sh\/setup-bun|actions\/cache)@/);
 					// the step may gather the files first (gpui-rs.yml), but what it runs is `gh release upload`;
-					// the only other steps allowed are pure-shell verification steps (re-checking the release tag
-					// via `gh api`, or verifying downloaded Velopack feed versions via `jq`) that run no repo code
+					// the only other steps allowed are pure-shell steps (re-checking the release tag via `gh api`,
+					// verifying downloaded Velopack feed versions via `jq`, signing the package list with `openssl`)
+					// that run no repo code
 					if (
 						s.run &&
 						(s.name === "Verify the release tag points to the workflow commit" ||
-							s.name === "Verify packaged version matches release tag")
+							s.name === "Verify packaged version matches release tag" ||
+							s.name === "Sign the update package list")
 					) {
 						expect(s.run, `${f} ${id}`).not.toMatch(/\.\/|\bbun\b|\bcargo\b|\bnpm\b|\bnode\b|\bpwsh\b|\bpython\b/);
 						continue;
@@ -317,6 +320,84 @@ describe("workflows", () => {
 
 		expect(raw).not.toContain("Run gpui-rs doctests");
 		expect(raw).not.toContain("--doc");
+	});
+
+	test("gpui-rs.yml builds release packages with plain cargo and keeps the build store's keys in the test steps", () => {
+		const wf = parse("gpui-rs.yml");
+		const pkg = wf.jobs.package!.steps ?? [];
+		expect(pkg.length).toBeGreaterThan(0);
+		expect(pkg.filter((s) => /Forge/.test(s.name ?? ""))).toEqual([]);
+		expect(JSON.stringify(pkg)).not.toMatch(/\bforge (build|test|check|doctor)\b|KACHE_S3/);
+		expect(text("gpui-rs.yml")).not.toContain("ZN_CARGO");
+		for (const [id, job] of Object.entries(wf.jobs)) {
+			for (const s of job.steps ?? []) {
+				if (s.run?.includes("GITHUB_ENV")) expect(s.run, `gpui-rs.yml ${id}: ${s.name}`).not.toContain("S3_");
+			}
+		}
+	});
+
+	test("gpui-rs.yml reuses a test job on a release only when the slow citation and fuzz suites ran in it", () => {
+		const wf = parse("gpui-rs.yml");
+		const marker = "Full citation and fuzz suites passed";
+		for (const jobId of ["test", "macos"] as const) {
+			const steps = wf.jobs[jobId]!.steps ?? [];
+			const tests = steps.findIndex((s) => s.run?.includes("forge test"));
+			const at = steps.findIndex((s) => s.name === marker);
+			expect(tests, jobId).toBeGreaterThanOrEqual(0);
+			expect(at, jobId).toBeGreaterThan(tests);
+			expect(steps[at]!.if, jobId).toBe(
+				"steps.cite-scope.outputs.run_cite_runtime == 'true' && steps.cite-scope.outputs.run_fuzz_rust == 'true'",
+			);
+		}
+		const gate = (wf.jobs.gate!.steps ?? []).map((s) => s.run ?? "").join("\n");
+		expect(gate).toContain(`.name == "${marker}" and .conclusion == "success"`);
+	});
+
+	test("gpui-rs.yml signs the update package list before attaching it, and fails without the key", () => {
+		const steps = parse("gpui-rs.yml").jobs.release!.steps ?? [];
+		const sign = steps.findIndex((s) => s.name === "Sign the update package list");
+		const attach = steps.findIndex((s) => s.name === "Attach desktop packages to the release");
+		expect(sign).toBeGreaterThanOrEqual(0);
+		expect(attach).toBeGreaterThan(sign);
+		const step = steps[sign]!;
+		expect(step.if).toBeUndefined();
+		expect(step.env?.ZN_UPDATE_KEY_JWK).toBe("${{ secrets.ZN_UPDATE_KEY }}");
+		expect(step.run).toMatch(/-z "\$ZN_UPDATE_KEY_JWK" \]; then[\s\S]*?exit 1/);
+		expect(step.run).toMatch(/"\$public" != "\$expected" \]; then[\s\S]*?exit 1/);
+		for (const channel of ["win", "osx-arm64", "linux-x64"]) expect(step.run).toContain(channel);
+		expect(step.run).not.toMatch(/set -x|\b(echo|cat)\b[^\n]*\$\{?(ZN_UPDATE_KEY_JWK|seed)\b/);
+		expect(steps[attach]!.run).toContain("release-assets/zinc-packages.json\n");
+		expect(steps[attach]!.run).toContain("release-assets/zinc-packages.json.sig\n");
+	});
+
+	test("extension.yml fails a release without the Firefox signing secrets", () => {
+		const steps = parse("extension.yml").jobs.extension!.steps ?? [];
+		const check = steps.find((s) => s.env?.HAS_AMO_SECRETS !== undefined);
+		expect(check?.if).toBe("github.event_name == 'release' || inputs.release_tag != ''");
+		expect(check?.env?.HAS_AMO_SECRETS).toBe("${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}");
+		expect(check?.run).toMatch(/!= true \]; then[\s\S]*?exit 1/);
+		const sign = steps.find((s) => s.run?.includes("web-ext"));
+		expect(sign?.run).toMatch(/bunx web-ext@\d+\.\d+\.\d+ sign/);
+		expect(sign?.run).not.toContain("exit 0");
+	});
+
+	test("web.yml and extension.yml run the headless browser smoke test with pinned playwright-core and read-only permissions", () => {
+		const web = parse("web.yml");
+		const ext = parse("extension.yml");
+		expect(writes(web.jobs.build!.permissions)).toBe(false);
+		expect(writes(ext.jobs.extension!.permissions)).toBe(false);
+
+		const webSmoke = (web.jobs.build!.steps ?? []).find((s) => s.run?.includes("web-smoke.ts"));
+		expect(webSmoke, "web.yml missing web-smoke.ts step").toBeDefined();
+		expect(webSmoke!.env?.PLAYWRIGHT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+		expect(webSmoke!.run).toContain("playwright-core@${PLAYWRIGHT_VERSION}");
+		expect(webSmoke!.run).toContain("--web-dir gpui-rs/dist/web");
+
+		const extSmoke = (ext.jobs.extension!.steps ?? []).find((s) => s.run?.includes("web-smoke.ts"));
+		expect(extSmoke, "extension.yml missing web-smoke.ts step").toBeDefined();
+		expect(extSmoke!.env?.PLAYWRIGHT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+		expect(extSmoke!.run).toContain("playwright-core@${PLAYWRIGHT_VERSION}");
+		expect(extSmoke!.run).toContain("--extension-dir extension/dist");
 	});
 
 	test("gpui-rs.yml and verify.yml fetch SHA-256 verified zinc-citeproc-worker matching citeproc_install.rs", () => {

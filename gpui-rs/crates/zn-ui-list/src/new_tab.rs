@@ -1539,7 +1539,7 @@ impl NewTabView {
             .debug_selector(|| "new-tab-qmode-btn".into())
             .flex()
             .flex_none()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .ml(px(3.))
             .pl(px(if narrow { 6. } else { 10. }))
             .pr(px(if narrow { 4. } else { 6. }))
@@ -2109,7 +2109,7 @@ impl NewTabView {
                 .id("new-tab-group-chip")
                 .flex()
                 .flex_none()
-                .h(px(25.))
+                .h(px(theme.fixed_height(25.)))
                 .items_center()
                 .gap(px(4.))
                 .rounded_full()
@@ -2280,7 +2280,7 @@ impl NewTabView {
                     div()
                         .flex()
                         .flex_none()
-                        .h(px(25.))
+                        .h(px(theme.fixed_height(25.)))
                         .items_center()
                         .rounded_full()
                         .border_1()
@@ -2658,7 +2658,7 @@ impl NewTabView {
                 let ic_fg = if item.item_type == "note" {
                     mix_hsla(theme.amber, 0.72, theme.foreground)
                 } else if item.primary_attachment.is_some() {
-                    mix_hsla(theme.orange, 0.72, theme.foreground)
+                    theme.open_pill_fg
                 } else {
                     theme.muted_foreground
                 };
@@ -2788,7 +2788,7 @@ impl NewTabView {
                     .truncate()
                     .text_size(px(m.meta_font))
                     .line_height(px(m.meta_lh))
-                    .text_color(with_alpha(theme.muted_foreground, 0.78))
+                    .text_color(theme.muted_foreground)
                     .child(bidi_isolate(host, Dir::Ltr)),
             );
             had_src = true;
@@ -2995,7 +2995,7 @@ impl NewTabView {
                     .overflow_hidden()
                     .text_size(px(m.abs_font))
                     .line_height(px(m.abs_lh))
-                    .text_color(with_alpha(theme.muted_foreground, 0.90))
+                    .text_color(theme.muted_foreground)
                     .when(abs_dir == Dir::Rtl, |d| d.text_right())
                     .child(abs_disp),
             );
@@ -3279,7 +3279,7 @@ impl NewTabView {
         let hover_bg = theme.glass.row_hover;
         let open_bg = mix_hsla(theme.orange, 0.11, theme.card);
         let open_border = mix_hsla(theme.orange, 0.32, theme.card);
-        let open_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
+        let open_fg = theme.open_pill_fg;
         let open_hover = mix_hsla(theme.orange, 0.18, theme.card);
 
         let mut header_row = div()
@@ -3307,7 +3307,7 @@ impl NewTabView {
                 div()
                     .flex()
                     .flex_none()
-                    .h(px(22.))
+                    .h(px(theme.fixed_height(22.)))
                     .items_center()
                     .rounded_full()
                     .bg(theme.primary_soft)
@@ -3333,7 +3333,7 @@ impl NewTabView {
                 .id(("new-tab-ft-open", row_idx))
                 .flex()
                 .flex_none()
-                .h(px(24.))
+                .h(px(theme.fixed_height(24.)))
                 .items_center()
                 .gap(px(5.))
                 .rounded(px(theme.radius_md))
@@ -3383,7 +3383,7 @@ impl NewTabView {
                 div()
                     .flex()
                     .flex_none()
-                    .h(px(18.))
+                    .h(px(theme.fixed_height(18.)))
                     .items_center()
                     .gap(px(4.))
                     .rounded_full()
@@ -3407,7 +3407,7 @@ impl NewTabView {
                 div()
                     .flex()
                     .flex_none()
-                    .h(px(18.))
+                    .h(px(theme.fixed_height(18.)))
                     .items_center()
                     .rounded_full()
                     .bg(with_alpha(theme.primary, 0.10))
@@ -3559,7 +3559,7 @@ impl NewTabView {
         let hover_bg = theme.glass.row_hover;
         let open_bg = mix_hsla(theme.orange, 0.11, theme.card);
         let open_border = mix_hsla(theme.orange, 0.32, theme.card);
-        let open_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
+        let open_fg = theme.open_pill_fg;
         let open_hover = mix_hsla(theme.orange, 0.18, theme.card);
 
         let right = div()
@@ -3571,7 +3571,7 @@ impl NewTabView {
                 div()
                     .flex()
                     .flex_none()
-                    .h(px(22.))
+                    .h(px(theme.fixed_height(22.)))
                     .items_center()
                     .rounded_full()
                     .bg(theme.primary_soft)
@@ -3592,7 +3592,7 @@ impl NewTabView {
                     .id(("new-tab-sem-open", row_idx))
                     .flex()
                     .flex_none()
-                    .h(px(24.))
+                    .h(px(theme.fixed_height(24.)))
                     .items_center()
                     .gap(px(5.))
                     .rounded(px(theme.radius_md))
@@ -3669,7 +3669,7 @@ impl NewTabView {
             div()
                 .flex()
                 .flex_none()
-                .h(px(18.))
+                .h(px(theme.fixed_height(18.)))
                 .items_center()
                 .gap(px(4.))
                 .rounded_full()
@@ -3712,7 +3712,7 @@ impl NewTabView {
                 div()
                     .flex()
                     .flex_none()
-                    .h(px(18.))
+                    .h(px(theme.fixed_height(18.)))
                     .items_center()
                     .rounded_full()
                     .bg(with_alpha(theme.primary, 0.10))
@@ -3954,7 +3954,7 @@ fn action_pill(
         PillTint::Orange => (
             mix_hsla(theme.orange, 0.11, theme.card),
             mix_hsla(theme.orange, 0.32, theme.card),
-            mix_hsla(theme.orange, 0.72, theme.foreground),
+            theme.open_pill_fg,
             mix_hsla(theme.orange, 0.18, theme.card),
         ),
         PillTint::Amber => (
@@ -4368,7 +4368,7 @@ fn render_group_header(
 
 fn render_pdf_mini_placeholder(theme: &ThemeTokens) -> AnyElement {
     let line_col = with_alpha(theme.foreground, if theme.dark { 0.14 } else { 0.12 });
-    let badge_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
+    let badge_fg = theme.open_pill_fg;
     div()
         .size_full()
         .flex()

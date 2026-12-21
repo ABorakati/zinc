@@ -10,6 +10,7 @@ use zn_db::db::keys::resolve_now_iso;
 use zn_base::error::CoreResult;
 use zn_db::files::storage::{
     FilesConfig, join_rel, path_basename, relative_under_platform, resolve_stored_path,
+    to_stored_path_with_base,
 };
 use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
 use crate::websync::client::{
@@ -19,8 +20,11 @@ use crate::websync::client::{
 use crate::websync::convert::annotation_to_remote;
 use crate::websync::library::{LibraryRef, set_web_versions, user_ref, web_versions};
 use crate::websync::pull::{
-    EntityType, KeyRecord, VersionRecord, forget_versions, known_versions, record_versions,
+    EntityType, KeyRecord, VersionRecord, forget_versions, known_versions, link_sync_base,
+    record_versions,
 };
+use crate::websync::state::{LINK_PATH_PREFIX, ZOTERO_LOCAL_SOURCE_KEY, set_state};
+use zn_db::db::libraries::USER_LIBRARY;
 
 const BATCH: usize = 50;
 pub const BASELINE_CHANGED: &str = "changed in Zotero since the last sync";
@@ -104,6 +108,8 @@ pub struct PushPlan {
     pub base: HashMap<String, String>,
     pub base_remove: HashSet<String>,
     pub files: HashMap<String, String>,
+    /// Stored paths of the linked files this push was built from, by item key.
+    pub links: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -284,6 +290,22 @@ fn sync_base_dm(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> Core
         .map(str::to_owned))
 }
 
+/// True when zotero.org has the item and its linked file was stored here as `path` when the two
+/// last agreed.
+fn link_is_unchanged(db: &dyn SqlBackend, key: &str, path: &str) -> CoreResult<bool> {
+    Ok(!db
+        .query_rows(
+            "SELECT 1 FROM sync_state s JOIN websync_versions v ON v.type = 'item' AND v.key = ?1
+             WHERE s.name = ?2 AND s.value = ?3",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(format!("{LINK_PATH_PREFIX}{key}")),
+                SqlValue::Text(path.to_owned()),
+            ],
+        )?
+        .is_empty())
+}
+
 pub fn build_push(
     db: &dyn SqlBackend,
     fs: &dyn FsBackend,
@@ -296,6 +318,7 @@ pub fn build_push(
     let mut plan = PushPlan::default();
     let storage_dir = join_rel(data_dir, "storage");
     let cfg = files_config.cloned().unwrap_or_default();
+    let link_base = link_sync_base(&cfg, zotero_base);
     let now = resolve_now_iso(db, now_override);
 
     struct RankedWrites {
@@ -403,14 +426,36 @@ pub fn build_push(
                         let link_mode = att.get_str("link_mode").unwrap_or("");
                         let ct = att.get_str("content_type");
                         let att_path = att.get_str("path");
-                        if let Some(p) = att_path {
-                            if link_mode == "linked_file" {
-                                if let Some(resolved) =
-                                    resolve_stored_path(&cfg, zotero_base, Some(p))
-                                {
-                                    data.insert("path".to_owned(), Value::String(resolved));
+                        if link_mode == "linked_file" {
+                            // zotero.org keeps what a POST leaves out. A path that did not change
+                            // here is left out, so another computer's stays as it is.
+                            let mut send = None;
+                            if let Some(raw) = att_path.filter(|p| !p.is_empty()) {
+                                plan.links.insert(key.clone(), raw.to_owned());
+                                if !link_is_unchanged(db, &key, raw)? {
+                                    // Zotero's own form: `attachments:` below the base directory,
+                                    // else the full path. A relative path this computer cannot
+                                    // resolve is already in that form.
+                                    send = Some(
+                                        resolve_stored_path(&cfg, zotero_base, Some(raw))
+                                            .map_or_else(
+                                                || raw.to_owned(),
+                                                |abs| {
+                                                    to_stored_path_with_base(
+                                                        &abs,
+                                                        link_base.as_deref(),
+                                                    )
+                                                },
+                                            ),
+                                    );
                                 }
                             }
+                            match send {
+                                Some(path) => data.insert("path".to_owned(), Value::String(path)),
+                                None => data.remove("path"),
+                            };
+                        }
+                        if let Some(p) = att_path {
                             if link_mode.starts_with("imported_")
                                 && fs.exists(p)
                                 && !is_inside(p, &storage_dir)
@@ -704,6 +749,11 @@ pub fn complete_push(
                     )?;
                     handoffs.push((g.entity_type, g.key.clone(), old_path.clone()));
                 }
+                if g.entity_type == EntityType::Item
+                    && let Some(path) = plan.links.get(&g.key)
+                {
+                    set_state(db, &format!("{LINK_PATH_PREFIX}{}", g.key), Some(path))?;
+                }
                 out.done += 1;
             }
             for g in &plan.dropped {
@@ -793,7 +843,10 @@ fn payload_for(w: &ZoteroWrite, versions: &HashMap<String, i64>) -> Payload {
     if w.entity_type == EntityType::Item {
         let del = i64::from(value_truthy(body.get("deleted")));
         body.insert("deleted".to_owned(), Value::Number(del.into()));
-        body.remove("path");
+        // zotero.org keeps a path for linked files only; stored files are named by `filename`.
+        if body.get("linkMode").and_then(Value::as_str) != Some("linked_file") {
+            body.remove("path");
+        }
         if known == 0 {
             body.remove("md5");
             body.remove("mtime");
@@ -819,6 +872,7 @@ fn sub_plan(plan: &PushPlan, ids: &HashSet<(EntityType, &str)>) -> PushPlan {
         base: plan.base.clone(),
         base_remove: plan.base_remove.clone(),
         files: plan.files.clone(),
+        links: plan.links.clone(),
     }
 }
 
@@ -895,6 +949,10 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
         .ref_lib
         .clone()
         .unwrap_or_else(|| user_ref(ctx.user_id));
+    if ref_lib.id == USER_LIBRARY {
+        // A push records baselines for objects that Zotero on this computer may never have had.
+        set_state(db, ZOTERO_LOCAL_SOURCE_KEY, None)?;
+    }
     let mut out = PushResult::default();
     let plan = build_push(
         db,
@@ -1149,6 +1207,195 @@ mod tests {
         fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
             Ok((self.handler)(&req))
         }
+    }
+
+    #[test]
+    fn linked_file_paths_reach_the_payload_in_zotero_form() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, path) in [
+            ("LINKBASE", "/papers/moved/a.pdf"),
+            ("LINKAWAY", "/elsewhere/b.pdf"),
+        ] {
+            let data = json!({ "itemType": "attachment", "linkMode": "linked_file", "title": key });
+            create_item(
+                &db,
+                data.as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'linked_file', 'application/pdf', ?)",
+                &[SqlValue::Text(key.into()), SqlValue::Text(path.into())],
+            )
+            .unwrap();
+        }
+
+        let plan =
+            build_push(&db, &NativeFs, "/tmp", 1, None, Some("/papers"), None).unwrap();
+        let sent = |key: &str| {
+            let write = plan
+                .writes
+                .iter()
+                .find(|w| w.key == key && w.op == WriteOp::Upsert)
+                .unwrap();
+            payload_for(write, &HashMap::new()).body.get("path").cloned()
+        };
+        assert_eq!(sent("LINKBASE"), Some(json!("attachments:moved/a.pdf")));
+        assert_eq!(sent("LINKAWAY"), Some(json!("/elsewhere/b.pdf")));
+    }
+
+    const LINK_KEY: &str = "LINKMOVE";
+
+    /// A library holding one linked attachment at `path`, with nothing queued for upload.
+    fn linked_library(path: Option<&str>) -> RusqliteBackend {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        if let Some(path) = path {
+            let data = json!({ "itemType": "attachment", "linkMode": "linked_file", "title": "x" });
+            create_item(
+                &db,
+                data.as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(LINK_KEY.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            link(&db, path);
+            db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+        }
+        db
+    }
+
+    fn link(db: &RusqliteBackend, path: &str) {
+        db.execute(
+            "INSERT OR REPLACE INTO attachments(item_key, link_mode, content_type, path) VALUES(?, 'linked_file', 'application/pdf', ?)",
+            &[SqlValue::Text(LINK_KEY.into()), SqlValue::Text(path.into())],
+        )
+        .unwrap();
+    }
+
+    /// Queues the item and returns the plan with what would be posted for it.
+    fn link_push(db: &RusqliteBackend, base: Option<&str>) -> (PushPlan, Map<String, Value>) {
+        db.execute(
+            "INSERT OR IGNORE INTO sync_outbox(type, key, op, library_id) VALUES('item', ?, 'upsert', 1)",
+            &[SqlValue::Text(LINK_KEY.into())],
+        )
+        .unwrap();
+        let plan = build_push(db, &NativeFs, "/tmp", 1, None, base, None).unwrap();
+        let write = plan
+            .writes
+            .iter()
+            .find(|w| w.key == LINK_KEY && w.op == WriteOp::Upsert)
+            .unwrap();
+        let body = payload_for(write, &HashMap::new()).body;
+        (plan, body)
+    }
+
+    fn record_link_version(db: &RusqliteBackend, version: i64) {
+        let row = VersionRecord {
+            entity_type: EntityType::Item,
+            key: LINK_KEY.into(),
+            version,
+        };
+        record_versions(db, &[row]).unwrap();
+    }
+
+    /// Pushes the item as accepted by zotero.org and returns what it was sent.
+    fn link_publish(db: &RusqliteBackend, base: Option<&str>, version: i64) -> Map<String, Value> {
+        let (plan, body) = link_push(db, base);
+        let ok = ZoteroWriteResult {
+            entity_type: EntityType::Item,
+            key: LINK_KEY.into(),
+            ok: true,
+            error: None,
+            path: None,
+        };
+        complete_push(db, &NativeFs, &plan, &[ok], None).unwrap();
+        record_link_version(db, version);
+        body
+    }
+
+    /// Pulls zotero.org's `data` into `db` and returns the path it then stores.
+    fn link_pull(
+        db: &RusqliteBackend,
+        base: Option<&str>,
+        data: &Map<String, Value>,
+        version: i64,
+    ) -> Option<String> {
+        let mut data = data.clone();
+        data.insert("version".into(), json!(version));
+        let changes = crate::websync::pull::RemoteChanges {
+            upserts: vec![crate::websync::pull::RemoteUpsert {
+                entity_type: EntityType::Item,
+                key: LINK_KEY.into(),
+                data,
+                date_modified: "2026-06-01T10:00:00Z".into(),
+            }],
+            deletes: vec![],
+        };
+        crate::websync::pull::apply_changes(db, &NativeFs, &changes, "/tmp", 1, None, base, None)
+            .unwrap();
+        record_link_version(db, version);
+        let rows = db
+            .query_rows(
+                "SELECT path FROM attachments WHERE item_key = ?",
+                &[SqlValue::Text(LINK_KEY.into())],
+            )
+            .unwrap();
+        rows[0].get_str("path").map(str::to_owned)
+    }
+
+    #[test]
+    fn a_linked_file_follows_between_libraries_with_different_base_folders() {
+        let a = linked_library(Some("/a/papers/x.pdf"));
+        let (b, no_base) = (linked_library(None), linked_library(None));
+
+        let sent = link_publish(&a, Some("/a/papers"), 1);
+        assert_eq!(sent["path"], "attachments:x.pdf");
+        assert_eq!(link_pull(&b, Some("/b/library"), &sent, 1).as_deref(), Some("attachments:x.pdf"));
+
+        link(&a, "/a/papers/moved/x.pdf");
+        let moved = link_publish(&a, Some("/a/papers"), 2);
+        let followed = Some("attachments:moved/x.pdf");
+        assert_eq!(link_pull(&b, Some("/b/library"), &moved, 2).as_deref(), followed);
+        assert_eq!(link_pull(&no_base, None, &moved, 2).as_deref(), followed);
+
+        for (db, base) in [(&a, Some("/a/papers")), (&b, Some("/b/library")), (&no_base, None)] {
+            assert_eq!(link_push(db, base).1.get("path"), None);
+        }
+    }
+
+    #[test]
+    fn a_title_edit_leaves_the_path_of_every_computer_alone() {
+        use zn_db::db::items::patch_item_value;
+        let file = std::env::temp_dir().join(format!("zn-websync-own-link-{}.pdf", std::process::id()));
+        std::fs::write(&file, b"%PDF").unwrap();
+        let b_path = file.to_string_lossy().into_owned();
+        let a_path = "/computer-a/papers/x.pdf";
+
+        let a = linked_library(Some(a_path));
+        let mut remote = link_publish(&a, None, 1);
+        assert_eq!(remote["path"], a_path);
+
+        // the other computer already links its own copy of the file
+        let b = linked_library(Some(&b_path));
+        assert_eq!(link_pull(&b, None, &remote, 1), Some(b_path.clone()));
+
+        patch_item_value(&b, LINK_KEY, &json!({ "title": "Edited on B" })).unwrap();
+        let sent = link_publish(&b, None, 2);
+        assert_eq!(sent["title"], "Edited on B");
+        assert_eq!(sent.get("path"), None);
+        remote.extend(sent); // zotero.org keeps the fields a POST leaves out
+        assert_eq!(remote["path"], a_path);
+
+        assert_eq!(link_pull(&a, None, &remote, 2).as_deref(), Some(a_path));
+        assert_eq!(link_pull(&b, None, &remote, 3), Some(b_path));
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

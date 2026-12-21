@@ -16,7 +16,7 @@ Zinc is a fast, native reference manager for Windows, Linux, macOS, and the brow
 
 ## Positioning
 
-The same Zotero library, on a pure-Rust engine: a single native Rust process (Zed's GPUI, pure-Rust `hayro 0.8` PDF rendering and reflow, `hayagriva` CSL + embedded QuickJS fallback, embedded Wasmtime plugins) with zero Bun or Node runtime, compiling from the same UI codebase to desktop and browser WebAssembly (`gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`). Measured against Zotero 10.0.7 on a 12,454-item library: window 0.63 s vs 1.83 s, library ready 0.65 s vs 16.3 s, search 2–106 ms vs 1.9–2.0 s, working set 261 MB (194 MB private RAM) vs 783 MB, Reading View reflow 0.46 ms vs 5–6 s. Saving, citing, and agent access keep working with the app closed. Lead claim for the site: speed.
+The same Zotero library, on a pure-Rust engine: a single native Rust process (Zed's GPUI, pure-Rust `hayro 0.10` PDF rendering and reflow, `hayagriva` CSL + embedded QuickJS fallback, embedded Wasmtime plugins) with zero Bun or Node runtime, compiling from the same UI codebase to desktop and browser WebAssembly (`gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm`). Measured against Zotero 10.0.7 on a 12,454-item library: window 0.63 s vs 1.83 s, library ready 0.65 s vs 16.3 s, search 2–106 ms vs 1.9–2.0 s, working set 261 MB (194 MB private RAM) vs 783 MB, Reading View reflow 0.46 ms vs 5–6 s. Saving, citing, and agent access keep working with the app closed. Lead claim for the site: speed.
 
 ## Operating Context
 
@@ -25,7 +25,7 @@ Windows 10/11 x64, Linux x64, macOS Apple Silicon, and modern browsers (Chrome/E
 ## Capabilities and Constraints
 
 - Library: Cards and Classic table views, coloured/pinned collections, saved searches, group libraries, tags, duplicates, My Publications, Better BibTeX keys and auto-export, ZotMoov-style storage, Zotero translators, Find Full Text with institution sign-in, Locate engines.
-- Reader: Pure-Rust `hayro 0.8` PDF rendering (no PDFium binary required), annotations, sub-millisecond reflowed Reading View with figure/table/reference cards, citation/figure hover cards; notes; snapshot and EPUB tabs.
+- Reader: Pure-Rust `hayro 0.10` PDF rendering (no PDFium binary required), annotations, sub-millisecond reflowed Reading View with figure/table/reference cards, citation/figure hover cards; notes; snapshot and EPUB tabs.
 - Extensibility: Sandboxed WebAssembly plugins (`zinc:plugin@0.1.0`) powered by Wasmtime with Install/Uninstall in Settings and the Plugin Manager.
 - Browser edition: The exact pure-Rust GPUI app compiled to WebAssembly (`zn-gpui-web`), runnable standalone as a live web demo or inside the browser connector.
 - Current limits: Existing Zotero XPI plugins must be ported to Zinc's WebAssembly format; Word COM add-in and closed-app browser connector are Windows-only (Office.js preview is cross-platform); no Google Docs integration; LibreOffice Writer sidebar is Windows preview only.

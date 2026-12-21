@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::LazyLock;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use gpui::{Hsla, RenderImage, rgb};
@@ -22,6 +24,8 @@ use hayro::{RenderCache, RenderSettings, render_into};
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 use zn_pdf_annot::PdfAnnotation;
+
+use crate::annotation_model::{self, PageSpace};
 
 /// Largest rendered side in device pixels (`hayro`'s `RenderContext` uses `u16`).
 const MAX_SIDE: f32 = 8192.0;
@@ -200,7 +204,7 @@ pub struct SearchMatch {
 }
 
 /// Reader annotation displayed both in the Annotations sidebar and as page overlays.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReaderAnnotation {
     pub id: String,
     pub annotation_type: String,
@@ -248,7 +252,6 @@ pub enum PdfLoadError {
     /// Another error occurred (I/O failure, corrupt or unsupported PDF, or parser error).
     Other(String),
     /// The file is of a type an installed extension opens (DjVu, ...), but it could not be read.
-    /// Unlike [`Self::Other`], the reader shows this instead of the sample document.
     Unreadable(String),
 }
 
@@ -266,9 +269,20 @@ impl fmt::Display for PdfLoadError {
 
 impl std::error::Error for PdfLoadError {}
 
+/// The parser's handle on a document's bytes. The parser copies this handle, not the `Arc`
+/// inside it, so each parsed document holds exactly one reference to the bytes. That is how
+/// the cache can tell when nothing else uses them.
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 /// Parse PDF bytes via `hayro-syntax`, passing `password` (or `""` when `None`).
 fn parse_pdf(bytes: Arc<Vec<u8>>, password: Option<&str>) -> Result<Pdf, LoadPdfError> {
-    Pdf::new_with_password(bytes, password.unwrap_or(""))
+    Pdf::new_with_password(Arc::new(SharedBytes(bytes)), password.unwrap_or(""))
 }
 
 fn map_load_pdf_error(err: LoadPdfError, password: Option<&str>) -> PdfLoadError {
@@ -357,16 +371,40 @@ impl ParsedPdfEntry {
     }
 }
 
+/// Run `f` on the parsed-document cache; `None` when it cannot be reached.
 #[cfg(not(target_arch = "wasm32"))]
-fn parsed_pdf_cache() -> &'static Mutex<Vec<ParsedPdfEntry>> {
-    static CACHE: OnceLock<Mutex<Vec<ParsedPdfEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_PARSED_PDF_CACHE)))
+fn with_parsed_cache<R>(f: impl FnOnce(&mut Vec<ParsedPdfEntry>) -> R) -> Option<R> {
+    static CACHE: LazyLock<Mutex<Vec<ParsedPdfEntry>>> =
+        LazyLock::new(|| Mutex::new(Vec::with_capacity(MAX_PARSED_PDF_CACHE)));
+    CACHE.lock().ok().map(|mut entries| f(&mut entries))
 }
 
 #[cfg(target_arch = "wasm32")]
-thread_local! {
-    static PARSED_PDF_CACHE: std::cell::RefCell<Vec<ParsedPdfEntry>> =
-        std::cell::RefCell::new(Vec::with_capacity(MAX_PARSED_PDF_CACHE));
+fn with_parsed_cache<R>(f: impl FnOnce(&mut Vec<ParsedPdfEntry>) -> R) -> Option<R> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<ParsedPdfEntry>> =
+            std::cell::RefCell::new(Vec::with_capacity(MAX_PARSED_PDF_CACHE));
+    }
+    // `try_with`: a document may be dropped while the thread is shutting down.
+    CACHE
+        .try_with(|cell| cell.try_borrow_mut().ok().map(|mut entries| f(&mut entries)))
+        .ok()
+        .flatten()
+}
+
+/// Drop the entries whose bytes only the cache still refers to. `leaving` is a holder about to
+/// let go. A parsed document keeps its bytes alive, so nothing else would ever free them.
+fn evict_unused(cache: &mut Vec<ParsedPdfEntry>, leaving: Option<&Arc<Vec<u8>>>) {
+    let leaving = leaving.map(|bytes| Arc::as_ptr(bytes) as usize);
+    let unused: Vec<usize> = cache
+        .iter()
+        .filter(|entry| {
+            let cached = cache.iter().filter(|e| e.ptr == entry.ptr).count();
+            entry.weak.strong_count() <= cached + usize::from(leaving == Some(entry.ptr))
+        })
+        .map(|entry| entry.ptr)
+        .collect();
+    cache.retain(|entry| !unused.contains(&entry.ptr));
 }
 
 fn normalize_pw(password: Option<&str>) -> Option<&str> {
@@ -381,46 +419,26 @@ fn store_parsed_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>, pdf: Arc<Pdf>)
         password: pw.map(str::to_owned),
         pdf,
     };
-    let update = |cache: &mut Vec<ParsedPdfEntry>| {
-        cache.retain(|e| e.weak.strong_count() > 0 && !e.matches(bytes, pw));
+    with_parsed_cache(|cache| {
+        evict_unused(cache, None);
+        cache.retain(|e| !e.matches(bytes, pw));
         cache.push(entry);
         while cache.len() > MAX_PARSED_PDF_CACHE {
             cache.remove(0);
-        }
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Ok(mut cache) = parsed_pdf_cache().lock() {
-        update(&mut cache);
-    }
-    #[cfg(target_arch = "wasm32")]
-    PARSED_PDF_CACHE.with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut() {
-            update(&mut cache);
         }
     });
 }
 
 fn lookup_parsed_pdf(bytes: &Arc<Vec<u8>>, password: Option<&str>) -> Option<Arc<Pdf>> {
     let pw = normalize_pw(password);
-    let find = |cache: &mut Vec<ParsedPdfEntry>| {
+    with_parsed_cache(|cache| {
         let pos = cache.iter().position(|e| e.matches(bytes, pw))?;
         let entry = cache.remove(pos);
         let pdf = Arc::clone(&entry.pdf);
         cache.push(entry);
         Some(pdf)
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut cache = parsed_pdf_cache().lock().ok()?;
-        find(&mut cache)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        PARSED_PDF_CACHE.with(|cell| {
-            let mut cache = cell.try_borrow_mut().ok()?;
-            find(&mut cache)
-        })
-    }
+    })
+    .flatten()
 }
 
 fn get_or_parse_pdf(
@@ -474,6 +492,7 @@ pub struct PdfDocumentData {
 
 impl Drop for PdfDocumentData {
     fn drop(&mut self) {
+        with_parsed_cache(|cache| evict_unused(cache, Some(&self.bytes)));
         crate::plugin_pages::release(&self.bytes);
     }
 }
@@ -730,18 +749,16 @@ impl PdfDocumentData {
         }
 
         // Import embedded PDF annotations via `zn-pdf-annot` (unencrypted PDFs only).
-        let imported = if has_password {
+        let annotations = if has_password {
             Vec::new()
         } else {
-            catch_unwind(AssertUnwindSafe(|| zn_pdf_annot::read_pdf_annotations(&bytes)))
-                .ok()
-                .and_then(Result::ok)
+            let spaces = page_spaces_of(&parsed);
+            embedded_annotation_rows(&bytes, &spaces, &page_words)
                 .unwrap_or_default()
+                .iter()
+                .filter_map(|row| annotation_model::from_storage(row, &spaces))
+                .collect()
         };
-        let annotations = imported
-            .into_iter()
-            .map(|ann| convert_pdf_annotation(ann, &page_dims, &page_words))
-            .collect();
 
         Ok(Self {
             bytes,
@@ -830,10 +847,35 @@ impl PdfDocumentData {
         Ok(Self::build_demo(title))
     }
 
+    /// How each page's PDF coordinates map to the page as shown.
+    pub(crate) fn page_spaces(&self) -> Vec<PageSpace> {
+        if !self.bytes.is_empty() && !self.is_plugin_document() {
+            let password = resolve_password(&self.bytes, None).map(Cow::into_owned);
+            if let Ok(Ok(pdf)) = catch_unwind(AssertUnwindSafe(|| {
+                get_or_parse_pdf(&self.bytes, password.as_deref())
+            })) {
+                let spaces = page_spaces_of(&pdf);
+                if spaces.len() == self.page_dims.len() {
+                    return spaces;
+                }
+            }
+        }
+        // No PDF behind the pages (an extension draws them): nothing is cropped or rotated.
+        self.page_dims
+            .iter()
+            .map(|&(width, height)| PageSpace::upright(width, height))
+            .collect()
+    }
+
     /// Phase-2 enrichment over an already-opened [`Self::try_load_header`] document: reuses the
     /// same `Arc<Vec<u8>>` and cached `Arc<Pdf>` to extract word layers (up to
-    /// [`OPEN_WORD_PAGES`]), real bookmarks/outline, and embedded PDF annotations.
-    pub(crate) fn enrich_from_header(&self, title: &str, password: Option<&str>) -> Self {
+    /// [`OPEN_WORD_PAGES`]), real bookmarks/outline, and embedded PDF annotations. The second
+    /// value holds all of those annotations as library rows, `None` when they could not be read.
+    pub(crate) fn enrich_from_header(
+        &self,
+        title: &str,
+        password: Option<&str>,
+    ) -> (Self, Option<Vec<serde_json::Value>>) {
         let bytes = Arc::clone(&self.bytes);
         let page_dims = self.page_dims.clone();
         let page_count = page_dims.len();
@@ -845,7 +887,7 @@ impl PdfDocumentData {
         })) {
             Ok(Ok(pdf)) => pdf,
             _ => {
-                return Self {
+                let unchanged = Self {
                     bytes,
                     is_demo: self.is_demo,
                     page_dims,
@@ -854,6 +896,7 @@ impl PdfDocumentData {
                     outline: self.outline.clone(),
                     annotations: self.annotations.clone(),
                 };
+                return (unchanged, None);
             }
         };
         let pages = parsed.pages();
@@ -911,20 +954,19 @@ impl PdfDocumentData {
             outline = fallback_outline(page_dims.len(), title);
         }
 
-        let imported = if has_password {
-            Vec::new()
+        let spaces = page_spaces_of(&parsed);
+        let rows = if has_password {
+            None
         } else {
-            catch_unwind(AssertUnwindSafe(|| zn_pdf_annot::read_pdf_annotations(&bytes)))
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default()
+            embedded_annotation_rows(&bytes, &spaces, &page_words)
         };
-        let annotations = imported
-            .into_iter()
-            .map(|ann| convert_pdf_annotation(ann, &page_dims, &page_words))
+        let annotations = rows
+            .iter()
+            .flatten()
+            .filter_map(|row| annotation_model::from_storage(row, &spaces))
             .collect();
 
-        Self {
+        let enriched = Self {
             bytes,
             is_demo: self.is_demo,
             page_dims,
@@ -932,7 +974,8 @@ impl PdfDocumentData {
             page_texts,
             outline,
             annotations,
-        }
+        };
+        (enriched, rows)
     }
 
     /// A document whose pages a plugin draws ([`crate::plugin_pages`]): page sizes, the words of
@@ -3556,99 +3599,95 @@ pub fn pdf_scroll_offset_for_destination(
 }
 
 // ------------------------------------------------------------------------------------------------
-// Annotation conversion (`zn-pdf-annot` bottom-left PDF pts -> top-left normalized 0..1)
+// Page coordinates and the annotations embedded in the PDF
 // ------------------------------------------------------------------------------------------------
 
-fn convert_pdf_annotation(
-    ann: PdfAnnotation,
-    page_dims: &[(f32, f32)],
+/// A page's size as shown, in points.
+fn shown_dims(page: &hayro::hayro_syntax::page::Page<'_>) -> (f32, f32) {
+    let (w, h) = page.render_dimensions();
+    (
+        if w.is_finite() && w > 1.0 { w } else { 612.0 },
+        if h.is_finite() && h > 1.0 { h } else { 792.0 },
+    )
+}
+
+fn page_spaces_of(pdf: &Pdf) -> Vec<PageSpace> {
+    pdf.pages()
+        .iter()
+        .map(|page| {
+            let (width, height) = shown_dims(page);
+            PageSpace::new(page.initial_transform(true).to_kurbo(), width, height)
+        })
+        .collect()
+}
+
+/// The page mapping of a PDF that is not open in the reader, `None` when it cannot be parsed.
+pub(crate) fn page_spaces_from_bytes(
+    bytes: &Arc<Vec<u8>>,
+    password: Option<&str>,
+) -> Option<Vec<PageSpace>> {
+    catch_unwind(AssertUnwindSafe(|| {
+        parse_pdf(Arc::clone(bytes), password)
+            .ok()
+            .map(|pdf| page_spaces_of(&pdf))
+    }))
+    .ok()
+    .flatten()
+}
+
+/// The annotations the PDF file carries, as rows in the library's format; `None` when the file
+/// cannot be read for them.
+fn embedded_annotation_rows(
+    bytes: &[u8],
+    spaces: &[PageSpace],
     page_words: &[Vec<TextWord>],
-) -> ReaderAnnotation {
+) -> Option<Vec<serde_json::Value>> {
+    let annotations = catch_unwind(AssertUnwindSafe(|| zn_pdf_annot::read_pdf_annotations(bytes)))
+        .ok()?
+        .ok()?;
+    Some(
+        annotations
+            .into_iter()
+            .filter_map(|ann| embedded_annotation_row(ann, spaces, page_words))
+            .collect(),
+    )
+}
+
+fn embedded_annotation_row(
+    ann: PdfAnnotation,
+    spaces: &[PageSpace],
+    page_words: &[Vec<TextWord>],
+) -> Option<serde_json::Value> {
+    let has_text = ann.text.as_deref().is_some_and(|t| !t.trim().is_empty());
     let page_index = ann.position.page_index;
-    let (pw, ph) = page_dims.get(page_index).copied().unwrap_or((612.0, 792.0));
-    let mut rects = Vec::new();
-    if let Some(raw_rects) = ann.position.rects {
-        for [x0, y0, x1, y1] in raw_rects {
-            let nx0 = ((x0 as f32) / pw).clamp(0.0, 1.0);
-            let nx1 = ((x1 as f32) / pw).clamp(0.0, 1.0);
-            // PDF origin is bottom-left; top-left Y is `1.0 - y / ph`.
-            let ny_top = (1.0 - (y1 as f32) / ph).clamp(0.0, 1.0);
-            let ny_bot = (1.0 - (y0 as f32) / ph).clamp(0.0, 1.0);
-            let x = nx0.min(nx1);
-            let y = ny_top.min(ny_bot);
-            let w = (nx1 - nx0).abs().max(0.008);
-            let h = (ny_bot - ny_top).abs().max(0.008);
-            rects.push(NormalizedRect { x, y, w, h });
-        }
-    }
-
-    let mut ink_paths = Vec::new();
-    if let Some(raw_paths) = ann.position.paths {
-        for raw_path in raw_paths {
-            let pts: Vec<(f32, f32)> = raw_path
-                .chunks_exact(2)
-                .map(|pair| {
-                    let nx = ((pair[0] as f32) / pw).clamp(0.0, 1.0);
-                    // PDF origin is bottom-left; top-left Y is `1.0 - y / ph`.
-                    let ny = (1.0 - (pair[1] as f32) / ph).clamp(0.0, 1.0);
-                    (nx, ny)
-                })
-                .collect();
-            if !pts.is_empty() {
-                ink_paths.push(pts);
-            }
-        }
-    }
-
-    // If quote text is absent on a highlight/underline, extract overlapping words from the text layer.
-    let text = ann.text.filter(|t| !t.trim().is_empty()).or_else(|| {
-        if rects.is_empty() {
-            return None;
-        }
-        let words = page_words.get(page_index)?;
-        let matched: Vec<&str> = words
-            .iter()
+    let mut row = serde_json::to_value(ann).ok()?;
+    let object = row.as_object_mut()?;
+    object.remove("transferable");
+    // A change made in the reader is stamped with its own time.
+    object.remove("dateModified");
+    if !has_text {
+        object.remove("text");
+        // Quote the words under the annotation.
+        let shown = annotation_model::from_storage(&row, spaces)?;
+        let words: Vec<&str> = page_words
+            .get(page_index)
+            .into_iter()
+            .flatten()
             .filter(|w| {
                 let cx = w.x + w.w * 0.5;
                 let cy = w.y + w.h * 0.5;
-                rects
+                shown
+                    .rects
                     .iter()
                     .any(|r| cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h)
             })
             .map(|w| w.text.as_str())
             .collect();
-        if matched.is_empty() {
-            None
-        } else {
-            Some(matched.join(" "))
+        if !words.is_empty() {
+            row["text"] = serde_json::Value::String(words.join(" "));
         }
-    });
-
-    let color = if ann.color.trim().is_empty() {
-        "#ffd400".to_owned()
-    } else {
-        ann.color
-    };
-
-    let tags: Vec<String> = ann
-        .tags
-        .into_iter()
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
-        .collect();
-
-    ReaderAnnotation {
-        id: ann.id,
-        annotation_type: ann.annotation_type,
-        text,
-        comment: ann.comment,
-        color,
-        page_index,
-        rects,
-        author_name: ann.author_name,
-        tags,
-        ink_paths,
     }
+    Some(row)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -4348,6 +4387,57 @@ mod tests {
         assert!(
             (248..=270).contains(&sz.width.0) && (328..=350).contains(&sz.height.0),
             "expected tightly trimmed multi-panel figure (~252x332), got {sz:?}"
+        );
+    }
+
+    #[test]
+    fn annotations_on_a_cropped_rotated_page_sit_where_the_page_shows_them() {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [ 3 0 R ] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /CropBox [100 100 500 700] \
+             /Rotate 90 /Annots [ 4 0 R ] >>",
+            "<< /Type /Annot /Subtype /Highlight /NM (Zotero-CROPHL01) /Rect [150 600 250 620] >>",
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut xref = "xref\n0 5\n0000000000 65535 f \n".to_owned();
+        for (index, body) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", out.len()));
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(xref.as_bytes());
+        out.extend_from_slice(
+            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+                .as_bytes(),
+        );
+
+        let doc = PdfDocumentData::from_bytes(out).expect("the page loads");
+        // The 400 x 600 crop box, turned a quarter clockwise.
+        assert_eq!(doc.page_dims, vec![(600.0, 400.0)]);
+        let rect = doc.annotations[0].rects[0];
+        let expected = [500.0 / 600.0, 50.0 / 400.0, 20.0 / 600.0, 100.0 / 400.0];
+        for (got, want) in [rect.x, rect.y, rect.w, rect.h].into_iter().zip(expected) {
+            assert!((got - want).abs() < 1e-5, "{rect:?}");
+        }
+        // And back to the PDF's own coordinates, as Zotero stores them.
+        assert_eq!(
+            doc.page_spaces()[0].user_rect(rect),
+            [150.0, 600.0, 250.0, 620.0]
+        );
+    }
+
+    #[test]
+    fn closing_a_document_frees_its_bytes() {
+        let doc = PdfDocumentData::from_bytes(build_synthetic_demo_pdf("Cache"))
+            .expect("the demo PDF loads");
+        // Puts the parsed document into the cache.
+        doc.extract_pdf_links();
+        let bytes = Arc::downgrade(&doc.bytes);
+        drop(doc);
+        assert!(
+            bytes.upgrade().is_none(),
+            "the parsed-document cache still holds the file"
         );
     }
 

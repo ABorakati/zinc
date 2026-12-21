@@ -36,6 +36,19 @@ const code = (f: any) => {
 	return p.data;
 };
 
+/** The outermost undo records of the calls, and the app's document actions asked for while one was open. */
+function undoRecords(log: { method: string; params: any }[]) {
+	const names: string[] = [];
+	const formatted: string[] = [];
+	let depth = 0;
+	for (const c of log) {
+		if (c.method === "doc.begin" && depth++ === 0) names.push(c.params.name);
+		if (c.method === "doc.end") depth--;
+		if (c.method === "cite.document" && depth > 0) formatted.push(c.params.action);
+	}
+	return { names, formatted, open: depth };
+}
+
 describe("tool definitions", () => {
 	test("every tool in McpTools.json has a handler and vice versa", () => {
 		expect(TOOL_DEFS.map((t) => t.name).sort()).toEqual([...HANDLER_NAMES].sort());
@@ -262,13 +275,32 @@ describe("documents and undo records", () => {
 		await agent.call("list_citations", {});
 		await agent.call("refresh", {});
 		await agent.call("set_style", { styleId: "apa" });
-		const begins = log.filter((c) => c.method === "doc.begin");
-		const outer = begins.filter((c) => (c.params.name as string).startsWith("Zinc: ")).map((c) => c.params.name);
-		expect(outer).toEqual(["Zinc: insert_citation", "Zinc: refresh", "Zinc: set_style"]);
+		expect(undoRecords(log).names).toEqual(["Zinc: insert_citation", "Zinc: refresh", "Zinc: set_style"]);
 		// begin/end stay balanced even when a tool fails
 		await expect(agent.call("delete_citation", { index: 99 })).rejects.toThrow();
-		await expect(agent.call("insert_citation", { items: [{ key: "ZZZZ9999" }] })).rejects.toThrow();
-		expect(log.filter((c) => c.method === "doc.begin").length).toBe(log.filter((c) => c.method === "doc.end").length);
+		await expect(
+			agent.call("insert_citation", { items: [{ key: "AAAA1111" }], position: { afterText: "no such text" } }),
+		).rejects.toThrow(/was not found/);
+		expect(undoRecords(log).open).toBe(0);
+	});
+
+	test("document-changing tools format before their undo record opens, a merging refresh in one record", async () => {
+		const { agent, log, mock } = setup();
+		for (const key of ["AAAA1111", "BBBB2222", "CCCC3333"])
+			await agent.call("insert_citation", { items: [{ key }], position: "end" });
+		await agent.call("insert_bibliography", {});
+		mock.fields[1].gap = 0; // B touches A
+		log.length = 0;
+		const r = await agent.call("refresh", { mergeAdjacent: true });
+		expect(r).toMatchObject({ citations: 2 });
+		await agent.call("edit_citation", { index: 1, items: [{ key: "BBBB2222" }] });
+		await agent.call("set_style", { styleId: "apa" });
+		await agent.call("delete_citation", { index: 1 });
+		expect(undoRecords(log)).toEqual({
+			names: ["Zinc: refresh", "Zinc: edit_citation", "Zinc: set_style", "Zinc: delete_citation"],
+			formatted: [],
+			open: 0,
+		});
 	});
 
 	test("calls run one after another", async () => {

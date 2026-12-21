@@ -231,7 +231,11 @@ pub fn tools_menu(st: &AppState) -> Vec<PopupMenuItem> {
         .iter()
         .filter(|m| m.location == "tools" && is_plugin_enabled(st, &m.plugin_id))
         .collect();
-    if !plugin_tools.is_empty() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let plugin_menu = st.plugin_tools_menu_items();
+    #[cfg(target_arch = "wasm32")]
+    let plugin_menu: Vec<PopupMenuItem> = Vec::new();
+    if !plugin_tools.is_empty() || !plugin_menu.is_empty() {
         out.push(PopupMenuItem::Separator);
         out.push(PopupMenuItem::Heading("Plugins".into()));
         for entry in plugin_tools {
@@ -988,6 +992,8 @@ fn item_menu_entry_items(
                     },
                 ));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            out.extend(st.plugin_item_menu_items(keys));
         }
         ItemMenuEntry::Trash => {
             if in_trash {

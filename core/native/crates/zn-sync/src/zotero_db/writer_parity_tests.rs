@@ -989,7 +989,8 @@ fn parity_backups_are_pruned_and_database_passes_integrity_checks() {
     let backups = std::fs::read_dir(dir.join("zotero-next-backups"))
         .unwrap()
         .count();
-    assert_eq!(backups, 2);
+    // the two newest and the first of the day
+    assert_eq!(backups, 3);
     let conn = raw(&dir);
     let quick: String = conn
         .query_row("PRAGMA quick_check", [], |r| r.get(0))

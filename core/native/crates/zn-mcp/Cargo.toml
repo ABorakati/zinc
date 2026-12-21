@@ -3,7 +3,7 @@ name = "zn-mcp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "MCP server, external integrations, and self-update support for Zinc."
+description = "MCP server and external integrations for Zinc."
 publish = false
 
 [dependencies]

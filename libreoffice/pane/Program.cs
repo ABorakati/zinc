@@ -280,10 +280,20 @@ namespace Zinc.LibreOffice
                 await _web.EnsureCoreWebView2Async(env);
                 var core = _web.CoreWebView2;
                 core.Settings.AreDevToolsEnabled = TestHooksAllowed() && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
+                // F5 and Ctrl+R would reload the page in the middle of an edit
+                core.Settings.AreBrowserAcceleratorKeysEnabled = core.Settings.AreDevToolsEnabled;
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.SetVirtualHostNameToFolderMapping("zn-sidebar.local", Program.Site, CoreWebView2HostResourceAccessKind.Allow);
                 core.WebMessageReceived += OnMessage;
+                core.ProcessFailed += (s, e) =>
+                {
+                    var kind = e.ProcessFailedKind;
+                    Log.Write("libreoffice pane: WebView2 process failed: " + kind);
+                    // the page is gone: the extension ends any edit it left open, so the document does not stay locked
+                    if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited || kind == CoreWebView2ProcessFailedKind.RenderProcessExited)
+                        Program.Write("{\"pane\":\"detached\"}");
+                };
                 core.NavigationStarting += (s, e) =>
                 {
                     if (IsSidebarUri(e.Uri)) return;

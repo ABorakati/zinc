@@ -615,7 +615,7 @@ fn refused_save_keeps_the_edit_until_it_can_be_written(cx: &mut TestAppContext) 
 
 // 16. Quitting inside the save delay writes the pending edit.
 //
-// The pane's quit handler (`on_app_quit` in `ItemPaneView::new`) calls `flush_pending_note_edits`;
+// The pane's quit handler (`on_app_quit` in `ItemPaneView::new`) calls `flush_pending_edits`;
 // this runs that same call. `TestAppContext::quit` is the test harness's own teardown: calling it
 // here shut the app down mid-test (windows cleared) with the rig's window-bound entities still
 // alive, and the harness then tore down again, which crashed the test process on macOS.
@@ -628,7 +628,7 @@ fn quitting_saves_the_pending_edit(cx: &mut TestAppContext) {
     r.settle(100);
     assert!(!r.stored(0).contains("typed"), "still inside the debounce window");
     let v = r.view.clone();
-    r.cx.update(|_, cx| v.update(cx, |v, cx| v.flush_pending_note_edits(cx)));
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.flush_pending_edits(cx)));
     assert!(r.stored(0).contains("before quit typed"), "{}", r.stored(0));
 }
 

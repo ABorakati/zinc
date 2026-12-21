@@ -1,9 +1,8 @@
-//! SSRF / private-network guard, DNS check-and-pin, and public-only HTTP redirect follower.
+//! SSRF / private-network guard and public-only HTTP redirect follower.
 //!
 //! Ported from `core/src/translate/netguard.ts`. Pure Rust and `wasm32-unknown-unknown` clean:
 //! OS DNS and HTTP are abstracted behind [`NetResolver`] and [`crate::traits::HttpBackend`].
 
-use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -53,19 +52,6 @@ impl From<NetBlockedError> for CoreError {
         };
         CoreError::http_code(403, code, err.message)
     }
-}
-
-/// Error returned by [`fetch_pinned`] and [`fetch_public`].
-#[derive(Debug, thiserror::Error)]
-pub enum NetFetchError {
-    #[error(transparent)]
-    Blocked(#[from] NetBlockedError),
-    #[error(transparent)]
-    Core(#[from] CoreError),
-    #[error("{0}")]
-    Redirect(String),
-    #[error("invalid URL: {0}")]
-    InvalidUrl(String),
 }
 
 // ------------------------------------------------------------------------------------------------ names and literals
@@ -428,6 +414,28 @@ pub fn resolve_public(
     Ok(addrs)
 }
 
+/// Resolves a host the person named themselves in settings: local addresses are fine, an
+/// address of this computer is not.
+pub fn resolve_trusted(
+    host: &str,
+    resolver: &dyn NetResolver,
+) -> Result<Vec<String>, NetBlockedError> {
+    let h = normalize_host(host);
+    let addrs = resolve_addresses(&h, resolver)?;
+    let own = resolver.own_addresses();
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || addrs
+            .iter()
+            .any(|a| is_loopback_or_unspecified(a) || is_own_address(a, &own))
+    {
+        return Err(NetBlockedError::blocked(format!(
+            "{h} resolves to an address of this machine"
+        )));
+    }
+    Ok(addrs)
+}
+
 // ------------------------------------------------------------------------------------------------ URL & pinning
 
 /// Minimal WHATWG/RFC-3986 URL representation for HTTP(S) pinning and redirect resolution.
@@ -776,231 +784,93 @@ impl fmt::Display for ParsedUrl {
     }
 }
 
-/// Output of [`pinned`]: the rewritten URL targeting the resolved IP literal, plus the original
-/// `Host` header and TLS `server_name` (SNI / certificate name) when the URL had a domain name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PinnedTarget {
-    pub url: ParsedUrl,
-    pub host: Option<String>,
-    pub server_name: Option<String>,
-}
+/// Request headers that may follow a redirect to another origin.
+const CROSS_ORIGIN_SAFE_HEADERS: &[&str] = &["accept", "accept-language", "user-agent"];
+const MAX_PUBLIC_REDIRECTS: usize = 8;
 
-/// Rewrites `url` to connect directly to `address`, preserving the original `Host` header and
-/// HTTPS `server_name`. Address literals in `url` are left untouched.
-pub fn pinned(url: &ParsedUrl, address: &str) -> PinnedTarget {
-    let h = normalize_host(&url.hostname);
-    if is_ip_literal(&h) {
-        return PinnedTarget {
-            url: url.clone(),
-            host: None,
-            server_name: None,
-        };
-    }
-
-    let mut u = url.clone();
-    u.hostname = if address.contains(':') {
-        let stripped = address.split('%').next().unwrap_or(address);
-        let stripped = stripped.strip_prefix('[').unwrap_or(stripped);
-        let stripped = stripped.strip_suffix(']').unwrap_or(stripped);
-        format!("[{}]", stripped.to_ascii_lowercase())
-    } else {
-        address.to_ascii_lowercase()
-    };
-
-    PinnedTarget {
-        url: u,
-        host: Some(url.host()),
-        server_name: if url.scheme == "https" {
-            Some(h)
-        } else {
-            None
-        },
-    }
-}
-
-/// Headers that must not follow a redirect to another origin (`authorization`, `cookie`, `proxy-authorization`).
-pub fn is_cross_origin_stripped_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("cookie")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-}
-
-const CONNECT_FAILURE_NEEDLES: [&str; 6] = [
-    "econnrefused",
-    "ehostunreach",
-    "enetunreach",
-    "connectionrefused",
-    "unable to connect",
-    "failedtoopensocket",
-];
-
-fn is_connect_failure(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    CONNECT_FAILURE_NEEDLES
-        .iter()
-        .any(|needle| lower.contains(needle))
-}
-
-fn set_header_case_insensitive(
-    headers: &mut BTreeMap<String, String>,
-    name: &str,
-    value: String,
-) {
-    headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
-    headers.insert(name.to_string(), value);
-}
-
-fn get_header_case_insensitive<'a>(
-    headers: &'a BTreeMap<String, String>,
-    name: &str,
-) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.as_str())
-}
-
-/// Validates that `input` is an `http:` or `https:` URL whose host resolves only to public,
-/// non-own IP addresses. Returns the parsed URL and its resolved IP addresses.
-pub fn validate_public_url(
-    input: &str,
+/// Sends `request`, whose address came from a web page or a request, to public hosts only. Every
+/// hop is checked before it is sent: `http`/`https` with no user name, not a local or private
+/// name or address, and no HTTPS to HTTP redirect. Only plain headers follow a redirect to
+/// another origin. The answer carries `x-zinc-final-url`.
+///
+/// `http` must not follow redirects itself, and should refuse to connect to private addresses:
+/// the name checked here is looked up again when the connection is made.
+pub fn send_public(
+    request: HttpRequest,
     resolver: &dyn NetResolver,
-) -> Result<(ParsedUrl, Vec<String>), NetFetchError> {
-    let url = ParsedUrl::parse(input).map_err(NetFetchError::InvalidUrl)?;
-    if url.scheme != "http" && url.scheme != "https" {
-        return Err(NetBlockedError::blocked(format!(
-            "scheme {}: is not allowed",
-            url.scheme
-        ))
-        .into());
-    }
-    if !is_ip_literal(&url.hostname) && is_numeric_like(&url.hostname) {
-        return Err(NetBlockedError::blocked(format!(
-            "{} is a numeric-like host",
-            url.hostname
-        ))
-        .into());
-    }
-    let addrs = resolve_public(&url.hostname, resolver)?;
-    Ok((url, addrs))
-}
-
-/// Sends a request to one of `addresses` in order, moving on only when a connection cannot be made.
-pub fn fetch_pinned(
-    url: &ParsedUrl,
-    addresses: &[String],
-    method: &str,
-    headers: &BTreeMap<String, String>,
-    body: Option<Vec<u8>>,
-    timeout_ms: Option<u64>,
     http: &dyn HttpBackend,
 ) -> Result<HttpResponse, CoreError> {
-    let mut last: Option<CoreError> = None;
-    for address in addresses {
-        let p = pinned(url, address);
-        let mut req_headers = headers.clone();
-        if let Some(host_hdr) = p.host {
-            set_header_case_insensitive(&mut req_headers, "Host", host_hdr);
-        }
-        let req = HttpRequest {
-            method: method.to_string(),
-            url: p.url.href(),
-            headers: req_headers,
-            body: body.clone(),
-            timeout_ms,
-        };
-        match http.send(req) {
-            Ok(res) => return Ok(res),
-            Err(err) => {
-                if !is_connect_failure(&err.to_string()) {
-                    return Err(err);
-                }
-                last = Some(err);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| CoreError::Io("no addresses to connect to".to_string())))
+    send_public_trusting(request, resolver, http, &[])
 }
 
-/// Fetches `input` for public hosts only: every hop is scheme-checked, resolved, verified public,
-/// pinned, and redirects (up to `max_redirects`) are followed manually while stripping credentials
-/// across origins.
-#[allow(clippy::too_many_arguments)]
-pub fn fetch_public(
-    input: &str,
-    method: &str,
-    headers: BTreeMap<String, String>,
-    body: Option<Vec<u8>>,
-    timeout_ms: Option<u64>,
-    manual_redirect: bool,
-    max_redirects: usize,
+/// [`send_public`] which also reaches the hosts in `trusted` when they are on the local
+/// network: names the person typed into settings, as [`normalize_host`] writes them. Only
+/// those exact names, checked at every hop, and never this computer.
+pub fn send_public_trusting(
+    mut request: HttpRequest,
     resolver: &dyn NetResolver,
     http: &dyn HttpBackend,
-) -> Result<HttpResponse, NetFetchError> {
-    let mut url = ParsedUrl::parse(input).map_err(NetFetchError::InvalidUrl)?;
-    let mut method = method.to_string();
-    let mut body = body;
-    let mut headers = headers;
-
-    for hop in 0.. {
-        if url.scheme != "http" && url.scheme != "https" {
-            return Err(NetBlockedError::blocked(format!(
-                "scheme {}: is not allowed",
-                url.scheme
-            ))
-            .into());
+    trusted: &[String],
+) -> Result<HttpResponse, CoreError> {
+    let refused = |why: &str| CoreError::InvalidInput(why.to_owned());
+    let mut url = ParsedUrl::parse(&request.url).map_err(|_| refused("Unsafe web address"))?;
+    for _ in 0..=MAX_PUBLIC_REDIRECTS {
+        if !matches!(url.scheme.as_str(), "https" | "http") || url.userinfo.is_some() {
+            return Err(refused("Unsafe web address"));
         }
-        if !is_ip_literal(&url.hostname) && is_numeric_like(&url.hostname) {
-            return Err(NetBlockedError::blocked(format!(
-                "{} is a numeric-like host",
-                url.hostname
-            ))
-            .into());
+        if trusted.contains(&normalize_host(&url.hostname)) {
+            resolve_trusted(&url.hostname, resolver)?;
+        } else if is_private_host(&url.hostname) {
+            return Err(refused("Unsafe web address"));
+        } else {
+            resolve_public(&url.hostname, resolver)?;
         }
-        let addrs = resolve_public(&url.hostname, resolver)?;
-        let res = fetch_pinned(
-            &url,
-            &addrs,
-            &method,
-            &headers,
-            body.clone(),
-            timeout_ms,
-            http,
-        )?;
-        let loc = get_header_case_insensitive(&res.headers, "location").map(str::to_string);
-        let is_redirect = matches!(res.status, 301 | 302 | 303 | 307 | 308);
-        if loc.is_none() || !is_redirect || manual_redirect {
-            return Ok(res);
-        }
-        if hop >= max_redirects {
-            return Err(NetFetchError::Redirect("too many redirects".to_string()));
-        }
-        let next = url
-            .resolve(loc.as_deref().unwrap())
-            .map_err(NetFetchError::InvalidUrl)?;
-        if next.origin() != url.origin() {
-            headers.retain(|k, _| !is_cross_origin_stripped_header(k));
-        }
-        if res.status == 303
-            || ((res.status == 301 || res.status == 302) && method.eq_ignore_ascii_case("POST"))
+        request.url = url.href();
+        let mut response = http.send(request.clone())?;
+        let location = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+            .map(|(_, value)| value.clone());
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = location
         {
-            method = if method.eq_ignore_ascii_case("HEAD") {
-                "HEAD".to_string()
-            } else {
-                "GET".to_string()
-            };
-            body = None;
+            let next = url
+                .resolve(&location)
+                .map_err(|_| refused("Invalid redirect URL"))?;
+            if url.scheme == "https" && next.scheme != "https" {
+                return Err(refused("Refused HTTPS to HTTP redirect"));
+            }
+            if next.origin() != url.origin() {
+                request.headers.retain(|name, _| {
+                    CROSS_ORIGIN_SAFE_HEADERS
+                        .iter()
+                        .any(|safe| name.eq_ignore_ascii_case(safe))
+                });
+            }
+            let becomes_get = response.status == 303
+                || (matches!(response.status, 301 | 302)
+                    && request.method.eq_ignore_ascii_case("POST"));
+            if becomes_get && !request.method.eq_ignore_ascii_case("HEAD") {
+                request.method = "GET".to_owned();
+                request.body = None;
+            }
+            url = next;
+            continue;
         }
-        url = next;
+        response
+            .headers
+            .insert("x-zinc-final-url".to_owned(), url.href());
+        return Ok(response);
     }
-    unreachable!()
+    Err(CoreError::Io("Too many HTTP redirects".to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     struct MockResolver {
         answers: HashMap<String, Result<Vec<String>, String>>,
@@ -1221,37 +1091,6 @@ mod tests {
     }
 
     #[test]
-    fn pinning_rewrites_names_and_leaves_literals() {
-        let p = pinned(
-            &ParsedUrl::parse("https://Example.org:8443/a?b=1").unwrap(),
-            "93.184.216.34",
-        );
-        assert_eq!(p.url.href(), "https://93.184.216.34:8443/a?b=1");
-        assert_eq!(p.host.as_deref(), Some("example.org:8443"));
-        assert_eq!(p.server_name.as_deref(), Some("example.org"));
-
-        let p6 = pinned(
-            &ParsedUrl::parse("http://example.org/").unwrap(),
-            "2606:4700::1111",
-        );
-        assert_eq!(p6.url.href(), "http://[2606:4700::1111]/");
-
-        let p_http = pinned(
-            &ParsedUrl::parse("http://example.org/").unwrap(),
-            "93.184.216.34",
-        );
-        assert_eq!(p_http.server_name, None);
-
-        let p_lit = pinned(
-            &ParsedUrl::parse("https://8.8.8.8/").unwrap(),
-            "8.8.8.8",
-        );
-        assert_eq!(p_lit.url.href(), "https://8.8.8.8/");
-        assert_eq!(p_lit.host, None);
-        assert_eq!(p_lit.server_name, None);
-    }
-
-    #[test]
     fn paths_keep_empty_segments_and_resolve_dots_like_whatwg() {
         let href = |s: &str| ParsedUrl::parse(s).unwrap().href();
         assert_eq!(
@@ -1267,280 +1106,126 @@ mod tests {
     }
 
     #[test]
-    fn fetch_pinned_retries_on_connect_failure_and_preserves_host() {
-        struct FailThenOkHttp {
-            calls: RefCell<Vec<(String, Option<String>)>>,
-        }
-        impl HttpBackend for FailThenOkHttp {
+    fn send_public_refuses_private_targets_downgrades_and_cross_origin_credentials() {
+        struct Redirects(RefCell<Vec<(String, bool)>>);
+        impl HttpBackend for Redirects {
             fn send(&self, req: HttpRequest) -> Result<HttpResponse, CoreError> {
-                let host = req.headers.get("Host").cloned();
-                self.calls.borrow_mut().push((req.url.clone(), host));
-                if req.url.starts_with("http://[::1]:8080/") {
-                    return Err(CoreError::Io("ECONNREFUSED".to_string()));
-                }
+                self.0
+                    .borrow_mut()
+                    .push((req.url.clone(), req.headers.contains_key("x-api-key")));
+                let location = match req.url.as_str() {
+                    "https://api.example/article" => Some("https://files.example/article"),
+                    "https://files.example/article" => Some("http://127.0.0.1/secret"),
+                    "https://example.org/downgrade" => Some("http://example.org/plain"),
+                    _ => None,
+                };
                 Ok(HttpResponse {
-                    status: 200,
-                    headers: BTreeMap::new(),
-                    body: b"ok".to_vec(),
-                })
-            }
-        }
-
-        let http = FailThenOkHttp {
-            calls: RefCell::new(Vec::new()),
-        };
-        let url = ParsedUrl::parse("http://files.example.test:8080/y").unwrap();
-        let res = fetch_pinned(
-            &url,
-            &["::1".to_string(), "127.0.0.1".to_string()],
-            "GET",
-            &BTreeMap::new(),
-            None,
-            None,
-            &http,
-        )
-        .unwrap();
-        assert_eq!(res.status, 200);
-        assert_eq!(res.body, b"ok");
-        assert_eq!(
-            *http.calls.borrow(),
-            vec![
-                (
-                    "http://[::1]:8080/y".to_string(),
-                    Some("files.example.test:8080".to_string())
-                ),
-                (
-                    "http://127.0.0.1:8080/y".to_string(),
-                    Some("files.example.test:8080".to_string())
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn fetch_public_blocks_private_numeric_and_bad_schemes() {
-        struct NeverHttp {
-            hits: RefCell<usize>,
-        }
-        impl HttpBackend for NeverHttp {
-            fn send(&self, _req: HttpRequest) -> Result<HttpResponse, CoreError> {
-                *self.hits.borrow_mut() += 1;
-                Ok(HttpResponse {
-                    status: 200,
-                    headers: BTreeMap::new(),
+                    status: if location.is_some() { 302 } else { 200 },
+                    headers: location
+                        .map(|to| BTreeMap::from([("Location".to_owned(), to.to_owned())]))
+                        .unwrap_or_default(),
                     body: Vec::new(),
                 })
             }
         }
-
-        let resolver = FnResolver(|_| Ok(vec!["127.0.0.1".to_string()]));
-        let http = NeverHttp {
-            hits: RefCell::new(0),
+        let resolver = FnResolver(|_: &str| Ok(vec!["93.184.216.34".to_owned()]));
+        let send = |url: &str, http: &Redirects| {
+            let request = HttpRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: BTreeMap::from([("x-api-key".to_owned(), "secret".to_owned())]),
+                body: None,
+                timeout_ms: None,
+            };
+            send_public(request, &resolver, http)
         };
 
-        for u in [
-            "http://127.0.0.1:8080/",
-            "http://localhost:8080/",
-            "http://rebinding.test:8080/",
-            "http://[::ffff:127.0.0.1]:8080/",
-            "http://0x7f.1:8080/",
-            "http://2130706433:8080/",
-            "http://0177.0.0.1:8080/",
-            "file:///etc/passwd",
-            "data:text/html,hi",
-            "ftp://example.com/",
-        ] {
-            let err = fetch_public(
-                u,
-                "GET",
-                BTreeMap::new(),
-                None,
-                None,
-                false,
-                10,
-                &resolver,
-                &http,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    NetFetchError::Blocked(NetBlockedError {
-                        code: NetErrorCode::Blocked,
-                        ..
-                    })
-                ),
-                "unexpected error for {u}: {err:?}"
-            );
-        }
-        assert_eq!(*http.hits.borrow(), 0);
-    }
-
-    #[test]
-    fn fetch_public_checks_every_redirect_hop_and_strips_cross_origin_credentials() {
-        #[derive(Debug, PartialEq)]
-        struct Call {
-            url: String,
-            host: Option<String>,
-            auth: Option<String>,
-            cookie: Option<String>,
-        }
-
-        struct RedirectHttp {
-            calls: RefCell<Vec<Call>>,
-        }
-        impl HttpBackend for RedirectHttp {
-            fn send(&self, req: HttpRequest) -> Result<HttpResponse, CoreError> {
-                self.calls.borrow_mut().push(Call {
-                    url: req.url.clone(),
-                    host: req.headers.get("Host").cloned(),
-                    auth: get_header_case_insensitive(&req.headers, "authorization")
-                        .map(str::to_string),
-                    cookie: get_header_case_insensitive(&req.headers, "cookie").map(str::to_string),
-                });
-                let mut headers = BTreeMap::new();
-                if req.url == "http://93.184.216.34/first" {
-                    headers.insert("Location".to_string(), "/second".to_string());
-                    return Ok(HttpResponse {
-                        status: 302,
-                        headers,
-                        body: Vec::new(),
-                    });
-                }
-                if req.url == "http://93.184.216.34/second" {
-                    headers.insert(
-                        "Location".to_string(),
-                        "http://other.test/third".to_string(),
-                    );
-                    return Ok(HttpResponse {
-                        status: 302,
-                        headers,
-                        body: Vec::new(),
-                    });
-                }
-                if req.url == "http://198.51.100.7/third" {
-                    headers.insert(
-                        "Location".to_string(),
-                        "http://turns-private.test/fourth".to_string(),
-                    );
-                    return Ok(HttpResponse {
-                        status: 302,
-                        headers,
-                        body: Vec::new(),
-                    });
-                }
-                Ok(HttpResponse {
-                    status: 200,
-                    headers,
-                    body: b"never reached".to_vec(),
-                })
-            }
-        }
-
-        let mut answers = HashMap::new();
-        answers.insert("start.test".to_string(), Ok(vec!["93.184.216.34".to_string()]));
-        answers.insert("other.test".to_string(), Ok(vec!["198.51.100.7".to_string()]));
-        answers.insert(
-            "turns-private.test".to_string(),
-            Ok(vec!["10.0.0.5".to_string()]),
-        );
-        let resolver = MockResolver::new(answers);
-        let http = RedirectHttp {
-            calls: RefCell::new(Vec::new()),
-        };
-
-        let mut headers = BTreeMap::new();
-        headers.insert("Authorization".to_string(), "Bearer secret".to_string());
-        headers.insert("Cookie".to_string(), "a=b".to_string());
-        headers.insert("X-Keep".to_string(), "1".to_string());
-
-        let err = fetch_public(
-            "http://start.test/first",
-            "GET",
-            headers,
-            None,
-            None,
-            false,
-            10,
-            &resolver,
-            &http,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            err,
-            NetFetchError::Blocked(NetBlockedError {
-                code: NetErrorCode::Blocked,
-                ..
-            })
-        ));
-
+        let http = Redirects(RefCell::new(Vec::new()));
+        assert!(send("http://127.0.0.1/", &http).is_err());
+        assert!(send("http://192.168.0.1/admin", &http).is_err());
+        assert!(send("file:///etc/passwd", &http).is_err());
+        assert!(http.0.borrow().is_empty(), "nothing private was sent");
+        assert!(send("https://example.org/downgrade", &http).is_err());
+        assert!(send("https://api.example/article", &http).is_err());
         assert_eq!(
-            *resolver.lookups.borrow(),
-            vec!["start.test", "start.test", "other.test", "turns-private.test"]
-        );
-        let calls = http.calls.borrow();
-        let urls: Vec<&str> = calls.iter().map(|c| c.url.as_str()).collect();
-        let hosts: Vec<Option<&str>> = calls.iter().map(|c| c.host.as_deref()).collect();
-        assert_eq!(
-            urls,
+            http.0.borrow()[1..],
             [
-                "http://93.184.216.34/first",
-                "http://93.184.216.34/second",
-                "http://198.51.100.7/third",
+                ("https://api.example/article".to_owned(), true),
+                ("https://files.example/article".to_owned(), false),
             ]
         );
-        assert_eq!(
-            hosts,
-            [Some("start.test"), Some("start.test"), Some("other.test")]
-        );
-        assert_eq!(calls[1].auth.as_deref(), Some("Bearer secret"));
-        assert_eq!(calls[2].auth, None);
-        assert_eq!(calls[2].cookie, None);
+
+        let ok = send("https://public.example/page", &http).expect("public page");
+        assert_eq!(ok.headers["x-zinc-final-url"], "https://public.example/page");
     }
 
     #[test]
-    fn fetch_public_pins_against_dns_rebinding() {
-        struct RebindResolver(RefCell<usize>);
-        impl NetResolver for RebindResolver {
-            fn resolve(&self, _host: &str) -> Result<Vec<String>, String> {
-                let mut n = self.0.borrow_mut();
-                *n += 1;
-                if *n == 1 {
-                    Ok(vec!["93.184.216.34".to_string()])
-                } else {
-                    Ok(vec!["127.0.0.1".to_string()])
-                }
-            }
-        }
-        struct RecordHttp(RefCell<Vec<String>>);
-        impl HttpBackend for RecordHttp {
+    fn trusted_hosts_reach_the_local_network_at_every_hop_but_never_this_computer() {
+        struct Redirects(RefCell<Vec<String>>);
+        impl HttpBackend for Redirects {
             fn send(&self, req: HttpRequest) -> Result<HttpResponse, CoreError> {
-                self.0.borrow_mut().push(req.url);
+                self.0.borrow_mut().push(req.url.clone());
+                let location = match req.url.as_str() {
+                    "http://proxy.lan/a" => Some("http://resolver.lan/b"),
+                    "http://proxy.lan/out" => Some("http://other.lan/b"),
+                    "http://proxy.lan/self" => Some("http://127.0.0.1/secret"),
+                    _ => None,
+                };
                 Ok(HttpResponse {
-                    status: 200,
-                    headers: BTreeMap::new(),
-                    body: b"ok".to_vec(),
+                    status: if location.is_some() { 302 } else { 200 },
+                    headers: location
+                        .map(|to| BTreeMap::from([("Location".to_owned(), to.to_owned())]))
+                        .unwrap_or_default(),
+                    body: Vec::new(),
                 })
             }
         }
-
-        let resolver = RebindResolver(RefCell::new(0));
-        let http = RecordHttp(RefCell::new(Vec::new()));
-        let res = fetch_public(
-            "http://rebind.test/",
-            "GET",
-            BTreeMap::new(),
-            None,
-            None,
-            false,
-            10,
+        let resolver = FnResolver(|host: &str| {
+            Ok(vec![if host == "loop.lan" { "127.0.0.1" } else { "192.168.1.20" }.to_owned()])
+        });
+        let trusted: Vec<String> = ["proxy.lan", "resolver.lan", "loop.lan", "127.0.0.1", "localhost"]
+            .map(str::to_owned)
+            .to_vec();
+        let send = |url: &str, http: &Redirects| {
+            let request = HttpRequest {
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            };
+            send_public_trusting(request, &resolver, http, &trusted)
+        };
+        let http = Redirects(RefCell::new(Vec::new()));
+        assert!(send("http://proxy.lan/a", &http).is_ok());
+        assert_eq!(*http.0.borrow(), ["http://proxy.lan/a", "http://resolver.lan/b"]);
+        http.0.borrow_mut().clear();
+        for url in [
+            "http://other.lan/",
+            "http://sub.proxy.lan/",
+            "http://loop.lan/",
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "http://[::1]/",
+        ] {
+            assert!(send(url, &http).is_err(), "{url}");
+        }
+        assert!(http.0.borrow().is_empty(), "nothing refused was sent");
+        assert!(send("http://proxy.lan/out", &http).is_err());
+        assert!(send("http://proxy.lan/self", &http).is_err());
+        assert_eq!(*http.0.borrow(), ["http://proxy.lan/out", "http://proxy.lan/self"]);
+        assert!(send_public(
+            HttpRequest {
+                method: "GET".to_owned(),
+                url: "http://proxy.lan/a".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            },
             &resolver,
             &http,
         )
-        .unwrap();
-        assert_eq!(res.body, b"ok");
-        assert_eq!(*http.0.borrow(), vec!["http://93.184.216.34/"]);
-        assert_eq!(*resolver.0.borrow(), 1);
+        .is_err());
     }
 
     #[test]

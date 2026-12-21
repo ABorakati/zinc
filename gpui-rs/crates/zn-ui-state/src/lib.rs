@@ -75,17 +75,17 @@ pub use zn_cite_runtime::{
     CiteprocJsSource, CiteprocJsStatus, ClipboardRefreshResult, LATEX_CITE_COMMANDS,
     RepoStyleEntry, ScanDocumentKind, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
     StyleCatalogEntry, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
-    UnmatchedMarker, default_scanned_output_path, download_and_install_repo_style,
-    fetch_or_load_repo_index, format_latex_cluster, format_pandoc_cluster,
-    format_scannable_cluster, normalize_latex_command, search_repo_styles, search_styles,
-    styles_index_cache_path,
+    UnmatchedMarker, citeproc_js_download_available, default_scanned_output_path,
+    download_and_install_repo_style, fetch_or_load_repo_index, format_latex_cluster,
+    format_pandoc_cluster, format_scannable_cluster, normalize_latex_command, search_repo_styles,
+    search_styles, styles_index_cache_path,
 };
 pub use backend::{
     AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample,
     ExternalOpenHook, FILTER_QUERY_DEBOUNCE, MetadataHttpHook, WebSyncError, WebSyncErrorKind,
     WebSyncHttpHook, WebSyncPhase, WebSyncProgress, WebSyncTracker, compute_cite_preview,
     compute_cite_preview_items, evaluate_saved_search, item_matches_condition,
-    item_matches_saved_search, sample_preview_item, sample_preview_items,
+    item_matches_saved_search, parse_date_ms, sample_preview_item, sample_preview_items,
 };
 pub use backend::{
     DuplicateMergeField, DuplicateMergeItem, DuplicateMergeSession, DuplicateMergeUnion,

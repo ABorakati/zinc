@@ -77,7 +77,7 @@ pub(crate) fn note_more_button(
         .id("ip-action-more")
         .flex()
         .flex_none()
-        .size(px(30.))
+        .size(px(theme.fixed_height(30.)))
         .items_center()
         .justify_center()
         .rounded(px(7.))
@@ -166,7 +166,8 @@ pub fn render_header(
     let mut venue_rest = venue_rest_parts(detail);
     let raw_date = data_str(detail, "date").trim();
     if !raw_date.is_empty() && crate::util::parse_date(raw_date).is_none() {
-        venue_rest.push(raw_date.to_owned());
+        // Non-breaking, so the date stays on one line.
+        venue_rest.push(raw_date.replace(' ', "\u{00A0}"));
     }
 
     let reader_att = primary_attachment(&detail.children).cloned();
@@ -280,7 +281,7 @@ pub fn render_header(
                         div()
                             .id("ip-title-save")
                             .flex()
-                            .h(px(24.))
+                            .h(px(theme.fixed_height(24.)))
                             .items_center()
                             .gap(px(4.))
                             .rounded(px(5.))
@@ -308,7 +309,7 @@ pub fn render_header(
                         div()
                             .id("ip-title-cancel")
                             .flex()
-                            .h(px(24.))
+                            .h(px(theme.fixed_height(24.)))
                             .items_center()
                             .rounded(px(5.))
                             .border_1()
@@ -515,7 +516,8 @@ pub fn render_header(
             ));
         }
         for (i, part) in venue_rest.iter().enumerate() {
-            let prefix = if i > 0 || has_venue { " ·\u{00A0}" } else { "" };
+            // The line may break after the dot, never before it.
+            let prefix = if i > 0 || has_venue { "\u{00A0}· " } else { "" };
             text.push_str(prefix);
             if venue_rtl {
                 text.push_str(&bidi_isolate(part, Dir::Ltr));
@@ -577,7 +579,7 @@ pub fn render_header(
             .id("ip-action-open-reader")
             .flex()
             .flex_none()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
             .gap(px(5.))
@@ -611,7 +613,7 @@ pub fn render_header(
             .id("ip-action-cite")
             .flex()
             .flex_none()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
             .gap(px(4.))
@@ -646,7 +648,7 @@ pub fn render_header(
             .id("ip-action-locate")
             .flex()
             .flex_none()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
             .gap(px(4.))
@@ -691,7 +693,7 @@ pub fn render_header(
             .id("ip-action-find-fulltext")
             .flex()
             .flex_none()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
             .gap(px(4.))
@@ -728,7 +730,7 @@ pub fn render_header(
             .id("ip-action-more")
             .flex()
             .flex_none()
-            .size(px(30.))
+            .size(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
             .rounded(px(7.))

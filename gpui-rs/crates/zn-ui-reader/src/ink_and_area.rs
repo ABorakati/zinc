@@ -2,6 +2,7 @@
 //! and incremental PDF annotation write-back via `zn-pdf-annot`.
 
 use std::path::Path;
+use std::sync::Arc;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,7 @@ use gpui::{Hsla, IntoElement, PathBuilder, Styled, canvas, point, px};
 use image::{ImageFormat, RgbaImage};
 use zn_pdf_annot::{AnnotationPosition, PdfAnnotation};
 
+use crate::annotation_model::PageSpace;
 use crate::pdf_engine::{NormalizedRect, ReaderAnnotation};
 
 /// Minimum normalized Euclidean distance between consecutive ink sample points.
@@ -427,36 +429,29 @@ pub fn export_area_crop_png(
 // 3. Incremental PDF Annotation Write-Back via `zn-pdf-annot`
 // ------------------------------------------------------------------------------------------------
 
-/// Convert a reader annotation (top-left normalized `[0.0, 1.0]` coordinates) into a
-/// `zn_pdf_annot::PdfAnnotation` (bottom-left PDF point coordinates).
-pub fn reader_annotation_to_pdf_annot(
-    ann: &ReaderAnnotation,
-    page_w_pt: f32,
-    page_h_pt: f32,
-) -> PdfAnnotation {
-    let pw = if page_w_pt.is_finite() && page_w_pt > 1.0 {
-        page_w_pt as f64
-    } else {
-        612.0
-    };
-    let ph = if page_h_pt.is_finite() && page_h_pt > 1.0 {
-        page_h_pt as f64
-    } else {
-        792.0
-    };
-
-    let raw_kind = ann.annotation_type.trim().to_ascii_lowercase();
-    let annotation_type = match raw_kind.as_str() {
+/// The type an annotation of `kind` is written into a PDF as, or `None` for one the reader
+/// cannot write back without turning it into something else.
+pub(crate) fn writable_annotation_type(kind: &str) -> Option<&'static str> {
+    Some(match kind.trim().to_ascii_lowercase().as_str() {
         "highlight" => "highlight",
         "underline" => "underline",
+        "squiggly" => "squiggly",
         "strikeout" => "strikeout",
         "note" => "note",
         "image" | "area" => "image",
         "ink" => "ink",
         "text" | "freetext" => "text",
-        _ => "highlight",
-    }
-    .to_owned();
+        _ => return None,
+    })
+}
+
+/// Convert a reader annotation (fractions of the shown page) into a
+/// `zn_pdf_annot::PdfAnnotation` (PDF coordinates); `None` for a type that cannot be written.
+fn reader_annotation_to_pdf_annot(
+    ann: &ReaderAnnotation,
+    space: &PageSpace,
+) -> Option<PdfAnnotation> {
+    let annotation_type = writable_annotation_type(&ann.annotation_type)?.to_owned();
 
     let (rects, paths, width) = if annotation_type == "ink" {
         let converted_paths: Vec<Vec<f64>> = ann
@@ -464,14 +459,12 @@ pub fn reader_annotation_to_pdf_annot(
             .iter()
             .filter(|stroke| !stroke.is_empty())
             .map(|stroke| {
-                let mut flat = Vec::with_capacity(stroke.len() * 2);
-                for &(nx, ny) in stroke {
-                    let px_pt = (nx.clamp(0.0, 1.0) as f64) * pw;
-                    let py_pt = (1.0 - ny.clamp(0.0, 1.0) as f64) * ph;
-                    flat.push(px_pt);
-                    flat.push(py_pt);
-                }
-                flat
+                stroke
+                    .iter()
+                    .flat_map(|&(nx, ny)| {
+                        <[f64; 2]>::from(space.user_point(nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)))
+                    })
+                    .collect()
             })
             .collect();
         let paths_opt = if converted_paths.is_empty() {
@@ -485,12 +478,14 @@ pub fn reader_annotation_to_pdf_annot(
             .rects
             .iter()
             .map(|r| {
-                let x0 = (r.x.clamp(0.0, 1.0) as f64) * pw;
-                let x1 = ((r.x + r.w.max(0.0)).clamp(0.0, 1.0) as f64) * pw;
-                // Top-left Y -> PDF bottom-left Y (`y0` is bottom, `y1` is top).
-                let y_top = (1.0 - r.y.clamp(0.0, 1.0) as f64) * ph;
-                let y_bot = (1.0 - (r.y + r.h.max(0.0)).clamp(0.0, 1.0) as f64) * ph;
-                [x0.min(x1), y_bot.min(y_top), x0.max(x1), y_bot.max(y_top)]
+                let x = r.x.clamp(0.0, 1.0);
+                let y = r.y.clamp(0.0, 1.0);
+                space.user_rect(NormalizedRect {
+                    x,
+                    y,
+                    w: (r.x + r.w.max(0.0)).clamp(0.0, 1.0) - x,
+                    h: (r.y + r.h.max(0.0)).clamp(0.0, 1.0) - y,
+                })
             })
             .collect();
         let rects_opt = if converted_rects.is_empty() {
@@ -507,7 +502,7 @@ pub fn reader_annotation_to_pdf_annot(
         ann.color.trim().to_owned()
     };
 
-    PdfAnnotation {
+    Some(PdfAnnotation {
         id: ann.id.clone(),
         annotation_type,
         text: ann.text.clone(),
@@ -527,31 +522,21 @@ pub fn reader_annotation_to_pdf_annot(
         date_modified: String::new(),
         tags: ann.tags.clone(),
         transferable: None,
-    }
+    })
 }
 
-/// Convert `annotations` and write them to `pdf_path` via [`zn_pdf_annot::sync_pdf_annotations`]
-/// (with `/AP` Form XObject appearance streams, Catmull-Rom cubic Bézier ink, signature-safe
-/// incremental updates, and crash-safe verified atomic replacement).
+/// Write `annotations` into `pdf_path` and remove `deleted_ids` from it, via
+/// [`zn_pdf_annot::sync_pdf_annotations`] (with `/AP` appearance streams, signature-safe
+/// incremental updates, and crash-safe verified atomic replacement). Annotations of a type the
+/// reader cannot write stay as the file has them.
 ///
 /// On `wasm32`, updates an in-memory PDF registered via `register_memory_pdf`.
 /// Returns the number of annotations written.
 pub fn save_annotations_to_pdf(
     pdf_path: &Path,
     annotations: &[ReaderAnnotation],
-    page_sizes_pt: &[(f32, f32)],
-) -> Result<usize> {
-    save_annotations_to_pdf_with_options(pdf_path, annotations, &[], None, page_sizes_pt)
-}
-
-/// Sync `annotations` and explicit `deleted_ids` into `pdf_path` (supporting optional R2–R6
-/// `password`, `/AP /N` appearance stream generation, and atomic verified replacement).
-pub fn save_annotations_to_pdf_with_options(
-    pdf_path: &Path,
-    annotations: &[ReaderAnnotation],
     deleted_ids: &[String],
     password: Option<&str>,
-    page_sizes_pt: &[(f32, f32)],
 ) -> Result<usize> {
     let key_str = pdf_path.to_str();
     let in_memory = key_str.and_then(crate::pdf_engine::lookup_memory_pdf);
@@ -571,14 +556,13 @@ pub fn save_annotations_to_pdf_with_options(
         None => bail!("Saving PDF annotations to local disk is not supported in the browser"),
     };
 
+    let orig_bytes = Arc::new(orig_bytes);
+    let spaces = crate::pdf_engine::page_spaces_from_bytes(&orig_bytes, password)
+        .ok_or_else(|| anyhow::anyhow!("the PDF's pages could not be read"))?;
     let pdf_annots: Vec<PdfAnnotation> = annotations
         .iter()
         .filter_map(|ann| {
-            let (pw, ph) = page_sizes_pt
-                .get(ann.page_index)
-                .copied()
-                .unwrap_or((612.0, 792.0));
-            let converted = reader_annotation_to_pdf_annot(ann, pw, ph);
+            let converted = reader_annotation_to_pdf_annot(ann, spaces.get(ann.page_index)?)?;
             let has_geometry = if converted.annotation_type == "ink" {
                 converted
                     .position
@@ -597,6 +581,9 @@ pub fn save_annotations_to_pdf_with_options(
         .collect();
 
     let count = pdf_annots.len();
+    if count == 0 && deleted_ids.is_empty() {
+        return Ok(0);
+    }
     let opts = zn_pdf_annot::WriteAnnotationsOptions {
         password: password.map(str::to_owned),
         deleted_ids: deleted_ids.to_vec(),
@@ -829,7 +816,7 @@ mod tests {
             },
         ];
 
-        let written = save_annotations_to_pdf(&pdf_path, &annotations, &doc.page_dims)
+        let written = save_annotations_to_pdf(&pdf_path, &annotations, &[], None)
             .expect("save_annotations_to_pdf should succeed");
         assert_eq!(written, 2);
 
@@ -870,6 +857,63 @@ mod tests {
         assert_eq!(ink_paths[0].len(), 6);
         assert!((ink_paths[0][0] - 0.15 * pw as f64).abs() < 0.05);
         assert!((ink_paths[0][1] - (1.0 - 0.40) * ph as f64).abs() < 0.05);
+
+        let _ = std::fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn saving_keeps_types_it_cannot_write_and_removes_deleted_annotations() {
+        let annotation = |id: &str, kind: &str, y: f32| ReaderAnnotation {
+            id: id.to_owned(),
+            annotation_type: kind.to_owned(),
+            text: None,
+            comment: String::new(),
+            color: "#ffd400".to_owned(),
+            page_index: 0,
+            rects: vec![NormalizedRect {
+                x: 0.1,
+                y,
+                w: 0.3,
+                h: 0.05,
+            }],
+            author_name: String::new(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        let doc = PdfDocumentData::load(None, "Writeback Types");
+        let space = PageSpace::upright(doc.page_dims[0].0, doc.page_dims[0].1);
+        let mut stamp = reader_annotation_to_pdf_annot(
+            &annotation("STAMP001", "highlight", 0.2),
+            &space,
+        )
+        .expect("writable");
+        stamp.annotation_type = "stamp".to_owned();
+        let doomed =
+            reader_annotation_to_pdf_annot(&annotation("GONE0001", "highlight", 0.4), &space)
+                .expect("writable");
+        let base = zn_pdf_annot::write_pdf_annotations(&doc.bytes, &[stamp, doomed])
+            .expect("seed the file");
+        let pdf_path = unique_temp_path("types.pdf");
+        std::fs::write(&pdf_path, base).expect("write seeded PDF");
+
+        let written = save_annotations_to_pdf(
+            &pdf_path,
+            &[annotation("STAMP001", "stamp", 0.2)],
+            &["GONE0001".to_owned()],
+            None,
+        )
+        .expect("save");
+        assert_eq!(written, 0);
+
+        let read_back = zn_pdf_annot::read_pdf_annotations(
+            &std::fs::read(&pdf_path).expect("read updated PDF"),
+        )
+        .expect("parse updated PDF");
+        let kinds: Vec<(&str, &str)> = read_back
+            .iter()
+            .map(|a| (a.id.as_str(), a.annotation_type.as_str()))
+            .collect();
+        assert_eq!(kinds, [("STAMP001", "stamp")]);
 
         let _ = std::fs::remove_file(&pdf_path);
     }

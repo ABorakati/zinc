@@ -139,13 +139,12 @@ The defaults are Zotero's. Press `Ctrl+/` (or choose **Tools > Keyboard Shortcut
 | `Ctrl+Shift+N` | Add an item by identifier (DOI, ISBN…) |
 | `Ctrl+Shift+O` | New standalone note |
 | `Ctrl+Shift+I` | Import |
-| `Ctrl+Shift+Alt+I` | Import from Clipboard |
+| `Cmd+Option+Shift+I` (Mac only) | Import from Clipboard. On Windows and Linux it has no key by default; you can set one in Settings |
 | `Ctrl+Shift+C` | Copy bibliography of the selected items |
 | `Ctrl+Shift+A` | Copy citation of the selected items |
 | `Ctrl+Shift+K` or `Ctrl+F` | Quick search (the search box above the list) |
 | `Ctrl+Shift+F` | Advanced Search |
 | `Ctrl+Shift+L` | Focus the sidebar (then use the arrow keys) |
-| `Ctrl+Shift+T` | Show or hide the tag selector |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+PageDown` / `Ctrl+PageUp` | Next / previous tab |
 | `Ctrl+1` to `Ctrl+8`, `Ctrl+9` | That tab; the last tab |
 | `Ctrl+T` | Open a New Tab launcher |

@@ -22,7 +22,9 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::{FilesConfig, NativeFs, own_storage_dir};
 use zn_db::files::storage::now_iso_utc;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_sync::import::zotero::{import_zotero_with_fs, rebuild_search_index};
+use zn_search::search::fts::rebuild_search_index;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_sync::import::zotero::import_zotero_with_fs;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::client::is_precondition_failed;
 #[cfg(not(target_arch = "wasm32"))]

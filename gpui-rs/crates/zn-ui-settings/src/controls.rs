@@ -142,7 +142,7 @@ pub fn kbd_cap(keys: &str, theme: &ThemeTokens) -> Div {
     div()
         .flex()
         .flex_none()
-        .h(px(22.))
+        .h(px(theme.fixed_height(22.)))
         .min_w(px(22.))
         .items_center()
         .justify_center()
@@ -246,7 +246,7 @@ pub fn filter_chip(
         .flex()
         .flex_row()
         .flex_none()
-        .h(px(24.))
+        .h(px(theme.fixed_height(24.)))
         .items_center()
         .gap(px(5.))
         .rounded_full()
@@ -287,7 +287,7 @@ pub fn filter_chip(
                 .text_color(if active {
                     theme.primary
                 } else {
-                    with_alpha(theme.muted_foreground, 0.8)
+                    theme.muted_foreground
                 })
                 .whitespace_nowrap()
                 .child(n.to_string()),
@@ -301,7 +301,7 @@ pub fn filter_chip(
 pub fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, theme: &ThemeTokens) -> Div {
     let (bg, fg, border): (Hsla, Hsla, Option<Hsla>) = match tone {
         BadgeTone::Success => (theme.success, theme.success_foreground, None),
-        BadgeTone::Primary => (with_alpha(theme.primary, 0.14), theme.primary, None),
+        BadgeTone::Primary => (with_alpha(theme.primary, 0.14), theme.primary_deep, None),
         BadgeTone::Muted => (theme.muted, theme.muted_foreground, Some(theme.border)),
         BadgeTone::Warning => (theme.warning, theme.warning_foreground, None),
         BadgeTone::Error => (theme.error, theme.error_foreground, None),
@@ -310,7 +310,7 @@ pub fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, theme: &The
     let mut el = div()
         .flex()
         .flex_none()
-        .h(px(22.))
+        .h(px(theme.fixed_height(22.)))
         .items_center()
         .rounded_full()
         .bg(bg)
@@ -353,7 +353,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         let tab = div()
             .id(SharedString::from(format!("{id_prefix}-{idx}")))
             .flex()
-            .h(px(30.))
+            .h(px(theme.fixed_height(30.)))
             .items_center()
             .justify_center()
             .rounded(px(6.))
@@ -502,7 +502,7 @@ fn dropdown<T: Copy + 'static>(
         .debug_selector(move || dropdown_id.into())
         .flex()
         .flex_row()
-        .h(px(28.))
+        .h(px(theme.fixed_height(28.)))
         .w(px(width_px))
         .items_center()
         .justify_between()

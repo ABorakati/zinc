@@ -1,6 +1,7 @@
 //! Attachment storage, paths, per-library config, orphan cleanup, Zotero locate,
 //! and safe relocation (`core/src/files/{paths,config,cleanup,zotero-locate,storage}.ts`).
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -2375,6 +2376,126 @@ pub fn copy_verified_sync(from: &str, to: &str) -> CoreResult<()> {
     res
 }
 
+/// What tells one file or folder on disk from another: device and inode on Unix, the
+/// resolved path (which has the capitalization on disk) elsewhere.
+#[cfg(unix)]
+type FileId = (u64, u64);
+#[cfg(not(unix))]
+type FileId = PathBuf;
+
+#[cfg(unix)]
+fn file_id(path: &str) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(any(unix, target_arch = "wasm32")))]
+fn file_id(path: &str) -> Option<FileId> {
+    std::fs::canonicalize(path).ok()
+}
+
+/// The browser has no linked folders: comparing the paths is all there is to do.
+#[cfg(target_arch = "wasm32")]
+fn file_id(_path: &str) -> Option<FileId> {
+    None
+}
+
+/// Whether two paths lead to the same file or folder on disk, for example through a
+/// linked folder or another capitalization. False when either one cannot be read.
+pub fn same_on_disk(a: &str, b: &str) -> bool {
+    file_id(a).is_some_and(|a| file_id(b) == Some(a))
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum FileRef {
+    OnDisk(FileId),
+    /// A file that cannot be read is told apart by its path.
+    ByPath(String),
+}
+
+fn file_ref(path: &str) -> FileRef {
+    file_id(path).map_or_else(|| FileRef::ByPath(path_cmp_key(path)), FileRef::OnDisk)
+}
+
+/// Which attachments reach the same file. The disk is asked only about attachments whose
+/// file has the same name (ignoring capitalization) as one being moved, each name once.
+/// A link to a file under a different name is therefore not seen.
+#[derive(Default)]
+pub(crate) struct FileUses(HashMap<String, SameName>);
+
+#[derive(Default)]
+struct SameName {
+    paths: Vec<String>,
+    counts: OnceCell<HashMap<FileRef, usize>>,
+}
+
+impl FileUses {
+    /// Records one attachment's file. Add them all before asking.
+    pub(crate) fn add(&mut self, path: &str) {
+        let name = path_basename(path).to_lowercase();
+        self.0.entry(name).or_default().paths.push(path.to_owned());
+    }
+
+    /// True when more than one attachment reaches the file at `path`.
+    pub(crate) fn is_shared(&self, path: &str) -> bool {
+        let Some(same_name) = self.0.get(&path_basename(path).to_lowercase()) else {
+            return false;
+        };
+        if same_name.paths.len() < 2 {
+            return false;
+        }
+        let counts = same_name.counts.get_or_init(|| {
+            let mut counts = HashMap::new();
+            for p in &same_name.paths {
+                *counts.entry(file_ref(p)).or_insert(0) += 1;
+            }
+            counts
+        });
+        counts.get(&file_ref(path)).is_some_and(|n| *n > 1)
+    }
+}
+
+/// For a `to` that already holds the same bytes as `from`. `None`, with nothing changed,
+/// when `to` is a file of its own. Otherwise removing `from` would remove what `to` names
+/// (another capitalization, a linked folder, a link), so the file takes the name `to` in
+/// one step, and the value says whether there was anything to rename.
+#[cfg(not(target_arch = "wasm32"))]
+fn rename_if_same_file(from: &str, to: &str) -> CoreResult<Option<bool>> {
+    let is_link = |p: &str| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+    let (from_link, to_link) = (is_link(from), is_link(to));
+    let (from_name, to_name) = (path_basename(from), path_basename(to));
+    let same = if from_link {
+        // Removing a link leaves its target: only `to` naming the link itself counts.
+        to_link
+            && from_name.to_lowercase() == to_name.to_lowercase()
+            && same_on_disk(&path_dirname(from), &path_dirname(to))
+    } else {
+        same_on_disk(from, to)
+    };
+    if !same {
+        return Ok(None);
+    }
+    // The same name through another folder is already the entry that is wanted.
+    let rename = from_name != to_name || (to_link && !from_link);
+    if rename {
+        std::fs::rename(from, to).map_err(|e| CoreError::Io(e.to_string()))?;
+    }
+    Ok(Some(rename))
+}
+
+/// Renames `from` to `to`, also when both name one file in another capitalization.
+/// Fails rather than replace a different file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn rename_file(from: &str, to: &str) -> CoreResult<()> {
+    if std::fs::symlink_metadata(to).is_err() {
+        return std::fs::rename(from, to).map_err(|e| CoreError::Io(e.to_string()));
+    }
+    match rename_if_same_file(from, to)? {
+        Some(_) => Ok(()),
+        None => Err(CoreError::Io("target name already exists".to_owned())),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn place_copy(from: &str, to_in: &str) -> CoreResult<(String, bool)> {
     let dir = path_dirname(to_in);
@@ -2751,14 +2872,13 @@ pub fn plan_relocate(
         sample: Vec::new(),
     };
 
-    let mut uses: HashMap<String, usize> = HashMap::new();
+    let mut uses = FileUses::default();
     let mut resolved: HashMap<String, Option<String>> = HashMap::new();
     for r in &rows {
         let key = r.get_str("key").unwrap_or("").to_owned();
         let p = resolve_stored_path(cfg, zotero_base, r.get_str("path"));
-        if let Some(ref path) = p {
-            let norm = path_cmp_key(path);
-            *uses.entry(norm).or_insert(0) += 1;
+        if let Some(path) = &p {
+            uses.add(path);
         }
         resolved.insert(key, p);
     }
@@ -2825,13 +2945,7 @@ pub fn plan_relocate(
             );
             continue;
         }
-        if !copy
-            && uses
-                .get(&path_cmp_key(from))
-                .copied()
-                .unwrap_or(0)
-                > 1
-        {
+        if !copy && uses.is_shared(from) {
             push_skip("the same file is used by another attachment", None);
             continue;
         }
@@ -2894,11 +3008,15 @@ pub fn plan_relocate(
 
         let from_dir_norm = normalized_path_cmp_key(&path_dirname(from));
         let dir_norm = normalized_path_cmp_key(&dir);
-        if !copy && !to_own && from_dir_norm == dir_norm {
+        if !copy && !to_own && (from_dir_norm == dir_norm || same_on_disk(&path_dirname(from), &dir))
+        {
             push_skip("already in the right folder", None);
             continue;
         }
-        if copy && from_dir_norm == dir_norm && path_basename(from) == name {
+        if copy
+            && ((from_dir_norm == dir_norm && path_basename(from) == name)
+                || same_on_disk(from, &join_path(&dir, &[&name])))
+        {
             push_skip("already in that folder", None);
             continue;
         }
@@ -3212,20 +3330,41 @@ pub fn run_move(
                 report.bytes += item.size;
                 return Ok(());
             }
-            if let Some(after_copy) = hooks.after_copy {
-                after_copy(item)?;
+            // A target that was already there may be the source itself.
+            let same = if was_created {
+                None
+            } else {
+                rename_if_same_file(&item.from, &to)?
+            };
+            let committed = hooks
+                .after_copy
+                .map_or(Ok(()), |after_copy| after_copy(item))
+                .and_then(|()| {
+                    // A rename keeps the contents and `from` may no longer resolve,
+                    // so there is nothing to compare then.
+                    commit_move(
+                        db,
+                        &cfg,
+                        z_base.as_deref(),
+                        item,
+                        &to,
+                        &hooks,
+                        source_stamp.filter(|_| same.is_none()),
+                    )
+                });
+            if let Err(e) = committed {
+                if same == Some(true) {
+                    std::fs::rename(&to, &item.from).map_err(|back| {
+                        CoreError::Io(format!("{e}; the file is now at {to} ({back})"))
+                    })?;
+                }
+                return Err(e);
             }
-            commit_move(
-                db,
-                &cfg,
-                z_base.as_deref(),
-                item,
-                &to,
-                &hooks,
-                source_stamp,
-            )?;
             report.moved += 1;
             report.bytes += item.size;
+            if same.is_some() {
+                return Ok(());
+            }
 
             match std::fs::remove_file(&item.from) {
                 Ok(()) => {

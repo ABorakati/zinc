@@ -22,7 +22,9 @@ use serde_json::{Map, Value, json};
 
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
-use zn_db::db::annotations::{delete_annotations, get_annotations, upsert_annotations};
+use zn_db::db::annotations::{
+    delete_annotations, embedded_annotation_key, get_annotations, upsert_annotations,
+};
 use zn_db::db::keys::{generate_key, resolve_now_iso};
 use zn_db::db::libraries::assert_item_writable;
 use zn_ocr::{
@@ -39,6 +41,7 @@ use zn_pdf_annot::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_pdf_annot::atomic_write_verified_pdf;
+use zn_search::extract::service::SCANNED_CHARS_PER_PAGE;
 use zn_search::search::fts::index_item;
 
 use crate::mcp::tools::{
@@ -56,7 +59,6 @@ const MAX_OUTLINE_ITEMS: usize = 2_000;
 const MAX_OUTLINE_DEPTH: u32 = 16;
 const MAX_NAME_TREE_DEPTH: u32 = 16;
 const MAX_RENDER_PX: u32 = 4_096;
-const SCANNED_CHARS_PER_PAGE: usize = 25;
 const INFO_TEXT_SAMPLE_PAGES: u32 = 20;
 
 const ALLOWED_ANNOTATION_TYPES: &[&str] = &[
@@ -1573,9 +1575,12 @@ fn dispatch_pdf_annotate(
             let mut to_insert = Vec::new();
             let mut skipped = 0usize;
             for mut ann in embedded.annotations {
-                if ann.id.is_empty() {
-                    ann.id = generate_key();
-                }
+                ann.id = embedded_annotation_key(
+                    db,
+                    &att.key,
+                    &ann.id,
+                    ann.id.starts_with(zn_pdf_annot::DERIVED_ID_PREFIX),
+                )?;
                 if existing_ids.contains(&ann.id) {
                     skipped += 1;
                     continue;
@@ -1689,7 +1694,52 @@ fn parse_crop_box(obj: &Map<String, Value>) -> CoreResult<[f64; 4]> {
     Ok(box_vals)
 }
 
-fn store_ocr_fulltext(db: &dyn SqlBackend, attachment_key: &str, text: &str) -> CoreResult<()> {
+/// The indexed text of a PDF after OCR, pages separated by form feeds as text extraction
+/// stores them: the OCR text for the pages just recognised, the file's own text for the rest.
+/// A page without text of its own keeps what an earlier OCR run stored for it (that run may
+/// not have written a text layer into the file).
+fn merge_ocr_pages(
+    mut pages: Vec<String>,
+    previous_ocr: Option<&str>,
+    ocr: Vec<(usize, String)>,
+) -> String {
+    if let Some(previous) = previous_ocr {
+        for (page, earlier) in pages.iter_mut().zip(previous.split('\u{000C}')) {
+            if page.chars().filter(|c| !c.is_whitespace()).count() < SCANNED_CHARS_PER_PAGE
+                && !earlier.trim().is_empty()
+            {
+                earlier.clone_into(page);
+            }
+        }
+    }
+    for (index, text) in ocr {
+        if let Some(page) = pages.get_mut(index) {
+            *page = text;
+        }
+    }
+    for page in &mut pages {
+        if page.contains('\u{000C}') {
+            *page = page.replace('\u{000C}', " ");
+        }
+    }
+    pages.join("\u{000C}")
+}
+
+fn store_ocr_fulltext(
+    db: &dyn SqlBackend,
+    attachment_key: &str,
+    pages: Vec<String>,
+    ocr: Vec<(usize, String)>,
+) -> CoreResult<()> {
+    let previous = db.query_rows(
+        "SELECT content FROM fulltext WHERE attachment_key = ?1 AND source = 'ocr'",
+        &[SqlValue::Text(attachment_key.to_owned())],
+    )?;
+    let text = merge_ocr_pages(
+        pages,
+        previous.first().and_then(|row| row.get_str("content")),
+        ocr,
+    );
     let now = resolve_now_iso(db, None);
     db.execute(
         "INSERT INTO fulltext(attachment_key, content, source, indexed_at)
@@ -1698,7 +1748,7 @@ fn store_ocr_fulltext(db: &dyn SqlBackend, attachment_key: &str, text: &str) -> 
            content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
         &[
             SqlValue::Text(attachment_key.to_owned()),
-            SqlValue::Text(text.to_owned()),
+            SqlValue::Text(text),
             SqlValue::Text(now),
         ],
     )?;
@@ -1928,29 +1978,34 @@ fn dispatch_pdf_ocr(
 
     let pdf = open_hayro_pdf(&bytes, password.as_deref())?;
     let total_pages = pdf.pages().len();
-    let target_indices: Vec<usize> = match opt_str(obj, "pages")? {
-        Some(spec) if !spec.trim().is_empty() => parse_page_indices_0based(spec, total_pages)?,
-        _ => {
-            let mut scanned = Vec::new();
-            for p_idx in 0..total_pages {
-                let p_num = (p_idx + 1) as u32;
-                let char_count = extract_text_with_options(
-                    &bytes,
-                    &PdfExtractOptions {
-                        password: password.clone(),
-                        page_range: Some((p_num, p_num)),
-                        dehyphenate: true,
-                        skip_artifacts: false,
-                    },
-                )
-                .map(|r| r.text.chars().filter(|c| !c.is_whitespace()).count())
-                .unwrap_or(0);
-                if char_count < SCANNED_CHARS_PER_PAGE {
-                    scanned.push(p_idx);
-                }
-            }
-            scanned
-        }
+    let page_spec = opt_str(obj, "pages")?.filter(|spec| !spec.trim().is_empty());
+    // The file's own text picks the scanned pages and stays searchable beside the OCR text.
+    let native_pages: Vec<String> = if page_spec.is_none() || index_fulltext {
+        extract_structured_pages(
+            &bytes,
+            &PdfExtractOptions {
+                password: password.clone(),
+                page_range: None,
+                dehyphenate: true,
+                skip_artifacts: false,
+            },
+        )?
+        .into_iter()
+        .map(|page| page.text)
+        .collect()
+    } else {
+        Vec::new()
+    };
+    let target_indices: Vec<usize> = match page_spec {
+        Some(spec) => parse_page_indices_0based(spec, total_pages)?,
+        None => native_pages
+            .iter()
+            .enumerate()
+            .filter(|(_, text)| {
+                text.chars().filter(|c| !c.is_whitespace()).count() < SCANNED_CHARS_PER_PAGE
+            })
+            .map(|(index, _)| index)
+            .collect(),
     };
 
     let ocr_opts = OcrOptions {
@@ -1969,7 +2024,7 @@ fn dispatch_pdf_ocr(
 
     let mut layer_specs = Vec::new();
     let mut page_reports = Vec::new();
-    let mut combined_text = Vec::new();
+    let mut ocr_texts = Vec::new();
 
     for page_index in &target_indices {
         let rendered = render_page_rgba(&pdf, *page_index, dpi, None)?;
@@ -1994,16 +2049,20 @@ fn dispatch_pdf_ocr(
             );
             layer_specs.push(OcrPageLayerSpec {
                 page_index: *page_index,
-                fonts: vec![OcrFontSpec {
-                    resource_name: "ZnOcr0".to_owned(),
-                    glyph_count: layer.glyph_count,
-                    to_unicode_cmap: layer.to_unicode_cmap,
-                }],
+                fonts: layer
+                    .fonts
+                    .into_iter()
+                    .map(|font| OcrFontSpec {
+                        resource_name: font.resource_name,
+                        glyph_count: font.glyph_count,
+                        to_unicode_cmap: font.to_unicode_cmap,
+                    })
+                    .collect(),
                 content_stream: layer.content_stream,
             });
         }
-        if !ocr.text.trim().is_empty() {
-            combined_text.push(ocr.text.clone());
+        if index_fulltext && !ocr.text.trim().is_empty() {
+            ocr_texts.push((*page_index, ocr.text.clone()));
         }
         page_reports.push(json!({
             "page": page_index + 1,
@@ -2025,9 +2084,9 @@ fn dispatch_pdf_ocr(
     }
 
     let mut indexed = false;
-    if index_fulltext && !combined_text.is_empty() {
+    if !ocr_texts.is_empty() {
         assert_item_writable(db, &att.key)?;
-        store_ocr_fulltext(db, &att.key, &combined_text.join("\n\n"))?;
+        store_ocr_fulltext(db, &att.key, native_pages, ocr_texts)?;
         indexed = true;
     }
 
@@ -2466,6 +2525,38 @@ mod tests {
                     .any(|a| a.id == "HLTEST01")
             );
 
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn ocr_index_keeps_the_text_of_the_pages_it_did_not_recognise() {
+            let dir = temp_dir("ocr_index");
+            let (db, _pdf_path) = setup_db_with_pdf(&dir, "mixed.pdf");
+            let content = || {
+                db.query_rows("SELECT content FROM fulltext WHERE attachment_key = 'PDFATT01'", &[])
+                    .unwrap()[0]
+                    .get_str("content")
+                    .unwrap()
+                    .to_owned()
+            };
+            let native = || {
+                vec![
+                    "Typed first page with plenty of native words".to_owned(),
+                    String::new(),
+                    String::new(),
+                ]
+            };
+            store_ocr_fulltext(&db, "PDFATT01", native(), vec![(1, "scanned two".into())]).unwrap();
+            assert_eq!(
+                content(),
+                "Typed first page with plenty of native words\u{c}scanned two\u{c}"
+            );
+            // a later run on another page keeps the earlier OCR text
+            store_ocr_fulltext(&db, "PDFATT01", native(), vec![(2, "scanned three".into())]).unwrap();
+            assert_eq!(
+                content(),
+                "Typed first page with plenty of native words\u{c}scanned two\u{c}scanned three"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 

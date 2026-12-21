@@ -110,8 +110,9 @@ handler parses it). Methods served: `ping`, `getClientHostnames`, `proxies`, `de
   (`{t:"storage"}` frames and `{zincStorage}` messages), `/api/websync/*`, the declarativeNetRequest rule.
 - The library tab itself still keeps its own copy of the library (an IndexedDB snapshot, `bootstrap.js`). It does not read through
   the port yet, so `?mode=browser` connects and syncs state but shows the page's own library. `{t:"changed"}` has no listener in the page.
-- First-run welcome screen, "Move your browser library into Zinc" in the library tab, Export library in Settings, the update notice's
-  producer: the routes they call (above) are served, the screens are not built.
+- First-run welcome screen, "Move your browser library into Zinc" in the library tab and popup (it is on the extension's settings
+  page only), Export library in Settings, the update notice's producer: the routes they call (above) are served, the screens are not
+  built.
 
 ## `{zincEnsureDb: true}`: getting the database owner started
 
@@ -141,14 +142,11 @@ Decided 2026-11-12 (design note, section 6). The connector (`nativeHost.js`) loo
   call fails with the host's message; nothing goes to the browser library (the popup offers **Try again**). The target is looked up
   when the browser starts and before each save (`refreshTarget`), and reused for 30 s by other calls. A save session keeps the library
   its first call went to. `extension-bridge.js` follows the same rule for the library tab (`initExtensionBridge`).
-- **Offer.** When the app is installed (answers) and the key `zincBrowserLibraryCreated` is true, the connector asks the browser
-  library `GET /api/browser/state`; `topLevelItems > 0` means the popup and the app's library tab offer **Move your browser library
-  into Zinc**. The browser database is not started to look unless that key is set.
-- **Move** (`Zotero.NativeHost.moveBrowserLibrary`, run by the extension's service worker; the library tab asks with
-  `chrome.runtime.sendMessage({zincMoveState: true})` and `{zincMoveLibrary: true}`, progress as `{zincMoveProgress: {phase, text}}`
-  with phase `export`, `send`, `empty`; only from extension pages): `GET /api/browser/export` on the browser library, then the native
-  host method `importBrowserLibrary` (`zn-connector-host`, `import_browser.rs`) with the zip as `up` frames, and only after its 200
-  `POST /api/browser/empty` with `{"confirm": true}` (all three are served: see "Browser-only routes" above).
+- **Move** (the extension's settings page, `extension/src/move_library.ts`): `hello` to the native host, then
+  `GET /api/browser/export` on the browser library, then the host method `importBrowserLibrary` (`zn-connector-host`,
+  `import_browser.rs`) with the zip as `up` frames. Only after its 200 does the page offer to delete the browser copy:
+  `POST /api/browser/empty` with `{"confirm": true}`, refused by the page when the browser library changed after the export.
+  All three are served: see "Browser-only routes" above.
 
 ## Storage (OPFS, extension origin)
 

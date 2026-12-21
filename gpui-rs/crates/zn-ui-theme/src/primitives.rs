@@ -59,7 +59,7 @@ pub fn count_badge(n: i64, theme: &ThemeTokens) -> Div {
     div()
         .flex()
         .flex_none()
-        .h(px(18.))
+        .h(px(theme.fixed_height(18.)))
         .min_w(px(22.))
         .items_center()
         .justify_center()
@@ -134,7 +134,7 @@ pub fn toggle_switch(
     checked: bool,
     theme: &ThemeTokens,
 ) -> Stateful<Div> {
-    let track_bg = if checked { theme.primary } else { theme.input };
+    let track_bg = if checked { theme.primary } else { theme.switch_off };
     let thumb_bg = theme.background;
     div()
         .id(id)
@@ -206,7 +206,7 @@ pub fn button(
         .id(id)
         .flex()
         .flex_none()
-        .h(px(height_px))
+        .h(px(theme.fixed_height(height_px)))
         .items_center()
         .justify_center()
         .gap(px(6.))

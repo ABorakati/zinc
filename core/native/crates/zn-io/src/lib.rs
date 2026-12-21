@@ -3,6 +3,7 @@ pub mod common;
 pub mod csljson;
 pub mod csv;
 pub mod dangerous;
+pub mod decode;
 pub mod detect;
 pub mod endnote;
 pub mod enw;

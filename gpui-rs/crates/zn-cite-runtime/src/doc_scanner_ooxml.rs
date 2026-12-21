@@ -290,24 +290,23 @@ fn build_preview_from_clusters(
         let mut unmatched_queries = Vec::new();
 
         for item in items {
-            if let Some(found) = index.resolve(item) {
-                matched_keys.push(found.item_key.clone());
-                matched_titles.push(if found.title.is_empty() {
-                    found.item_key.clone()
-                } else {
-                    found.title.clone()
-                });
-            } else {
-                let query = item
-                    .citekey
-                    .clone()
-                    .unwrap_or_else(|| item.raw_segment.clone());
-                unmatched_queries.push(query.clone());
-                unmatched_markers.push(UnmatchedMarker {
-                    line,
-                    raw_marker: raw_marker.to_owned(),
-                    query,
-                });
+            match index.resolve(item) {
+                Ok(found) => {
+                    matched_keys.push(found.item_key.clone());
+                    matched_titles.push(if found.title.is_empty() {
+                        found.item_key.clone()
+                    } else {
+                        found.title.clone()
+                    });
+                }
+                Err(query) => {
+                    unmatched_queries.push(query.clone());
+                    unmatched_markers.push(UnmatchedMarker {
+                        line,
+                        raw_marker: raw_marker.to_owned(),
+                        query,
+                    });
+                }
             }
         }
 
@@ -368,53 +367,52 @@ fn resolve_detected_clusters(
         let mut resolved_values: HashMap<String, Value> = HashMap::new();
 
         for item in items {
-            if let Some(found) = index.resolve(item) {
-                matched_keys.push(found.item_key.clone());
-                matched_titles.push(if found.title.is_empty() {
-                    found.item_key.clone()
-                } else {
-                    found.title.clone()
-                });
-                resolved_values
-                    .entry(found.item_key.clone())
-                    .or_insert_with(|| found.value.clone());
-                let label = if item.locator.is_some() {
-                    item.label.clone().or_else(|| Some("page".to_owned()))
-                } else {
-                    None
-                };
-                csl_items.push(CiteClusterItem {
-                    id: found.item_key.clone(),
-                    locator: item.locator.clone(),
-                    label: label.clone(),
-                    prefix: item.prefix.clone(),
-                    suffix: item.suffix.clone(),
-                    suppress_author: item.suppress_author,
-                    author_only: false,
-                });
-                universal_items.push(UniversalCiteItem {
-                    id: found.item_key.clone(),
-                    citekey: found.preferred_citekey.clone(),
-                    author: String::new(),
-                    year: found.year.clone(),
-                    locator: item.locator.clone(),
-                    label,
-                    prefix: item.prefix.clone(),
-                    suffix: item.suffix.clone(),
-                    suppress_author: item.suppress_author,
-                    author_only: false,
-                });
-            } else {
-                let query = item
-                    .citekey
-                    .clone()
-                    .unwrap_or_else(|| item.raw_segment.clone());
-                unmatched_queries.push(query.clone());
-                unmatched_markers.push(UnmatchedMarker {
-                    line,
-                    raw_marker: raw_marker.to_owned(),
-                    query,
-                });
+            match index.resolve(item) {
+                Ok(found) => {
+                    matched_keys.push(found.item_key.clone());
+                    matched_titles.push(if found.title.is_empty() {
+                        found.item_key.clone()
+                    } else {
+                        found.title.clone()
+                    });
+                    resolved_values
+                        .entry(found.item_key.clone())
+                        .or_insert_with(|| found.value.clone());
+                    let label = if item.locator.is_some() {
+                        item.label.clone().or_else(|| Some("page".to_owned()))
+                    } else {
+                        None
+                    };
+                    csl_items.push(CiteClusterItem {
+                        id: found.item_key.clone(),
+                        locator: item.locator.clone(),
+                        label: label.clone(),
+                        prefix: item.prefix.clone(),
+                        suffix: item.suffix.clone(),
+                        suppress_author: item.suppress_author,
+                        author_only: false,
+                    });
+                    universal_items.push(UniversalCiteItem {
+                        id: found.item_key.clone(),
+                        citekey: found.preferred_citekey.clone(),
+                        author: String::new(),
+                        year: found.year.clone(),
+                        locator: item.locator.clone(),
+                        label,
+                        prefix: item.prefix.clone(),
+                        suffix: item.suffix.clone(),
+                        suppress_author: item.suppress_author,
+                        author_only: false,
+                    });
+                }
+                Err(query) => {
+                    unmatched_queries.push(query.clone());
+                    unmatched_markers.push(UnmatchedMarker {
+                        line,
+                        raw_marker: raw_marker.to_owned(),
+                        query,
+                    });
+                }
             }
         }
 

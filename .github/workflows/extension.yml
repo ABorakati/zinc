@@ -7,8 +7,8 @@ name: Zinc Web (Chrome & Firefox)
 #   - every run: uploads unpacked packages as "zinc-web-chrome-unpacked" (Chrome/Edge) and
 #     "zinc-web-firefox-unpacked" (Firefox).
 #   - a published release (or workflow_dispatch with release_tag): packages Zinc-Web-Chrome-<version>.zip,
-#     Zinc-Web-Firefox-<version>.xpi (optionally signed via AMO unlisted channel when AMO_JWT_ISSUER and
-#     AMO_JWT_SECRET are configured), and firefox-updates.json, signs build provenance attestations for the
+#     Zinc-Web-Firefox-<version>.xpi (signed via the AMO unlisted channel; the run fails without the
+#     AMO_JWT_ISSUER and AMO_JWT_SECRET secrets) and firefox-updates.json, signs build provenance attestations for the
 #     .zip and .xpi archives, and attaches all release assets to the GitHub release. The version comes from
 #     the tag: v0.4.4 -> 0.4.4, v0.4.4-beta.1 -> manifest version 0.4.4.1 (with version_name 0.4.4-beta.1 on Chrome/Edge).
 on:
@@ -67,6 +67,35 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - &verify-release-tag
+        name: Verify the release tag points to the workflow commit
+        if: github.event_name == 'release' || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          tag_path=$(jq -nr --arg tag "$RELEASE_TAG" '$tag | split("/") | map(@uri) | join("/")')
+          target=$(gh api "repos/$GH_REPO/git/ref/tags/$tag_path" --jq '.object | [.type, .sha] | @tsv')
+          while [[ "$target" == tag$'\t'* ]]; do
+            target=$(gh api "repos/$GH_REPO/git/tags/${target#*$'\t'}" --jq '.object | [.type, .sha] | @tsv')
+          done
+          if [[ "$target" != commit$'\t'"$GITHUB_SHA" ]]; then
+            echo "::error::The release tag does not point to this workflow's commit. Run the workflow from the tag or a ref at the same commit."
+            exit 1
+          fi
+
+      # Before the long build: Firefox refuses unsigned add-ons, so a release without the keys cannot succeed.
+      - name: Require the Firefox signing secrets for a release
+        if: github.event_name == 'release' || inputs.release_tag != ''
+        env:
+          HAS_AMO_SECRETS: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
+        run: |
+          if [ "$HAS_AMO_SECRETS" != true ]; then
+            echo "::error::The AMO_JWT_ISSUER and AMO_JWT_SECRET secrets are not set, so the Firefox .xpi cannot be signed. Firefox refuses unsigned add-ons."
+            exit 1
+          fi
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -148,7 +177,17 @@ jobs:
             --download-url "$DOWNLOAD_URL"
           ls -lh ext-out
 
-      - name: Sign Firefox XPI with AMO (optional unlisted channel)
+      - name: Run headless browser smoke test (db-worker.js, library tab read-only, move library)
+        env:
+          PLAYWRIGHT_VERSION: 1.52.0
+        run: |
+          mkdir -p /tmp/pw-smoke
+          (cd /tmp/pw-smoke && bun add "playwright-core@${PLAYWRIGHT_VERSION}")
+          /tmp/pw-smoke/node_modules/.bin/playwright-core install chromium --with-deps
+          PLAYWRIGHT_MODULE=/tmp/pw-smoke/node_modules/playwright-core \
+            bun gpui-rs/crates/zn-ui-tests/e2e-render/web-smoke.ts --extension-dir extension/dist
+
+      - name: Sign Firefox XPI with AMO (unlisted channel)
         if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
@@ -156,13 +195,10 @@ jobs:
           TAG: ${{ steps.pkg.outputs.tag }}
           VERSION: ${{ steps.pkg.outputs.version }}
         run: |
-          if [ -z "$AMO_JWT_ISSUER" ] || [ -z "$AMO_JWT_SECRET" ]; then
-            echo "::notice::AMO_JWT_ISSUER / AMO_JWT_SECRET not configured; keeping unsigned Firefox .xpi and matching firefox-updates.json."
-            exit 0
-          fi
           rm -rf ext-amo
           mkdir -p ext-amo
-          bunx web-ext sign \
+          # Pinned: this tool runs with the store secrets.
+          bunx web-ext@10.10.0 sign \
             --channel=unlisted \
             --source-dir extension/dist-firefox \
             --artifacts-dir ext-amo \
@@ -241,6 +277,9 @@ jobs:
       id-token: write # build provenance attestation of the Zinc Web archives
       attestations: write
     steps:
+      # The tag can move after packaging. Check it again before attesting or uploading the archives.
+      - *verify-release-tag
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: zinc-web-packages

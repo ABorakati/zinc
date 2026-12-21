@@ -1,13 +1,10 @@
-use std::collections::HashSet;
-
 use gpui::{
     App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::backend::saved_search_full;
 use zn_ui_state::{
-    ActiveDialog, AppState, GroupBy, ItemSummary, LibraryView, MenuAction, QuickSearchMode,
-    SortLevel, ViewMode,
+    ActiveDialog, AppState, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortLevel, ViewMode,
 };
 use zn_ui_theme::{
     ThemeTokens, WhenExt, auto_bidi, format_number, icon, is_rtl, list_checkbox, mix_hsla,
@@ -631,24 +628,6 @@ fn view_pill(
     pressable(pill, theme, hover_bg, false)
 }
 
-/// Check whether every item in `items` is present in `selected_keys`.
-///
-/// Short-circuits in O(1) when `items` is empty or fewer keys are selected than loaded items,
-/// and validates membership in O(N) via a borrowed `HashSet<&str>` otherwise.
-pub(crate) fn are_all_keys_selected(items: &[ItemSummary], selected_keys: &[String]) -> bool {
-    if items.is_empty() || selected_keys.len() < items.len() {
-        return false;
-    }
-    let mut selected = HashSet::with_capacity(selected_keys.len());
-    selected.extend(selected_keys.iter().map(String::as_str));
-    items.iter().all(|it| selected.contains(it.key.as_str()))
-}
-
-/// Check whether every loaded item in `st.items` is selected in O(1) / O(N).
-pub(crate) fn are_all_items_selected(st: &AppState) -> bool {
-    are_all_keys_selected(&st.items, &st.selected_keys)
-}
-
 pub fn render_sort_bar(
     this: &ItemsPaneView,
     theme: &ThemeTokens,
@@ -664,7 +643,7 @@ pub fn render_sort_bar(
     let selected_count = st.selected_keys.len();
     let show_checkboxes = st.show_list_checkboxes;
     let is_cards = st.view_mode == ViewMode::Cards;
-    let all_selected = is_cards && show_checkboxes && are_all_items_selected(st);
+    let all_selected = is_cards && show_checkboxes && st.all_items_selected();
     let some_selected = is_cards && show_checkboxes && selected_count > 0 && !all_selected;
 
     let pane_width = effective_pane_width(this, window);
@@ -2914,48 +2893,6 @@ pub fn render_search_filter_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn stub_item(key: &str) -> ItemSummary {
-        ItemSummary {
-            key: key.into(),
-            item_type: "journalArticle".into(),
-            title: key.into(),
-            creators_summary: String::new(),
-            year: None,
-            publication: None,
-            date_added: String::new(),
-            primary_attachment: None,
-            attachment_count: 0,
-            note_count: 0,
-            fields: None,
-            creators: None,
-            tags: None,
-        }
-    }
-
-    #[test]
-    fn are_all_keys_selected_handles_empty_partial_duplicate_and_large_sets() {
-        assert!(!are_all_keys_selected(&[], &[]));
-
-        let items = vec![stub_item("A"), stub_item("B"), stub_item("C")];
-        assert!(!are_all_keys_selected(&items, &[]));
-        assert!(!are_all_keys_selected(&items, &["A".into(), "B".into()]));
-        // Same length as items but missing "C" due to duplicate "A".
-        assert!(!are_all_keys_selected(
-            &items,
-            &["A".into(), "A".into(), "B".into()]
-        ));
-        assert!(are_all_keys_selected(
-            &items,
-            &["C".into(), "A".into(), "B".into()]
-        ));
-
-        // Large 12,500-item selection stays O(N).
-        let many: Vec<ItemSummary> = (0..12_500).map(|i| stub_item(&format!("K{i:05}"))).collect();
-        let all_keys: Vec<String> = many.iter().map(|it| it.key.clone()).collect();
-        assert!(are_all_keys_selected(&many, &all_keys));
-        assert!(!are_all_keys_selected(&many, &all_keys[..12_499]));
-    }
 
     #[test]
     fn quick_token_scanner_classifies_shorthands_and_boolean_ops() {

@@ -40,6 +40,10 @@ use super::AppState;
 const LIVE_BIB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(not(target_arch = "wasm32"))]
+const LIVE_BIB_PAUSED_STATUS: &str =
+    "Sync paused: the .bib file is empty or has an unfinished entry";
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 struct SavedMainLibrary {
     db_path: String,
@@ -78,6 +82,47 @@ pub struct LiveBibAppState {
     poll_in_flight: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending_open_bib_picker: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    recovery_notice_checked: bool,
+}
+
+/// Where a copy written at quit is noted, for the next start to report.
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_notice_path() -> Option<std::path::PathBuf> {
+    super::prefs_path().map(|prefs| prefs.with_file_name("bib-recovery.txt"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn note_recovery_copy(notice: &Path, copy: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = notice.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(notice)?;
+    writeln!(file, "{}", copy.display())
+}
+
+/// The message about the copies noted since the last start; the note is then gone.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_recovery_notice(notice: &Path) -> Option<String> {
+    let noted = std::fs::read_to_string(notice).ok()?;
+    if let Err(err) = std::fs::remove_file(notice) {
+        eprintln!("Warning: could not remove {}: {err}", notice.display());
+    }
+    let copies = noted
+        .lines()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    (!copies.is_empty()).then(|| {
+        format!(
+            "Zinc could not write your last changes into your .bib file when it closed. They \
+             are in {copies}. Copy what you need into your file, then delete the copy."
+        )
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -363,7 +408,25 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn flush_standalone_bib_on_quit(&mut self) {
         if let Some(mut session) = self.live_bib.session.take() {
-            let _ = live_bib_service::save_live_bib_now(&*self.db, &mut session, true);
+            if let Err(err) = live_bib_service::save_live_bib_now(&*self.db, &mut session, true) {
+                // The file cannot take the changes now: keep them beside it.
+                match live_bib_service::save_recovery_copy(&*self.db, &session) {
+                    Ok(copy) => {
+                        eprintln!(
+                            "Warning: {err}. Unsaved changes are in {}",
+                            copy.display()
+                        );
+                        if let Some(notice) = recovery_notice_path()
+                            && let Err(note_err) = note_recovery_copy(&notice, &copy)
+                        {
+                            eprintln!("Warning: could not note the copy: {note_err}");
+                        }
+                    }
+                    Err(copy_err) => eprintln!(
+                        "Warning: {err}. Unsaved changes could not be kept: {copy_err}"
+                    ),
+                }
+            }
             self.live_bib.session = Some(session);
             self.live_bib.dirty = false;
         }
@@ -439,35 +502,19 @@ impl AppState {
         bidirectional: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.bbt_add_auto_export(path, format, collection_key, on_idle, cx)?;
         #[cfg(not(target_arch = "wasm32"))]
-        if bidirectional {
-            let trimmed = path.trim();
-            if let Some(created) = self
-                .bbt_auto_exports()
-                .into_iter()
-                .rev()
-                .find(|e| e.path == trimmed)
-            {
-                if let Err(err) =
-                    bbt_service::set_auto_export_bidirectional(&*self.db, created.id, true)
-                {
-                    self.toast(
-                        "Could not enable two-way sync",
-                        Some(err.to_string()),
-                        ToastKind::Error,
-                        cx,
-                    );
-                } else {
-                    self.live_bib.invalidate_bidirectional_cache();
-                    self.services.acknowledge_db_self_write();
-                    cx.notify();
-                }
-            }
+        {
+            let options = AutoExportOptions {
+                bidirectional,
+                ..Default::default()
+            };
+            self.add_auto_export_with(path, format, collection_key, on_idle, options, cx)
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = bidirectional;
-        Ok(())
+        {
+            let _ = bidirectional;
+            self.bbt_add_auto_export(path, format, collection_key, on_idle, cx)
+        }
     }
 
     /// Run live `.bib` sync (standalone file OR bidirectional auto-exports) if at least 1 s has
@@ -478,6 +525,16 @@ impl AppState {
     /// thread so the 1 s timer never blocks scrolling.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn poll_live_bib_if_due(&mut self, cx: &mut Context<Self>) -> bool {
+        if !std::mem::replace(&mut self.live_bib.recovery_notice_checked, true)
+            && let Some(message) = recovery_notice_path().and_then(|p| take_recovery_notice(&p))
+        {
+            self.toast(
+                "Unsaved .bib changes were kept",
+                Some(message),
+                ToastKind::Error,
+                cx,
+            );
+        }
         let now = Instant::now();
         if let Some(last) = self.live_bib.last_poll
             && now.duration_since(last) < LIVE_BIB_POLL_INTERVAL
@@ -531,7 +588,7 @@ impl AppState {
             let has_bidir = has_any_bidirectional_auto_export(&db);
             if !has_bidir {
                 drop(db);
-                return Some((db_path, false, None));
+                return Some((db_path, false, None, Vec::new()));
             }
             let outcomes = scheduler
                 .lock()
@@ -544,25 +601,33 @@ impl AppState {
             let mut total_added = 0usize;
             let mut total_updated = 0usize;
             let mut total_removed = 0usize;
+            let mut total_kept = 0usize;
+            let mut paused = Vec::new();
             for (_id, outcome) in outcomes {
-                if let LiveBibSyncOutcome::ReloadedFromDisk {
-                    added,
-                    updated,
-                    removed,
-                } = outcome
-                {
-                    reloaded_any = true;
-                    total_added += added;
-                    total_updated += updated;
-                    total_removed += removed;
+                match outcome {
+                    LiveBibSyncOutcome::ReloadedFromDisk {
+                        added,
+                        updated,
+                        removed,
+                        kept,
+                    } => {
+                        reloaded_any = true;
+                        total_added += added;
+                        total_updated += updated;
+                        total_removed += removed;
+                        total_kept += kept;
+                    }
+                    LiveBibSyncOutcome::Paused { path } => paused.push(path),
+                    _ => {}
                 }
             }
-            let summary = reloaded_any.then_some((total_added, total_updated, total_removed));
-            Some((db_path, true, summary))
+            let summary =
+                reloaded_any.then_some((total_added, total_updated, total_removed, total_kept));
+            Some((db_path, true, summary, paused))
         });
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let Some((db_path, has_bidir, summary)) = job.await else {
+            let Some((db_path, has_bidir, summary, paused)) = job.await else {
                 return;
             };
             let _ = this.update(cx, |st, cx| {
@@ -570,7 +635,14 @@ impl AppState {
                     return;
                 }
                 st.live_bib.cached_has_bidirectional = Some(has_bidir);
-                if let Some((total_added, total_updated, total_removed)) = summary {
+                if !paused.is_empty() {
+                    st.services.acknowledge_db_self_write();
+                    for path in &paused {
+                        st.toast_bib_paused(path, cx);
+                    }
+                    cx.notify();
+                }
+                if let Some((total_added, total_updated, total_removed, total_kept)) = summary {
                     st.services.acknowledge_db_self_write();
                     st.reload_all_async(cx);
                     st.toast(
@@ -581,6 +653,7 @@ impl AppState {
                         ToastKind::Info,
                         cx,
                     );
+                    st.toast_kept_bib_entries(total_kept, cx);
                 }
             });
         })
@@ -605,17 +678,34 @@ impl AppState {
                 let outcome = live_bib_service::poll_live_bib_sync(&*self.db, &mut session, true);
                 self.live_bib.session = Some(session);
                 return match outcome {
-                    Ok(LiveBibSyncOutcome::Unchanged) => false,
+                    Ok(LiveBibSyncOutcome::Unchanged) => {
+                        if self.live_bib.last_status != LIVE_BIB_PAUSED_STATUS {
+                            return false;
+                        }
+                        self.live_bib.last_status = "Live two-way sync".to_owned();
+                        cx.notify();
+                        true
+                    }
+                    Ok(LiveBibSyncOutcome::Paused { .. }) => {
+                        if self.live_bib.last_status == LIVE_BIB_PAUSED_STATUS {
+                            return false;
+                        }
+                        self.live_bib.last_status = LIVE_BIB_PAUSED_STATUS.to_owned();
+                        cx.notify();
+                        true
+                    }
                     Ok(LiveBibSyncOutcome::ReloadedFromDisk {
                         added,
                         updated,
                         removed,
+                        kept,
                     }) => {
                         self.reload_items_sync();
                         self.load_selected_detail_sync();
                         self.live_bib.dirty = false;
                         self.live_bib.last_status =
                             format!("Reloaded from disk (+{added} ~{updated} -{removed})");
+                        self.toast_kept_bib_entries(kept, cx);
                         cx.notify();
                         true
                     }
@@ -655,17 +745,26 @@ impl AppState {
             let mut total_added = 0usize;
             let mut total_updated = 0usize;
             let mut total_removed = 0usize;
+            let mut total_kept = 0usize;
             for (_id, outcome) in outcomes {
-                if let LiveBibSyncOutcome::ReloadedFromDisk {
-                    added,
-                    updated,
-                    removed,
-                } = outcome
-                {
-                    reloaded_any = true;
-                    total_added += added;
-                    total_updated += updated;
-                    total_removed += removed;
+                match outcome {
+                    LiveBibSyncOutcome::ReloadedFromDisk {
+                        added,
+                        updated,
+                        removed,
+                        kept,
+                    } => {
+                        reloaded_any = true;
+                        total_added += added;
+                        total_updated += updated;
+                        total_removed += removed;
+                        total_kept += kept;
+                    }
+                    LiveBibSyncOutcome::Paused { path } => {
+                        self.services.acknowledge_db_self_write();
+                        self.toast_bib_paused(&path, cx);
+                    }
+                    _ => {}
                 }
             }
             if reloaded_any {
@@ -680,6 +779,7 @@ impl AppState {
                     ToastKind::Info,
                     cx,
                 );
+                self.toast_kept_bib_entries(total_kept, cx);
                 return true;
             }
             false
@@ -689,6 +789,39 @@ impl AppState {
             let _ = cx;
             false
         }
+    }
+
+    /// Tell the user that a linked `.bib` export stopped, and why.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn toast_bib_paused(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let file = file_name_for_path(path);
+        self.toast(
+            "Two-way sync paused",
+            Some(format!(
+                "{file} is empty or has an unfinished entry. Nothing is written to it until \
+                 it is complete."
+            )),
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    /// Tell the user that a mass removal in a `.bib` file deleted nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn toast_kept_bib_entries(&mut self, kept: usize, cx: &mut Context<Self>) {
+        if kept == 0 {
+            return;
+        }
+        self.toast(
+            "Removed entries were kept",
+            Some(format!(
+                "{kept} entries disappeared from the .bib file at once, so their items were \
+                 kept. Delete them in Zinc if you meant to remove them; otherwise they return \
+                 to the file at the next change."
+            )),
+            ToastKind::Info,
+            cx,
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -763,5 +896,28 @@ impl AppState {
             seed_demo_library(&db, sample_pdf.as_deref());
             Ok((Box::new(db), ":memory:".to_owned(), None, true))
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_written_at_quit_is_reported_once_at_the_next_start() {
+        let dir = std::env::temp_dir().join(format!("zn-bib-notice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let notice = dir.join("bib-recovery.txt");
+        assert_eq!(take_recovery_notice(&notice), None);
+
+        for copy in ["refs (Zinc copy).bib", "thesis (Zinc copy).bib"] {
+            note_recovery_copy(&notice, &dir.join(copy)).expect("note");
+        }
+        let message = take_recovery_notice(&notice).expect("message");
+        assert!(message.contains("refs (Zinc copy).bib"), "{message}");
+        assert!(message.contains("thesis (Zinc copy).bib"), "{message}");
+        assert!(message.contains("delete the copy"), "{message}");
+        assert_eq!(take_recovery_notice(&notice), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

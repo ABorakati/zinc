@@ -176,11 +176,10 @@ function Build-ZincConnector {
             "--target-dir", $nativeTargetDir
         )
         if ($Offline) { $hostCargoArgs += "--offline" }
-        $buildCargo = if ($env:ZN_CARGO) { $env:ZN_CARGO } else { "cargo" }
-        Write-Host "[$Tag] Building pure-Rust connector host: $buildCargo $($hostCargoArgs -join ' ')" -ForegroundColor Cyan
-        & $buildCargo @hostCargoArgs | Out-Host
+        Write-Host "[$Tag] Building pure-Rust connector host: cargo $($hostCargoArgs -join ' ')" -ForegroundColor Cyan
+        & cargo @hostCargoArgs | Out-Host
         if ($LASTEXITCODE -ne 0) {
-            throw "$buildCargo build zn-connector-host failed with exit code $LASTEXITCODE"
+            throw "cargo build zn-connector-host failed with exit code $LASTEXITCODE"
         }
     }
     if (-not (Test-Path -LiteralPath $builtHost -PathType Leaf)) {

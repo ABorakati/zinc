@@ -122,13 +122,16 @@ fn app_data_dir() -> PathBuf {
 /// Search order:
 /// 1. `ZN_CITEPROC_WORKER` (then `ZN_CITEPROC_JS`) environment variable (`off` / `none` / `0` /
 ///    `false` explicitly disables discovery; `wsl:<linux-path>` is accepted on Windows)
-/// 2. User-supplied vendor directories in Zinc's data/config/library directories:
+/// 2. User-supplied vendor directories in Zinc's data and config directories (never the library
+///    folder, which may be shared or synced):
 ///    - `<base>/vendor/<worker>` and `<base>/vendor/citeproc/<worker>`
 /// 3. Packaged app/install vendor directories relative to the executable:
 ///    - `<exe_dir>/../Resources/vendor/` (macOS `.app` bundle)
 ///    - `<exe_dir>/../share/zinc/vendor/` (Linux install prefix)
 ///    - `<exe_dir>/vendor/` and `<exe_dir>/` (Windows / portable bundle)
-/// 4. Development checkout `gpui-rs/assets/vendor/citeproc/<worker>` (via CWD ancestors and `CARGO_MANIFEST_DIR`)
+/// 4. Debug builds only: the development checkout `gpui-rs/assets/vendor/citeproc/<worker>` (via
+///    CWD ancestors and `CARGO_MANIFEST_DIR`), so a release build never runs a program that
+///    happens to lie in the folder it was started from
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_citeproc_js() -> Option<PathBuf> {
     let env_override = env::var("ZN_CITEPROC_WORKER")
@@ -154,25 +157,23 @@ pub fn discover_citeproc_js() -> Option<PathBuf> {
         user_bases.push(base.join("zinc"));
     }
     user_bases.push(app_config_dir());
-    if let Some(lib_styles) = library_styles_dir() {
-        if let Some(lib_dir) = lib_styles.parent() {
-            user_bases.push(lib_dir.to_path_buf());
-        }
-    }
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    let cwd = env::current_dir().ok();
-    let worker = crate::citeproc_install::CITEPROC_WORKER_FILENAME;
-    let manifest_rel = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../assets/vendor/citeproc")
-        .join(worker);
+    let (cwd, manifest_rel) = if cfg!(debug_assertions) {
+        let manifest_rel = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/vendor/citeproc")
+            .join(crate::citeproc_install::CITEPROC_WORKER_FILENAME);
+        (env::current_dir().ok(), Some(manifest_rel))
+    } else {
+        (None, None)
+    };
     discover_citeproc_js_with(
         env_override.as_deref(),
         &user_bases,
         exe_dir.as_deref(),
         cwd.as_deref(),
-        Some(manifest_rel.as_path()),
+        manifest_rel.as_deref(),
     )
 }
 

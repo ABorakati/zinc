@@ -195,7 +195,7 @@ fn wide_btn(
         .id(id.into())
         .flex()
         .flex_none()
-        .h(px(24.))
+        .h(px(theme.fixed_height(24.)))
         .items_center()
         .gap(px(4.))
         .px(px(6.))

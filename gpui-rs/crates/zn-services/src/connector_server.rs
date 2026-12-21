@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
@@ -34,7 +36,7 @@ use zn_cite_runtime::{
     CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
     CiteSessionKey, ScanDocumentKind, ScanDocumentOptions, StyleDownloadError,
     UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, csl_locale_xml,
-    encode_zn_cite_href, generate_bbt_citekey, normalize_latex_command, preview_document_bytes,
+    encode_zn_cite_href, normalize_latex_command, preview_document_bytes,
     refresh_clipboard_citations, resolve_style_xml, scan_document_bytes, search_styles,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -77,14 +79,16 @@ use zn_search::searches::eval::{compile_search_now, normalize_search};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_zport::bbt_rpc::{handle_bbt_request, handle_rpc, rpc_parse_error};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::bbt_service::{handle_bbt_api, AppBbtHost};
+use crate::bbt_service::{handle_bbt_api, fill_stored_citation_keys, AppBbtHost};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::doc_watch_service::{
-    atomic_write_bytes, default_live_cited_output_path, has_office_lock_file,
-};
+use crate::doc_watch_service::{has_office_lock_file, scan_output_path, write_scan_output};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_client::{UreqHttpBackend, percent_encode};
+use crate::cite_items::{citable_item, ensure_item_citekey, load_citable_items, resolve_cite_item};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::http_client::{UreqHttpBackend, encode_base64, percent_encode};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::updater::Sha256;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::integrations::handle_integrations_api;
 
@@ -328,76 +332,17 @@ fn mcp_engine_name(engine: CiteRuntimeEngine) -> &'static str {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct McpCiteItemRow {
-    key: String,
-    item_type: String,
-    parent_key: Option<String>,
-    data: String,
-    deleted: i64,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 struct McpDocumentItems {
     items: Vec<Value>,
     by_key: HashMap<String, String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_mcp_item_row(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<McpCiteItemRow>> {
-    let rows = db.query_rows(
-        "SELECT key, item_type, parent_key, data, deleted FROM items WHERE key = ?",
-        &[SqlValue::Text(key.to_owned())],
-    )?;
-    let Some(r) = rows.first() else {
-        return Ok(None);
-    };
-    let Some(row_key) = r.get_str("key") else {
-        return Ok(None);
-    };
-    let Some(data) = r.get_str("data") else {
-        return Ok(None);
-    };
-    Ok(Some(McpCiteItemRow {
-        key: row_key.to_owned(),
-        item_type: r.get_str("item_type").unwrap_or("").to_owned(),
-        parent_key: r.get_str("parent_key").map(str::to_owned),
-        data: data.to_owned(),
-        deleted: r.get_i64("deleted").unwrap_or(0),
-    }))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn resolve_mcp_top_level_row(
-    db: &dyn SqlBackend,
-    key: &str,
-) -> CoreResult<Option<McpCiteItemRow>> {
-    const MAX_PARENT_HOPS: usize = 2;
-    let Some(mut row) = fetch_mcp_item_row(db, key)? else {
-        return Ok(None);
-    };
-    for hop in 0..=MAX_PARENT_HOPS {
-        if row.deleted != 0 {
-            return Ok(None);
-        }
-        let Some(parent_key) = row.parent_key.as_deref().filter(|p| !p.is_empty()) else {
-            return Ok((row.item_type != "note").then_some(row));
-        };
-        if hop == MAX_PARENT_HOPS {
-            return Ok(None);
-        }
-        let Some(parent) = fetch_mcp_item_row(db, parent_key)? else {
-            return Ok(None);
-        };
-        row = parent;
-    }
-    Ok(None)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn mcp_row_to_item(row: McpCiteItemRow) -> CoreResult<Value> {
-    let mut data: Map<String, Value> = serde_json::from_str(&row.data)?;
-    data.insert("key".to_owned(), Value::String(row.key));
-    Ok(Value::Object(data))
+fn mcp_item_key(item: &Value) -> String {
+    item.get("key")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -410,13 +355,12 @@ fn load_mcp_items_for_citation(db: &dyn SqlBackend, keys: &[String]) -> CoreResu
         if k.is_empty() {
             continue;
         }
-        let Some(row) = resolve_mcp_top_level_row(db, k)? else {
+        let Some(item) = citable_item(db, k)? else {
             continue;
         };
-        if !seen.insert(row.key.clone()) {
-            continue;
+        if seen.insert(mcp_item_key(&item)) {
+            out.push(item);
         }
-        out.push(mcp_row_to_item(row)?);
     }
 
     Ok(out)
@@ -442,12 +386,13 @@ fn resolve_mcp_document_items(
         if by_key.contains_key(k) || missing.iter().any(|m| m == k) {
             continue;
         }
-        match resolve_mcp_top_level_row(db, k)? {
+        match citable_item(db, k)? {
             None => missing.push(k.to_owned()),
-            Some(row) => {
-                by_key.insert(k.to_owned(), row.key.clone());
-                if have_item.insert(row.key.clone()) {
-                    items.push(mcp_row_to_item(row)?);
+            Some(item) => {
+                let key = mcp_item_key(&item);
+                by_key.insert(k.to_owned(), key.clone());
+                if have_item.insert(key) {
+                    items.push(item);
                 }
             }
         }
@@ -523,111 +468,6 @@ fn mcp_extract_year_str(item: &Value) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn mcp_ensure_item_citekey(item: &mut Value) -> String {
-    if let Some(existing) = item
-        .get("citationKey")
-        .or_else(|| item.get("citation_key"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return existing.to_owned();
-    }
-    let generated = generate_bbt_citekey(item, None);
-    if !generated.trim().is_empty()
-        && let Some(obj) = item.as_object_mut()
-    {
-        obj.insert("citationKey".to_owned(), Value::String(generated.clone()));
-    }
-    generated
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn mcp_normalize_citekey_lookup(raw: &str) -> String {
-    raw.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_all_mcp_citable_items(db: &dyn SqlBackend) -> CoreResult<Vec<Value>> {
-    let rows = db.query_rows(
-        "SELECT key, data FROM items \
-         WHERE deleted = 0 \
-           AND (parent_key IS NULL OR parent_key = '') \
-           AND item_type NOT IN ('attachment', 'note', 'annotation') \
-         ORDER BY date_added, key",
-        &[],
-    )?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let Some(key) = r.get_str("key") else {
-            continue;
-        };
-        let Some(raw) = r.get_str("data") else {
-            continue;
-        };
-        let Ok(mut map) = serde_json::from_str::<Map<String, Value>>(raw) else {
-            continue;
-        };
-        map.insert("key".to_owned(), Value::String(key.to_owned()));
-        let mut val = Value::Object(map);
-        let _ = mcp_ensure_item_citekey(&mut val);
-        out.push(val);
-    }
-    Ok(out)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn resolve_mcp_cite_cluster_item(
-    db: &dyn SqlBackend,
-    raw_query: &str,
-    library_cache: &mut Option<Vec<Value>>,
-) -> CoreResult<Option<Value>> {
-    let q = raw_query.trim();
-    if q.is_empty() {
-        return Ok(None);
-    }
-    if let Some(row) = resolve_mcp_top_level_row(db, q)? {
-        let mut val = mcp_row_to_item(row)?;
-        let _ = mcp_ensure_item_citekey(&mut val);
-        return Ok(Some(val));
-    }
-    if library_cache.is_none() {
-        *library_cache = Some(load_all_mcp_citable_items(db)?);
-    }
-    let items = library_cache.as_deref().unwrap_or(&[]);
-    let q_lower = q.to_ascii_lowercase();
-    for item in items {
-        for field in ["key", "citationKey", "citation_key", "id"] {
-            if item
-                .get(field)
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.trim().eq_ignore_ascii_case(&q_lower))
-            {
-                return Ok(Some(item.clone()));
-            }
-        }
-    }
-    let q_norm = mcp_normalize_citekey_lookup(&q_lower);
-    if !q_norm.is_empty() {
-        for item in items {
-            for field in ["citationKey", "citation_key", "key"] {
-                if item
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| mcp_normalize_citekey_lookup(s) == q_norm)
-                {
-                    return Ok(Some(item.clone()));
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn mcp_parse_scan_kind(raw: Option<&str>) -> CoreResult<Option<ScanDocumentKind>> {
     match raw
         .map(str::trim)
@@ -653,23 +493,6 @@ fn mcp_scan_kind_name(kind: ScanDocumentKind) -> &'static str {
         ScanDocumentKind::Rtf => "rtf",
         ScanDocumentKind::Docx => "docx",
         ScanDocumentKind::Odt => "odt",
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn mcp_resolve_scan_output_path(
-    input_path: Option<&Path>,
-    explicit_output: Option<&str>,
-    in_place: bool,
-) -> Option<PathBuf> {
-    if let Some(out) = explicit_output.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(out));
-    }
-    let input = input_path?;
-    if in_place {
-        Some(input.to_path_buf())
-    } else {
-        Some(default_live_cited_output_path(input))
     }
 }
 
@@ -914,7 +737,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
 
         for input in &req.items {
             let query = input.key_or_citekey.trim();
-            match resolve_mcp_cite_cluster_item(db, query, &mut library_cache)? {
+            match resolve_cite_item(db, query, &mut library_cache)? {
                 None => {
                     if !missing.iter().any(|m| m == query) {
                         missing.push(query.to_owned());
@@ -926,7 +749,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
                         .and_then(Value::as_str)
                         .unwrap_or(query)
                         .to_owned();
-                    let citekey = mcp_ensure_item_citekey(&mut item_val);
+                    let citekey = ensure_item_citekey(&mut item_val);
                     let author = mcp_extract_short_author(&item_val);
                     let year = mcp_extract_year_str(&item_val);
                     if seen_keys.insert(item_key.clone()) {
@@ -1034,11 +857,12 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let dest_path = mcp_resolve_scan_output_path(
+        let dest_path = scan_output_path(
             input_path.as_deref(),
             req.output_path.as_deref(),
             req.in_place,
-        );
+            req.dry_run,
+        )?;
 
         if !req.dry_run
             && let Some(ref dest) = dest_path
@@ -1066,7 +890,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             inline_content.unwrap_or("").as_bytes().to_vec()
         };
 
-        let library_items = load_all_mcp_citable_items(db)?;
+        let library_items = load_citable_items(db)?;
         let options = ScanDocumentOptions {
             style_id: style.clone(),
             locale,
@@ -1106,7 +930,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
         .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
 
         let written_path = if let Some(ref dest) = dest_path {
-            atomic_write_bytes(dest, &out_bytes)
+            write_scan_output(dest, &out_bytes, req.in_place)
                 .map_err(|e| CoreError::Io(format!("failed to write {}: {e}", dest.display())))?;
             Some(dest.to_string_lossy().into_owned())
         } else {
@@ -1163,7 +987,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             .map(str::to_owned);
 
         self.ensure_style(&style)?;
-        let library_items = load_all_mcp_citable_items(db)?;
+        let library_items = load_citable_items(db)?;
         let options = ScanDocumentOptions {
             style_id: style,
             locale,
@@ -1226,6 +1050,8 @@ pub struct UiSelectionState {
     handoff_requested: AtomicBool,
     /// Set by `POST /api/internal/open-cite-picker` when `zinc-gpui --cite-picker` wakes a running GUI app.
     open_cite_picker_requested: AtomicBool,
+    /// Set by `POST /api/internal/show-window` when a second launch asks for this window.
+    show_window_requested: AtomicBool,
     /// Set by `POST /api/translators/sync` when the browser extension or local client requests
     /// an optional Zotero translator sync on Desktop.
     translator_sync_requested: AtomicBool,
@@ -1270,6 +1096,7 @@ impl Default for UiSelectionState {
             is_daemon: AtomicBool::new(false),
             handoff_requested: AtomicBool::new(false),
             open_cite_picker_requested: AtomicBool::new(false),
+            show_window_requested: AtomicBool::new(false),
             translator_sync_requested: AtomicBool::new(false),
             sparse_webpage_saved: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1500,6 +1327,16 @@ impl UiSelectionState {
     /// Consume a pending request to open the Universal floating citation picker.
     pub fn take_open_cite_picker_requested(&self) -> bool {
         self.open_cite_picker_requested.swap(false, Ordering::SeqCst)
+    }
+
+    /// Record a request from a second launch to bring the window to the front.
+    pub fn request_show_window(&self) {
+        self.show_window_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Consume a pending request to show the window.
+    pub fn take_show_window_requested(&self) -> bool {
+        self.show_window_requested.swap(false, Ordering::SeqCst)
     }
 
     /// Update the live optional Zotero translators status snapshot served by
@@ -2017,6 +1854,7 @@ mod native_impl {
     use super::*;
     use std::sync::mpsc::{self, TrySendError};
     pub(super) mod connector_security;
+    mod reader_access;
     #[cfg(test)]
     mod reveal_tests;
 
@@ -2050,6 +1888,13 @@ const READ_WORKERS: usize = 4;
 /// Requests queued per lane before the server answers `503 Retry-After` instead of waiting.
 const READ_QUEUE: usize = 64;
 const WRITE_QUEUE: usize = 32;
+/// `tiny_http` reads a body this small itself before it hands over the request (unless the
+/// client asked for `100 Continue`), so taking it never waits for the client.
+const BUFFERED_BODY_BYTES: usize = 1024;
+/// Larger bodies being received at once; further ones are answered `503`.
+const MAX_UPLOADS: usize = 16;
+/// How long a stopping server waits for its workers.
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Which worker pool and SQLite connection serves a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2059,6 +1904,9 @@ enum Lane {
     /// `GET /api/ui/selection` reports `PRAGMA data_version`, which is counted per connection,
     /// so every worker asks the same shared reader to keep the value consistent.
     Selection,
+    /// `POST /connector/document/respond`, which waits while a person uses a dialog: its own
+    /// worker and connection, so nothing else waits with it.
+    Dialog,
     /// Everything else, serialized through the single writer connection.
     Write,
 }
@@ -2083,11 +1931,15 @@ fn classify_lane(method: &str, raw_url: &str) -> Lane {
         // POST only updates in-memory state; other methods answer 405 without the library.
         return if is_get { Lane::Selection } else { Lane::Read };
     }
+    if path == "/connector/document/respond" && !is_get {
+        return Lane::Dialog;
+    }
     if is_get {
         let single_item = path
             .strip_prefix("/api/items/")
             .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'));
         if single_item
+            || path.starts_with("/reader/")
             || matches!(
                 path,
                 "/api/collections" | "/api/items" | "/api/items/lookup" | "/api/browser/db"
@@ -2114,9 +1966,139 @@ struct ServerShared {
     reader_path: Option<String>,
 }
 
+/// A request on its way to a worker. `api` holds the request line and headers; its `body` is
+/// `Some` when there is one, and stays empty until [`take_body`] reads it.
 struct Job {
     request: Request,
     lane: Lane,
+    api: ApiRequest,
+    raw_query: Option<String>,
+    /// The guards passed and the body is in `api`.
+    admitted: bool,
+}
+
+impl Job {
+    fn new(request: Request) -> Self {
+        let method = request.method().as_str().to_ascii_uppercase();
+        let (path, raw_query) = match request.url().split_once('?') {
+            Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+            None => (request.url().to_owned(), None),
+        };
+        let headers: BTreeMap<String, String> = request
+            .headers()
+            .iter()
+            .map(|h| (h.field.to_string().to_ascii_lowercase(), h.value.to_string()))
+            .collect();
+        let has_body = request.body_length().is_some_and(|len| len > 0)
+            || headers.contains_key("transfer-encoding");
+        Self {
+            lane: classify_lane(&method, &path),
+            api: ApiRequest {
+                query: parse_query_map(raw_query.as_deref()),
+                method,
+                path,
+                headers,
+                body: has_body.then(Vec::new),
+            },
+            raw_query,
+            admitted: false,
+            request,
+        }
+    }
+
+    /// Whether reading the body can wait on the client.
+    fn body_waits(&self) -> bool {
+        self.api.body.is_some()
+            && (self.api.headers.contains_key("expect")
+                || self
+                    .request
+                    .body_length()
+                    .is_none_or(|len| len > BUFFERED_BODY_BYTES))
+    }
+}
+
+/// The senders of the lanes' queues, dropped when the server stops so that the workers end.
+struct Queues {
+    read: mpsc::SyncSender<Job>,
+    write: mpsc::SyncSender<Job>,
+    dialog: mpsc::SyncSender<Job>,
+}
+
+/// Hands `job` to its lane, or answers `503` when the lane is full or the server is stopping.
+fn enqueue(queues: &Mutex<Option<Queues>>, job: Job) {
+    let refused = match lock_ignoring_poison(queues).as_ref() {
+        Some(queues) => {
+            let queue = match job.lane {
+                Lane::Write => &queues.write,
+                Lane::Dialog => &queues.dialog,
+                Lane::Read | Lane::Selection => &queues.read,
+            };
+            match queue.try_send(job) {
+                Ok(()) => None,
+                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => Some(job),
+            }
+        }
+        None => Some(job),
+    };
+    if let Some(job) = refused {
+        respond_busy(job.request);
+    }
+}
+
+/// Runs the Host, origin and content-type guards on the request line and headers, before any of
+/// the body is read. `None` when the request was answered here.
+fn guard(job: Job) -> Option<Job> {
+    let early = connector_security::reject_request(&job.api)
+        .or_else(|| handle_cors_preflight(&job.api));
+    let Some(early) = early else {
+        return Some(job);
+    };
+    let response = http_response(&job.api, early);
+    if let Err(e) = connector_security::respond_unread(job.request, response) {
+        log::debug!("zn-services: failed sending HTTP response: {e}");
+    }
+    None
+}
+
+/// Reads the body, within the route's limit, before any database lock is taken. `None` when the
+/// request was answered here.
+fn take_body(mut job: Job) -> Option<Job> {
+    if job.api.body.is_some() {
+        let limit = connector_security::body_limit(&job.api.path);
+        match connector_security::read_body(&mut job.request, limit) {
+            Ok(body) => job.api.body = (!body.is_empty()).then_some(body),
+            Err(error) => {
+                if let Err(e) = connector_security::respond_body_error(job.request, error) {
+                    log::debug!("zn-services: failed sending HTTP response: {e}");
+                }
+                return None;
+            }
+        }
+    }
+    job.admitted = true;
+    Some(job)
+}
+
+/// Receives a large body away from the accept loop and the workers. The socket has no read
+/// timeout, so a client that stops sending holds only its own thread.
+fn receive_upload(job: Job, queues: &Arc<Mutex<Option<Queues>>>, uploads: &Arc<AtomicUsize>) {
+    let queues = Arc::clone(queues);
+    let uploads = Arc::clone(uploads);
+    let spawned = thread::Builder::new()
+        .name("zn-connector-upload".to_owned())
+        .spawn(move || {
+            // Refused requests take no upload slot.
+            let Some(job) = guard(job) else { return };
+            if uploads.fetch_add(1, Ordering::SeqCst) >= MAX_UPLOADS {
+                respond_busy(job.request);
+            } else if let Some(job) = take_body(job) {
+                enqueue(&queues, job);
+            }
+            uploads.fetch_sub(1, Ordering::SeqCst);
+        });
+    if let Err(e) = spawned {
+        log::error!("zn-services: failed to spawn HTTP upload thread: {e}");
+    }
 }
 
 fn lock_ignoring_poison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2151,7 +2133,7 @@ fn respond_busy(request: Request) {
             resp = resp.with_header(header);
         }
     }
-    if let Err(e) = request.respond(resp) {
+    if let Err(e) = connector_security::respond_unread(request, resp) {
         log::debug!("zn-services: failed sending busy response: {e}");
     }
 }
@@ -2160,49 +2142,61 @@ fn dispatch_on(
     shared: &ServerShared,
     db: &RusqliteBackend,
     http_backend: &UreqHttpBackend,
-    request: Request,
+    job: Job,
 ) -> std::io::Result<()> {
-    dispatch_http_request(
+    let res = route_request(
         db,
         shared.db_path.as_deref(),
         &shared.ui_selection,
         &shared.sessions,
         &shared.events,
         http_backend,
-        request,
-    )
+        &job.api,
+        job.raw_query.as_deref(),
+    );
+    let response = http_response(&job.api, res);
+    job.request.respond(response)
 }
 
 fn dispatch_on_writer(
     shared: &ServerShared,
     http_backend: &UreqHttpBackend,
-    request: Request,
+    job: Job,
 ) -> std::io::Result<()> {
     let db = lock_ignoring_poison(&shared.writer);
-    dispatch_on(shared, &db, http_backend, request)
+    dispatch_on(shared, &db, http_backend, job)
 }
 
 fn serve_job(
     shared: &ServerShared,
-    reader: Option<&RusqliteBackend>,
+    own: Option<&RusqliteBackend>,
     http_backend: &UreqHttpBackend,
     job: Job,
 ) {
-    let Job { request, lane } = job;
-    // Without a reader (in-memory library) reads fall back to the writer connection.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match lane {
-        Lane::Read => match reader {
-            Some(db) => dispatch_on(shared, db, http_backend, request),
-            None => dispatch_on_writer(shared, http_backend, request),
-        },
-        Lane::Selection => match shared.selection_reader.as_ref() {
-            Some(conn) => {
-                let db = lock_ignoring_poison(conn);
-                dispatch_on(shared, &db, http_backend, request)
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let job = if job.admitted {
+            job
+        } else {
+            match guard(job).and_then(take_body) {
+                Some(job) => job,
+                None => return Ok(()),
             }
-            None => dispatch_on_writer(shared, http_backend, request),
-        },
-        Lane::Write => dispatch_on_writer(shared, http_backend, request),
+        };
+        match job.lane {
+            // Without a connection of its own (in-memory library) a worker uses the writer's.
+            Lane::Read | Lane::Dialog => match own {
+                Some(db) => dispatch_on(shared, db, http_backend, job),
+                None => dispatch_on_writer(shared, http_backend, job),
+            },
+            Lane::Selection => match shared.selection_reader.as_ref() {
+                Some(conn) => {
+                    let db = lock_ignoring_poison(conn);
+                    dispatch_on(shared, &db, http_backend, job)
+                }
+                None => dispatch_on_writer(shared, http_backend, job),
+            },
+            Lane::Write => dispatch_on_writer(shared, http_backend, job),
+        }
     }));
     match outcome {
         Ok(Ok(())) => {}
@@ -2211,16 +2205,32 @@ fn serve_job(
     }
 }
 
+/// The connection a worker answers from.
+#[derive(Clone, Copy)]
+enum WorkerDb {
+    /// The shared writer.
+    Writer,
+    /// Its own read-only connection.
+    Reader,
+    /// Its own writable connection, so a request held for a dialog keeps nobody waiting.
+    Dialog,
+}
+
 fn worker_loop(
     shared: Arc<ServerShared>,
     queue: Arc<Mutex<mpsc::Receiver<Job>>>,
     http_backend: UreqHttpBackend,
-    own_reader: bool,
+    db: WorkerDb,
 ) {
-    let reader = if own_reader {
-        shared.reader_path.as_deref().and_then(open_reader)
-    } else {
-        None
+    let path = shared.reader_path.as_deref();
+    let own = match db {
+        WorkerDb::Writer => None,
+        WorkerDb::Reader => path.and_then(open_reader),
+        WorkerDb::Dialog => path.and_then(|path| {
+            RusqliteBackend::open_existing(path)
+                .map_err(|e| log::warn!("zn-services: dialog connection unavailable ({e})"))
+                .ok()
+        }),
     };
     loop {
         let job = {
@@ -2230,7 +2240,7 @@ fn worker_loop(
                 Err(_) => return,
             }
         };
-        serve_job(&shared, reader.as_ref(), &http_backend, job);
+        serve_job(&shared, own.as_ref(), &http_backend, job);
     }
 }
 
@@ -2239,14 +2249,14 @@ fn spawn_worker(
     shared: &Arc<ServerShared>,
     queue: &Arc<Mutex<mpsc::Receiver<Job>>>,
     http_backend: &UreqHttpBackend,
-    own_reader: bool,
+    db: WorkerDb,
 ) -> Option<JoinHandle<()>> {
     let shared = Arc::clone(shared);
     let queue = Arc::clone(queue);
     let http_backend = http_backend.clone();
     match thread::Builder::new()
         .name(name)
-        .spawn(move || worker_loop(shared, queue, http_backend, own_reader))
+        .spawn(move || worker_loop(shared, queue, http_backend, db))
     {
         Ok(handle) => Some(handle),
         Err(e) => {
@@ -2256,13 +2266,30 @@ fn spawn_worker(
     }
 }
 
+/// Waits up to [`STOP_TIMEOUT`] for the workers, leaving one that is still busy (a slow client
+/// or fetch, or a dialog) to finish on its own.
+fn join_workers(workers: Vec<JoinHandle<()>>) {
+    let deadline = std::time::Instant::now() + STOP_TIMEOUT;
+    for handle in workers {
+        while !handle.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            log::warn!("zn-services: leaving a busy HTTP worker to finish on its own");
+        }
+    }
+}
+
 /// Accepts connections and hands each request to a small fixed worker pool.
 ///
 /// Read-only endpoints run on [`READ_WORKERS`] threads with their own reader connections (the
-/// library is in WAL mode, so readers never wait on the writer); every other request runs on one
+/// library is in WAL mode, so readers never wait on the writer); `respond` requests of the word
+/// processor, which wait for a dialog, run on their own thread; every other request runs on one
 /// writer thread under the single writer connection. A slow write, such as an `/api/add/url`
 /// fetch, therefore cannot stall reads. In-memory libraries have one connection, so all lanes
-/// share it through the writer lock.
+/// share it through the writer lock. Request bodies are read before that lock is taken.
 pub(super) fn run_server_loop(
     server: Arc<Server>,
     stop: Arc<AtomicBool>,
@@ -2289,20 +2316,35 @@ pub(super) fn run_server_loop(
         selection_reader,
         reader_path,
     });
-    let http_backend = UreqHttpBackend::web();
+    // What a request or a web page asks to be fetched must be public. The server's own tests
+    // serve their fixtures from this computer.
+    let http_backend = if cfg!(test) {
+        UreqHttpBackend::web()
+    } else {
+        UreqHttpBackend::public_web()
+    };
 
     let (read_tx, read_rx) = mpsc::sync_channel::<Job>(READ_QUEUE);
     let (write_tx, write_rx) = mpsc::sync_channel::<Job>(WRITE_QUEUE);
+    let (dialog_tx, dialog_rx) = mpsc::sync_channel::<Job>(WRITE_QUEUE);
     let read_rx = Arc::new(Mutex::new(read_rx));
     let write_rx = Arc::new(Mutex::new(write_rx));
+    let dialog_rx = Arc::new(Mutex::new(dialog_rx));
 
-    let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(READ_WORKERS + 1);
+    let mut workers: Vec<JoinHandle<()>> = Vec::with_capacity(READ_WORKERS + 2);
     let write_worker = spawn_worker(
         "zn-connector-write".to_owned(),
         &shared,
         &write_rx,
         &http_backend,
-        false,
+        WorkerDb::Writer,
+    );
+    let dialog_worker = spawn_worker(
+        "zn-connector-dialog".to_owned(),
+        &shared,
+        &dialog_rx,
+        &http_backend,
+        WorkerDb::Dialog,
     );
     let mut read_workers = 0usize;
     for i in 0..READ_WORKERS {
@@ -2311,23 +2353,27 @@ pub(super) fn run_server_loop(
             &shared,
             &read_rx,
             &http_backend,
-            true,
+            WorkerDb::Reader,
         ) {
             workers.push(handle);
             read_workers += 1;
         }
     }
-    let have_write_worker = write_worker.is_some();
+    let have_single_workers = write_worker.is_some() && dialog_worker.is_some();
     workers.extend(write_worker);
-    if !have_write_worker || read_workers == 0 {
+    workers.extend(dialog_worker);
+    if !have_single_workers || read_workers == 0 {
         // Dropping the senders ends the workers that did start.
-        drop(read_tx);
-        drop(write_tx);
-        for handle in workers {
-            let _ = handle.join();
-        }
+        drop((read_tx, write_tx, dialog_tx));
+        join_workers(workers);
         return;
     }
+    let queues = Arc::new(Mutex::new(Some(Queues {
+        read: read_tx,
+        write: write_tx,
+        dialog: dialog_tx,
+    })));
+    let uploads = Arc::new(AtomicUsize::new(0));
 
     while !stop.load(Ordering::Relaxed) {
         let request = match server.recv_timeout(Duration::from_millis(150)) {
@@ -2341,94 +2387,28 @@ pub(super) fn run_server_loop(
             }
         };
 
-        let lane = classify_lane(request.method().as_str(), request.url());
-        let queue = if lane == Lane::Write { &write_tx } else { &read_tx };
-        match queue.try_send(Job { request, lane }) {
-            Ok(()) => {}
-            Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => {
-                respond_busy(job.request);
-            }
-        }
-    }
-
-    drop(read_tx);
-    drop(write_tx);
-    for handle in workers {
-        let _ = handle.join();
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_http_request(
-    db: &RusqliteBackend,
-    db_path: Option<&str>,
-    ui_selection: &Arc<UiSelectionState>,
-    sessions: &Arc<SessionManager>,
-    events: &Arc<Mutex<Vec<ConnectorEvent>>>,
-    http_backend: &UreqHttpBackend,
-    mut req: Request,
-) -> std::io::Result<()> {
-    let method = req.method().as_str().to_ascii_uppercase();
-    let raw_url = req.url().to_owned();
-    let (path, raw_query) = match raw_url.split_once('?') {
-        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
-        None => (raw_url, None),
-    };
-    let query = parse_query_map(raw_query.as_deref());
-
-    let mut headers = BTreeMap::new();
-    for h in req.headers() {
-            headers.insert(
-                h.field.to_string().to_ascii_lowercase(),
-                h.value.to_string(),
-            );
-    }
-
-    let body_bytes = match connector_security::read_body(&mut req) {
-        Ok(body) => body,
-        Err(error) => return connector_security::respond_body_error(req, error),
-    };
-
-    let api_req = ApiRequest {
-        method: method.clone(),
-        path: path.clone(),
-        query: query.clone(),
-        headers,
-        body: if body_bytes.is_empty() {
-            None
+        let job = Job::new(request);
+        if job.body_waits() {
+            receive_upload(job, &queues, &uploads);
         } else {
-            Some(body_bytes)
-        },
-    };
-
-    let mut api_res = if let Some(rejected) = connector_security::reject_request(&api_req) {
-        rejected
-    } else if let Some(preflight) = handle_cors_preflight(&api_req) {
-        preflight
-    } else {
-        route_request(
-            db,
-            db_path,
-            ui_selection,
-            sessions,
-            events,
-            http_backend,
-            &api_req,
-            raw_query.as_deref(),
-        )
-    };
-    attach_cors_headers(&api_req, &mut api_res);
-
-        let mut resp =
-            Response::from_data(api_res.body).with_status_code(StatusCode(api_res.status));
-    for (k, v) in api_res.headers {
-        if let Ok(hdr) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-            resp = resp.with_header(hdr);
+            enqueue(&queues, job);
         }
     }
-    req.respond(resp)
+
+    drop(lock_ignoring_poison(&queues).take());
+    join_workers(workers);
 }
 
+fn http_response(req: &ApiRequest, mut res: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
+    attach_cors_headers(req, &mut res);
+    let mut response = Response::from_data(res.body).with_status_code(StatusCode(res.status));
+    for (k, v) in res.headers {
+        if let Ok(header) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            response = response.with_header(header);
+        }
+    }
+    response
+}
 
 fn handle_cors_preflight(req: &ApiRequest) -> Option<ApiResponse> {
     connector_security::handle_cors_preflight(req)
@@ -2553,6 +2533,17 @@ fn route_request(
                 return json_resp(200, &json!({ "opened": true }));
             }
             return json_resp(409, &json!({ "opened": false, "role": "daemon" }));
+        }
+        return json_resp(405, &json!({ "error": "method not allowed" }));
+    }
+    if path == "/api/internal/show-window" {
+        if method == "POST" {
+            // The background daemon has no window to show.
+            let shown = !ui_selection.is_daemon();
+            if shown {
+                ui_selection.request_show_window();
+            }
+            return json_resp(200, &json!({ "shown": shown }));
         }
         return json_resp(405, &json!({ "error": "method not allowed" }));
     }
@@ -2826,22 +2817,14 @@ fn route_request(
 
     // 8b. Local embedded reader endpoints (`GET /reader/snapshot`, `/reader/asset`, `/reader/epub`)
     if method == "GET" || method == "HEAD" {
-        if path == "/reader/snapshot" {
-            let mut res = handle_reader_snapshot(req);
-            if method == "HEAD" {
-                res.body.clear();
-            }
-            return res;
-        }
-        if path == "/reader/asset" {
-            let mut res = handle_reader_asset(req);
-            if method == "HEAD" {
-                res.body.clear();
-            }
-            return res;
-        }
-        if path == "/reader/epub" {
-            let mut res = handle_reader_epub(req);
+        let handler: Option<ReaderHandler> = match path {
+            "/reader/snapshot" => Some(handle_reader_snapshot),
+            "/reader/asset" => Some(handle_reader_asset),
+            "/reader/epub" => Some(handle_reader_epub),
+            _ => None,
+        };
+        if let Some(handler) = handler {
+            let mut res = handler(db, db_path, req);
             if method == "HEAD" {
                 res.body.clear();
             }
@@ -3154,10 +3137,17 @@ fn handle_cite_search(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
                 .items
                 .into_iter()
                 .map(|item| {
-                    let citekey = get_item_detail(db, &item.key)
+                    // The key the library stores, as the cite tools and exports use it.
+                    let citekey = citable_item(db, &item.key)
+                        .and_then(|found| {
+                            let Some(mut found) = found else {
+                                return Ok(None);
+                            };
+                            fill_stored_citation_keys(db, std::slice::from_mut(&mut found))?;
+                            Ok(Some(ensure_item_citekey(&mut found)))
+                        })
                         .ok()
                         .flatten()
-                        .map(|det| generate_bbt_citekey(&Value::Object(det.data), None))
                         .unwrap_or_else(|| item.key.to_ascii_lowercase());
                     json!({
                         "key": item.key,
@@ -5005,9 +4995,39 @@ fn binary_resp(status: u16, content_type: &str, body: Vec<u8>) -> ApiResponse {
     }
 }
 
-const DESKTOP_SNAPSHOT_CSP: &str = "default-src 'none'; img-src 'self' data: blob: https: http:; style-src 'self' 'unsafe-inline' data: blob:; font-src 'self' data: blob:;";
+const DESKTOP_SNAPSHOT_CSP: &str = "default-src 'none'; img-src 'self' data: blob: https: http:; style-src 'self' 'unsafe-inline' data: blob:; font-src 'self' data: blob:; form-action 'none';";
 
-fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
+/// A `/reader/*` route.
+type ReaderHandler = fn(&dyn SqlBackend, Option<&str>, &ApiRequest) -> ApiResponse;
+
+/// For the files a saved page or book loads: they never run script, even opened on their own.
+const ASSET_CSP: &str = "default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'self' data:; form-action 'none'; sandbox allow-same-origin";
+
+/// A `200` from a `/reader/*` route, limited by the Content-Security-Policy `csp`.
+fn reader_resp(content_type: &str, body: Vec<u8>, csp: &str) -> ApiResponse {
+    let mut res = binary_resp(200, content_type, body);
+    res.headers
+        .insert("content-security-policy".to_owned(), csp.to_owned());
+    res.headers
+        .insert("x-content-type-options".to_owned(), "nosniff".to_owned());
+    res
+}
+
+/// Reads a file [`reader_access`] allowed, up to [`MAX_READER_FILE_BYTES`].
+fn read_reader_file(file: &Path) -> std::result::Result<Vec<u8>, ApiResponse> {
+    let failed =
+        |e: std::io::Error| json_resp(500, &json!({ "error": format!("failed to read file: {e}") }));
+    if std::fs::metadata(file).map_err(failed)?.len() > MAX_READER_FILE_BYTES {
+        return Err(json_resp(413, &json!({ "error": "file is too large" })));
+    }
+    std::fs::read(file).map_err(failed)
+}
+
+fn handle_reader_snapshot(
+    db: &dyn SqlBackend,
+    db_path: Option<&str>,
+    req: &ApiRequest,
+) -> ApiResponse {
     let Some(raw_path) = req
         .query
         .get("path")
@@ -5017,28 +5037,14 @@ fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
         return json_resp(400, &json!({ "error": "missing path query parameter" }));
     };
 
-    let path = PathBuf::from(raw_path);
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(_) => return json_resp(404, &json!({ "error": "snapshot file not found" })),
+    let file = match reader_access::attachment_file(db, db_path, raw_path) {
+        Ok(file) => file,
+        Err(refusal) => return refusal.response(),
     };
-    if !meta.is_file() {
-        return json_resp(404, &json!({ "error": "path is not a regular file" }));
-    }
-    if meta.len() > MAX_READER_FILE_BYTES {
-        return json_resp(413, &json!({ "error": "snapshot file is too large" }));
-    }
-
-    let canon = std::fs::canonicalize(&path).unwrap_or(path);
-    let mime = mime_type_for_path(&canon);
-    let bytes = match std::fs::read(&canon) {
-        Ok(b) => b,
-        Err(e) => {
-            return json_resp(
-                500,
-                &json!({ "error": format!("failed to read snapshot: {e}") }),
-            );
-        }
+    let mime = mime_type_for_path(&file);
+    let bytes = match read_reader_file(&file) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
     };
 
     if mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml") {
@@ -5050,7 +5056,8 @@ fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
                 extra_css: None,
             },
         );
-        let html_out = if let Some(parent_dir) = canon.parent() {
+        // The folder as the request named it: the canonical form is `\\?\…` on Windows.
+        let html_out = if let Some(parent_dir) = Path::new(raw_path).parent() {
             let base_str = parent_dir.to_string_lossy();
             rewrite_html_relative_urls(&sanitized.html, |rel| {
                 let (clean_rel, frag) = split_url_fragment(rel);
@@ -5072,10 +5079,14 @@ fn handle_reader_snapshot(req: &ApiRequest) -> ApiResponse {
         } else {
             sanitized.html
         };
-        return binary_resp(200, "text/html; charset=utf-8", html_out.into_bytes());
+        return reader_resp(
+            "text/html; charset=utf-8",
+            html_out.into_bytes(),
+            DESKTOP_SNAPSHOT_CSP,
+        );
     }
 
-    binary_resp(200, mime, bytes)
+    reader_resp(mime, bytes, ASSET_CSP)
 }
 
 fn is_unsafe_relative_asset(rel: &str) -> bool {
@@ -5125,7 +5136,11 @@ fn clean_relative_asset_path(rel: &str) -> Option<PathBuf> {
     Some(rel_buf)
 }
 
-fn handle_reader_asset(req: &ApiRequest) -> ApiResponse {
+fn handle_reader_asset(
+    db: &dyn SqlBackend,
+    db_path: Option<&str>,
+    req: &ApiRequest,
+) -> ApiResponse {
     let Some(raw_base) = req
         .query
         .get("base")
@@ -5147,43 +5162,21 @@ fn handle_reader_asset(req: &ApiRequest) -> ApiResponse {
         return json_resp(403, &json!({ "error": "invalid relative asset path" }));
     };
 
-    let canon_base = match std::fs::canonicalize(raw_base) {
-        Ok(p) if p.is_dir() => p,
-        _ => return json_resp(404, &json!({ "error": "base directory not found" })),
+    let file = match reader_access::attachment_asset(db, db_path, raw_base, &clean_rel) {
+        Ok(file) => file,
+        Err(refusal) => return refusal.response(),
     };
-
-    let candidate = canon_base.join(&clean_rel);
-    let canon_target = match std::fs::canonicalize(&candidate) {
-        Ok(p) => p,
-        Err(_) => return json_resp(404, &json!({ "error": "asset not found" })),
-    };
-
-    if !canon_target.starts_with(&canon_base) {
-            return json_resp(
-                403,
-                &json!({ "error": "asset path escapes base directory" }),
-            );
-    }
-
-    let meta = match std::fs::metadata(&canon_target) {
-        Ok(m) if m.is_file() => m,
-        _ => return json_resp(404, &json!({ "error": "asset is not a regular file" })),
-    };
-    if meta.len() > MAX_READER_FILE_BYTES {
-        return json_resp(413, &json!({ "error": "asset file is too large" }));
-    }
-
-    let mime = mime_type_for_path(&canon_target);
-    match std::fs::read(&canon_target) {
-        Ok(bytes) => binary_resp(200, mime, bytes),
-            Err(e) => json_resp(
-                500,
-                &json!({ "error": format!("failed to read asset: {e}") }),
-            ),
+    match read_reader_file(&file) {
+        Ok(bytes) => reader_resp(mime_type_for_path(&file), bytes, ASSET_CSP),
+        Err(response) => response,
     }
 }
 
-fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
+fn handle_reader_epub(
+    db: &dyn SqlBackend,
+    db_path: Option<&str>,
+    req: &ApiRequest,
+) -> ApiResponse {
     let Some(raw_path) = req
         .query
         .get("path")
@@ -5193,23 +5186,13 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
         return json_resp(400, &json!({ "error": "missing path query parameter" }));
     };
 
-    let path = PathBuf::from(raw_path);
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() => m,
-        _ => return json_resp(404, &json!({ "error": "EPUB file not found" })),
+    let file = match reader_access::attachment_file(db, db_path, raw_path) {
+        Ok(file) => file,
+        Err(refusal) => return refusal.response(),
     };
-    if meta.len() > MAX_READER_FILE_BYTES {
-        return json_resp(413, &json!({ "error": "EPUB file is too large" }));
-    }
-
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => {
-            return json_resp(
-                500,
-                &json!({ "error": format!("failed to read EPUB: {e}") }),
-            );
-        }
+    let bytes = match read_reader_file(&file) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
     };
 
     let limits = zn_epub::ZipLimits {
@@ -5238,7 +5221,7 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
             return json_resp(403, &json!({ "error": "invalid EPUB resource path" }));
         };
         return match archive.read_bytes_case_insensitive(&norm) {
-            Ok(data) => binary_resp(200, zn_epub::guess_mime_type_for_path(&norm), data),
+            Ok(data) => reader_resp(zn_epub::guess_mime_type_for_path(&norm), data, ASSET_CSP),
             Err(zn_epub::EpubError::NotFound(_)) => {
                 json_resp(404, &json!({ "error": "EPUB resource not found" }))
             }
@@ -5262,16 +5245,50 @@ fn handle_reader_epub(req: &ApiRequest) -> ApiResponse {
         }
     };
 
-    let canon_path = std::fs::canonicalize(&path).unwrap_or(path);
-    let epub_path_str = canon_path.to_string_lossy().into_owned();
-    let fallback_title = canon_path
+    let fallback_title = Path::new(raw_path)
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("Book")
-        .to_owned();
+        .unwrap_or("Book");
 
-    let html = render_epub_quiet_paper_html(&book, &epub_path_str, &fallback_title);
-    binary_resp(200, "text/html; charset=utf-8", html.into_bytes())
+    let html = render_epub_quiet_paper_html(&book, raw_path, fallback_title);
+    reader_resp("text/html; charset=utf-8", html.into_bytes(), &epub_page_csp())
+}
+
+/// The only script an e-book page may run: chapter navigation.
+const EPUB_NAV_SCRIPT: &str = r#"
+    (function() {
+      var total = Number(document.body.getAttribute('data-chapters'));
+      var current = 1;
+      var select = document.getElementById('toc-select');
+      function jumpTo(n) {
+        var clamped = Math.max(1, Math.min(total, n));
+        current = clamped;
+        if (select) select.value = 'ch-' + clamped;
+        var el = document.getElementById('ch-' + clamped);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      if (select) {
+        select.addEventListener('change', function() {
+          var m = /^ch-(\d+)$/.exec(select.value);
+          if (m) jumpTo(parseInt(m[1], 10));
+        });
+      }
+      var prev = document.getElementById('prev-ch');
+      var next = document.getElementById('next-ch');
+      if (prev) prev.addEventListener('click', function() { jumpTo(current - 1); });
+      if (next) next.addEventListener('click', function() { jumpTo(current + 1); });
+    })();
+  "#;
+
+/// Lets [`EPUB_NAV_SCRIPT`] run by its hash and nothing else, so a script smuggled in by a book
+/// does not run on the server's origin.
+fn epub_page_csp() -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(EPUB_NAV_SCRIPT.as_bytes());
+    format!(
+        "default-src 'none'; script-src 'sha256-{}'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'self' data:; form-action 'none'; base-uri 'none'",
+        encode_base64(&hasher.finalize())
+    )
 }
 
 fn append_epub_toc_options(
@@ -5540,7 +5557,7 @@ fn render_epub_quiet_paper_html(
   .empty {{ color: var(--muted); text-align: center; padding: 32px 0; }}
 </style>
 </head>
-<body>
+<body data-chapters="{chapter_count}">
   <header class="reader-nav">
     <div class="nav-meta">
       <div class="book-title" dir="auto">{escaped_title}</div>
@@ -5555,30 +5572,7 @@ fn render_epub_quiet_paper_html(
   <main class="book-sheet">
     {chapters_html}
   </main>
-  <script>
-    (function() {{
-      var total = {chapter_count};
-      var current = 1;
-      var select = document.getElementById('toc-select');
-      function jumpTo(n) {{
-        var clamped = Math.max(1, Math.min(total, n));
-        current = clamped;
-        if (select) select.value = 'ch-' + clamped;
-        var el = document.getElementById('ch-' + clamped);
-        if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
-      }}
-      if (select) {{
-        select.addEventListener('change', function() {{
-          var m = /^ch-(\d+)$/.exec(select.value);
-          if (m) jumpTo(parseInt(m[1], 10));
-        }});
-      }}
-      var prev = document.getElementById('prev-ch');
-      var next = document.getElementById('next-ch');
-      if (prev) prev.addEventListener('click', function() {{ jumpTo(current - 1); }});
-      if (next) next.addEventListener('click', function() {{ jumpTo(current + 1); }});
-    }})();
-  </script>
+  <script>{EPUB_NAV_SCRIPT}</script>
 </body>
 </html>"#
     )
@@ -5695,7 +5689,45 @@ fn strip_html_tags(input: &str) -> String {
 #[cfg(test)]
 mod reader_tests {
     use super::*;
+    use zn_db::db::items::{CreateItemOptions, create_item};
     use zn_sync::websync::zip::{ZipWriteEntry, write_zip};
+
+    /// A server over a library in `dir` whose one attachment is the linked `file`.
+    fn serving(dir: &Path, file: &Path, content_type: &str) -> ConnectorServerHandle {
+        let db_path = dir.join("library.sqlite").to_string_lossy().into_owned();
+        {
+            let db = RusqliteBackend::open_library(&db_path).expect("library");
+            let input = json!({
+                "itemType": "attachment",
+                "title": "Attached file",
+                "linkMode": "linked_file",
+                "contentType": content_type,
+            });
+            let item = create_item(
+                &db,
+                input.as_object().expect("object"),
+                None,
+                CreateItemOptions::default(),
+            )
+            .expect("attachment item");
+            let key = item.data["key"].as_str().expect("key").to_owned();
+            db.execute(
+                "UPDATE attachments SET path = ? WHERE item_key = ?",
+                &[
+                    SqlValue::Text(file.to_string_lossy().into_owned()),
+                    SqlValue::Text(key),
+                ],
+            )
+            .expect("record the path");
+        }
+        ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: Some(db_path),
+        })
+        .expect("start connector server")
+    }
 
     #[test]
     fn serves_temp_html_snapshot_and_sibling_assets_and_blocks_traversal() {
@@ -5713,13 +5745,7 @@ mod reader_tests {
         .unwrap();
         std::fs::write(&css_path, "body { color: #23221F; }").unwrap();
 
-        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
-            port: 0,
-            fallback_ephemeral: true,
-            retry_preferred: false,
-            db_path: None,
-        })
-        .expect("start connector server");
+        let mut server = serving(&tmp_dir, &html_path, "text/html");
 
         let enc_html = percent_encode_query_value(&html_path.to_string_lossy());
         let snap_url = format!("{}/reader/snapshot?path={enc_html}", server.base_url());
@@ -5773,6 +5799,53 @@ mod reader_tests {
             traversal_err.is_err(),
             "expected path traversal to be rejected with 4xx"
         );
+
+        // Only files of attachments are served, and no network address is opened.
+        let secret = tmp_dir.join("secret.html");
+        std::fs::write(&secret, "<p>not in the library</p>").unwrap();
+        std::fs::write(tmp_dir.join("id_rsa"), "key").unwrap();
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let status = |route: String| {
+            agent
+                .get(&format!("{}/reader/{route}", server.base_url()))
+                .call()
+                .expect("GET")
+                .status()
+                .as_u16()
+        };
+        let enc_secret = percent_encode_query_value(&secret.to_string_lossy());
+        assert_eq!(status(format!("snapshot?path={enc_secret}")), 403);
+        assert_eq!(status(format!("epub?path={enc_secret}")), 403);
+        assert_eq!(status(format!("asset?base={enc_base}&rel=secret.html")), 403);
+        assert_eq!(status(format!("asset?base={enc_base}&rel=id_rsa")), 403);
+        assert_eq!(status(format!("asset?base={enc_base}&rel=library.sqlite")), 403);
+        for network in [r"\\attacker\share\a.html", "//attacker/share/a.html"] {
+            let enc = percent_encode_query_value(network);
+            assert_eq!(status(format!("snapshot?path={enc}")), 403);
+            assert_eq!(status(format!("asset?base={enc}&rel=a.css")), 403);
+        }
+
+        // A file in the storage folder of an attachment of this library is served.
+        let stored_key = {
+            let db = RusqliteBackend::open_library(
+                &tmp_dir.join("library.sqlite").to_string_lossy(),
+            )
+            .expect("library");
+            db.query_rows("SELECT item_key FROM attachments", &[]).expect("rows")[0]
+                .get_str("item_key")
+                .expect("key")
+                .to_owned()
+        };
+        for (key, expected) in [(stored_key.as_str(), 200), ("NOTAKEY1", 403)] {
+            let folder = tmp_dir.join("storage").join(key);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("page.html"), "<p>stored</p>").unwrap();
+            let enc = percent_encode_query_value(&folder.join("page.html").to_string_lossy());
+            assert_eq!(status(format!("snapshot?path={enc}")), expected, "{key}");
+        }
 
         server.stop();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -5832,13 +5905,7 @@ mod reader_tests {
         let epub_path = tmp_dir.join("book.epub");
         std::fs::write(&epub_path, &epub_bytes).unwrap();
 
-        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
-            port: 0,
-            fallback_ephemeral: true,
-            retry_preferred: false,
-            db_path: None,
-        })
-        .expect("start connector server");
+        let mut server = serving(&tmp_dir, &epub_path, "application/epub+zip");
 
         let enc_epub = percent_encode_query_value(&epub_path.to_string_lossy());
         let url = format!("{}/reader/epub?path={enc_epub}", server.base_url());
@@ -5851,7 +5918,24 @@ mod reader_tests {
             .unwrap_or("")
             .to_owned();
         assert!(ct.starts_with("text/html"), "expected text/html, got {ct}");
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
         let html = resp.into_body().read_to_string().unwrap();
+        // The page's one script is the only one its policy lets run.
+        let script = html
+            .split_once("<script>")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .expect("navigation script")
+            .0;
+        let mut hasher = Sha256::new();
+        hasher.update(script.as_bytes());
+        let allowed = format!("script-src 'sha256-{}';", encode_base64(&hasher.finalize()));
+        assert!(csp.contains(&allowed), "{csp}");
+        assert!(csp.starts_with("default-src 'none';"), "{csp}");
         assert!(html.contains("Sample Monograph"));
         assert!(html.contains("Ada Lovelace"));
         assert!(html.contains("Hello from an EPUB chapter."));
@@ -5890,13 +5974,7 @@ mod reader_tests {
         let latin1_bytes: Vec<u8> = raw_bytes.chars().map(|c| c as u8).collect();
         std::fs::write(&html_path, &latin1_bytes).unwrap();
 
-        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
-            port: 0,
-            fallback_ephemeral: true,
-            retry_preferred: false,
-            db_path: None,
-        })
-        .expect("start connector server");
+        let mut server = serving(&tmp_dir, &html_path, "text/html");
 
         let enc_html = percent_encode_query_value(&html_path.to_string_lossy());
         let snap_url = format!("{}/reader/snapshot?path={enc_html}", server.base_url());
@@ -6012,13 +6090,7 @@ mod reader_tests {
         let epub_path = tmp_dir.join("epub3.epub");
         std::fs::write(&epub_path, &epub_bytes).unwrap();
 
-        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
-            port: 0,
-            fallback_ephemeral: true,
-            retry_preferred: false,
-            db_path: None,
-        })
-        .expect("start connector server");
+        let mut server = serving(&tmp_dir, &epub_path, "application/epub+zip");
 
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -6446,6 +6518,23 @@ mod reader_tests {
         assert_eq!(app_picker_json["opened"], true);
         assert!(ui.take_open_cite_picker_requested());
         assert!(!ui.take_open_cite_picker_requested());
+
+        let show_window = |daemon: bool| -> Value {
+            ui.set_is_daemon(daemon);
+            let request = ureq::http::Request::builder()
+                .method("POST")
+                .uri(format!("{base}/api/internal/show-window"))
+                .body(())
+                .expect("build show-window request");
+            let response = agent.run(request).expect("POST show-window");
+            assert_eq!(response.status().as_u16(), 200);
+            serde_json::from_str(&response.into_body().read_to_string().expect("body"))
+                .expect("json")
+        };
+        assert_eq!(show_window(true)["shown"], false);
+        assert!(!ui.take_show_window_requested());
+        assert_eq!(show_window(false)["shown"], true);
+        assert!(ui.take_show_window_requested());
 
         // Daemon role: GET /api/internal/role -> "daemon", POST /api/internal/handoff -> 200
         ui.set_is_daemon(true);
@@ -7493,10 +7582,15 @@ mod worker_pool_tests {
             ("GET", "/api/browser/db?raw=1"),
             ("POST", "/api/ui/selection"),
             ("OPTIONS", "/api/add/url"),
+            ("GET", "/reader/snapshot?path=a.html"),
         ] {
             assert_eq!(classify_lane(method, url), Lane::Read, "{method} {url}");
         }
         assert_eq!(classify_lane("GET", "/api/ui/selection"), Lane::Selection);
+        assert_eq!(
+            classify_lane("POST", "/connector/document/respond"),
+            Lane::Dialog
+        );
         for (method, url) in [
             ("POST", "/api/add/url"),
             ("POST", "/connector/saveItems"),
@@ -7510,12 +7604,12 @@ mod worker_pool_tests {
     }
 
     #[test]
-    fn stalled_write_does_not_block_reads() {
+    fn stalled_upload_blocks_neither_reads_nor_writes() {
         let db_path = temp_library("stalled-write");
         let mut server = start(&db_path);
         let base = server.base_url();
 
-        // A write whose body never arrives holds the writer lane for as long as the socket lives.
+        // An upload whose body never arrives keeps one thread waiting and no lane.
         let addr = base.trim_start_matches("http://").to_owned();
         let mut stalled = TcpStream::connect(&addr).expect("connect");
         stalled
@@ -7541,9 +7635,39 @@ mod worker_pool_tests {
                 "{path} waited behind the stalled write"
             );
         }
+        let written = ureq::post(format!("{base}/api/ui/reveal"))
+            .header("Content-Type", "application/json")
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(4)))
+            .build()
+            .send(r#"{"key":"ABCD2345"}"#)
+            .expect("a write is answered while the upload stalls");
+        assert_eq!(written.status().as_u16(), 404);
 
-        drop(stalled);
+        // A web page is refused on its headers, large body or not.
+        let mut foreign = TcpStream::connect(&addr).expect("connect");
+        foreign
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .expect("read timeout");
+        foreign
+            .write_all(
+                b"POST /api/items HTTP/1.1\r\nHost: evil.example\r\n\
+                  Content-Type: application/json\r\nContent-Length: 4096\r\n\r\n",
+            )
+            .expect("send headers");
+        foreign.write_all(&[b' '; 4096]).expect("send body");
+        let mut status = [0u8; 12];
+        std::io::Read::read_exact(&mut foreign, &mut status).expect("status line");
+        assert_eq!(&status, b"HTTP/1.1 403");
+
+        let started = std::time::Instant::now();
         server.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "the stalled upload held up shutdown"
+        );
+        drop(stalled);
         remove_library(&db_path);
     }
 

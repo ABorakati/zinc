@@ -32,8 +32,8 @@ mod native {
     use zn_connector_host::frames::{encode_frame, read_frame};
     use zn_connector_host::host::{HostOptions, run_host};
     use zn_core::files::replace::decode_base64;
-    use zn_core::update::manifest::encode_base64;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_services::http_client::encode_base64;
     use zn_services::{ConnectorServerConfig, ConnectorServerHandle};
 
     const CHILD_ENV: &str = "ZN_TEST_RUN_HOST";

@@ -65,7 +65,6 @@ pub struct ExportFullResult {
 }
 
 const REGULAR: &str = "i.item_type NOT IN ('note', 'attachment', 'annotation')";
-const MAX_ITEMS: usize = 5000;
 
 struct Gathered {
     items: Vec<GatheredItem>,
@@ -470,8 +469,7 @@ fn select_export_keys(db: &dyn SqlBackend, scope: &ExportScope) -> Result<Vec<St
                          FROM collection_items ci JOIN items i ON i.key = ci.item_key
                          WHERE ci.collection_key IN (SELECT value FROM json_each(?))
                            AND i.deleted = 0 AND i.parent_key IS NULL AND {REGULAR}
-                         ORDER BY i.date_added, i.key
-                         LIMIT {MAX_ITEMS}"
+                         ORDER BY i.date_added, i.key"
                     ),
                     &[SqlValue::Text(subtree_json)],
                 )
@@ -488,7 +486,7 @@ fn select_export_keys(db: &dyn SqlBackend, scope: &ExportScope) -> Result<Vec<St
                         "SELECT i.key FROM items i
                          WHERE i.deleted = 0 AND i.parent_key IS NULL AND i.library_id = ?
                            AND {REGULAR}
-                         ORDER BY i.date_added, i.key LIMIT {MAX_ITEMS}"
+                         ORDER BY i.date_added, i.key"
                     ),
                     &[SqlValue::Integer(*library)],
                 )
@@ -744,6 +742,21 @@ mod tests {
         assert_eq!(content_type_for("paper.pdf"), Some("application/pdf"));
         assert_eq!(content_type_for("notes.HTML"), Some("text/html"));
         assert_eq!(content_type_for("README"), None);
+    }
+
+    #[test]
+    fn a_library_export_takes_every_item_however_many() {
+        let db = RusqliteBackend::open_in_memory().expect("open");
+        zn_db::migrations::migrate(&db, ":memory:", Default::default()).expect("schema");
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5001)
+             INSERT INTO items(key, item_type, data, date_added, date_modified, library_id)
+             SELECT printf('K%07d', i), 'book', '{}', '2026-01-01T00:00:00Z',
+                    '2026-01-01T00:00:00Z', 1 FROM n",
+        )
+        .expect("seed");
+        let keys = select_export_keys(&db, &ExportScope::Library(1)).expect("keys");
+        assert_eq!(keys.len(), 5001);
     }
 
     #[test]

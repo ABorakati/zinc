@@ -1,5 +1,5 @@
 //! The runtime keeps citations working when the Static Hermes `zinc-citeproc-worker` fails:
-//! dead workers are replaced, engine failures fall back to Hayagriva, style errors are surfaced,
+//! dead workers are replaced, engine failures fall back to citeproc-rs, style errors are surfaced,
 //! failed starts are retried, one-off documents leave open sessions alone, and concurrent edits
 //! to a Rust-side session all apply.
 //!
@@ -107,7 +107,7 @@ fn mock_dead_worker_is_replaced_or_falls_back_cleanly() {
 }
 
 #[test]
-fn mock_runaway_worker_times_out_and_falls_back_to_hayagriva() {
+fn mock_runaway_worker_times_out_and_falls_back_to_citeproc_rs() {
     let rt = CiteRuntime::new();
     let (worker, _) = spawn_mock_worker(Duration::from_millis(200), |op, _| {
         if op == "ping" {
@@ -118,7 +118,7 @@ fn mock_runaway_worker_times_out_and_falls_back_to_hayagriva() {
     });
     let host = install_mock_host(&rt, worker);
     rt.set_citeproc_path(Some(PathBuf::from("__nonexistent_worker_for_fallback__")));
-    // Re-attach the mock host so this call hits the hanging mock and fails over to Hayagriva.
+    // Re-attach the mock host so this call hits the hanging mock and fails over to citeproc-rs.
     {
         let mut slot = rt.worker_slot();
         slot.host = Some(Arc::clone(&host));
@@ -127,7 +127,7 @@ fn mock_runaway_worker_times_out_and_falls_back_to_hayagriva() {
 
     let t = Instant::now();
     let out = cite(&rt);
-    assert_eq!(out.engine_used, CiteRuntimeEngine::Hayagriva);
+    assert_eq!(out.engine_used, CiteRuntimeEngine::CiteprocRs);
     assert!(out.bibliography.contains("Smith"), "{}", out.bibliography);
     assert!(!host.is_alive(), "watchdog must kill and mark timed-out worker dead");
     assert!(t.elapsed() < Duration::from_secs(10));
@@ -155,6 +155,35 @@ fn mock_style_errors_are_reported_not_hidden() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("this style is broken"), "{err:#}");
     assert!(host.is_alive(), "style error must keep the worker alive");
+}
+
+#[test]
+fn mock_session_errors_are_returned_not_reformatted_without_cluster_details() {
+    let rt = CiteRuntime::new();
+    let (worker, _) = spawn_mock_worker(Duration::from_secs(5), |op, _| {
+        Some(match op {
+            "ping" => Ok(ping_ok()),
+            "session" => Err("this style is broken".to_owned()),
+            "format_document" => Ok(json!({
+                "citations": ["(Smith, 2020)", "(Jones, 2019)"],
+                "bibliography": "Smith, A. (2020)."
+            })),
+            _ => Ok(json!(true)),
+        })
+    });
+    install_mock_host(&rt, worker);
+
+    let err = rt
+        .session_open(
+            &key("doc"),
+            CiteRuntimeEngine::CiteprocJs,
+            &items(),
+            &clusters(),
+            &[],
+            true,
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("this style is broken"), "{err:#}");
 }
 
 #[test]
@@ -213,7 +242,7 @@ fn failed_worker_start_respects_backoff_and_recovers() {
     rt.spawn_retry_after = Duration::from_secs(60);
 
     let out = cite(&rt);
-    assert_eq!(out.engine_used, CiteRuntimeEngine::Hayagriva);
+    assert_eq!(out.engine_used, CiteRuntimeEngine::CiteprocRs);
     assert!(!rt.citeproc_available(), "just failed to start");
 
     // Expire backoff deterministically.

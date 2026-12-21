@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::EpubError;
 use crate::snapshot::{
+    push_css, push_end_tag, push_text, escape_html_text,
     HtmlAttribute, HtmlToken, decode_html_entities, escape_html_attr, extract_url_scheme,
     insert_after_html_open_tag, insert_before_head_close_tag, is_drop_subtree_tag,
     is_drop_tag_only, is_event_handler_attr, is_safe_url, sanitize_css_text, serialize_start_tag,
@@ -154,6 +155,10 @@ pub struct RenderedEpubChapter {
     pub resolved_assets: Vec<String>,
 }
 
+/// Deepest element nesting kept by [`parse_xml_document`]. The walkers over the tree (and its
+/// `drop`) recurse, so a hostile book could otherwise overflow the stack and end the process.
+const MAX_XML_DEPTH: usize = 256;
+
 /// Sanitized inner chapter body produced by [`EpubBook::sanitize_chapter_body`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanitizedChapterBody {
@@ -254,7 +259,11 @@ fn parse_xml_document(xml: &str, html_void_aware: bool) -> XmlElement {
                 ..
             } => {
                 let local = local_tag_name(&name);
-                let is_void = self_closing || (html_void_aware && is_html_void_tag(&local));
+                // Past the depth limit an element is kept without children: what it holds
+                // becomes its parent's.
+                let is_void = self_closing
+                    || (html_void_aware && is_html_void_tag(&local))
+                    || stack.len() > MAX_XML_DEPTH;
                 let el = XmlElement {
                     local_name: local,
                     attrs: attrs.into_iter().map(|a| (a.name, a.value)).collect(),
@@ -1092,9 +1101,9 @@ impl EpubBook {
                 HtmlToken::Doctype(_) => {
                     out.push_str("<!DOCTYPE html>");
                 }
-                HtmlToken::Comment(raw) => {
-                    out.push_str(&raw);
-                }
+                // Comments go: a browser ends `<!-->` and `--!>` earlier than the tokenizer
+                // does, which would turn their text into markup.
+                HtmlToken::Comment(_) => {}
                 HtmlToken::Cdata(raw) => {
                     let inner = raw.strip_prefix("<![CDATA[").unwrap_or(&raw);
                     let inner = inner.strip_suffix("]]>").unwrap_or(inner);
@@ -1106,15 +1115,16 @@ impl EpubBook {
                             &mut resolved_assets,
                             &mut HashSet::new(),
                         );
-                        out.push_str(&rewritten);
+                        push_css(&mut out, &rewritten);
                     } else {
-                        out.push_str(inner);
+                        // CDATA content is text, never markup.
+                        out.push_str(&escape_html_text(inner));
                     }
                 }
                 HtmlToken::Text(raw) => {
                     if in_title {
                         title_buffer.push_str(&raw);
-                        out.push_str(&raw);
+                        push_text(&mut out, &raw);
                     } else if in_style {
                         let rewritten = self.resolve_css_asset_urls_data(
                             &raw,
@@ -1123,13 +1133,13 @@ impl EpubBook {
                             &mut resolved_assets,
                             &mut HashSet::new(),
                         );
-                        out.push_str(&rewritten);
+                        push_css(&mut out, &rewritten);
                     } else {
-                        out.push_str(&raw);
+                        push_text(&mut out, &raw);
                     }
                 }
                 HtmlToken::EndTag {
-                    lower_name, raw, ..
+                    name, lower_name, ..
                 } => {
                     if is_drop_subtree_tag(&lower_name) || is_drop_tag_only(&lower_name) {
                         continue;
@@ -1146,7 +1156,7 @@ impl EpubBook {
                         out.push('\n');
                         out.push_str(&reader_style_tag);
                     }
-                    out.push_str(&raw);
+                    push_end_tag(&mut out, &name);
                 }
                 HtmlToken::StartTag {
                     name,
@@ -1500,17 +1510,18 @@ impl EpubBook {
             }
 
             match token {
-                HtmlToken::Pi(_) | HtmlToken::Doctype(_) => {}
-                HtmlToken::Comment(raw) => {
-                    out.push_str(&raw);
-                }
+                // Comments go for the same reason as in `render_chapter`.
+                HtmlToken::Pi(_) | HtmlToken::Doctype(_) | HtmlToken::Comment(_) => {}
                 HtmlToken::Cdata(raw) => {
                     let inner = raw.strip_prefix("<![CDATA[").unwrap_or(&raw);
                     let inner = inner.strip_suffix("]]>").unwrap_or(inner);
                     if in_style {
-                        out.push_str(&rewrite_css_urls_with(inner, &chapter_path, &rewrite_ref));
+                        push_css(
+                            &mut out,
+                            &rewrite_css_urls_with(inner, &chapter_path, &rewrite_ref),
+                        );
                     } else {
-                        out.push_str(inner);
+                        out.push_str(&escape_html_text(inner));
                     }
                 }
                 HtmlToken::Text(raw) => {
@@ -1521,13 +1532,16 @@ impl EpubBook {
                         _ => {}
                     }
                     if in_style {
-                        out.push_str(&rewrite_css_urls_with(&raw, &chapter_path, &rewrite_ref));
+                        push_css(
+                            &mut out,
+                            &rewrite_css_urls_with(&raw, &chapter_path, &rewrite_ref),
+                        );
                     } else {
-                        out.push_str(&raw);
+                        push_text(&mut out, &raw);
                     }
                 }
                 HtmlToken::EndTag {
-                    lower_name, raw, ..
+                    name, lower_name, ..
                 } => {
                     if lower_name == "body" && has_body {
                         in_body = false;
@@ -1561,7 +1575,7 @@ impl EpubBook {
                             first_h2 = Some(clean);
                         }
                     }
-                    out.push_str(&raw);
+                    push_end_tag(&mut out, &name);
                 }
                 HtmlToken::StartTag {
                     name,
@@ -2451,6 +2465,54 @@ body { background: url('../images/fig1.png'); width: expression(alert(1)); -moz-
             .expect("render bodyless ch2");
         assert!(ch2_rendered.html.contains(EPUB_CHAPTER_CSP));
         assert!(ch2_rendered.html.contains("Bodyless chapter 2"));
+    }
+
+    #[test]
+    fn epub_sanitized_chapters_cannot_turn_text_back_into_markup() {
+        let opf = br#"<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+  <manifest><item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+  <spine><itemref idref="c1"/></spine>
+</package>"#;
+        let c1 = br##"<html><body>
+<![CDATA[<script>cdata()</script>]]>
+<!--><script>comment()</script>-->
+<<base>script>joined()</script>
+<svg><title><script>title()</script></title><style><img src=x onerror=style()></style></svg>
+</p x="><script>end()</script>">
+</body></html>"##;
+        let book = parse_epub(build_zip(&[
+            TestZipEntry::stored("META-INF/container.xml", &container_for("content.opf")),
+            TestZipEntry::deflated("content.opf", opf),
+            TestZipEntry::deflated("c1.xhtml", c1),
+        ]))
+        .expect("parse epub");
+
+        let body = book
+            .sanitize_chapter_body(0, |_, _, _| None)
+            .expect("sanitize")
+            .body_html;
+        let rendered = book
+            .render_chapter(0, &RenderChapterOptions::default())
+            .expect("render")
+            .html;
+        for html in [&body, &rendered] {
+            assert!(!html.contains("<script"), "{html}");
+            assert!(!html.contains("<img"), "{html}");
+            assert!(!html.contains("<!--"), "{html}");
+            assert!(html.contains("&lt;script&gt;cdata()&lt;/script&gt;"), "{html}");
+        }
+    }
+
+    #[test]
+    fn a_deeply_nested_document_is_flattened_instead_of_overflowing_the_stack() {
+        fn depth(el: &XmlElement) -> usize {
+            1 + element_children(el).map(depth).max().unwrap_or(0)
+        }
+        let xml = format!("{}deep{}", "<a>".repeat(200_000), "</a>".repeat(200_000));
+        let doc = parse_xml_document(&xml, false);
+        // The `#document` root, the kept levels, and one childless element below them.
+        assert!(depth(&doc) <= MAX_XML_DEPTH + 2, "{}", depth(&doc));
+        assert_eq!(text_content(&doc), "deep");
     }
 
     #[test]

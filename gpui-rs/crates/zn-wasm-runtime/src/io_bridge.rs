@@ -153,6 +153,106 @@ impl HttpBackend for UreqHttpBackend {
     }
 }
 
+/// What one HTTP exchange of a plugin request answered, before any redirect is followed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Hop {
+    pub status: u16,
+    /// Every header line, in order (names in lower case).
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Answers for the request's host with the addresses the caller checked, so a second DNS answer
+/// cannot move the connection. A configured proxy's own name is resolved normally.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+struct CheckedAddresses(Vec<std::net::SocketAddr>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ureq::unversioned::resolver::Resolver for CheckedAddresses {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        if let Some(proxy) = config.proxy() {
+            if uri.host() == Some(proxy.host()) && uri.port_u16().is_none_or(|p| p == proxy.port()) {
+                return ureq::unversioned::resolver::DefaultResolver::default()
+                    .resolve(uri, config, timeout);
+            }
+        }
+        let mut out = self.empty();
+        for address in self.0.iter().take(16) {
+            out.push(*address);
+        }
+        if out.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+/// Sends one request to `addresses` and returns the answer without following redirects. With
+/// `direct`, no proxy is used. A body over `max_body` bytes is an error.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_pinned(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    addresses: Vec<std::net::SocketAddr>,
+    direct: bool,
+    max_body: u64,
+) -> std::result::Result<Hop, ureq::Error> {
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .user_agent(concat!("Zinc/", env!("CARGO_PKG_VERSION")))
+        .http_status_as_error(false)
+        .max_redirects(0);
+    if direct {
+        config = config.proxy(None);
+    }
+    let agent = ureq::Agent::with_parts(
+        config.build(),
+        ureq::unversioned::transport::DefaultConnector::default(),
+        CheckedAddresses(addresses),
+    );
+    let mut request = ureq::http::Request::builder().method(method).uri(url);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let mut response = match body {
+        Some(body) => agent.run(request.body(body)?),
+        None if matches!(method, "POST" | "PUT" | "PATCH") => {
+            let empty: &[u8] = &[];
+            agent.run(request.body(empty)?)
+        }
+        None => agent.run(request.body(())?),
+    }?;
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+        })
+        .collect();
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(max_body)
+        .read_to_vec()?;
+    Ok(Hop {
+        status,
+        headers,
+        body,
+    })
+}
+
 /// Auto-detects bibliographic format (`bibtex`, `ris`, `csljson`, `endnote-xml`,
 /// `pubmed-nbib`, `mods`, `rdf`, or Zotero `csv`) and parses into Zotero item JSON values.
 pub fn import_text_auto(input: &str) -> Result<Vec<Value>> {

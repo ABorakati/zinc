@@ -1085,17 +1085,23 @@ pub fn configured_feed_url(channel: &str) -> Option<String> {
     )
 }
 
-/// Resolve the configured base64 Ed25519 update public key (`ZN_UPDATE_PUBKEY` env or compile-time).
-pub fn configured_public_key() -> Option<String> {
-    let env_key = std::env::var("ZN_UPDATE_PUBKEY").ok();
-    let candidate = env_key.as_deref().or(option_env!("ZN_UPDATE_PUBKEY"))?;
-    let trimmed = candidate.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+/// The committed public half of the release key.
+const RELEASE_PUBKEY: &str = include_str!("../../../assets/update-pubkey.txt");
+
+/// The base64 Ed25519 key updates are verified with, fixed when Zinc is built: `ZN_UPDATE_PUBKEY`
+/// (CI passes an unset variable as an empty string), else the committed release key. It is never
+/// read from the running environment, where any program could name its own key.
+pub fn configured_public_key() -> Option<&'static str> {
+    option_env!("ZN_UPDATE_PUBKEY")
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .or_else(|| Some(RELEASE_PUBKEY.trim()).filter(|key| !key.is_empty()))
 }
+
+/// Why a build without a key installs nothing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const NO_UPDATE_KEY_MESSAGE: &str = "This copy of Zinc has no update key, so it cannot \
+check that an update is genuine. Download the new version by hand from the Zinc website.";
 
 /// Default local directory for downloaded verified update installers.
 pub fn default_updates_dir() -> PathBuf {
@@ -1155,6 +1161,18 @@ fn updater_agent(timeout: Duration) -> Agent {
 #[cfg(not(target_arch = "wasm32"))]
 fn fetch_manifest_text(feed_url: &str) -> Result<String, UpdateError> {
     assert_secure_url(feed_url)?;
+    fetch_text(feed_url)
+}
+
+/// A small UTF-8 text file, at most [`MAX_MANIFEST_BYTES`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fetch_text(feed_url: &str) -> Result<String, UpdateError> {
+    fetch_text_up_to(feed_url, MAX_MANIFEST_BYTES)
+}
+
+/// A UTF-8 text document of at most `max_bytes`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fetch_text_up_to(feed_url: &str, max_bytes: u64) -> Result<String, UpdateError> {
     let agent = updater_agent(Duration::from_secs(20));
     let resp = agent
         .get(feed_url)
@@ -1176,11 +1194,9 @@ fn fetch_manifest_text(feed_url: &str) -> Result<String, UpdateError> {
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
-        && len > MAX_MANIFEST_BYTES
+        && len > max_bytes
     {
-        return Err(UpdateError::TooLarge {
-            max_bytes: MAX_MANIFEST_BYTES,
-        });
+        return Err(UpdateError::TooLarge { max_bytes });
     }
 
     let mut reader = resp.into_body().into_reader();
@@ -1193,10 +1209,8 @@ fn fetch_manifest_text(feed_url: &str) -> Result<String, UpdateError> {
         if n == 0 {
             break;
         }
-        if (bytes.len() as u64) + (n as u64) > MAX_MANIFEST_BYTES {
-            return Err(UpdateError::TooLarge {
-                max_bytes: MAX_MANIFEST_BYTES,
-            });
+        if (bytes.len() as u64) + (n as u64) > max_bytes {
+            return Err(UpdateError::TooLarge { max_bytes });
         }
         bytes.extend_from_slice(&buf[..n]);
     }
@@ -1223,38 +1237,14 @@ fn check_for_update_from_url(
         Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
     };
 
-    let manifest = match public_key {
-        Some(pk) => match verify_manifest_with(&raw, pk, verifier) {
-            Ok(m) => m,
-            Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
-        },
-        None => {
-            let parsed: UpdateManifest = match serde_json::from_str(&raw) {
-                Ok(m) => m,
-                Err(e) => {
-                    return UpdateCheckOutcome::Error(
-                        UpdateError::Malformed(format!("invalid JSON: {e}")).to_string(),
-                    );
-                }
-            };
-            let normalized = match validate_manifest_shape(&parsed) {
-                Ok(m) => m,
-                Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
-            };
-            // Always verify that the signature is a well-formed 64-byte base64 Ed25519 signature.
-            match decode_base64(&normalized.signature) {
-                Ok(sig) if sig.len() == 64 && !sig.iter().all(|&b| b == 0) => {}
-                _ => {
-                    return UpdateCheckOutcome::Error(
-                        UpdateError::BadSignature(
-                            "the manifest signature must be a 64-byte Ed25519 signature".to_owned(),
-                        )
-                        .to_string(),
-                    );
-                }
-            }
-            normalized
-        }
+    let Some(public_key) = public_key else {
+        return UpdateCheckOutcome::Error(
+            UpdateError::Disabled(NO_UPDATE_KEY_MESSAGE.to_owned()).to_string(),
+        );
+    };
+    let manifest = match verify_manifest_with(&raw, public_key, verifier) {
+        Ok(m) => m,
+        Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
     };
 
     if let Err(err) = assert_manifest_platform(&manifest, expected_platform) {
@@ -1290,11 +1280,10 @@ pub fn check_for_update(current_version: &str, channel: &str) -> UpdateCheckOutc
             "Automatic updates are not supported on this platform.".to_owned(),
         );
     };
-    let pubkey = configured_public_key();
     check_for_update_from_url(
         &feed_url,
         current_version,
-        pubkey.as_deref(),
+        configured_public_key(),
         platform,
         &Ed25519Verifier,
     )
@@ -1718,6 +1707,35 @@ mod tests {
         assert_eq!(m.version, "0.3.1+011b954c-20261203");
         let changed = feed.replace("54794655", "54794656");
         assert!(matches!(verify_manifest(&changed, pk), Err(UpdateError::BadSignature(_))));
+    }
+
+    #[test]
+    fn a_build_without_a_key_refuses_every_update() {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind local test server");
+        let url = format!(
+            "http://127.0.0.1:{}/latest.json",
+            server.server_addr().to_ip().expect("ip addr").port()
+        );
+        // Well formed, with a signature of the right length that nobody can check.
+        let manifest = sample_manifest("https://updates.example.org/Zinc.exe", b"payload");
+        let body = serde_json::to_string(&manifest).expect("manifest");
+        let worker = thread::spawn(move || {
+            if let Ok(request) = server.recv() {
+                let _ = request.respond(tiny_http::Response::from_string(body));
+            }
+        });
+        let outcome = check_for_update_from_url(
+            &url,
+            "0.1.0",
+            None,
+            manifest_platform(&manifest),
+            &Ed25519Verifier,
+        );
+        worker.join().expect("server");
+        let UpdateCheckOutcome::Error(message) = outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert_eq!(message, NO_UPDATE_KEY_MESSAGE);
     }
 
     #[test]

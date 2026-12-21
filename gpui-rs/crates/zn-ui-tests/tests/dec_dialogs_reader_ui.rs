@@ -854,7 +854,8 @@ fn epub_attachment_tab_opens_serves_and_mounts_cleanly(cx: &mut TestAppContext) 
         port: 0,
         fallback_ephemeral: true,
         retry_preferred: false,
-        db_path: None,
+        // The reader page serves only files that belong to an attachment of this library.
+        db_path: Some(fixture.db_path_str().unwrap().to_owned()),
     })
     .expect("start loopback connector server");
     let port = server.port();
@@ -932,7 +933,7 @@ fn epub_attachment_tab_opens_serves_and_mounts_cleanly(cx: &mut TestAppContext) 
         assert!(web_view.read_with(vcx, |v, _| v.native_view_ready_for_test()));
     }
 
-    // Verify ReaderView handles the EPUB path gracefully without panicking if mounted directly.
+    // A ReaderView mounted on an EPUB (the app opens those in a web tab) says it cannot open it.
     {
         let rv_state = state.clone();
         let epub_path_for_rv = epub_path_str.clone();
@@ -947,12 +948,12 @@ fn epub_attachment_tab_opens_serves_and_mounts_cleanly(cx: &mut TestAppContext) 
         });
         for _ in 0..50 {
             vcx.run_until_parked();
-            if vcx.read(|cx| reader.read(cx).is_ready_for_test()) {
+            if vcx.read(|cx| reader.read(cx).load_error_for_test().is_some()) {
                 break;
             }
             vcx.executor().advance_clock(Duration::from_millis(100));
         }
-        assert!(vcx.read(|cx| reader.read(cx).is_ready_for_test()));
+        assert!(vcx.read(|cx| reader.read(cx).load_error_for_test().is_some()));
         draw_frames(vcx, &reader, 960.0, 700.0, 2);
     }
 

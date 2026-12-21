@@ -34,7 +34,7 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::tags::add_tags;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_sync::import::zotero::rebuild_search_index;
+use zn_search::search::fts::rebuild_search_index;
 
 use crate::http_client::percent_encode;
 

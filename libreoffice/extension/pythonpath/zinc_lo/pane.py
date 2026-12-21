@@ -148,9 +148,12 @@ class Pane:
                 continue
             if msg.get("pane") == "ready":
                 self.main.post(self._on_ready)
+            elif msg.get("pane") == "detached":
+                self.main.post(self.lodoc.reset_batch)  # the page is gone: end any edit it left open
             elif "method" in msg:
                 self.main.post(lambda m=msg: self._handle(m))
         log("pane process ended")
+        self.main.post(self.lodoc.reset_batch)
 
     def _handle(self, req):
         rid = req.get("id")

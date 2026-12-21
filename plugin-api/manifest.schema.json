@@ -351,12 +351,13 @@
       "x-risk": {
         "low": [
           "library.read", "library.cite", "library.cite.styles", "library.fulltext.read",
-          "clipboard.write", "shell.open-url", "shell.reveal",
+          "clipboard.write", "shell.reveal",
           "ui.theme", "ui.navigate", "reader.ui", "reader.themes", "note-editor.control", "note-editor.ui"
         ],
         "medium": [
           "library.write", "library.trash", "library.files.read", "library.files.paths", "library.translate", "library.sync", "library.fulltext.write",
           "plugins.read", "prefs.app-read",
+          "shell.open-url",
           "ui.windows", "ui.drop",
           "mcp.expose",
           "reader.read", "reader.control", "annotations.read", "annotations.write", "note-editor.read", "note-editor.write"

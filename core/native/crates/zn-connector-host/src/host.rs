@@ -398,7 +398,8 @@ mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use zn_core::update::manifest::encode_base64;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
 
     use crate::frames::{encode_frame, FrameReader};
 
@@ -470,8 +471,8 @@ mod tests {
         let db_str = db.to_string_lossy().into_owned();
         RusqliteBackend::open_library(&db_str).unwrap();
 
-        let payload_b64 = encode_base64(br#"{"kind":"library"}"#);
-        let spaces_b64 = encode_base64(&vec![b' '; 60]);
+        let payload_b64 = BASE64.encode(br#"{"kind":"library"}"#);
+        let spaces_b64 = BASE64.encode(vec![b' '; 60]);
         let sel = |uid: &str, id: u64| {
             json!({
                 "t": "req",

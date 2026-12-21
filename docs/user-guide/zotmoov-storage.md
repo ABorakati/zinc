@@ -66,6 +66,7 @@ Right-click an item and use the **Attachment Files** submenu:
 - OneDrive files that are online-only are skipped, not downloaded.
 - Files that cannot be moved (for example a file open in another program) are skipped and reported with a reason.
 - Zinc stores these settings in its configuration file (`*.config.json`) next to `library.sqlite`.
+- Renaming, including automatic naming of new items, leaves files in Zotero's own storage folder unchanged. Zinc reports them as skipped.
 
 ## Related
 

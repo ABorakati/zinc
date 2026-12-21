@@ -753,11 +753,23 @@ fn apply_pdf_load_error_state(
     *loading = false;
     *password_required = true;
     *needs_password_focus = true;
-    *password_error = match err {
-        PdfLoadError::PasswordRequired => None,
-        PdfLoadError::WrongPassword => Some("Incorrect password. Please try again.".into()),
-        PdfLoadError::Other(msg) | PdfLoadError::Unreadable(msg) => Some(msg),
-    };
+    *password_error = matches!(err, PdfLoadError::WrongPassword).then(|| err.to_string());
+}
+
+/// Open the document for the reader. The sample document stands in for a file that cannot be
+/// read only in the demo library; otherwise the reader says what is wrong.
+fn open_for_reader(
+    file_path: Option<&str>,
+    title: &str,
+    password: Option<&str>,
+    demo_library: bool,
+) -> Result<PdfDocumentData, PdfLoadError> {
+    match PdfDocumentData::try_load_header(file_path, title, password) {
+        Err(PdfLoadError::Other(_)) if demo_library && password.is_none() => {
+            Ok(PdfDocumentData::load(None, title))
+        }
+        result => result,
+    }
 }
 
 fn selection_anchor_rect(sel: &TextSelection) -> NormalizedRect {
@@ -1441,7 +1453,10 @@ pub struct ReaderView {
     pending_saved_scroll_y: f32,
     pub(crate) annotations: Vec<ReaderAnnotation>,
     annotation_store: AnnotationStore,
-    next_user_ann_id: usize,
+    /// Why these annotations may not be changed, `None` when they may.
+    pub(crate) annotations_lock: Option<String>,
+    /// The last [`AppState::annotations_revision`] taken over, to notice an undo or redo.
+    seen_annotations_revision: u64,
 
     pub(crate) sidebar_open: bool,
     pub(crate) sidebar_tab: SidebarTab,
@@ -1458,7 +1473,8 @@ pub struct ReaderView {
     spread_mode: SpreadMode,
     scroll_mode: ScrollMode,
     pending_page_op: Option<PageOpConfirm>,
-    page_op_busy: bool,
+    /// A page change or a save into the PDF is writing the file.
+    file_write_busy: bool,
     reading_view: bool,
     pub(crate) reading_font_size: f32,
 
@@ -1819,6 +1835,9 @@ impl ReaderView {
             flush_reader_sessions_now();
             view.annotation_store
                 .flush(&view.state, &view.attachment_key, cx);
+            view.state.update(cx, |state, cx| {
+                state.index_reader_annotations_now(&view.attachment_key, cx);
+            });
         }))
         .detach();
 
@@ -2102,6 +2121,18 @@ impl ReaderView {
             if this.needs_live_ref_matching() {
                 this.ensure_refs_matched_to_library(cx);
             }
+            let (lock, revision) = {
+                let state = st.read(cx);
+                (
+                    state.reader_annotations_lock(&this.attachment_key),
+                    state.annotations_revision,
+                )
+            };
+            this.annotations_lock = lock;
+            if revision != this.seen_annotations_revision {
+                this.seen_annotations_revision = revision;
+                this.refresh_annotations(cx);
+            }
             this.apply_pending_reader_jump(cx);
             this.apply_pending_sidebar_tab(cx);
             cx.notify();
@@ -2120,7 +2151,17 @@ impl ReaderView {
             0,
         );
 
+        let (annotations_lock, seen_annotations_revision) = {
+            let state = state.read(cx);
+            (
+                state.reader_annotations_lock(&attachment_key),
+                state.annotations_revision,
+            )
+        };
+
         let mut view = Self {
+            annotations_lock,
+            seen_annotations_revision,
             attachment_key,
             title,
             file_path,
@@ -2140,7 +2181,6 @@ impl ReaderView {
             pending_saved_scroll_y: saved_scroll_y,
             annotations: Vec::new(),
             annotation_store: AnnotationStore::default(),
-            next_user_ann_id: 1,
             sidebar_open: initial_sidebar_open,
             sidebar_tab: initial_sidebar_tab,
             last_viewport_narrow: false,
@@ -2155,7 +2195,7 @@ impl ReaderView {
             spread_mode,
             scroll_mode,
             pending_page_op: None,
-            page_op_busy: false,
+            file_write_busy: false,
             reading_view,
             reading_font_size: initial_reading_options.font_size,
             active_tool: None,
@@ -2334,7 +2374,7 @@ impl ReaderView {
         let path_for_load = self.file_path.clone();
         let title_for_load = self.title.clone();
         let password_for_p2 = password.clone();
-        let has_password_attempt = password.is_some();
+        let demo_library = self.state.read(cx).is_demo;
         let layout_cache = self.reading_cache.borrow().layout_cache();
         let open_in_reading_view = self.reading_view;
         #[cfg(not(target_arch = "wasm32"))]
@@ -2356,20 +2396,13 @@ impl ReaderView {
             let phase1 = cx
                 .background_executor()
                 .spawn(async move {
-                    let doc_res = PdfDocumentData::try_load_header(
+                    let doc = Arc::new(open_for_reader(
                         path_for_load.as_deref(),
                         &title_for_load,
                         password.as_deref(),
-                    );
-                    let doc = match doc_res {
-                        Ok(doc) => Arc::new(doc),
-                        Err(PdfLoadError::Other(_)) if !has_password_attempt => {
-                            // Preserve synthetic demo fallback when opening missing or non-PDF
-                            // paths (such as test fixtures without a PDF file on disk).
-                            Arc::new(PdfDocumentData::load(None, &title_for_load))
-                        }
-                        Err(err) => return Err(err),
-                    };
+                        demo_library,
+                    )?);
+                    let page_spaces = doc.page_spaces();
                     #[cfg(not(target_arch = "wasm32"))]
                     let stored_annotations_bg: Option<Vec<serde_json::Value>> =
                         bg_ann_target.and_then(|(db_path, att_key)| {
@@ -2384,7 +2417,7 @@ impl ReaderView {
                         let _ = bg_ann_target;
                         None
                     };
-                    Ok((doc, stored_annotations_bg))
+                    Ok::<_, PdfLoadError>((doc, page_spaces, stored_annotations_bg))
                 })
                 .await;
 
@@ -2393,7 +2426,7 @@ impl ReaderView {
                     return;
                 }
                 match phase1 {
-                    Ok((doc, stored_annotations_bg)) => {
+                    Ok((doc, page_spaces, stored_annotations_bg)) => {
                         view.pdf_password_required = false;
                         view.pdf_password_error = None;
                         view.needs_password_focus = false;
@@ -2406,24 +2439,16 @@ impl ReaderView {
                                 .reader_annotations(&view.attachment_key)
                                 .unwrap_or_default()
                         });
+                        let hidden = view
+                            .state
+                            .read(cx)
+                            .hidden_reader_annotations(&view.attachment_key);
                         view.annotations = view.annotation_store.load(
                             &doc.annotations,
                             &stored_annotations,
-                            &doc.page_dims,
+                            hidden,
+                            page_spaces,
                         );
-                        view.next_user_ann_id = view
-                            .annotations
-                            .iter()
-                            .filter_map(|annotation| {
-                                ["USER_ANN_", "USER_INK_", "USER_AREA_"]
-                                    .iter()
-                                    .find_map(|prefix| annotation.id.strip_prefix(prefix))
-                                    .and_then(|suffix| suffix.parse::<usize>().ok())
-                            })
-                            .max()
-                            .unwrap_or(0)
-                            .saturating_add(1);
-                        let phase1_ann_count = view.annotations.len();
 
                         let page_count = doc.page_count();
                         let saved_order = &view.pending_saved_order;
@@ -2485,14 +2510,15 @@ impl ReaderView {
                             let phase2 = cx
                                 .background_executor()
                                 .spawn(async move {
-                                    let enriched_doc =
+                                    let (enriched_doc, embedded_rows) =
                                         if base_doc.is_demo || base_doc.is_plugin_document() {
-                                            base_doc
+                                            (base_doc, None)
                                         } else {
-                                            Arc::new(base_doc.enrich_from_header(
+                                            let (doc, rows) = base_doc.enrich_from_header(
                                                 &title_for_p2,
                                                 password_for_p2.as_deref(),
-                                            ))
+                                            );
+                                            (Arc::new(doc), rows)
                                         };
                                     let mut refs = extract_references_from_pdf(&enriched_doc);
                                     let figures = extract_figures_from_pdf(&enriched_doc);
@@ -2561,6 +2587,7 @@ impl ReaderView {
                                     };
                                     (
                                         enriched_doc,
+                                        embedded_rows,
                                         refs,
                                         figures,
                                         cited_by,
@@ -2577,6 +2604,7 @@ impl ReaderView {
                                 }
                                 let (
                                     enriched_doc,
+                                    embedded_rows,
                                     mut refs,
                                     figures,
                                     mut cited_by,
@@ -2616,28 +2644,20 @@ impl ReaderView {
                                 };
                                 view.doc_intel = intel;
 
-                                if !enriched_doc.annotations.is_empty()
-                                    && view.annotations.len() == phase1_ann_count
-                                {
-                                    view.annotations = view.annotation_store.load(
-                                        &enriched_doc.annotations,
-                                        &stored_annotations,
-                                        &enriched_doc.page_dims,
+                                if let Some(rows) = embedded_rows {
+                                    let state = view.state.read(cx);
+                                    let attachment_key = &view.attachment_key;
+                                    view.annotation_store.merge_embedded(
+                                        rows,
+                                        |file_id| {
+                                            state.embedded_reader_annotation_key(
+                                                attachment_key,
+                                                file_id,
+                                                file_id.starts_with(zn_pdf_annot::DERIVED_ID_PREFIX),
+                                            )
+                                        },
+                                        &mut view.annotations,
                                     );
-                                    view.next_user_ann_id = view
-                                        .annotations
-                                        .iter()
-                                        .filter_map(|annotation| {
-                                            ["USER_ANN_", "USER_INK_", "USER_AREA_"]
-                                                .iter()
-                                                .find_map(|prefix| {
-                                                    annotation.id.strip_prefix(prefix)
-                                                })
-                                                .and_then(|suffix| suffix.parse::<usize>().ok())
-                                        })
-                                        .max()
-                                        .unwrap_or(0)
-                                        .saturating_add(1);
                                 }
 
                                 // Swap in the enriched document sharing the exact same
@@ -2645,6 +2665,8 @@ impl ReaderView {
                                 // tile registrations started during Phase 1.
                                 let doc_ptr = Arc::as_ptr(&enriched_doc) as usize;
                                 view.doc = Some(Arc::clone(&enriched_doc));
+                                // Writes the removed annotations the file no longer has.
+                                view.save_annotations(cx);
                                 view.find_ui.index = find_results::FindIndex::default();
                                 view.ensure_reading_figures();
                                 if let Some(prebuilt) = prebuilt_reading {
@@ -2699,13 +2721,7 @@ impl ReaderView {
                         })
                         .detach();
                     }
-                    Err(PdfLoadError::Unreadable(message)) => {
-                        view.loading = false;
-                        view.analysis_ready = true;
-                        view.load_error = Some(message);
-                        cx.notify();
-                    }
-                    Err(err) => {
+                    Err(err @ (PdfLoadError::PasswordRequired | PdfLoadError::WrongPassword)) => {
                         apply_pdf_load_error_state(
                             err,
                             &mut view.loading,
@@ -2714,6 +2730,12 @@ impl ReaderView {
                             &mut view.needs_password_focus,
                         );
                         view.analysis_ready = true;
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.loading = false;
+                        view.analysis_ready = true;
+                        view.load_error = Some(err.to_string());
                         cx.notify();
                     }
                 }
@@ -2731,7 +2753,7 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Shown instead of the pages when an extension recognised the file but could not read it.
+    /// Shown instead of the pages when the file cannot be opened.
     fn render_load_error(&self, theme: &ThemeTokens, message: String) -> Div {
         let card = div()
             .id("reader-load-error")
@@ -4516,7 +4538,10 @@ impl ReaderView {
         if self.refuse_pdf_only_action("Changing pages", cx) {
             return;
         }
-        if self.page_op_busy || self.file_path.is_none() || self.doc.as_ref().is_none_or(|d| d.is_demo) {
+        if self.refuse_while_writing(cx) {
+            return;
+        }
+        if self.file_path.is_none() || self.doc.as_ref().is_none_or(|d| d.is_demo) {
             self.state.update(cx, |state, cx| {
                 state.toast(
                     "This document cannot be changed",
@@ -4542,6 +4567,16 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// Say so and return `true` while the PDF file is still being written.
+    fn refuse_while_writing(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.file_write_busy {
+            self.state.update(cx, |state, cx| {
+                state.toast("The PDF is still being saved", None, ToastKind::Info, cx);
+            });
+        }
+        self.file_write_busy
+    }
+
     fn rotate_current_page(&mut self, delta_deg: i16, cx: &mut Context<Self>) {
         self.request_page_op(
             PageOpConfirm::Rotate {
@@ -4556,23 +4591,29 @@ impl ReaderView {
     }
 
     fn confirm_page_op(&mut self, cx: &mut Context<Self>) {
+        if self.file_write_busy {
+            return;
+        }
         let Some(op) = self.pending_page_op.take() else {
             return;
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let (Some(path), Some(doc)) = (self.file_path.clone(), self.doc.clone()) else {
-                self.page_op_busy = false;
+            let (Some(path), Some(doc)) = (self.file_path.clone(), self.doc.as_ref()) else {
                 return;
             };
+            let password = doc.password();
             let title = self.title.clone();
             let raw_page = self.raw_page_index(self.current_page);
-            self.page_op_busy = true;
+            self.file_write_busy = true;
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let result = cx
                     .background_executor()
                     .spawn(async move {
-                        let bytes = doc.bytes.to_vec();
+                        // The file as it is now: annotations may have been saved into it
+                        // since it was opened.
+                        let bytes = std::fs::read(&path)
+                            .map_err(|err| format!("Could not read PDF file: {err}"))?;
                         let (updated, mapping) = match op {
                             PageOpConfirm::Rotate { turns } => (
                                 rotate_pages_in_pdf(&bytes, &[raw_page], turns as i32)?,
@@ -4580,25 +4621,28 @@ impl ReaderView {
                             ),
                             PageOpConfirm::Delete => delete_pages_in_pdf(&bytes, &[raw_page])?,
                         };
-                        let _backup = controls::FileSwap::replace(&path, &updated)
+                        let swap = controls::FileSwap::replace(&path, &updated)
                             .map_err(|err| err.to_string())?;
-                        let reloaded = Arc::new(PdfDocumentData::load(Some(&path), &title));
-                        Ok::<_, String>((reloaded, mapping))
+                        match PdfDocumentData::try_load(Some(&path), &title, password.as_deref()) {
+                            Ok(reloaded) => {
+                                swap.finish();
+                                let spaces = reloaded.page_spaces();
+                                Ok::<_, String>((Arc::new(reloaded), mapping, spaces))
+                            }
+                            Err(err) => {
+                                swap.roll_back().map_err(|restore| {
+                                    format!("{err} The original could not be restored: {restore}")
+                                })?;
+                                Err(err.to_string())
+                            }
+                        }
                     })
                     .await;
                 let _ = this.update(cx, |view, cx| {
-                    view.page_op_busy = false;
+                    view.file_write_busy = false;
                     match result {
-                        Ok((doc, mapping)) => {
+                        Ok((doc, mapping, spaces)) => {
                             if !mapping.is_empty() {
-                                view.annotations.retain_mut(|annotation| {
-                                    let Some(Some(page)) = mapping.get(annotation.page_index) else {
-                                        return false;
-                                    };
-                                    annotation.page_index = *page;
-                                    true
-                                });
-                                view.schedule_annotation_save(cx);
                                 view.current_page = mapping
                                     .get(raw_page)
                                     .and_then(|page| *page)
@@ -4611,6 +4655,9 @@ impl ReaderView {
                             view.doc_generation = view.doc_generation.wrapping_add(1);
                             view.refresh_tile_doc_registration();
                             view.clear_all_caches_for_document_reload();
+                            view.annotation_store
+                                .repage(&mapping, spaces, &mut view.annotations);
+                            view.save_annotations(cx);
                             view.sync_active_page_label(cx);
                             if !view.find_query.trim().is_empty() {
                                 let q = view.find_query.clone();
@@ -4636,7 +4683,7 @@ impl ReaderView {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = op;
-            self.page_op_busy = false;
+            self.file_write_busy = false;
             self.state.update(cx, |state, cx| {
                 state.toast("PDF editing is unavailable in the browser", None, ToastKind::Info, cx);
             });
@@ -4686,25 +4733,9 @@ impl ReaderView {
 
     fn save_popup_annotation_comment(&mut self, ann_id: String, cx: &mut Context<Self>) {
         let new_comment = self.popup_comment_input.read(cx).text().trim().to_owned();
-        let mut undo_change = None;
-        if let Some(annotation) = self.annotations.iter_mut().find(|annotation| annotation.id == ann_id) {
-            let before = self
-                .doc
-                .as_ref()
-                .filter(|d| !d.is_demo)
-                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
+        self.edit_annotation(&ann_id, "Edit annotation comment", cx, |annotation| {
             annotation.comment = new_comment;
-            let after = self
-                .doc
-                .as_ref()
-                .filter(|d| !d.is_demo)
-                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
-            undo_change = Some((before, after));
-        }
-        if let Some((before, after)) = undo_change {
-            self.record_annotation_undo("Edit annotation comment", before, after, cx);
-        }
-        self.schedule_annotation_save(cx);
+        });
         self.popup_editing_comment = false;
         cx.notify();
     }
@@ -4796,28 +4827,15 @@ impl ReaderView {
                 cx.notify();
             }
             AnnotationPopupAction::SetColor { id, color } => {
-                let mut undo_change = None;
-                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
-                    let before = self
-                        .doc
-                        .as_ref()
-                        .filter(|d| !d.is_demo)
-                        .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-                    ann.color = color;
-                    let after = self
-                        .doc
-                        .as_ref()
-                        .filter(|d| !d.is_demo)
-                        .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-                    undo_change = Some((before, after));
-                }
-                if let Some((before, after)) = undo_change {
-                    self.record_annotation_undo("Change annotation color", before, after, cx);
-                }
-                self.schedule_annotation_save(cx);
+                self.edit_annotation(&id, "Change annotation color", cx, |annotation| {
+                    annotation.color = color;
+                });
                 cx.notify();
             }
             AnnotationPopupAction::StartEditComment(id) => {
+                if self.refuse_locked_annotations(cx) {
+                    return;
+                }
                 let existing = self
                     .annotations
                     .iter()
@@ -4907,10 +4925,21 @@ impl ReaderView {
         let Some((ux, uy)) = self.point_on_page(page_index, ev.position) else {
             return;
         };
+        let changes_annotations = matches!(
+            self.active_tool,
+            Some(
+                AnnotationTool::Eraser
+                    | AnnotationTool::Ink
+                    | AnnotationTool::Area
+                    | AnnotationTool::Note
+            )
+        );
+        if changes_annotations && self.refuse_locked_annotations(cx) {
+            return;
+        }
 
         if self.active_tool == Some(AnnotationTool::Eraser) {
             if self.erase_ink_with_undo(page_index, ux, uy, 0.022, cx) {
-                self.schedule_annotation_save(cx);
                 cx.notify();
             }
             return;
@@ -5011,7 +5040,6 @@ impl ReaderView {
             if let Some((ux, uy)) = self.point_on_page(page_index, pos) {
                 if self.erase_ink_with_undo(page_index, ux, uy, 0.022, cx) {
                     cx.notify();
-                    self.schedule_annotation_save(cx);
                 }
             }
             return;
@@ -5045,12 +5073,17 @@ impl ReaderView {
     }
 
     fn finish_drag_selection(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.active_tool == Some(AnnotationTool::Eraser) {
+            // Write what this drag erased.
+            self.annotation_store
+                .flush(&self.state, &self.attachment_key, cx);
+            return;
+        }
         if let Some(draft) = self.ink_draft.take() {
             if draft.points.len() >= 2 {
                 let paths = vec![draft.points];
                 let bbox = ink_bounding_rect(&paths);
-                let id = format!("USER_INK_{}", self.next_user_ann_id);
-                self.next_user_ann_id += 1;
+                let id = self.state.read(cx).new_reader_annotation_key();
                 let created = ReaderAnnotation {
                     id,
                     annotation_type: "ink".into(),
@@ -5066,7 +5099,7 @@ impl ReaderView {
                 let after = self.annotation_to_undo_json(&created);
                 self.annotations.push(created);
                 self.record_annotation_undo("Create ink annotation", None, after, cx);
-                self.schedule_annotation_save(cx);
+                self.save_annotations(cx);
                 cx.notify();
             }
             return;
@@ -5074,8 +5107,7 @@ impl ReaderView {
         if let Some(draft) = self.area_draft.take() {
             let rect = draft.normalized_rect();
             if rect.w > 0.02 && rect.h > 0.02 {
-                let id = format!("USER_AREA_{}", self.next_user_ann_id);
-                self.next_user_ann_id += 1;
+                let id = self.state.read(cx).new_reader_annotation_key();
                 let created = ReaderAnnotation {
                     id,
                     annotation_type: "image".into(),
@@ -5091,7 +5123,7 @@ impl ReaderView {
                 let after = self.annotation_to_undo_json(&created);
                 self.annotations.push(created);
                 self.record_annotation_undo("Create area annotation", None, after, cx);
-                self.schedule_annotation_save(cx);
+                self.save_annotations(cx);
                 self.state.update(cx, |s, cx| {
                     s.toast(
                         "Created area annotation",
@@ -5185,6 +5217,9 @@ impl ReaderView {
         let Some(sel) = self.selection.clone() else {
             return;
         };
+        if self.refuse_locked_annotations(cx) {
+            return;
+        }
         let (_, color_hex) = ZOTERO_COLORS[color_idx % ZOTERO_COLORS.len()];
         self.tool_color_idx = color_idx % ZOTERO_COLORS.len();
 
@@ -5198,8 +5233,7 @@ impl ReaderView {
 
         let comment = self.selection_comment_input.read(cx).text().trim().to_owned();
         let selected_text = sel.text.trim().to_owned();
-        let id = format!("USER_ANN_{}", self.next_user_ann_id);
-        self.next_user_ann_id += 1;
+        let id = self.state.read(cx).new_reader_annotation_key();
 
         let created = ReaderAnnotation {
             id,
@@ -5217,7 +5251,7 @@ impl ReaderView {
         self.annotations.push(created);
         self.record_annotation_undo(format!("Create {ann_type} annotation"), None, after, cx);
 
-        self.schedule_annotation_save(cx);
+        self.save_annotations(cx);
 
         self.selection = None;
         self.reading_selection = None;
@@ -5287,7 +5321,9 @@ impl ReaderView {
     ) {
         self.push_nav_history();
         self.go_to_page(page_index, cx);
-        if self.editing_annotation_id.as_deref() == Some(ann_id.as_str()) {
+        if self.annotations_lock.is_some()
+            || self.editing_annotation_id.as_deref() == Some(ann_id.as_str())
+        {
             return;
         }
         self.editing_annotation_id = Some(ann_id);
@@ -5303,25 +5339,9 @@ impl ReaderView {
             return;
         };
         let new_comment = self.annot_comment_input.read(cx).text().trim().to_owned();
-        let mut undo_change = None;
-        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
-            let before = self
-                .doc
-                .as_ref()
-                .filter(|d| !d.is_demo)
-                .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-            ann.comment = new_comment;
-            let after = self
-                .doc
-                .as_ref()
-                .filter(|d| !d.is_demo)
-                .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-            undo_change = Some((before, after));
-        }
-        if let Some((before, after)) = undo_change {
-            self.record_annotation_undo("Edit annotation comment", before, after, cx);
-        }
-        self.schedule_annotation_save(cx);
+        self.edit_annotation(&ann_id, "Edit annotation comment", cx, |annotation| {
+            annotation.comment = new_comment;
+        });
         cx.notify();
     }
 
@@ -5376,57 +5396,29 @@ impl ReaderView {
         if tag.is_empty() {
             return;
         }
-        let mut undo_change = None;
-        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
-            if !ann.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
-                let before = self
-                    .doc
-                    .as_ref()
-                    .filter(|d| !d.is_demo)
-                    .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-                ann.tags.push(tag);
-                let after = self
-                    .doc
-                    .as_ref()
-                    .filter(|d| !d.is_demo)
-                    .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-                undo_change = Some((before, after));
-            }
-        }
-        if let Some((before, after)) = undo_change {
-            self.record_annotation_undo("Add annotation tag", before, after, cx);
-            self.schedule_annotation_save(cx);
+        let already = self
+            .annotations
+            .iter()
+            .any(|a| a.id == ann_id && a.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)));
+        if !already {
+            self.edit_annotation(&ann_id, "Add annotation tag", cx, |annotation| {
+                annotation.tags.push(tag);
+            });
         }
         cx.notify();
     }
 
     fn remove_annotation_tag(&mut self, ann_id: String, tag: String, cx: &mut Context<Self>) {
-        let mut undo_change = None;
-        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == ann_id) {
-            let before_len = ann.tags.len();
-            let before = self
-                .doc
-                .as_ref()
-                .filter(|d| !d.is_demo)
-                .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-            ann.tags.retain(|t| !t.eq_ignore_ascii_case(&tag));
-            if ann.tags.len() != before_len {
-                let after = self
-                    .doc
-                    .as_ref()
-                    .filter(|d| !d.is_demo)
-                    .map(|d| crate::annotation_model::to_storage(ann, None, &d.page_dims));
-                undo_change = Some((before, after));
-            }
-        }
-        if let Some((before, after)) = undo_change {
-            self.record_annotation_undo("Remove annotation tag", before, after, cx);
-            self.schedule_annotation_save(cx);
-        }
+        self.edit_annotation(&ann_id, "Remove annotation tag", cx, |annotation| {
+            annotation.tags.retain(|t| !t.eq_ignore_ascii_case(&tag));
+        });
         cx.notify();
     }
 
     fn delete_annotation(&mut self, ann_id: String, cx: &mut Context<Self>) {
+        if self.refuse_locked_annotations(cx) {
+            return;
+        }
         let before = self
             .annotations
             .iter()
@@ -5442,14 +5434,65 @@ impl ReaderView {
         }
         if self.annotations.len() != before_len {
             self.record_annotation_undo("Delete annotation", before, None, cx);
-            self.schedule_annotation_save(cx);
+            self.save_annotations(cx);
         }
         cx.notify();
     }
 
     fn annotation_to_undo_json(&self, ann: &ReaderAnnotation) -> Option<serde_json::Value> {
-        let doc = self.doc.as_ref().filter(|doc| !doc.is_demo)?;
-        Some(crate::annotation_model::to_storage(ann, None, &doc.page_dims))
+        self.doc.as_ref().filter(|doc| !doc.is_demo)?;
+        Some(self.annotation_store.row_for(ann))
+    }
+
+    /// Change one annotation, record the undo step and queue the save.
+    fn edit_annotation(
+        &mut self,
+        id: &str,
+        label: &str,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut ReaderAnnotation),
+    ) {
+        if self.refuse_locked_annotations(cx) {
+            return;
+        }
+        let Some(index) = self.annotations.iter().position(|a| a.id == id) else {
+            return;
+        };
+        let before = self.annotation_to_undo_json(&self.annotations[index]);
+        edit(&mut self.annotations[index]);
+        let after = self.annotation_to_undo_json(&self.annotations[index]);
+        self.record_annotation_undo(label, before, after, cx);
+        self.save_annotations(cx);
+    }
+
+    /// Say why and return `true` when these annotations may not be changed.
+    fn refuse_locked_annotations(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(reason) = self.annotations_lock.clone() else {
+            return false;
+        };
+        self.state.update(cx, |state, cx| {
+            state.toast(reason, None, ToastKind::Info, cx);
+        });
+        true
+    }
+
+    /// Whether changes made here are kept: the sample document's are not.
+    fn saves_annotations(&self) -> bool {
+        self.doc.as_ref().is_some_and(|doc| !doc.is_demo)
+    }
+
+    /// Take over an undo or redo of annotation changes.
+    fn refresh_annotations(&mut self, cx: &mut Context<Self>) {
+        if !self.saves_annotations() {
+            return;
+        }
+        let Ok(rows) = self.state.read(cx).reader_annotations(&self.attachment_key) else {
+            return;
+        };
+        if self.annotation_store.refresh(&rows, &mut self.annotations) {
+            self.annotation_store
+                .flush(&self.state, &self.attachment_key, cx);
+        }
     }
 
     fn record_annotation_undo(
@@ -5486,7 +5529,7 @@ impl ReaderView {
             .filter(|a| a.page_index == page_index && a.annotation_type.eq_ignore_ascii_case("ink"))
             .cloned()
             .collect();
-        if before_ink.is_empty() {
+        if before_ink.is_empty() || self.annotations_lock.is_some() {
             return false;
         }
         if !erase_ink_near(&mut self.annotations, page_index, ux, uy, radius_norm) {
@@ -5511,20 +5554,22 @@ impl ReaderView {
         for (before, after) in changes {
             self.record_annotation_undo("Erase ink", before, after, cx);
         }
+        // A drag erases many times a second; it is written when the button is released.
+        if self.saves_annotations() {
+            self.annotation_store.note(&self.annotations);
+        }
         true
     }
 
-    fn schedule_annotation_save(&mut self, cx: &mut Context<Self>) {
-        let Some(doc) = self.doc.as_ref().filter(|doc| !doc.is_demo) else {
-            return;
-        };
-        self.annotation_store.schedule(
-            cx,
-            self.state.clone(),
-            self.attachment_key.clone(),
-            &self.annotations,
-            &doc.page_dims,
-        );
+    fn save_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.saves_annotations() {
+            self.annotation_store.save(
+                &self.state,
+                &self.attachment_key,
+                &self.annotations,
+                cx,
+            );
+        }
     }
 
     fn create_note_from_annotations(&mut self, ids: &[String], cx: &mut Context<Self>) {
@@ -5575,13 +5620,15 @@ impl ReaderView {
         comment: &str,
         cx: &mut Context<Self>,
     ) -> String {
+        if self.refuse_locked_annotations(cx) {
+            return String::new();
+        }
         let page_index = page_index.min(
             self.doc
                 .as_ref()
                 .map_or(0, |doc| doc.page_count().saturating_sub(1)),
         );
-        let id = format!("USER_ANN_{}", self.next_user_ann_id);
-        self.next_user_ann_id = self.next_user_ann_id.saturating_add(1);
+        let id = self.state.read(cx).new_reader_annotation_key();
         let created = ReaderAnnotation {
             id: id.clone(),
             annotation_type: "highlight".to_owned(),
@@ -5602,7 +5649,7 @@ impl ReaderView {
         let after = self.annotation_to_undo_json(&created);
         self.annotations.push(created);
         self.record_annotation_undo("Create highlight annotation", None, after, cx);
-        self.schedule_annotation_save(cx);
+        self.save_annotations(cx);
         cx.notify();
         id
     }
@@ -5613,26 +5660,10 @@ impl ReaderView {
         comment: &str,
         cx: &mut Context<Self>,
     ) {
-        let mut undo_change = None;
-        if let Some(annotation) = self.annotations.iter_mut().find(|annotation| annotation.id == id) {
-            let before = self
-                .doc
-                .as_ref()
-                .filter(|d| !d.is_demo)
-                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
+        self.edit_annotation(id, "Edit annotation comment", cx, |annotation| {
             annotation.comment = comment.to_owned();
-            let after = self
-                .doc
-                .as_ref()
-                .filter(|d| !d.is_demo)
-                .map(|d| crate::annotation_model::to_storage(annotation, None, &d.page_dims));
-            undo_change = Some((before, after));
-        }
-        if let Some((before, after)) = undo_change {
-            self.record_annotation_undo("Edit annotation comment", before, after, cx);
-            self.schedule_annotation_save(cx);
-            cx.notify();
-        }
+        });
+        cx.notify();
     }
 
     pub fn delete_annotation_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -5640,7 +5671,9 @@ impl ReaderView {
     }
 
     fn save_all_annotations_to_pdf(&mut self, cx: &mut Context<Self>) {
-        if self.refuse_pdf_only_action("Saving annotations into the file", cx) {
+        if self.refuse_pdf_only_action("Saving annotations into the file", cx)
+            || self.refuse_locked_annotations(cx)
+        {
             return;
         }
         let Some(doc) = &self.doc else {
@@ -5657,29 +5690,53 @@ impl ReaderView {
             });
             return;
         }
-        let Some(ref path) = self.file_path else {
+        let Some(path) = self.file_path.clone() else {
             return;
         };
-        let page_sizes: Vec<(f32, f32)> = (0..doc.page_count())
-            .map(|p| doc.rotated_dims(p, 0))
-            .collect();
-        match save_annotations_to_pdf(std::path::Path::new(path), &self.annotations, &page_sizes) {
-            Ok(n) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
+        let password = doc.password();
+        if self.refuse_while_writing(cx) {
+            return;
+        }
+        let (changed, removed) = self.annotation_store.pdf_changes(&self.annotations);
+        if changed.is_empty() && removed.is_empty() {
+            self.state.update(cx, |s, cx| {
+                s.toast("The PDF already has these annotations", None, ToastKind::Info, cx);
+            });
+            return;
+        }
+        self.file_write_busy = true;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    save_annotations_to_pdf(
+                        std::path::Path::new(&path),
+                        &changed,
+                        &removed,
+                        password.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.file_write_busy = false;
+                view.state.update(cx, |s, cx| match result {
+                    Ok(n) => s.toast(
                         format!("Saved {n} annotation(s) into PDF"),
                         Some("Original document formatting was preserved.".into()),
                         ToastKind::Success,
                         cx,
-                    );
+                    ),
+                    Err(e) => s.toast(
+                        "Could not save PDF annotations",
+                        Some(e.to_string()),
+                        ToastKind::Error,
+                        cx,
+                    ),
                 });
-            }
-            Err(e) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast("Could not save PDF annotations", Some(e.to_string()), ToastKind::Error, cx);
-                });
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -6376,6 +6433,12 @@ impl ReaderView {
     #[doc(hidden)]
     pub fn is_ready_for_test(&self) -> bool {
         self.doc.is_some() && !self.loading && self.analysis_ready
+    }
+
+    /// Test hook: the message shown in place of the pages when the file cannot be opened.
+    #[doc(hidden)]
+    pub fn load_error_for_test(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     /// Test hook: behaves exactly like hovering citation `c_idx` on `page`.
@@ -11060,7 +11123,7 @@ impl ReaderView {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_page_op(cx);
                                         }))
-                                        .child(if self.page_op_busy { "Working…" } else { "Confirm" }),
+                                        .child(if self.file_write_busy { "Working…" } else { "Confirm" }),
                                 ),
                         ),
                 )
@@ -11426,6 +11489,22 @@ mod tests {
         assert!(pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[9])));
         assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[4])));
         assert!(!pending_gpu_drops.iter().any(|img| Arc::ptr_eq(img, &imgs[5])));
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_error_outside_the_demo_library() {
+        let path = std::env::temp_dir().join(format!("zn_damaged_{}.pdf", std::process::id()));
+        std::fs::write(&path, b"not a PDF").expect("write the damaged file");
+        let path_str = path.to_str().expect("temp path");
+
+        assert!(matches!(
+            open_for_reader(Some(path_str), "Paper", None, false),
+            Err(PdfLoadError::Other(_))
+        ));
+        assert!(
+            open_for_reader(Some(path_str), "Paper", None, true).is_ok_and(|doc| doc.is_demo)
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

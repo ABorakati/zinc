@@ -857,14 +857,14 @@ impl ItemsPaneView {
             return;
         }
 
-        // Copy citation for primary/selected items (Ctrl+Shift+C by default)
+        // Copy citation for primary/selected items (Ctrl+Shift+A by default)
         if copy_citation {
             cx.stop_propagation();
             self.quick_copy_selected(false, cx);
             return;
         }
 
-        // Copy bibliography for primary/selected items (Ctrl+Shift+A by default)
+        // Copy bibliography for primary/selected items (Ctrl+Shift+C by default)
         if copy_bibliography {
             cx.stop_propagation();
             self.quick_copy_selected(true, cx);
@@ -926,6 +926,19 @@ impl ItemsPaneView {
                     ScrollStrategy::Center,
                     cx,
                 );
+            }
+            "left" | "right" if !mods.shift => {
+                cx.stop_propagation();
+                let open = key == "right";
+                self.state
+                    .update(cx, |st, cx| set_primary_item_open(st, open, cx));
+            }
+            // `=` is the same key as `+` without Shift.
+            "+" | "=" | "-" => {
+                cx.stop_propagation();
+                let open = key != "-";
+                self.state
+                    .update(cx, |st, cx| set_all_items_open(st, open, cx));
             }
             "home" => {
                 cx.stop_propagation();
@@ -1618,7 +1631,7 @@ pub fn render_semantic_hits_view(
     let selected_bg = theme.glass.row_selected;
     let open_pdf_bg = mix_hsla(theme.orange, 0.11, theme.card);
     let open_pdf_border = mix_hsla(theme.orange, 0.32, theme.card);
-    let open_pdf_fg = mix_hsla(theme.orange, 0.72, theme.foreground);
+    let open_pdf_fg = theme.open_pill_fg;
     let open_pdf_hover = mix_hsla(theme.orange, 0.18, theme.card);
     let bar_track_bg = with_alpha(theme.foreground, 0.12);
 
@@ -2046,6 +2059,39 @@ pub fn render_semantic_hits_view(
         .into_any_element()
 }
 
+/// Left / Right: close or open the attachments and notes under the primary item.
+fn set_primary_item_open(st: &mut AppState, open: bool, cx: &mut Context<AppState>) {
+    let Some(key) = st.primary_selected.clone() else {
+        return;
+    };
+    let has_children = st
+        .items
+        .iter()
+        .any(|i| i.key == key && i.attachment_count + i.note_count > 0);
+    if has_children && st.expanded_items.contains(&key) != open {
+        st.toggle_item_children(&key, cx);
+    }
+}
+
+/// `+` and `-`: open every listed item that has attachments or notes, or close every item.
+fn set_all_items_open(st: &mut AppState, open: bool, cx: &mut Context<AppState>) {
+    if !open {
+        st.expanded_items.clear();
+        st.bump_items_revision();
+        cx.notify();
+        return;
+    }
+    let closed: Vec<String> = st
+        .items
+        .iter()
+        .filter(|i| i.attachment_count + i.note_count > 0 && !st.expanded_items.contains(&i.key))
+        .map(|i| i.key.clone())
+        .collect();
+    for key in &closed {
+        st.toggle_item_children(key, cx);
+    }
+}
+
 fn visible_item_indices(st: &AppState) -> Vec<usize> {
     if st.group_by == GroupBy::None {
         return (0..st.items.len()).collect();
@@ -2058,6 +2104,48 @@ fn visible_item_indices(st: &AppState) -> Vec<usize> {
         }
     }
     out
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tree_key_tests {
+    use gpui::{AppContext as _, TestAppContext};
+    use zn_ui_state::AppState;
+
+    use super::{set_all_items_open, set_primary_item_open};
+
+    #[gpui::test]
+    fn arrow_and_plus_minus_keys_open_and_close_items_with_children(cx: &mut TestAppContext) {
+        let state = cx.update(|cx| {
+            cx.new(|_| {
+                let mut st = AppState::open(None, true).expect("demo state");
+                st.reload_items_sync();
+                st
+            })
+        });
+        state.update(cx, |st, cx| {
+            let with_children: Vec<String> = st
+                .items
+                .iter()
+                .filter(|i| i.attachment_count + i.note_count > 0)
+                .map(|i| i.key.clone())
+                .collect();
+            let parent = with_children.first().expect("demo item with children").clone();
+            st.primary_selected = Some(parent.clone());
+
+            // Right opens, and a second Right leaves it open.
+            set_primary_item_open(st, true, cx);
+            set_primary_item_open(st, true, cx);
+            assert!(st.expanded_items.contains(&parent));
+            assert!(st.item_children.get(&parent).is_some_and(|c| !c.is_empty()));
+            set_primary_item_open(st, false, cx);
+            assert!(!st.expanded_items.contains(&parent));
+
+            set_all_items_open(st, true, cx);
+            assert_eq!(st.expanded_items.len(), with_children.len());
+            set_all_items_open(st, false, cx);
+            assert!(st.expanded_items.is_empty());
+        });
+    }
 }
 
 #[cfg(test)]

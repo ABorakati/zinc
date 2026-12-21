@@ -7,7 +7,8 @@
 //! its own clock. Every callback gets a wall-clock deadline, so a plugin that loops forever
 //! is interrupted instead of freezing the UI thread.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, LazyLock, MutexGuard};
 
 use serde_json::Value;
 
@@ -16,6 +17,48 @@ use super::*;
 use crate::events::{
     Delivery, LifecycleReason, PluginEvent, PluginEventBus, PluginHook, lifecycle_args,
 };
+
+/// Events kept for a plugin whose call is waiting for the user; later ones are dropped.
+const MAX_DEFERRED_DELIVERIES: usize = 256;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Jobs waiting behind the one that is running, per key that has a running job.
+static JOBS: LazyLock<Mutex<HashMap<String, VecDeque<Job>>>> = LazyLock::new(Mutex::default);
+
+fn jobs() -> MutexGuard<'static, HashMap<String, VecDeque<Job>>> {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `job` on another thread, after the jobs already queued under `key`; the caller never waits. A key's
+/// thread ends when nothing is left for it.
+fn queue_job(key: String, job: impl FnOnce() + Send + 'static) {
+    let mut queues = jobs();
+    if let Some(queue) = queues.get_mut(&key) {
+        queue.push_back(Box::new(job));
+        return;
+    }
+    queues.insert(key.clone(), VecDeque::new());
+    drop(queues);
+    let own = key.clone();
+    let spawned = std::thread::Builder::new()
+        .name("zn-plugin-call".to_owned())
+        .spawn(move || {
+            let mut next: Option<Job> = Some(Box::new(job));
+            while let Some(job) = next {
+                job();
+                let mut queues = jobs();
+                next = queues.get_mut(&own).and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    queues.remove(&own);
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        jobs().remove(&key);
+        log::warn!("could not start a thread for a plugin call: {err}");
+    }
+}
 
 /// Wall-clock budget of one event callback (one `on-*` delivery).
 pub const EVENT_CALL_DEADLINE_MS: u64 = 5_000;
@@ -159,10 +202,12 @@ impl PluginHostRuntime {
     /// Dispatches the events the import handlers queued (prefs, permissions, library
     /// batches), in the order they were queued.
     pub fn drain_queued_plugin_events(&mut self) -> Vec<PluginEventReport> {
+        let mut reports = std::mem::take(&mut self.deferred_reports);
+        let deferred = std::mem::take(&mut self.deferred);
+        reports.extend(self.run_deliveries(deferred));
         let queued = self
             .with_event_bus(|bus| bus.take_queued())
             .unwrap_or_default();
-        let mut reports = Vec::new();
         for event in queued {
             reports.extend(self.dispatch_plugin_event(event));
         }
@@ -356,8 +401,10 @@ impl PluginHostRuntime {
     fn run_deliveries(&mut self, deliveries: Vec<Delivery>) -> Vec<PluginEventReport> {
         let mut reports = Vec::with_capacity(deliveries.len());
         for delivery in deliveries {
+            let waiting = self.deferred.len();
             let report = self.run_one_delivery(&delivery, EVENT_CALL_DEADLINE_MS);
-            if let Some(timer) = delivery.timer {
+            // A postponed timer callback has not run yet, so its interval stays busy.
+            if let Some(timer) = delivery.timer.filter(|_| self.deferred.len() == waiting) {
                 self.with_event_bus(|bus| bus.set_timer_busy(&delivery.plugin, timer, false));
             }
             reports.push(report);
@@ -382,8 +429,15 @@ impl PluginHostRuntime {
         let Some(record) = self.plugins.get_mut(&delivery.plugin) else {
             return PluginEventReport::skipped(delivery, "the plugin is not installed");
         };
-        let Some(handle) = record.component.as_mut() else {
+        let Some(component) = record.component.clone() else {
             return PluginEventReport::skipped(delivery, "the plugin is not running");
+        };
+        let Some(mut handle) = idle(&component) else {
+            // A call of this plugin is waiting for the user. A lifecycle hook cannot be postponed.
+            if delivery.iface != "lifecycle" && self.deferred.len() < MAX_DEFERRED_DELIVERIES {
+                self.deferred.push(delivery.clone());
+            }
+            return PluginEventReport::skipped(delivery, "the plugin is waiting for the user");
         };
         if !handle.has_export(&delivery.iface, &delivery.func) {
             return PluginEventReport::skipped(
@@ -466,7 +520,110 @@ impl PluginHostRuntime {
             st.runtime_mcp_tools.remove(plugin);
             st.removed_static_mcp_tools.remove(plugin);
             st.reader_subscriptions.remove(plugin);
+            st.ui_host.clear_plugin(plugin);
+            st.extend_registry.clear_plugin(plugin);
         }
+    }
+
+    /// Runs `job` on the runtime off the caller's thread, after the jobs already queued for this runtime, so
+    /// plugins get the app's events in order and the caller never waits for the runtime's lock. Failures are
+    /// returned by the next [`Self::drain_queued_plugin_events`].
+    pub fn queue_dispatch(
+        host: &Arc<Mutex<Self>>,
+        job: impl FnOnce(&mut Self) -> Vec<PluginEventReport> + Send + 'static,
+    ) {
+        let shared = Arc::clone(host);
+        queue_job(format!("{:p}", Arc::as_ptr(host)), move || {
+            if let Ok(mut runtime) = shared.lock() {
+                let reports = job(&mut runtime);
+                runtime
+                    .deferred_reports
+                    .extend(reports.into_iter().filter(|r| r.failure().is_some()));
+            }
+        });
+    }
+
+    /// Calls `(interface, function, arguments)` exports of one plugin on another thread, after the calls already
+    /// queued for it, without holding the runtime's lock: `alert`, `confirm`, `prompt` and `popup-menu` made inside
+    /// them wait for the user. Never blocks the caller. `ui-events` results draw the dialog `dialog`.
+    pub fn queue_calls(
+        host: &Arc<Mutex<Self>>,
+        plugin_id: &str,
+        dialog: Option<u64>,
+        calls: Vec<(&'static str, &'static str, Vec<Value>)>,
+    ) {
+        let shared = Arc::clone(host);
+        let plugin = plugin_id.to_owned();
+        queue_job(format!("{:p}/{plugin_id}", Arc::as_ptr(host)), move || {
+            Self::run_calls(&shared, &plugin, dialog, &calls);
+        });
+    }
+
+    /// The body of [`Self::queue_calls`]: blocks for as long as the user takes to answer.
+    fn run_calls(
+        host: &Mutex<Self>,
+        plugin_id: &str,
+        dialog: Option<u64>,
+        calls: &[(&str, &str, Vec<Value>)],
+    ) {
+        let running = host.lock().ok().and_then(|runtime| {
+            let component = runtime.plugins.get(plugin_id)?.component.clone()?;
+            Some((component, runtime.plugin_ui_host()))
+        });
+        let Some((component, ui_host)) = running else {
+            return;
+        };
+        for (iface, func, args) in calls {
+            // The runtime let go of it: the plugin was turned off, updated or removed meanwhile.
+            if Arc::strong_count(&component) == 1 {
+                return;
+            }
+            let result = {
+                let mut handle = component.lock().unwrap_or_else(|e| e.into_inner());
+                if !handle.has_export(iface, func) {
+                    continue;
+                }
+                ui_host.interactive(plugin_id, || handle.call_export(iface, func, args))
+            };
+            match result {
+                WireResult::Ok(value) => {
+                    if let Some(instance) = dialog.filter(|_| *func != "unmount") {
+                        ui_host.apply_dialog_render_result(plugin_id, instance, &value);
+                    }
+                }
+                WireResult::Err(WireError::Trap { message, .. }) => {
+                    if let Ok(mut runtime) = host.lock() {
+                        let callback = format!("{iface}.{func}");
+                        runtime.fail_queued_call(plugin_id, &component, &callback, &message);
+                    }
+                    return;
+                }
+                WireResult::Err(err) => {
+                    log::warn!("plugin '{plugin_id}': {iface}.{func} failed: {err:?}");
+                }
+            }
+        }
+        if let Ok(mut runtime) = host.lock() {
+            runtime.sync_shared_runtime_contributions();
+        }
+    }
+
+    /// A queued call trapped: turn the plugin off, unless it was restarted while the call ran.
+    fn fail_queued_call(
+        &mut self,
+        plugin: &str,
+        component: &SharedComponent,
+        callback: &str,
+        message: &str,
+    ) {
+        let current = self.plugins.get(plugin).and_then(|r| r.component.as_ref());
+        if !current.is_some_and(|c| Arc::ptr_eq(c, component)) {
+            return;
+        }
+        log::warn!("plugin '{plugin}' trapped in {callback}: {message}");
+        let report = self
+            .record_plugin_failure(plugin, &format!("It stopped in {callback}: {message}"));
+        self.deferred_reports.push(report);
     }
 
     /// Starts a plugin: instantiates its component, stores the handle, then runs the pending
@@ -517,7 +674,7 @@ impl PluginHostRuntime {
             if rec.summary.aot_cached {
                 rec.summary.cwasm_path = Some(cwasm_path);
             }
-            rec.component = Some(handle);
+            rec.component = Some(Arc::new(Mutex::new(handle)));
         }
 
         let (reason, previous_version) = self.take_lifecycle_reason(id);
@@ -649,5 +806,173 @@ mod tests {
         let reports = host.call_lifecycle("demo.plugin", LifecycleReason::AppShutdown, None, None);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].func, "shutdown");
+    }
+
+    #[test]
+    fn queued_jobs_of_one_key_run_in_order_without_blocking_the_caller() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let first = tx.clone();
+        queue_job("order-test".to_owned(), move || {
+            gate.recv_timeout(std::time::Duration::from_secs(5)).ok();
+            first.send(1).ok();
+        });
+        queue_job("order-test".to_owned(), move || {
+            tx.send(2).ok();
+        });
+        assert!(rx.try_recv().is_err(), "the caller does not run or wait for jobs");
+        release.send(()).unwrap();
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait), Ok(1));
+        assert_eq!(rx.recv_timeout(wait), Ok(2));
+    }
+
+    #[test]
+    fn a_dispatch_returns_while_the_runtime_is_locked_and_runs_afterwards() {
+        let host = Arc::new(Mutex::new(PluginHostRuntime::empty()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = host.lock().unwrap();
+        PluginHostRuntime::queue_dispatch(&host, move |_| {
+            tx.send(()).ok();
+            Vec::new()
+        });
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(()));
+    }
+
+    /// A component whose `wait` calls the host once and returns, and whose `spin` never returns.
+    fn gate_component() -> Vec<u8> {
+        use wasm_encoder::{
+            BlockType, CodeSection, CustomSection, EntityType, ExportKind, ExportSection, Function,
+            FunctionSection, ImportSection, Instruction as I, Module, TypeSection,
+        };
+        use wit_component::{metadata, ComponentEncoder, StringEncoding};
+        use wit_parser::{Resolve, UnresolvedPackageGroup};
+
+        let mut resolve = Resolve::new();
+        let group = UnresolvedPackageGroup::parse(
+            "gate.wit",
+            "package test:deadline;\n\
+             interface gate { pause: func(); }\n\
+             interface guest { wait: func(); spin: func(); }\n\
+             world gated { import gate; export guest; }\n",
+        )
+        .expect("wit");
+        let package = resolve.push_group(group).expect("package");
+        let world = resolve
+            .select_world(&[package], Some("gated"))
+            .expect("world");
+        let interface_types =
+            metadata::encode(&resolve, world, StringEncoding::UTF8, None, false).expect("types");
+
+        let mut types = TypeSection::new();
+        types.ty().function([], []);
+        let mut imports = ImportSection::new();
+        imports.import("test:deadline/gate", "pause", EntityType::Function(0));
+        let mut functions = FunctionSection::new();
+        functions.function(0).function(0);
+        let mut exports = ExportSection::new();
+        exports.export("test:deadline/guest#wait", ExportKind::Func, 1);
+        exports.export("test:deadline/guest#spin", ExportKind::Func, 2);
+        let mut code = CodeSection::new();
+        // The loop after the host call is where Wasmtime looks at the epoch once more.
+        let mut wait = Function::new([]);
+        wait.instruction(&I::Call(0))
+            .instruction(&I::Loop(BlockType::Empty))
+            .instruction(&I::End)
+            .instruction(&I::End);
+        code.function(&wait);
+        let mut spin = Function::new([]);
+        spin.instruction(&I::Loop(BlockType::Empty))
+            .instruction(&I::Br(0))
+            .instruction(&I::End)
+            .instruction(&I::End);
+        code.function(&spin);
+
+        let mut module = Module::new();
+        module
+            .section(&types)
+            .section(&imports)
+            .section(&functions)
+            .section(&exports)
+            .section(&code)
+            .section(&CustomSection {
+                name: "component-type:gated".into(),
+                data: interface_types.into(),
+            });
+        ComponentEncoder::default()
+            .module(&module.finish())
+            .expect("module")
+            .validate(true)
+            .encode()
+            .expect("component")
+    }
+
+    /// Holds the guest inside its host call until the test lets go.
+    struct Gate {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl ComponentImportDispatcher for Gate {
+        fn call_import(
+            &self,
+            _plugin_id: &str,
+            _iface: &str,
+            _func: &str,
+            _args: &[Value],
+        ) -> std::result::Result<Value, ComponentImportError> {
+            self.entered.send(()).ok();
+            if let Ok(release) = self.release.lock() {
+                release.recv_timeout(std::time::Duration::from_secs(30)).ok();
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    #[test]
+    fn one_plugins_timeout_does_not_interrupt_a_plugin_waiting_for_the_user() {
+        let sandbox = WasmSandboxEngine::new().expect("engine");
+        let component = Component::new(sandbox.engine(), gate_component()).expect("compile");
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let gate: Arc<dyn ComponentImportDispatcher> = Arc::new(Gate {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        });
+        // The runaway has to hit its deadline, not run out of fuel.
+        let policy = SandboxPolicy {
+            fuel_limit: u64::MAX / 2,
+            ..SandboxPolicy::default()
+        };
+        let mut waiting = sandbox
+            .instantiate_component("waiting@zinc.test", &component, policy.clone(), gate.clone())
+            .expect("waiting instance");
+        let mut runaway = sandbox
+            .instantiate_component("runaway@zinc.test", &component, policy, gate)
+            .expect("runaway instance");
+
+        std::thread::scope(|scope| {
+            let answered =
+                scope.spawn(move || waiting.call_export("test:deadline/guest", "wait", &[]));
+            entered
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the guest is in its host call");
+            let stopped = runaway.call_export_within(
+                "test:deadline/guest",
+                "spin",
+                &[],
+                sandbox.engine(),
+                50,
+            );
+            release.send(()).expect("release");
+            assert!(
+                matches!(stopped, WireResult::Err(WireError::Timeout { .. })),
+                "{stopped:?}"
+            );
+            let answered = answered.join().expect("thread");
+            assert!(matches!(answered, WireResult::Ok(_)), "{answered:?}");
+        });
     }
 }

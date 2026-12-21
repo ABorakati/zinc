@@ -919,7 +919,7 @@ impl Render for ZnTextInput {
 
         root.child(TextElement {
             input: cx.entity(),
-            placeholder_color: with_alpha(theme.muted_foreground, 0.8),
+                placeholder_color: theme.muted_foreground,
             caret_color: theme.primary,
             selection_color: with_alpha(theme.primary, 0.22),
         })

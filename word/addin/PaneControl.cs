@@ -30,6 +30,8 @@ namespace ZoteroNext.Word
         bool _ready;
         /// <summary>The Word window (its handle) this sidebar was created for; 0 when not known (see <see cref="PaneRoute"/>).</summary>
         readonly long _owner = PaneRoute.Take();
+        /// <summary>This sidebar's own bridge (see <see cref="Own"/>), made with its first message.</summary>
+        Bridge _bridge;
         /// <summary>From the pane's creation (the click that opened it) to the page loaded: logged once, to see where opening goes.</summary>
         readonly System.Diagnostics.Stopwatch _openTimer = System.Diagnostics.Stopwatch.StartNew();
         long _webViewMs = -1;
@@ -53,6 +55,29 @@ namespace ZoteroNext.Word
             Controls.Add(_web);
             lock (Live) Live.Add(new WeakReference(this));
             HandleCreated += (s, e) => { var _ = InitAsync(); };
+            // the pane's window is destroyed with its document window; a recreated handle (docking) keeps the page
+            HandleDestroyed += (s, e) => { if (!RecreatingHandle) EndBatch(); };
+        }
+
+        /// <summary>
+        /// The bridge of this sidebar: its WordDoc acts on the document of the sidebar's own window and keeps its own batch,
+        /// so ending an abandoned edit (<see cref="EndBatch"/>) leaves the other sidebars' alone. Null before the add-in is up.
+        /// </summary>
+        Bridge Own()
+        {
+            if (_bridge == null && Connect.Shared != null) _bridge = new Bridge(Connect.Shared.Doc.Clone(_owner));
+            return _bridge;
+        }
+
+        /// <summary>
+        /// The page is gone or starting again, so the doc.end of an edit it had open will never come: end the edit here, which
+        /// gives Word back its screen updating, proofing and undo record. Nothing happens without an open edit.
+        /// </summary>
+        void EndBatch()
+        {
+            if (_bridge == null) return;
+            try { _bridge.Doc.ResetBatch(); }
+            catch (Exception e) { Log.Error("pane: could not end the sidebar's edit", e); }
         }
 
         /// <summary>How a command reaches a sidebar (the harness records it instead).</summary>
@@ -98,6 +123,8 @@ namespace ZoteroNext.Word
                 Log.Write("pane: init run " + run + ", CoreWebView2 " + (hooked ? "is the one already set up: left as it is" : "is a new one"));
                 if (hooked) return;
                 core.Settings.AreDevToolsEnabled = WebGuard.DevToolsEnabled(Environment.GetEnvironmentVariable("ZN_DEVTOOLS"));
+                // F5 and Ctrl+R would reload the page in the middle of an edit
+                core.Settings.AreBrowserAcceleratorKeysEnabled = core.Settings.AreDevToolsEnabled;
                 core.Settings.IsStatusBarEnabled = false;
                 core.Settings.AreDefaultContextMenusEnabled = false;
                 core.SetVirtualHostNameToFolderMapping("zn-sidebar.local", site, CoreWebView2HostResourceAccessKind.Allow);
@@ -106,9 +133,15 @@ namespace ZoteroNext.Word
                 // the page may only ever be the sidebar's own site: anything else is opened in the browser, never inside the pane
                 core.NavigationStarting += (s, e) =>
                 {
-                    if (IsSidebarUri(e.Uri)) return;
+                    if (IsSidebarUri(e.Uri)) { EndBatch(); return; }   // the first load, or a reload of a page mid-edit
                     e.Cancel = true;
                     try { if (WebGuard.IsSafeExternalUrl(e.Uri)) System.Diagnostics.Process.Start(e.Uri); } catch { }
+                };
+                core.ProcessFailed += (s, e) =>
+                {
+                    var kind = e.ProcessFailedKind;
+                    Log.Write("pane: WebView2 process failed: " + kind);
+                    if (kind == CoreWebView2ProcessFailedKind.BrowserProcessExited || kind == CoreWebView2ProcessFailedKind.RenderProcessExited) EndBatch();
                 };
                 core.NavigationCompleted += (s, e) =>
                 {
@@ -161,7 +194,7 @@ namespace ZoteroNext.Word
             if (string.IsNullOrEmpty(msg)) return;
             string method = null;
             try { method = Json.Str(Json.Obj(Json.Parse(msg)), "method"); } catch { }
-            var bridge = Connect.Shared;
+            var bridge = Own();
             if (bridge == null) { Post(Json.Dump(Json.Map("error", Json.Map("message", "add-in not initialised")))); return; }
             if (Bridge.NeedsWordThread(method))
             {
@@ -195,6 +228,7 @@ namespace ZoteroNext.Word
         {
             var sig = Json.Dump(Json.Map("d", Json.Get(c, "doc"), "s", Json.Get(c, "start"), "e", Json.Get(c, "end"), "st", Json.Get(c, "story"), "f", Json.Get(c, "inField"), "c", Json.Get(c, "code")));
             string msg = null;
+            int window = Json.Int(c, "window");
             foreach (var p in Shown())
             {
                 var theme = OfficeTheme.Current();
@@ -203,6 +237,8 @@ namespace ZoteroNext.Word
                     p._theme = theme;
                     try { p._web.DefaultBackgroundColor = OfficeTheme.Background(theme); OfficeTheme.Apply(p._web.CoreWebView2, theme); } catch { }
                 }
+                // a sidebar shows what is under the cursor of its own window: another window's is another document
+                if (window != 0 && p._owner != 0 && p._owner != window) continue;
                 if (sig == p._lastSig) continue;
                 p._lastSig = sig;
                 p.Post(msg ?? (msg = Json.Dump(Json.Map("event", "cursor", "data", c))));
@@ -236,7 +272,7 @@ namespace ZoteroNext.Word
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { try { _web.Dispose(); } catch { } }
+            if (disposing) { EndBatch(); try { _web.Dispose(); } catch { } }
             base.Dispose(disposing);
         }
     }

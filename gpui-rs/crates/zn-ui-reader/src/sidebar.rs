@@ -1062,6 +1062,8 @@ fn render_annotations_body(
     cx: &mut Context<ReaderView>,
 ) -> Div {
     let total_count = view.annotations.len();
+    // Read-only annotations show no controls that would change them.
+    let locked = view.annotations_lock.is_some();
     let active_filter = controls
         .filter_color
         .as_deref()
@@ -1222,7 +1224,16 @@ fn render_annotations_body(
         .bg(with_alpha(theme.muted, 0.45))
         .child(swatch_row)
         .child(status_row);
-    if visible_count > 0 {
+    if let Some(reason) = &view.annotations_lock {
+        filter_strip = filter_strip.child(
+            div()
+                .id("reader-ann-read-only")
+                .text_size(px(10.5 * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(reason.clone()),
+        );
+    }
+    if visible_count > 0 && !locked {
         filter_strip = filter_strip.child(
             div()
                 .id("reader-ann-note-from-annotations")
@@ -1384,7 +1395,7 @@ fn render_annotations_body(
                                                     .text_color(theme.muted_foreground)
                                                     .child(format!("p. {}", target_page + 1)),
                                             )
-                                            .child(
+                                            .children((!locked).then(|| {
                                                 div()
                                                     .id(SharedString::from(format!(
                                                         "reader-ann-del-{idx}"
@@ -1410,9 +1421,9 @@ fn render_annotations_body(
                                                     .child(icon(
                                                         "trash-2",
                                                         11.,
-                                                        with_alpha(theme.muted_foreground, 0.80),
-                                                    )),
-                                            ),
+                                                        theme.muted_foreground,
+                                                    ))
+                                            })),
                                     ),
                             );
 
@@ -1509,12 +1520,12 @@ fn render_annotations_body(
                                     .text_color(theme.secondary_foreground)
                                     .child(comment.clone()),
                             );
-                        } else {
+                        } else if !locked {
                             content = content.child(
                                 div()
                                     .text_size(px(10.5 * theme.scale))
                                     .italic()
-                                    .text_color(with_alpha(theme.muted_foreground, 0.75))
+                                      .text_color(theme.muted_foreground)
                                     .child("Click to add comment…"),
                             );
                         }
@@ -1558,7 +1569,7 @@ fn render_annotations_body(
                                             .text_color(theme.secondary_foreground)
                                             .child(format!("#{tag}")),
                                     )
-                                    .child(
+                                    .children((!locked).then(|| {
                                         div()
                                             .id(SharedString::from(format!(
                                                 "reader-ann-tag-rm-{idx}-{tag_idx}"
@@ -1580,8 +1591,8 @@ fn render_annotations_body(
                                                     cx,
                                                 );
                                             }))
-                                            .child(icon("x", 8.5, theme.muted_foreground)),
-                                    ),
+                                            .child(icon("x", 8.5, theme.muted_foreground))
+                                    })),
                             );
                         }
 
@@ -1593,7 +1604,7 @@ fn render_annotations_body(
                         };
                         let tag_toggle_hover = theme.muted;
 
-                        tags_row = tags_row.child(
+                        tags_row = tags_row.children((!locked).then(|| {
                             div()
                                 .id(SharedString::from(format!("reader-ann-tag-toggle-{idx}")))
                                 .flex()
@@ -1628,12 +1639,12 @@ fn render_annotations_body(
                                 } else {
                                     theme.muted_foreground
                                 })
-                                .child("+ Tag"),
-                        );
+                                .child("+ Tag")
+                        }));
 
                         content = content.child(tags_row);
 
-                        if is_tagging {
+                        if is_tagging && !locked {
                             let mut picker = div()
                                 .flex()
                                 .flex_col()

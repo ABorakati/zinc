@@ -441,6 +441,12 @@ export class FakeWordEnv {
 		return null;
 	}
 
+	/** As Word: a note collection is in the order of the reference marks, not of creation. */
+	sortNotes(notes: NoteModel[]): void {
+		const at = (n: NoteModel) => this.findNoteRefLocation(n) ?? { paraIdx: 0, segIdx: 0 };
+		notes.sort((a, b) => at(a).paraIdx - at(b).paraIdx || at(a).segIdx - at(b).segIdx);
+	}
+
 	fieldsInBody(body: BodyModel, types?: string[]): FieldModel[] {
 		const out: FieldModel[] = [];
 		for (const p of body.paragraphs) {
@@ -1117,6 +1123,7 @@ class FakeRequestContext {
 					const offset = loc === "Before" ? 0 : 1;
 					found.body.paragraphs[found.paraIdx]!.segments.splice(found.segIdx + offset, 0, { kind: "noteRef", note: newNote });
 					this.env.footnotes.push(newNote);
+					this.env.sortNotes(this.env.footnotes);
 				});
 				return this.makeNoteProxy(newNote);
 			},
@@ -1132,6 +1139,7 @@ class FakeRequestContext {
 					const offset = loc === "Before" ? 0 : 1;
 					found.body.paragraphs[found.paraIdx]!.segments.splice(found.segIdx + offset, 0, { kind: "noteRef", note: newNote });
 					this.env.endnotes.push(newNote);
+					this.env.sortNotes(this.env.endnotes);
 				});
 				return this.makeNoteProxy(newNote);
 			},

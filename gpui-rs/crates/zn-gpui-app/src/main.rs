@@ -21,10 +21,12 @@ use gpui::{
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_gpui_app::{
-    OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, SyncNow, ToggleItemPane,
-    ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, WINDOW_MIN_SIZE, ZincApp,
+    ImportLibrary, OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, StartupError, SyncNow,
+    ToggleItemPane, ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, WINDOW_MIN_SIZE, ZincApp,
     build_app_owns_titlebar_drag, build_titlebar_options, build_window_decorations,
-    open_main_window_count, sync_native_window_theme, win_native, window_frame,
+    open_main_window_count,
+    single_instance::{self, Claim, Instance},
+    sync_native_window_theme, win_native, window_frame,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{
@@ -52,7 +54,6 @@ actions!(
         NewItem,
         AddByIdentifier,
         NewCollection,
-        ImportLibrary,
         OpenBibFile,
         ExportLibrary,
         OpenDuplicates,
@@ -1086,11 +1087,10 @@ fn open_main_window(
     let quit_flag_close = setup.explicit_quit.clone();
     let allow_background_handoff = setup.allow_background_handoff;
     let _ = window.update(cx, |view, window, cx| {
-        let pane = view.item_pane().downgrade();
         let app_view = cx.entity().downgrade();
         let should_close: zn_gpui_app::CloseRequest = std::rc::Rc::new(move |window, cx| {
             zn_ui_theme::hot_call(|| {
-                let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+                let _ = app_view.update(cx, |view, cx| view.flush_pending_edits(cx));
                 save_frame_on_close(window, cx);
 
                 let is_last_main_window = open_main_window_count(cx) <= 1;
@@ -1251,6 +1251,55 @@ fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<Strin
         &setting_dir,
         older_config_dir.as_deref(),
     )
+}
+
+/// The app's state for the library at `path`. When it cannot be opened or backed up, an empty
+/// in-memory state instead, with the reason to show in the window.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_library_state(path: Option<String>, demo: bool) -> (AppState, Option<StartupError>) {
+    let shown = path.clone().unwrap_or_default();
+    match AppState::open_fast(path, demo) {
+        Ok(state) => (state, None),
+        Err(err) => {
+            log::error!("zinc-gpui: could not open the library {shown}: {err:#}");
+            let state = AppState::open_fast(Some(":memory:".to_owned()), false)
+                .expect("failed to initialize Zinc library state");
+            let error = StartupError {
+                title: "Zinc could not open your library",
+                path: shown,
+                reason: format!("{err:#}"),
+            };
+            (state, Some(error))
+        }
+    }
+}
+
+/// Keep this process's claim on the library the window shows, and tell a second start where to
+/// reach the window.
+#[cfg(not(target_arch = "wasm32"))]
+fn follow_library_claim(
+    mut instance: Instance,
+    app_state: &gpui::Entity<AppState>,
+    cx: &mut App,
+) {
+    let mut follow = move |state: &gpui::Entity<AppState>, cx: &mut App| {
+        let st = state.read(cx);
+        match instance.follow(&st.db_path, st.service_status.api_port) {
+            Ok(true) => {}
+            Ok(false) => state.update(cx, |st, cx| {
+                st.toast(
+                    "This library is open in another Zinc window",
+                    Some("Changes made in one can undo the other's. Close one of them.".into()),
+                    ToastKind::Error,
+                    cx,
+                );
+            }),
+            Err(err) => log::warn!("zinc-gpui: could not mark the library as open: {err}"),
+        }
+    };
+    follow(app_state, cx);
+    cx.observe(app_state, move |state, cx| follow(&state, cx))
+        .detach();
 }
 
 #[cfg(all(feature = "velopack", windows))]
@@ -1721,11 +1770,66 @@ fn main() {
         Ok(None) => {}
     }
 
+    let launch = parse_args();
+    let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
+    let initial_bib_path = launch.initial_bib_path.clone();
+    let resolved_db_path = if initial_bib_path.is_some() {
+        None
+    } else {
+        resolve_default_db_path(launch.db_path.clone(), launch.demo)
+    };
+
+    // One main window per library. A second start raises the first one and ends here, before it
+    // touches the log or the crash marker the running app owns.
+    let mut instance = None;
+    let mut already_open = None;
+    let mut instance_error = None;
+    if !launch.demo
+        && !is_automation
+        && initial_bib_path.is_none()
+        && !launch.cite_picker
+        && !launch.edge_sidebar
+        && !launch.focus_dialog
+    {
+        let dir = platform::app_data_dir().join("instances");
+        match resolved_db_path.as_deref().filter(|path| *path != ":memory:") {
+            // No library yet: claim the one the first-run page opens.
+            None => instance = Some(Instance::new(dir)),
+            Some(library) => {
+                // A start into the tray (at login) leaves a running Zinc as it is.
+                let wait = std::time::Duration::from_secs(if launch.tray { 0 } else { 10 });
+                let raise = |port: u16| {
+                    !launch.tray && {
+                        win_native::allow_foreground_handover();
+                        single_instance::request_show_window(port)
+                    }
+                };
+                match single_instance::claim(dir.clone(), library, wait, raise) {
+                    Ok(Claim::Owned(claim)) => instance = Some(claim),
+                    Ok(Claim::Raised) => return,
+                    Ok(Claim::NotResponding) if launch.tray => return,
+                    Ok(Claim::NotResponding) => {
+                        already_open = Some(StartupError {
+                            title: "Zinc is already open with this library",
+                            path: library.to_owned(),
+                            reason: "It did not answer. Close it (check the system tray), then \
+                                     start Zinc again."
+                                .to_owned(),
+                        });
+                        instance = Some(Instance::new(dir));
+                    }
+                    Err(err) => instance_error = Some(err),
+                }
+            }
+        }
+    }
+
     let prev_crash = telemetry::init_logging();
     let _exit_guard = telemetry::CleanExitGuard;
     telemetry::trace_mark("app_start", "");
-    let launch = parse_args();
-    let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
+    if let Some(err) = instance_error {
+        log::warn!("zinc-gpui: could not check for another running Zinc: {err}");
+    }
 
     if launch.cite_picker && !launch.demo && !is_automation {
         let api_port = zn_services::configured_api_port();
@@ -1773,6 +1877,7 @@ fn main() {
             // Text-box keys now; the app's own shortcuts (with the person's changes) are bound
             // by `ZincApp::new` once the saved preferences are loaded, and again on every change.
             bind_text_input_keys(cx);
+            cx.set_reduce_motion(zn_ui_theme::platform::system_reduces_motion());
             register_window_menu_actions(cx);
             cx.set_menus(build_app_menus());
             let explicit_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1795,12 +1900,6 @@ fn main() {
                 start_ui_stall_monitor(cx, explicit_quit.clone());
             }
 
-            let initial_bib_path = launch.initial_bib_path.clone();
-            let resolved_db_path = if initial_bib_path.is_some() {
-                None
-            } else {
-                resolve_default_db_path(launch.db_path.clone(), launch.demo)
-            };
             // No library configured (and no --demo / standalone .bib): show the first-run page
             // instead of silently opening the sample library (`zn_ui_state::backend::first_run`).
             let first_run = initial_bib_path.is_none()
@@ -1808,6 +1907,7 @@ fn main() {
                     resolved_db_path.as_deref(),
                     launch.demo,
                 );
+            let mut startup_error = already_open;
             let app_state = cx.new(|cx| {
                 let mut bib_open_error: Option<(PathBuf, String)> = None;
                 let mut st = if let Some(ref bib_path) = initial_bib_path {
@@ -1826,16 +1926,25 @@ fn main() {
                     None
                 }
                 .unwrap_or_else(|| {
-                    AppState::open_fast(
-                        if first_run || initial_bib_path.is_some() {
-                            Some(":memory:".to_owned())
-                        } else {
-                            resolved_db_path.clone()
-                        },
-                        launch.demo,
-                    )
-                    .expect("failed to initialize Zinc library state")
+                    let path = if first_run
+                        || initial_bib_path.is_some()
+                        || startup_error.is_some()
+                    {
+                        Some(":memory:".to_owned())
+                    } else {
+                        resolved_db_path.clone()
+                    };
+                    let (st, failed) = open_library_state(path, launch.demo);
+                    if failed.is_some() {
+                        startup_error = failed;
+                    }
+                    st
                 });
+                // Nothing added to the stand-in state would survive, so nothing may be added.
+                if startup_error.is_some() {
+                    st.library_read_only = true;
+                    st.library_read_only_reason = Some("No library is open.".to_owned());
+                }
                 if let Some((bib_path, err)) = bib_open_error {
                     st.toast(
                         "Could not open .bib file",
@@ -1891,12 +2000,18 @@ fn main() {
             let initial_theme = app_state.read(cx).build_theme_tokens();
             cx.set_global(initial_theme);
             register_library_menu_actions(cx, &app_state);
+            if let Some(instance) = instance {
+                follow_library_claim(instance, &app_state, cx);
+            }
+            // The picker, sidebar and dialog modes need a library; without one the main window
+            // opens and says why.
+            let has_library = !first_run && startup_error.is_none();
 
             // Standalone Universal Floating Citation Picker mode (`--cite-picker`):
             // Triggered via CLI / OS shortcut when no Zinc GUI is currently running. Opens ONLY
             // the frosted-translucent floating citation picker in Universal mode (never lifts or
             // opens the main library window!) and exits cleanly once the user copies or dismisses.
-            if launch.cite_picker && !first_run {
+            if launch.cite_picker && has_library {
                 app_state.update(cx, |st, cx| {
                     st.suppress_startup_connector_prompt();
                     st.set_rich_clipboard_writer(std::sync::Arc::new(
@@ -2015,7 +2130,7 @@ fn main() {
             // cleanly alongside the headless `--serve` daemon without opening the main library
             // window. Exits automatically when the user hides the edge tab or launches the full
             // Zinc desktop app (which takes over owning the edge tab).
-            if launch.edge_sidebar && !first_run {
+            if launch.edge_sidebar && has_library {
                 launch_standalone_edge_sidebar(
                     app_state,
                     explicit_quit,
@@ -2030,7 +2145,7 @@ fn main() {
             // citation or Document Preferences. Opens ONLY the compact floating dialog window
             // (never the main desktop library) and exits cleanly once the interaction finishes,
             // leaving `--serve` running quietly in the background.
-            if launch.focus_dialog && !first_run {
+            if launch.focus_dialog && has_library {
                 app_state.update(cx, |st, _| st.suppress_startup_connector_prompt());
                 let shortcuts = app_state.read(cx).shortcuts.clone();
                 zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
@@ -2194,7 +2309,7 @@ fn main() {
 
             if !launch.demo
                 && !is_automation
-                && !first_run
+                && has_library
                 && !launch.cite_picker
                 && !launch.edge_sidebar
                 && !launch.focus_dialog
@@ -2209,13 +2324,15 @@ fn main() {
                 explicit_quit: explicit_quit.clone(),
                 // Reopen where the window was last time, unless this is the demo library or an
                 // automated run (`ZN_AUTOMATION`).
-                remember_frame: !window_frame_disabled(
-                    launch.demo,
-                    std::env::var("ZN_AUTOMATION").ok().as_deref(),
-                ),
+                // A stand-in state must not overwrite the saved frame.
+                remember_frame: startup_error.is_none()
+                    && !window_frame_disabled(
+                        launch.demo,
+                        std::env::var("ZN_AUTOMATION").ok().as_deref(),
+                    ),
                 width: launch.width,
                 height: launch.height,
-                allow_background_handoff: !launch.demo && !is_automation,
+                allow_background_handoff: !launch.demo && !is_automation && startup_error.is_none(),
             };
 
             let initial_tray = if launch.tray && !launch.demo && !is_automation {
@@ -2251,6 +2368,9 @@ fn main() {
                     cx.new(|cx| {
                         let mut app = ZincApp::new(app_state_view, cx);
                         app.set_explicit_quit_flag(explicit_quit_view);
+                        if let Some(error) = startup_error {
+                            app.show_startup_error(error);
+                        }
                         if let Some(tray) = initial_tray {
                             app.install_initial_tray(tray, true);
                         }
@@ -2397,9 +2517,19 @@ fn main() {
                     let _ = cx.update(|cx| {
                         zn_ui_theme::hot_call(|| {
                             state_poll.update(cx, |st, cx| st.poll_service_events(cx));
-                            let _ = window_poll.get().update(cx, |view, window, cx| {
-                                view.poll_desktop_integrations(window, cx);
-                            });
+                            let window_closed = window_poll
+                                .get()
+                                .update(cx, |view, window, cx| {
+                                    view.poll_desktop_integrations(window, cx);
+                                })
+                                .is_err();
+                            // The Mac app keeps running with its window closed: a request to
+                            // show Zinc opens it again.
+                            if window_closed
+                                && state_poll.update(cx, |st, _| st.take_pending_reveal_activate())
+                            {
+                                reopen_main_window(cx);
+                            }
                             app_entity_poll.update(cx, |view, cx| {
                                 view.sync_integration_dialog_window(cx);
                                 view.sync_edge_cite_panel(cx);

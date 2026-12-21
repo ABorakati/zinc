@@ -1119,7 +1119,7 @@ fn e2e_workflow_3_hayro_pdf_reader_citations_overlay_reading_view_and_annotation
     ];
 
     let written_count =
-        save_annotations_to_pdf(Path::new(mem_key), &new_annots, &doc.page_dims)
+        save_annotations_to_pdf(Path::new(mem_key), &new_annots, &[], None)
             .expect("save_annotations_to_pdf must update in-memory PDF cleanly");
     assert_eq!(written_count, 2, "expected 2 annotations written to in-memory PDF");
     assert!(

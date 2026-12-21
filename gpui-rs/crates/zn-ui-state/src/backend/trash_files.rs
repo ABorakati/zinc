@@ -33,7 +33,7 @@ pub(crate) fn rename_tag_in_app(
     cx: &mut Context<AppState>,
 ) {
     let clean = new.trim();
-    if clean.is_empty() || clean == old {
+    if clean.is_empty() || clean == old || !st.guard_writable(cx) {
         return;
     }
     let renamed = zn_ops::maintenance::rename_tag(&*st.db, old, clean, st.library_id);
@@ -51,7 +51,7 @@ pub(crate) fn rename_tag_in_app(
                 }
             }
             st.tag_filter = updated;
-            st.after_tag_change();
+            st.after_tag_change(cx);
             st.toast(
                 if report.merged {
                     format!("Merged \"{old}\" into \"{clean}\"")
@@ -80,7 +80,7 @@ pub(crate) fn merge_tag_in_app(
     cx: &mut Context<AppState>,
 ) {
     let clean = target.trim();
-    if clean.is_empty() || clean == source {
+    if clean.is_empty() || clean == source || !st.guard_writable(cx) {
         return;
     }
     let merged = zn_ops::maintenance::rename_tag(&*st.db, source, clean, st.library_id);
@@ -91,7 +91,7 @@ pub(crate) fn merge_tag_in_app(
             if had_source && !st.tag_filter.iter().any(|t| t == clean) {
                 st.tag_filter.push(clean.to_owned());
             }
-            st.after_tag_change();
+            st.after_tag_change(cx);
             st.toast(
                 format!("Merged \"{source}\" into \"{clean}\""),
                 Some(format!("{} updated", items_text(report.items))),
@@ -110,11 +110,14 @@ pub(crate) fn merge_tag_in_app(
 
 /// Delete a tag from every item in this library, with its colour, in one transaction.
 pub(crate) fn delete_tag_in_app(st: &mut AppState, tag: &str, cx: &mut Context<AppState>) {
+    if !st.guard_writable(cx) {
+        return;
+    }
     let deleted = zn_ops::maintenance::delete_tags(&*st.db, &[tag.to_owned()], st.library_id);
     match deleted {
         Ok(report) => {
             st.tag_filter.retain(|t| t != tag);
-            st.after_tag_change();
+            st.after_tag_change(cx);
             st.toast(
                 format!("Deleted tag \"{tag}\""),
                 Some(format!("Removed from {}", items_text(report.items))),
@@ -462,7 +465,7 @@ impl crate::AppState {
             zn_db::db::collections::remove_items_from_collection(&*self.db, collection_key, keys);
         match removed {
             Ok(()) => {
-                self.clear_selection_after_delete();
+                self.clear_selection_after_delete(cx);
                 self.toast(
                     format!("Removed {} from the collection", items_text(keys.len())),
                     None,
@@ -487,7 +490,7 @@ impl crate::AppState {
         let deleted = zn_ops::maintenance::delete_automatic_tags(&*self.db, self.library_id);
         match deleted {
             Ok(report) => {
-                self.after_tag_change();
+                self.after_tag_change(cx);
                 let gone = if report.tags == 1 {
                     "1 automatic tag".to_owned()
                 } else {
@@ -510,20 +513,18 @@ impl crate::AppState {
     }
 
     /// The list and the item pane after items are gone for good: nothing is selected.
-    fn clear_selection_after_delete(&mut self) {
+    fn clear_selection_after_delete(&mut self, cx: &mut Context<Self>) {
         self.selected_keys.clear();
         self.primary_selected = None;
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
         self.sync_services_selection();
     }
 
     /// After a tag change: reload the tags, colours and items, and the open item.
-    pub(crate) fn after_tag_change(&mut self) {
+    pub(crate) fn after_tag_change(&mut self, cx: &mut Context<Self>) {
         self.services.acknowledge_db_self_write();
-        self.reload_all_sync();
-        self.load_selected_detail_sync();
+        self.reload_after_write(cx);
     }
 
     /// Report an erase: how many items and files went, warning about the files kept.

@@ -22,18 +22,28 @@ const ROW_HEIGHT: f32 = 30.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 const HEADING_HEIGHT: f32 = 26.0;
 
-/// Height of one entry as drawn.
-pub fn item_height(item: &PopupMenuItem) -> f32 {
+/// A box that holds text: unchanged up to a `theme.scale` of 1.2 (a text size of about 16), then
+/// growing with the text, as `grow` does in `zn-ui-chrome`.
+fn grow(scale: f32, size: f32) -> f32 {
+    size * (scale / 1.2).max(1.0)
+}
+
+/// Height of one entry as drawn at `scale` (`theme.scale`).
+pub fn item_height(item: &PopupMenuItem, scale: f32) -> f32 {
     match item {
         PopupMenuItem::Separator => SEPARATOR_HEIGHT,
-        PopupMenuItem::Heading(_) => HEADING_HEIGHT,
-        PopupMenuItem::Action { .. } => ROW_HEIGHT,
+        PopupMenuItem::Heading(_) => grow(scale, HEADING_HEIGHT),
+        PopupMenuItem::Action { .. } => grow(scale, ROW_HEIGHT),
     }
 }
 
 /// Height of the menu with every entry showing, border and padding included.
-pub fn full_height(items: &[PopupMenuItem]) -> f32 {
-    MENU_CHROME + items.iter().map(item_height).sum::<f32>()
+pub fn full_height(items: &[PopupMenuItem], scale: f32) -> f32 {
+    MENU_CHROME
+        + items
+            .iter()
+            .map(|item| item_height(item, scale))
+            .sum::<f32>()
 }
 
 /// Where the menu goes: its top left corner and its outer size.
@@ -187,6 +197,19 @@ pub fn menu_width(requested: f32, items: &[PopupMenuItem], scale: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_grow_with_large_text_only() {
+        let items = [
+            PopupMenuItem::Heading("Sort".into()),
+            PopupMenuItem::Separator,
+        ];
+        assert_eq!(full_height(&items, 1.0), MENU_CHROME + 26.0 + 9.0);
+        // A 20px interface: text rows grow, the separator line does not.
+        let scale = 20.0 / 13.0;
+        assert_eq!(item_height(&items[0], scale), 26.0 * (scale / 1.2));
+        assert_eq!(item_height(&items[1], scale), 9.0);
+    }
 
     #[test]
     fn short_menu_opens_at_the_click() {

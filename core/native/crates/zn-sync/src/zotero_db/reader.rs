@@ -19,6 +19,7 @@ const SYNC_OBJECT_COLLECTION: i64 = 1;
 const SYNC_OBJECT_ITEM: i64 = 3;
 
 /// Keys the caller already knows, so erased objects can be found even when `syncDeleteLog` is empty.
+/// They are reported in [`ZoteroChanges::missing`].
 #[derive(Debug, Clone, Default)]
 pub struct KnownKeys {
     pub item: HashSet<String>,
@@ -200,13 +201,14 @@ pub fn read_changes_since(
         }
     }
 
-    // Deletions: syncDeleteLog + caller's known-key sets
+    // Deletions: syncDeleteLog, then what else the caller's known-key sets show as gone
     let mut deletes: Vec<ZoteroDelete> = Vec::new();
+    let mut missing: Vec<ZoteroDelete> = Vec::new();
     let mut seen: HashSet<(EntityType, String)> = HashSet::new();
-    let mut push_del = |entity_type: EntityType, key: &str| {
+    let mut push_del = |out: &mut Vec<ZoteroDelete>, entity_type: EntityType, key: &str| {
         let pair = (entity_type, key.to_owned());
         if seen.insert(pair) {
-            deletes.push(ZoteroDelete {
+            out.push(ZoteroDelete {
                 entity_type,
                 key: key.to_owned(),
             });
@@ -248,7 +250,7 @@ pub fn read_changes_since(
         };
         if obj_type == SYNC_OBJECT_COLLECTION {
             if !existing_colls.contains(key) {
-                push_del(EntityType::Collection, key);
+                push_del(&mut deletes, EntityType::Collection, key);
             }
         } else if obj_type == SYNC_OBJECT_ITEM && !existing_items.contains(key) {
             let et = if known.is_some_and(|k| k.annotation.contains(key)) {
@@ -256,32 +258,44 @@ pub fn read_changes_since(
             } else {
                 EntityType::Item
             };
-            push_del(et, key);
+            push_del(&mut deletes, et, key);
         }
     }
 
     if let Some(k) = known {
         for key in &k.item {
             if !existing_items.contains(key) {
-                push_del(EntityType::Item, key);
+                push_del(&mut missing, EntityType::Item, key);
             }
         }
         for key in &k.collection {
             if !existing_colls.contains(key) {
-                push_del(EntityType::Collection, key);
+                push_del(&mut missing, EntityType::Collection, key);
             }
         }
         for key in &k.annotation {
             if !existing_items.contains(key) {
-                push_del(EntityType::Annotation, key);
+                push_del(&mut missing, EntityType::Annotation, key);
             }
         }
     }
+
+    let database = db
+        .query_rows(
+            "SELECT value FROM settings WHERE setting = 'account' AND key = 'localUserKey'",
+            &[],
+        )
+        .unwrap_or_default()
+        .first()
+        .and_then(|r| r.get_str("value").map(str::to_owned))
+        .unwrap_or_default();
 
     Ok(ZoteroChanges {
         at: at_iso.to_owned(),
         upserts,
         deletes,
+        missing: known.map(|_| missing),
+        database,
     })
 }
 
@@ -338,9 +352,10 @@ mod native_reader {
             }
         }
 
+        /// Runs `f` on Zotero's database. The flag is false when it was given a copy.
         pub fn with_db<T>(
             &self,
-            f: impl FnOnce(&dyn SqlBackend) -> CoreResult<T>,
+            f: impl FnOnce(&dyn SqlBackend, bool) -> CoreResult<T>,
         ) -> CoreResult<T> {
             struct TempCleanup(Option<PathBuf>);
             impl Drop for TempCleanup {
@@ -362,8 +377,8 @@ mod native_reader {
                 RusqliteBackend::open_readonly(&snap)
             };
 
-            let db = if self.running() {
-                open_copy(&mut cleanup)?
+            let (db, direct) = if self.running() {
+                (open_copy(&mut cleanup)?, false)
             } else {
                 match RusqliteBackend::open_readonly(&self.db_path) {
                     Ok(ro) => {
@@ -371,23 +386,25 @@ mod native_reader {
                             .execute_batch("PRAGMA busy_timeout = 500")
                             .and_then(|_| ro.query_rows("SELECT 1 FROM libraries LIMIT 1", &[]));
                         match probe {
-                            Ok(_) => ro,
+                            Ok(_) => (ro, true),
                             Err(e) if is_busy_error(&e) => {
                                 drop(ro);
-                                open_copy(&mut cleanup)?
+                                (open_copy(&mut cleanup)?, false)
                             }
                             Err(e) => return Err(e),
                         }
                     }
-                    Err(e) if is_busy_error(&e) => open_copy(&mut cleanup)?,
+                    Err(e) if is_busy_error(&e) => (open_copy(&mut cleanup)?, false),
                     Err(e) => return Err(e),
                 }
             };
 
-            f(&db)
+            f(&db, direct)
         }
+    }
 
-        pub fn changes_since_with_known(
+    impl ZoteroReader for ZoteroDbReader {
+        fn changes_since_with_known(
             &self,
             since: Option<&str>,
             known: Option<&KnownKeys>,
@@ -397,8 +414,8 @@ mod native_reader {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let at = format_iso_utc(secs - 2);
-            self.with_db(|db| {
-                read_changes_since(
+            self.with_db(|db, direct| {
+                let mut changes = read_changes_since(
                     db,
                     &self.data_dir,
                     self.opts.library_id,
@@ -406,14 +423,12 @@ mod native_reader {
                     &at,
                     since,
                     known,
-                )
+                )?;
+                if !direct {
+                    changes.missing = None;
+                }
+                Ok(changes)
             })
-        }
-    }
-
-    impl ZoteroReader for ZoteroDbReader {
-        fn changes_since(&self, since: Option<&str>) -> CoreResult<ZoteroChanges> {
-            self.changes_since_with_known(since, None)
         }
     }
 }

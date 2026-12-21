@@ -477,7 +477,7 @@
     {
       "name": "refresh",
       "title": "Refresh citations and bibliography",
-      "description": "Re-read every Zotero field, re-fetch the cited items from the library (picking up edits made there), reformat all citations and the bibliography and rewrite what changed. Citations whose text was edited by hand in Word are left alone unless overwriteEditedText is true. Returns counts: citations, updated, bibliographies, missing items, kept hand-edited citations.",
+      "description": "Re-read every Zotero field, re-fetch the cited items from the library (picking up edits made there), reformat all citations and the bibliography and rewrite what changed. Citations whose text was edited by hand in Word are left alone unless overwriteEditedText is true. Returns counts: citations, updated, bibliographies, missing items, kept hand-edited citations, damaged fields (unreadable field codes, left out of numbering and the bibliography).",
       "inputSchema": {
         "type": "object",
         "properties": {

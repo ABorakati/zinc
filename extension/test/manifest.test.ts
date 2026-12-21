@@ -19,6 +19,7 @@ import { readZip } from "../reader/zip.ts";
 const EXT_ROOT = resolve(import.meta.dir, "..");
 
 interface ExtensionManifest {
+	key?: string;
 	manifest_version: number;
 	name: string;
 	version: string;
@@ -57,6 +58,25 @@ function loadManifest(): ExtensionManifest {
 }
 
 describe("manifest.json — MV3 validity, least-privilege permissions, and CSP", () => {
+	test("key gives unpacked installs the one id the desktop app lets reach its native host", () => {
+		// Chrome's id: the first 16 bytes of SHA-256 over the DER public key, hex digits mapped to a-p.
+		const der = Buffer.from(loadManifest().key ?? "", "base64");
+		const id = createHash("sha256")
+			.update(der)
+			.digest("hex")
+			.slice(0, 32)
+			.replace(/./g, (c) => "abcdefghijklmnop"[Number.parseInt(c, 16)]!);
+		const integrations = readFileSync(
+			resolve(EXT_ROOT, "..", "gpui-rs", "crates", "zn-services", "src", "integrations.rs"),
+			"utf8",
+		);
+		const allowed = integrations.match(/CONNECTOR_EXTENSION_ID: &str = "([a-p]{32})"/)?.[1];
+		expect(allowed).toBeDefined();
+		expect(id).toBe(allowed!);
+		expect(transformManifestForTarget({ ...loadManifest() }, "firefox").key).toBeUndefined();
+		expect(transformManifestForTarget({ ...loadManifest() }, "chrome").key).toBeDefined();
+	});
+
 	test("declares valid Manifest V3 core metadata and service worker", () => {
 		const manifest = loadManifest();
 		expect(manifest.manifest_version).toBe(3);

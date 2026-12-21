@@ -9,6 +9,8 @@ pub mod mcp_cite;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rich_clipboard;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod single_instance;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tray;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod win_native;

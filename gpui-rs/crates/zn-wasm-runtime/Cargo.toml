@@ -18,7 +18,6 @@ zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
 zn-ops.workspace = true
-zn-pdf-annot.workspace = true
 zn-io.workspace = true
 zn-connector.workspace = true
 zn-plugin-sup.workspace = true

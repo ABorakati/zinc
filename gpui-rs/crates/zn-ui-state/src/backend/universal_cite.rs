@@ -18,7 +18,7 @@ use zn_cite_runtime::{
     UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UniversalCiteOutput,
     normalize_latex_command, refresh_clipboard_citations as runtime_refresh_clipboard,
 };
-use zn_db::db::items::{ListOptions, get_item_detail, list_items};
+use zn_db::db::items::{ListOptions, get_item_detail};
 
 use super::AppState;
 use crate::types::{
@@ -588,14 +588,13 @@ impl AppState {
 
     /// Load all active library items as CSL-ready JSON objects with their citation keys attached.
     pub fn load_all_library_items_json(&self) -> Vec<Value> {
-        let opts = ListOptions {
+        let mut opts = ListOptions {
             library: Some(self.library_id),
-            limit: Some(100_000),
             ..Default::default()
         };
-        let summaries = list_items(&*self.db, &opts)
-            .map(|r| r.items)
-            .unwrap_or_else(|_| self.items.clone());
+        let summaries = super::list_all_items(&*self.db, &mut opts)
+            .map(|(items, _)| items)
+            .unwrap_or_else(|| self.items.clone());
 
         let mut out = Vec::with_capacity(summaries.len());
         for summary in summaries {

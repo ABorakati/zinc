@@ -10,14 +10,23 @@
 //! - [`active_for_current_install`] returns `true` only for Velopack-managed installs (or
 //!   when `ZN_VELOPACK_SOURCE` is explicitly set), so portable ZIPs, legacy NSIS, `.deb`,
 //!   and development/test binaries fall back cleanly to Zinc's signed feed updater.
+//! - On the Beta channel the default source is the newest GitHub release, pre-releases
+//!   included, that carries a signed package list.
 //! - [`check_for_update`] caches the returned [`velopack::UpdateInfo`] so [`download_update`]
 //!   and [`wait_exit_then_apply_updates`] reuse it without leaking Velopack types into UI crates.
+//! - The release feed is not signed, so an update is only offered when the release also carries
+//!   [`SIGNED_PACKAGES_FILE`], signed with the release key, and that list names the package with
+//!   the same version, size and SHA-256. The downloaded file is hashed against it again before
+//!   the updater runs.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 
 use crate::updater::{
-    UpdateCheckOutcome, UpdateError, UpdateManifest, current_platform, default_updates_dir,
+    Ed25519Verifier, NO_UPDATE_KEY_MESSAGE, Sha256, SignatureVerifier, UpdateCheckOutcome,
+    UpdateError, UpdateManifest, compare_versions, configured_public_key, current_platform,
+    decode_ed25519_key_and_sig, default_updates_dir, fetch_text, fetch_text_up_to, parse_version,
 };
 
 /// Environment variable overriding the Velopack update source for this build:
@@ -28,11 +37,41 @@ pub const VELOPACK_SOURCE_ENV: &str = "ZN_VELOPACK_SOURCE";
 pub const DEFAULT_VELOPACK_SOURCE: &str =
     "https://github.com/ABorakati/zinc/releases/latest/download";
 
+/// GitHub's list of releases, pre-releases included, for the Beta channel.
+const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/ABorakati/zinc/releases?per_page=10";
+
+/// The folder of a release's files is this plus its tag.
+const GITHUB_DOWNLOADS: &str = "https://github.com/ABorakati/zinc/releases/download";
+
+const MAX_RELEASE_LIST_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The release's list of update packages and their hashes, next to `releases.<channel>.json`:
+/// `{"packages":[{"file":"…-full.nupkg","version":"0.8.1","size":1,"sha256":"…"}]}`.
+pub const SIGNED_PACKAGES_FILE: &str = "zinc-packages.json";
+
+/// The base64 Ed25519 signature of the bytes of [`SIGNED_PACKAGES_FILE`].
+pub const SIGNED_PACKAGES_SIGNATURE_FILE: &str = "zinc-packages.json.sig";
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SignedPackages {
+    packages: Vec<SignedPackage>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+struct SignedPackage {
+    file: String,
+    version: String,
+    size: u64,
+    sha256: String,
+}
+
 #[derive(Clone)]
 struct StagedUpdate {
     source: String,
     info: velopack::UpdateInfo,
     total_bytes: u64,
+    /// The signed list's entry for the package.
+    package: SignedPackage,
 }
 
 static STAGED_UPDATE: Mutex<Option<StagedUpdate>> = Mutex::new(None);
@@ -109,19 +148,6 @@ fn open_manager_with_locator(
     result.map_err(|e| UpdateError::Installer(format!("Velopack updater unavailable: {e}")))
 }
 
-fn total_download_bytes(info: &velopack::UpdateInfo) -> u64 {
-    let delta_sum: u64 = info
-        .DeltasToTarget
-        .iter()
-        .map(|d| u64::try_from(d.Size).unwrap_or(0))
-        .sum();
-    if delta_sum > 0 {
-        delta_sum
-    } else {
-        u64::try_from(info.TargetFullRelease.Size).unwrap_or(0)
-    }
-}
-
 /// Velopack's local `packages/` directory from the installed locator (cross-platform),
 /// falling back to a sibling `packages/` directory next to `current/<exe>`.
 fn velopack_packages_dir() -> Option<PathBuf> {
@@ -139,12 +165,136 @@ fn velopack_packages_dir() -> Option<PathBuf> {
     packages.is_dir().then_some(packages)
 }
 
-/// Check the configured Velopack source for a newer release and stage its [`velopack::UpdateInfo`].
-pub fn check_for_update() -> UpdateCheckOutcome {
-    let Some(source) = configured_source() else {
+/// Reads a file of the release at `source`, a feed URL or a local releases folder.
+fn read_release_file(source: &str, name: &str) -> Result<String, UpdateError> {
+    if source.starts_with("http://") || source.starts_with("https://") {
+        // The signature below is what protects the content.
+        fetch_text(&format!("{}/{name}", source.trim_end_matches('/')))
+    } else {
+        std::fs::read_to_string(Path::new(source).join(name))
+            .map_err(|e| UpdateError::Io(e.to_string()))
+    }
+}
+
+/// The signed list's entry for `asset`, after checking the list's signature with `public_key`.
+fn signed_package(
+    source: &str,
+    public_key: Option<&str>,
+    asset: &velopack::VelopackAsset,
+) -> Result<SignedPackage, UpdateError> {
+    let public_key = public_key
+        .ok_or_else(|| UpdateError::Disabled(NO_UPDATE_KEY_MESSAGE.to_owned()))?;
+    let unsigned = |e: UpdateError| match e {
+        UpdateError::Network(_) => e,
+        other => UpdateError::BadSignature(format!("the release has no signed package list: {other}")),
+    };
+    let list = read_release_file(source, SIGNED_PACKAGES_FILE).map_err(unsigned)?;
+    let signature = read_release_file(source, SIGNED_PACKAGES_SIGNATURE_FILE).map_err(unsigned)?;
+    let (key, signature) = decode_ed25519_key_and_sig(public_key, &signature)?;
+    Ed25519Verifier.verify(&key, list.as_bytes(), &signature)?;
+    let list: SignedPackages = serde_json::from_str(&list)
+        .map_err(|e| UpdateError::Malformed(format!("invalid package list: {e}")))?;
+    list.packages
+        .into_iter()
+        .find(|p| {
+            p.file == asset.FileName
+                && p.version == asset.Version
+                && p.size == asset.Size
+                && p.sha256.eq_ignore_ascii_case(&asset.SHA256)
+        })
+        .ok_or_else(|| {
+            UpdateError::BadSignature(format!(
+                "{} is not in the signed package list",
+                asset.FileName
+            ))
+        })
+}
+
+/// Hashes the downloaded package against its signed entry. A file that does not match is deleted,
+/// so the next attempt downloads it again.
+fn verify_package(file: &Path, package: &SignedPackage) -> Result<(), UpdateError> {
+    let io = |e: std::io::Error| UpdateError::Io(format!("{}: {e}", file.display()));
+    let mut reader = std::fs::File::open(file).map_err(io)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).map_err(io)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    drop(reader);
+    let actual = hasher.finalize_hex();
+    if actual.eq_ignore_ascii_case(&package.sha256) {
+        return Ok(());
+    }
+    std::fs::remove_file(file).map_err(io)?;
+    Err(UpdateError::HashMismatch {
+        expected: package.sha256.clone(),
+        actual,
+    })
+}
+
+/// Where Velopack puts the package of `info` inside `packages_dir`.
+fn package_path(packages_dir: &Path, info: &velopack::UpdateInfo) -> PathBuf {
+    let name = info.TargetFullRelease.FileName.as_str();
+    packages_dir.join(name.rsplit(['/', '\\']).next().unwrap_or(name))
+}
+
+#[derive(serde::Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(serde::Deserialize)]
+struct GithubAsset {
+    name: String,
+}
+
+/// The download folder of the highest version in GitHub's release list, pre-release or not,
+/// whose signed package list is already attached.
+fn newest_release_source(releases_json: &str) -> Result<Option<String>, UpdateError> {
+    let releases: Vec<GithubRelease> = serde_json::from_str(releases_json)
+        .map_err(|e| UpdateError::Malformed(format!("invalid release list: {e}")))?;
+    Ok(releases
+        .iter()
+        .filter(|r| {
+            !r.draft
+                && r.assets
+                    .iter()
+                    .any(|a| a.name == SIGNED_PACKAGES_SIGNATURE_FILE)
+        })
+        .filter_map(|r| {
+            let version = r.tag_name.strip_prefix('v').unwrap_or(&r.tag_name);
+            parse_version(version).map(|_| (version, r.tag_name.as_str()))
+        })
+        .max_by(|a, b| compare_versions(a.0, b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, tag)| format!("{GITHUB_DOWNLOADS}/{tag}")))
+}
+
+/// Check the configured Velopack source for a newer release and stage its
+/// [`velopack::UpdateInfo`]. `channel` is the Settings choice, `"stable"` or `"beta"`; a
+/// source set by the environment or the build is used as it is on both.
+pub fn check_for_update(channel: &str) -> UpdateCheckOutcome {
+    let Some(mut source) = configured_source() else {
         return UpdateCheckOutcome::NoFeedConfigured;
     };
-    check_for_update_from(&source, None)
+    if channel.eq_ignore_ascii_case("beta") && source == DEFAULT_VELOPACK_SOURCE {
+        match fetch_text_up_to(GITHUB_RELEASES_API, MAX_RELEASE_LIST_BYTES)
+            .and_then(|list| newest_release_source(&list))
+        {
+            Ok(Some(newest)) => source = newest,
+            // no release carries a signed list: checking the latest one says so
+            Ok(None) => {}
+            Err(err) => return UpdateCheckOutcome::Error(err.to_string()),
+        }
+    }
+    check_for_update_from(&source, None, configured_public_key())
 }
 
 /// Check an explicit Velopack source (URL or local releases directory) using an optional explicit
@@ -152,9 +302,11 @@ pub fn check_for_update() -> UpdateCheckOutcome {
 /// for [`download_update_with_locator`] and [`wait_exit_then_apply_with_options`].
 ///
 /// Used by [`check_for_update`] (with `locator = None`) and by cross-platform update tests.
+/// `public_key` is the base64 Ed25519 key the signed package list is checked with.
 pub fn check_for_update_from(
     source: &str,
     locator: Option<velopack::locator::VelopackLocatorConfig>,
+    public_key: Option<&str>,
 ) -> UpdateCheckOutcome {
     let um = match open_manager_with_locator(source, locator) {
         Ok(um) => um,
@@ -169,14 +321,27 @@ pub fn check_for_update_from(
             UpdateCheckOutcome::UpToDate
         }
         Ok(velopack::UpdateCheck::UpdateAvailable(updates)) => {
-            let info = *updates;
-            let total_bytes = total_download_bytes(&info);
+            let mut info = *updates;
+            // Full packages only: a package rebuilt from deltas is not byte for byte the signed
+            // one, and Velopack does not hash it.
+            info.BaseRelease = None;
+            info.DeltasToTarget.clear();
+            let package = match signed_package(source, public_key, &info.TargetFullRelease) {
+                Ok(package) => package,
+                Err(err) => {
+                    if let Ok(mut slot) = STAGED_UPDATE.lock() {
+                        *slot = None;
+                    }
+                    return UpdateCheckOutcome::Error(err.to_string());
+                }
+            };
+            let total_bytes = info.TargetFullRelease.Size;
             let manifest = UpdateManifest {
                 version: info.TargetFullRelease.Version.to_string(),
                 released_at: String::new(),
                 notes: info.TargetFullRelease.NotesMarkdown.clone(),
                 url: source.to_owned(),
-                sha256: String::new(),
+                sha256: package.sha256.clone(),
                 size: total_bytes,
                 min_version: None,
                 platform: current_platform().map(str::to_owned),
@@ -187,6 +352,7 @@ pub fn check_for_update_from(
                     source: source.to_owned(),
                     info,
                     total_bytes,
+                    package,
                 });
             }
             UpdateCheckOutcome::UpdateAvailable(manifest)
@@ -226,13 +392,13 @@ pub fn download_update_with_locator(
     let explicit_packages_dir = locator.as_ref().map(|cfg| cfg.PackagesDir.clone());
     let um = open_manager_with_locator(&staged.source, locator)?;
     let total = staged.total_bytes;
-    let file_name = staged.info.TargetFullRelease.FileName.clone();
     on_progress(0, total);
 
     let (tx, rx) = mpsc::channel::<i16>();
     let download_res: Result<(), String> = std::thread::scope(|scope| {
+        let info = &staged.info;
         let handle = scope.spawn(move || {
-            um.download_updates(&staged.info, Some(tx))
+            um.download_updates(info, Some(tx))
                 .map_err(|e| e.to_string())
         });
         for pct in rx {
@@ -251,15 +417,9 @@ pub fn download_update_with_locator(
     let dir = explicit_packages_dir
         .or_else(velopack_packages_dir)
         .unwrap_or_else(default_updates_dir);
-    let safe_leaf = file_name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(file_name.as_str());
-    Ok(if safe_leaf.is_empty() {
-        dir
-    } else {
-        dir.join(safe_leaf)
-    })
+    let file = package_path(&dir, &staged.info);
+    verify_package(&file, &staged.package)?;
+    Ok(file)
 }
 
 /// The `Zinc.app` this process runs from. Only macOS needs it, and Velopack's
@@ -597,6 +757,17 @@ pub fn wait_exit_then_apply_with_options(
             )
         })?;
 
+    let packages_dir = locator
+        .as_ref()
+        .map(|cfg| cfg.PackagesDir.clone())
+        .or_else(velopack_packages_dir)
+        .ok_or_else(|| {
+            UpdateError::Installer(
+                "The downloaded update is gone. Download the update again.".to_owned(),
+            )
+        })?;
+    verify_package(&package_path(&packages_dir, &staged.info), &staged.package)?;
+
     #[cfg(target_os = "windows")]
     if let Some(current_dir) = locator
         .as_ref()
@@ -648,6 +819,35 @@ mod tests {
             DEFAULT_VELOPACK_SOURCE,
             "https://github.com/ABorakati/zinc/releases/latest/download"
         );
+    }
+
+    #[test]
+    fn beta_takes_the_highest_signed_release_and_skips_the_rest() {
+        let release = |tag: &str, draft: bool, signed: bool| {
+            let name = if signed { "zinc-packages.json.sig" } else { "releases.win.json" };
+            format!(r#"{{"tag_name":"{tag}","draft":{draft},"assets":[{{"name":"{name}"}}]}}"#)
+        };
+        let list = [
+            release("v0.8.0", false, true),
+            release("v0.9.0-beta.10", false, true),
+            release("v0.9.0-beta.2", false, true),
+            release("v0.9.0-beta.11", false, false),
+            release("v1.0.0", true, true),
+            release("nightly", false, true),
+        ]
+        .join(",");
+        assert_eq!(
+            newest_release_source(&format!("[{list}]")).expect("list"),
+            Some("https://github.com/ABorakati/zinc/releases/download/v0.9.0-beta.10".to_owned())
+        );
+        // the finished release outranks its betas
+        let final_release = release("v0.9.0", false, true);
+        assert_eq!(
+            newest_release_source(&format!("[{list},{final_release}]")).expect("list"),
+            Some("https://github.com/ABorakati/zinc/releases/download/v0.9.0".to_owned())
+        );
+        assert_eq!(newest_release_source("[]").expect("list"), None);
+        assert!(newest_release_source("{}").is_err());
     }
 
     #[test]

@@ -27,13 +27,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{AppContext, AsyncApp, Context, Entity, Focusable, Subscription, WeakEntity, Window};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use zn_richtext::html::{NoteMeta, citation_label, parse_note, serialize_note};
 use zn_richtext::model::{Block, BlockKind, Document, InlineKind};
 use zn_ui_richtext::{ImageResolver, RichTextEditor, RichTextEvent};
-use zn_ui_state::ToastKind;
+use zn_ui_state::{AppState, ToastKind};
 use zn_ui_theme::TextInputEvent;
 
 use crate::ItemPaneView;
@@ -55,6 +55,111 @@ pub enum NoteSaveOutcome {
     SavedAsCopy,
     /// The edits could not be written and are still in the editor, unsaved.
     Failed,
+}
+
+/// The result of [`write_note`].
+pub(crate) enum NoteWrite {
+    /// Nothing to write; this is what the library holds.
+    Unchanged(String),
+    /// Written; this is what the library holds now.
+    Saved(String),
+    /// The note changed elsewhere, so `html` was saved as the separate note `key`.
+    Copied { key: String, html: String },
+    /// The note was deleted or moved to the Trash.
+    Gone,
+    /// Not written; the reason has been shown to the user.
+    Failed(String),
+}
+
+pub(crate) fn is_detail_deleted(data: &Map<String, Value>) -> bool {
+    match data.get("deleted") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
+        _ => false,
+    }
+}
+
+/// The stored HTML of note `key`, or `None` when it was deleted or moved to the Trash.
+pub(crate) fn stored_note_html(state: &AppState, key: &str) -> Option<String> {
+    let detail = zn_db::db::items::get_item_detail(state.db(), key)
+        .ok()
+        .flatten()?;
+    (!is_detail_deleted(&detail.data)).then(|| {
+        detail
+            .data
+            .get("note")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    })
+}
+
+/// Write `html` to note `key`, which held `loaded_html` when the edit began. A note changed
+/// elsewhere since is not written over: the edit is saved as a separate note next to it. Tells the
+/// user about that and about a failure; `closing` says the editor is about to go away.
+pub(crate) fn write_note<T: 'static>(
+    state: &Entity<AppState>,
+    key: &str,
+    loaded_html: &str,
+    html: String,
+    closing: bool,
+    cx: &mut Context<T>,
+) -> NoteWrite {
+    // A note just trashed or deleted (e.g. the trash button before the autosave fires) is left
+    // alone.
+    let Some(stored) = stored_note_html(state.read(cx), key) else {
+        return NoteWrite::Gone;
+    };
+    if html == stored {
+        return NoteWrite::Unchanged(stored);
+    }
+    if stored != loaded_html {
+        return match state.update(cx, |s, cx| s.save_note_copy(key, html.clone(), cx)) {
+            Ok(copy) => {
+                state.update(cx, |s, cx| {
+                    s.toast(
+                        "This note was changed somewhere else",
+                        Some(
+                            "Your edits were saved as a separate note next to it, so both \
+                             versions are kept."
+                                .to_owned(),
+                        ),
+                        ToastKind::Info,
+                        cx,
+                    );
+                });
+                NoteWrite::Copied { key: copy, html }
+            }
+            Err(reason) => {
+                report_unsaved(state, &reason, closing, cx);
+                NoteWrite::Failed(reason)
+            }
+        };
+    }
+    match state.update(cx, |s, cx| s.save_note_html(key, html.clone(), cx)) {
+        // Read back, so the next "changed elsewhere" check compares like with like.
+        Ok(()) => NoteWrite::Saved(stored_note_html(state.read(cx), key).unwrap_or(html)),
+        Err(reason) => {
+            report_unsaved(state, &reason, closing, cx);
+            NoteWrite::Failed(reason)
+        }
+    }
+}
+
+pub(crate) fn report_unsaved<T: 'static>(
+    state: &Entity<AppState>,
+    reason: &str,
+    closing: bool,
+    cx: &mut Context<T>,
+) {
+    let detail = if closing {
+        format!("{reason} Your latest changes to this note were not kept.")
+    } else {
+        format!("{reason} Your changes are still in the editor.")
+    };
+    state.update(cx, |s, cx| {
+        s.toast("Your note could not be saved", Some(detail), ToastKind::Error, cx);
+    });
 }
 
 #[derive(Default)]
@@ -252,11 +357,10 @@ impl ItemPaneView {
             }
             Err(_) => {
                 // Keep today's Markdown editor for notes the rich editor cannot read.
-                let src = Self::note_editable_source(&html);
                 self.native.failed = Some(key.clone());
                 // In View the old read-only renderer shows the note; the text editor is for Edit.
                 if editing {
-                    self.sync_note_input_text(&key, &src, cx);
+                    self.fill_note_input(&key, &html, cx);
                     self.state.update(cx, |s, cx| {
                         s.toast(
                             "Opened as text",
@@ -366,104 +470,38 @@ impl ItemPaneView {
         ) else {
             return NoteSaveOutcome::Nothing;
         };
-        // If the note was just trashed or permanently deleted (e.g. clicking the trash button
-        // before the autosave debounce fires), discard the dirty flag instead of saving into
-        // a deleted note and triggering an extra synchronous reload.
-        let stored_detail = {
-            let s = self.state.read(cx);
-            zn_db::db::items::get_item_detail(s.db(), &key).ok().flatten()
-        };
-        let Some(detail) = stored_detail else {
-            self.native.dirty = false;
-            return NoteSaveOutcome::Nothing;
-        };
-        let is_deleted = match detail.data.get("deleted") {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
-            _ => false,
-        };
-        if is_deleted {
-            self.native.dirty = false;
-            return NoteSaveOutcome::Nothing;
-        }
         let html = serialize_note(editor.read(cx).document(), meta);
-        let stored = detail
-            .data
-            .get("note")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        if html == stored {
-            self.native.dirty = false;
-            self.native.loaded_html = stored;
-            return NoteSaveOutcome::Nothing;
-        }
-        if stored != self.native.loaded_html {
-            // Changed elsewhere since it was opened: writing would throw the other change away.
-            let copy = self
-                .state
-                .update(cx, |s, cx| s.save_note_copy(&key, html.clone(), cx));
-            return match copy {
-                Ok(copy_key) => {
-                    // The editor now holds the copy; the next render reopens the original as stored.
-                    self.invalidate_note_cache(&key);
-                    self.invalidate_note_cache(&copy_key);
-                    self.native.note_key = Some(copy_key);
-                    self.native.loaded_html = html;
-                    self.native.dirty = false;
-                    self.state.update(cx, |s, cx| {
-                        s.toast(
-                            "This note was changed somewhere else",
-                            Some(
-                                "Your edits were saved as a separate note next to it, so both \
-                                 versions are kept."
-                                    .to_owned(),
-                            ),
-                            ToastKind::Info,
-                            cx,
-                        );
-                    });
-                    cx.notify();
-                    NoteSaveOutcome::SavedAsCopy
-                }
-                Err(reason) => {
-                    self.note_save_failed(&reason, closing, cx);
-                    NoteSaveOutcome::Failed
-                }
-            };
-        }
-        match self
-            .state
-            .update(cx, |s, cx| s.save_note_html(&key, html.clone(), cx))
-        {
-            Ok(()) => {
-                // What the library now holds, so the next save's "changed elsewhere" check compares
-                // like with like.
+        match write_note(&self.state, &key, &self.native.loaded_html, html, closing, cx) {
+            NoteWrite::Unchanged(stored) => {
+                self.native.dirty = false;
+                self.native.loaded_html = stored;
+                NoteSaveOutcome::Nothing
+            }
+            NoteWrite::Saved(stored) => {
                 self.invalidate_note_cache(&key);
-                let date_modified = self.note_date_modified_for(&key, cx);
-                self.native.loaded_html = self.load_note_html_cached(&key, &date_modified, cx);
+                self.native.loaded_html = stored;
                 self.native.dirty = false;
                 NoteSaveOutcome::Saved
             }
-            Err(reason) => {
-                self.note_save_failed(&reason, closing, cx);
-                NoteSaveOutcome::Failed
+            NoteWrite::Copied { key: copy_key, html } => {
+                // The editor now holds the copy; the next render reopens the original as stored.
+                self.invalidate_note_cache(&key);
+                self.invalidate_note_cache(&copy_key);
+                self.native.note_key = Some(copy_key);
+                self.native.loaded_html = html;
+                self.native.dirty = false;
+                cx.notify();
+                NoteSaveOutcome::SavedAsCopy
             }
+            NoteWrite::Gone => {
+                self.native.dirty = false;
+                NoteSaveOutcome::Nothing
+            }
+            NoteWrite::Failed(_) => NoteSaveOutcome::Failed,
         }
     }
 
-    fn note_save_failed(&mut self, reason: &str, closing: bool, cx: &mut Context<Self>) {
-        let detail = if closing {
-            format!("{reason} Your latest changes to this note were not kept.")
-        } else {
-            format!("{reason} Your changes are still in the editor.")
-        };
-        self.state.update(cx, |s, cx| {
-            s.toast("Your note could not be saved", Some(detail), ToastKind::Error, cx);
-        });
-    }
-
-    /// Save pending note edits when `window` is about to close. This sets the window's one
+    /// Save pending edits when `window` is about to close. This sets the window's one
     /// "should close" handler, so call it once, where the window is opened.
     pub fn save_note_edits_before_window_closes(pane: WeakEntity<Self>, window: &Window, cx: &gpui::App) {
         Self::save_note_edits_before_window_closes_then(pane, window, cx, |_, _| {});
@@ -479,17 +517,11 @@ impl ItemPaneView {
     ) {
         window.on_window_should_close(cx, move |window, cx| {
             zn_ui_theme::hot_call(|| {
-                let _ = pane.update(cx, |pane, cx| pane.flush_pending_note_edits(cx));
+                let _ = pane.update(cx, |pane, cx| pane.flush_pending_edits(cx));
                 then(window, cx);
                 true
             })
         });
-    }
-
-    /// Save the note being edited, if it has unsaved changes. Called when the window is about to
-    /// close and when Zinc quits, so edits made within the save delay are not lost.
-    pub fn flush_pending_note_edits(&mut self, cx: &mut Context<Self>) -> NoteSaveOutcome {
-        self.flush_native_note_closing(cx, true)
     }
 
     /// Run an editor command from the toolbar, then hand focus back to the editor.

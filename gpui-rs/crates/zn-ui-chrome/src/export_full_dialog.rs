@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, AsyncApp, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, StatefulInteractiveElement, Styled, WeakEntity, Window, div, px,
 };
-use zn_ui_state::{AppState, ExportFullRequest, ExportScope, ToastKind};
+use zn_ui_state::{AppState, ExportFullRequest, ExportScope};
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, toggle_switch, with_alpha,
 };
@@ -348,30 +348,8 @@ impl ExportFullDialog {
             ascii,
             translator_id: translator_id_for(&format).map(str::to_owned),
         };
-        let state = self.state.clone();
-        let result = state.read(cx).export_full_to_path(&req);
-        state.update(cx, |st, cx| {
-            st.open_dialog = None;
-            match result {
-                Ok(result) => {
-                    let description = if result.files > 0 {
-                        format!("{} (+{} files)", result.path.display(), result.files)
-                    } else {
-                        result.path.display().to_string()
-                    };
-                    st.toast(
-                        format!("Exported {} item(s)", result.count),
-                        Some(description),
-                        ToastKind::Success,
-                        cx,
-                    );
-                }
-                Err(error) => {
-                    st.toast("Export failed", Some(error), ToastKind::Error, cx);
-                }
-            }
-            cx.notify();
-        });
+        self.state
+            .update(cx, |st, cx| st.export_full_to_path_async(req, cx));
     }
 
     fn format_pills(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
@@ -388,7 +366,7 @@ impl ExportFullDialog {
                 div()
                     .id(("export-full-fmt", idx))
                     .flex()
-                    .h(px(28.))
+                    .h(px(crate::grow(theme.scale, 28.)))
                     .flex_none()
                     .items_center()
                     .rounded(px(7.))

@@ -138,7 +138,7 @@ pub fn render_note_editor_box(
             div()
                 .id(SharedString::from(format!("ip-note-mode-rich-{key_for_rich}")))
                 .flex()
-                .h(px(20.))
+                .h(px(theme.fixed_height(20.)))
                 .items_center()
                 .gap(px(4.))
                 .rounded(px(4.))
@@ -178,7 +178,7 @@ pub fn render_note_editor_box(
             div()
                 .id(SharedString::from(format!("ip-note-mode-split-{note_key}")))
                 .flex()
-                .h(px(20.))
+                .h(px(theme.fixed_height(20.)))
                 .items_center()
                 .gap(px(4.))
                 .rounded(px(4.))
@@ -219,7 +219,7 @@ pub fn render_note_editor_box(
             div()
                 .id(SharedString::from(format!("ip-note-mode-source-{note_key}")))
                 .flex()
-                .h(px(20.))
+                .h(px(theme.fixed_height(20.)))
                 .items_center()
                 .gap(px(4.))
                 .rounded(px(4.))
@@ -264,7 +264,7 @@ pub fn render_note_editor_box(
             div()
                 .id(SharedString::from(format!("ip-note-save-{note_key}")))
                 .flex()
-                .h(px(22.))
+                .h(px(theme.fixed_height(22.)))
                 .items_center()
                 .rounded(px(4.))
                 .bg(theme.primary)
@@ -294,7 +294,7 @@ pub fn render_note_editor_box(
             div()
                 .id(SharedString::from(format!("ip-note-close-{note_key}")))
                 .flex()
-                .h(px(22.))
+                .h(px(theme.fixed_height(22.)))
                 .items_center()
                 .gap(px(3.))
                 .rounded(px(4.))
@@ -388,7 +388,7 @@ pub fn render_note_editor_box(
                     .id(SharedString::from(format!("ip-note-fmt-{slug}-{note_key}")))
                     .flex()
                     .flex_none()
-                    .h(px(22.))
+                    .h(px(theme.fixed_height(22.)))
                     .items_center()
                     .gap(px(3.))
                     .rounded(px(4.))
@@ -420,7 +420,7 @@ pub fn render_note_editor_box(
                 .id(SharedString::from(format!("ip-note-fmt-hl-{note_key}")))
                 .flex()
                 .flex_none()
-                .h(px(22.))
+                .h(px(theme.fixed_height(22.)))
                 .items_center()
                 .gap(px(3.))
                 .rounded(px(4.))
@@ -464,7 +464,7 @@ pub fn render_note_editor_box(
                 .id(SharedString::from(format!("ip-note-fmt-tc-{note_key}")))
                 .flex()
                 .flex_none()
-                .h(px(22.))
+                .h(px(theme.fixed_height(22.)))
                 .items_center()
                 .gap(px(3.))
                 .rounded(px(4.))
@@ -607,7 +607,11 @@ pub fn render_note_editor_box(
             );
 
         if is_split {
-            let live_blocks = parse_note_source(&live_src);
+            let live_blocks = if view.note_draft.as_ref().is_some_and(|d| d.is_html) {
+                parse_zotero_note_html(&live_src)
+            } else {
+                parse_note_source(&live_src)
+            };
             edit_col = edit_col.child(
                 div()
                     .flex()
@@ -874,7 +878,7 @@ fn render_batch_edit_section(
                 .bg(with_alpha(theme.muted, 0.4))
                 .child(
                     div()
-                        .w(px(78.))
+                        .w(px(theme.fixed_height(78.)))
                         .flex_none()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
@@ -924,7 +928,7 @@ fn render_batch_edit_section(
             }))
             .child(
                 div()
-                    .w(px(78.))
+                    .w(px(theme.fixed_height(78.)))
                     .flex_none()
                     .text_size(px(11.5 * theme.scale))
                     .text_color(theme.muted_foreground)

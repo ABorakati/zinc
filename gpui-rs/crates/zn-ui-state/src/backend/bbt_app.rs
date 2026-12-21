@@ -889,6 +889,27 @@ impl AppState {
         on_idle: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.add_auto_export_with(
+            path,
+            format,
+            collection_key,
+            on_idle,
+            AutoExportOptions::default(),
+            cx,
+        )
+    }
+
+    /// The options apply from the first write on: a two-way export must never start with a
+    /// one-way one, which would replace the file.
+    pub(super) fn add_auto_export_with(
+        &mut self,
+        path: &str,
+        format: &str,
+        collection_key: Option<String>,
+        on_idle: bool,
+        options: AutoExportOptions,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         #[cfg(not(target_arch = "wasm32"))]
         let base = self.attachment_base_dir().effective;
         #[cfg(target_arch = "wasm32")]
@@ -898,7 +919,7 @@ impl AppState {
             format: format.to_owned(),
             collection_key,
             trigger: Some(if on_idle { "idle" } else { "change" }.to_owned()),
-            options: AutoExportOptions::default(),
+            options,
         };
         match bbt_service::add_auto_export(&*self.db, new, base.as_deref()) {
             Ok(created) => {

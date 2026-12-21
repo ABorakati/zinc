@@ -4,7 +4,9 @@
 //! untouched entries byte-for-byte, and unknown/custom fields (such as `bdsk-url-1`,
 //! `file`, `groups`, `eprint`, `archiveprefix`, `keywords`, and BibTeX macros).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
 
 /// A contiguous segment of a `.bib` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,12 +28,18 @@ pub struct LiveBibEntry {
     pub raw_source: String,
     /// Parsed lowercase field name + raw value expression in source order.
     pub fields: Vec<(String, String)>,
+    /// `%` comments inside the entry, each with the index in `fields` of the field it stands
+    /// above (`fields.len()`: above the closing delimiter).
+    pub comments: Vec<(usize, String)>,
 }
 
 /// A parsed `.bib` document whose segments concatenate back to the exact input text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveBibDocument {
     pub segments: Vec<BibSegment>,
+    /// Some `@...` block did not parse as an entry (a missing brace, a half-written file), so
+    /// an entry that seems to be gone may only be unreadable.
+    pub has_unreadable_entry: bool,
 }
 
 impl LiveBibDocument {
@@ -110,15 +118,23 @@ fn skip_ws(s: &str, mut pos: usize) -> usize {
     pos
 }
 
-/// Skips whitespace and `% ...` line comments inside an entry body.
-fn skip_ws_and_line_comments(s: &str, mut pos: usize) -> usize {
+/// Skips whitespace and `% ...` line comments inside an entry body, keeping each comment as
+/// standing above field number `next_field`.
+fn skip_ws_and_line_comments(
+    s: &str,
+    mut pos: usize,
+    next_field: usize,
+    comments: &mut Vec<(usize, String)>,
+) -> usize {
     let b = s.as_bytes();
     loop {
         pos = skip_ws(s, pos);
         if pos < b.len() && b[pos] == b'%' {
+            let start = pos;
             while pos < b.len() && b[pos] != b'\n' {
                 pos += next_char_len(s, pos);
             }
+            comments.push((next_field, s[start..pos].trim_end().to_owned()));
             if pos < b.len() && b[pos] == b'\n' {
                 pos += 1;
             }
@@ -168,6 +184,23 @@ fn scan_balanced_block(s: &str, open_pos: usize, track_quotes: bool) -> Option<u
             continue;
         }
 
+        // A comment line between the fields: its braces do not count.
+        let between_fields = if open == b'{' {
+            brace_depth == 1
+        } else {
+            brace_depth == 0 && paren_depth == 1
+        };
+        if c == b'%'
+            && track_quotes
+            && between_fields
+            && s[..p].rsplit('\n').next().is_some_and(|l| l.trim().is_empty())
+        {
+            while p < n && b[p] != b'\n' {
+                p += 1;
+            }
+            continue;
+        }
+
         if open == b'{' {
             if c == b'{' {
                 brace_depth += 1;
@@ -206,8 +239,10 @@ fn scan_balanced_block(s: &str, open_pos: usize, track_quotes: bool) -> Option<u
     None
 }
 
-/// Parses the body inside `@type{ ... }` or `@type( ... )` into `(citekey, fields)`.
-fn parse_entry_inner(inner: &str) -> Option<(String, Vec<(String, String)>)> {
+type EntryBody = (String, Vec<(String, String)>, Vec<(usize, String)>);
+
+/// Parses the body inside `@type{ ... }` or `@type( ... )` into `(citekey, fields, comments)`.
+fn parse_entry_inner(inner: &str) -> Option<EntryBody> {
     let b = inner.as_bytes();
     let n = b.len();
     let mut p = skip_ws(inner, 0);
@@ -248,7 +283,9 @@ fn parse_entry_inner(inner: &str) -> Option<(String, Vec<(String, String)>)> {
         return None;
     }
 
-    p = skip_ws_and_line_comments(inner, p);
+    let mut fields = Vec::new();
+    let mut comments = Vec::new();
+    p = skip_ws_and_line_comments(inner, p, 0, &mut comments);
     if p < n {
         if b[p] != b',' {
             return None;
@@ -256,12 +293,11 @@ fn parse_entry_inner(inner: &str) -> Option<(String, Vec<(String, String)>)> {
         p += 1;
     }
 
-    let mut fields = Vec::new();
     loop {
-        p = skip_ws_and_line_comments(inner, p);
+        p = skip_ws_and_line_comments(inner, p, fields.len(), &mut comments);
         while p < n && b[p] == b',' {
             p += 1;
-            p = skip_ws_and_line_comments(inner, p);
+            p = skip_ws_and_line_comments(inner, p, fields.len(), &mut comments);
         }
         if p >= n {
             break;
@@ -304,12 +340,12 @@ fn parse_entry_inner(inner: &str) -> Option<(String, Vec<(String, String)>)> {
         }
         let field_name = inner[name_start..p].to_ascii_lowercase();
 
-        p = skip_ws_and_line_comments(inner, p);
+        p = skip_ws_and_line_comments(inner, p, fields.len(), &mut comments);
         if p >= n || b[p] != b'=' {
             break;
         }
         p += 1;
-        p = skip_ws_and_line_comments(inner, p);
+        p = skip_ws_and_line_comments(inner, p, fields.len(), &mut comments);
         if p >= n {
             break;
         }
@@ -338,7 +374,10 @@ fn parse_entry_inner(inner: &str) -> Option<(String, Vec<(String, String)>)> {
                 p += next_char_len(inner, p);
                 continue;
             }
-            if depth == 0 && c == b',' {
+            // A comment after the last value, which has no comma, is not part of it.
+            if depth == 0
+                && (c == b',' || (c == b'%' && p > val_start && b[p - 1].is_ascii_whitespace()))
+            {
                 break;
             }
             if c == b'{' {
@@ -362,7 +401,7 @@ fn parse_entry_inner(inner: &str) -> Option<(String, Vec<(String, String)>)> {
         }
     }
 
-    Some((citekey, fields))
+    Some((citekey, fields, comments))
 }
 
 /// Fast single-pass O(N) scanner preserving comments, `@preamble`, `@string`, `@comment`,
@@ -374,6 +413,14 @@ pub fn parse_live_bib(input: &str) -> LiveBibDocument {
     let mut verbatim_start: usize = 0;
     let mut i: usize = 0;
     let mut unclosed_blocks: usize = 0;
+    let mut has_unreadable_entry = false;
+    // An `@` that opens a line starts a block; elsewhere it may be an e-mail address.
+    let opens_line = |at: usize| {
+        input[..at]
+            .rsplit('\n')
+            .next()
+            .is_some_and(|line| line.trim_start_matches('\u{feff}').trim().is_empty())
+    };
 
     while i < n {
         let c = b[i];
@@ -405,6 +452,7 @@ pub fn parse_live_bib(input: &str) -> LiveBibDocument {
         let entry_type = input[type_start..p].to_ascii_lowercase();
         let open_pos = skip_ws(input, p);
         if open_pos >= n || (b[open_pos] != b'{' && b[open_pos] != b'(') {
+            has_unreadable_entry |= opens_line(at);
             i = at + 1;
             continue;
         }
@@ -412,6 +460,7 @@ pub fn parse_live_bib(input: &str) -> LiveBibDocument {
         let is_directive = matches!(entry_type.as_str(), "comment" | "preamble" | "string");
         let track_quotes = entry_type != "comment";
         let Some(end_pos) = scan_balanced_block(input, open_pos, track_quotes) else {
+            has_unreadable_entry = true;
             unclosed_blocks += 1;
             if unclosed_blocks > 32 {
                 break;
@@ -427,7 +476,8 @@ pub fn parse_live_bib(input: &str) -> LiveBibDocument {
         }
 
         let inner = &input[open_pos + 1..end_pos - 1];
-        let Some((citekey, fields)) = parse_entry_inner(inner) else {
+        let Some((citekey, fields, comments)) = parse_entry_inner(inner) else {
+            has_unreadable_entry = true;
             i = end_pos;
             continue;
         };
@@ -440,6 +490,7 @@ pub fn parse_live_bib(input: &str) -> LiveBibDocument {
             citekey,
             raw_source: input[at..end_pos].to_owned(),
             fields,
+            comments,
         }));
         verbatim_start = end_pos;
         i = end_pos;
@@ -449,7 +500,10 @@ pub fn parse_live_bib(input: &str) -> LiveBibDocument {
         segments.push(BibSegment::Verbatim(input[verbatim_start..].to_owned()));
     }
 
-    LiveBibDocument { segments }
+    LiveBibDocument {
+        segments,
+        has_unreadable_entry,
+    }
 }
 
 fn is_single_balanced_braced(s: &str) -> bool {
@@ -603,77 +657,236 @@ fn detect_entry_indent(body: &str) -> &str {
     "  "
 }
 
-/// Re-inserts any field from `original_fields` whose lowercase key is not already present
-/// in `formatted_entry`, right before the entry's closing delimiter.
-pub fn inject_preserved_fields(
-    formatted_entry: &str,
-    original_fields: &[(String, String)],
-) -> String {
-    if original_fields.is_empty() {
-        return formatted_entry.to_owned();
+/// What Zinc and a `.bib` file last shared for one entry. It decides, field by field, whose
+/// text the next write keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedEntry {
+    pub entry_type: String,
+    pub fields: BTreeMap<String, SyncedField>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncedField {
+    /// Zinc's value then, without braces, quotes and spacing.
+    pub value: String,
+    /// The file said this too (Zinc wrote it, read it, or found it equal). Only such a field
+    /// is removed from the file when it is cleared in Zinc.
+    pub held: bool,
+}
+
+fn plain_value(raw: &str) -> String {
+    raw.replace(['{', '}', '"'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The name Zinc writes for data a file may spell `name`.
+fn other_spelling(name: &str, value: &str) -> Option<&'static str> {
+    Some(match name {
+        "journal" => "journaltitle",
+        "journaltitle" => "journal",
+        "date" => "year",
+        "year" | "month" => "date",
+        "address" => "location",
+        "location" => "address",
+        "school" => "institution",
+        "institution" => "school",
+        "subtitle" => "title",
+        "howpublished" if value.contains("://") => "url",
+        _ => return None,
+    })
+}
+
+/// What `entry` says for the field Zinc calls `name`, under that name or another spelling.
+fn said<'a>(entry: &'a LiveBibEntry, name: &str) -> Option<&'a str> {
+    entry
+        .fields
+        .iter()
+        .find(|(k, _)| k == name)
+        .or_else(|| {
+            entry
+                .fields
+                .iter()
+                .find(|(k, v)| other_spelling(k, v) == Some(name))
+        })
+        .map(|(_, v)| v.as_str())
+}
+
+impl SyncedEntry {
+    fn of(rendered: &LiveBibEntry, mut held: impl FnMut(&str, &str) -> Option<bool>) -> Self {
+        Self {
+            entry_type: rendered.entry_type.clone(),
+            fields: rendered
+                .fields
+                .iter()
+                .filter_map(|(name, raw)| {
+                    let value = plain_value(raw);
+                    let held = held(name, &value)?;
+                    Some((name.clone(), SyncedField { value, held }))
+                })
+                .collect(),
+        }
     }
 
-    let parsed = parse_live_bib(formatted_entry);
-    let present: HashSet<String> = parsed
-        .entries()
-        .next()
-        .map(|entry| entry.fields.iter().map(|(k, _)| k.clone()).collect())
-        .unwrap_or_default();
+    /// `file` is exactly what Zinc wrote: every field in it is Zinc's.
+    pub fn written(file: &LiveBibEntry) -> Self {
+        Self::of(file, |_, _| Some(true))
+    }
 
-    let mut seen_injected: HashSet<String> = HashSet::new();
-    let mut to_inject: Vec<(String, &str)> = Vec::new();
-    for (raw_key, raw_val) in original_fields {
-        let key = raw_key.trim().to_ascii_lowercase();
-        if key.is_empty() || present.contains(&key) || !seen_injected.insert(key.clone()) {
+    /// `file` was there before Zinc linked it: its text stays while Zinc's value does not
+    /// change, fields it lacks are added, and only equal values may later be removed.
+    pub fn first_seen(rendered: &LiveBibEntry, file: &LiveBibEntry) -> Self {
+        Self::of(rendered, |name, value| {
+            said(file, name).map(|own| plain_value(own) == value)
+        })
+    }
+
+    /// The library item was made from `file`: nothing is added until a value changes.
+    pub fn imported(rendered: &LiveBibEntry, file: &LiveBibEntry) -> Self {
+        Self::of(rendered, |name, _| Some(said(file, name).is_some()))
+    }
+
+    /// The file entry changed from `before` to `after` and the differences were read into the
+    /// item, which now renders as `rendered`. Fields the file did not touch keep their state.
+    pub fn reloaded(
+        &mut self,
+        rendered: &LiveBibEntry,
+        before: &LiveBibEntry,
+        after: &LiveBibEntry,
+    ) {
+        let touched = |name: &str| {
+            said(before, name).map(plain_value) != said(after, name).map(plain_value)
+        };
+        if before.entry_type != after.entry_type {
+            self.entry_type.clone_from(&rendered.entry_type);
+        }
+        self.fields.retain(|name, _| !touched(name));
+        for (name, raw) in &rendered.fields {
+            if touched(name) {
+                let field = SyncedField {
+                    value: plain_value(raw),
+                    held: said(after, name).is_some(),
+                };
+                self.fields.insert(name.clone(), field);
+            }
+        }
+    }
+}
+
+/// Writes Zinc's `rendered` entry over the file's `theirs`, field by field. No text means the
+/// file's bytes already stand; the second value is what the two now share.
+fn merge_entry(
+    theirs: &LiveBibEntry,
+    rendered: &LiveBibEntry,
+    base: Option<&SyncedEntry>,
+) -> (Option<String>, SyncedEntry) {
+    let was = |name: &str| base.and_then(|b| b.fields.get(name));
+    let own = |name: &str| {
+        theirs
+            .fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let mut changed = theirs.citekey != rendered.citekey;
+    let mut lines: Vec<(&str, String)> =
+        Vec::with_capacity(theirs.fields.len().max(rendered.fields.len()));
+    let mut synced = SyncedEntry {
+        entry_type: rendered.entry_type.clone(),
+        fields: BTreeMap::new(),
+    };
+
+    for (name, raw) in &rendered.fields {
+        let value = plain_value(raw);
+        let text = own(name);
+        let held = match was(name).filter(|b| b.value == value) {
+            // Zinc has not changed it: the file's text stands, also where it left it out.
+            Some(same) => {
+                lines.extend(text.map(|t| (name.as_str(), format_preserved_value(t))));
+                same.held || text.is_some_and(|t| plain_value(t) == value)
+            }
+            None => {
+                changed |= text.is_none_or(|t| plain_value(t) != value);
+                lines.push((name.as_str(), raw.clone()));
+                true
+            }
+        };
+        synced
+            .fields
+            .insert(name.clone(), SyncedField { value, held });
+    }
+
+    let mut seen: HashSet<&str> = rendered.fields.iter().map(|(k, _)| k.as_str()).collect();
+    for (name, raw) in &theirs.fields {
+        if !seen.insert(name) {
             continue;
         }
-        to_inject.push((key, raw_val.as_str()));
-    }
-    if to_inject.is_empty() {
-        return formatted_entry.to_owned();
+        // The file still says what Zinc had, and Zinc has dropped or rewritten that value.
+        let cleared = was(name).is_some_and(|b| b.held);
+        let respelled = other_spelling(name, raw).is_some_and(|zinc_name| {
+            was(zinc_name).filter(|b| b.held).is_some_and(|b| {
+                synced
+                    .fields
+                    .get(zinc_name)
+                    .is_none_or(|now| now.value != b.value)
+            })
+        });
+        if cleared || respelled {
+            changed = true;
+        } else {
+            lines.push((name.as_str(), format_preserved_value(raw)));
+        }
     }
 
-    let open_delim = formatted_entry.bytes().find(|&c| c == b'{' || c == b'(');
-    let close_char = match open_delim {
-        Some(b'(') => ')',
-        Some(b'{') => '}',
-        _ => return formatted_entry.to_owned(),
+    let entry_type = match base {
+        Some(b) if b.entry_type == rendered.entry_type => &theirs.entry_type,
+        _ => &rendered.entry_type,
     };
-    let Some(close_idx) = formatted_entry.rfind(close_char) else {
-        return formatted_entry.to_owned();
-    };
+    changed |= *entry_type != theirs.entry_type;
+    if !changed {
+        return (None, synced);
+    }
 
-    let nl = if formatted_entry.contains("\r\n") {
+    let nl = if theirs.raw_source.contains("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let before_close = &formatted_entry[..close_idx];
-    let after_close = &formatted_entry[close_idx..];
-    let indent = detect_entry_indent(before_close);
-    let trimmed_body = before_close.trim_end();
-    let had_trailing_comma = trimmed_body.ends_with(',');
-    let needs_comma =
-        !had_trailing_comma && !trimmed_body.ends_with('{') && !trimmed_body.ends_with('(');
-
-    let mut out = String::with_capacity(formatted_entry.len() + to_inject.len() * 32);
-    out.push_str(trimmed_body);
-    if needs_comma {
-        out.push(',');
-    }
-    for (idx, (key, raw_val)) in to_inject.iter().enumerate() {
+    let indent = detect_entry_indent(&theirs.raw_source);
+    let mut out = format!("@{entry_type}{{{},", rendered.citekey);
+    for (i, (name, value)) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        for (at, comment) in &theirs.comments {
+            if theirs.fields.get(*at).is_some_and(|(field, _)| field == name) {
+                out.push_str(nl);
+                out.push_str(indent);
+                out.push_str(comment);
+            }
+        }
         out.push_str(nl);
         out.push_str(indent);
-        out.push_str(key);
+        out.push_str(name);
         out.push_str(" = ");
-        out.push_str(&format_preserved_value(raw_val));
-        if idx + 1 < to_inject.len() || had_trailing_comma {
-            out.push(',');
+        out.push_str(value);
+    }
+    // Comments at the end, or above a field that is gone.
+    for (at, comment) in &theirs.comments {
+        let placed = theirs
+            .fields
+            .get(*at)
+            .is_some_and(|(field, _)| lines.iter().any(|(name, _)| field == name));
+        if !placed {
+            out.push_str(nl);
+            out.push_str(indent);
+            out.push_str(comment);
         }
     }
     out.push_str(nl);
-    out.push_str(after_close);
-    out
+    out.push('}');
+    (Some(out), synced)
 }
 
 fn is_ascii_ws_only(s: &str) -> bool {
@@ -708,24 +921,46 @@ fn trim_trailing_blank_lines(out: &mut String, nl: &str) {
     }
 }
 
+/// One library item on its way into the file.
+#[derive(Debug, Clone)]
+pub struct RenderedEntry<'a> {
+    pub citekey: String,
+    /// The key the file has it under, when Zinc renamed it.
+    pub previous_citekey: Option<String>,
+    /// Zinc's entry text; `None` leaves the file's entry as it is.
+    pub formatted: Option<String>,
+    /// What the file and Zinc last shared for it.
+    pub synced: Option<&'a SyncedEntry>,
+}
+
+/// The result of [`merge_live_bib`].
+#[derive(Debug, Clone)]
+pub struct MergedBib {
+    pub text: String,
+    /// By position of the rendered entries that had text: what the file and Zinc now share.
+    pub synced: Vec<Option<SyncedEntry>>,
+}
+
 /// Surgically merges freshly rendered entries into an existing `LiveBibDocument`.
 ///
 /// - Every `BibSegment::Verbatim` is preserved intact.
-/// - Untouched entries (`is_unchanged_from_baseline == true`) are emitted byte-for-byte verbatim.
-/// - Edited entries are formatted with [`inject_preserved_fields`] so custom/unknown fields survive.
-/// - Removed entries are either kept verbatim (`!delete_removed`) or omitted cleanly without
-///   leaving triple blank lines (`delete_removed`).
-/// - New entries not present in `existing` are appended at the end separated by blank lines.
+/// - `linked` are the citation keys Zinc tied to library items. Any other entry of the file
+///   is the user's and is emitted byte-for-byte.
+/// - A linked entry is rewritten field by field (see [`SyncedEntry`]), and stays
+///   byte-for-byte when nothing differs.
+/// - Linked entries with no rendering are either kept verbatim (`!delete_removed`) or omitted
+///   cleanly without leaving triple blank lines (`delete_removed`).
+/// - New entries are appended at the end separated by blank lines.
 pub fn merge_live_bib(
     existing: &LiveBibDocument,
-    rendered_entries: &[(String, String, bool)],
+    rendered: &[RenderedEntry<'_>],
+    linked: &HashSet<&str>,
     delete_removed: bool,
-) -> String {
-    let mut by_key: HashMap<&str, (&str, bool)> = HashMap::with_capacity(rendered_entries.len());
-    for (citekey, formatted, is_unchanged) in rendered_entries {
-        by_key
-            .entry(citekey.as_str())
-            .or_insert((formatted.as_str(), *is_unchanged));
+) -> MergedBib {
+    let mut by_key: HashMap<&str, usize> = HashMap::with_capacity(rendered.len());
+    for (i, r) in rendered.iter().enumerate() {
+        let key = r.previous_citekey.as_deref().unwrap_or(&r.citekey);
+        by_key.entry(key).or_insert(i);
     }
 
     let uses_crlf = existing.segments.iter().any(|seg| match seg {
@@ -734,7 +969,9 @@ pub fn merge_live_bib(
     });
     let nl = if uses_crlf { "\r\n" } else { "\n" };
 
-    let mut emitted: HashSet<&str> = HashSet::with_capacity(rendered_entries.len());
+    let mut synced: Vec<Option<SyncedEntry>> = vec![None; rendered.len()];
+    let mut placed = vec![false; rendered.len()];
+    let mut emitted: HashSet<&str> = HashSet::with_capacity(rendered.len());
     let mut out = String::new();
     let mut just_deleted = false;
 
@@ -756,59 +993,57 @@ pub fn merge_live_bib(
                 }
             }
             BibSegment::Entry(entry) => {
-                if let Some(&(formatted, is_unchanged)) = by_key.get(entry.citekey.as_str()) {
-                    if just_deleted && !out.is_empty() {
-                        if !ends_with_blank_line(&out) {
-                            if out.ends_with('\n') {
-                                out.push_str(nl);
-                            } else {
-                                out.push_str(nl);
-                                out.push_str(nl);
-                            }
-                        }
-                    }
-                    just_deleted = false;
-                    emitted.insert(entry.citekey.as_str());
-                    if is_unchanged {
-                        out.push_str(&entry.raw_source);
-                    } else {
-                        let clean_formatted = formatted.trim_end_matches(['\r', '\n']);
-                        out.push_str(&inject_preserved_fields(clean_formatted, &entry.fields));
-                    }
-                } else if !delete_removed {
-                    if just_deleted && !out.is_empty() && !ends_with_blank_line(&out) {
-                        if out.ends_with('\n') {
-                            out.push_str(nl);
-                        } else {
-                            out.push_str(nl);
-                            out.push_str(nl);
-                        }
-                    }
-                    just_deleted = false;
-                    out.push_str(&entry.raw_source);
-                } else {
+                let key = entry.citekey.as_str();
+                let is_linked = linked.contains(key);
+                let hit = by_key
+                    .get(key)
+                    .copied()
+                    .filter(|&i| is_linked && !placed[i]);
+                if hit.is_none() && delete_removed && is_linked && !by_key.contains_key(key) {
                     just_deleted = true;
+                    continue;
                 }
+                if just_deleted && !out.is_empty() && !ends_with_blank_line(&out) {
+                    if !out.ends_with('\n') {
+                        out.push_str(nl);
+                    }
+                    out.push_str(nl);
+                }
+                just_deleted = false;
+                let rewritten = hit.and_then(|i| {
+                    placed[i] = true;
+                    emitted.insert(rendered[i].citekey.as_str());
+                    let ours = parse_live_bib(rendered[i].formatted.as_deref()?);
+                    let (text, state) =
+                        merge_entry(entry, ours.entries().next()?, rendered[i].synced);
+                    synced[i] = Some(state);
+                    text
+                });
+                out.push_str(rewritten.as_deref().unwrap_or(&entry.raw_source));
             }
         }
     }
 
     let mut appended_any = false;
-    for (citekey, formatted, _) in rendered_entries {
-        if !emitted.insert(citekey.as_str()) {
+    for (i, r) in rendered.iter().enumerate() {
+        if placed[i] || !emitted.insert(r.citekey.as_str()) {
             continue;
         }
-        if !out.is_empty() {
-            if !ends_with_blank_line(&out) {
-                if out.ends_with('\n') {
-                    out.push_str(nl);
-                } else {
-                    out.push_str(nl);
-                    out.push_str(nl);
-                }
+        let Some(formatted) = &r.formatted else {
+            continue;
+        };
+        let formatted = formatted.trim_end_matches(['\r', '\n']);
+        synced[i] = parse_live_bib(formatted)
+            .entries()
+            .next()
+            .map(SyncedEntry::written);
+        if !out.is_empty() && !ends_with_blank_line(&out) {
+            if !out.ends_with('\n') {
+                out.push_str(nl);
             }
+            out.push_str(nl);
         }
-        out.push_str(formatted.trim_end_matches(['\r', '\n']));
+        out.push_str(formatted);
         appended_any = true;
         just_deleted = false;
     }
@@ -819,7 +1054,7 @@ pub fn merge_live_bib(
         trim_trailing_blank_lines(&mut out, nl);
     }
 
-    out
+    MergedBib { text: out, synced }
 }
 
 #[cfg(test)]
@@ -905,6 +1140,7 @@ mod tests {
         );
 
         let doc = parse_live_bib(source);
+        let linked = HashSet::from(["untouched2020", "edited2021"]);
         let updated_entry = concat!(
             "@article{edited2021,\n",
             "  title = {New Title},\n",
@@ -916,11 +1152,13 @@ mod tests {
         let merged = merge_live_bib(
             &doc,
             &[
-                ("untouched2020".to_owned(), String::new(), true),
-                ("edited2021".to_owned(), updated_entry.to_owned(), false),
+                rendered("untouched2020", None),
+                rendered("edited2021", Some(updated_entry)),
             ],
+            &linked,
             true,
-        );
+        )
+        .text;
 
         assert!(merged.contains("% Curated reading list\n@string{NAT = {Nature}}\n\n"));
         assert!(
@@ -958,16 +1196,19 @@ mod tests {
         );
         let doc = parse_live_bib(source);
         let added = "@article{added2024,\n  title = {Added}\n}";
+        let linked = HashSet::from(["first2020", "removed2021", "last2022"]);
 
         let merged = merge_live_bib(
             &doc,
             &[
-                ("first2020".to_owned(), String::new(), true),
-                ("last2022".to_owned(), String::new(), true),
-                ("added2024".to_owned(), added.to_owned(), false),
+                rendered("first2020", None),
+                rendered("last2022", None),
+                rendered("added2024", Some(added)),
             ],
+            &linked,
             true,
-        );
+        )
+        .text;
 
         assert!(merged.contains("% Header\n\n"));
         assert!(merged.contains("@article{first2020,"));
@@ -982,13 +1223,85 @@ mod tests {
         // With delete_removed = false, removed2021 stays verbatim.
         let kept = merge_live_bib(
             &doc,
-            &[
-                ("first2020".to_owned(), String::new(), true),
-                ("last2022".to_owned(), String::new(), true),
-            ],
+            &[rendered("first2020", None), rendered("last2022", None)],
+            &linked,
             false,
-        );
+        )
+        .text;
         assert!(kept.contains("@article{removed2021,"), "{kept}");
         assert_eq!(kept, source);
+    }
+
+    fn rendered(citekey: &str, formatted: Option<&str>) -> RenderedEntry<'static> {
+        RenderedEntry {
+            citekey: citekey.to_owned(),
+            previous_citekey: None,
+            formatted: formatted.map(str::to_owned),
+            synced: None,
+        }
+    }
+
+    #[test]
+    fn only_fields_the_file_and_zinc_shared_are_removed_when_cleared() {
+        let file = "@article{a2021,\n  title = {Mine},\n  journal = {Old Journal},\n  abstract = {Hand written},\n  year = {2021},\n  bdsk-url-1 = {x}\n}\n";
+        // The library item has another title, a DOI and no abstract.
+        let item = "@article{a2021,\n  title = {Theirs},\n  journal = {Old Journal},\n  doi = {10.1/z},\n  year = {2021}\n}";
+        let entry = |text: &str| {
+            parse_live_bib(text)
+                .entries()
+                .next()
+                .cloned()
+                .expect("entry")
+        };
+        let linked = HashSet::from(["a2021"]);
+        let write = |file: &str, formatted: &str, base: &SyncedEntry| {
+            let mut ours = rendered("a2021", Some(formatted));
+            ours.synced = Some(base);
+            merge_live_bib(&parse_live_bib(file), &[ours], &linked, true)
+        };
+
+        let first = write(file, item, &SyncedEntry::first_seen(&entry(item), &entry(file)));
+        for text in ["{Mine}", "Old Journal", "Hand written", "doi = {10.1/z}"] {
+            assert!(first.text.contains(text), "{}", first.text);
+        }
+
+        // Title and journal cleared in Zinc: only the journal was ever shared.
+        let base = first.synced[0].clone().expect("state");
+        let cleared = "@article{a2021,\n  doi = {10.1/z},\n  year = {2021}\n}";
+        let second = write(&first.text, cleared, &base);
+        assert!(!second.text.contains("Old Journal"), "{}", second.text);
+        for text in ["{Mine}", "Hand written", "bdsk-url-1 = {x}"] {
+            assert!(second.text.contains(text), "{}", second.text);
+        }
+    }
+
+    #[test]
+    fn comment_lines_survive_a_rewrite_of_their_entry() {
+        let file = "@article{c2020,\n  % about the title }\n  title = {Old},\n  % about the journal\n  journal = {J},\n  year = {2020}\n  % last words\n}\n";
+        let doc = parse_live_bib(file);
+        let base = SyncedEntry::written(doc.entries().next().expect("entry"));
+        // Zinc renames the title and has no journal any more.
+        let mut ours = rendered("c2020", Some("@article{c2020,\n  title = {New},\n  year = {2020}\n}"));
+        ours.synced = Some(&base);
+
+        let merged = merge_live_bib(&doc, &[ours], &HashSet::from(["c2020"]), true).text;
+
+        assert_eq!(
+            merged,
+            "@article{c2020,\n  % about the title }\n  title = {New},\n  year = {2020}\n  % about the journal\n  % last words\n}\n"
+        );
+    }
+
+    #[test]
+    fn unfinished_entries_are_flagged_and_mail_addresses_are_not() {
+        for broken in [
+            "@article{a,\n  title = {One},\n\n@article{b,\n  title = {Two}\n}\n",
+            "@article{a,\n  title = {Cut off",
+            "@article",
+        ] {
+            assert!(parse_live_bib(broken).has_unreadable_entry, "{broken:?}");
+        }
+        let sound = "Ask me@example.com.\n@string{J = {Nature}}\n@article{a,\n  journal = J\n}\n";
+        assert!(!parse_live_bib(sound).has_unreadable_entry);
     }
 }

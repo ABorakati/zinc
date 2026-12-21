@@ -3,19 +3,11 @@
 use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
 
 use gpui::{AsyncApp, Context, WeakEntity};
 use serde_json::{Map, Value, json};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_base::error::{CoreError, CoreResult};
-#[cfg(not(target_arch = "wasm32"))]
-use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
-#[cfg(not(target_arch = "wasm32"))]
-use zn_base::util::netguard::{
-    NetResolver, ParsedUrl, SystemResolver, is_private_host, resolve_public,
-};
+use zn_base::traits::HttpBackend;
 use zn_connector::additems::identifiers::{ParsedId, parse_identifiers};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::additems::html_meta::{ExtractedPageMetadata, extract_html_metadata};
@@ -30,6 +22,10 @@ use zn_search::search::fts::index_item;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_services::UreqHttpBackend;
 use zn_wasm_runtime::is_safe_public_url;
+
+fn is_allowed_web_url(url: &str) -> bool {
+    is_safe_public_url(url) || zn_services::http_client::is_configured_address(url)
+}
 #[cfg(not(target_arch = "wasm32"))]
 use zn_wasm_runtime::{
     CatalogWebExtractorAdapter, NATIVE_RICH_EXTRACTOR_PRIORITY, NATIVE_WEBPAGE_FALLBACK_PRIORITY,
@@ -93,7 +89,7 @@ fn parse_input(text: &str) -> (Vec<Identifier>, Vec<String>) {
         let url = token
             .trim_start_matches(['<', '"', '\''])
             .trim_end_matches(['>', '"', '\'']);
-        if !is_safe_public_url(url) {
+        if !is_allowed_web_url(url) {
             return true;
         }
         if urls.insert(url.to_owned()) {
@@ -123,95 +119,12 @@ const HTML_ACCEPT_HEADER: &str =
     "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8";
 
 #[cfg(not(target_arch = "wasm32"))]
-const MAX_PUBLIC_REDIRECTS: usize = 8;
-
-#[cfg(not(target_arch = "wasm32"))]
-const CROSS_ORIGIN_SAFE_HEADERS: &[&str] = &["accept", "accept-language", "user-agent"];
-
-#[cfg(not(target_arch = "wasm32"))]
 fn default_url_net_options() -> NetOptions {
     NetOptions {
         timeout_ms: 15_000,
         retries: 2,
         backoff_ms: 400,
     }
-}
-
-/// SSRF-guarded HTTP backend for public web page metadata fetching and enrichment.
-///
-/// Validates every URL and redirect hop against [`is_private_host`] and [`resolve_public`],
-/// refuses HTTPS -> HTTP downgrades, and strips non-safe headers when crossing origins.
-#[cfg(not(target_arch = "wasm32"))]
-struct PublicUrlHttp {
-    inner: UreqHttpBackend,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl PublicUrlHttp {
-    fn new() -> Self {
-        Self {
-            inner: UreqHttpBackend::new(0, Duration::from_secs(15)),
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl HttpBackend for PublicUrlHttp {
-    fn send(&self, request: HttpRequest) -> CoreResult<HttpResponse> {
-        send_public_http_request(request, &SystemResolver::default(), &self.inner)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn send_public_http_request(
-    mut request: HttpRequest,
-    resolver: &dyn NetResolver,
-    http: &dyn HttpBackend,
-) -> CoreResult<HttpResponse> {
-    let invalid = |msg: &str| CoreError::InvalidInput(msg.to_owned());
-    let mut url = ParsedUrl::parse(&request.url).map_err(|_| invalid("Unsafe web address"))?;
-    let mut prev_scheme: Option<String> = None;
-
-    for _ in 0..=MAX_PUBLIC_REDIRECTS {
-        if !matches!(url.scheme.as_str(), "https" | "http")
-            || url.userinfo.is_some()
-            || is_private_host(&url.hostname)
-        {
-            return Err(invalid("Unsafe web address"));
-        }
-        if prev_scheme.as_deref() == Some("https") && url.scheme != "https" {
-            return Err(invalid("Refused HTTPS to HTTP redirect"));
-        }
-        resolve_public(&url.hostname, resolver).map_err(CoreError::from)?;
-        request.url = url.href();
-        let mut response = http.send(request.clone())?;
-        let is_redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
-        let location = response
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
-            .map(|(_, v)| v.clone());
-        if is_redirect && let Some(loc) = location {
-            let next = url
-                .resolve(&loc)
-                .map_err(|_| invalid("Invalid redirect URL"))?;
-            if next.origin() != url.origin() {
-                request.headers.retain(|name, _| {
-                    CROSS_ORIGIN_SAFE_HEADERS
-                        .iter()
-                        .any(|safe| name.eq_ignore_ascii_case(safe))
-                });
-            }
-            prev_scheme = Some(url.scheme);
-            url = next;
-            continue;
-        }
-        response
-            .headers
-            .insert("x-zinc-final-url".to_owned(), url.href());
-        return Ok(response);
-    }
-    Err(CoreError::Io("Too many HTTP redirects".to_owned()))
 }
 
 /// Returns `true` when a saved item fell back to sparse generic `webpage` metadata
@@ -326,7 +239,7 @@ fn normalize_native_item(resolved: UrlMetadataResult) -> Option<ItemData> {
         return None;
     }
     if let Some(pdf_url) = pdf_url
-        && is_safe_public_url(&pdf_url)
+        && is_allowed_web_url(&pdf_url)
         && !item.contains_key("attachments")
     {
         item.insert(
@@ -369,7 +282,7 @@ fn extracted_items_to_item_data(items: Vec<WebExtractedItem>) -> Vec<ItemData> {
         if !item.contains_key("attachments") {
             let mut pdfs: Vec<String> = Vec::new();
             for candidate in extracted.pdf_urls.into_iter().chain(extra_pdf) {
-                if is_safe_public_url(&candidate) && !pdfs.contains(&candidate) {
+                if is_allowed_web_url(&candidate) && !pdfs.contains(&candidate) {
                     pdfs.push(candidate);
                 }
             }
@@ -738,7 +651,7 @@ impl AppState {
             let http: Arc<dyn HttpBackend + Send + Sync> = self
                 .metadata_http_hook
                 .clone()
-                .unwrap_or_else(|| Arc::new(PublicUrlHttp::new()));
+                  .unwrap_or_else(|| Arc::new(UreqHttpBackend::public_web()));
             let net_opts = if using_hook {
                 NetOptions {
                     timeout_ms: 5_000,
@@ -1052,6 +965,8 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, HashMap};
     use std::time::{SystemTime, UNIX_EPOCH};
+    use zn_base::error::CoreResult;
+    use zn_base::traits::{HttpRequest, HttpResponse};
 
     struct StubHttp {
         responses: HashMap<String, (u16, BTreeMap<String, String>, Vec<u8>)>,
@@ -1083,18 +998,6 @@ mod tests {
                     200,
                     BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
                     body.to_string().into_bytes(),
-                ),
-            );
-            self
-        }
-
-        fn with_redirect(mut self, url: &str, status: u16, location: &str) -> Self {
-            self.responses.insert(
-                url.to_owned(),
-                (
-                    status,
-                    BTreeMap::from([("location".to_owned(), location.to_owned())]),
-                    Vec::new(),
                 ),
             );
             self
@@ -1387,46 +1290,6 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn public_http_guard_blocks_private_targets_and_https_downgrade_redirects() {
-        struct PublicResolver;
-        impl NetResolver for PublicResolver {
-            fn resolve(&self, _host: &str) -> Result<Vec<String>, String> {
-                Ok(vec!["93.184.216.34".to_owned()])
-            }
-        }
-
-        let http = StubHttp::new()
-            .with_redirect(
-                "https://example.org/to-local",
-                302,
-                "http://127.0.0.1/secret",
-            )
-            .with_redirect(
-                "https://example.org/downgrade",
-                302,
-                "http://example.org/plain",
-            );
-
-        let mk = |url: &str| HttpRequest {
-            method: "GET".to_owned(),
-            url: url.to_owned(),
-            headers: BTreeMap::new(),
-            body: None,
-            timeout_ms: Some(1_000),
-        };
-
-        assert!(send_public_http_request(mk("http://127.0.0.1/"), &PublicResolver, &http).is_err());
-        assert!(
-            send_public_http_request(mk("https://example.org/to-local"), &PublicResolver, &http)
-                .is_err()
-        );
-        assert!(
-            send_public_http_request(mk("https://example.org/downgrade"), &PublicResolver, &http)
-                .is_err()
-        );
     }
 
     struct ClosureWebExtractor {

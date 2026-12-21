@@ -534,10 +534,7 @@ pub(crate) struct PublicFullTextHttp(crate::http_client::UreqHttpBackend);
 #[cfg(not(target_arch = "wasm32"))]
 impl PublicFullTextHttp {
     pub(crate) fn new() -> Self {
-        Self(crate::http_client::UreqHttpBackend::new(
-            0,
-            std::time::Duration::from_secs(15),
-        ))
+        Self(crate::http_client::UreqHttpBackend::public_web())
     }
 }
 
@@ -547,50 +544,8 @@ impl HttpBackend for PublicFullTextHttp {
         &self,
         request: zn_base::traits::HttpRequest,
     ) -> zn_base::error::CoreResult<zn_base::traits::HttpResponse> {
-        use zn_base::util::netguard::SystemResolver;
-        send_public_request(request, &SystemResolver::default(), &self.0)
+        self.0.send(request)
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn send_public_request(
-    mut request: zn_base::traits::HttpRequest,
-    resolver: &dyn zn_base::util::netguard::NetResolver,
-    http: &dyn HttpBackend,
-) -> zn_base::error::CoreResult<zn_base::traits::HttpResponse> {
-    use zn_base::error::CoreError;
-    use zn_base::util::netguard::{is_private_host, resolve_public};
-
-    let invalid = || CoreError::InvalidInput("Unsafe full-text URL".to_owned());
-    let mut url = ParsedUrl::parse(&request.url).map_err(|_| invalid())?;
-    for _ in 0..=8 {
-        if !matches!(url.scheme.as_str(), "https" | "http")
-            || url.userinfo.is_some()
-            || is_private_host(&url.hostname)
-        {
-            return Err(invalid());
-        }
-        resolve_public(&url.hostname, resolver).map_err(CoreError::from)?;
-        request.url = url.href();
-        let mut response = http.send(request.clone())?;
-        let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
-        if redirect && let Some(location) = response.headers.get("location") {
-            let next = url.resolve(location).map_err(|_| invalid())?;
-            // Drop every header other than Accept before following a cross-origin redirect.
-            if next.origin() != url.origin() {
-                request
-                    .headers
-                    .retain(|name, _| name.eq_ignore_ascii_case("accept"));
-            }
-            url = next;
-            continue;
-        }
-        response
-            .headers
-            .insert("x-zinc-final-url".to_owned(), url.href());
-        return Ok(response);
-    }
-    Err(CoreError::Io("Too many full-text redirects".to_owned()))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -921,57 +876,6 @@ mod tests {
                 .unwrap(),
             loaded
         );
-    }
-
-    #[test]
-    fn public_client_rechecks_redirects_and_drops_cross_origin_credentials() {
-        struct Resolver;
-        impl zn_base::util::netguard::NetResolver for Resolver {
-            fn resolve(&self, _host: &str) -> Result<Vec<String>, String> {
-                Ok(vec!["8.8.8.8".to_owned()])
-            }
-        }
-
-        struct Redirects;
-        impl HttpBackend for Redirects {
-            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
-                let location = match req.url.as_str() {
-                    "https://api.example/article" => {
-                        assert_eq!(req.headers["x-api-key"], "secret");
-                        "https://files.example/article"
-                    }
-                    "https://files.example/article" => {
-                        assert!(!req.headers.contains_key("x-api-key"));
-                        "http://127.0.0.1/article"
-                    }
-                    _ => panic!("Unexpected request {}", req.url),
-                };
-                Ok(HttpResponse {
-                    status: 302,
-                    headers: std::collections::BTreeMap::from([(
-                        "location".to_owned(),
-                        location.to_owned(),
-                    )]),
-                    body: Vec::new(),
-                })
-            }
-        }
-
-        let result = send_public_request(
-            HttpRequest {
-                method: "GET".to_owned(),
-                url: "https://api.example/article".to_owned(),
-                headers: std::collections::BTreeMap::from([(
-                    "x-api-key".to_owned(),
-                    "secret".to_owned(),
-                )]),
-                body: None,
-                timeout_ms: None,
-            },
-            &Resolver,
-            &Redirects,
-        );
-        assert!(matches!(result, Err(CoreError::InvalidInput(_))));
     }
 
     #[test]

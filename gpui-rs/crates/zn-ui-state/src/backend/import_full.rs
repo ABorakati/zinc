@@ -12,9 +12,13 @@ use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::traits::SqlBackend;
 #[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::collections::{CreateCollectionOptions, add_items_to_collection, create_collection};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::items::{CreateItemOptions, create_item};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_io::decode::decode_text;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ops::{ImportDuplicatePolicy, ImportTextRequest, ImportTextResult, import_text_into_library};
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,12 +183,13 @@ fn try_translator_fallback_on_db(
     translators: &TranslatorCatalog,
     library_id: i64,
     raw: &str,
-) -> Option<usize> {
+    collection_name: Option<&str>,
+) -> Option<Result<usize, String>> {
     let tr_res = translators.import_text(raw, None).ok()?;
     if tr_res.items.is_empty() {
         return None;
     }
-    let mut count = 0usize;
+    let mut keys = Vec::new();
     for item in tr_res.items {
         if let Value::Object(mut map) = item {
             if !map.contains_key("itemType") {
@@ -194,12 +199,34 @@ fn try_translator_fallback_on_db(
             }
             map.entry("itemType".to_owned())
                 .or_insert_with(|| Value::String("journalArticle".into()));
-            if create_item(db, &map, Some(library_id), CreateItemOptions::default()).is_ok() {
-                count += 1;
+            if let Ok(created) = create_item(db, &map, Some(library_id), CreateItemOptions::default())
+                && let Some(key) = created.data.get("key").and_then(Value::as_str)
+            {
+                keys.push(key.to_owned());
             }
         }
     }
-    (count > 0).then_some(count)
+    if keys.is_empty() {
+        return None;
+    }
+    let filed = match collection_name {
+        Some(name) => create_collection(
+            db,
+            name,
+            None,
+            Some(library_id),
+            CreateCollectionOptions::default(),
+        )
+        .and_then(|collection| add_items_to_collection(db, &collection.key, &keys))
+        .map_err(|error| {
+            format!(
+                "Imported {} item(s), but could not add them to \"{name}\": {error}",
+                keys.len()
+            )
+        }),
+        None => Ok(()),
+    };
+    Some(filed.map(|()| keys.len()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -213,6 +240,7 @@ fn run_text_import_on_db(
     auto_tag: bool,
     auto_attach_pdfs: bool,
     import_duplicates: bool,
+    collection_name: Option<String>,
 ) -> Result<TextImportOutcome, String> {
     let trimmed_fmt = format.trim();
     let format_opt = (!trimmed_fmt.is_empty() && !trimmed_fmt.eq_ignore_ascii_case("auto"))
@@ -222,7 +250,7 @@ fn run_text_import_on_db(
         format: format_opt,
         base_path,
         collection_key: None,
-        collection_name: None,
+        collection_name: collection_name.clone(),
         auto_tag,
         auto_attach_pdfs,
         duplicate_policy: if import_duplicates {
@@ -231,24 +259,30 @@ fn run_text_import_on_db(
             ImportDuplicatePolicy::Skip
         },
     };
+    let fallback = || {
+        try_translator_fallback_on_db(
+            db,
+            translators,
+            library_id,
+            &text,
+            collection_name.as_deref(),
+        )
+    };
     match import_text_into_library(db, request) {
         Ok(result) => {
             if result.created == 0
                 && result.skipped == 0
                 && result.errors.is_empty()
-                && let Some(count) =
-                    try_translator_fallback_on_db(db, translators, library_id, &text)
+                && let Some(count) = fallback()
             {
-                return Ok(TextImportOutcome::TranslatorFallback(count));
+                return count.map(TextImportOutcome::TranslatorFallback);
             }
             Ok(TextImportOutcome::Native(result))
         }
-        Err(error) => {
-            if let Some(count) = try_translator_fallback_on_db(db, translators, library_id, &text) {
-                return Ok(TextImportOutcome::TranslatorFallback(count));
-            }
-            Err(error.to_string())
-        }
+        Err(error) => match fallback() {
+            Some(count) => count.map(TextImportOutcome::TranslatorFallback),
+            None => Err(error.to_string()),
+        },
     }
 }
 
@@ -402,7 +436,7 @@ impl AppState {
                     .background_executor()
                     .spawn(async move {
                         let _db_guard = db_guard;
-                        let text = std::fs::read_to_string(&path_buf).map_err(|error| {
+                        let text = std::fs::read(&path_buf).map(decode_text).map_err(|error| {
                             format!("Could not read {}: {error}", path_buf.display())
                         })?;
                         let db = RusqliteBackend::open_existing(&db_path)
@@ -417,6 +451,7 @@ impl AppState {
                             auto_tag,
                             auto_attach_pdfs,
                             import_duplicates,
+                            None,
                         );
                         drop(db);
                         outcome
@@ -438,7 +473,7 @@ impl AppState {
             .detach();
             return;
         }
-        let text = match std::fs::read_to_string(path) {
+        let text = match std::fs::read(path).map(decode_text) {
             Ok(text) => text,
             Err(error) => {
                 self.toast(
@@ -457,6 +492,7 @@ impl AppState {
             auto_tag,
             auto_attach_pdfs,
             import_duplicates,
+            None,
             cx,
         );
     }
@@ -801,6 +837,7 @@ impl AppState {
         auto_tag: bool,
         auto_attach_pdfs: bool,
         import_duplicates: bool,
+        collection_name: Option<String>,
     ) -> Result<TextImportOutcome, String> {
         let outcome = run_text_import_on_db(
             &*self.db,
@@ -812,6 +849,7 @@ impl AppState {
             auto_tag,
             auto_attach_pdfs,
             import_duplicates,
+            collection_name,
         )?;
         self.services.acknowledge_db_self_write();
         self.reload_all_sync();
@@ -828,12 +866,14 @@ impl AppState {
         auto_tag: bool,
         auto_attach_pdfs: bool,
         import_duplicates: bool,
+        collection_name: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.async_ui_ops_ok() {
             let label = base_path
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| format.to_owned());
+                .or_else(|| collection_name.clone())
+                .unwrap_or_else(|| "Reference data".to_owned());
             let Some(progress_toast) = self.begin_async_import(label, cx) else {
                 return;
             };
@@ -860,6 +900,7 @@ impl AppState {
                             auto_tag,
                             auto_attach_pdfs,
                             import_duplicates,
+                            collection_name,
                         );
                         drop(db);
                         outcome
@@ -883,6 +924,7 @@ impl AppState {
             auto_tag,
             auto_attach_pdfs,
             import_duplicates,
+            collection_name,
         );
         self.finish_text_import_outcome(outcome, auto_attach_pdfs, None, cx);
     }
@@ -950,7 +992,7 @@ mod tests {
 </rdf:RDF>"##;
 
         let first = state
-            .run_text_import_sync(rdf.to_owned(), Some(&tmp.0), "rdf", true, false, false)
+            .run_text_import_sync(rdf.to_owned(), Some(&tmp.0), "rdf", true, false, false, None)
             .expect("first RDF import succeeds");
         let TextImportOutcome::Native(res1) = first else {
             panic!("expected native import outcome");
@@ -996,7 +1038,7 @@ mod tests {
 
         // Re-importing the exact same DOI must skip it as a duplicate
         let second = state
-            .run_text_import_sync(rdf.to_owned(), Some(&tmp.0), "auto", true, false, false)
+            .run_text_import_sync(rdf.to_owned(), Some(&tmp.0), "auto", true, false, false, None)
             .expect("duplicate import succeeds");
         let TextImportOutcome::Native(res2) = second else {
             panic!("expected native import outcome");
@@ -1004,6 +1046,37 @@ mod tests {
         assert_eq!(res2.created, 0);
         assert_eq!(res2.skipped, 1);
         assert_eq!(state.items.len(), initial_items + 1);
+    }
+
+    #[test]
+    fn text_without_a_file_is_imported_into_the_named_collection() {
+        let tmp = TempDir::new("zn-state-clipboard-imp");
+        let db_path = tmp.0.join("library.sqlite");
+        let mut state =
+            AppState::open(Some(db_path.to_string_lossy().into_owned()), false).unwrap();
+        let bib = "@article{doe, title={Named Collection Paper}, author={Doe, Jane}, year={2024}}";
+        state
+            .run_text_import_sync(
+                bib.to_owned(),
+                None,
+                "auto",
+                false,
+                false,
+                false,
+                Some("Clipboard import 2026-01-02".to_owned()),
+            )
+            .expect("import succeeds");
+        let rows = state
+            .db
+            .query_rows(
+                "SELECT c.name AS name FROM collections c
+                 JOIN collection_items ci ON ci.collection_key = c.key
+                 JOIN items i ON i.key = ci.item_key WHERE i.title = 'Named Collection Paper'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_str("name"), Some("Clipboard import 2026-01-02"));
     }
 
     #[test]

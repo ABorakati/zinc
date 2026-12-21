@@ -143,8 +143,15 @@ const plugin = await runner.openPluginRun(out, stubs, { echoLog: true, openTimeo
 const id = plugin.id;
 const host = (iface: string, fn: string, a: unknown[] = []) => plugin.importHost(iface, fn, a, { elevate: true });
 const library = {
-	create: (data: Record<string, unknown>) => host("library", "create-item", [{ data }]) as Promise<{ data: { key: string } }>,
-	get: (key: string) => host("library", "get-item", [key]) as Promise<{ data: Record<string, unknown> }>,
+	create: async (data: Record<string, unknown>) => {
+		const change = { tag: "create-item", val: { data: JSON.stringify(data) } };
+		const result = (await host("library", "apply", [[change], { skipNotify: false }])) as { created: string[] };
+		return { data: { key: result.created[0]! } };
+	},
+	get: async (key: string) => {
+		const [json] = (await host("library", "get-items", [[key], { includeChildren: false, includeTrashed: true }])) as (string | null)[];
+		return { data: JSON.parse(json ?? "{}") as Record<string, unknown> };
+	},
 };
 try {
 	console.log(`started ${id}`);

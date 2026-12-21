@@ -147,7 +147,7 @@ Details of the routes and protocols are in [HTTP API](http-api.md) and [Zotero p
 
 ## PDF rendering and Reading View
 
-The PDF reader (`zn-ui-reader`) uses pure-Rust **`hayro` 0.8** for both page rasterization and text/layout extraction — no external PDFium shared library and no JavaScript document worker.
+The PDF reader (`zn-ui-reader`) uses pure-Rust **`hayro` 0.10** for both page rasterization and text/layout extraction — no external PDFium shared library and no JavaScript document worker.
 
 - Opening a 3-page PDF and extracting words takes ~4.0 ms; rasterizing a page at 2× HiDPI (`1224×1584`) takes ~15.9 ms on background worker threads so the GPUI UI thread stays responsive.
 - Document intelligence (bibliography references, inline citations, figures and tables) runs in ~1.1 ms, full-document search in ~0.07 ms, and continuous Reading View structured reflow in ~0.46 ms.

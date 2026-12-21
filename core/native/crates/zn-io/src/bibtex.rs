@@ -5,7 +5,7 @@ use super::common::{
     get_schema, has_field, month_num, normalize_attachment_mime, normalize_date, parse_name, parse_u32_digits,
     strip_doi_prefix, text_to_note_html, write_json_str, write_parsed_item_full_json,
 };
-use super::latex::from_latex;
+use super::latex::{from_latex, from_latex_verbatim};
 use super::xml::parse_xml_str;
 
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
@@ -40,6 +40,19 @@ fn skip_ws(s: &str, mut pos: usize) -> usize {
         }
     }
     pos
+}
+
+/// [`skip_ws`] plus `%` comments, which run to the end of their line. For use between the parts
+/// of an entry only: inside braces and quotes `%` is ordinary text.
+fn skip_ws_and_comments(s: &str, mut pos: usize) -> usize {
+    let b = s.as_bytes();
+    loop {
+        pos = skip_ws(s, pos);
+        if b.get(pos) != Some(&b'%') {
+            return pos;
+        }
+        pos = memchr::memchr(b'\n', &b[pos..]).map_or(b.len(), |nl| pos + nl + 1);
+    }
 }
 
 fn read_braced<'a>(s: &'a str, pos: &mut usize) -> Result<&'a str, String> {
@@ -125,7 +138,7 @@ fn read_value(s: &str, pos: &mut usize, end: u8, macros: &HashMap<String, String
     let b = s.as_bytes();
     let mut out = String::new();
     loop {
-        *pos = skip_ws(s, *pos);
+        *pos = skip_ws_and_comments(s, *pos);
         if *pos >= b.len() {
             return Err("unexpected end of input".to_owned());
         }
@@ -171,7 +184,7 @@ fn read_value(s: &str, pos: &mut usize, end: u8, macros: &HashMap<String, String
                 out.push_str(tok);
             }
         }
-        *pos = skip_ws(s, *pos);
+        *pos = skip_ws_and_comments(s, *pos);
         if *pos < b.len() && b[*pos] == b'#' {
             *pos += 1;
             continue;
@@ -301,7 +314,7 @@ fn parse_bib_records_with_comments(text: &str) -> (Vec<BibRecord>, Vec<String>, 
                 return Ok(());
             }
 
-            i = skip_ws(text, i);
+            i = skip_ws_and_comments(text, i);
             let k_start = i;
             let k_lim = (i + 300).min(n);
             while i < k_lim {
@@ -324,16 +337,16 @@ fn parse_bib_records_with_comments(text: &str) -> (Vec<BibRecord>, Vec<String>, 
                 }
             }
             let key = text[k_start..i].to_owned();
-            i = skip_ws(text, i);
+            i = skip_ws_and_comments(text, i);
             if i < n && b[i] == b',' {
                 i += 1;
             }
             let mut fields: HashMap<String, String> = HashMap::new();
             loop {
-                i = skip_ws(text, i);
+                i = skip_ws_and_comments(text, i);
                 while i < n && b[i] == b',' {
                     i += 1;
-                    i = skip_ws(text, i);
+                    i = skip_ws_and_comments(text, i);
                 }
                 if i >= n {
                     return Err(format!(
@@ -370,7 +383,7 @@ fn parse_bib_records_with_comments(text: &str) -> (Vec<BibRecord>, Vec<String>, 
                     return Err(format!("bad field in {}", key));
                 }
                 let raw_fname = &text[f_start..i];
-                i = skip_ws(text, i);
+                i = skip_ws_and_comments(text, i);
                 if i >= n || b[i] != b'=' {
                     return Err(format!("missing \"=\" after {} in {}", raw_fname, key));
                 }
@@ -1368,18 +1381,14 @@ fn bib_record_to_item(
     data.set_base(schema, "accessDate", &normalize_date(&clean(f.get("urldate"))), false);
     data.set_base(schema, "shortTitle", &clean(f.get("shorttitle")), false);
 
-    let doi_cleaned = clean(f.get("doi"));
+    // Addresses and identifiers keep `--`, quotes and `~` as written.
+    let url_text = |v: Option<&String>| v.map(|s| from_latex_verbatim(s)).unwrap_or_default();
+    let doi_cleaned = url_text(f.get("doi"));
     let doi = strip_doi_prefix(&doi_cleaned);
     if !data.set_base(schema, "DOI", doi, false) && !doi.is_empty() {
         data.append_extra(&format!("DOI: {}", doi));
     }
 
-    let url_text = |v: Option<&String>| -> String {
-        match v {
-            Some(s) => from_latex(&s.replace('~', "\\textasciitilde{}")),
-            None => String::new(),
-        }
-    };
     let mut url = url_text(f.get("url"));
     if url.is_empty() && f.get("howpublished").is_some_and(|s| !s.is_empty()) {
         let hp = url_text(f.get("howpublished"));
@@ -1614,6 +1623,40 @@ mod utf8_safety_tests {
         let text = "@comment{ x\n".repeat(5000);
         let (_r, errs) = parse_bib_records(&text);
         assert!(errs.len() < 200);
+    }
+
+    #[test]
+    fn comment_lines_between_fields_and_after_the_last_one_are_skipped() {
+        let (records, errors) = parse_bib_records(
+            "@article{a,\n  % checked by hand {\n  title = {One},\n  % between fields\n  year = 2020\n  % after the last field }\n}\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(records[0].fields.len(), 2);
+        assert_eq!(records[0].fields["title"], "One");
+        assert_eq!(records[0].fields["year"], "2020");
+    }
+
+    #[test]
+    fn a_percent_sign_inside_braces_or_quotes_is_text() {
+        let (records, errors) = parse_bib_records(
+            "@misc{b,\n  url = {https://example.com/a%20b},\n  title = \"50% of \\% cases\",\n  abstract = {first\n% not a comment}\n}\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let fields = &records[0].fields;
+        assert_eq!(fields["url"], "https://example.com/a%20b");
+        assert_eq!(fields["title"], "50% of \\% cases");
+        assert_eq!(fields["abstract"], "first\n% not a comment");
+    }
+
+    #[test]
+    fn an_entry_on_a_single_line_is_read() {
+        let (records, errors) = parse_bib_records(
+            "@article{c, title = {50% off}, year = 2020}\n@book{d, title = {Next}}\n",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].fields["title"], "50% off");
+        assert_eq!(records[1].key, "d");
     }
 
     fn read_braced_scalar_ref<'a>(s: &'a str, pos: &mut usize) -> Result<&'a str, String> {

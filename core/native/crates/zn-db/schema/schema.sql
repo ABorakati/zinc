@@ -88,7 +88,8 @@ CREATE TABLE IF NOT EXISTS fulltext (
 
 -- Search index: one row per top-level (non-attachment, non-note) item.
 -- `fulltext` holds the concatenated full text of the item's attachments.
--- rowid = items.rowid of the top-level item. Rebuilt by core/src/search.ts.
+-- rowid = items.rowid of the top-level item. Rebuilt by zn-search (search/fts.rs).
+-- Each CJK character is indexed as a word of its own (zn-db migrations/search_text.rs).
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
 	title, creators, abstract, publication, tags, notes, fulltext,
 	tokenize = 'porter unicode61 remove_diacritics 2'

@@ -511,6 +511,67 @@ pub fn validate_open_file_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the operating system (or browser) asks apps to keep animation to a minimum.
+/// A setting that cannot be read counts as "animations are fine".
+pub fn system_reduces_motion() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SystemParametersInfoW(
+                ui_action: u32,
+                ui_param: u32,
+                pv_param: *mut std::ffi::c_void,
+                f_win_ini: u32,
+            ) -> i32;
+        }
+
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut animations: i32 = 1;
+        // SAFETY: this action writes one BOOL through `pv_param`, which points to a live
+        // `i32` for the whole call; `ui_param` and `f_win_ini` are unused and zero.
+        let read = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&raw mut animations).cast(),
+                0,
+            )
+        };
+        read != 0 && animations == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .output()
+            .is_ok_and(|out| out.stdout.trim_ascii() == b"1")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+            .is_ok_and(|out| out.stdout.trim_ascii() == b"false")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{JsCast as _, JsValue};
+
+        let global = js_sys::global();
+        js_sys::Reflect::get(&global, &JsValue::from_str("matchMedia"))
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| {
+                f.call1(&global, &JsValue::from_str("(prefers-reduced-motion: reduce)"))
+                    .ok()
+            })
+            .and_then(|list| js_sys::Reflect::get(&list, &JsValue::from_str("matches")).ok())
+            .and_then(|matches| matches.as_bool())
+            .unwrap_or(false)
+    }
+}
+
 /// Open a local file or folder with the operating system's default application.
 ///
 /// Refuses to silently launch executables, scripts, or installers; users should open

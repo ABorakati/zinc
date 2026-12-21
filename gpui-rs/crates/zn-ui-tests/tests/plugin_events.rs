@@ -13,7 +13,7 @@ use zn_ui_state::{
     AppState, EventOutcome, PluginEventReport, ToastKind, PLUGIN_EVENT_PUMP_IDLE_MS,
 };
 use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
-use zn_wasm_runtime::TimerKind;
+use zn_wasm_runtime::{PluginEvent, TimerKind};
 
 struct Rig<'a> {
     cx: &'a mut TestAppContext,
@@ -206,7 +206,7 @@ fn the_main_window_and_quit_run_the_lifecycle_plan(cx: &mut TestAppContext) {
     // Nothing is installed in the fixture, so the hooks have no component to call.
     r.cx.update(|cx| {
         r.state
-            .update(cx, |st, cx| st.plugin_main_window_loaded(1, cx))
+            .update(cx, |st, _| st.plugin_main_window_loaded(1))
     });
     r.cx.update(|cx| r.state.update(cx, |st, cx| st.plugin_app_shutdown(cx)));
     assert!(
@@ -230,14 +230,32 @@ fn a_permission_change_reaches_the_bus_and_a_disabled_plugin_loses_its_timer(
     let now = r.now();
     r.set_timeout(plugin, TimerKind::Interval, 1_000);
 
-    let delivered = r.cx.update(|cx| {
-        r.state.update(cx, |st, cx| {
-            st.notify_plugin_permission_changed("library.read", true, cx)
-        })
+    r.cx.update(|cx| {
+        r.state
+            .read(cx)
+            .notify_plugin_permission_changed("library.read", true)
+    });
+    // The callback itself runs on the plugin thread; the bus says which plugins it reaches.
+    let event = PluginEvent::PermissionChanged {
+        permission: "library.read".to_owned(),
+        granted: true,
+    };
+    let reached: Vec<String> = r.cx.update(|cx| {
+        r.state
+            .read(cx)
+            .plugin_event_bus()
+            .expect("event bus")
+            .lock()
+            .expect("bus lock")
+            .deliveries(&event)
+            .into_iter()
+            .map(|delivery| delivery.plugin)
+            .collect()
     });
     assert_eq!(
-        delivered, 1,
-        "the timer registered the plugin on the bus, so its callback is attempted (and skipped: no component here)"
+        reached,
+        [plugin],
+        "the timer registered the plugin on the bus, so the permission change is addressed to it"
     );
 
     // Disabling a plugin cancels every timer it still had.
