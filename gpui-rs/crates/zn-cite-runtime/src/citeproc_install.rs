@@ -48,8 +48,26 @@ pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-cit
 )))]
 pub const CITEPROC_JS_TARBALL_URL: &str = "https://github.com/ABorakati/zinc-citeproc-worker/releases/download/v0.1.0/zinc-citeproc-worker-x86_64-unknown-linux-gnu.tar.gz";
 
-/// Expected SHA-256 hex digest of the release archive (empty skips pinning until release hashes
-/// are published in `manifest.json`).
+/// Verified SHA-256 hex digest of the `zinc-citeproc-worker` v0.1.0 release archive for this
+/// target (from `ABorakati/zinc-citeproc-worker` `v0.1.0` `SHA256SUMS.txt` / `manifest.json`).
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub const CITEPROC_JS_TARBALL_SHA256: &str =
+    "bdea87f731edd3989085252a6f52524bb8999eca4d60f36fa47c2e7e918bdfcc";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const CITEPROC_JS_TARBALL_SHA256: &str =
+    "94e79dee0754e44707661491063984cf3cd291215abed097c6f9236593e2f8d2";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+pub const CITEPROC_JS_TARBALL_SHA256: &str =
+    "db053fe78f3d34a7dc6e6e650f1a6983f22d0701e9c427bcc37d2b773d9d9329";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub const CITEPROC_JS_TARBALL_SHA256: &str =
+    "b040e2aa2ed415742261295a05a61270063c7a84bb3e06d6b36524f9ea48cdca";
+#[cfg(not(any(
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+)))]
 pub const CITEPROC_JS_TARBALL_SHA256: &str = "";
 
 /// Canonical worker binary filename expected by Zinc's discovery logic.
