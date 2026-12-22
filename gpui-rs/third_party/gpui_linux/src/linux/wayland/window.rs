@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
     ffi::c_void,
+    ops::Range,
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
@@ -45,7 +46,7 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
-use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -483,8 +484,15 @@ impl WaylandSurfaceState {
     }
 
     fn set_geometry(&self, x: i32, y: i32, width: i32, height: i32) {
-        if let Some(surface) = self.xdg_surface() {
-            surface.set_window_geometry(x, y, width, height);
+        match self {
+            WaylandSurfaceState::Xdg(WaylandXdgSurfaceState { xdg_surface, .. }) => {
+                xdg_surface.set_window_geometry(x, y, width, height);
+            }
+            // The layer-shell requested size is independent of the configured drawable size.
+            WaylandSurfaceState::LayerShell(_) => {}
+            WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
+                xdg_surface.set_window_geometry(x, y, width, height);
+            }
         }
     }
 
@@ -607,11 +615,18 @@ impl WaylandWindowState {
         viewport: Option<wp_viewport::WpViewport>,
         client: WaylandClientStatePtr,
         globals: Globals,
-        gpu_context: gpui_wgpu::GpuContext,
+        gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
         options: WindowParams,
         parent: Option<WaylandWindowStatePtr>,
     ) -> anyhow::Result<Self> {
+        let mut bounds = options.bounds;
+        if matches!(&surface_state, WaylandSurfaceState::LayerShell(_)) {
+            // Zero is a protocol request for layer-shell, but not a valid drawable dimension.
+            bounds.size = bounds
+                .size
+                .map(|dimension| px(f32::from(dimension).max(1.0)));
+        }
         let renderer = {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
@@ -624,8 +639,8 @@ impl WaylandWindowState {
             };
             let config = WgpuSurfaceConfig {
                 size: Size {
-                    width: DevicePixels(f32::from(options.bounds.size.width) as i32),
-                    height: DevicePixels(f32::from(options.bounds.size.height) as i32),
+                    width: DevicePixels(f32::from(bounds.size.width) as i32),
+                    height: DevicePixels(f32::from(bounds.size.height) as i32),
                 },
                 transparent: true,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
@@ -664,7 +679,7 @@ impl WaylandWindowState {
             outputs: FxHashMap::default(),
             display: None,
             renderer: Some(renderer),
-            bounds: options.bounds,
+            bounds,
             scale: 1.0,
             input_handler: None,
             decorations: WindowDecorations::Client,
@@ -673,7 +688,7 @@ impl WaylandWindowState {
             maximized: false,
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
-            window_bounds: options.bounds,
+            window_bounds: bounds,
             in_progress_configure: None,
             resize_throttle: false,
             client,
@@ -811,7 +826,7 @@ enum FrameLoop {
 pub(crate) struct WaylandWindow(pub WaylandWindowStatePtr);
 pub enum ImeInput {
     InsertText(String),
-    SetMarkedText(String),
+    SetMarkedText(String, Option<Range<usize>>),
     UnmarkText,
     DeleteText,
 }
@@ -885,7 +900,7 @@ impl WaylandWindow {
     pub fn new(
         handle: AnyWindowHandle,
         globals: Globals,
-        gpu_context: gpui_wgpu::GpuContext,
+        gpu_context: gpui_renderer_wgpu::GpuContext,
         compositor_gpu: Option<CompositorGpuHint>,
         client: WaylandClientStatePtr,
         params: WindowParams,
@@ -1551,8 +1566,8 @@ impl WaylandWindowStatePtr {
                 ImeInput::InsertText(text) => {
                     input_handler.replace_text_in_range(None, &text);
                 }
-                ImeInput::SetMarkedText(text) => {
-                    input_handler.replace_and_mark_text_in_range(None, &text, None);
+                ImeInput::SetMarkedText(text, new_selected_range) => {
+                    input_handler.replace_and_mark_text_in_range(None, &text, new_selected_range);
                 }
                 ImeInput::UnmarkText => {
                     input_handler.unmark_text();

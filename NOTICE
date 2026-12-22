@@ -20,7 +20,7 @@ Bundled Third-Party Components
 Zinc bundles or links the following third-party open-source components, each
 subject to its own license terms:
 
-- Zed GPUI (gpui-unofficial, gpui_web, gpui_wgpu)
+- Zed GPUI (gpui, gpui_platform and its platform and renderer crates)
   License: Apache-2.0
   Source: https://github.com/zed-industries/zed
 

@@ -5,12 +5,15 @@ use windows::Win32::Graphics::{
         D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
         ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView, ID3D11Texture2D,
     },
-    Dxgi::Common::*,
+    Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_SAMPLE_DESC,
+    },
 };
 
 use gpui::{
-    AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
-    AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
+    AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
+    AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
@@ -30,7 +33,10 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
-pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
+pub(crate) struct DirectXAtlas {
+    state: Mutex<AtlasState<DirectXAtlasTextures>>,
+    glyphs_invalidated: AtlasInvalidationFlag,
+}
 
 // Zinc: cap on emptied D3D11 atlas pages kept in `free_pool` for reuse.
 const MAX_POOLED_PAGES: usize = 8;
@@ -60,14 +66,19 @@ struct DirectXAtlasTexture {
 
 impl DirectXAtlas {
     pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        DirectXAtlas(Mutex::new(AtlasState::new(DirectXAtlasTextures {
+        let state = AtlasState::new(DirectXAtlasTextures {
             device: device.clone(),
             device_context: device_context.clone(),
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
             free_pool: Vec::new(),
-        })))
+        });
+        let glyphs_invalidated = state.glyphs_invalidated_flag();
+        DirectXAtlas {
+            state: Mutex::new(state),
+            glyphs_invalidated,
+        }
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -78,7 +89,7 @@ impl DirectXAtlas {
         &self,
         id: AtlasTextureId,
     ) -> Option<[Option<ID3D11ShaderResourceView>; 1]> {
-        let lock = self.0.lock();
+        let lock = self.state.lock();
         let texture = lock.backend.texture(id)?;
         Some(texture.view.clone())
     }
@@ -88,8 +99,7 @@ impl DirectXAtlas {
         device: &ID3D11Device,
         device_context: &ID3D11DeviceContext,
     ) {
-        let mut lock = self.0.lock();
-        lock.clear(|textures| {
+        self.state.lock().clear(|textures| {
             textures.device = device.clone();
             textures.device_context = device_context.clone();
             textures.monochrome_textures = AtlasTextureList::default();
@@ -108,19 +118,23 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.0.lock().get_or_insert_with(key, build)
+        self.state.lock().get_or_insert_with(key, build)
     }
 
     fn remove(&self, key: &AtlasKey) {
-        self.0.lock().remove(key);
+        self.state.lock().remove(key);
     }
 
     fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
-        self.0.lock().remove_where(predicate);
+        self.state.lock().remove_where(predicate);
     }
 
     fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
-        self.0.lock().texture_bytes(texture_id)
+        self.state.lock().texture_bytes(texture_id)
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.glyphs_invalidated.take()
     }
 }
 
@@ -584,17 +598,17 @@ mod tests {
 
         let tile_a = insert_tile(&atlas, key_a.clone(), tile_size);
         let tex_before = {
-            let lock = atlas.0.lock();
+            let lock = atlas.state.lock();
             lock.backend.texture(tile_a.texture_id).unwrap().texture.clone()
         };
 
         atlas.remove(&key_a);
         assert!(atlas.get_texture_view(tile_a.texture_id).is_none());
-        assert_eq!(atlas.0.lock().backend.free_pool.len(), 1);
+        assert_eq!(atlas.state.lock().backend.free_pool.len(), 1);
 
         let tile_b = insert_tile(&atlas, key_b, tile_size);
         {
-            let lock = atlas.0.lock();
+            let lock = atlas.state.lock();
             assert_eq!(lock.backend.free_pool.len(), 0);
             let reused = lock.backend.texture(tile_b.texture_id).unwrap();
             assert_eq!(reused.id, tile_b.texture_id);

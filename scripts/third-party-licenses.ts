@@ -26,7 +26,12 @@ while (stack.length) {
   }
 }
 // Zinc's own crates (path dependencies) are left out; the vendored GPUI copy is listed.
-const vendored = new Set(["gpui-unofficial", "gpui-windows-gpui-unofficial"]);
+const vendored = new Set([
+  "gpui",
+  "gpui_platform_linux",
+  "gpui_platform_windows",
+  "gpui_renderer_d3d11",
+]);
 const crates = [...seen]
   .map((id) => pkgs.get(id))
   .filter((p) => p.source !== null || vendored.has(p.name))

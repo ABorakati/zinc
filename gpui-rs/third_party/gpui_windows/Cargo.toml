@@ -11,33 +11,42 @@
 
 [package]
 edition = "2024"
-name = "gpui-windows-gpui-unofficial"
-version = "1.32.0"
-build = "build.rs"
+name = "gpui_platform_windows"
+version = "0.3.0"
+build = false
+publish = true
 autolib = false
 autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "Unofficial release of Zed's gpui_windows crate"
-readme = "README.md"
+description = "The Windows platform backend for GPUI"
+readme = false
 license = "Apache-2.0"
-repository = "https://github.com/gpui-archipelago/gpui-unofficial"
+repository = "https://github.com/zed-industries/gpui"
+resolver = "2"
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]
 
 [features]
-default = ["gpui/default"]
+d3d11 = ["dep:gpui_renderer_d3d11"]
+default = [
+    "gpui/default",
+    "d3d11",
+]
 screen-capture = [
     "gpui/screen-capture",
     "scap",
 ]
-test-support = ["gpui/test-support"]
+test-support = [
+    "gpui/test-support",
+    "gpui_renderer_d3d11?/test-support",
+]
 
 [lib]
-name = "gpui_windows_gpui_unofficial"
-path = "src/gpui_windows.rs"
+name = "gpui_platform_windows"
+path = "src/gpui_platform_windows.rs"
 doctest = false
 
 [target.'cfg(target_os = "windows")'.dependencies.accesskit]
@@ -53,19 +62,26 @@ version = "1.0.86"
 [target.'cfg(target_os = "windows")'.dependencies.dunce]
 version = "1.0"
 
-[target.'cfg(target_os = "windows")'.dependencies.etagere]
-version = "0.2"
-
 [target.'cfg(target_os = "windows")'.dependencies.futures]
 version = "0.3.34"
 
 [target.'cfg(target_os = "windows")'.dependencies.gpui]
-version = "1.32.0"
-package = "gpui-unofficial"
+version = "=0.3.0"
+default-features = false
+package = "gpui"
+
+[target.'cfg(target_os = "windows")'.dependencies.gpui_renderer_d3d11]
+version = "=0.3.0"
+optional = true
+package = "gpui_renderer_d3d11"
+
+[target.'cfg(target_os = "windows")'.dependencies.gpui_scheduler]
+version = "=0.3.0"
+package = "gpui_scheduler"
 
 [target.'cfg(target_os = "windows")'.dependencies.gpui_util]
-version = "1.32.0"
-package = "gpui-util-gpui-unofficial"
+version = "=0.3.0"
+package = "gpui_util"
 
 [target.'cfg(target_os = "windows")'.dependencies.image]
 version = "0.25.1"
@@ -112,14 +128,10 @@ default-features = false
 version = "0.6"
 
 [target.'cfg(target_os = "windows")'.dependencies.scap]
-version = "0.0.8-zed"
+version = "=0.3.0"
 optional = true
 default-features = false
 package = "zed-scap"
-
-[target.'cfg(target_os = "windows")'.dependencies.scheduler]
-version = "1.32.0"
-package = "scheduler-gpui-unofficial"
 
 [target.'cfg(target_os = "windows")'.dependencies.smallvec]
 version = "1.6"
@@ -157,14 +169,9 @@ features = [
     "UI_Notifications",
     "UI_ViewManagement",
     "Wdk_System_SystemServices",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D_Fxc",
-    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_DirectManipulation",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Hlsl",
     "Win32_Media",
     "Win32_Security_Credentials",
     "Win32_Storage_Packaging_Appx",
@@ -190,5 +197,26 @@ version = "0.3"
 [target.'cfg(target_os = "windows")'.dependencies.windows-registry]
 version = "0.6.0"
 
-[target.'cfg(target_os = "windows")'.build-dependencies.windows-registry]
-version = "0.6.0"
+[lints.cargo]
+unused_dependencies = "allow"
+
+[lints.clippy]
+dbg_macro = "deny"
+declare_interior_mutable_const = "deny"
+disallowed_methods = "deny"
+large_enum_variant = "allow"
+let_underscore_future = "allow"
+nonminimal_bool = "allow"
+redundant_clone = "deny"
+single_range_in_vec_init = "allow"
+todo = "deny"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[lints.clippy.style]
+level = "allow"
+priority = -1
+
+[lints.rust.unexpected_cfgs]
+level = "allow"
+priority = 0

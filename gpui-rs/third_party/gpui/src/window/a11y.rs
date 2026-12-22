@@ -1,6 +1,8 @@
 //! Accessibility support, provided by [AccessKit][accesskit].
 //!
-//! There are user-facing guide-level docs [here](crate::_accessibility).
+//! For a guide to making your app accessible, see the
+//! [Accessibility chapter](https://gpui.rs/docs/app/accessibility/) of the GPUI
+//! documentation.
 //!
 //! ## Architecture
 //!
@@ -105,7 +107,7 @@ pub(crate) mod debug;
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Task, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
 use gpui_util::collections::{FxHashMap, FxHashSet};
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::sync::{
@@ -1027,7 +1029,7 @@ mod tests {
         assert!(a11y.nodes.push(node, test_node()));
         a11y.nodes.pop();
         let first = a11y.end_frame(Default::default());
-        let now = scheduler::Instant::now();
+        let now = gpui_scheduler::Instant::now();
 
         assert!(matches!(
             a11y.prepare_platform_push(first.clone(), now, false),
@@ -1060,7 +1062,7 @@ mod tests {
             }
         };
 
-        let t0 = scheduler::Instant::now();
+        let t0 = gpui_scheduler::Instant::now();
         let u1 = make_update("row-0", ROOT_NODE_ID);
         assert!(matches!(
             a11y.prepare_platform_push(u1, t0, false),

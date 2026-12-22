@@ -31,7 +31,7 @@
 //! elements when you need to take manual control of the layout and painting process, such as when using
 //! your own custom layout algorithm or rendering a code editor.
 
-#[cfg(debug_assertions)]
+#[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementPath;
 use crate::{
     A11ySubtreeBuilder, App, ArenaBox, AvailableSpace, Bounds, Context, DispatchNodeId, ElementId,
@@ -110,7 +110,7 @@ pub trait Element: 'static + Sized {
     ///
     /// Note: inclusion in accessibility tree requires non-`None` [`id`][Element::id].
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn a11y_role(&self) -> Option<accesskit::Role> {
         None
     }
@@ -118,7 +118,7 @@ pub trait Element: 'static + Sized {
     /// Write accessibility properties to the given node.
     /// Called only when `a11y_role()` returns `Some`.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn write_a11y_info(&self, _node: &mut accesskit::Node) {}
 
     /// Add synthetic child nodes to an [`Element`] that has an
@@ -128,7 +128,7 @@ pub trait Element: 'static + Sized {
     /// correspond to any GPUI element. For example, a custom text field element
     /// may want to inject synthetic child nodes for the text content.
     ///
-    /// See [Synthetic children](crate::_accessibility#synthetic-children) in
+    /// See [Synthetic children](https://gpui.rs/docs/app/accessibility/#synthetic-children) in
     /// the accessibility guide for more detail.
     fn a11y_synthetic_children(
         &mut self,
@@ -380,7 +380,7 @@ impl<E: Element> Drawable<E> {
                     .map(|element_id| prepare_element_id(element_id, window));
 
                 let inspector_id;
-                #[cfg(debug_assertions)]
+                #[cfg(any(feature = "inspector", debug_assertions))]
                 {
                     inspector_id = if window.inspector_enabled() {
                         self.element
@@ -390,7 +390,7 @@ impl<E: Element> Drawable<E> {
                         None
                     };
                 }
-                #[cfg(not(debug_assertions))]
+                #[cfg(not(any(feature = "inspector", debug_assertions)))]
                 {
                     inspector_id = None;
                 }
@@ -863,7 +863,7 @@ fn prepare_element_id(element_id: ElementId, window: &mut Window) -> GlobalEleme
     window.element_id_stack.global_id()
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(feature = "inspector", debug_assertions))]
 #[inline(never)]
 fn prepare_inspector_id(
     source: &'static panic::Location<'static>,

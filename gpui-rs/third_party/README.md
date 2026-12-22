@@ -1,30 +1,32 @@
 # Vendored GPUI crates
 
-`gpui/`, `gpui_windows/` and `gpui_linux/` are the crates.io releases `gpui-unofficial` 1.32.0,
-`gpui-windows-gpui-unofficial` 1.32.0 and `gpui-linux-gpui-unofficial` 1.32.0, used through
-`[patch.crates-io]` in `gpui-rs/Cargo.toml`. The first commit that adds them changes nothing.
-Examples, tests and benches were left out of `gpui/` to keep the copy small.
+`gpui/`, `gpui_linux/`, `gpui_windows/` and `gpui_d3d11/` are the crates.io releases
+`gpui`, `gpui_platform_linux`, `gpui_platform_windows` and `gpui_renderer_d3d11` 0.3.0
+(GPUI 2.3, published by zed-industries/gpui from `v0.3.0`, commit `531fd5df`), used through
+`[patch.crates-io]` in `gpui-rs/Cargo.toml`. The commit that adds them changes nothing.
+`examples/`, `tests/`, `benches/` and `Cargo.lock` are left out to keep the copy small; the
+manifests are unchanged.
+
+To run these crates' tests, add the folder to the workspace `members` for the run and pass
+`--features test-support`. The `gpui` tests also need upstream's `examples/` and the IBM Plex
+Sans and Lilex fonts under `gpui-rs/assets/fonts/`.
 
 The right-to-left changes (Arabic, Hebrew and other right-to-left scripts) are
 marked `Zinc:` in comments and are ported from the GPUIX fork's Zed patches
-(`patches/zed/0005`, `0008` and the Windows part of `0009`), which came from
+(`patches/zed/0008` and the Windows part of `0009`), which came from
 Quiet.md (https://github.com/s1dashu/quiet-md, MIT). Every other change is
 under [Other changes](#other-changes); several of those have no `Zinc:` comment.
 
 ## `gpui_windows/src/direct_write.rs`
 
-- **Glyph order (GPUIX 0005).** DirectWrite lists a right-to-left run's glyphs
-  in reading order and advances them leftwards, so Arabic came out reversed with
-  broken joining forms and Hebrew came out reversed. Right-to-left runs are now
-  placed left to right and returned in visual order, as on macOS and Linux.
-- **Paragraph direction (GPUIX 0005 and 0009).** A line whose first strong
-  character is right to left reads right to left, so neutral characters and
-  embedded Latin words sit where macOS puts them. A U+200E or U+200F mark at
-  the start of a line forces its direction; the note editor uses this for
-  paragraphs with an explicit direction.
-- The upstream caret test no longer includes Hebrew strings, because their
-  carets do not advance in byte order. `right_to_left_runs_in_visual_order`
-  covers them instead. These tests run only on Windows.
+- **Paragraph direction (GPUIX 0009).** A line whose first strong character is
+  right to left reads right to left, so neutral characters and embedded Latin
+  words sit where macOS puts them. A U+200E or U+200F mark at the start of a
+  line forces its direction; the note editor uses this for paragraphs with an
+  explicit direction. `right_to_left_runs_in_visual_order` covers it, and one
+  case of upstream's `rtl_runs_are_laid_out_in_visual_order` expects it. These
+  tests run only on Windows.
+- GPUIX 0005 (the glyph order of right-to-left runs) is upstream since 0.3.0.
 
 ## `gpui/src/text_system/line.rs`
 
@@ -58,21 +60,17 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
 "Why" is taken from the commit named and from the code's comments. "Upstream"
 says whether the change looks suitable for Zed's GPUI; none has been sent.
 The workspace does not run the vendored crates' own tests (they are not members),
-so where no Zinc test is named the check is by hand, on the system named.
+so where no Zinc test is named the check is by hand, on the system named. To run the tests, see above.
 
 ### `gpui/`
 
 | File | What | Why (commit) | How to test | Upstream |
 | --- | --- | --- | --- | --- |
 | `src/text_system/line.rs` | `paint_line` and `paint_line_background` return early when the whole line is above or below the content mask. | Reading view scroll speed (`09b702ec`). | Scroll a long reading view; no line may vanish at the top or bottom edge. | Yes. |
-| `src/text_system.rs` | `add_fonts` keeps fonts already resolved directly and bumps `font_generation` only when a missing or fallback entry is dropped. | Loading a font lazily no longer reshapes every window's text (`ded1193c`, `1cdc09af`). | Unit test `add_fonts_retains_direct_entries_and_only_bumps_generation_when_needed`. By hand: pick another reading font. | Yes. |
+| `src/text_system.rs` | `add_fonts` keeps fonts already resolved directly and bumps `font_generation` only when a missing or fallback entry is dropped. | Loading a font lazily no longer reshapes every window's text (`ded1193c`, `1cdc09af`). It also bumps when nothing is cached yet. | Unit test `add_fonts_retains_direct_entries_and_only_bumps_generation_when_needed`. By hand: pick another reading font. | Yes. |
 | `src/elements/text.rs` | `InteractiveText::on_right_click`; a redraw on mouse move only when the range or the cursor shape under the pointer changes. | Right-click link previews, hover cards (`537bbe26`). | `zn-ui-tests` `reader_link_preview`. | Yes, as two changes. |
 | `src/window/a11y.rs`, `a11y/debug.rs`, `src/window.rs` | Accessibility tree pushes are skipped when unchanged and limited to one per 80 ms unless focus changes. The debug copy of the tree is off in release builds. | Screen reader traffic froze scrolling (`c69cbf71`). | Unit tests `platform_push_*` and `debug_recording_can_be_disabled_without_capturing_tree`. By hand: scroll with a screen reader on. | Yes. |
 | `src/app/test_context.rs`, `src/window.rs` | `VisualTestContext::draw` also prepaints and paints deferred draws. | Tests could not see dropdowns once they floated (`3aebb4f5`). | The dropdown and context menu tests of `zn-ui-tests`. | Yes. |
-| `Cargo.toml` | Examples and tests removed; `icu_segmenter` asks for 2.2.0, not 2.3.0. | Vendoring and the 1.32.0 upgrade (`6da8efea`, `55aa154f`). | `cargo metadata --locked`. | No. |
-
-`Cargo.toml.orig` in the three GPUI folders is left over from 1.30.2. Cargo does
-not read it.
 
 ### `gpui_linux/`
 
@@ -86,28 +84,28 @@ not read it.
 | File | What | Why (commit) | How to test | Upstream |
 | --- | --- | --- | --- | --- |
 | `src/direct_write.rs` | The system font collection is read without checking for updates, a missing family is cached, and `add_fonts` with nothing to add only forgets those misses. | Font service rescans delayed startup by 100 to 380 ms and stalled drawing (`81ba08aa`, `ded1193c`). | Windows: the unit tests next to the change; time startup. | Partly: a font installed while the app runs is no longer found. |
-| `src/directx_atlas.rs` | Up to 8 emptied atlas pages are kept and reused. | Creating textures while painting stalled scrolling (`ded1193c`). | Windows: unit test `test_empty_page_is_pooled_and_reused`. | Yes. |
+| `gpui_d3d11/src/directx_atlas.rs` | Up to 8 emptied atlas pages are kept and reused. | Creating textures while painting stalled scrolling (`ded1193c`). | Windows: unit test `test_empty_page_is_pooled_and_reused`. | Yes. |
 | `src/platform.rs`, `src/window.rs`, `src/events.rs` | The vsync thread sleeps until a window needs a frame. | Idle CPU wakeups (`1cdc09af`). | Windows: an idle window uses no CPU; animations and resizing still draw. | Yes, after wider testing. |
 | `src/platform.rs`, `src/window.rs` | Small and big window icons are loaded and set before the window is shown. | Blank taskbar icon (`13a34bf3`). | `zn-gpui-app` `tests/app_icon_regression.rs`; look at the Windows taskbar. | Yes. |
 | `src/window.rs` | `zoom` restores a maximized window. | The custom title bar button only maximized (`4afcbbec`). | Windows: press maximize twice. | Yes. |
 | `src/events.rs`, `src/window.rs` | Mouse tracking is re-armed between title bar and content, and hover is kept while the pointer stays on the window. | Tab hover flickered (`c1a9d981`). | Windows: move between the title bar and the tabs. | Yes. |
 | `src/events.rs` | Losing mouse capture sends a mouse-up with click count 0; a caption button press is recorded before the input handler runs. A slow frame (50 ms or more) is logged. | Drags and pressed states stayed stuck (`c1a9d981` and later fixes). | Windows: Alt+Tab while dragging. | Yes, without the log line. |
 | `src/direct_manipulation.rs`, `src/events.rs` | The fingers lifting reports `TouchPhase::Ended` before momentum; frames are polled for as long as a contact, gesture or reset needs them. | Elastic overscroll, and touchpad gestures lost when vsync idled (`fa819530`, `1cdc09af`, `6c1fe1ce`). | Windows touchpad: scroll past the end of a list, then scroll again at once. | Yes. |
-| `build.rs`, `src/prebuilt_shaders_bytes.rs` | A release build without `fxc.exe` uses checked-in compiled shaders. | Cross-compiling Windows builds on Linux (`b1ba1911`). | The `windows-portable` cargo-xwin build. Regenerate the file when `shaders.hlsl` changes. | No: a generated file in the tree. |
+| `gpui_d3d11/prebuilt_shaders/` | The `.cso` files that `gpui_renderer_d3d11` reads from `GPUI_SHADERS_DIR` for release builds without `fxc.exe`. | Cross-compiling Windows builds on Linux (`b1ba1911`). | The `windows-portable` cargo-xwin build. Rebuild the files when `shaders.hlsl` changes. | No: generated files in the tree. |
 
 ## Not carried
 
 GPUIX 0006 (wrap right-to-left text in reading order), 0007 (right-align
 right-to-left paragraphs) and the GPUI part of 0009 (`TextStyle::text_direction`)
-are not carried. The note editor does these itself on stock GPUI
+are not carried. The note editor does these itself
 (`zn-ui-richtext`: `bidi::row_starts`, right alignment for right-to-left
 blocks, and direction marks). 0003 and 0004 are not right-to-left fixes; the
 note editor works around them too.
 
 ## Updating
 
-To move to a newer GPUI release, copy the new crates.io sources over these
-folders, then re-apply the changes listed above.
+To move to a newer GPUI release, copy the new crates.io sources over these folders in one
+commit, then re-apply the changes listed above.
 
 ---
 

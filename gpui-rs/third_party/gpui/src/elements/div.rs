@@ -90,7 +90,7 @@ impl<T: 'static> DragMoveEvent<T> {
 
 impl Interactivity {
     /// Create an `Interactivity`, capturing the caller location in debug mode.
-    #[cfg(debug_assertions)]
+    #[cfg(any(feature = "inspector", debug_assertions))]
     #[track_caller]
     pub fn new() -> Interactivity {
         Interactivity {
@@ -100,19 +100,19 @@ impl Interactivity {
     }
 
     /// Create an `Interactivity`, capturing the caller location in debug mode.
-    #[cfg(not(debug_assertions))]
+    #[cfg(not(any(feature = "inspector", debug_assertions)))]
     pub fn new() -> Interactivity {
         Interactivity::default()
     }
 
     /// Gets the source location of construction. Returns `None` when not in debug mode.
     pub fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(feature = "inspector", debug_assertions))]
         {
             self.source_location
         }
 
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(feature = "inspector", debug_assertions)))]
         {
             None
         }
@@ -1352,7 +1352,7 @@ pub trait InteractiveElement: Sized {
 pub trait StatefulInteractiveElement: InteractiveElement {
     /// Set the accessible role for this element.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     fn role(mut self, role: accesskit::Role) -> Self {
         debug_assert!(
             role != accesskit::Role::GenericContainer,
@@ -1544,7 +1544,7 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Register a handler for an accessibility action on this element.
     /// The handler is called when a screen reader requests the given action.
     ///
-    /// See the [accessibility guide](crate::_accessibility) for an overview.
+    /// See the [accessibility guide](https://gpui.rs/docs/app/accessibility/) for an overview.
     #[inline(always)]
     fn on_a11y_action(
         mut self,
@@ -1843,7 +1843,7 @@ pub(crate) type ActionListener =
 pub fn div() -> Div {
     #[allow(unused_mut)]
     let mut interactivity = InteractivityBox::new();
-    #[cfg(debug_assertions)]
+    #[cfg(any(feature = "inspector", debug_assertions))]
     {
         interactivity.source_location = Some(core::panic::Location::caller());
     }
@@ -1961,7 +1961,7 @@ pub struct DivInspectorState {
     /// The inspected element's base style. This is used for both inspecting and modifying the
     /// state. In the future it will make sense to separate the read and write, possibly tracking
     /// the modifications.
-    #[cfg(debug_assertions)]
+    #[cfg(any(feature = "inspector", debug_assertions))]
     pub base_style: Box<StyleRefinement>,
     /// Inspects the bounds of the element.
     pub bounds: Bounds<Pixels>,
@@ -2287,7 +2287,7 @@ pub struct Interactivity {
     pub(crate) override_role: Option<accesskit::Role>,
     pub(crate) aria: AriaProperties,
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 
     #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
@@ -2304,7 +2304,7 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(Style, &mut Window, &mut App) -> LayoutId,
     ) -> LayoutId {
-        #[cfg(debug_assertions)]
+        #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
             _inspector_id,
             cx,
@@ -2401,7 +2401,7 @@ impl Interactivity {
     ) -> R {
         self.content_size = content_size;
 
-        #[cfg(debug_assertions)]
+        #[cfg(any(feature = "inspector", debug_assertions))]
         window.with_inspector_state(
             _inspector_id,
             cx,
@@ -2729,7 +2729,7 @@ impl Interactivity {
                                         f(&style, window, cx);
 
                                         if let Some(_hitbox) = hitbox {
-                                            #[cfg(debug_assertions)]
+                                            #[cfg(any(feature = "inspector", debug_assertions))]
                                             window.insert_inspector_hitbox(
                                                 _hitbox.id,
                                                 _inspector_id,

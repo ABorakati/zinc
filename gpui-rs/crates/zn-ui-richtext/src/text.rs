@@ -1416,9 +1416,11 @@ pub(crate) fn wrap_bidi(
         }
         let dx = out.width;
         out.runs.extend(runs.into_iter().map(|mut r| {
-            for g in &mut r.glyphs {
+            let mut glyphs = std::mem::take(&mut r.glyphs).into_vec();
+            for g in &mut glyphs {
                 g.position.x += dx;
             }
+            r.glyphs = ShapedGlyphs::from_vec(glyphs);
             r
         }));
         out.width += width;
@@ -1428,10 +1430,9 @@ pub(crate) fn wrap_bidi(
     (out, wraps)
 }
 
-/// One run of a shaped line. The only place a [`ShapedRun`] is built: its `glyphs` has another
-/// type in GPUI 2.3.
+/// One run of a shaped line. The only place a [`ShapedRun`] is built.
 pub(crate) fn shaped_run(font_id: FontId, glyphs: Vec<ShapedGlyph>) -> ShapedRun {
-    ShapedRun { font_id, glyphs }
+    ShapedRun { font_id, glyphs: ShapedGlyphs::from_vec(glyphs) }
 }
 
 /// Break offsets for `wrap_spaced` with the glyphs of `visual` put back in
