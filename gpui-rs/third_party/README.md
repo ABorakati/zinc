@@ -98,7 +98,7 @@ so where no Zinc test is named the check is by hand, on the system named. To run
 | `src/events.rs`, `src/window.rs` | Mouse tracking is re-armed between title bar and content, and hover is kept while the pointer stays on the window. | Tab hover flickered (`c1a9d981`). | Windows: move between the title bar and the tabs. | Yes. |
 | `src/events.rs` | Losing mouse capture sends a mouse-up with click count 0; a caption button press is recorded before the input handler runs. A slow frame (50 ms or more) is logged. | Drags and pressed states stayed stuck (`c1a9d981` and later fixes). | Windows: Alt+Tab while dragging. | Yes, without the log line. |
 | `src/direct_manipulation.rs`, `src/events.rs` | The fingers lifting reports `TouchPhase::Ended` before momentum; frames are polled for as long as a contact, gesture or reset needs them. | Elastic overscroll, and touchpad gestures lost when vsync idled (`fa819530`, `1cdc09af`, `6c1fe1ce`). | Windows touchpad: scroll past the end of a list, then scroll again at once. | Yes. |
-| `gpui_d3d11/prebuilt_shaders/` | The `.cso` files that `gpui_renderer_d3d11` reads from `GPUI_SHADERS_DIR` for release builds without `fxc.exe`. | Cross-compiling Windows builds on Linux (`b1ba1911`). | The `windows-portable` cargo-xwin build. Rebuild the files when `shaders.hlsl` changes. | No: generated files in the tree. |
+| `gpui_d3d11/build.rs`, `prebuilt_shaders/` | A build without `fxc.exe` uses the checked-in `.cso` files. | Cross-compiling Windows builds on Linux (`b1ba1911`). | The `windows-portable` cargo-xwin build. Rebuild the files when `shaders.hlsl` changes. | No: generated files in the tree. |
 
 ## Not carried
 

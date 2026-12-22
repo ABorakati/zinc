@@ -25,10 +25,9 @@ fn shader_object_name(module: &str, file_suffix: &str) -> String {
 
 /// Builds that target Windows embed precompiled HLSL shaders.
 ///
-/// On Windows they are compiled with `fxc.exe`. Other hosts (e.g. cross-compiling
-/// with `cargo-xwin`) have no `fxc.exe`, so set `GPUI_SHADERS_DIR` to a directory
-/// containing the `.cso` files from gpui_renderer_d3d11's `OUT_DIR` in a Windows build with
-/// the same HLSL sources.
+/// On Windows they are compiled with `fxc.exe`. Zinc: where there is none (a Windows computer
+/// without the SDK, or cross-compiling with `cargo-xwin`), the checked-in `prebuilt_shaders/`
+/// are used. `GPUI_SHADERS_DIR` names another directory of `.cso` files and wins over both.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/shaders.hlsl");
@@ -39,6 +38,7 @@ fn main() {
     if !targets_windows {
         return;
     }
+    #[cfg_attr(not(windows), expect(unused_variables, reason = "only fxc.exe needs it"))]
     let debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
@@ -46,18 +46,14 @@ fn main() {
         copy_precompiled_shaders(Path::new(&shaders_dir), &out_dir);
     } else {
         #[cfg(windows)]
-        shader_compilation::compile_shaders(&out_dir, debug_assertions);
-
-        #[cfg(not(windows))]
-        if debug_assertions {
-            write_placeholder_shaders(&out_dir);
-        } else {
-            panic!(
-                "Release builds for Windows compile shaders with fxc.exe, which only runs on Windows. \
-                 Set GPUI_SHADERS_DIR to a directory containing the .cso files from gpui_renderer_d3d11's \
-                 OUT_DIR in a Windows build."
-            );
+        if let Some(fxc_path) = shader_compilation::find_fxc_compiler() {
+            shader_compilation::compile_shaders(&fxc_path, &out_dir, debug_assertions);
+            return;
         }
+
+        // Zinc: no fxc.exe on this host.
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        copy_precompiled_shaders(&manifest_dir.join("prebuilt_shaders"), &out_dir);
     }
 }
 
@@ -77,19 +73,6 @@ fn copy_precompiled_shaders(shaders_dir: &Path, out_dir: &Path) {
     }
 }
 
-/// Lets debug builds for Windows (e.g. `cargo check`) succeed on hosts without `fxc.exe`.
-/// The resulting binary cannot create a D3D11 renderer.
-#[cfg(not(windows))]
-fn write_placeholder_shaders(out_dir: &Path) {
-    for module in SHADER_MODULES {
-        for (_, file_suffix) in SHADER_STAGES {
-            let path = out_dir.join(shader_object_name(module, file_suffix));
-            fs::write(&path, [])
-                .unwrap_or_else(|e| panic!("Failed to write {}: {e}", path.display()));
-        }
-    }
-}
-
 #[cfg(windows)]
 mod shader_compilation {
     use std::{
@@ -97,10 +80,9 @@ mod shader_compilation {
         process::{self, Command},
     };
 
-    pub fn compile_shaders(out_dir: &Path, debug_assertions: bool) {
+    pub fn compile_shaders(fxc_path: &Path, out_dir: &Path, debug_assertions: bool) {
         let shader_path =
             PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src/shaders.hlsl");
-        let fxc_path = find_fxc_compiler();
 
         let optimization_flags: &[&str] = if debug_assertions {
             &["/Od", "/Zi"]
@@ -113,7 +95,7 @@ mod shader_compilation {
                 let entry_point = format!("{module}_{entry_point_suffix}");
                 let profile = format!("{file_suffix}_4_1");
                 let output_path = out_dir.join(super::shader_object_name(module, file_suffix));
-                let output = Command::new(&fxc_path)
+                let output = Command::new(fxc_path)
                     .args(["/nologo", "/T", &profile, "/E", &entry_point, "/Fo"])
                     .arg(&output_path)
                     .args(optimization_flags)
@@ -139,24 +121,17 @@ mod shader_compilation {
     }
 
     /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
-    fn find_fxc_compiler() -> PathBuf {
+    pub fn find_fxc_compiler() -> Option<PathBuf> {
         if let Ok(path) = std::env::var("GPUI_FXC_PATH")
             && Path::new(&path).exists()
         {
-            return PathBuf::from(path);
+            return Some(PathBuf::from(path));
         }
 
         let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-        let sdk = find_msvc_tools::find_windows_sdk(&target_arch)
-            .unwrap_or_else(|| panic!("Failed to find the Windows SDK"));
-        sdk.path()
+        find_msvc_tools::find_windows_sdk(&target_arch)?
+            .path()
             .map(|directory| directory.join("fxc.exe"))
             .find(|path| path.is_file())
-            .unwrap_or_else(|| {
-                panic!(
-                    "Failed to find fxc.exe in Windows SDK {}. Set GPUI_FXC_PATH to its location.",
-                    sdk.sdk_version()
-                )
-            })
     }
 }
