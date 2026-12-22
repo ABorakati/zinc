@@ -94,11 +94,22 @@ pub(crate) fn port_status_presentation(
 }
 
 /// Plain-language caption explaining each "When Zinc closes" background service mode.
-pub(crate) fn background_mode_description(mode: BackgroundServiceMode) -> &'static str {
+/// `engine` is how apps get the citation engine while Zinc is closed: "Quit completely" is not the
+/// whole truth then.
+pub(crate) fn background_mode_description(
+    mode: BackgroundServiceMode,
+    engine: EngineStart,
+) -> &'static str {
     match mode {
-        BackgroundServiceMode::Off => {
-            "Stops Zinc and its local Zotero ports when you close the window."
-        }
+        BackgroundServiceMode::Off => match engine {
+            EngineStart::Off => "Stops Zinc and its local Zotero ports when you close the window.",
+            EngineStart::OnRequest => {
+                "Stops Zinc when you close the window. Apps can still start its citation engine, because the setting below is on."
+            }
+            EngineStart::AtLogin => {
+                "Closes Zinc, but its citation engine keeps running without a window and keeps the local Zotero ports, because the setting below is on."
+            }
+        },
         BackgroundServiceMode::HeadlessDaemon => {
             "Closes the window and keeps a tiny headless service running so Zotero plugins keep working."
         }
@@ -115,7 +126,7 @@ pub(crate) fn engine_on_demand_description(start: EngineStart, zotero_here: bool
         EngineStart::AtLogin => {
             "Cite from Word, LibreOffice, WordCraft and your browser while Zinc is closed. This \
              computer cannot start the engine on request, so it starts when you sign in and keeps \
-             running."
+             running, also after you close Zinc with \u{201c}Quit completely\u{201d}."
         }
         EngineStart::Off | EngineStart::OnRequest => {
             "Cite from Word, LibreOffice, WordCraft and your browser while Zinc is closed. The \
@@ -601,6 +612,7 @@ pub(crate) fn render_zotero_port_row(
         );
 
         let engine_on = compat.engine_on_demand_enabled();
+        let engine_start = zn_services::on_demand::engine_start_when_on();
         let st_engine = state.clone();
         let engine_toggle = toggle_switch("settings-zotero-engine-on-demand", engine_on, theme)
             .on_click(move |_ev, _window, cx| {
@@ -666,7 +678,10 @@ pub(crate) fn render_zotero_port_row(
                                     .text_size(px(11.5 * theme.scale))
                                     .line_height(px(16. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child(background_mode_description(compat.background_mode)),
+                                    .child(background_mode_description(
+                                        compat.background_mode,
+                                        if engine_on { engine_start } else { EngineStart::Off },
+                                    )),
                             ),
                     )
                     .child(
@@ -682,7 +697,7 @@ pub(crate) fn render_zotero_port_row(
             .child(render_toggle_row(
                 "Start Zinc's citation engine when an app needs it",
                 engine_on_demand_description(
-                    zn_services::on_demand::engine_start(),
+                    engine_start,
                     zn_services::on_demand::zotero_on_this_computer(),
                 ),
                 engine_toggle,
@@ -787,9 +802,10 @@ mod tests {
 
     #[test]
     fn background_mode_descriptions_cover_all_variants() {
-        let off = background_mode_description(BackgroundServiceMode::Off);
-        let daemon = background_mode_description(BackgroundServiceMode::HeadlessDaemon);
-        let tray = background_mode_description(BackgroundServiceMode::SystemTray);
+        let text = |mode| background_mode_description(mode, EngineStart::Off);
+        let off = text(BackgroundServiceMode::Off);
+        let daemon = text(BackgroundServiceMode::HeadlessDaemon);
+        let tray = text(BackgroundServiceMode::SystemTray);
 
         assert!(!off.trim().is_empty());
         assert!(!daemon.trim().is_empty());
@@ -810,6 +826,16 @@ mod tests {
         assert!(beside_zotero.contains("Zotero is on this computer"));
         let at_login = engine_on_demand_description(EngineStart::AtLogin, false);
         assert!(at_login.contains("when you sign in") && !at_login.contains("15 minutes"));
+        assert!(at_login.contains("Quit completely"));
+    }
+
+    #[test]
+    fn quit_completely_says_when_the_engine_stays() {
+        let quit = |engine| background_mode_description(BackgroundServiceMode::Off, engine);
+        assert!(quit(EngineStart::Off).starts_with("Stops Zinc and its local Zotero ports"));
+        assert!(!quit(EngineStart::OnRequest).contains("keeps running"));
+        assert!(quit(EngineStart::AtLogin).contains("engine keeps running"));
+        assert!(!quit(EngineStart::AtLogin).contains("Stops Zinc"));
     }
 
     #[test]

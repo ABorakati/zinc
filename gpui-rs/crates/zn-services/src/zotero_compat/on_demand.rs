@@ -45,6 +45,15 @@ pub fn engine_start() -> EngineStart {
     }
 }
 
+/// How the engine gets started, or would be, when the setting is on.
+pub fn engine_start_when_on() -> EngineStart {
+    #[cfg(not(target_arch = "wasm32"))]
+    if engine_start() == EngineStart::AtLogin || !native::os_starts_programs_on_request() {
+        return EngineStart::AtLogin;
+    }
+    EngineStart::OnRequest
+}
+
 /// Whether Zotero is installed or set up for this user. It uses the same ports as the engine.
 /// Checked once per process.
 pub fn zotero_on_this_computer() -> bool {
@@ -323,6 +332,11 @@ done"#;
         } else {
             Ok(super::super::xdg_config_dir()?.join("systemd").join("user"))
         }
+    }
+
+    /// Whether this OS can listen for a user's program. On Linux only systemd does.
+    pub(super) fn os_starts_programs_on_request() -> bool {
+        cfg!(target_os = "macos") || (cfg!(unix) && Path::new("/run/systemd/system").is_dir())
     }
 
     /// The registration's main file, if the engine is registered.
