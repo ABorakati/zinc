@@ -4773,24 +4773,10 @@ impl AppState {
         self.service_status.zotero_compat.clone()
     }
 
-    /// Update Zotero port compatibility & background service settings live, persist them to disk,
-    /// and sync OS start-at-login registration.
-    pub fn set_zotero_compat_settings(
-        &mut self,
-        settings: zn_services::ZoteroCompatSettings,
-        cx: &mut Context<Self>,
-    ) {
-        self.services.apply_zotero_compat_settings(settings.clone());
-        if let Err(err) = zn_services::save_zotero_compat_settings(&settings) {
-            self.toast(
-                "Could not save Zotero port settings",
-                Some(err.to_string()),
-                ToastKind::Error,
-                cx,
-            );
-        }
+    /// Makes how the system starts Zinc in the background match the settings and what is watched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_registration(&self, cx: &mut Context<Self>) {
         // Telling the system can take a moment, so not on the UI thread.
-        #[cfg(not(target_arch = "wasm32"))]
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let synced = cx
                 .background_executor()
@@ -4809,6 +4795,26 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    /// Update Zotero port compatibility & background service settings live, persist them to disk,
+    /// and sync OS start-at-login registration.
+    pub fn set_zotero_compat_settings(
+        &mut self,
+        settings: zn_services::ZoteroCompatSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.services.apply_zotero_compat_settings(settings.clone());
+        if let Err(err) = zn_services::save_zotero_compat_settings(&settings) {
+            self.toast(
+                "Could not save Zotero port settings",
+                Some(err.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_registration(cx);
         let _ = self.refresh_service_status();
         if !settings.prompt_missing_connectors {
             self.connector_setup_notice = None;
@@ -5466,7 +5472,7 @@ impl AppState {
         // library for it to serve.
         #[cfg(not(target_arch = "wasm32"))]
         if !self.is_demo && !matches!(self.open_dialog, Some(ActiveDialog::FirstRun)) {
-            zn_services::on_demand::sync_registration_once();
+            zn_services::on_demand::sync_registration_once(|| self.is_watching_documents());
         }
         if self.services.take_open_cite_picker_requested() {
             self.open_universal_cite_picker(cx);

@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 use zn_cite_runtime::{
-    CiteRuntime, ScanDocumentOptions, ScanDocumentResult, scan_docx_bytes, scan_odt_bytes,
+    CiteRuntime, NoteLibrary, ScanDocumentOptions, ScanDocumentResult, UniversalCiteFormat,
+    UniversalCiteItem, UniversalCiteOptions, scan_docx_bytes, scan_odt_bytes,
 };
 
 fn library() -> Vec<Value> {
@@ -351,4 +352,66 @@ fn zotero_marks_and_tracked_deletions_in_odt_are_left_to_their_owners() {
     let (after, result) = refresh(&before, "apa");
     assert_eq!(result.total_clusters, 1);
     assert_eq!(part(&after, "content.xml"), content.replace(&link("mine"), &link("(Jones, 2025)")));
+}
+
+/// The clipboard, the note watcher and the .docx scanner each have their own code for the link.
+#[test]
+fn a_copied_citation_is_refreshed_the_same_in_a_note_and_in_a_docx() {
+    let items = library();
+    let cluster = [
+        UniversalCiteItem {
+            id: "SMITH26".into(),
+            citekey: "smith2026".into(),
+            locator: Some("4".into()),
+            label: Some("chapter".into()),
+            prefix: Some("see | (also)".into()),
+            suffix: Some(", 50% \"off\"".into()),
+            ..Default::default()
+        },
+        UniversalCiteItem {
+            id: "JONES25".into(),
+            citekey: "jones2025".into(),
+            suppress_author: true,
+            ..Default::default()
+        },
+    ];
+    let runtime = CiteRuntime::new();
+    let copy = |style: &str| {
+        let options = UniversalCiteOptions {
+            format: UniversalCiteFormat::Formatted,
+            style_id: style.into(),
+            ..Default::default()
+        };
+        runtime
+            .format_universal_cluster(&items, &cluster, &options)
+            .expect("copy")
+    };
+    let html = copy("vancouver").html.expect("rich text");
+    let href = html
+        .split_once("<a href=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("one link")
+        .0;
+    let wanted = copy("apa").plain;
+    assert!(wanted.contains("Chapter 4, 50%"), "{wanted}");
+
+    // As a Markdown editor turns the pasted link into text, inside a table.
+    let note = format!("| a | b |\n|---|---|\n| [(1,2)]({href}) | x |\n");
+    let refreshed = runtime
+        .refresh_note(&note, &NoteLibrary::new(&items), "apa")
+        .expect("refresh note");
+    assert!(refreshed.problems.is_empty(), "{:?}", refreshed.problems);
+    let text = refreshed.text.expect("the note changes");
+    assert!(text.contains(&format!("]({href}) | x |")), "{text}");
+    let shown = text.split_once("| [").unwrap().1.split_once(&format!("]({href})")).unwrap().0;
+    assert_eq!(shown.replace('\\', ""), wanted);
+
+    let anchor = href.strip_prefix('#').expect("a link into the document");
+    let link = format!(r#"<w:hyperlink w:anchor="{anchor}">{}</w:hyperlink>"#, run("(1,2)"));
+    let (after, result) = refresh(&docx(&format!("<w:p>{link}</w:p>"), ""), "apa");
+    assert_eq!((result.total_clusters, result.matched_clusters), (1, 1));
+    let xml = part(&after, "word/document.xml");
+    assert!(xml.contains(&format!(r#"w:anchor="{anchor}""#)), "{xml}");
+    let shown = visible(&xml).replace("&quot;", "\"");
+    assert!(shown.contains(&format!("[{wanted}]")), "{shown} / {wanted}");
 }

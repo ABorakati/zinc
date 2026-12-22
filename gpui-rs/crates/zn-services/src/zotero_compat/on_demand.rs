@@ -17,8 +17,8 @@ pub(super) use native::missing_desktop_env;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     EnginePorts, claim_engine_ports, idle_limit, keep_ports_after_exit, listen_again_after_exit,
-    manage_registration, registration_files, sync_registration, sync_registration_once,
-    take_over_ports,
+    engine_settings, manage_registration, registration_files, set_watching_documents,
+    sync_registration, sync_registration_once, take_over_ports,
 };
 
 /// How the citation engine gets started while Zinc is closed.
@@ -114,6 +114,7 @@ done"#;
     type Run<'a> = &'a dyn Fn(&str, &[&str]) -> anyhow::Result<()>;
 
     static MANAGES: AtomicBool = AtomicBool::new(false);
+    static WATCHING: AtomicBool = AtomicBool::new(false);
     static CURRENT: Mutex<EngineStart> = Mutex::new(EngineStart::Off);
     static RETURN_HELPER: Mutex<Option<Child>> = Mutex::new(None);
 
@@ -610,12 +611,13 @@ done"#;
     }
 
     /// [`sync_registration`] at startup, once per process and in the background.
-    pub fn sync_registration_once() {
+    pub fn sync_registration_once(watching: impl FnOnce() -> bool) {
         static ONCE: Once = Once::new();
         if !MANAGES.load(Ordering::SeqCst) {
             return;
         }
         ONCE.call_once(|| {
+            set_watching_documents(watching());
             let spawned = std::thread::Builder::new()
                 .name("zn-engine-registration".into())
                 .spawn(|| {
@@ -651,17 +653,52 @@ done"#;
         } else {
             EngineStart::Off
         };
-        let (at_login, mode) = if settings.start_at_login {
-            (true, settings.background_mode)
-        } else {
-            (
-                start == EngineStart::AtLogin,
-                BackgroundServiceMode::HeadlessDaemon,
-            )
-        };
+        let watching = MANAGES.load(Ordering::SeqCst) && WATCHING.load(Ordering::SeqCst);
+        let (at_login, mode) = at_login(&settings, start, watching);
         *lock(&CURRENT) = start;
         apply_start_at_login(at_login, mode)?;
         Ok(start)
+    }
+
+    /// Whether Zinc starts when the user signs in, and as what. The user's own setting comes
+    /// first; without it the engine starts there when nothing else would start it: no app asks
+    /// for a document to be watched.
+    fn at_login(
+        settings: &ZoteroCompatSettings,
+        start: EngineStart,
+        watching: bool,
+    ) -> (bool, BackgroundServiceMode) {
+        if settings.start_at_login {
+            (true, settings.background_mode)
+        } else {
+            (
+                watching || start == EngineStart::AtLogin,
+                BackgroundServiceMode::HeadlessDaemon,
+            )
+        }
+    }
+
+    /// Notes whether documents or note folders are watched. `true` when that changed and
+    /// [`sync_registration`] has to follow.
+    pub fn set_watching_documents(watching: bool) -> bool {
+        WATCHING.swap(watching, Ordering::SeqCst) != watching && MANAGES.load(Ordering::SeqCst)
+    }
+
+    /// `settings` for an engine. One that only runs because documents are watched, without the
+    /// user having asked for Zinc in the background, leaves Zotero's ports to Zotero.
+    pub fn engine_settings(
+        mut settings: ZoteroCompatSettings,
+        watching: bool,
+    ) -> ZoteroCompatSettings {
+        if watching
+            && !settings.start_at_login
+            && settings.background_mode == BackgroundServiceMode::Off
+            && !settings.engine_on_demand_enabled()
+        {
+            settings.zotero_port_enabled = false;
+            settings.word_processor_port_enabled = false;
+        }
+        settings
     }
 
     fn register(settings: &ZoteroCompatSettings) -> anyhow::Result<EngineStart> {

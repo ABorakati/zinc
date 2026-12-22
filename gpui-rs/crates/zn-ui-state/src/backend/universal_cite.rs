@@ -944,6 +944,11 @@ impl AppState {
     fn cite_watch_changed(&mut self, cx: &mut Context<Self>) {
         self.save_prefs_now();
         self.sync_cite_watch();
+        // Nothing asks for a watched document, so the engine starts at login to look after it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if zn_services::on_demand::set_watching_documents(self.is_watching_documents()) {
+            self.sync_registration(cx);
+        }
         cx.notify();
     }
 

@@ -94,14 +94,19 @@ pub(crate) fn port_status_presentation(
 }
 
 /// Plain-language caption explaining each "When Zinc closes" background service mode.
-/// `engine` is how apps get the citation engine while Zinc is closed: "Quit completely" is not the
-/// whole truth then.
+/// `engine` is how apps get the citation engine while Zinc is closed, and `watching` whether
+/// documents are watched: "Quit completely" is not the whole truth then.
 pub(crate) fn background_mode_description(
     mode: BackgroundServiceMode,
     engine: EngineStart,
+    watching: bool,
 ) -> &'static str {
     match mode {
         BackgroundServiceMode::Off => match engine {
+            // On macOS closing the window leaves the app itself running.
+            EngineStart::Off | EngineStart::OnRequest if watching && !cfg!(target_os = "macos") => {
+                "Closes Zinc, but its engine keeps running without a window, to keep your watched documents and note folders up to date."
+            }
             EngineStart::Off => "Stops Zinc and its local Zotero ports when you close the window.",
             EngineStart::OnRequest => {
                 "Stops Zinc when you close the window. Apps can still start its citation engine, because the setting below is on."
@@ -121,7 +126,11 @@ pub(crate) fn background_mode_description(
 
 /// Explains the switch that lets apps start the citation engine, and why it is off by default
 /// next to Zotero.
-pub(crate) fn engine_on_demand_description(start: EngineStart, zotero_here: bool) -> String {
+pub(crate) fn engine_on_demand_description(
+    start: EngineStart,
+    zotero_here: bool,
+    watching: bool,
+) -> String {
     let mut text = match start {
         EngineStart::AtLogin => {
             "Cite from Word, LibreOffice, WordCraft and your browser while Zinc is closed. This \
@@ -134,6 +143,12 @@ pub(crate) fn engine_on_demand_description(start: EngineStart, zotero_here: bool
         }
     }
     .to_owned();
+    if watching && start != EngineStart::AtLogin {
+        text.push_str(
+            " It also starts when you sign in and keeps running while documents or note folders \
+             are watched.",
+        );
+    }
     if zotero_here {
         text.push_str(
             " Zotero is on this computer and uses the same connections: while this is on, its \
@@ -611,6 +626,7 @@ pub(crate) fn render_zotero_port_row(
             },
         );
 
+        let watching = state.read(cx).is_watching_documents();
         let engine_on = compat.engine_on_demand_enabled();
         let engine_start = zn_services::on_demand::engine_start_when_on();
         let st_engine = state.clone();
@@ -681,6 +697,7 @@ pub(crate) fn render_zotero_port_row(
                                     .child(background_mode_description(
                                         compat.background_mode,
                                         if engine_on { engine_start } else { EngineStart::Off },
+                                        watching,
                                     )),
                             ),
                     )
@@ -699,6 +716,7 @@ pub(crate) fn render_zotero_port_row(
                 engine_on_demand_description(
                     engine_start,
                     zn_services::on_demand::zotero_on_this_computer(),
+                    watching,
                 ),
                 engine_toggle,
                 theme,
@@ -802,7 +820,7 @@ mod tests {
 
     #[test]
     fn background_mode_descriptions_cover_all_variants() {
-        let text = |mode| background_mode_description(mode, EngineStart::Off);
+        let text = |mode| background_mode_description(mode, EngineStart::Off, false);
         let off = text(BackgroundServiceMode::Off);
         let daemon = text(BackgroundServiceMode::HeadlessDaemon);
         let tray = text(BackgroundServiceMode::SystemTray);
@@ -820,22 +838,28 @@ mod tests {
 
     #[test]
     fn engine_switch_says_when_it_competes_with_zotero_or_cannot_start_on_request() {
-        let plain = engine_on_demand_description(EngineStart::OnRequest, false);
+        let plain = engine_on_demand_description(EngineStart::OnRequest, false, false);
         assert!(plain.contains("15 minutes") && !plain.contains("Zotero"));
-        let beside_zotero = engine_on_demand_description(EngineStart::Off, true);
+        let beside_zotero = engine_on_demand_description(EngineStart::Off, true, false);
         assert!(beside_zotero.contains("Zotero is on this computer"));
-        let at_login = engine_on_demand_description(EngineStart::AtLogin, false);
+        let at_login = engine_on_demand_description(EngineStart::AtLogin, false, false);
         assert!(at_login.contains("when you sign in") && !at_login.contains("15 minutes"));
         assert!(at_login.contains("Quit completely"));
     }
 
     #[test]
     fn quit_completely_says_when_the_engine_stays() {
-        let quit = |engine| background_mode_description(BackgroundServiceMode::Off, engine);
+        let quit = |engine| background_mode_description(BackgroundServiceMode::Off, engine, false);
         assert!(quit(EngineStart::Off).starts_with("Stops Zinc and its local Zotero ports"));
         assert!(!quit(EngineStart::OnRequest).contains("keeps running"));
         assert!(quit(EngineStart::AtLogin).contains("engine keeps running"));
         assert!(!quit(EngineStart::AtLogin).contains("Stops Zinc"));
+
+        for start in [EngineStart::Off, EngineStart::OnRequest] {
+            let text = background_mode_description(BackgroundServiceMode::Off, start, true);
+            assert_eq!(text.contains("note folders"), !cfg!(target_os = "macos"));
+            assert!(engine_on_demand_description(start, false, true).contains("note folders"));
+        }
     }
 
     #[test]

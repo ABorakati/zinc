@@ -563,7 +563,9 @@ fn run_prompt_window() {
 /// Things besides open requests that keep an on-demand engine running.
 #[cfg(not(target_arch = "wasm32"))]
 fn engine_has_work(services: &zn_services::ServicesManager) -> bool {
-    services.has_active_integration_transaction() || zn_services::open_child_windows() > 0
+    services.has_active_integration_transaction()
+        || services.is_watching_documents()
+        || zn_services::open_child_windows() > 0
 }
 
 /// Runs the engine without a window until the desktop app asks for its ports or, when started
@@ -592,7 +594,10 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
         std::process::exit(2);
     };
 
-    let compat = zn_services::load_zotero_compat_settings();
+    let compat = zn_services::on_demand::engine_settings(
+        zn_services::load_zotero_compat_settings(),
+        zn_ui_state::backend::saved_prefs_watch_documents(),
+    );
     let started_by_os = !passed.is_empty();
     if started_by_os {
         passed.offer();
@@ -1313,15 +1318,8 @@ fn open_main_window(
                     .is_some_and(|v| v.read(cx).has_active_tray());
                 // Watched documents and note folders stay current after the window closes. On
                 // macOS the app itself keeps running then.
-                let bg_mode = if bg_mode == zn_services::BackgroundServiceMode::Off
-                    && !tray_active
-                    && !cfg!(target_os = "macos")
-                    && state_close.read(cx).is_watching_documents()
-                {
-                    zn_services::BackgroundServiceMode::HeadlessDaemon
-                } else {
-                    bg_mode
-                };
+                let watching = !cfg!(target_os = "macos")
+                    && state_close.read(cx).is_watching_documents();
 
                 match bg_mode {
                     zn_services::BackgroundServiceMode::HeadlessDaemon => {
@@ -1351,8 +1349,9 @@ fn open_main_window(
                         if tray_active {
                             window.minimize_window();
                             false
-                        } else if zn_services::on_demand::engine_start()
-                            == zn_services::on_demand::EngineStart::AtLogin
+                        } else if watching
+                            || zn_services::on_demand::engine_start()
+                                == zn_services::on_demand::EngineStart::AtLogin
                         {
                             // Apps may use the engine while Zinc is closed, and this computer
                             // cannot start it for them.

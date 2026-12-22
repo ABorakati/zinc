@@ -293,3 +293,52 @@ fn zotero_counts_as_present_once_installed_or_set_up() {
     fs::write(profiles.join("abc.default/prefs.js"), "").expect("prefs");
     assert!(zotero_present(&options), "has a profile");
 }
+
+#[test]
+fn watched_documents_start_the_engine_at_login_and_never_change_the_users_own_choice() {
+    let own = ZoteroCompatSettings {
+        start_at_login: true,
+        background_mode: BackgroundServiceMode::SystemTray,
+        ..Default::default()
+    };
+    let tray = (true, BackgroundServiceMode::SystemTray);
+    assert_eq!(at_login(&own, EngineStart::OnRequest, true), tray);
+    assert_eq!(at_login(&own, EngineStart::OnRequest, false), tray, "last folder removed");
+
+    let none = ZoteroCompatSettings::default();
+    let engine = (true, BackgroundServiceMode::HeadlessDaemon);
+    assert_eq!(at_login(&none, EngineStart::OnRequest, true), engine);
+    assert_eq!(at_login(&none, EngineStart::Off, true), engine);
+    assert!(!at_login(&none, EngineStart::OnRequest, false).0);
+    assert_eq!(at_login(&none, EngineStart::AtLogin, false), engine);
+}
+
+#[test]
+fn an_engine_that_only_watches_documents_leaves_zoteros_ports_alone() {
+    let off = ZoteroCompatSettings {
+        engine_on_demand: Some(false),
+        ..Default::default()
+    };
+    let ports = |settings: &ZoteroCompatSettings, watching| {
+        let used = engine_settings(settings.clone(), watching);
+        (used.zotero_port_enabled, used.word_processor_port_enabled)
+    };
+    assert_eq!(ports(&off, true), (false, false));
+    assert_eq!(ports(&off, false), (true, true), "`--serve` by hand");
+    for asked in [
+        ZoteroCompatSettings {
+            engine_on_demand: Some(true),
+            ..off.clone()
+        },
+        ZoteroCompatSettings {
+            start_at_login: true,
+            ..off.clone()
+        },
+        ZoteroCompatSettings {
+            background_mode: BackgroundServiceMode::HeadlessDaemon,
+            ..off.clone()
+        },
+    ] {
+        assert_eq!(ports(&asked, true), (true, true));
+    }
+}
