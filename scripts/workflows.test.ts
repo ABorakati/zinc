@@ -370,15 +370,17 @@ describe("workflows", () => {
 		expect(steps[attach]!.run).toContain("release-assets/zinc-packages.json.sig\n");
 	});
 
-	test("extension.yml fails a release without the Firefox signing secrets", () => {
+	test("extension.yml signs Firefox with pinned web-ext only when AMO secrets are set and never uploads an unsigned .xpi", () => {
 		const steps = parse("extension.yml").jobs.extension!.steps ?? [];
 		const check = steps.find((s) => s.env?.HAS_AMO_SECRETS !== undefined);
 		expect(check?.if).toBe("github.event_name == 'release' || inputs.release_tag != ''");
 		expect(check?.env?.HAS_AMO_SECRETS).toBe("${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}");
-		expect(check?.run).toMatch(/!= true \]; then[\s\S]*?exit 1/);
 		const sign = steps.find((s) => s.run?.includes("web-ext"));
+		expect(sign?.if).toContain("steps.amo-check.outputs.signed == 'true'");
 		expect(sign?.run).toMatch(/bunx web-ext@\d+\.\d+\.\d+ sign/);
 		expect(sign?.run).not.toContain("exit 0");
+		const drop = steps.find((s) => s.run?.includes("rm -f ext-out/Zinc-Web-Firefox-*.xpi"));
+		expect(drop?.if).toContain("steps.amo-check.outputs.signed != 'true'");
 	});
 
 	test("web.yml and extension.yml run the headless browser smoke test with pinned playwright-core and read-only permissions", () => {

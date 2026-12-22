@@ -6,7 +6,7 @@ Zinc Web is the browser extension in `extension/`: it saves pages, and its libra
 
 - **When:** pushes to `main` and pull requests that touch `extension/`, `gpui-rs/`, `core/native/`, `connector-host/` or the workflow; a published release; and by hand (`workflow_dispatch`, optionally with `release_tag` for a release that exists).
 - **Every run:** tests the extension, builds the library page and keeps both unpacked builds as artifacts.
-- **For a release:** also checks that the tag points to the commit, signs the Firefox add-on through AMO (unlisted channel), attests the archives and attaches `Zinc-Web-Chrome-<v>.zip`, `Zinc-Web-Firefox-<v>.xpi` and `firefox-updates.json`. It fails without the `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` secrets.
+- **For a release:** also checks that the tag points to the commit, attests the archives, and attaches `Zinc-Web-Chrome-<v>.zip`. When `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` are set, it also signs the Firefox add-on through AMO (unlisted channel) and attaches `Zinc-Web-Firefox-<v>.xpi` and `firefox-updates.json`; without those secrets, unsigned Firefox files are skipped so Chrome/Edge releases still succeed.
 
 The version comes from the tag: `v0.4.4` is `0.4.4`, and `v0.4.4-beta.1` is manifest version `0.4.4.1` with `version_name` `0.4.4-beta.1`.
 

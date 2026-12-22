@@ -6,11 +6,12 @@ name: Zinc Web (Chrome & Firefox)
 # deploys the documentation website and hosted `/app-demo/`.
 #   - every run: uploads unpacked packages as "zinc-web-chrome-unpacked" (Chrome/Edge) and
 #     "zinc-web-firefox-unpacked" (Firefox).
-#   - a published release (or workflow_dispatch with release_tag): packages Zinc-Web-Chrome-<version>.zip,
-#     Zinc-Web-Firefox-<version>.xpi (signed via the AMO unlisted channel; the run fails without the
-#     AMO_JWT_ISSUER and AMO_JWT_SECRET secrets) and firefox-updates.json, signs build provenance attestations for the
-#     .zip and .xpi archives, and attaches all release assets to the GitHub release. The version comes from
-#     the tag: v0.4.4 -> 0.4.4, v0.4.4-beta.1 -> manifest version 0.4.4.1 (with version_name 0.4.4-beta.1 on Chrome/Edge).
+#   - a published release (or workflow_dispatch with release_tag): packages and attaches
+#     Zinc-Web-Chrome-<version>.zip with build provenance attestation; when AMO_JWT_ISSUER and
+#     AMO_JWT_SECRET are set, also signs Zinc-Web-Firefox-<version>.xpi via the AMO unlisted channel,
+#     recomputes firefox-updates.json, and attaches them (unsigned Firefox .xpi files are never uploaded).
+#     The version comes from the tag: v0.4.4 -> 0.4.4, v0.4.4-beta.1 -> manifest version 0.4.4.1
+#     (with version_name 0.4.4-beta.1 on Chrome/Edge).
 on:
   push:
     branches: [main]
@@ -62,6 +63,7 @@ jobs:
     # which needs write access, is the job "release" below, and it only receives the finished zip artifact.
     outputs:
       tag: ${{ steps.pkg.outputs.tag }}
+      firefox_signed: ${{ steps.amo-check.outputs.signed }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,15 +88,19 @@ jobs:
             exit 1
           fi
 
-      # Before the long build: Firefox refuses unsigned add-ons, so a release without the keys cannot succeed.
-      - name: Require the Firefox signing secrets for a release
+      # Firefox refuses unsigned add-ons, so only sign and attach the Firefox .xpi when AMO secrets are set;
+      # Chrome/Edge .zip is still built, attested, and attached without AMO secrets.
+      - name: Check Firefox signing secrets for a release
+        id: amo-check
         if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           HAS_AMO_SECRETS: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
         run: |
-          if [ "$HAS_AMO_SECRETS" != true ]; then
-            echo "::error::The AMO_JWT_ISSUER and AMO_JWT_SECRET secrets are not set, so the Firefox .xpi cannot be signed. Firefox refuses unsigned add-ons."
-            exit 1
+          if [ "$HAS_AMO_SECRETS" = true ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::AMO_JWT_ISSUER and AMO_JWT_SECRET are not set; skipping Firefox .xpi signing and upload. Chrome/Edge .zip will still be attached."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -188,7 +194,7 @@ jobs:
             bun gpui-rs/crates/zn-ui-tests/e2e-render/web-smoke.ts --extension-dir extension/dist
 
       - name: Sign Firefox XPI with AMO (unlisted channel)
-        if: github.event_name == 'release' || inputs.release_tag != ''
+        if: (github.event_name == 'release' || inputs.release_tag != '') && steps.amo-check.outputs.signed == 'true'
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
@@ -236,6 +242,11 @@ jobs:
             console.log(`[amo-sign] Recomputed ${updatesPath} for signed XPI (sha256:${sha256.slice(0, 12)}...)`);
           '
           ls -lh ext-out
+
+      - name: Drop unsigned Firefox release files when AMO secrets are unset
+        if: (github.event_name == 'release' || inputs.release_tag != '') && steps.amo-check.outputs.signed != 'true'
+        run: |
+          rm -f ext-out/Zinc-Web-Firefox-*.xpi ext-out/firefox-updates.json
 
       - name: Upload unpacked Zinc Web (Chrome/Edge)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -285,20 +296,20 @@ jobs:
           name: zinc-web-packages
           path: ext-out
       # a signed statement that these archives were built by this workflow from this commit: `gh attestation verify <file> -R ABorakati/zinc`
-      - name: Attest build provenance
+      - name: Attest Chrome build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            ext-out/*.zip
-            ext-out/*.xpi
+          subject-path: ext-out/*.zip
+      - name: Attest Firefox build provenance
+        if: needs.extension.outputs.firefox_signed == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ext-out/*.xpi
       - name: Attach Zinc Web packages to the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.extension.outputs.tag }}
         run: |
-          gh release upload "$TAG" \
-            ext-out/*.zip \
-            ext-out/*.xpi \
-            ext-out/firefox-updates.json \
-            --clobber \
-            --repo "$GITHUB_REPOSITORY"
+          shopt -s nullglob
+          files=( ext-out/*.zip ext-out/*.xpi ext-out/firefox-updates.json )
+          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
