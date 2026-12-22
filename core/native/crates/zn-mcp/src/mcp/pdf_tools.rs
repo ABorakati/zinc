@@ -2603,5 +2603,19 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        /// PNG base64 vector recorded with `base64 0.22.1` must stay byte-identical.
+        #[test]
+        fn base64_0_22_png_fixture_matches() {
+            let png_hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+            let encoded = base64::engine::general_purpose::STANDARD.encode(png_hdr);
+            assert_eq!(encoded, "iVBORw0KGgoAAAANSUhEUg==");
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(&encoded)
+                    .unwrap(),
+                png_hdr
+            );
+        }
     }
 }

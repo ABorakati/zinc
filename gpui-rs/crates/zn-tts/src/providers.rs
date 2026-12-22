@@ -521,4 +521,27 @@ mod tests {
         assert_eq!(ssml_rate(0.8), "-20%");
         assert_eq!(xml_escape("a<b & 'c'"), "a&lt;b &amp; &apos;c&apos;");
     }
+
+    /// Standard base64 vectors recorded with `base64 0.22.1` (0/1/2 padding bytes and WAV header)
+    /// must decode identically after crate upgrades.
+    #[test]
+    fn base64_0_22_fixture_decodes_identically() {
+        let cases: &[(&str, &[u8])] = &[
+            ("", b""),
+            ("Zg==", b"f"),
+            ("Zm8=", b"fo"),
+            ("Zm9v", b"foo"),
+            ("UklGRiQAAABXQVZFZm10IA==", b"RIFF\x24\x00\x00\x00WAVEfmt "),
+        ];
+        for &(encoded, expected) in cases {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .expect("valid base64 fixture");
+            assert_eq!(decoded.as_slice(), expected);
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD.encode(expected),
+                encoded
+            );
+        }
+    }
 }
