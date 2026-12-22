@@ -10,7 +10,6 @@ publish = false
 zn-base = { path = "../zn-base" }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
 serde.workspace = true
-serde_json.workspace = true
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 
 [target.'cfg(target_os = "windows")'.dependencies]

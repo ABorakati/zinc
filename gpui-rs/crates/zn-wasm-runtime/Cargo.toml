@@ -31,7 +31,7 @@ html5ever = "0.40"
 wasmtime.workspace = true
 ureq.workspace = true
 # Plugin secrets at rest: XChaCha20-Poly1305 over an HKDF-SHA256 per-plugin key.
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 hkdf = "0.12"
 sha2 = "0.10"
 getrandom = "0.3"

@@ -63,12 +63,6 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
-
-[[package]]
-name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
@@ -1510,9 +1504,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -2271,7 +2265,7 @@ version = "3.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ac5cecf619ca81f66a96482db09687c9f7465af65f4300a8c30cca05bd5a59d"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "der",
  "log",
  "native-tls",
@@ -2288,7 +2282,7 @@ version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "622dce33c252115466d83f63e9744a18f12b4406aae51a01c15ad8fcf1185eb3"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "http",
  "httparse",
  "log",
@@ -2723,7 +2717,7 @@ dependencies = [
 name = "zn-connector-host"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "serde",
  "serde_json",
  "zn-core",
@@ -2735,7 +2729,6 @@ dependencies = [
 name = "zn-core"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "zn-base",
  "zn-bbt",
@@ -2784,10 +2777,12 @@ dependencies = [
 name = "zn-core-workspace-hack"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bitflags",
  "bytemuck",
  "crc32fast",
  "fastrand",
+ "flate2",
  "futures-channel",
  "futures-sink",
  "futures-util",
@@ -2809,6 +2804,7 @@ dependencies = [
  "wasm-bindgen",
  "yoke",
  "zerofrom",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -2847,14 +2843,13 @@ dependencies = [
  "unicode-normalization",
  "zn-base",
  "zn-core-workspace-hack",
- "zn-sync",
 ]
 
 [[package]]
 name = "zn-mcp"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64",
  "flate2",
  "hayro",
  "png",
@@ -2873,7 +2868,6 @@ dependencies = [
 name = "zn-notes"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "zn-base",
  "zn-core-workspace-hack",
@@ -2891,7 +2885,6 @@ dependencies = [
  "rten",
  "rten-tensor",
  "serde",
- "serde_json",
  "windows",
  "zn-base",
  "zn-core-workspace-hack",
@@ -2903,7 +2896,6 @@ version = "0.1.0"
 dependencies = [
  "ort",
  "serde",
- "serde_json",
  "zn-base",
  "zn-core-workspace-hack",
 ]
@@ -2967,7 +2959,6 @@ name = "zn-richtext"
 version = "0.1.0"
 dependencies = [
  "html5ever",
- "markup5ever",
  "rustc-hash",
  "serde_json",
  "unicode-normalization",
