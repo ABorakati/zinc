@@ -1,10 +1,10 @@
 //! Native surgical `.docx` (OOXML) and `.odt` (OpenDocument Text) Document Citation Scanner.
 //!
 //! Scans Word (`.docx`) and LibreOffice (`.odt`) documents for both scannable citation markers
-//! (`[@citekey]`, `{Author, Year #key}`) and previously formatted Zinc citations (`.docx`
+//! (`[@citekey]`, `{Author, Year #key}`), previously formatted Zinc citations (`.docx`
 //! `<w:sdt>` Content Controls tagged `zn-cite:...`, `.odt` `<text:bookmark-start>` spans named
-//! `zn-cite:...`), formats all clusters in document order through `citeproc-rs`, and writes a
-//! clean output archive while:
+//! `zn-cite:...`) and pasted rich citations (links, see [`links`]), formats all clusters in
+//! document order through `citeproc-rs`, and writes a clean output archive while:
 //! - copying every untouched ZIP entry (`word/comments.xml`, `word/styles.xml`, `word/media/*`,
 //!   `styles.xml`, `Pictures/*`, `mimetype`, etc.) byte-for-byte;
 //! - skipping Track Changes deletions (`<w:del>` in `.docx`, `<text:tracked-changes>` in `.odt`);
@@ -13,11 +13,17 @@
 //! - preserving figures, tables, equations, comments, headers/footers, and `<w:sectPr>`;
 //! - replacing the Zinc bibliography block (`zn-bibliography` SDT or ODT `<text:section>`) in-place
 //!   on subsequent re-scans after paragraph reordering or style switches.
+//!
+//! A document whose only citations are pasted links gets no reference list of its own: the writer
+//! pastes one where it belongs, and nothing in a saved document tells a pasted list apart.
+
+mod links;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read as _, Write as _};
 
 use anyhow::{Context as _, Result, anyhow};
+use links::{DocxLink, LinkTarget, NoteKind, OdtLink, OdtStyles};
 use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -37,6 +43,8 @@ use crate::{
 };
 
 const DOCX_MAIN_XML: &str = "word/document.xml";
+const DOCX_FOOTNOTES_XML: &str = "word/footnotes.xml";
+const DOCX_ENDNOTES_XML: &str = "word/endnotes.xml";
 const ODT_CONTENT_XML: &str = "content.xml";
 const ODT_MIMETYPE_ENTRY: &str = "mimetype";
 const ZN_BIBLIOGRAPHY_TAG: &str = "zn-bibliography";
@@ -47,8 +55,7 @@ const ZN_BIBLIOGRAPHY_TAG: &str = "zn-bibliography";
 
 /// Preview citations found in a `.docx` archive against `library_items` without modifying bytes.
 pub fn preview_docx_bytes(bytes: &[u8], library_items: &[Value]) -> Result<ScanPreviewResult> {
-    let xml = read_zip_entry_utf8(bytes, DOCX_MAIN_XML)?;
-    let (_, clusters, _) = parse_docx_clusters(&xml);
+    let (_, clusters, _) = detect_docx(&DocxParts::read(bytes)?);
     Ok(build_preview_from_clusters(
         ScanDocumentKind::Docx,
         &clusters
@@ -60,23 +67,26 @@ pub fn preview_docx_bytes(bytes: &[u8], library_items: &[Value]) -> Result<ScanP
 }
 
 /// Surgically scan and format citations in a `.docx` archive, returning the updated `.docx` bytes
-/// and scan summary. Every non-`word/document.xml` ZIP entry is copied byte-for-byte.
+/// and scan summary. Only the text parts a citation changed in are written; every other ZIP entry
+/// is copied byte-for-byte, and a document with nothing to change is returned as it is.
 pub fn scan_docx_bytes(
     bytes: &[u8],
     library_items: &[Value],
     runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
-    let xml = read_zip_entry_utf8(bytes, DOCX_MAIN_XML)?;
-    let (new_xml, result) = scan_docx_document_xml(&xml, library_items, runtime, options)?;
-    let out_bytes = rewrite_docx_zip(bytes, &new_xml)?;
-    Ok((out_bytes, result))
+    let parts = DocxParts::read(bytes)?;
+    let (changed, result) = scan_docx_parts(&parts, library_items, runtime, options)?;
+    if changed.is_empty() {
+        return Ok((bytes.to_vec(), result));
+    }
+    Ok((rewrite_docx_zip(bytes, &changed)?, result))
 }
 
 /// Preview citations found in an `.odt` archive against `library_items` without modifying bytes.
 pub fn preview_odt_bytes(bytes: &[u8], library_items: &[Value]) -> Result<ScanPreviewResult> {
     let xml = read_zip_entry_utf8(bytes, ODT_CONTENT_XML)?;
-    let (_, clusters, _) = parse_odt_clusters(&xml)?;
+    let (_, clusters, _) = detect_odt(&xml, &OdtStyles::read(&xml))?;
     Ok(build_preview_from_clusters(
         ScanDocumentKind::Odt,
         &clusters
@@ -98,6 +108,9 @@ pub fn scan_odt_bytes(
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
     let xml = read_zip_entry_utf8(bytes, ODT_CONTENT_XML)?;
     let (new_xml, result) = scan_odt_content_xml(&xml, library_items, runtime, options)?;
+    if new_xml == xml {
+        return Ok((bytes.to_vec(), result));
+    }
     let out_bytes = rewrite_odt_zip(bytes, &new_xml)?;
     Ok((out_bytes, result))
 }
@@ -118,22 +131,78 @@ fn read_zip_entry_utf8(bytes: &[u8], entry_name: &str) -> Result<String> {
     Ok(content)
 }
 
-fn rewrite_docx_zip(bytes: &[u8], new_document_xml: &str) -> Result<Vec<u8>> {
+/// The parts of a `.docx` that hold citations.
+struct DocxParts {
+    main: DocxPart,
+    footnotes: Option<DocxPart>,
+    endnotes: Option<DocxPart>,
+}
+
+struct DocxPart {
+    name: &'static str,
+    xml: String,
+    /// Addresses of the part's links by relationship id.
+    targets: HashMap<String, String>,
+}
+
+impl DocxParts {
+    fn read(bytes: &[u8]) -> Result<Self> {
+        let notes = |name| {
+            let mut archive = ZipArchive::new(Cursor::new(bytes)).ok()?;
+            archive.by_name(name).ok()?;
+            Some(DocxPart::read(bytes, name))
+        };
+        Ok(Self {
+            main: DocxPart::read(bytes, DOCX_MAIN_XML)?,
+            footnotes: notes(DOCX_FOOTNOTES_XML).transpose()?,
+            endnotes: notes(DOCX_ENDNOTES_XML).transpose()?,
+        })
+    }
+
+    fn get(&self, part: DocxPartId) -> Option<&DocxPart> {
+        match part {
+            None => Some(&self.main),
+            Some(NoteKind::Footnote) => self.footnotes.as_ref(),
+            Some(NoteKind::Endnote) => self.endnotes.as_ref(),
+        }
+    }
+}
+
+/// A part of a `.docx`: `None` is the main text.
+type DocxPartId = Option<NoteKind>;
+
+impl DocxPart {
+    fn read(bytes: &[u8], name: &'static str) -> Result<Self> {
+        let rels = name.replacen("word/", "word/_rels/", 1) + ".rels";
+        Ok(Self {
+            name,
+            xml: read_zip_entry_utf8(bytes, name)?,
+            // a part without links has no relationships part
+            targets: read_zip_entry_utf8(bytes, &rels)
+                .map(|xml| links::relationship_targets(&xml))
+                .unwrap_or_default(),
+        })
+    }
+}
+
+fn rewrite_docx_zip(bytes: &[u8], changed: &[(&'static str, String)]) -> Result<Vec<u8>> {
     let mut archive =
         ZipArchive::new(Cursor::new(bytes)).context("failed to open .docx ZIP archive")?;
     let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(bytes.len() + 4096)));
 
     for idx in 0..archive.len() {
-        let is_main =
-            archive.name_for_index(idx).and_then(Result::ok).as_deref() == Some(DOCX_MAIN_XML);
-        if is_main {
+        let entry = archive.name_for_index(idx).and_then(Result::ok);
+        let new_part = changed
+            .iter()
+            .find(|(name, _)| entry.as_deref() == Some(*name));
+        if let Some((name, xml)) = new_part {
             let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
             writer
-                .start_file(DOCX_MAIN_XML, opts)
-                .context("failed to start word/document.xml entry")?;
+                .start_file(*name, opts)
+                .with_context(|| format!("failed to start {name} entry"))?;
             writer
-                .write_all(new_document_xml.as_bytes())
-                .context("failed to write word/document.xml")?;
+                .write_all(xml.as_bytes())
+                .with_context(|| format!("failed to write {name}"))?;
         } else {
             let raw = archive
                 .by_index_raw(idx)
@@ -239,6 +308,42 @@ fn encode_odt_bookmark_name(seq: usize, items: &[UniversalCiteItem]) -> String {
     let href = encode_zn_cite_href(items);
     let payload = href.strip_prefix(ZN_CITE_HREF_PREFIX).unwrap_or(&href);
     format!("{ZN_CITE_TAG_PREFIX}{seq}:{payload}")
+}
+
+/// What to look up in the library for a citation link.
+fn link_target_items(target: &LinkTarget) -> Vec<ScannedCitationItem> {
+    match target {
+        LinkTarget::Items(items) => universal_to_scanned_items(items),
+        LinkTarget::Cut(address) => vec![ScannedCitationItem {
+            // no item has this key, so the citation is reported as not found
+            citekey: Some(address.clone()),
+            raw_segment: address.clone(),
+            ..Default::default()
+        }],
+    }
+}
+
+/// Carries what only a citation link knows into its cluster: the author-only form, and the number
+/// of the note it is in when every citation of the document is in a note of one kind.
+fn apply_link_details<'a>(
+    clusters: &mut [CiteCluster],
+    link_of: impl Fn(usize) -> Option<(&'a LinkTarget, Option<(NoteKind, u32)>)>,
+) {
+    let notes: Vec<_> = (0..clusters.len())
+        .map(|idx| link_of(idx).and_then(|(_, note)| note))
+        .collect();
+    let kind = notes.first().copied().flatten().map(|(kind, _)| kind);
+    let all_in_notes = kind.is_some() && notes.iter().all(|n| n.map(|(k, _)| k) == kind);
+    for (idx, cluster) in clusters.iter_mut().enumerate() {
+        if let Some((LinkTarget::Items(items), _)) = link_of(idx) {
+            for (cluster_item, item) in cluster.items.iter_mut().zip(items) {
+                cluster_item.author_only = item.author_only;
+            }
+        }
+        if all_in_notes {
+            cluster.note_index = notes[idx].map(|(_, number)| number);
+        }
+    }
 }
 
 fn universal_to_scanned_items(items: &[UniversalCiteItem]) -> Vec<ScannedCitationItem> {
@@ -470,10 +575,9 @@ fn format_resolved_doc_plan(
         .style_summary(&options.style_id, options.locale.as_deref())
         .map(|s| s.class == "note")
         .unwrap_or(false);
-    if is_note_style {
-        for (idx, cluster) in plan.cite_clusters.iter_mut().enumerate() {
-            cluster.note_index = Some((idx + 1) as u32);
-        }
+    for (idx, cluster) in plan.cite_clusters.iter_mut().enumerate() {
+        cluster.note_index =
+            is_note_style.then(|| cluster.note_index.unwrap_or((idx + 1) as u32));
     }
 
     let session_key = CiteSessionKey::new(
@@ -879,6 +983,11 @@ enum DocxSpanSource {
         logical_start: usize,
         logical_end: usize,
     },
+    Link {
+        link: DocxLink,
+        part: DocxPartId,
+        note: Option<(NoteKind, u32)>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -998,6 +1107,96 @@ fn find_docx_body_bib_insert_pos(xml: &str) -> Option<usize> {
     }
 
     Some(last_sect_pr.unwrap_or(body_close_start))
+}
+
+/// Every citation of a `.docx` in reading order: a note's citations come where the note is
+/// referred to.
+fn detect_docx(
+    parts: &DocxParts,
+) -> (
+    Vec<DocxRunGroup>,
+    Vec<DocxDetectedCluster>,
+    Option<(usize, usize)>,
+) {
+    let xml = parts.main.xml.as_str();
+    let (groups, clusters, bib_sdt) = parse_docx_clusters(xml);
+    let body = find_docx_body_range(xml).unwrap_or((0, xml.len()));
+    let (body_links, references) = links::docx_links(xml, body, &parts.main.targets);
+
+    let mut found: Vec<((usize, usize), DocxDetectedCluster)> = clusters
+        .into_iter()
+        .map(|cluster| {
+            let pos = match &cluster.source {
+                DocxSpanSource::ExistingSdt { sdt_start, .. } => *sdt_start,
+                DocxSpanSource::RunGroupMarker {
+                    group_idx,
+                    logical_start,
+                    ..
+                } => groups[*group_idx]
+                    .pieces
+                    .iter()
+                    .find(|p| p.logical_end > *logical_start)
+                    .map_or(0, |p| p.run_start),
+                DocxSpanSource::Link { link, .. } => link.pos,
+            };
+            ((pos, 0), cluster)
+        })
+        // the text of a citation link is not a marker, whatever it looks like
+        .filter(|((pos, _), _)| !body_links.iter().any(|link| link.covers(*pos)))
+        .collect();
+
+    let mut add = |link: DocxLink, key, part: DocxPartId, note| {
+        let part_xml = parts.get(part).map_or(xml, |p| p.xml.as_str());
+        let cluster = DocxDetectedCluster {
+            line: line_number_at(part_xml, link.pos),
+            raw_marker: link.text(),
+            items: link_target_items(&link.target),
+            source: DocxSpanSource::Link { link, part, note },
+        };
+        found.push((key, cluster));
+    };
+    for link in body_links {
+        add(link.clone(), (link.pos, 0), None, None);
+    }
+    for (kind, element) in [
+        (NoteKind::Footnote, "w:footnote"),
+        (NoteKind::Endnote, "w:endnote"),
+    ] {
+        let Some(part) = parts.get(Some(kind)) else {
+            continue;
+        };
+        let notes = docx_note_ranges(&part.xml, element);
+        for (number, reference) in references.iter().filter(|r| r.kind == kind).enumerate() {
+            let Some(&range) = notes.get(&reference.id) else {
+                continue;
+            };
+            for link in links::docx_links(&part.xml, range, &part.targets).0 {
+                let key = (reference.pos, link.pos);
+                add(link, key, Some(kind), Some((kind, number as u32 + 1)));
+            }
+        }
+    }
+    found.sort_by_key(|(key, _)| *key);
+    let clusters = found.into_iter().map(|(_, cluster)| cluster).collect();
+    (groups, clusters, bib_sdt)
+}
+
+/// Where each note is in `word/footnotes.xml` or `word/endnotes.xml`, by id.
+fn docx_note_ranges(xml: &str, element: &str) -> HashMap<String, (usize, usize)> {
+    let open = format!("<{element} ");
+    let mut notes = HashMap::new();
+    let mut from = 0;
+    while let Some(start) = xml[from..].find(&open).map(|rel| from + rel) {
+        let Some(tag) = parse_xml_tag_at(xml, start) else {
+            break;
+        };
+        let end = find_matching_xml_element_end(xml, start, element).unwrap_or(tag.end);
+        if let Some(id) = extract_xml_attr(&xml[tag.start..tag.end], "w:id") {
+            notes.insert(id, (tag.end, end));
+        }
+        from = end;
+    }
+    notes
 }
 
 fn parse_docx_clusters(
@@ -1397,7 +1596,7 @@ fn rpr_inner_xml(rpr_xml: Option<&str>) -> &str {
     &rpr[open.end..close_start]
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct InlineRunStyle {
     italic: bool,
     bold: bool,
@@ -1534,6 +1733,37 @@ fn parse_citeproc_html_segments(html: &str) -> Vec<StyledTextSegment> {
     segments
 }
 
+/// Order of the elements in `<w:rPr>` (the schema's `CT_RPr` sequence).
+const RPR_ORDER: &[&str] = &[
+    "w:rStyle", "w:rFonts", "w:b", "w:bCs", "w:i", "w:iCs", "w:caps", "w:smallCaps", "w:strike",
+    "w:dstrike", "w:outline", "w:shadow", "w:emboss", "w:imprint", "w:noProof", "w:snapToGrid",
+    "w:vanish", "w:webHidden", "w:color", "w:spacing", "w:w", "w:kern", "w:position", "w:sz",
+    "w:szCs", "w:highlight", "w:u", "w:effect", "w:bdr", "w:shd", "w:fitText", "w:vertAlign",
+    "w:rtl", "w:cs", "w:em", "w:lang", "w:eastAsianLayout", "w:specVanish", "w:oMath",
+];
+
+/// Put `element` (named `name`) into the content of a `<w:rPr>`, in place of one with that name.
+fn set_run_property(inner: &mut String, name: &str, element: &str) {
+    let rank = |n: &str| RPR_ORDER.iter().position(|o| *o == n).unwrap_or(usize::MAX);
+    let mut i = 0;
+    while let Some(at) = inner[i..].find('<').map(|rel| i + rel) {
+        let Some(tag) = parse_xml_tag_at(inner, at) else {
+            break;
+        };
+        let end = find_matching_xml_element_end(inner, at, tag.name).unwrap_or(tag.end);
+        if tag.name == name {
+            inner.replace_range(at..end, element);
+            return;
+        }
+        if rank(tag.name) > rank(name) {
+            inner.insert_str(at, element);
+            return;
+        }
+        i = end;
+    }
+    inner.push_str(element);
+}
+
 /// Convert `citeproc-rs` HTML into valid OOXML `<w:r>` runs with `<w:i/>`, `<w:b/>`,
 /// `<w:u w:val="single"/>`, `<w:smallCaps/>`, and `<w:vertAlign w:val="superscript|subscript"/>`.
 pub fn html_to_ooxml_runs(html: &str, base_rpr: Option<&str>) -> String {
@@ -1550,22 +1780,23 @@ pub fn html_to_ooxml_runs(html: &str, base_rpr: Option<&str>) -> String {
             continue;
         }
         let mut rpr_parts = String::from(base_inner);
+        let mut set = |name, element| set_run_property(&mut rpr_parts, name, element);
         if seg.style.bold {
-            rpr_parts.push_str("<w:b/>");
+            set("w:b", "<w:b/>");
         }
         if seg.style.italic {
-            rpr_parts.push_str("<w:i/>");
+            set("w:i", "<w:i/>");
         }
         if seg.style.underline {
-            rpr_parts.push_str(r#"<w:u w:val="single"/>"#);
+            set("w:u", r#"<w:u w:val="single"/>"#);
         }
         if seg.style.small_caps {
-            rpr_parts.push_str("<w:smallCaps/>");
+            set("w:smallCaps", "<w:smallCaps/>");
         }
         if seg.style.superscript {
-            rpr_parts.push_str(r#"<w:vertAlign w:val="superscript"/>"#);
+            set("w:vertAlign", r#"<w:vertAlign w:val="superscript"/>"#);
         } else if seg.style.subscript {
-            rpr_parts.push_str(r#"<w:vertAlign w:val="subscript"/>"#);
+            set("w:vertAlign", r#"<w:vertAlign w:val="subscript"/>"#);
         }
 
         out.push_str("<w:r>");
@@ -1634,23 +1865,25 @@ fn emit_docx_gap_runs(group: &DocxRunGroup, gap_start: usize, gap_end: usize, ou
     }
 }
 
-fn scan_docx_document_xml(
-    xml: &str,
+/// The parts that change, with their new text, and the scan summary.
+fn scan_docx_parts(
+    parts: &DocxParts,
     library_items: &[Value],
     runtime: &CiteRuntime,
     options: &ScanDocumentOptions,
-) -> Result<(String, ScanDocumentResult)> {
-    let (groups, detected, bib_sdt) = parse_docx_clusters(xml);
+) -> Result<(Vec<(&'static str, String)>, ScanDocumentResult)> {
+    let xml = parts.main.xml.as_str();
+    let (groups, detected, bib_sdt) = detect_docx(parts);
     let cluster_refs: Vec<(usize, &str, &[ScannedCitationItem])> = detected
         .iter()
         .map(|c| (c.line, c.raw_marker.as_str(), c.items.as_slice()))
         .collect();
 
-    let plan = resolve_detected_clusters(&cluster_refs, library_items);
+    let mut plan = resolve_detected_clusters(&cluster_refs, library_items);
     let matched_clusters = plan.cite_clusters.len();
     if matched_clusters == 0 {
         return Ok((
-            xml.to_owned(),
+            Vec::new(),
             ScanDocumentResult {
                 kind: ScanDocumentKind::Docx,
                 output: String::new(),
@@ -1665,9 +1898,21 @@ fn scan_docx_document_xml(
         ));
     }
 
+    let cluster_to_idx = &plan.cluster_to_idx;
+    apply_link_details(&mut plan.cite_clusters, |idx| {
+        match &detected[cluster_to_idx[idx]].source {
+            DocxSpanSource::Link { link, note, .. } => Some((&link.target, *note)),
+            _ => None,
+        }
+    });
+    let only_links = plan
+        .cluster_to_idx
+        .iter()
+        .all(|&idx| matches!(detected[idx].source, DocxSpanSource::Link { .. }));
     let (plan, citations_html, bib_entries_html) =
         format_resolved_doc_plan(plan, runtime, options, "doc-scanner-docx")?;
 
+    let mut note_edits: HashMap<NoteKind, Vec<(usize, usize, String)>> = HashMap::new();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut group_markers: HashMap<usize, Vec<(usize, usize, String)>> = HashMap::new();
 
@@ -1682,6 +1927,13 @@ fn scan_docx_document_xml(
         }
         let u_items = &plan.cluster_universal_items[cite_idx];
         match &detected[det_idx].source {
+            DocxSpanSource::Link { link, part, .. } => match part {
+                None => edits.extend(link.edits(raw_html)),
+                Some(kind) => note_edits
+                    .entry(*kind)
+                    .or_default()
+                    .extend(link.edits(raw_html)),
+            },
             DocxSpanSource::ExistingSdt {
                 sdt_start,
                 sdt_end,
@@ -1760,7 +2012,7 @@ fn scan_docx_document_xml(
             edits.push((bib_s, bib_e, bib_xml));
             used_placeholder = true;
             bibliography_inserted = true;
-        } else if let Some(insert_pos) = find_docx_body_bib_insert_pos(xml) {
+        } else if !only_links && let Some(insert_pos) = find_docx_body_bib_insert_pos(xml) {
             edits.push((insert_pos, insert_pos, bib_xml));
             bibliography_inserted = true;
         }
@@ -1770,20 +2022,19 @@ fn scan_docx_document_xml(
         edits.push((bib_s, bib_e, String::new()));
     }
 
-    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let mut out_xml = xml.to_owned();
-    for (start, end, replacement) in edits {
-        if start <= end
-            && end <= out_xml.len()
-            && out_xml.is_char_boundary(start)
-            && out_xml.is_char_boundary(end)
-        {
-            out_xml.replace_range(start..end, &replacement);
+    let mut changed = Vec::new();
+    let note_parts = note_edits
+        .into_iter()
+        .filter_map(|(kind, edits)| Some((parts.get(Some(kind))?, edits)));
+    for (part, edits) in std::iter::once((&parts.main, edits)).chain(note_parts) {
+        let new_xml = apply_edits(&part.xml, edits);
+        if new_xml != part.xml {
+            changed.push((part.name, new_xml));
         }
     }
 
     Ok((
-        out_xml,
+        changed,
         ScanDocumentResult {
             kind: ScanDocumentKind::Docx,
             output: String::new(),
@@ -1796,6 +2047,22 @@ fn scan_docx_document_xml(
             preview: plan.preview,
         },
     ))
+}
+
+/// `xml` with each `(start, end, replacement)` applied; the ranges must not overlap.
+fn apply_edits(xml: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = xml.to_owned();
+    for (start, end, replacement) in edits {
+        if start <= end
+            && end <= out.len()
+            && out.is_char_boundary(start)
+            && out.is_char_boundary(end)
+        {
+            out.replace_range(start..end, &replacement);
+        }
+    }
+    out
 }
 
 // -----------------------------------------------------------------------------
@@ -1828,6 +2095,7 @@ enum OdtSpanSource {
         logical_start: usize,
         logical_end: usize,
     },
+    Link(OdtLink),
 }
 
 #[derive(Debug, Clone)]
@@ -1936,6 +2204,50 @@ fn find_odt_bookmark_end(
         i = tag.end;
     }
     None
+}
+
+/// Every citation of an `.odt` in reading order.
+fn detect_odt(
+    xml: &str,
+    styles: &OdtStyles,
+) -> Result<(
+    Vec<OdtRunGroup>,
+    Vec<OdtDetectedCluster>,
+    Option<(usize, usize)>,
+)> {
+    let (groups, clusters, bib_section) = parse_odt_clusters(xml)?;
+    let range = find_odt_office_text_range(xml)?;
+    let mut found: Vec<(usize, OdtDetectedCluster)> = clusters
+        .into_iter()
+        .map(|cluster| {
+            let pos = match &cluster.source {
+                OdtSpanSource::ExistingBookmark { start, .. } => *start,
+                OdtSpanSource::RunGroupMarker {
+                    group_idx,
+                    logical_start,
+                    ..
+                } => groups[*group_idx]
+                    .pieces
+                    .iter()
+                    .find(|p| p.logical_end > *logical_start)
+                    .map_or(0, |p| p.xml_start),
+                OdtSpanSource::Link(link) => link.pos,
+            };
+            (pos, cluster)
+        })
+        .collect();
+    for link in links::odt_links(xml, range, bib_section, styles) {
+        let cluster = OdtDetectedCluster {
+            line: line_number_at(xml, link.pos),
+            raw_marker: link.text(),
+            items: link_target_items(&link.target),
+            source: OdtSpanSource::Link(link.clone()),
+        };
+        found.push((link.pos, cluster));
+    }
+    found.sort_by_key(|(pos, _)| *pos);
+    let clusters = found.into_iter().map(|(_, cluster)| cluster).collect();
+    Ok((groups, clusters, bib_section))
 }
 
 fn parse_odt_clusters(
@@ -2308,36 +2620,24 @@ fn ensure_odt_automatic_styles(xml: &str) -> String {
             missing.push_str(def);
         }
     }
-    if missing.is_empty() {
-        return xml.to_owned();
-    }
+    add_odt_automatic_styles(xml.to_owned(), &missing)
+}
 
-    if let Some(close_idx) = xml.find("</office:automatic-styles>") {
-        let mut out = String::with_capacity(xml.len() + missing.len());
-        out.push_str(&xml[..close_idx]);
-        out.push_str(&missing);
-        out.push_str(&xml[close_idx..]);
-        return out;
+/// `xml` with `definitions` added to its automatic styles.
+fn add_odt_automatic_styles(mut xml: String, definitions: &str) -> String {
+    const EMPTY: &str = "<office:automatic-styles/>";
+    if definitions.is_empty() {
+        return xml;
     }
-    if let Some(self_close) = xml.find("<office:automatic-styles/>") {
-        let mut out = String::with_capacity(xml.len() + missing.len() + 32);
-        out.push_str(&xml[..self_close]);
-        out.push_str("<office:automatic-styles>");
-        out.push_str(&missing);
-        out.push_str("</office:automatic-styles>");
-        out.push_str(&xml[self_close + "<office:automatic-styles/>".len()..]);
-        return out;
+    let whole = format!("<office:automatic-styles>{definitions}</office:automatic-styles>");
+    if let Some(close) = xml.find("</office:automatic-styles>") {
+        xml.insert_str(close, definitions);
+    } else if let Some(at) = xml.find(EMPTY) {
+        xml.replace_range(at..at + EMPTY.len(), &whole);
+    } else if let Some(body) = xml.find("<office:body") {
+        xml.insert_str(body, &whole);
     }
-    if let Some(body_idx) = xml.find("<office:body") {
-        let mut out = String::with_capacity(xml.len() + missing.len() + 64);
-        out.push_str(&xml[..body_idx]);
-        out.push_str("<office:automatic-styles>");
-        out.push_str(&missing);
-        out.push_str("</office:automatic-styles>");
-        out.push_str(&xml[body_idx..]);
-        return out;
-    }
-    xml.to_owned()
+    xml
 }
 
 fn scan_odt_content_xml(
@@ -2347,13 +2647,14 @@ fn scan_odt_content_xml(
     options: &ScanDocumentOptions,
 ) -> Result<(String, ScanDocumentResult)> {
     let (_, text_end) = find_odt_office_text_range(xml)?;
-    let (groups, detected, bib_section) = parse_odt_clusters(xml)?;
+    let mut styles = OdtStyles::read(xml);
+    let (groups, detected, bib_section) = detect_odt(xml, &styles)?;
     let cluster_refs: Vec<(usize, &str, &[ScannedCitationItem])> = detected
         .iter()
         .map(|c| (c.line, c.raw_marker.as_str(), c.items.as_slice()))
         .collect();
 
-    let plan = resolve_detected_clusters(&cluster_refs, library_items);
+    let mut plan = resolve_detected_clusters(&cluster_refs, library_items);
     let matched_clusters = plan.cite_clusters.len();
     if matched_clusters == 0 {
         return Ok((
@@ -2372,6 +2673,17 @@ fn scan_odt_content_xml(
         ));
     }
 
+    let cluster_to_idx = &plan.cluster_to_idx;
+    apply_link_details(&mut plan.cite_clusters, |idx| {
+        match &detected[cluster_to_idx[idx]].source {
+            OdtSpanSource::Link(link) => Some((&link.target, link.note)),
+            _ => None,
+        }
+    });
+    let only_links = plan
+        .cluster_to_idx
+        .iter()
+        .all(|&idx| matches!(detected[idx].source, OdtSpanSource::Link(_)));
     let (plan, citations_html, bib_entries_html) =
         format_resolved_doc_plan(plan, runtime, options, "doc-scanner-odt")?;
 
@@ -2389,11 +2701,16 @@ fn scan_odt_content_xml(
         if raw_html.is_empty() {
             continue;
         }
+        if let OdtSpanSource::Link(link) = &detected[det_idx].source {
+            edits.extend(link.edits(raw_html, &mut styles, supports_styles));
+            continue;
+        }
         let u_items = &plan.cluster_universal_items[cite_idx];
         let replacement =
             build_odt_citation_bookmark(cite_idx + 1, u_items, raw_html, supports_styles);
 
         match &detected[det_idx].source {
+            OdtSpanSource::Link(_) => {}
             OdtSpanSource::ExistingBookmark { start, end } => {
                 edits.push((*start, *end, replacement));
             }
@@ -2460,7 +2777,7 @@ fn scan_odt_content_xml(
             edits.push((bib_s, bib_e, bib_xml));
             used_placeholder = true;
             bibliography_inserted = true;
-        } else {
+        } else if !only_links {
             edits.push((text_end, text_end, bib_xml));
             bibliography_inserted = true;
         }
@@ -2470,20 +2787,10 @@ fn scan_odt_content_xml(
         edits.push((bib_s, bib_e, String::new()));
     }
 
-    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let mut out_xml = xml.to_owned();
-    for (start, end, replacement) in edits {
-        if start <= end
-            && end <= out_xml.len()
-            && out_xml.is_char_boundary(start)
-            && out_xml.is_char_boundary(end)
-        {
-            out_xml.replace_range(start..end, &replacement);
-        }
-    }
-
+    let mut out_xml = apply_edits(xml, edits);
     if supports_styles {
         out_xml = ensure_odt_automatic_styles(&out_xml);
+        out_xml = add_odt_automatic_styles(out_xml, &styles.added);
     }
 
     Ok((
