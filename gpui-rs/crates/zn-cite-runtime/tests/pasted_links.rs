@@ -395,23 +395,85 @@ fn a_copied_citation_is_refreshed_the_same_in_a_note_and_in_a_docx() {
     let wanted = copy("apa").plain;
     assert!(wanted.contains("Chapter 4, 50%"), "{wanted}");
 
-    // As a Markdown editor turns the pasted link into text, inside a table.
-    let note = format!("| a | b |\n|---|---|\n| [(1,2)]({href}) | x |\n");
-    let refreshed = runtime
-        .refresh_note(&note, &NoteLibrary::new(&items), "apa")
-        .expect("refresh note");
+    // As a Markdown editor turns the pasted link into text, inside a table. In another style than
+    // the note's it stays as it is.
+    let note = |text: &str| format!("| a | b |\n|---|---|\n| [{text}]({href}) | x |\n");
+    let refresh_note = |note: &str| {
+        runtime
+            .refresh_note(note, &NoteLibrary::new(&items), "apa")
+            .expect("refresh note")
+    };
+    let foreign = refresh_note(&note("(1,2)"));
+    assert_eq!((foreign.text, foreign.problems.len()), (None, 1));
+    let refreshed = refresh_note(&note(&wanted.replace('|', "\\|")));
     assert!(refreshed.problems.is_empty(), "{:?}", refreshed.problems);
-    let text = refreshed.text.expect("the note changes");
-    assert!(text.contains(&format!("]({href}) | x |")), "{text}");
-    let shown = text.split_once("| [").unwrap().1.split_once(&format!("]({href})")).unwrap().0;
+    let text = refreshed.text.expect("the link gets its checksum");
+    let (shown, address) = text.split_once("| [").unwrap().1.split_once("](").unwrap();
     assert_eq!(shown.replace('\\', ""), wanted);
+    let numbered = address.split_once(')').unwrap().0;
+    let (number, payload) = numbered.strip_prefix("#zn-cite:").unwrap().split_once(':').unwrap();
+    assert_eq!((number.len(), format!("#zn-cite:{payload}").as_str()), (6, href));
+    assert_eq!(refresh_note(&text).text, None);
 
-    let anchor = href.strip_prefix('#').expect("a link into the document");
-    let link = format!(r#"<w:hyperlink w:anchor="{anchor}">{}</w:hyperlink>"#, run("(1,2)"));
-    let (after, result) = refresh(&docx(&format!("<w:p>{link}</w:p>"), ""), "apa");
-    assert_eq!((result.total_clusters, result.matched_clusters), (1, 1));
-    let xml = part(&after, "word/document.xml");
-    assert!(xml.contains(&format!(r#"w:anchor="{anchor}""#)), "{xml}");
-    let shown = visible(&xml).replace("&quot;", "\"");
-    assert!(shown.contains(&format!("[{wanted}]")), "{shown} / {wanted}");
+    for href in [href, numbered] {
+        let anchor = href.strip_prefix('#').expect("a link into the document");
+        let link = format!(r#"<w:hyperlink w:anchor="{anchor}">{}</w:hyperlink>"#, run("(1,2)"));
+        let (after, result) = refresh(&docx(&format!("<w:p>{link}</w:p>"), ""), "apa");
+        assert_eq!((result.total_clusters, result.matched_clusters), (1, 1));
+        let xml = part(&after, "word/document.xml");
+        assert!(xml.contains(&format!(r#"w:anchor="{anchor}""#)), "{xml}");
+        let shown = visible(&xml).replace("&quot;", "\"");
+        assert!(shown.contains(&format!("[{wanted}]")), "{shown} / {wanted}");
+    }
+}
+
+/// LibreOffice encodes the `:` of a place in the document. In `.docx` it also keeps only the first
+/// 40 characters, and an `.odt` made from such a file has what was left.
+#[test]
+fn addresses_libreoffice_encoded_are_read_with_and_without_a_number_and_cut_ones_are_reported() {
+    let field_docx = |address: &str| {
+        let place = field(&format!("HYPERLINK \\l \"{address}\""), "", &run("old"));
+        docx(&format!("<w:p>{place}</w:p>"), "")
+    };
+    let web_docx = |address: &str| {
+        let link = field(&format!("HYPERLINK \"https://z.example/#{address}\""), "", &run("old"));
+        docx(&format!("<w:p>{link}</w:p>"), "")
+    };
+    let odt = |address: &str| {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, content) in [
+            ("mimetype", "application/vnd.oasis.opendocument.text".to_owned()),
+            ("content.xml", format!(r##"<office:document-content xmlns:office="o" xmlns:text="t" xmlns:xlink="x"><office:body><office:text><text:p><text:a xlink:href="#{address}">old</text:a></text:p></office:text></office:body></office:document-content>"##)),
+        ] {
+            writer.start_file(name, SimpleFileOptions::default()).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    let kinds: [(&str, &dyn Fn(&str) -> Vec<u8>, &str); 3] = [
+        ("place in .docx", &field_docx, "word/document.xml"),
+        ("web address in .docx", &web_docx, "word/document.xml"),
+        ("place in .odt", &odt, "content.xml"),
+    ];
+    for number in ["", "004217%3A", "004217%3a"] {
+        for (kind, file, name) in kinds {
+            let whole = file(&format!("zn-cite%3A{number}v1%3Ajones2025"));
+            let (after, result) = refresh(&whole, "apa");
+            assert_eq!((result.total_clusters, result.matched_clusters), (1, 1), "{kind} {number}");
+            assert!(part(&after, name).contains("(Jones, 2025)"), "{kind} {number}");
+        }
+        // Cut after the page of the citation, or inside its key: what is left still looks whole.
+        let long = format!("zn-cite%3A{number}v1%3Asmith2026|id=SMITH26|loc=1234567890");
+        let cut = &long[..40];
+        for (kind, file, _) in [&kinds[0], &kinds[2]] {
+            let before = file(cut);
+            let (after, result) = refresh(&before, "apa");
+            assert_eq!((result.total_clusters, result.matched_clusters), (1, 0), "{kind} {number}");
+            assert_eq!(result.unmatched_markers.len(), 1, "{kind} {number}");
+            assert!(after == before, "{kind} {number}");
+        }
+        // An .odt has no limit of its own.
+        let (_, result) = refresh(&odt(&long), "apa");
+        assert_eq!(result.matched_clusters, 1, "{number}");
+    }
 }

@@ -26,7 +26,6 @@ use crate::universal_cite::{
 /// LibreOffice writes a link to a place in the document as a Word bookmark name: encoded, and cut
 /// after this many characters.
 const WORD_BOOKMARK_MAX: usize = 40;
-const LIBREOFFICE_ANCHOR_PREFIX: &str = "zn-cite%3av1%3a";
 
 /// Part of a document's text that a replacement goes over: `(start, end, new text)`.
 pub(super) type Edit = (usize, usize, String);
@@ -43,22 +42,43 @@ pub(super) enum LinkTarget {
 impl LinkTarget {
     fn read(address: &str) -> Option<Self> {
         let address = address.trim();
-        let (is_place, fragment) = match address.rsplit_once('#') {
-            Some((_, fragment)) => (false, fragment),
-            None => (true, address),
+        let (before, fragment) = match address.rsplit_once('#') {
+            Some((before, fragment)) => (Some(before), fragment),
+            None => (None, address),
         };
-        if let Some(head) = fragment.get(..LIBREOFFICE_ANCHOR_PREFIX.len())
-            && head.eq_ignore_ascii_case(LIBREOFFICE_ANCHOR_PREFIX)
-        {
-            if is_place && fragment.chars().count() >= WORD_BOOKMARK_MAX {
+        if let Some(payload) = libreoffice_payload(fragment) {
+            let length = fragment.chars().count();
+            let is_cut = match before {
+                None => length >= WORD_BOOKMARK_MAX,
+                // An `.odt` keeps places whole, unless it was made from a `.docx` with a cut one.
+                Some("") => length == WORD_BOOKMARK_MAX,
+                Some(_) => false,
+            };
+            if is_cut {
                 return Some(Self::Cut(address.to_owned()));
             }
-            let payload = &fragment[LIBREOFFICE_ANCHOR_PREFIX.len()..];
             return decode_zn_cite_href(&format!("{ZN_CITE_HREF_PREFIX}v1:{payload}"))
                 .map(Self::Items);
         }
         decode_zn_cite_href(address).map(Self::Items)
     }
+}
+
+/// What follows `zn-cite:v1:` in an address where LibreOffice encoded the `:`. Links that come from
+/// a Markdown note have a number before the version, `zn-cite:123456:v1:`.
+fn libreoffice_payload(fragment: &str) -> Option<&str> {
+    let after = |text: &'_ str, head: &str| {
+        let found = text.get(..head.len())?;
+        found.eq_ignore_ascii_case(head).then_some(head.len())
+    };
+    let rest = &fragment[after(fragment, "zn-cite%3a")?..];
+    let version = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    let version = if version.len() < rest.len() {
+        &version[after(version, "%3a")?..]
+    } else {
+        version
+    };
+    Some(&version[after(version, "v1%3a")?..])
 }
 
 /// Text with the emphasis a citation style can give it. Neighbours with equal emphasis are joined,
