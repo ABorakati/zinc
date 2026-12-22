@@ -2,7 +2,9 @@
 
 The Zinc Word add-in is Windows only. It lets you cite from your library while you write in Microsoft Word. It adds a **Zinc** tab to the ribbon and a sidebar where you search your library, insert citations, and build and refresh a bibliography. Citations are stored in the document as Zotero-compatible fields, so a document written with Zotero's own Word plug-in can be opened and refreshed with this one, and the other way round.
 
-The add-in reads your library file directly, in read-only mode, so searching your library works whether or not the Zinc app is open. Citations are formatted by Zinc, as Zotero's plug-in needs Zotero. If Zinc is not running when the add-in has to format, it starts Zinc and waits up to about 40 seconds for it. It also starts Zinc on demand when you click **Open in Zinc** on a cited item (see [Open in Zinc](#open-in-zinc)). Start Zinc first if you want to avoid the wait.
+The add-in reads your library file directly, in read-only mode, so searching your library works whether or not the Zinc app is open. Citations are formatted by Zinc's citation engine, and Zinc does not have to be open for that: when Zinc is closed, the add-in starts the engine in the background. No window opens, and the engine stops by itself after 15 minutes without use. (If the installed Zinc is older than the add-in, its engine keeps running until you open Zinc.) The Zinc app itself opens only when you click **Open in Zinc** on a cited item (see [Open in Zinc](#open-in-zinc)).
+
+If the engine does not answer within 15 seconds, the sidebar says so and nothing in your document changes. Check that Zinc opens normally, then try again.
 
 **Other word processors:** For **LibreOffice Writer** (via the official LibreOffice Zotero plugin) and **WordCraft**, Zinc listens on Zotero's standard word-processor port (`23116`) on Windows, Linux and macOS — see [Existing Zotero plugins & tools](zotero-plugins.md#libreoffice-writer-and-wordcraft). The dedicated Zinc sidebar add-in described on this page is for Microsoft Word on Windows.
 
@@ -62,7 +64,7 @@ Put the cursor inside a citation. A **Cited here** card appears in the sidebar s
 
 - If the item has a PDF, Zinc opens it in its reader. If there is no PDF, it opens the EPUB, and if there is no EPUB, the web snapshot.
 - If the item has no file, Zinc shows the item in the **Library** tab: selected and scrolled into view. When the item is not in the view you had open, Zinc switches to **My Library** first and clears the search box, the tag filter and full-text mode.
-- If Zinc is not running, the add-in starts it and waits up to about 40 seconds for it to be ready.
+- If Zinc is closed, or only its background engine is running, the add-in opens Zinc on the library the add-in uses and then shows the item. If Zinc is not ready within 30 seconds, the sidebar says so.
 
 If you typed into a citation by hand, editing it warns you first, because editing replaces your changes.
 

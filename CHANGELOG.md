@@ -9,7 +9,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 - **Homebrew:** on Apple Silicon Macs, install Zinc with `brew install --cask aborakati/tap/zinc`.
 
+### Changed
+- **Citing in Word with Zinc closed:** the Word add-in starts only Zinc's citation engine, in the background, instead of opening the whole app.
+
 ### Fixed
+- **Open in Zinc from Word:** it now opens Zinc when only its background service is running. Before, nothing happened.
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 
 ## [0.8.1] - 2026-12-22

@@ -1044,7 +1044,7 @@ async function openSettings() {
 			h(
 				"div",
 				{ class: "small muted" },
-				info.zn.up ? "Zinc is running." : "Zinc is not running (not needed; it is started on demand for Open).",
+				info.zn.up ? "Zinc is running." : "Zinc is closed. It starts in the background, without a window, when you cite.",
 			),
 			h(
 				"div",

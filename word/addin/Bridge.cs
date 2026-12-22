@@ -65,8 +65,8 @@ namespace ZoteroNext.Word
             switch (method)
             {
                 case "host.info":
-                    // light (the sidebar opening, the agent): no item count and no probe of Zinc, which alone waits up to
-                    // 800 ms when Zinc is not running; the sidebar asks zn.status afterwards and the settings panel asks for all
+                    // light (the sidebar opening, the agent): no item count and no probe of Zinc, which can wait up to a
+                    // second for a busy Zinc; the sidebar asks zn.status afterwards and the settings panel asks for all
                     return Json.Map("version", "0.1.0", "library", Library.Info(!Json.Bool(p, "light")), "uri", Library.UriBase(), "settings", Settings.Load(),
                         "zn", Json.Bool(p, "light") ? Json.Map("up", false, "api", Settings.ApiBase(), "launcher", "", "launcherExists", false) : ZnClient.Status());
                 case "settings.get": return Settings.Load();
