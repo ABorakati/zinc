@@ -881,16 +881,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "calendrical_calculations"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5abbd6eeda6885048d357edc66748eea6e0268e3dd11f326fff5bd248d779c26"
-dependencies = [
- "core_maths",
- "displaydoc",
-]
-
-[[package]]
 name = "calloop"
 version = "0.14.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1868,29 +1858,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
-name = "databake"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74d4b1db5ca40636726f1f73daff0d626accbd49bcd8136fcade87d7cf1e6bbb"
-dependencies = [
- "databake-derive",
- "proc-macro2",
- "quote",
-]
-
-[[package]]
-name = "databake-derive"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "495503291b258422ea2bb9863d9f4e31eadbc5bcbdbe8b721769fa2c98dc4d41"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
- "synstructure",
-]
-
-[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2303,17 +2270,6 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
-
-[[package]]
-name = "erased-serde"
-version = "0.4.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e59b668157f32d3459d4bd634861a06ffa2503a461ca5f0916b9f0252605e66"
-dependencies = [
- "serde",
- "serde_core",
- "typeid",
-]
 
 [[package]]
 name = "errno"
@@ -4000,7 +3956,6 @@ dependencies = [
  "icu_locale_core",
  "icu_properties_data",
  "icu_provider",
- "serde",
  "zerotrie",
  "zerovec",
 ]
@@ -4017,11 +3972,8 @@ version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "139c4cf31c8b5f33d7e199446eff9c1e02decfc2f0eec2c8d71f65befa45b421"
 dependencies = [
- "databake",
  "displaydoc",
- "erased-serde",
  "icu_locale_core",
- "postcard",
  "serde",
  "stable_deref_trait",
  "writeable",
@@ -4157,18 +4109,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "instant"
-version = "0.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0242819d153cba4b4b05a5a8f2a7e9bbf97b6055b2a002b395c96b5ff3c0222"
-dependencies = [
- "cfg-if",
- "js-sys",
- "wasm-bindgen",
- "web-sys",
-]
-
-[[package]]
 name = "interpolate_name"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4244,12 +4184,6 @@ dependencies = [
  "libc",
  "system-deps 9.0.1",
 ]
-
-[[package]]
-name = "jiff-tzdb"
-version = "0.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
 
 [[package]]
 name = "jni"
@@ -5855,9 +5789,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "piper"
@@ -6552,16 +6486,6 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
-
-[[package]]
-name = "resb"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22d392791f3c6802a1905a509e9d1a6039cbbcb5e9e00e5a6d3661f7c874f390"
-dependencies = [
- "potential_utf",
- "serde_core",
-]
 
 [[package]]
 name = "resvg"
@@ -7952,21 +7876,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "timezone_provider"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89ec4f4eebb4817fde02a411aedc7ac5f66c89c68c49e5d4b17a8139f077af52"
-dependencies = [
- "combine",
- "jiff-tzdb",
- "tinystr",
- "tzif",
- "zerotrie",
- "zerovec",
- "zoneinfo64",
-]
-
-[[package]]
 name = "tiny-keccak"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8195,15 +8104,6 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
-
-[[package]]
-name = "tzif"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0376dfa52cce372f3b095010fd064fb850a5d8fbfd5be8b0ffa3d64eeab5a5d"
-dependencies = [
- "combine",
-]
 
 [[package]]
 name = "ucd-trie"
@@ -10563,7 +10463,6 @@ version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f"
 dependencies = [
- "databake",
  "displaydoc",
  "yoke",
  "zerofrom",
@@ -10576,7 +10475,6 @@ version = "0.11.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40"
 dependencies = [
- "databake",
  "serde",
  "yoke",
  "zerofrom",
@@ -10689,7 +10587,6 @@ dependencies = [
  "citeproc",
  "citeproc-locales",
  "flate2",
- "instant",
  "js-sys",
  "log",
  "quick_cache",
@@ -10889,6 +10786,7 @@ dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "bumpalo",
  "bytemuck",
  "byteorder",
  "cipher",
@@ -10914,7 +10812,6 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "futures-util",
- "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
  "guillotiere",
@@ -10927,7 +10824,6 @@ dependencies = [
  "icu_locale",
  "icu_normalizer",
  "icu_properties",
- "icu_provider",
  "indexmap 2.14.2",
  "inout",
  "kurbo",
@@ -10936,11 +10832,9 @@ dependencies = [
  "lock_api",
  "log",
  "memchr",
- "miniz_oxide 0.8.9",
  "moxcms",
  "naga",
  "naga-types",
- "num-bigint",
  "num-rational",
  "num-traits",
  "objc2 0.6.5",
@@ -10960,20 +10854,17 @@ dependencies = [
  "percent-encoding",
  "phf 0.13.1",
  "phf_shared 0.13.1",
- "postcard",
  "proc-macro2",
  "profiling",
  "pulley-interpreter",
  "quote",
  "rand 0.10.4",
  "rand 0.9.5",
- "rand_core 0.6.4",
  "raw-window-handle",
  "read-fonts 0.47.0",
- "regex",
- "regex-automata",
- "regex-syntax",
  "rustix",
+ "rustls-pki-types",
+ "security-framework-sys",
  "semver",
  "serde",
  "serde_core",
@@ -10988,13 +10879,13 @@ dependencies = [
  "syn 2.0.119",
  "syn 3.0.10",
  "thiserror 2.0.21",
- "timezone_provider",
  "tinystr",
  "toml 1.2.3+spec-1.1.0",
  "toml_datetime 1.1.3+spec-1.1.0",
  "tracing",
  "ttf-parser",
  "typenum",
+ "ureq",
  "url",
  "uuid",
  "vello_encoding",
@@ -11013,12 +10904,9 @@ dependencies = [
  "windows-numerics 0.3.1",
  "windows-sys 0.60.2",
  "windows-sys 0.61.2",
- "writeable",
  "yoke",
  "zerocopy",
  "zeroize",
- "zerotrie",
- "zerovec",
  "zlib-rs",
  "zn-pdf",
  "zune-jpeg",
@@ -11533,19 +11421,6 @@ dependencies = [
  "zn-bbt",
  "zn-core-workspace-hack",
  "zn-db",
-]
-
-[[package]]
-name = "zoneinfo64"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed6eb2607e906160c457fd573e9297e65029669906b9ac8fb1b5cd5e055f0705"
-dependencies = [
- "calendrical_calculations",
- "icu_locale_core",
- "potential_utf",
- "resb",
- "serde",
 ]
 
 [[package]]
