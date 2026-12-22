@@ -1300,9 +1300,8 @@ fn adjust_line(line: &mut WrappedLine, atoms: &[&AtomGeom], scripts: &[Range<usi
     let runs = src
         .runs
         .iter()
-        .map(|r| ShapedRun {
-            font_id: r.font_id,
-            glyphs: r
+        .map(|r| {
+            let glyphs = r
                 .glyphs
                 .iter()
                 .map(|g| {
@@ -1310,7 +1309,8 @@ fn adjust_line(line: &mut WrappedLine, atoms: &[&AtomGeom], scripts: &[Range<usi
                     g.position.x += shift[g.index.min(text.len())];
                     g
                 })
-                .collect(),
+                .collect();
+            shaped_run(r.font_id, glyphs)
         })
         .collect();
     let layout = LineLayout { font_size: src.font_size, width: src.width + acc, ascent: src.ascent, descent: src.descent, runs, len: src.len };
@@ -1428,6 +1428,12 @@ pub(crate) fn wrap_bidi(
     (out, wraps)
 }
 
+/// One run of a shaped line. The only place a [`ShapedRun`] is built: its `glyphs` has another
+/// type in GPUI 2.3.
+pub(crate) fn shaped_run(font_id: FontId, glyphs: Vec<ShapedGlyph>) -> ShapedRun {
+    ShapedRun { font_id, glyphs }
+}
+
 /// Break offsets for `wrap_spaced` with the glyphs of `visual` put back in
 /// byte order: each byte cluster at its advance in the shaped line (an atom at
 /// its box's advance).
@@ -1454,7 +1460,14 @@ fn logical_breaks(text: &str, visual: &LineLayout, atoms: &[(usize, Pixels)], wi
             g
         })
         .collect();
-    let layout = LineLayout { font_size: visual.font_size, width: x, ascent: visual.ascent, descent: visual.descent, runs: vec![ShapedRun { font_id, glyphs: logical }], len: visual.len };
+    let layout = LineLayout {
+        font_size: visual.font_size,
+        width: x,
+        ascent: visual.ascent,
+        descent: visual.descent,
+        runs: vec![shaped_run(font_id, logical)],
+        len: visual.len,
+    };
     let marks: Vec<(usize, bool)> = atoms.iter().map(|a| (a.0, false)).collect();
     wrap_spaced(text, &layout, width, &marks).iter().map(|b| layout.runs[0].glyphs[b.glyph_ix].index).collect()
 }
@@ -1487,7 +1500,7 @@ fn relay(layout: &LineLayout, base: usize, skip: usize, hang: usize, atoms: &[(u
             x += a;
         }
         if !glyphs.is_empty() {
-            runs.push(ShapedRun { font_id: r.font_id, glyphs });
+            runs.push(shaped_run(r.font_id, glyphs));
         }
     }
     (runs, x)
@@ -1635,8 +1648,23 @@ mod tests {
     }
 
     fn layout(glyphs: &[(usize, f32)], width: f32, len: usize) -> LineLayout {
-        let glyphs = glyphs.iter().map(|&(index, x)| ShapedGlyph { id: GlyphId(0), position: point(px(x), px(0.)), index, is_emoji: false }).collect();
-        LineLayout { font_size: px(16.), width: px(width), ascent: px(12.), descent: px(4.), runs: vec![ShapedRun { font_id: FontId(0), glyphs }], len }
+        let glyphs = glyphs
+            .iter()
+            .map(|&(index, x)| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(x), px(0.)),
+                index,
+                is_emoji: false,
+            })
+            .collect();
+        LineLayout {
+            font_size: px(16.),
+            width: px(width),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![shaped_run(FontId(0), glyphs)],
+            len,
+        }
     }
 
     #[test]
