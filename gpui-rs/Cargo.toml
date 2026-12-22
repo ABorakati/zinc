@@ -4,6 +4,7 @@ members = [
     "crates/zn-gpui-workspace-hack",
     "crates/zn-ui-theme",
     "crates/zn-cite-runtime",
+    "crates/zn-clipboard",
     "crates/zn-wasm-runtime",
     "crates/zn-services",
     "crates/zn-ui-state",

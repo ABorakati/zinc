@@ -1387,13 +1387,13 @@ impl ZincApp {
         #[cfg(not(target_arch = "wasm32"))]
         state.update(cx, |st, _| {
             st.set_rich_clipboard_writer(std::sync::Arc::new(
-                crate::rich_clipboard::write_plain_and_html,
+                zn_clipboard::write_plain_and_html,
             ));
             st.set_rich_clipboard_reader(std::sync::Arc::new(
-                crate::rich_clipboard::read_plain_and_html,
+                zn_clipboard::read_plain_and_html,
             ));
             st.set_system_paste_fn(std::sync::Arc::new(
-                crate::rich_clipboard::paste_into_previous_window,
+                crate::paste_into_previous_window,
             ));
             st.set_foreground_app_fn(std::sync::Arc::new(crate::foreground_app::foreground_app));
         });

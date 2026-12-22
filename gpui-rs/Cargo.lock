@@ -10706,6 +10706,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-clipboard"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "x11rb",
+ "zbus",
+]
+
+[[package]]
 name = "zn-connector"
 version = "0.1.0"
 dependencies = [
@@ -10831,13 +10845,11 @@ dependencies = [
  "rusty_alloc-api",
  "serde_json",
  "velopack",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
  "x11rb",
  "zbus",
  "zn-base",
  "zn-cite-runtime",
+ "zn-clipboard",
  "zn-db",
  "zn-gpui-workspace-hack",
  "zn-mcp",

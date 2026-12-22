@@ -20,6 +20,7 @@ platforms = [
 # never leak into production or wasm32 binaries.
 [traversal-excludes]
 workspace-members = [
+    "zn-clipboard",
     "zn-ui-tests",
     "zn-bench",
 ]
