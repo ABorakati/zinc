@@ -842,7 +842,7 @@ fn extract_scannable_key(seg: &str) -> (&str, Option<String>) {
 // Markdown / Plain Text Span Scanner
 // -----------------------------------------------------------------------------
 
-pub(crate) fn line_number_at(text: &str, byte_offset: usize) -> usize {
+fn line_number_at(text: &str, byte_offset: usize) -> usize {
     text[..byte_offset.min(text.len())]
         .bytes()
         .filter(|&b| b == b'\n')
@@ -1017,7 +1017,7 @@ fn parse_markdown_document(doc: &str) -> Vec<ScannedCluster> {
     clusters
 }
 
-pub(crate) fn find_closing_delim(slice: &str, open: u8, close: u8) -> Option<usize> {
+fn find_closing_delim(slice: &str, open: u8, close: u8) -> Option<usize> {
     let bytes = slice.as_bytes();
     let mut depth = 0usize;
     let mut i = 0;

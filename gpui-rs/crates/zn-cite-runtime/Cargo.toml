@@ -8,6 +8,8 @@ license.workspace = true
 anyhow.workspace = true
 log.workspace = true
 quick_cache.workspace = true
+# Says what is a link, code, HTML or math in a user's note, with byte offsets.
+pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 zn-base.workspace = true
