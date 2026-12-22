@@ -8125,6 +8125,96 @@ mod worker_pool_tests {
         assert!(started.elapsed() < Duration::from_secs(15));
     }
 
+    /// Sends `count` requests at once and returns how many answers came.
+    fn pipelined(port: u16, path: &str, count: usize) -> usize {
+        use std::io::Read as _;
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        client
+            .write_all(request.repeat(count).as_bytes())
+            .expect("send");
+        let mut answers = Vec::new();
+        let mut part = [0; 16 * 1024];
+        let seen = |answers: &[u8]| String::from_utf8_lossy(answers).matches("HTTP/1.1 200").count();
+        while seen(&answers) < count {
+            match client.read(&mut part) {
+                Ok(read) if read > 0 => answers.extend(&part[..read]),
+                _ => break,
+            }
+        }
+        seen(&answers)
+    }
+
+    /// A worker must not keep the connection to the library while it waits for its answer's turn:
+    /// the answer before it may need that connection.
+    #[test]
+    fn pipelined_requests_do_not_wait_for_each_other() {
+        let db_path = temp_library("pipelined");
+        // An in-memory library has one connection for everything.
+        for (library, path) in [
+            (db_path.as_str(), "/api/ui/selection"),
+            (db_path.as_str(), "/api/items?limit=1"),
+            (":memory:", "/api/ui/selection"),
+            (":memory:", "/connector/ping"),
+        ] {
+            let mut server = start(library);
+            for round in 0..200 {
+                let answered = pipelined(server.port(), path, 8);
+                assert_eq!(answered, 8, "{library} {path}, round {round}");
+            }
+            server.stop();
+        }
+        remove_library(&db_path);
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_its_answer_keeps_nobody_from_writing() {
+        use std::io::Read as _;
+
+        let db_path = temp_library("unread");
+        let mut server = start(&db_path);
+        let base = server.base_url();
+        let save = |session: &str, note: &str| {
+            let item = json!({ "itemType": "book", "title": session, "abstractNote": note });
+            ureq::post(&format!("{base}/connector/saveItems"))
+                .config()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(20)))
+                .build()
+                .header("Content-Type", "application/json")
+                .send(
+                    json!({ "sessionID": session, "uri": "https://e.org", "items": [item] })
+                        .to_string(),
+                )
+                .map(|answer| answer.status().as_u16())
+        };
+        // More than the system keeps for a client that does not read.
+        const SIZE: usize = 8 * 1024 * 1024;
+        for n in 0..4 {
+            assert_eq!(save(&format!("large{n}"), &"a".repeat(SIZE)).expect("save"), 201);
+        }
+        let path = "/api/users/0/items";
+        assert_eq!(classify_lane("GET", path), Lane::Write);
+        let mut unread = TcpStream::connect(("127.0.0.1", server.port())).expect("connect");
+        write!(unread, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("send");
+        let mut start_of_answer = [0; 12];
+        unread.read_exact(&mut start_of_answer).expect("an answer");
+        assert_eq!(&start_of_answer, b"HTTP/1.1 200");
+
+        assert_eq!(save("other", "").expect("answered in time"), 201);
+
+        let mut rest = Vec::new();
+        unread.read_to_end(&mut rest).expect("the rest");
+        assert!(rest.len() > 4 * SIZE, "{}", rest.len());
+        server.stop();
+        remove_library(&db_path);
+    }
+
     #[test]
     fn classify_lane_keeps_only_read_endpoints_off_the_writer() {
         for (method, url) in [
