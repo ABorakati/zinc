@@ -8,8 +8,16 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **Homebrew:** on Apple Silicon Macs, install Zinc with `brew install --cask aborakati/tap/zinc`.
+- **The right citation format for each app:** the Citation Manager starts with Pandoc in Obsidian and other Markdown editors, LaTeX in LaTeX editors, and rich text in word processors, mail and browsers, and it remembers a different choice for each app. On Linux with Wayland it starts with the format you used last.
+- **A citation shortcut that works with Zinc closed:** on Linux, **Settings > Cite** shows the command to bind to a key in your desktop's own settings.
 
 ### Fixed
+- **Citing with Zinc closed:** the Citation Manager finds every item in your library instead of the first 60, and **Insert** pastes into your document. While it is open, Word and the browser can still reach Zinc's background service.
+- **Copied citations on Linux:** they stay on the clipboard after Zinc closes, and formatted and plain text are copied together without installing `wl-clipboard`.
+- **Copy Citation and Copy Bibliography:** they copy formatted text together with plain text, so italics survive in Word and other word processors, and Zinc can refresh a copied citation later.
+- **Refresh Clipboard:** links and italics are kept, and citations with generated citation keys are found.
+- **Shortcut status on COSMIC:** Settings now says that the desktop does not allow the global citation shortcut.
+- **Citation Manager on Sway:** the window grows when you choose an item, so its buttons are visible.
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Browser Connector setup:** if Zinc cannot write to one browser's folder, it still sets up the others and tells you which browser failed. Before, a blocked Chrome folder on a Mac also stopped setup for Edge and Firefox.
 

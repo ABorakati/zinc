@@ -1301,7 +1301,7 @@ impl IntegrationDialogState {
         match mode {
             PickerMode::Citations => {
                 if self.kind == UNIVERSAL_CITE_DIALOG_KIND {
-                    "Search library to copy a citation anywhere (Alt+1..5 switches format)…"
+                    "Search library to copy a citation anywhere…"
                 } else if self.is_note {
                     "Search notes by title or text…"
                 } else {
@@ -2147,13 +2147,15 @@ impl IntegrationDialogView {
         };
 
         let subtitle = if is_universal {
-            format!(
-                "Copy citations directly to your clipboard ({} style · Alt+1–5 or Tab to switch format).",
-                if self.integration_dialog.citation_style_label.is_empty() {
-                    "APA"
-                } else {
-                    self.integration_dialog.citation_style_label.as_str()
-                }
+            let style = if self.integration_dialog.citation_style_label.is_empty() {
+                "APA"
+            } else {
+                self.integration_dialog.citation_style_label.as_str()
+            };
+            universal_format_line(
+                self.integration_dialog.universal_format,
+                self.state.read(cx).universal_picker_app_name(),
+                style,
             )
         } else if self.integration_dialog.citation_style_label.is_empty() {
             "Search your library and click items to add them to this citation.".to_owned()
@@ -2173,7 +2175,7 @@ impl IntegrationDialogView {
             .child(header_el)
             .child(dialog_description(&subtitle, theme));
 
-        // Universal mode: compact segmented output-format pill bar (Alt+1..5 or Tab)
+        // Universal mode: compact segmented output-format pill bar (Alt+1..6 or Tab)
         if is_universal {
             let active_fmt = self.integration_dialog.universal_format;
             let pill_hover = with_alpha(theme.primary, 0.08);
@@ -3637,7 +3639,14 @@ impl IntegrationDialogView {
         } else {
             "Insert Citation"
         };
-        let status_text = if mode == PickerMode::Annotations && ann_count > 0 && count == 0 {
+        // A picker started on its own is all of Zinc there is, so what the main window shows as a
+        // toast (the outcome of Refresh Clipboard, a failed copy) has to appear in it.
+        let notice = (is_universal && self.standalone)
+            .then(|| self.state.read(cx).visible_toasts().last())
+            .flatten();
+        let status_text = if let Some(notice) = notice {
+            notice.title.clone()
+        } else if mode == PickerMode::Annotations && ann_count > 0 && count == 0 {
             match ann_count {
                 1 => "1 annotation selected".to_owned(),
                 n => format!("{n} annotations selected"),
@@ -4334,6 +4343,15 @@ impl IntegrationDialogView {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// Says which format the picker will copy, why it starts with that one, and how to change it.
+fn universal_format_line(format: UniversalCiteFormat, app: Option<&str>, style: &str) -> String {
+    let format = format.label();
+    match app {
+        Some(app) => format!("{format} for {app} · {style} style · Tab or Alt+1–6 to change"),
+        None => format!("{format}, as last time · {style} style · Tab or Alt+1–6 to change"),
     }
 }
 

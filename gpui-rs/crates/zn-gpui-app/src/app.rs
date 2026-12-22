@@ -1395,6 +1395,7 @@ impl ZincApp {
             st.set_system_paste_fn(std::sync::Arc::new(
                 crate::rich_clipboard::paste_into_previous_window,
             ));
+            st.set_foreground_app_fn(std::sync::Arc::new(crate::foreground_app::foreground_app));
         });
         // The main window exists now: `main-window-load` for plugins, `app-shutdown` on quit,
         // and the plugin timer pump on the background executor (desktop plugins only).

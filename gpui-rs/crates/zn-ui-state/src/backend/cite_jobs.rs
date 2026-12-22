@@ -7,8 +7,10 @@
 //! threads: GPUI web runs the same task later on the page's own thread, so the click still returns
 //! at once.
 
+use super::universal_cite::write_clipboard;
 use super::*;
 use gpui::AppContext as _;
+use zn_cite_runtime::{UniversalCiteItem, wrap_citation_html_with_anchor};
 
 /// Which reference type (or library item) the Settings > Citations live preview formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -670,20 +672,41 @@ impl AppState {
         }
     }
 
-    /// Format the requested items in the background, then put the text on the clipboard and show
-    /// a toast. Nothing is copied if no item could be loaded or the style cannot format them.
+    /// Format the requested items in the background, then put them on the clipboard as formatted
+    /// and plain text and show a toast. An in-text citation carries the link that Refresh
+    /// Clipboard updates it by, like one from the citation picker. Nothing is copied if no item
+    /// could be loaded or the style cannot format them.
     pub fn copy_citations(&mut self, request: CitationCopy, cx: &mut Context<Self>) {
-        let details = self.citation_details(&request.keys);
+        let (keys, details): (Vec<&String>, Vec<ItemDetail>) = request
+            .keys
+            .iter()
+            .filter_map(|k| Some((k, get_item_detail(&*self.db, k).ok().flatten()?)))
+            .unzip();
         if details.is_empty() {
             return;
         }
+        let want_html = request.start_drag || self.cite_rt.rich_clipboard_writer.is_some();
+        let linked: Vec<UniversalCiteItem> = if want_html && !request.bibliography {
+            keys.into_iter()
+                .map(|key| UniversalCiteItem {
+                    id: key.clone(),
+                    citekey: self.citation_key_or_make(key).unwrap_or_default(),
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let runtime = Arc::clone(&self.cite_runtime);
         let engine = runtime_engine(self.cite_engine);
         let style = self.cite_style.clone();
         let bibliography = request.bibliography;
-        let want_html = request.start_drag;
         let job = cx.background_spawn(async move {
-            format_copy_payload(&runtime, engine, &style, &details, bibliography, want_html)
+            let mut copied =
+                format_copy_payload(&runtime, engine, &style, &details, bibliography, want_html)?;
+            // Without items, as for a reference list, this leaves the HTML as it is.
+            copied.html = wrap_citation_html_with_anchor(copied.html.trim(), &linked);
+            Ok(copied)
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = job.await;
@@ -824,10 +847,15 @@ impl AppState {
                 return;
             }
         };
+        write_clipboard(
+            self.cite_rt.rich_clipboard_writer.as_ref(),
+            &copied.plain,
+            Some(copied.html.as_str()).filter(|html| !html.is_empty()),
+            cx,
+        );
         if request.start_drag {
             self.pending_drag_out = Some((copied.plain.clone(), copied.html));
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(copied.plain.clone()));
         let text = request.show_text.then_some(copied.plain);
         self.toast_copied(request.toast_title, text, copied.fallback, cx);
     }

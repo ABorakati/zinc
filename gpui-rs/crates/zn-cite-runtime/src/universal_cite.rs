@@ -160,6 +160,98 @@ impl UniversalCiteFormat {
     }
 }
 
+/// A writing app and the format its documents take, matched on the names the operating system
+/// gives the app: the program name without `.exe` on Windows, the bundle id on macOS, and the
+/// window class on X11 (all lower case).
+struct WritingApp {
+    name: &'static str,
+    ids: &'static [&'static str],
+    format: UniversalCiteFormat,
+}
+
+const fn app(
+    name: &'static str,
+    format: UniversalCiteFormat,
+    ids: &'static [&'static str],
+) -> WritingApp {
+    WritingApp { name, ids, format }
+}
+
+/// The format the picker starts with for each known app. Editors that hold both Markdown and
+/// LaTeX (VS Code, Vim, Emacs) are left out: the last format picked is the better guess there.
+#[rustfmt::skip]
+const WRITING_APPS: &[WritingApp] = {
+    use UniversalCiteFormat::{Formatted, Latex, Pandoc};
+    &[
+        // Markdown
+        app("Obsidian", Pandoc, &["obsidian", "md.obsidian"]),
+        app("Typora", Pandoc, &["typora", "abnerworks.typora"]),
+        app("Zettlr", Pandoc, &["zettlr", "com.zettlr.app"]),
+        app("MarkText", Pandoc, &["marktext", "com.github.marktext.marktext"]),
+        app("Logseq", Pandoc, &["logseq", "com.electron.logseq"]),
+        app("Joplin", Pandoc, &["joplin", "net.cozic.joplin-desktop"]),
+        app("ghostwriter", Pandoc, &["ghostwriter", "org.kde.ghostwriter"]),
+        app("iA Writer", Pandoc, &["iawriter", "pro.writer.mac"]),
+        app("RStudio", Pandoc, &["rstudio", "com.rstudio.desktop"]),
+        // LaTeX
+        app("TeXstudio", Latex, &["texstudio"]),
+        app("Texmaker", Latex, &["texmaker"]),
+        app("TeXworks", Latex, &["texworks", "org.tug.texworks"]),
+        app("TeXShop", Latex, &["texshop"]),
+        app("Texifier", Latex, &["com.vallettaventures.texpadm"]),
+        app("WinEdt", Latex, &["winedt"]),
+        app("Kile", Latex, &["kile", "org.kde.kile"]),
+        app("Setzer", Latex, &["setzer", "org.cvfosammmm.setzer"]),
+        // Word processors and office apps
+        app("Word", Formatted, &["winword", "com.microsoft.word"]),
+        app("PowerPoint", Formatted, &["powerpnt", "com.microsoft.powerpoint"]),
+        app("LibreOffice", Formatted, &[
+            "soffice", "soffice.bin", "libreoffice", "libreoffice-writer", "libreoffice-impress",
+            "org.libreoffice.script",
+        ]),
+        app("ONLYOFFICE", Formatted, &["desktopeditors", "asc.onlyoffice.editors"]),
+        app("WordCraft", Formatted, &["wordcraft"]),
+        app("DeckCraft", Formatted, &["deckcraft"]),
+        app("Pages", Formatted, &["com.apple.iwork.pages"]),
+        app("Notion", Formatted, &["notion", "notion.id"]),
+        // Mail
+        app("Outlook", Formatted, &["outlook", "olk", "com.microsoft.outlook"]),
+        app("Thunderbird", Formatted, &["thunderbird", "org.mozilla.thunderbird"]),
+        app("Mail", Formatted, &["com.apple.mail"]),
+        app("Evolution", Formatted, &["evolution", "org.gnome.evolution"]),
+        // Browsers (Google Docs, Word for the web, webmail)
+        app("Chrome", Formatted, &["chrome", "google-chrome", "com.google.chrome"]),
+        app("Chromium", Formatted, &["chromium", "chromium-browser", "org.chromium.chromium"]),
+        app("Edge", Formatted, &["msedge", "microsoft-edge", "com.microsoft.edgemac"]),
+        app("Firefox", Formatted, &["firefox", "org.mozilla.firefox"]),
+        app("Safari", Formatted, &["com.apple.safari"]),
+        app("Brave", Formatted, &["brave", "brave-browser", "com.brave.browser"]),
+        app("Opera", Formatted, &["opera", "com.operasoftware.opera"]),
+        app("Vivaldi", Formatted, &["vivaldi", "vivaldi-stable", "com.vivaldi.vivaldi"]),
+        app("Arc", Formatted, &["arc", "company.thebrowser.browser"]),
+    ]
+};
+
+/// The app id as [`WRITING_APPS`] and the remembered choices spell it.
+pub fn normalize_app_id(raw: &str) -> String {
+    let id = raw.trim().to_lowercase();
+    id.strip_suffix(".exe").map(str::to_owned).unwrap_or(id)
+}
+
+fn writing_app(id: &str) -> Option<&'static WritingApp> {
+    WRITING_APPS.iter().find(|app| app.ids.contains(&id))
+}
+
+/// Format the app with this [normalized](normalize_app_id) id takes, when Zinc knows the app.
+pub fn format_for_app(id: &str) -> Option<UniversalCiteFormat> {
+    writing_app(id).map(|app| app.format)
+}
+
+/// Name to show for the app with this [normalized](normalize_app_id) id.
+pub fn app_display_name(id: &str) -> &str {
+    writing_app(id).map_or(id, |app| app.name)
+}
+
 /// Supported LaTeX citation commands offered as presets in Settings.
 pub const LATEX_CITE_COMMANDS: &[&str] = &["\\cite", "\\parencite", "\\textcite", "\\autocite"];
 
@@ -767,15 +859,46 @@ pub fn decode_zn_cite_href(href: &str) -> Option<Vec<UniversalCiteItem>> {
     if items.is_empty() { None } else { Some(items) }
 }
 
+/// Drop the `<a>` tags a style put inside a citation (a DOI, a web address), keeping their text.
+/// Links cannot be nested, so editors would end the citation's own link at the first one.
+fn without_links(html: &str) -> std::borrow::Cow<'_, str> {
+    let is_link_tag = |rest: &str| {
+        let name = rest[1..].strip_prefix('/').unwrap_or(&rest[1..]);
+        let mut chars = name.chars();
+        matches!(chars.next(), Some('a' | 'A'))
+            && chars.next().is_some_and(|c| c == '>' || c.is_ascii_whitespace())
+    };
+    if !html.match_indices('<').any(|(at, _)| is_link_tag(&html[at..])) {
+        return html.into();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let end = rest.find('>').map_or(rest.len(), |close| close + 1);
+        if !is_link_tag(rest) {
+            out.push_str(&rest[..end]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 /// Wrap formatted citation HTML in an invisible-style `#zn-cite:` anchor so pasting into rich-text
 /// editors looks identical to normal citation text while retaining machine-readable metadata for
 /// plugin-free renumbering and style refreshes.
+///
+/// Markdown editors turn the anchor into `[text](#zn-cite:v1:...)`. Field separators are written
+/// `%7C` there, because a bare `|` would split a Markdown table cell.
 pub fn wrap_citation_html_with_anchor(formatted_html: &str, items: &[UniversalCiteItem]) -> String {
     if items.is_empty() || formatted_html.trim().is_empty() {
         return formatted_html.to_owned();
     }
-    let href = encode_zn_cite_href(items);
-    format!(r#"<a href="{href}" style="color:inherit;text-decoration:none;">{formatted_html}</a>"#)
+    let href = encode_zn_cite_href(items).replace('|', "%7C");
+    let text = without_links(formatted_html);
+    format!(r#"<a href="{href}" style="color:inherit;text-decoration:none;">{text}</a>"#)
 }
 
 impl CiteRuntime {
@@ -1277,5 +1400,59 @@ mod tests {
         assert!(wrapped.starts_with("<a href=\"#zn-cite:v1:"));
         assert!(wrapped.contains("style=\"color:inherit;text-decoration:none;\""));
         assert!(wrapped.ends_with(">(Smith, 2023)</a>"));
+    }
+
+    #[test]
+    fn rich_citation_is_one_table_safe_link_that_decodes_back() {
+        let items = vec![UniversalCiteItem {
+            id: "ITEM1".into(),
+            citekey: "smith2023".into(),
+            locator: Some("12".into()),
+            prefix: Some("see | also".into()),
+            ..Default::default()
+        }];
+        let html = wrap_citation_html_with_anchor(
+            r#"Smith, <i>On <abbr>AI</abbr></i>, <a href="https://doi.org/10.1/x">doi:10.1/x</a>."#,
+            &items,
+        );
+        assert_eq!(html.matches("<a ").count(), 1, "{html}");
+        assert_eq!(html.matches("</a>").count(), 1, "{html}");
+        assert!(
+            html.ends_with("Smith, <i>On <abbr>AI</abbr></i>, doi:10.1/x.</a>"),
+            "{html}"
+        );
+        assert!(!html.contains('|'), "a bare | splits a Markdown table cell: {html}");
+
+        let href = html.split('"').nth(1).expect("href");
+        let decoded = decode_zn_cite_href(href).expect("decode");
+        assert_eq!(decoded[0].id, "ITEM1");
+        assert_eq!(decoded[0].locator.as_deref(), Some("12"));
+        assert_eq!(decoded[0].prefix.as_deref(), Some("see | also"));
+    }
+
+    #[test]
+    fn writing_apps_start_with_the_format_their_documents_take() {
+        for (reported, name, format) in [
+            ("Obsidian.exe", "Obsidian", UniversalCiteFormat::Pandoc),
+            ("md.obsidian", "Obsidian", UniversalCiteFormat::Pandoc),
+            ("TeXstudio", "TeXstudio", UniversalCiteFormat::Latex),
+            ("TeXShop", "TeXShop", UniversalCiteFormat::Latex),
+            ("WINWORD.EXE", "Word", UniversalCiteFormat::Formatted),
+            ("libreoffice-writer", "LibreOffice", UniversalCiteFormat::Formatted),
+            ("com.apple.mail", "Mail", UniversalCiteFormat::Formatted),
+            ("Google-chrome", "Chrome", UniversalCiteFormat::Formatted),
+        ] {
+            let id = normalize_app_id(reported);
+            assert_eq!(format_for_app(&id), Some(format), "{reported}");
+            assert_eq!(app_display_name(&id), name);
+        }
+        assert_eq!(format_for_app("code"), None);
+        assert_eq!(app_display_name("code"), "code");
+
+        let mut seen = std::collections::HashSet::new();
+        for id in WRITING_APPS.iter().flat_map(|app| app.ids) {
+            assert_eq!(*id, normalize_app_id(id), "ids are matched in lower case");
+            assert!(seen.insert(*id), "{id} is listed twice");
+        }
     }
 }

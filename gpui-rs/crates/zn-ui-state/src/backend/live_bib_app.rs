@@ -182,6 +182,7 @@ impl AppState {
                 attachments_base_dir,
                 false,
                 false,
+                true,
             )?;
             state.live_bib.session = Some(session);
             state.live_bib.last_status = "Live two-way sync".to_owned();

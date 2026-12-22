@@ -64,9 +64,11 @@ pub use backend::zotero_local_sync::{
     ZoteroLocated, check_zotero_folder, describe_data_dir, locate_zotero_folders,
     locate_zotero_folders_under, zotero_local_dir_in_use,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::universal_cite::cite_picker_command;
 pub use backend::universal_cite::{
-    RichClipboardReader, RichClipboardWriter, SystemPasteFn, UNIVERSAL_CITE_DIALOG_KIND,
-    UNIVERSAL_CITE_DIALOG_PREFIX,
+    ForegroundAppFn, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
+    UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use zn_services::{
     DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode, is_watchable_document_path,

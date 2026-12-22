@@ -1877,18 +1877,22 @@ impl PlatformWindow for WaylandWindow {
         .map(|v| f32::from(v) as i32)
         .map_size(|v| if v <= 0 { 1 } else { v });
 
-        state.surface_state.set_geometry(
-            window_geometry.origin.x,
-            window_geometry.origin.y,
-            window_geometry.size.width,
-            window_geometry.size.height,
-        );
-
         let state_ptr = self.0.clone();
         state
             .globals
             .executor
-            .spawn(async move { state_ptr.resize(size) })
+            .spawn(async move {
+                state_ptr.resize(size);
+                // Zinc: the geometry has to be committed with the first buffer of the new size.
+                // wlroots (Sway) cuts it to the buffer it comes with and then keeps that, so a
+                // window that grew was shown at its old size with the bottom missing.
+                state_ptr.state.borrow().surface_state.set_geometry(
+                    window_geometry.origin.x,
+                    window_geometry.origin.y,
+                    window_geometry.size.width,
+                    window_geometry.size.height,
+                );
+            })
             .detach();
     }
 

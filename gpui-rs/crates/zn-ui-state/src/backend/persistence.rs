@@ -274,6 +274,7 @@ impl AppState {
                 universal_picker_hotkey: self.universal_picker_hotkey.clone(),
                 universal_picker_default_format: self.universal_picker_default_format,
                 universal_picker_last_format: self.universal_picker_last_format,
+                universal_picker_app_formats: self.universal_picker_app_formats.clone(),
                 universal_picker_latex_command: self.universal_picker_latex_command.clone(),
                 universal_picker_pinned: self.universal_picker_pinned,
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,

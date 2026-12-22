@@ -8,6 +8,50 @@ use crate::controls::{choice_dropdown, choice_dropdown_str, setting_row_block};
 
 use super::*;
 
+/// The command that opens the citation picker, with a button that copies it.
+#[cfg(not(target_arch = "wasm32"))]
+fn cite_picker_command_row(state: Entity<AppState>, theme: &ThemeTokens) -> Div {
+    let command = SharedString::from(zn_ui_state::cite_picker_command());
+    let shown = command.clone();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .rounded(px(theme.radius_md))
+        .border_1()
+        .border_color(theme.border_soft)
+        .bg(theme.muted)
+        .px(px(8.))
+        .py(px(5.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(theme.font_mono.clone())
+                .text_size(px(11.5 * theme.scale))
+                .text_color(theme.foreground)
+                .child(shown),
+        )
+        .child(
+            button(
+                "settings-cite-picker-command-copy",
+                "Copy command",
+                Some("copy"),
+                ButtonVariant::Outline,
+                24.,
+                theme,
+            )
+            .debug_selector(|| "settings-cite-picker-command-copy".into())
+            .on_click(move |_ev, _window, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(command.to_string()));
+                state.update(cx, |s, cx| {
+                    s.toast("Copied the command", None, ToastKind::Success, cx);
+                });
+            }),
+        )
+}
+
 fn empty_setting_row(meta: &'static SettingMeta, last: bool, theme: &ThemeTokens) -> Div {
     setting_row(
         meta.label,
@@ -1323,17 +1367,22 @@ impl SettingsView {
                 {
                     let state_toggle = state.clone();
                     let state_open = state.clone();
-                    let status_text = snap.universal_hotkey_status.clone();
+                    // "Unavailable — COSMIC does not let apps ...": a badge, then the reason.
+                    let status = snap.universal_hotkey_status.as_str();
+                    let (status, reason) = match status.split_once(" — ") {
+                        Some((status, reason)) => (status.to_owned(), Some(reason.to_owned())),
+                        None => (status.to_owned(), None),
+                    };
                     let tone = if !snap.universal_picker_hotkey_enabled {
                         BadgeTone::Muted
-                    } else if status_text.starts_with("Active") {
+                    } else if status.starts_with("Active") {
                         BadgeTone::Success
-                    } else if status_text.starts_with("Unavailable") {
+                    } else if status == "Unavailable" || status == "Limited" {
                         BadgeTone::Error
                     } else {
                         BadgeTone::Primary
                     };
-                    let ctrl = div()
+                    let mut ctrl = div()
                         .flex()
                         .flex_col()
                         .gap(px(8.))
@@ -1367,7 +1416,7 @@ impl SettingsView {
                                                 });
                                             }),
                                         )
-                                        .child(status_badge(status_text, tone, theme)),
+                                        .child(status_badge(status, tone, theme)),
                                 )
                                 .child(
                                     button(
@@ -1385,9 +1434,34 @@ impl SettingsView {
                                         });
                                     }),
                                 ),
-                        )
-                        .into_any_element();
-                    setting_row_block(meta.label, meta.description, last, ctrl, theme)
+                        );
+                    let note = |text: String| {
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.muted_foreground)
+                            .child(SharedString::from(text))
+                    };
+                    if let Some(reason) = reason {
+                        ctrl = ctrl.child(
+                            note(reason).debug_selector(|| "settings-cite-hotkey-reason".into()),
+                        );
+                    }
+                    if cfg!(target_os = "linux") {
+                        ctrl = ctrl
+                            .child(note(
+                                "To cite with Zinc closed, add a custom shortcut in your desktop's \
+                                 keyboard settings that runs this command:"
+                                    .to_owned(),
+                            ))
+                            .child(cite_picker_command_row(state.clone(), theme));
+                    }
+                    setting_row_block(
+                        meta.label,
+                        meta.description,
+                        last,
+                        ctrl.into_any_element(),
+                        theme,
+                    )
                 }
             }
             "cite.universal.hotkey" => {

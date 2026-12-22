@@ -131,7 +131,7 @@ impl GlobalHotkeySpec {
 pub enum GlobalHotkeyStatus {
     Disabled,
     Active { shortcut: String, backend: String },
-    Limited { shortcut: String, detail: String },
+    Limited { detail: String },
     Unavailable { reason: String },
 }
 
@@ -140,7 +140,7 @@ impl GlobalHotkeyStatus {
         match self {
             Self::Disabled => "Disabled".to_owned(),
             Self::Active { shortcut, backend } => format!("Active ({shortcut} via {backend})"),
-            Self::Limited { shortcut, detail } => format!("{detail} ({shortcut})"),
+            Self::Limited { detail } => format!("Limited — {detail}"),
             Self::Unavailable { reason } => format!("Unavailable — {reason}"),
         }
     }
@@ -148,20 +148,36 @@ impl GlobalHotkeyStatus {
 
 /// Compute the live status for an X11 `GrabKey` registration.
 ///
-/// Inside a Wayland session (`on_wayland == true`), X11 `GrabKey` only works for XWayland
-/// clients and cannot capture keys globally across native Wayland windows, so we report a
-/// clear warning status instead of falsely reporting `"Active"`.
-pub fn x11_grab_status(spec: &GlobalHotkeySpec, on_wayland: bool) -> GlobalHotkeyStatus {
-    if on_wayland {
-        GlobalHotkeyStatus::Limited {
-            shortcut: spec.display(),
-            detail: "XWayland only (limited on Wayland)".to_owned(),
-        }
-    } else {
-        GlobalHotkeyStatus::Active {
+/// Inside a Wayland session X11 `GrabKey` only works while an X11 app is in front, so the status
+/// says why (`wayland_reason`) instead of falsely reporting `"Active"`.
+pub fn x11_grab_status(
+    spec: &GlobalHotkeySpec,
+    wayland_reason: Option<&str>,
+) -> GlobalHotkeyStatus {
+    match wayland_reason {
+        Some(reason) => GlobalHotkeyStatus::Limited {
+            detail: format!("{reason} {} works only over X11 apps.", spec.display()),
+        },
+        None => GlobalHotkeyStatus::Active {
             shortcut: spec.display(),
             backend: "X11 GrabKey".to_owned(),
-        }
+        },
+    }
+}
+
+/// Why a Wayland desktop (`XDG_CURRENT_DESKTOP`) did not take the shortcut.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn wayland_refusal(desktop: Option<&str>, portal_offered: bool) -> String {
+    let desktop = desktop
+        // The desktop comes after the distribution's own name: `ubuntu:GNOME`.
+        .and_then(|names| names.rsplit(':').next())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("This desktop");
+    if portal_offered {
+        format!("{desktop} did not allow the shortcut.")
+    } else {
+        format!("{desktop} does not let apps set shortcuts that work in other apps.")
     }
 }
 
@@ -409,20 +425,27 @@ mod linux {
         let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
 
         // 1. On Wayland, try XDG Desktop Portal GlobalShortcuts first.
-        if on_wayland {
-            match run_wayland_portal(&spec, &shared, &wayland_session) {
-                Ok(()) => return,
-                Err(portal_err) => {
-                    log::debug!(
-                        "zinc global-hotkey: Wayland GlobalShortcuts portal unavailable: {portal_err}"
-                    );
+        let wayland_reason = if on_wayland {
+            let offered = portal_offered();
+            if offered {
+                match run_wayland_portal(&spec, &shared, &wayland_session) {
+                    Ok(()) => return,
+                    Err(portal_err) => {
+                        log::debug!(
+                            "zinc global-hotkey: Wayland GlobalShortcuts portal unavailable: {portal_err}"
+                        );
+                    }
                 }
             }
-        }
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+            Some(super::wayland_refusal(desktop.as_deref(), offered))
+        } else {
+            None
+        };
 
         // 2. On X11 (or XWayland if DISPLAY is present), try native X11 GrabKey via x11rb.
         if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
-            match run_x11_grab(&spec, &shared, on_wayland) {
+            match run_x11_grab(&spec, &shared, wayland_reason.as_deref()) {
                 Ok(()) => return,
                 Err(x11_err) => {
                     log::debug!("zinc global-hotkey: X11 GrabKey unavailable: {x11_err}");
@@ -431,13 +454,24 @@ mod linux {
         }
 
         // 3. Graceful fallback with clear status so Settings guides the user.
-        let reason = if on_wayland {
-            "Wayland compositor did not grant GlobalShortcuts portal — bind a desktop shortcut to `zinc-gpui --cite-picker`"
-                .to_owned()
-        } else {
+        let reason = wayland_reason.unwrap_or_else(|| {
             "No X11 or Wayland display available for global shortcuts".to_owned()
-        };
+        });
         shared.set_status(GlobalHotkeyStatus::Unavailable { reason });
+    }
+
+    /// Whether the desktop's portal implements GlobalShortcuts (COSMIC's does not).
+    fn portal_offered() -> bool {
+        let version = zbus::blocking::Connection::session().and_then(|conn| {
+            zbus::blocking::Proxy::new(
+                &conn,
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.GlobalShortcuts",
+            )?
+            .get_property::<u32>("version")
+        });
+        version.is_ok()
     }
 
     fn wait_for_portal_response(
@@ -497,9 +531,6 @@ mod linux {
             "org.freedesktop.portal.GlobalShortcuts",
         )
         .map_err(|e| e.to_string())?;
-
-        // Probe version property to confirm the compositor implements GlobalShortcuts.
-        let _version: u32 = proxy.get_property("version").map_err(|e| e.to_string())?;
 
         let unique_name = conn
             .unique_name()
@@ -706,7 +737,7 @@ mod linux {
     fn run_x11_grab(
         spec: &GlobalHotkeySpec,
         shared: &Arc<SharedHotkeyState>,
-        on_wayland: bool,
+        wayland_reason: Option<&str>,
     ) -> Result<(), String> {
         let (conn, screen_num) = RustConnection::connect(None).map_err(|e| e.to_string())?;
         let root = conn.setup().roots[screen_num].root;
@@ -745,7 +776,7 @@ mod linux {
         }
         let _ = conn.flush();
 
-        shared.set_status(x11_grab_status(spec, on_wayland));
+        shared.set_status(x11_grab_status(spec, wayland_reason));
 
         while !shared.stop.load(Ordering::Acquire) {
             match conn.poll_for_event() {
@@ -1333,22 +1364,26 @@ mod tests {
     }
 
     #[test]
-    fn wayland_x11_fallback_reports_limited_warning_not_active() {
+    fn a_desktop_without_app_shortcuts_is_named_and_never_reported_active() {
         let spec = GlobalHotkeySpec::parse("Ctrl+Alt+K").expect("parse Ctrl+Alt+K");
 
-        let wayland_status = x11_grab_status(&spec, true);
-        assert!(matches!(wayland_status, GlobalHotkeyStatus::Limited { .. }));
-        let wayland_summary = wayland_status.summary();
-        assert!(
-            !wayland_summary.starts_with("Active"),
-            "XWayland fallback must not falsely report Active: {wayland_summary}"
+        let reason = wayland_refusal(Some("COSMIC"), false);
+        assert_eq!(
+            x11_grab_status(&spec, Some(&reason)).summary(),
+            "Limited — COSMIC does not let apps set shortcuts that work in other apps. \
+             Ctrl+Alt+K works only over X11 apps."
         );
-        assert!(
-            wayland_summary.contains("XWayland only") && wayland_summary.contains("Wayland"),
-            "unexpected XWayland warning summary: {wayland_summary}"
+        assert_eq!(
+            GlobalHotkeyStatus::Unavailable { reason }.summary(),
+            "Unavailable — COSMIC does not let apps set shortcuts that work in other apps."
         );
+        assert_eq!(
+            wayland_refusal(Some("ubuntu:GNOME"), true),
+            "GNOME did not allow the shortcut."
+        );
+        assert!(wayland_refusal(None, false).starts_with("This desktop does not"));
 
-        let x11_status = x11_grab_status(&spec, false);
+        let x11_status = x11_grab_status(&spec, None);
         assert!(matches!(x11_status, GlobalHotkeyStatus::Active { .. }));
         assert!(x11_status.summary().starts_with("Active"));
     }

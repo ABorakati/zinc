@@ -270,17 +270,18 @@ fn universal_picker_opens_without_lifting_main_window_and_cycles_all_five_format
 #[gpui::test]
 fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &mut TestAppContext) {
     let (state, _fixture, _env) = open_seeded_state(cx, "universal-picker-rich-copy");
-    let rich_writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let rich_writes_cb = Arc::clone(&rich_writes);
+    let writes: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let writes_cb = Arc::clone(&writes);
     state.update(cx, |s, _| {
         s.set_rich_clipboard_writer(Arc::new(move |plain, html| {
-            rich_writes_cb
+            writes_cb
                 .lock()
                 .unwrap()
-                .push((plain.to_owned(), html.to_owned()));
+                .push((plain.to_owned(), html.map(str::to_owned)));
             true
         }));
     });
+    let last_write = || writes.lock().unwrap().last().cloned().expect("a clipboard write");
 
     let st = state.clone();
     let (picker, vcx) = cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
@@ -296,16 +297,13 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
     draw_view(vcx, &picker, 580., 560.);
     click_selector(vcx, &picker, "integration-result-0", 580., 560.);
     click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
-    let default_plain = vcx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
-        .expect("default plain text citation");
+    let (default_plain, default_html) = last_write();
     assert!(
         default_plain.contains("Patel") && default_plain.contains("2026"),
         "unexpected default plain citation: {default_plain}"
     );
-    assert!(
-        rich_writes.lock().unwrap().is_empty(),
+    assert_eq!(
+        default_html, None,
         "default PlainText citation must NOT write rich HTML to the clipboard"
     );
     vcx.executor().advance_clock(Duration::from_millis(400));
@@ -325,22 +323,17 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
         vcx.debug_bounds("universal-copied-flash").is_some(),
         "expected copied confirmation flash banner"
     );
-    let plain_copied = vcx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
-        .expect("plain clipboard text");
+    let (rich_plain, rich_html) = last_write();
     assert!(
-        plain_copied.contains("Patel") && plain_copied.contains("2026"),
-        "unexpected plain formatted citation: {plain_copied}"
+        rich_plain.contains("Patel") && rich_plain.contains("2026") && !rich_plain.contains('<'),
+        "unexpected plain formatted citation: {rich_plain}"
     );
-    let formatted_write_count = {
-        let writes = rich_writes.lock().unwrap();
-        assert!(!writes.is_empty(), "expected rich HTML clipboard write");
-        let last = writes.last().unwrap();
-        assert!(last.0.contains("Patel"));
-        assert!(!last.1.trim().is_empty());
-        writes.len()
-    };
+    let rich_html = rich_html.expect("a rich citation is copied with its HTML");
+    assert_eq!(rich_html.matches("<a ").count(), 1, "one link per citation: {rich_html}");
+    assert!(
+        vcx.read_from_clipboard().is_none(),
+        "a second, plain-text copy would replace the rich one"
+    );
 
     // After the brief flash window (~320ms), the picker auto-dismisses cleanly.
     vcx.executor().advance_clock(Duration::from_millis(400));
@@ -359,37 +352,157 @@ fn universal_picker_copies_plain_and_rich_html_flashes_and_auto_dismisses(cx: &m
     click_selector(vcx, &picker, "universal-format-pill-2", 580., 560.);
     click_selector(vcx, &picker, "cite-picker-copy-btn", 580., 560.);
 
-    let bib_plain = vcx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
-        .expect("bibliography clipboard text");
+    let (bib_plain, bib_html) = last_write();
     assert!(
         bib_plain.contains("Diagnostic accuracy of foundation models"),
         "unexpected bibliography plain text: {bib_plain}"
     );
+    let bib_html = bib_html.expect("a bibliography is copied with its HTML");
+    assert!(
+        bib_html.contains("<i>") || bib_html.contains("Lancet"),
+        "expected rich HTML bibliography: {bib_html}"
+    );
+}
+
+#[gpui::test]
+fn picker_starts_with_the_format_of_the_app_and_remembers_another_choice_for_it(
+    cx: &mut TestAppContext,
+) {
+    let (state, fixture, _env) = open_seeded_state(cx, "universal-picker-source-app");
+    let front: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let front_cb = Arc::clone(&front);
+    state.update(cx, |s, cx| {
+        s.set_foreground_app_fn(Arc::new(move || front_cb.lock().unwrap().clone()));
+        s.set_universal_picker_last_format(UniversalCiteFormat::PlainText, cx);
+    });
+    let st = state.clone();
+    let (picker, vcx) = cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
+
+    // Open the picker from `app`, look at the format it starts with, and close it again.
+    let mut cite_from = |app: Option<&str>, pick: Option<UniversalCiteFormat>| {
+        *front.lock().unwrap() = app.map(str::to_owned);
+        state.update(vcx, |s, cx| s.open_universal_cite_picker(cx));
+        draw_view(vcx, &picker, 580., 560.);
+        let format = vcx.read(|cx| picker.read(cx).universal_format());
+        if let Some(pick) = pick {
+            picker.update(vcx, |view, cx| view.set_universal_format(pick, cx));
+        }
+        picker.update(vcx, |view, cx| view.close_dialog(cx));
+        vcx.run_until_parked();
+        format
+    };
+
+    use UniversalCiteFormat::{Formatted, Latex, Pandoc, PlainText};
+    assert_eq!(cite_from(Some("obsidian"), None), Pandoc);
+    assert_eq!(cite_from(Some("texstudio"), None), Latex);
+    assert_eq!(cite_from(Some("winword"), None), Formatted);
+    assert_eq!(
+        cite_from(None, None),
+        PlainText,
+        "formats chosen by Zinc must not count as the last one the user picked"
+    );
+
+    assert_eq!(cite_from(Some("obsidian"), Some(Formatted)), Pandoc);
+    assert_eq!(cite_from(Some("obsidian"), None), Formatted);
+    assert_eq!(cite_from(Some("texstudio"), None), Latex, "other apps keep their own");
+    assert_eq!(cite_from(Some("code"), Some(Latex)), Formatted, "unknown app: last format picked");
+    assert_eq!(cite_from(Some("winword"), Some(PlainText)), Formatted);
+    assert_eq!(cite_from(Some("code"), None), Latex, "an app Zinc does not know is remembered");
+
+    let reopened = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen temp library");
+    let remembered: Vec<_> = reopened
+        .universal_picker_app_formats
+        .iter()
+        .map(|(app, format)| (app.as_str(), *format))
+        .collect();
+    assert_eq!(
+        remembered,
+        [("code", Latex), ("obsidian", Formatted), ("winword", PlainText)]
+    );
+}
+
+#[gpui::test]
+fn picker_opened_alone_finds_every_item_gives_it_a_key_and_leaves_the_ports_free(
+    cx: &mut TestAppContext,
+) {
+    let (_state, fixture, _env) = open_seeded_state(cx, "universal-picker-alone");
+    let db_path = fixture.db_path_str().unwrap().to_owned();
+    // More items than the first page holds, saved without Zinc's window ever giving them keys.
     {
-        let writes = rich_writes.lock().unwrap();
-        assert!(writes.len() > formatted_write_count);
-        let last = writes.last().unwrap();
-        assert!(
-            last.1.contains("<i>") || last.1.contains("Lancet"),
-            "expected rich HTML bibliography: {}",
-            last.1
-        );
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_existing(&db_path)
+            .expect("open library");
+        for n in 0..90 {
+            let item = json!({
+                "itemType": "book",
+                "title": format!("Filler volume {n}"),
+                "creators": [{ "creatorType": "author", "lastName": format!("Filler{n}") }],
+                "date": "2025",
+            });
+            zn_db::db::items::create_item(
+                &db,
+                item.as_object().unwrap(),
+                None,
+                Default::default(),
+            )
+            .expect("create item");
+        }
+        let last = json!({
+            "itemType": "book",
+            "title": "Zythology for beginners",
+            "creators": [{ "creatorType": "author", "lastName": "Zymurgist" }],
+            "date": "1901",
+        });
+        zn_db::db::items::create_item(&db, last.as_object().unwrap(), None, Default::default())
+            .expect("create item");
     }
+
+    let state = cx.new(|_| AppState::open_for_picker(Some(db_path)).expect("open for picker"));
+    state.update(cx, |s, cx| {
+        s.set_universal_picker_last_format(UniversalCiteFormat::Pandoc, cx);
+        s.open_universal_cite_picker(cx);
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while cx.read(|cx| state.read(cx).has_pending_startup_work())
+        && std::time::Instant::now() < deadline
+    {
+        state.update(cx, |s, cx| s.poll_picker(cx));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let st = state.clone();
+    let (picker, vcx) = cx.add_window_view(move |_, cx| IntegrationDialogView::new(st, true, cx));
+    draw_view(vcx, &picker, 580., 560.);
+    vcx.simulate_input("zythology");
+    draw_view(vcx, &picker, 580., 560.);
+    click_selector(vcx, &picker, "integration-result-0", 580., 560.);
+
+    let copied = vcx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("the oldest item can be found and copied");
+    assert!(
+        copied.to_lowercase().starts_with("[@zymurgist"),
+        "expected a citation key, not Zotero's item key: {copied}"
+    );
+    vcx.read(|cx| {
+        let status = &state.read(cx).service_status;
+        assert!(!status.connector_running && !status.word_processor_running);
+        assert_eq!(status.api_port, 0, "the engine needs the port the picker would hold");
+    });
 }
 
 #[gpui::test]
 fn universal_picker_renders_embedded_in_overlay_host_and_copies_pandoc(cx: &mut TestAppContext) {
     let (state, _fixture, _env) = open_seeded_state(cx, "universal-picker-overlay");
-    let rich_writes: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let rich_writes_cb = Arc::clone(&rich_writes);
+    let writes: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let writes_cb = Arc::clone(&writes);
     state.update(cx, |s, _| {
         s.set_rich_clipboard_writer(Arc::new(move |plain, html| {
-            rich_writes_cb
+            writes_cb
                 .lock()
                 .unwrap()
-                .push((plain.to_owned(), html.to_owned()));
+                .push((plain.to_owned(), html.map(str::to_owned)));
             true
         }));
     });
@@ -410,14 +523,10 @@ fn universal_picker_renders_embedded_in_overlay_host_and_copies_pandoc(cx: &mut 
     click_selector(vcx, &overlay, "integration-result-0", 1024., 760.);
     click_selector(vcx, &overlay, "cite-picker-copy-btn", 1024., 760.);
 
-    let copied = vcx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
-        .expect("pandoc clipboard text");
-    assert_eq!(copied, "[@patel2026foundation]");
-    assert!(
-        rich_writes.lock().unwrap().is_empty(),
-        "plain-syntax Pandoc copy should not invoke HTML clipboard writer"
+    assert_eq!(
+        writes.lock().unwrap().last(),
+        Some(&("[@patel2026foundation]".to_owned(), None)),
+        "a Pandoc citation is copied as plain text only"
     );
 }
 
@@ -1048,7 +1157,7 @@ fn edge_sidebar_and_picker_refresh_rich_html_for_browser_and_google_docs(cx: &mu
 
     state.update(cx, |s, cx| {
         s.set_rich_clipboard_writer(Arc::new(move |plain, html| {
-            *writer_clip.lock().unwrap() = (Some(plain.to_owned()), Some(html.to_owned()));
+            *writer_clip.lock().unwrap() = (Some(plain.to_owned()), html.map(str::to_owned));
             true
         }));
         s.set_rich_clipboard_reader(Arc::new(move || reader_clip.lock().unwrap().clone()));
@@ -1245,11 +1354,12 @@ fn edge_sidebar_and_picker_refresh_rich_html_for_browser_and_google_docs(cx: &mu
                 && !refreshed_plain.contains("<p>"),
             "plain text must contain zero raw HTML tags: {refreshed_plain}"
         );
-        let gpui_clip = vcx
-            .read_from_clipboard()
-            .and_then(|c| c.text())
-            .expect("GPUI plain clipboard after async refresh");
-        assert_eq!(gpui_clip, refreshed_plain);
+        let gpui_clip = vcx.read_from_clipboard().and_then(|c| c.text());
+        assert_ne!(
+            gpui_clip,
+            Some(refreshed_plain),
+            "a second, plain-text copy would replace the refreshed rich text"
+        );
     }
 
     // Also open IntegrationDialogView in Universal mode, verify `cite-picker-refresh-clipboard-btn`
@@ -1278,6 +1388,13 @@ fn edge_sidebar_and_picker_refresh_rich_html_for_browser_and_google_docs(cx: &mu
             560.,
         );
         vcx.run_until_parked();
+
+        vcx.read(|cx| {
+            assert_eq!(
+                state.read(cx).visible_toasts().last().map(|t| t.title.as_str()),
+                Some("Clipboard citations refreshed")
+            );
+        });
 
         let (ieee_plain, ieee_html) = mock_clipboard.lock().unwrap().clone();
         let ieee_plain = ieee_plain.expect("IEEE plain clipboard after universal picker refresh");
@@ -1318,7 +1435,7 @@ fn notepad_plain_text_citation_copy_and_clipboard_refresh(cx: &mut TestAppContex
 
     state.update(cx, |s, cx| {
         s.set_rich_clipboard_writer(Arc::new(move |plain, html| {
-            *writer_clip.lock().unwrap() = (Some(plain.to_owned()), Some(html.to_owned()));
+            *writer_clip.lock().unwrap() = (Some(plain.to_owned()), html.map(str::to_owned));
             true
         }));
         s.set_rich_clipboard_reader(Arc::new(move || reader_clip.lock().unwrap().clone()));
@@ -1360,9 +1477,11 @@ fn notepad_plain_text_citation_copy_and_clipboard_refresh(cx: &mut TestAppContex
         EDGE_CITE_SIDEBAR_W,
         720.,
     );
-    let pandoc_smith = vcx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
+    let pandoc_smith = mock_clipboard
+        .lock()
+        .unwrap()
+        .0
+        .clone()
         .expect("copied Pandoc marker");
     assert_eq!(pandoc_smith, "[@smith2026enhanced]");
 
@@ -1394,9 +1513,11 @@ fn notepad_plain_text_citation_copy_and_clipboard_refresh(cx: &mut TestAppContex
         EDGE_CITE_SIDEBAR_W,
         720.,
     );
-    let scannable_patel = vcx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
+    let scannable_patel = mock_clipboard
+        .lock()
+        .unwrap()
+        .0
+        .clone()
         .expect("copied Scannable marker");
     assert!(
         scannable_patel.starts_with('{')
@@ -1428,9 +1549,11 @@ fn notepad_plain_text_citation_copy_and_clipboard_refresh(cx: &mut TestAppContex
     );
     vcx.run_until_parked();
 
-    let output_plain = vcx
-        .read_from_clipboard()
-        .and_then(|c| c.text())
+    let output_plain = mock_clipboard
+        .lock()
+        .unwrap()
+        .0
+        .clone()
         .expect("refreshed Notepad plain clipboard");
     assert!(
         !output_plain.contains("[@smith2026enhanced]")

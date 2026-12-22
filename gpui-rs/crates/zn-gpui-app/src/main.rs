@@ -1256,9 +1256,18 @@ fn resolve_default_db_path(explicit: Option<String>, demo: bool) -> Option<Strin
 /// The app's state for the library at `path`. When it cannot be opened or backed up, an empty
 /// in-memory state instead, with the reason to show in the window.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_library_state(path: Option<String>, demo: bool) -> (AppState, Option<StartupError>) {
+fn open_library_state(
+    path: Option<String>,
+    demo: bool,
+    for_picker: bool,
+) -> (AppState, Option<StartupError>) {
     let shown = path.clone().unwrap_or_default();
-    match AppState::open_fast(path, demo) {
+    let opened = if for_picker && !demo {
+        AppState::open_for_picker(path)
+    } else {
+        AppState::open_fast(path, demo)
+    };
+    match opened {
         Ok(state) => (state, None),
         Err(err) => {
             log::error!("zinc-gpui: could not open the library {shown}: {err:#}");
@@ -1660,6 +1669,8 @@ struct StartupLaunchContext {
     explicit_quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
     had_prev_crash: bool,
     started_at: std::time::Instant,
+    /// The app `--cite-picker` was called from.
+    source_app: Option<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1765,6 +1776,7 @@ fn finish_startup_with_state(
         explicit_quit,
         had_prev_crash,
         started_at,
+        source_app,
     } = ctx;
 
     // Register only the bundled fonts needed for the active UI font choice + heading
@@ -1809,8 +1821,11 @@ fn finish_startup_with_state(
             st.set_system_paste_fn(std::sync::Arc::new(
                 zn_gpui_app::rich_clipboard::paste_into_previous_window,
             ));
+            st.set_foreground_app_fn(std::sync::Arc::new(move || source_app.clone()));
             st.open_universal_cite_picker(cx);
         });
+        // Insert closes the window first, so that the writing app has the focus for the paste.
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
         let shortcuts = app_state.read(cx).shortcuts.clone();
         zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
 
@@ -1828,13 +1843,15 @@ fn finish_startup_with_state(
         let state_poll = app_state.clone();
         let quit_flag = explicit_quit.clone();
         cx.spawn(async move |cx| {
+            let mut window_closed = false;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(60))
                     .await;
                 let should_exit = cx.update(|cx| {
                     zn_ui_theme::hot_call(|| {
-                        let (still_open, now_pinned, want_edge_sidebar, db_path) = {
+                        state_poll.update(cx, |st, cx| st.poll_picker(cx));
+                        let (still_open, now_pinned, want_edge_sidebar, pasting, db_path) = {
                             let st = state_poll.read(cx);
                             (
                                 matches!(
@@ -1843,10 +1860,24 @@ fn finish_startup_with_state(
                                 ),
                                 st.universal_picker_pinned,
                                 st.edge_cite_sidebar_open,
+                                st.has_pending_paste(),
                                 st.db_path.clone(),
                             )
                         };
                         if want_edge_sidebar || !still_open {
+                            if !window_closed {
+                                window_closed = true;
+                                let _ = dialog_win.update(cx, |_, win, cx| {
+                                    win.on_window_should_close(cx, |_, _| true);
+                                    win.remove_window();
+                                });
+                                // macOS keeps Zinc in front, even without a window.
+                                #[cfg(target_os = "macos")]
+                                cx.hide();
+                            }
+                            if pasting {
+                                return false;
+                            }
                             if want_edge_sidebar {
                                 state_poll.update(cx, |st, _| st.stop_services());
                                 let trimmed = db_path.trim();
@@ -1861,10 +1892,6 @@ fn finish_startup_with_state(
                                     );
                                 }
                             }
-                            let _ = dialog_win.update(cx, |_, win, cx| {
-                                win.on_window_should_close(cx, |_, _| true);
-                                win.remove_window();
-                            });
                             quit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                             telemetry::mark_clean_exit();
                             cx.quit();
@@ -2409,6 +2436,14 @@ fn main() {
         app.run();
     }
 
+    // Keeps one copy on the clipboard after the Zinc that made it has closed. Runs first: it is
+    // started at every copy, and needs nothing below.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == zn_gpui_app::clipboard_owner::OWNER_ARG)
+    {
+        std::process::exit(zn_gpui_app::clipboard_owner::run());
+    }
+
     // One-shot AOT compiler fast-path: compiles `translator_guest.wasm.gz` to a native `.cwasm`
     // artifact and exits immediately so Cranelift's peak compilation RSS is returned to the OS
     // instead of lingering in the desktop app process.
@@ -2508,6 +2543,11 @@ fn main() {
     }
 
     let launch = parse_args();
+    // Asked before Zinc shows anything and becomes the app in front itself.
+    let source_app = launch
+        .cite_picker
+        .then(zn_gpui_app::foreground_app::foreground_app)
+        .flatten();
     let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
     let initial_bib_path = launch.initial_bib_path.clone();
     let resolved_db_path = if initial_bib_path.is_some() {
@@ -2750,6 +2790,7 @@ fn main() {
                     explicit_quit,
                     had_prev_crash: prev_crash.is_some(),
                     started_at: app_started_at,
+                    source_app,
                 };
                 let ui_poll = upgrade_ui;
                 let cancelled_poll = cancelled;
@@ -2795,8 +2836,13 @@ fn main() {
                     }
 
                     cx.update(move |cx| {
+                        let open = if startup_ctx.launch.cite_picker {
+                            AppState::open_prepared_for_picker
+                        } else {
+                            AppState::open_prepared_fast
+                        };
                         let (opened_state, startup_error) = match finished {
-                            Ok(prepared) => match AppState::open_prepared_fast(prepared) {
+                            Ok(prepared) => match open(prepared) {
                                 Ok(st) => (st, None),
                                 Err(err) => {
                                     log::error!(
@@ -2884,7 +2930,7 @@ fn main() {
                     } else {
                         resolved_db_path.clone()
                     };
-                    let (st, failed) = open_library_state(path, launch.demo);
+                    let (st, failed) = open_library_state(path, launch.demo, launch.cite_picker);
                     if failed.is_some() {
                         startup_error = failed;
                     }
@@ -2909,6 +2955,7 @@ fn main() {
                 explicit_quit,
                 had_prev_crash: prev_crash.is_some(),
                 started_at: app_started_at,
+                source_app,
             };
             finish_startup_with_state(
                 startup_ctx,

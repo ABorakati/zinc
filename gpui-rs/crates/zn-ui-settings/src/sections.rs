@@ -1050,7 +1050,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Cite,
         group: Some("Citation Manager"),
         label: "Default output format",
-        description: Some("Format copied when pressing Enter in Zinc Citation Manager (Alt+1–5 or Tab switches formats on the fly)."),
+        description: Some("Format copied when pressing Enter in Zinc Citation Manager, when Zinc cannot tell which app you are citing in or does not know it. Alt+1–6 or Tab switches formats on the fly."),
         keywords: &[
             "formatted", "bibliography", "latex", "pandoc", "markdown", "scannable", "rtf",
             "html", "rich text", "clipboard", "universal", "citation manager", "output", "format",
