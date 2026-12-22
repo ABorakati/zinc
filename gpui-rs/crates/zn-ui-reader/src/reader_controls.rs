@@ -5,7 +5,7 @@
 //! Pages are exercised end to end: the edited bytes are re-parsed (the document
 //! the reader re-opens) and the page count and per-page `/Rotate` are asserted.
 
-use zn_ui_reader::controls::{
+use crate::controls::{
     build_layout, delete_pages_in_pdf, pdf_page_count, pdf_page_rotations, print_command,
     reader_key, rotate_pages_in_pdf, unit_of, unit_starts, ReaderKey, ScrollMode, SpreadMode,
 };

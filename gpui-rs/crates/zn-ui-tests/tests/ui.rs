@@ -58,7 +58,6 @@ mod plugin_events;
 mod plugin_permissions;
 mod quick_search_typing;
 mod read_aloud_ui;
-mod reader_controls;
 mod reader_find_ui;
 mod reader_link_preview;
 mod reader_navigation_history;
