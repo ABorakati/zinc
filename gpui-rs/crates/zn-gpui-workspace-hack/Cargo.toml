@@ -60,7 +60,6 @@ vello_encoding = { version = "0.12", default-features = false, features = ["bump
 yoke = { version = "0.8", features = ["derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1", features = ["derive"] }
-zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 zn-pdf = { path = "../../../core/native/crates/zn-pdf" }
 zune-jpeg = { version = "0.5" }
 

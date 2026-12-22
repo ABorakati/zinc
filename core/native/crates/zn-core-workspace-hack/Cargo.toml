@@ -21,6 +21,7 @@ workspace = true
 base64 = { version = "0.23" }
 bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 crc32fast = { version = "1" }
+flate2 = { version = "1", features = ["zlib-rs"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 indexmap = { version = "2", features = ["serde"] }
 memchr = { version = "2" }
@@ -32,6 +33,7 @@ smallvec = { version = "1", default-features = false, features = ["const_new", "
 stable_deref_trait = { version = "1", default-features = false, features = ["alloc"] }
 yoke = { version = "0.8", features = ["derive"] }
 zerofrom = { version = "0.1", default-features = false, features = ["alloc", "derive"] }
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 
 [build-dependencies]
 base64 = { version = "0.23" }

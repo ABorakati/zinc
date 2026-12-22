@@ -10632,6 +10632,7 @@ dependencies = [
  "bytemuck",
  "crc32fast",
  "fastrand",
+ "flate2",
  "futures-channel",
  "futures-sink",
  "futures-util",
@@ -10653,6 +10654,7 @@ dependencies = [
  "wasm-bindgen",
  "yoke",
  "zerofrom",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -10879,7 +10881,6 @@ dependencies = [
  "yoke",
  "zerocopy",
  "zeroize",
- "zlib-rs",
  "zn-pdf",
  "zune-jpeg",
  "zvariant",
