@@ -6,9 +6,10 @@
 //! close behavior (quit, background daemon, or system tray), and start-at-login.
 
 use gpui::{
-    ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement,
+    ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
+use zn_services::on_demand::EngineStart;
 use zn_services::{
     BackgroundServiceMode, DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT, ZoteroPortState,
 };
@@ -105,6 +106,30 @@ pub(crate) fn background_mode_description(mode: BackgroundServiceMode) -> &'stat
             "Keeps Zinc tucked in your system tray for instant reopening and interactive citation pickers."
         }
     }
+}
+
+/// Explains the switch that lets apps start the citation engine, and why it is off by default
+/// next to Zotero.
+pub(crate) fn engine_on_demand_description(start: EngineStart, zotero_here: bool) -> String {
+    let mut text = match start {
+        EngineStart::AtLogin => {
+            "Cite from Word, LibreOffice, WordCraft and your browser while Zinc is closed. This \
+             computer cannot start the engine on request, so it starts when you sign in and keeps \
+             running."
+        }
+        EngineStart::Off | EngineStart::OnRequest => {
+            "Cite from Word, LibreOffice, WordCraft and your browser while Zinc is closed. The \
+             engine starts when one of them asks for it and stops after 15 minutes without use."
+        }
+    }
+    .to_owned();
+    if zotero_here {
+        text.push_str(
+            " Zotero is on this computer and uses the same connections: while this is on, its \
+             own browser and word-processor plugins reach Zinc instead.",
+        );
+    }
+    text
 }
 
 /// Live LibreOffice & WordCraft status badge for the `integrations.word` row.
@@ -296,7 +321,7 @@ fn render_port_status_row(
 
 fn render_toggle_row(
     label: &'static str,
-    description: &'static str,
+    description: impl Into<SharedString>,
     control: impl IntoElement,
     theme: &ThemeTokens,
 ) -> Div {
@@ -328,7 +353,7 @@ fn render_toggle_row(
                         .text_size(px(11.5 * theme.scale))
                         .line_height(px(16. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child(description),
+                        .child(description.into()),
                 ),
         )
         .child(div().flex().flex_none().items_center().child(control))
@@ -575,6 +600,17 @@ pub(crate) fn render_zotero_port_row(
             },
         );
 
+        let engine_on = compat.engine_on_demand_enabled();
+        let st_engine = state.clone();
+        let engine_toggle = toggle_switch("settings-zotero-engine-on-demand", engine_on, theme)
+            .on_click(move |_ev, _window, cx| {
+                st_engine.update(cx, |s, cx| {
+                    let mut next = s.zotero_compat_settings();
+                    next.engine_on_demand = Some(!engine_on);
+                    s.set_zotero_compat_settings(next, cx);
+                });
+            });
+
         let st_login = state.clone();
         let login_toggle = toggle_switch(
             "settings-zotero-start-at-login",
@@ -642,6 +678,16 @@ pub(crate) fn render_zotero_port_row(
                             .child(bg_mode_control),
                     ),
             )
+            .child(divider(theme))
+            .child(render_toggle_row(
+                "Start Zinc's citation engine when an app needs it",
+                engine_on_demand_description(
+                    zn_services::on_demand::engine_start(),
+                    zn_services::on_demand::zotero_on_this_computer(),
+                ),
+                engine_toggle,
+                theme,
+            ))
             .child(divider(theme))
             .child(render_toggle_row(
                 "Start background service at login",
@@ -757,6 +803,16 @@ mod tests {
     }
 
     #[test]
+    fn engine_switch_says_when_it_competes_with_zotero_or_cannot_start_on_request() {
+        let plain = engine_on_demand_description(EngineStart::OnRequest, false);
+        assert!(plain.contains("15 minutes") && !plain.contains("Zotero"));
+        let beside_zotero = engine_on_demand_description(EngineStart::Off, true);
+        assert!(beside_zotero.contains("Zotero is on this computer"));
+        let at_login = engine_on_demand_description(EngineStart::AtLogin, false);
+        assert!(at_login.contains("when you sign in") && !at_login.contains("15 minutes"));
+    }
+
+    #[test]
     fn local_services_summaries_show_actual_ports_and_fallback() {
         let active = ServiceStatus {
             connector_running: true,
@@ -807,6 +863,7 @@ mod tests {
             "local api",
             "tray",
             "login",
+            "citation engine",
         ] {
             let tokens = query_tokens(query);
             let hits = matching_settings_for_section(SectionId::Integrations, &tokens);

@@ -86,8 +86,11 @@ pub struct WordProcessorServerHandle {
     db_path: Option<String>,
     ui_selection: Arc<UiSelectionState>,
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-    retry_thread: Option<JoinHandle<()>>,
+    /// Finish the open transaction, then end; see [`Self::begin_drain`].
+    draining: Arc<AtomicBool>,
+    /// Both return the socket, still open, when they end because of `draining`.
+    thread: Option<JoinHandle<Option<std::net::TcpListener>>>,
+    retry_thread: Option<JoinHandle<Option<std::net::TcpListener>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,7 +107,7 @@ impl WordProcessorServerHandle {
         ui_selection: Arc<UiSelectionState>,
     ) -> Result<Self> {
         let preferred_port = cfg.port;
-        let listener = match std::net::TcpListener::bind(("127.0.0.1", cfg.port)) {
+        let listener = match crate::listen_sockets::listen_on(cfg.port) {
             Ok(l) => l,
             Err(primary_err) => {
                 if cfg.fallback_ephemeral && cfg.port != 0 {
@@ -136,8 +139,10 @@ impl WordProcessorServerHandle {
 
         let live_port = Arc::new(AtomicU16::new(bound_port));
         let stop = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
 
         let worker_stop = Arc::clone(&stop);
+        let worker_draining = Arc::clone(&draining);
         let worker_ui = Arc::clone(&ui_selection);
         let worker_db_path = cfg.db_path.clone();
         let worker_wake = cfg.on_dialog_wake.clone();
@@ -148,16 +153,18 @@ impl WordProcessorServerHandle {
                 native_impl::run_accept_loop(
                     listener,
                     worker_stop,
+                    worker_draining,
                     worker_ui,
                     worker_db_path,
                     worker_wake,
-                );
+                )
             })
             .context("failed to spawn zn-services word-processor TCP listener thread")?;
 
         let retry_thread = if preferred_port != 0 && bound_port != preferred_port && cfg.retry_preferred
         {
             let retry_stop = Arc::clone(&stop);
+            let retry_draining = Arc::clone(&draining);
             let retry_live_port = Arc::clone(&live_port);
             let retry_ui = Arc::clone(&ui_selection);
             let retry_db_path = cfg.db_path.clone();
@@ -170,10 +177,11 @@ impl WordProcessorServerHandle {
                             preferred_port,
                             retry_live_port,
                             retry_stop,
+                            retry_draining,
                             retry_ui,
                             retry_db_path,
                             retry_wake,
-                        );
+                        )
                     })
                     .context("failed to spawn zn-services word-processor port retry thread")?,
             )
@@ -187,6 +195,7 @@ impl WordProcessorServerHandle {
             db_path: cfg.db_path,
             ui_selection,
             stop,
+            draining,
             thread: Some(thread),
             retry_thread,
         })
@@ -222,6 +231,31 @@ impl WordProcessorServerHandle {
     pub fn is_running(&self) -> bool {
         !self.stop.load(Ordering::Acquire)
             && (self.thread.is_some() || self.retry_thread.is_some())
+    }
+
+    /// Stops accepting connections; the open one is served to its end.
+    pub(crate) fn begin_drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits for the open connection. Returns the socket of the preferred port, still open, so
+    /// that clients can wait in its queue; dropping it closes the port.
+    pub(crate) fn finish_drain(&mut self) -> Option<std::net::TcpListener> {
+        self.begin_drain();
+        let mut kept = None;
+        for handle in [self.thread.take(), self.retry_thread.take()]
+            .into_iter()
+            .flatten()
+        {
+            let socket = handle.join().ok().flatten();
+            kept = kept.or(socket.filter(|socket| {
+                socket
+                    .local_addr()
+                    .is_ok_and(|addr| addr.port() == self.preferred_port)
+            }));
+        }
+        self.stop.store(true, Ordering::SeqCst);
+        kept
     }
 
     /// Signal the listener and retry threads to exit and join them cleanly.
@@ -1494,23 +1528,30 @@ mod native_impl {
         let _ = stream.shutdown(Shutdown::Both);
     }
 
+    /// Serves one connection after another. Returns the socket when it ends because of
+    /// `draining`: clients that connected meanwhile are still waiting in its queue.
     pub(super) fn run_accept_loop(
         listener: TcpListener,
         stop: Arc<AtomicBool>,
+        draining: Arc<AtomicBool>,
         ui_selection: Arc<UiSelectionState>,
         db_path: Option<String>,
         on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) {
+    ) -> Option<TcpListener> {
         let Some(db) = open_server_db(db_path.as_deref()) else {
             log::error!(
                 "zn-services(wp): unable to initialize SQLite backend for word-processor TCP server"
             );
-            return;
+            return None;
         };
 
         while !stop.load(Ordering::Relaxed) {
+            if draining.load(Ordering::SeqCst) {
+                return Some(listener);
+            }
             match listener.accept() {
                 Ok((stream, _peer)) => {
+                    let _busy = ui_selection.activity().hold();
                     handle_connection(
                         stream,
                         &db,
@@ -1532,35 +1573,45 @@ mod native_impl {
                 }
             }
         }
+        None
     }
 
     pub(super) fn run_retry_preferred_loop(
         preferred_port: u16,
         live_port: Arc<AtomicU16>,
         stop: Arc<AtomicBool>,
+        draining: Arc<AtomicBool>,
         ui_selection: Arc<UiSelectionState>,
         db_path: Option<String>,
         on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) {
+    ) -> Option<TcpListener> {
         let steps = (PREFERRED_PORT_RETRY_MS / RETRY_SLEEP_STEP_MS).max(1);
-        while !stop.load(Ordering::Relaxed) {
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", preferred_port))
+        let ending = || stop.load(Ordering::Relaxed) || draining.load(Ordering::SeqCst);
+        while !ending() {
+            if let Ok(listener) = crate::listen_sockets::listen_on(preferred_port)
                 && listener.set_nonblocking(true).is_ok()
             {
                 live_port.store(preferred_port, Ordering::Release);
                 log::info!(
                     "zn-services(wp): acquired preferred word-processor port {preferred_port}"
                 );
-                run_accept_loop(listener, stop, ui_selection, db_path, on_dialog_wake);
-                return;
+                return run_accept_loop(
+                    listener,
+                    stop,
+                    draining,
+                    ui_selection,
+                    db_path,
+                    on_dialog_wake,
+                );
             }
             for _ in 0..steps {
-                if stop.load(Ordering::Relaxed) {
-                    return;
+                if ending() {
+                    return None;
                 }
                 thread::sleep(Duration::from_millis(RETRY_SLEEP_STEP_MS));
             }
         }
+        None
     }
 
     #[cfg(test)]

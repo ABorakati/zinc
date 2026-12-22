@@ -410,25 +410,41 @@ fn parse_args() -> LaunchArgs {
     parse_args_from(std::env::args().skip(1))
 }
 
+/// Arguments of the background engine, `zinc-gpui --serve`.
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_serve_args<I>(args: I) -> Result<Option<Option<String>>, String>
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ServeArgs {
+    db: Option<String>,
+    /// Started because an app needed it: take the sockets the OS passes, stop when idle.
+    on_demand: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_serve_args<I>(args: I) -> Result<Option<ServeArgs>, String>
 where
     I: IntoIterator<Item = String>,
 {
+    let usage = || "usage: zinc-gpui --serve [--on-demand] [--db <library.sqlite>]".to_owned();
     let mut iter = args.into_iter();
     if iter.next().as_deref() != Some("--serve") {
         return Ok(None);
     }
-    match (iter.next(), iter.next(), iter.next()) {
-        (None, _, _) => Ok(Some(None)),
-        (Some(flag), Some(path), None) if flag == "--db" && !path.trim().is_empty() => {
-            Ok(Some(Some(path)))
+    let mut out = ServeArgs::default();
+    while let Some(arg) = iter.next() {
+        let path = match arg.as_str() {
+            "--on-demand" if !out.on_demand => {
+                out.on_demand = true;
+                continue;
+            }
+            "--db" => iter.next().ok_or_else(usage)?,
+            flag if flag.starts_with("--") => return Err(usage()),
+            _ => arg,
+        };
+        if path.trim().is_empty() || out.db.replace(path).is_some() {
+            return Err(usage());
         }
-        (Some(path), None, _) if !path.starts_with("--") && !path.trim().is_empty() => {
-            Ok(Some(Some(path)))
-        }
-        _ => Err("usage: zinc-gpui --serve [--db <library.sqlite>]".to_owned()),
     }
+    Ok(Some(out))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -459,12 +475,50 @@ fn load_daemon_hotkey_pref() -> (bool, String) {
     load_daemon_hotkey_pref_from(path.as_deref())
 }
 
+/// Things besides open requests that keep an on-demand engine running.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_headless_daemon(explicit_db: Option<String>) -> ! {
-    let Some(db_path) = resolve_default_db_path(explicit_db, false) else {
+fn engine_has_work(services: &zn_services::ServicesManager) -> bool {
+    services.has_active_integration_transaction() || zn_services::open_child_windows() > 0
+}
+
+/// Runs the engine without a window until the desktop app asks for its ports or, when started
+/// on demand, until nothing has used it for a while.
+///
+/// Exit codes: 0 also when another Zinc already serves the ports, 2 only for bad arguments or
+/// no library (the Word add-in relies on both), 1 for any other failure.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_headless_daemon(args: ServeArgs) -> ! {
+    let passed = if args.on_demand {
+        zn_services::ListenSockets::from_supervisor()
+    } else {
+        zn_services::ListenSockets::default()
+    };
+    // An app that asks for a library that is gone must not get an empty one.
+    let db_path = resolve_default_db_path(args.db, false)
+        .filter(|path| !args.on_demand || Path::new(path).is_file());
+    let Some(db_path) = db_path else {
+        passed.refuse_waiting();
         eprintln!("zinc-gpui --serve: no library found; pass --db <library.sqlite>");
         std::process::exit(2);
     };
+
+    let compat = zn_services::load_zotero_compat_settings();
+    let started_by_os = !passed.is_empty();
+    if started_by_os {
+        passed.offer();
+    } else {
+        match zn_services::on_demand::claim_engine_ports(&compat) {
+            zn_services::on_demand::EnginePorts::Taken => std::process::exit(0),
+            zn_services::on_demand::EnginePorts::Claimed(sockets) => {
+                let api_port = zn_services::configured_api_port();
+                if args.on_demand && api_port != 0 && !sockets.has(api_port) {
+                    eprintln!("zinc-gpui --serve: another program uses port {api_port}");
+                    std::process::exit(1);
+                }
+                sockets.offer();
+            }
+        }
+    }
 
     let mut services = zn_services::ServicesManager::new();
     services.set_is_daemon(true);
@@ -481,8 +535,7 @@ fn run_headless_daemon(explicit_db: Option<String>) -> ! {
         }
     })));
 
-    let compat = zn_services::load_zotero_compat_settings();
-    if let Err(err) = services.start_with_compat(Some(db_path.clone()), compat) {
+    if let Err(err) = services.start_with_compat(Some(db_path.clone()), compat.clone()) {
         eprintln!("zinc-gpui --serve: failed to start background services: {err}");
         std::process::exit(1);
     }
@@ -501,6 +554,9 @@ fn run_headless_daemon(explicit_db: Option<String>) -> ! {
         None
     };
     let mut pref_check_ticks: u8 = 0;
+    let idle_limit = args
+        .on_demand
+        .then(zn_services::on_demand::idle_limit);
 
     while !services.handoff_requested() {
         if hotkey.as_ref().is_some_and(|h| h.take_triggered())
@@ -508,6 +564,33 @@ fn run_headless_daemon(explicit_db: Option<String>) -> ! {
             && let Err(err) = zn_services::spawn_cite_picker(&exe, Some(&db_path))
         {
             eprintln!("zinc-gpui --serve: failed to spawn citation picker: {err}");
+        }
+
+        if let Some(limit) = idle_limit {
+            if engine_has_work(&services) {
+                services.activity().touch();
+            } else if services.activity().idle_for() >= limit {
+                let sockets = services.park_ports();
+                if !engine_has_work(&services) {
+                    // The OS has its own handle to sockets it passed: clients that connect from
+                    // now on wait there for the next engine.
+                    if started_by_os {
+                        zn_services::on_demand::listen_again_after_exit();
+                    }
+                    break;
+                }
+                // A citation began in the last moment, and needs this engine to go on.
+                if started_by_os {
+                    sockets.offer();
+                } else {
+                    drop(sockets);
+                }
+                if let Err(err) = services.start_with_compat(Some(db_path.clone()), compat.clone())
+                {
+                    eprintln!("zinc-gpui --serve: failed to resume: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
 
         pref_check_ticks = pref_check_ticks.wrapping_add(1);
@@ -542,20 +625,17 @@ fn run_headless_daemon(explicit_db: Option<String>) -> ! {
     // Never drop an active word-processor TCP transaction mid-flight: keep serving until it
     // finishes (capped at 5 minutes), then exit cleanly so the GUI can claim the preferred ports.
     let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-    let mut waited_for_tx = false;
     while services.has_active_integration_transaction()
         && std::time::Instant::now() < drain_deadline
     {
-        waited_for_tx = true;
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    if waited_for_tx {
-        // Brief grace window so the port 23116 handler writes the final `Document_complete` frame
-        // after `IntegrationState` clears its active transaction.
-        std::thread::sleep(std::time::Duration::from_millis(150));
+    if services.handoff_requested() {
+        // The app that asked has the ports next, not the OS.
+        zn_services::on_demand::keep_ports_after_exit();
     }
 
-    services.stop_connector();
+    services.close_ports();
     services.stop_db_watcher();
     std::process::exit(0);
 }
@@ -567,6 +647,8 @@ fn handoff_to_headless_daemon(state: &gpui::Entity<AppState>, db_path: &str, cx:
         return;
     }
     state.update(cx, |s, _| s.stop_services());
+    // The engine started here has the ports next, not the OS.
+    zn_services::on_demand::keep_ports_after_exit();
     if let Ok(exe) = std::env::current_exe()
         && let Err(err) = zn_services::spawn_headless_daemon(&exe, Some(trimmed))
     {
@@ -1160,6 +1242,15 @@ fn open_main_window(
                         if tray_active {
                             window.minimize_window();
                             false
+                        } else if zn_services::on_demand::engine_start()
+                            == zn_services::on_demand::EngineStart::AtLogin
+                        {
+                            // Apps may use the engine while Zinc is closed, and this computer
+                            // cannot start it for them.
+                            close_auxiliary_windows(cx);
+                            handoff_to_headless_daemon(&state_close, &db_path, cx);
+                            quit_after_background_handoff(cx);
+                            true
                         } else {
                             if !cfg!(target_os = "macos") {
                                 close_auxiliary_windows(cx);
@@ -2499,7 +2590,7 @@ fn main() {
     // initialization, waking the GUI on demand for interactive dialogs and exiting cleanly once
     // a newly launched desktop Zinc requests port handoff.
     match parse_serve_args(std::env::args().skip(1)) {
-        Ok(Some(explicit_db)) => run_headless_daemon(explicit_db),
+        Ok(Some(args)) => run_headless_daemon(args),
         Err(usage) => {
             eprintln!("{usage}");
             std::process::exit(2);
@@ -2591,9 +2682,11 @@ fn main() {
         && !launch.cite_picker
         && !launch.edge_sidebar
     {
-        let api_port = zn_services::configured_api_port();
-        if zn_services::request_daemon_handoff(api_port) {
-            telemetry::trace_mark("daemon_handoff", "ok");
+        zn_services::on_demand::manage_registration();
+        // Without a library no server starts, and nobody would answer on the ports.
+        if resolved_db_path.is_some() {
+            let _span = telemetry::TraceSpan::start("take_over_ports", "");
+            zn_services::on_demand::take_over_ports(&zn_services::load_zotero_compat_settings());
         }
     }
 
@@ -3192,14 +3285,30 @@ mod tests {
         let to_vec = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert_eq!(parse_serve_args(to_vec(&[])), Ok(None));
         assert_eq!(parse_serve_args(to_vec(&["--demo"])), Ok(None));
-        assert_eq!(parse_serve_args(to_vec(&["--serve"])), Ok(Some(None)));
+        let serve = |db: Option<&str>, on_demand| {
+            Ok(Some(ServeArgs {
+                db: db.map(str::to_owned),
+                on_demand,
+            }))
+        };
+        assert_eq!(parse_serve_args(to_vec(&["--serve"])), serve(None, false));
+        assert_eq!(
+            parse_serve_args(to_vec(&["--serve", "--on-demand"])),
+            serve(None, true)
+        );
+        // Exactly what the Word add-in runs.
+        assert_eq!(
+            parse_serve_args(to_vec(&["--serve", "--on-demand", "--db", "/tmp/lib.sqlite"])),
+            serve(Some("/tmp/lib.sqlite"), true)
+        );
+        assert!(parse_serve_args(to_vec(&["--serve", "--on-demand", "--on-demand"])).is_err());
         assert_eq!(
             parse_serve_args(to_vec(&["--serve", "--db", "/tmp/lib.sqlite"])),
-            Ok(Some(Some("/tmp/lib.sqlite".to_owned())))
+            serve(Some("/tmp/lib.sqlite"), false)
         );
         assert_eq!(
             parse_serve_args(to_vec(&["--serve", "/tmp/lib.sqlite"])),
-            Ok(Some(Some("/tmp/lib.sqlite".to_owned())))
+            serve(Some("/tmp/lib.sqlite"), false)
         );
         assert!(parse_serve_args(to_vec(&["--serve", "--db"])).is_err());
         assert!(parse_serve_args(to_vec(&["--serve", "--unknown"])).is_err());

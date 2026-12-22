@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **Homebrew:** on Apple Silicon Macs, install Zinc with `brew install --cask aborakati/tap/zinc`.
+- **Cite while Zinc is closed:** Word, LibreOffice, WordCraft and your browser can start Zinc's citation engine when they need it, and it stops after 15 minutes without use. This is on unless Zotero is on your computer; change it in **Settings > Integrations**.
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.

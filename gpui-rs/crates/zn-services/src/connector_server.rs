@@ -1191,6 +1191,9 @@ pub struct UiSelectionState {
     pairing_gate: InteractivePromptGate<PendingClientPairing>,
     /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
     zotero_local_api_enabled: AtomicBool,
+    /// What the servers sharing this state are doing, for the on-demand engine's idle exit.
+    #[cfg(not(target_arch = "wasm32"))]
+    activity: Arc<crate::engine_activity::EngineActivity>,
     /// Whether this server belongs to the headless background daemon (vs. interactive app).
     is_daemon: AtomicBool,
     /// Set by `POST /api/internal/handoff` when an interactive app asks the daemon to yield ports.
@@ -1245,6 +1248,8 @@ impl Default for UiSelectionState {
             #[cfg(not(target_arch = "wasm32"))]
             pairing_gate: InteractivePromptGate::new(),
             zotero_local_api_enabled: AtomicBool::new(true),
+            #[cfg(not(target_arch = "wasm32"))]
+            activity: Arc::default(),
             is_daemon: AtomicBool::new(false),
             handoff_requested: AtomicBool::new(false),
             open_cite_picker_requested: AtomicBool::new(false),
@@ -1593,6 +1598,12 @@ impl UiSelectionState {
         self.is_daemon.load(Ordering::Relaxed)
     }
 
+    /// What the servers sharing this state are doing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn activity(&self) -> &Arc<crate::engine_activity::EngineActivity> {
+        &self.activity
+    }
+
     /// Record a port-handoff request from an interactive Zinc app instance.
     pub fn request_handoff(&self) {
         self.handoff_requested.store(true, Ordering::SeqCst);
@@ -1762,6 +1773,73 @@ impl Default for ConnectorServerConfig {
     }
 }
 
+/// One listening socket and the HTTP server that accepts from it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct Listening {
+    server: Arc<Server>,
+    /// A second handle to the server's socket, taken when it stops accepting.
+    socket: Mutex<Option<std::net::TcpListener>>,
+    accept_ended: AtomicBool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Listening {
+    /// Listens on `127.0.0.1:<port>`, on the socket the supervisor passed for it if there is one.
+    fn on(port: u16) -> Result<Self> {
+        let socket = crate::listen_sockets::listen_on(port)?;
+        let copy = socket.try_clone()?;
+        let server = Server::from_listener(socket, None)
+            .map_err(|e| anyhow::anyhow!("failed to start HTTP server: {e}"))?;
+        Ok(Self {
+            server: Arc::new(server),
+            socket: Mutex::new(Some(copy)),
+            accept_ended: AtomicBool::new(false),
+        })
+    }
+
+    fn port(&self) -> u16 {
+        match self.server.server_addr() {
+            ListenAddr::IP(sock) => sock.port(),
+            #[cfg(unix)]
+            ListenAddr::Unix(_) => 0,
+        }
+    }
+
+    /// Ends `tiny_http`'s accept thread. Connections accepted before that are served. With
+    /// `keep`, returns the socket, still listening: later clients stay in its queue for whoever
+    /// accepts from it next. Otherwise the port closes as soon as the queue is empty. The
+    /// caller's serve loop must already be draining.
+    fn stop_accepting(&self, keep: bool) -> Option<std::net::TcpListener> {
+        let socket = self
+            .socket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        // Dropping the server connects to its own port, which would leave a stray connection in
+        // a queue that systemd watches and so start a new engine.
+        std::mem::forget(Arc::clone(&self.server));
+        // The thread stops at the first accept that would wait...
+        if let Err(e) = socket.set_nonblocking(true) {
+            log::warn!("zn-services: could not stop accepting connections: {e}");
+        }
+        let addr = socket.local_addr();
+        // Without this handle the port closes the moment the thread ends, so hardly any client
+        // can get into a queue that nobody reads any more.
+        let kept = keep.then_some(socket);
+        // ...but it is usually waiting inside one already, and a connection ends that.
+        for _ in 0..5 {
+            if self.accept_ended.load(Ordering::Acquire) {
+                return kept;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        if let Ok(addr) = addr {
+            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+        }
+        kept
+    }
+}
+
 /// Running handle to Zinc's in-process background HTTP server.
 ///
 /// Dropping the handle signals shutdown, unblocks the listener loop, and joins the worker thread.
@@ -1771,8 +1849,10 @@ pub struct ConnectorServerHandle {
     preferred_port: u16,
     db_path: Option<String>,
     stop: Arc<AtomicBool>,
-    server: Arc<Server>,
-    retry_server: Arc<Mutex<Option<Arc<Server>>>>,
+    /// Finish what was accepted, then end; see [`Self::begin_drain`].
+    draining: Arc<AtomicBool>,
+    listening: Arc<Listening>,
+    retry_listening: Arc<Mutex<Option<Arc<Listening>>>>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     thread: Option<JoinHandle<()>>,
@@ -1800,9 +1880,8 @@ impl ConnectorServerHandle {
         ui_selection: Arc<UiSelectionState>,
         sessions: Arc<SessionManager>,
     ) -> Result<Self> {
-        let preferred_addr = format!("127.0.0.1:{}", cfg.port);
-        let server = match Server::http(&preferred_addr) {
-            Ok(srv) => srv,
+        let listening = match Listening::on(cfg.port) {
+            Ok(listening) => listening,
             Err(primary_err) => {
                 if cfg.fallback_ephemeral && cfg.port != 0 {
                     log::warn!(
@@ -1810,31 +1889,28 @@ impl ConnectorServerHandle {
                         cfg.port,
                         primary_err
                     );
-                    Server::http("127.0.0.1:0")
-                        .map_err(|e| anyhow::anyhow!("failed to bind fallback HTTP server: {e}"))?
+                    Listening::on(0).context("failed to bind fallback HTTP server")?
                 } else {
                     return Err(anyhow::anyhow!(
-                        "failed to bind local HTTP server on {}: {}",
-                        preferred_addr,
+                        "failed to bind local HTTP server on 127.0.0.1:{}: {}",
+                        cfg.port,
                         primary_err
                     ));
                 }
             }
         };
 
-        let port = match server.server_addr() {
-            ListenAddr::IP(sock) => sock.port(),
-            #[cfg(unix)]
-            ListenAddr::Unix(_) => 0,
-        };
+        let port = listening.port();
         let live_port = Arc::new(AtomicU16::new(port));
         let preferred_port = cfg.port;
-        let server = Arc::new(server);
-        let retry_server: Arc<Mutex<Option<Arc<Server>>>> = Arc::new(Mutex::new(None));
+        let listening = Arc::new(listening);
+        let retry_listening: Arc<Mutex<Option<Arc<Listening>>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
 
-        let worker_server = Arc::clone(&server);
+        let worker_listening = Arc::clone(&listening);
         let worker_stop = Arc::clone(&stop);
+        let worker_draining = Arc::clone(&draining);
         let worker_events = Arc::clone(&events);
         let worker_ui = Arc::clone(&ui_selection);
         let worker_sessions = Arc::clone(&sessions);
@@ -1844,8 +1920,9 @@ impl ConnectorServerHandle {
             .name(format!("zn-connector-http-{port}"))
             .spawn(move || {
                 native_impl::run_server_loop(
-                    worker_server,
+                    worker_listening,
                     worker_stop,
+                    worker_draining,
                     worker_events,
                     worker_ui,
                     worker_sessions,
@@ -1858,8 +1935,9 @@ impl ConnectorServerHandle {
             Some(native_impl::connector_security::retry_connector_port(
                 cfg.port,
                 Arc::clone(&live_port),
-                Arc::clone(&retry_server),
+                Arc::clone(&retry_listening),
                 Arc::clone(&stop),
+                Arc::clone(&draining),
                 Arc::clone(&events),
                 Arc::clone(&ui_selection),
                 Arc::clone(&sessions),
@@ -1874,8 +1952,9 @@ impl ConnectorServerHandle {
             preferred_port,
             db_path: cfg.db_path,
             stop,
-            server,
-            retry_server,
+            draining,
+            listening,
+            retry_listening,
             events,
             ui_selection,
             thread: Some(thread),
@@ -1985,18 +2064,45 @@ impl ConnectorServerHandle {
         std::mem::take(&mut *guard)
     }
 
+    /// Stops accepting connections. Those already accepted are still served; call
+    /// [`Self::finish_drain`] to wait for them. Closes the port, or with `keep` returns the
+    /// socket of the preferred port, still open, so that clients can wait in its queue.
+    pub(crate) fn begin_drain(&self, keep: bool) -> Option<std::net::TcpListener> {
+        self.draining.store(true, Ordering::SeqCst);
+        let retry = self
+            .retry_listening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let main = self.listening.stop_accepting(keep);
+        match retry {
+            Some(retry) => retry.stop_accepting(keep),
+            None => main.filter(|_| self.is_on_preferred_port()),
+        }
+    }
+
+    /// Waits until every accepted request is answered and the server threads have ended.
+    pub(crate) fn finish_drain(&mut self) {
+        for handle in [self.thread.take(), self.retry_thread.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = handle.join();
+        }
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
     /// Signal the server thread to exit and wait for it to finish cleanly.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.server.unblock();
-        if let Some(retry_srv) = self
-            .retry_server
+        self.listening.server.unblock();
+        if let Some(retry) = self
+            .retry_listening
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .cloned()
         {
-            retry_srv.unblock();
+            retry.server.unblock();
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -2206,6 +2312,7 @@ impl crate::ServicesManager {
 #[cfg(not(target_arch = "wasm32"))]
 mod native_impl {
     use super::*;
+    use crate::engine_activity::BusyHold;
     use std::sync::mpsc::{self, TrySendError};
     pub(super) mod connector_security;
     mod reader_access;
@@ -2249,6 +2356,11 @@ const BUFFERED_BODY_BYTES: usize = 1024;
 const MAX_UPLOADS: usize = 16;
 /// How long a stopping server waits for its workers.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+/// A draining server ends once nothing was asked or answered for this long: a client whose
+/// connection was just accepted has sent its request by then.
+const DRAIN_QUIET: Duration = Duration::from_millis(100);
+/// The longest a draining server waits for a request that does not finish.
+const DRAIN_LIMIT: Duration = Duration::from_secs(300);
 
 /// Which worker pool and SQLite connection serves a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2333,10 +2445,12 @@ struct Job {
     raw_query: Option<String>,
     /// The guards passed and the body is in `api`.
     admitted: bool,
+    /// Keeps an on-demand engine running until the answer is sent.
+    _busy: BusyHold,
 }
 
 impl Job {
-    fn new(request: Request) -> Self {
+    fn new(request: Request, busy: BusyHold) -> Self {
         let method = request.method().as_str().to_ascii_uppercase();
         let (path, raw_query) = match request.url().split_once('?') {
             Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
@@ -2361,6 +2475,7 @@ impl Job {
             raw_query,
             admitted: false,
             request,
+            _busy: busy,
         }
     }
 
@@ -2699,8 +2814,9 @@ fn join_workers(workers: Vec<JoinHandle<()>>) {
 /// fetch, therefore cannot stall reads. In-memory libraries have one connection, so all lanes
 /// share it through the writer lock. Request bodies are read before that lock is taken.
 pub(super) fn run_server_loop(
-    server: Arc<Server>,
+    listening: Arc<Listening>,
     stop: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     sessions: Arc<SessionManager>,
@@ -2782,11 +2898,30 @@ pub(super) fn run_server_loop(
         dialog: dialog_tx,
     })));
     let uploads = Arc::new(AtomicUsize::new(0));
+    let activity = Arc::clone(shared.ui_selection.activity());
+    let mut accept_ended: Option<std::time::Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
-        let request = match server.recv_timeout(Duration::from_millis(150)) {
+        let wait = match accept_ended {
+            Some(since) => {
+                let waited = since.elapsed();
+                if (waited >= DRAIN_QUIET && activity.idle_for() >= DRAIN_QUIET)
+                    || waited >= DRAIN_LIMIT
+                {
+                    break;
+                }
+                Duration::from_millis(20)
+            }
+            None => Duration::from_millis(150),
+        };
+        let request = match listening.server.recv_timeout(wait) {
             Ok(Some(req)) => req,
             Ok(None) => continue,
+            Err(_) if draining.load(Ordering::SeqCst) => {
+                listening.accept_ended.store(true, Ordering::Release);
+                accept_ended = Some(std::time::Instant::now());
+                continue;
+            }
             Err(e) => {
                 if !stop.load(Ordering::Relaxed) {
                     log::debug!("zn-services: HTTP recv loop ended: {e}");
@@ -2795,7 +2930,7 @@ pub(super) fn run_server_loop(
             }
         };
 
-        let job = Job::new(request);
+        let job = Job::new(request, activity.hold());
         if job.body_waits() {
             receive_upload(job, &queues, &uploads, &shared.ui_selection);
         } else {
@@ -2923,6 +3058,7 @@ fn route_request(
                 &json!({
                     "role": role,
                     "pid": std::process::id(),
+                    "leaving": ui_selection.handoff_requested(),
                 }),
             );
         }

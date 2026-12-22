@@ -142,19 +142,48 @@ Every frame in both directions has an 8-byte header followed by a UTF-8 payload:
 | Flag | Behavior |
 | --- | --- |
 | `zinc-gpui --serve [--db <library.sqlite>]` | Starts only the headless background services (`23119`, `23116`, `23120`) with no GPUI window. Exits cleanly when an interactive Zinc window requests handoff. |
+| `zinc-gpui --serve --on-demand [--db <library.sqlite>]` | The same engine, started by a request: takes the listening sockets systemd or launchd passes, and exits after 15 minutes without activity (`ZN_ENGINE_IDLE_SECS` overrides this in tests). |
 | `zinc-gpui --tray` | Starts Zinc with its system tray icon active and window hidden until opened from the tray or triggered by a dialog. |
 | `zinc-gpui --focus-dialog` | Internal wake flag spawned by `--serve` when a word processor requests an interactive dialog; brings up the dialog UI and relays the result back to the daemon. |
+
+`--serve` exits with 0 when it is done and also when another Zinc process already serves the ports, with 2 for bad arguments or when there is no library, and with 1 for any other failure. The Word add-in relies on this.
 
 ### Daemon ↔ GUI handoff protocol
 
 Two loopback-only internal routes on port `23120` coordinate handoff between `--serve` and the interactive GUI. Both reject any request carrying an `Origin` header or `Sec-Fetch-Site: cross-site` / `same-site`:
 
-- **`GET /api/internal/role`** — returns `{"role": "daemon"}` from `--serve` and `{"role": "app"}` from the interactive GUI.
+- **`GET /api/internal/role`** — returns `{"role": "daemon"}` from `--serve` and `{"role": "app"}` from the interactive GUI. `leaving` is `true` once a daemon was asked to hand over.
 - **`POST /api/internal/handoff`** — returns `200` on `--serve` (signalling the daemon to yield its ports and exit) and `409` on an interactive GUI process (never killing another interactive window).
 
-Before the daemon exits on handoff, it checks `has_active_integration_transaction()` and waits up to **5 minutes** for any in-flight word-processor transaction to finish (plus a **150 ms** grace window for the final `Document_complete` frame) so an active citation insert or refresh is never dropped mid-flight.
+Before the daemon exits on handoff, it checks `has_active_integration_transaction()` and waits up to **5 minutes** for any in-flight word-processor transaction to finish so an active citation insert or refresh is never dropped mid-flight. It then stops accepting connections, closes the ports, and answers every request it had already accepted before it exits (`ServicesManager::close_ports`).
 
 When `--serve` is running and a word processor requests a citation picker or Document Preferences dialog, `on_dialog_wake` spawns `zinc-gpui --focus-dialog` (debounced to once per 5 seconds). The woken GUI polls the Zinc dialog queue on the daemon, displays the native dialog, and posts the user's response back to the daemon so the open TCP transaction on port `23116` completes seamlessly.
+
+### Starting the engine on request
+
+`zotero_compat/on_demand.rs` registers the engine with the OS for the current user:
+
+| OS | Registration |
+| --- | --- |
+| **Linux** | `~/.config/systemd/user/zinc-engine.socket` (enabled under `sockets.target`) and `zinc-engine.service` |
+| **macOS** | `~/Library/LaunchAgents/org.zinc.app.engine.plist` with a `Sockets` entry |
+| **Windows**, Linux without systemd user services | None: `--serve` is registered to start at login instead, and closing the Zinc window hands over to it |
+
+While no Zinc process runs, the OS holds the listening sockets. A connection starts `--serve --on-demand`, which takes the sockets over (`listen_sockets.rs`), matching each to its server by port. The connection that started it waits in the socket's queue and is the first one served.
+
+**Idle exit.** Every HTTP request and every word-processor connection holds `EngineActivity` until it is answered. An open transaction or dialog, and a picker or dialog window the engine started, also count as activity. Another module keeps the engine running with `services.activity().hold()`. After 15 minutes without any of these, `ServicesManager::park_ports` stops accepting connections without closing the sockets, finishes what was already accepted, and the process exits. Clients that connect in the meantime stay in the queue, and the OS starts the next engine for them. If a transaction began in the last moment, the engine starts serving again on the same sockets.
+
+**Who has the ports.** Only one process can listen, so every change of owner has a fixed order:
+
+1. **The window or a plain `--serve` starts.** It first makes the OS stop listening (`systemctl --user stop zinc-engine.socket`). A running engine keeps its own handles, so nothing is cut off, and no new engine can start. Only then does it ask a running engine to hand over, wait for the port to close and bind all ports at once. Clients that connect from then on wait until its servers are ready. On macOS unloading the agent would end its engine, so there the engine hands over first.
+2. **It ends, in whatever way.** At step 1 it leaves a small `sh` process behind that waits on a pipe. The kernel closes the pipe when the process quits, crashes or is killed, and the helper then makes the OS listen again. It tries for five seconds, so another open Zinc window can take the ports first.
+3. **It ends because another Zinc process takes over** (**When Zinc closes: Background daemon**, or a handoff). It tells the helper to do nothing, and the next process repeats step 1.
+
+Two short gaps remain in which a connection is refused: between the engine closing the ports and the window binding them, and for about half a second after a window closes. If the helper is killed together with Zinc, for example when the whole session runs out of memory, the OS listens again at the next login or after the next Zinc window closes.
+
+**One engine at a time.** Port 23120 decides. A `--serve` that was not started by the OS binds it first. If another engine or the window answers there, it exits with 0; if that engine is leaving, it waits. An engine the OS started leaves the helper of step 2 behind when it stops for lack of use, in case a process that gave way to it had already made the OS stop listening.
+
+**The setting.** `engineOnDemand` is absent until the user decides. Until then the engine is registered only when Zotero is neither installed nor set up, because holding 23116 and 23119 would keep Zotero from using them. The window applies this at startup and on every change of the setting (`sync_registration`). Debug builds do not change the registration at startup.
 
 ### Persisted settings & start-at-login
 
@@ -166,7 +195,8 @@ Port and background preferences live in `<settings_dir>/zotero-compat.json`:
   "zoteroLocalApiEnabled": true,
   "wordProcessorPortEnabled": true,
   "backgroundMode": "off",
-  "startAtLogin": false
+  "startAtLogin": false,
+  "engineOnDemand": true
 }
 ```
 
