@@ -28,10 +28,10 @@ workspace-members = [
 # transitive crates above so shared deps like `bitflags` unify cleanly).
 [final-excludes]
 third-party = [
-    { name = "gpui-unofficial", path = "third_party/gpui" },
-    { name = "gpui-windows-gpui-unofficial", path = "third_party/gpui_windows" },
-    { name = "gpui-platform-gpui-unofficial" },
-    { name = "gpui-web-gpui-unofficial" },
-    { name = "gpui-util-gpui-unofficial" },
-    { name = "http-client-gpui-unofficial" },
+    { name = "gpui", path = "third_party/gpui" },
+    { name = "gpui_platform" },
+    { name = "gpui_platform_windows", path = "third_party/gpui_windows" },
+    { name = "gpui_platform_web" },
+    { name = "gpui_util" },
+    { name = "gpui_http_client" },
 ]
