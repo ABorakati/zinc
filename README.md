@@ -354,7 +354,9 @@ Download `Zinc-linux-x64.AppImage` (or `Zinc-0.8.1-linux-x64.tar.gz`), make it e
 
 ### macOS
 
-Download `Zinc-osx-arm64-Setup.pkg` (or `Zinc-osx-arm64-Portable.zip`; macOS 13 or later, Apple Silicon), install it or unzip and drag Zinc to Applications. It is not notarised yet, so open it the first time with right-click > **Open**. To update, install a newer release over it.
+Download `Zinc-osx-arm64-Setup.pkg` (or `Zinc-osx-arm64-Portable.zip`; macOS 13 or later, Apple Silicon), install it or unzip and drag Zinc to Applications. It is not notarised yet: if macOS blocks the first launch, open **System Settings > Privacy & Security** and click **Open Anyway**. To update, install a newer release over it.
+
+With [Homebrew](https://brew.sh): `brew install --cask aborakati/tap/zinc` (the same Apple Silicon app, with the same first-launch step).
 
 On Linux and macOS, the Microsoft Word COM add-in and the built-in Find Full Text sign-in window are Windows only. The unified **Zinc Web** browser extension and its bundled, auto-updating **`zinc-host`** (`org.zinc.connector_host`) native-messaging helper, the official Zotero Connector, the official LibreOffice Zotero plugin, WordCraft, Better BibTeX endpoints, Zotero 10's Local Web API v3, auto-update, and the background daemon / system tray all work on Windows, Linux and macOS (see [Existing Zotero plugins & tools](docs/user-guide/zotero-plugins.md)). All desktop packages are built via Velopack (`gpui-rs/scripts/package-velopack.ps1` on Windows and `gpui-rs/scripts/package-velopack-unix.sh` on Linux/macOS).
 

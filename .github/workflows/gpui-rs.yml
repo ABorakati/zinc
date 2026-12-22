@@ -1270,3 +1270,54 @@ jobs:
             exit 1
           fi
           gh release upload --clobber -- "$RELEASE_TAG" "${files[@]}"
+
+  # Points `brew install --cask aborakati/tap/zinc` at the release. HOMEBREW_TAP_TOKEN needs Contents read and write on
+  # ABorakati/homebrew-tap only; github.token cannot write to another repository. Prereleases and older versions leave
+  # the cask alone.
+  homebrew:
+    needs: release
+    if: "!cancelled() && needs.release.result == 'success'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Update the Homebrew cask
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          if [[ "$version" == *-* ]]; then
+            echo "$version is a prerelease; the cask stays as it is."
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::The HOMEBREW_TAP_TOKEN secret is not set, so the Homebrew cask was not updated."
+            exit 0
+          fi
+          path=repos/ABorakati/homebrew-tap/contents/Casks/zinc.rb
+          remote=$(gh api "$path")
+          jq -r .content <<<"$remote" | base64 -d > zinc.rb
+          current=$(sed -n 's/^  version "\(.*\)"$/\1/p' zinc.rb)
+          if [ "$(printf '%s\n' "$current" "$version" | sort -V | tail -n 1)" != "$version" ]; then
+            echo "The cask already has $current, which is newer than $version."
+            exit 0
+          fi
+          digest=$(GH_TOKEN="$READ_TOKEN" gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+            --jq '.assets[] | select(.name == "Zinc-osx-arm64-Portable.zip") | .digest')
+          sha="${digest#sha256:}"
+          if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::$RELEASE_TAG has no SHA-256 digest for Zinc-osx-arm64-Portable.zip."
+            exit 1
+          fi
+          cp zinc.rb zinc.rb.old
+          sed -i -e "s/^  version \".*\"$/  version \"$version\"/" -e "s/^  sha256 \".*\"$/  sha256 \"$sha\"/" zinc.rb
+          if cmp -s zinc.rb zinc.rb.old; then
+            echo "The cask is already up to date."
+            exit 0
+          fi
+          gh api --method PUT "$path" -f message="zinc $version" -f content="$(base64 -w0 zinc.rb)" \
+            -f sha="$(jq -r .sha <<<"$remote")" --silent
