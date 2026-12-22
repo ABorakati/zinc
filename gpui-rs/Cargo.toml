@@ -17,6 +17,7 @@ members = [
     "crates/zn-ui-settings",
     "crates/zn-gpui-app",
     "crates/zn-gpui-web",
+    "crates/zn-test-fixtures",
     "crates/zn-ui-tests",
     "crates/zn-bench",
     "crates/zn-vendor",

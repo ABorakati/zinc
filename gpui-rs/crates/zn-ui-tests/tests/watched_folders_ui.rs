@@ -35,7 +35,7 @@ use zn_ui_settings::{
 use zn_ui_state::{
     AppState, PersistedPrefs, ToastKind, WatchedFileAction, WatchedImportStatus,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 struct MockCrossrefHttp;
 

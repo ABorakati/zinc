@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use zn_ui_state::{
     AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZoteroKeyStore as _,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 /// A loopback `/keys/current` server: one reply per expected request, and the requests it saw.
 struct KeysServer {

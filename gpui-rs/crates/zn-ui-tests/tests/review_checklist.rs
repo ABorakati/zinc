@@ -36,7 +36,7 @@ use zn_ui_list::ItemsPaneView;
 use zn_ui_state::{
     ActiveDialog, AppState, CiteEngine, MenuAction, ShortcutRegistry, ToastKind,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 use zn_ui_theme::bind_text_input_keys;
 
 /// Primary modifier spelling for GPUI `simulate_keystrokes` on the active OS.

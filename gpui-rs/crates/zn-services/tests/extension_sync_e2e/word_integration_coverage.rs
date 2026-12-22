@@ -25,7 +25,7 @@
 use serde_json::{Value, json};
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_services::ServicesManager;
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -318,7 +318,7 @@ fn note_style_ibid_and_subsequent_follow_the_note_order_when_a_citation_moves() 
     let srv = Server::start("word-cov-ibid");
     // The full official Chicago notes style: the app's bundled "chicago-note-bibliography" is a
     // simplified template without ibid/subsequent rules, so it cannot show this behaviour.
-    let style: &str = include_str!("../../zn-cite-runtime/tests/fixtures/chicago-note.csl");
+    let style: &str = include_str!("../../../zn-cite-runtime/tests/fixtures/chicago-note.csl");
     let first = |id: &str, key: &str, n: u32| json!({ "id": id, "items": [{ "id": key }], "noteIndex": n });
 
     // note 1: Smith, note 2: Smith again (consecutive), note 3: Jones, note 4: Smith (not consecutive)
@@ -754,7 +754,7 @@ fn the_word_sidebar_requests_get_entries_with_ids_uncited_items_and_style_facts(
 
 /// Serves the document API on a throwaway library until killed, for running the Word sidebar's
 /// tests against the real app instead of their in-page stand-in:
-///   ZN_SERVE_WORD_SIDEBAR=1 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture
+///   ZN_SERVE_WORD_SIDEBAR=1 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-services --test extension_sync_e2e -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture
 ///   (then, in word/sidebar) ZN_CITE_API=<printed url> [ZN_CITE_ENGINE=citeproc-rs] bun test
 ///
 /// Without `ZN_SERVE_WORD_SIDEBAR=1`, this runs a bounded smoke check and exits cleanly so

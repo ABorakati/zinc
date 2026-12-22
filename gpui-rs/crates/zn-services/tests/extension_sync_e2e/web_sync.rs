@@ -52,7 +52,7 @@ use zn_sync::websync::keystore::MemoryKeyStore;
 use zn_sync::websync::service::{WebSyncOptions, WebSyncService};
 use zn_sync::websync::state::FilesMode;
 use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 
 const API_KEY: &str = "fake-zotero-api-key";
 const USER_ID: i64 = 42;

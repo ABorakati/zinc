@@ -13,7 +13,7 @@ use gpui::{
 use zn_gpui_app::ZincApp;
 use zn_ui_reader::{ReaderView, register_memory_pdf};
 use zn_ui_state::{ActiveTab, AppState, ReaderTabInfo};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,

@@ -15,7 +15,7 @@ use zn_db::db::libraries::{GroupInfo, USER_LIBRARY, library_of_item, upsert_grou
 use zn_services::FullTextMatch;
 use zn_ui_list::item_context_menu;
 use zn_ui_state::{AppState, MenuAction, PopupMenuItem, ToastKind};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn small_pdf() -> Vec<u8> {
     let mut pdf = b"%PDF-1.4\n".to_vec();

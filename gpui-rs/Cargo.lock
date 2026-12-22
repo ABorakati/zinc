@@ -11184,6 +11184,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
+ "hayro",
  "libc",
  "log",
  "quick_cache",
@@ -11194,6 +11195,7 @@ dependencies = [
  "velopack",
  "zn-base",
  "zn-bbt",
+ "zn-cite",
  "zn-cite-runtime",
  "zn-connector",
  "zn-connector-host",
@@ -11203,9 +11205,12 @@ dependencies = [
  "zn-gpui-workspace-hack",
  "zn-io",
  "zn-mcp",
+ "zn-notes",
  "zn-ops",
+ "zn-pdf-annot",
  "zn-search",
  "zn-sync",
+ "zn-test-fixtures",
  "zn-zport",
 ]
 
@@ -11233,6 +11238,17 @@ dependencies = [
  "zn-core-workspace-hack",
  "zn-db",
  "zn-epub",
+ "zn-search",
+]
+
+[[package]]
+name = "zn-test-fixtures"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "zn-base",
+ "zn-db",
  "zn-search",
 ]
 
@@ -11400,6 +11416,7 @@ dependencies = [
  "zn-services",
  "zn-speech",
  "zn-sync",
+ "zn-test-fixtures",
  "zn-tts",
  "zn-ui-theme",
  "zn-wasm-runtime",
@@ -11425,7 +11442,6 @@ dependencies = [
  "zn-db",
  "zn-gpui-app",
  "zn-gpui-workspace-hack",
- "zn-io",
  "zn-notes",
  "zn-ops",
  "zn-pdf-annot",
@@ -11434,6 +11450,7 @@ dependencies = [
  "zn-search",
  "zn-services",
  "zn-sync",
+ "zn-test-fixtures",
  "zn-ui-chrome",
  "zn-ui-itempane",
  "zn-ui-list",
@@ -11444,7 +11461,6 @@ dependencies = [
  "zn-ui-theme",
  "zn-ui-webview",
  "zn-wasm-runtime",
- "zn-zport",
 ]
 
 [[package]]
@@ -11521,6 +11537,7 @@ dependencies = [
  "zn-ops",
  "zn-plugin-sup",
  "zn-search",
+ "zn-test-fixtures",
 ]
 
 [[package]]

@@ -12,9 +12,8 @@ use gpui::{
 use zn_ui_reader::citations_overlay::PopoverAction;
 use zn_ui_reader::{LinkCardProbe, NormalizedRect, ReaderView, ReadingViewAction};
 use zn_ui_state::AppState;
-use zn_ui_tests::{
-    EnvIsolationGuard, TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, seed_keys,
-};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
+use zn_ui_tests::ZnTestHarness;
 
 /// The demo article has three A4 pages; its outline puts "References" on the second page at
 /// y = 605.77 pt from the bottom of 841.92 pt.

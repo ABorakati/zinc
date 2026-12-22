@@ -12,7 +12,8 @@ use gpui::TestAppContext;
 use zn_ui_state::{
     ActiveDialog, ActiveTab, GroupBy, LibraryView, MenuAction, QuickSearchMode, SortDir, ViewMode,
 };
-use zn_ui_tests::{TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, seed_keys};
+use zn_test_fixtures::{TempLibraryFixture, find_repo_demo_pdf, seed_keys};
+use zn_ui_tests::ZnTestHarness;
 use zn_ui_theme::tokens::{ColorSchemeId, ThemeMode, ThemeTokens};
 
 #[gpui::test]

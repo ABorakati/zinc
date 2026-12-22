@@ -2,7 +2,8 @@
 
 use gpui::TestAppContext;
 use zn_ui_state::QuickSearchMode;
-use zn_ui_tests::{TempLibraryFixture, ZnTestHarness, seed_keys};
+use zn_test_fixtures::{TempLibraryFixture, seed_keys};
+use zn_ui_tests::ZnTestHarness;
 
 #[gpui::test]
 fn a_search_that_hides_the_selected_paper_clears_the_selection_and_trash_skips_it(

@@ -19,7 +19,7 @@ use gpui::{
 use zn_ui_reader::{PdfDocumentData, ReadAloudProbe, ReaderView, register_memory_pdf};
 use zn_ui_settings::SettingsView;
 use zn_ui_state::AppState;
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 use zn_ui_theme::bind_text_input_keys;
 
 const WINDOW_W: f32 = 1200.0;

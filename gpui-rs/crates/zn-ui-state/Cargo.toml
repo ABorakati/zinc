@@ -49,6 +49,7 @@ zn-onnx = { workspace = true, optional = true }
 gpui = { workspace = true, features = ["test-support"] }
 zn-services = { path = "../zn-services", features = ["velopack"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
+zn-test-fixtures = { path = "../zn-test-fixtures" }
 
 [lints]
 workspace = true

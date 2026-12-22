@@ -26,7 +26,7 @@ use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::item_context_menu;
 use zn_ui_state::{AppState, MenuAction, PopupMenuItem, ToastKind};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const COL_KEY: &str = "COLMETA1";
 const REG_KEY: &str = "REGMETA1";

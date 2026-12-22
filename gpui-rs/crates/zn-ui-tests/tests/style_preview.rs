@@ -16,7 +16,7 @@ use zn_ui_state::{
     OnlineStylePreviewStatus, StyleFetcher, CITE_PREVIEW_MIN_PX, CITE_SIDE_BY_SIDE_MIN_PANE_PX,
     SETTINGS_NAV_WIDTH_PX, SPEED_SAMPLE_NOTE,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 type Calls = Arc<Mutex<Vec<String>>>;
 

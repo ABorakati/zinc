@@ -18,7 +18,7 @@ use zn_ui_state::{
     ActiveDialog, AppState, Collection, GroupBy, LibraryView, MenuAction, PopupMenuItem,
     QuickSearchMode, SavedSearchCondition, SavedSearchOptions,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 
 struct ListWithOverlays {
     list: Entity<ItemsPaneView>,

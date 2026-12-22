@@ -31,7 +31,7 @@ use zn_services::{
 };
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{ActiveTab, AppState, WebExtractorsStatus};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::ThemeMode;
 
 struct SettingsRig<'a> {

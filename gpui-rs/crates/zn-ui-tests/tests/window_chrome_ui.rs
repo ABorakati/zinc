@@ -12,7 +12,7 @@ use gpui::{
 use zn_gpui_app::{CloseRequest, ZincApp};
 use zn_ui_chrome::IntegrationDialogView;
 use zn_ui_state::{AppState, PersistedPrefs};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::window_chrome::resize_edges;
 use zn_ui_theme::{
     CloseWindow, MACOS_TRAFFIC_LIGHTS_INSET_PX, TopChromePlatform, WIN_CAPTION_BTN_W_PX,

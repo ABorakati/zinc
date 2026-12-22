@@ -36,7 +36,7 @@ use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, AttachmentKind, CardDensity, CardTileMode, GroupBy,
     MenuAction, SyncState, ToastKind, ViewMode, classify_attachment,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
 use zn_ui_theme::{ThemeMode, ThemeTokens, bind_text_input_keys};
 use zn_ui_webview::host::CreateHook;
 use zn_ui_webview::{WebTabKind, WebTabView, build_web_tab_url, is_web_tab_content_type};

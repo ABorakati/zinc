@@ -10,13 +10,12 @@ use zn_search::searches::store::{
     create_saved_search, get_saved_search, list_saved_searches, update_saved_search, SystemClock,
 };
 use zn_search::searches::types::{MatchMode, SavedSearch};
-use zn_ui_state::backend::saved_search_full::{
+use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
+
+use crate::backend::saved_search_full::{
     compile_def, editor_operator, extra_filter, preview, to_definition,
 };
-use zn_ui_state::{
-    SavedSearchCondition, SavedSearchDef as Definition, SavedSearchOptions,
-};
-use zn_ui_tests::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
+use crate::{SavedSearchCondition, SavedSearchDef as Definition, SavedSearchOptions};
 
 fn condition(field: &str, operator: &str, value: &str) -> SavedSearchCondition {
     SavedSearchCondition {

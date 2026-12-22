@@ -13,7 +13,7 @@ use zn_gpui_app::ZincApp;
 use zn_ui_state::{
     ActiveTab, AppState, QuickSearchMode, ReaderTabInfo, SplitTabOrientation, SplitTabPane,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const WINDOW_W: f32 = 1280.0;
 const WINDOW_H: f32 = 800.0;

@@ -14,7 +14,8 @@ use gpui::{
 use zn_ui_list::ItemsPaneView;
 use zn_ui_reader::{controls::ScrollMode, ReaderView};
 use zn_ui_state::{AppState, ViewMode};
-use zn_ui_tests::{find_repo_demo_pdf, seed_large_library, EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{find_repo_demo_pdf, EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::seed_large_library;
 use zn_ui_theme::MAX_STRETCH;
 
 const ITEMS: usize = 300;

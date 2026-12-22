@@ -68,7 +68,6 @@ mod reading_view_interactions;
 mod reference_updates;
 mod retrieve_pdf_metadata;
 mod review_checklist;
-mod saved_search_full;
 mod scenarios;
 mod settings_persistence;
 mod shortcut_editing;
@@ -83,15 +82,13 @@ mod trash_files;
 mod ui_harness;
 mod universal_cite_scanner_ui;
 mod watched_folders_ui;
-mod web_sync;
 mod webview_open_reentrancy;
 mod whats_new_ui;
 mod window_chrome_ui;
-mod word_integration_coverage;
 mod zotero_local_sync;
 
 /// Run a test body with a genuine `&mut gpui::App` backed by `#[gpui::test]`'s `TestAppContext`,
-/// serialized via [`zn_ui_tests::EnvIsolationGuard`].
+/// serialized via [`zn_test_fixtures::EnvIsolationGuard`].
 ///
 /// Unlike `gpui_platform::headless().run(...)`, `TestAppContext` runs on GPUI's pure-Rust
 /// `TestPlatform` + `TestDispatcher` on any worker thread, so tests run identically on macOS,
@@ -102,7 +99,7 @@ pub(crate) fn run_test_app<R>(
     cx: &mut gpui::TestAppContext,
     f: impl FnOnce(&mut gpui::App) -> R,
 ) -> R {
-    let _guard = zn_ui_tests::EnvIsolationGuard::enter(None);
+    let _guard = zn_test_fixtures::EnvIsolationGuard::enter(None);
     cx.set_global(zn_ui_theme::ThemeTokens::default());
     let result = {
         let mut app = cx.app.borrow_mut();
@@ -113,14 +110,14 @@ pub(crate) fn run_test_app<R>(
     result
 }
 
-/// Run a test body with an isolated [`zn_ui_tests::TempLibraryFixture`] and a genuine
+/// Run a test body with an isolated [`zn_test_fixtures::TempLibraryFixture`] and a genuine
 /// `&mut gpui::App` backed by `#[gpui::test]`'s `TestAppContext`.
 pub(crate) fn run_test_app_with_fixture<R>(
     cx: &mut gpui::TestAppContext,
-    fixture: zn_ui_tests::TempLibraryFixture,
-    f: impl FnOnce(&zn_ui_tests::TempLibraryFixture, &mut gpui::App) -> R,
+    fixture: zn_test_fixtures::TempLibraryFixture,
+    f: impl FnOnce(&zn_test_fixtures::TempLibraryFixture, &mut gpui::App) -> R,
 ) -> R {
-    let _guard = zn_ui_tests::EnvIsolationGuard::enter(Some(&fixture));
+    let _guard = zn_test_fixtures::EnvIsolationGuard::enter(Some(&fixture));
     cx.set_global(zn_ui_theme::ThemeTokens::default());
     let result = {
         let mut app = cx.app.borrow_mut();
