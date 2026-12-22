@@ -12,6 +12,8 @@ For each request `fetch` tries, in order: the MCP endpoint (`handleMcp`), the or
 
 `handleApi(req, db)` returns `null` for paths outside `/api`, so it can also be called directly. The app does this in `ZN_CORE_DIRECT=1` mode, with no socket.
 
+The Rust server keeps at most 64 connections open. When all are taken, a waiting client gets the place of the one unused the longest. It ends an unused connection after 10 seconds, and answers 408 when a request's headers take longer than 30 seconds. Headers over 64 KB get 431, and requests that break the rules of HTTP/1.1 get 400. The limits are constants at the top of `http_server.rs`.
+
 ### Loopback guard and origin check
 
 The server listens on loopback, but any web page in the user's browser can still send requests to it. `apiRequestRejected()` answers 403 with `{"error": "forbidden: <reason>"}` for:

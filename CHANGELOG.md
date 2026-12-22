@@ -34,6 +34,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Pasted citations in .docx and .odt files:** scanning a document now also updates rich citations that were pasted into it, in the text and in footnotes and endnotes. Only the citation's text changes.
 - **WordCraft:** the status bar no longer shows an error after a citation command that worked.
 - **LibreOffice:** switching a document between in-text and footnote styles sends the plugin the commands it knows, so the citations move.
+- **Zinc's local server:** a program that sends many requests at once, or does not read a large answer, can no longer stop Zinc from answering other programs.
 
 ## [0.8.1] - 2026-12-22
 
