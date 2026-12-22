@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Read;
-use tiny_http::{Request, Response, Server, StatusCode};
+use tiny_http::{Request, Response, StatusCode};
 use zn_base::http::api_request_rejected;
 use zn_base::types::{ApiRequest, ApiResponse};
 
@@ -166,8 +166,9 @@ pub(super) fn attach_cors_headers(req: &ApiRequest, res: &mut ApiResponse) {
 pub(crate) fn retry_connector_port(
     preferred_port: u16,
     live_port: Arc<AtomicU16>,
-    retry_server_slot: Arc<Mutex<Option<Arc<Server>>>>,
+    retry_slot: Arc<Mutex<Option<Arc<Listening>>>>,
     stop: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     sessions: Arc<SessionManager>,
@@ -176,24 +177,24 @@ pub(crate) fn retry_connector_port(
     thread::Builder::new()
         .name(format!("zn-connector-port-retry-{preferred_port}"))
         .spawn(move || {
-            let address = format!("127.0.0.1:{preferred_port}");
-            while !stop.load(Ordering::Relaxed) {
-                if let Ok(server) = Server::http(&address) {
-                    if stop.load(Ordering::SeqCst) {
-                        return;
-                    }
-                    let server = Arc::new(server);
+            let ending = || stop.load(Ordering::SeqCst) || draining.load(Ordering::SeqCst);
+            while !ending() {
+                if let Ok(listening) = Listening::on(preferred_port) {
+                    let listening = Arc::new(listening);
                     {
-                        let mut slot = retry_server_slot
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        *slot = Some(Arc::clone(&server));
+                        // Checked under the lock: a drain that starts later finds the server here.
+                        let mut slot = retry_slot.lock().unwrap_or_else(|e| e.into_inner());
+                        if ending() {
+                            return;
+                        }
+                        *slot = Some(Arc::clone(&listening));
                     }
                     live_port.store(preferred_port, Ordering::SeqCst);
                     log::info!("zn-services: acquired preferred port {preferred_port}");
                     super::run_server_loop(
-                        server,
+                        listening,
                         stop,
+                        draining,
                         events,
                         ui_selection,
                         sessions,
@@ -202,7 +203,7 @@ pub(crate) fn retry_connector_port(
                     return;
                 }
                 for _ in 0..5 {
-                    if stop.load(Ordering::Relaxed) {
+                    if ending() {
                         return;
                     }
                     thread::sleep(Duration::from_millis(50));

@@ -19,11 +19,15 @@ pub mod bbt_service;
 pub mod db_watcher;
 pub mod doc_watch_service;
 pub mod duplicates_service;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod engine_activity;
 pub mod favicon_cache;
 pub mod fulltext_finder;
 pub mod fulltext_sources;
 pub mod http_client;
 pub mod integrations;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod listen_sockets;
 pub mod live_bib_service;
 pub mod local_auth;
 pub mod oauth_and_mendeley;
@@ -128,6 +132,13 @@ pub use watched_folder::{
 pub use word_processor_server::{
     DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use engine_activity::{BusyHold, EngineActivity};
+#[cfg(not(target_arch = "wasm32"))]
+pub use listen_sockets::ListenSockets;
+pub use zotero_compat::on_demand;
+#[cfg(not(target_arch = "wasm32"))]
+pub use zotero_compat::open_child_windows;
 pub use zotero_compat::{
     BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
     answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
@@ -722,6 +733,62 @@ impl ServicesManager {
         if let Some(mut handle) = self.connector.take() {
             handle.stop();
         }
+    }
+
+    /// What the engine is doing: hold it to keep an on-demand engine from stopping.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn activity(&self) -> &Arc<EngineActivity> {
+        self.ui_selection.activity()
+    }
+
+    /// Stops every server for good: gives up the ports at once, then finishes the requests that
+    /// were already accepted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close_ports(&mut self) {
+        let word_processor = self.word_processor.take();
+        if let Some(handle) = &word_processor {
+            handle.begin_drain();
+        }
+        // The API port last: whoever takes over waits for that one to close.
+        let servers = [self.connector.take(), self.api_server.take()];
+        for handle in servers.iter().flatten() {
+            handle.begin_drain(false);
+        }
+        if let Some(mut handle) = word_processor {
+            drop(handle.finish_drain());
+        }
+        for mut handle in servers.into_iter().flatten() {
+            handle.finish_drain();
+        }
+    }
+
+    /// Stops every server but keeps the ports: requests already accepted are finished, later
+    /// clients wait in the returned sockets' queues. Offer those to start serving again, or let
+    /// them go when systemd or launchd holds the same sockets and starts the next engine.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn park_ports(&mut self) -> ListenSockets {
+        let mut sockets = ListenSockets::default();
+        // The word-processor port first: a transaction that began just now needs the HTTP ports
+        // for its dialog, so they stay open until it ends.
+        if let Some(socket) = self
+            .word_processor
+            .take()
+            .and_then(|mut handle| handle.finish_drain())
+        {
+            sockets.push(socket);
+        }
+        let servers = [self.api_server.take(), self.connector.take()];
+        for socket in servers
+            .iter()
+            .flatten()
+            .filter_map(|server| server.begin_drain(true))
+        {
+            sockets.push(socket);
+        }
+        for mut handle in servers.into_iter().flatten() {
+            handle.finish_drain();
+        }
+        sockets
     }
 
     /// Update the live UI selection snapshot served by `GET /api/ui/selection` and used by

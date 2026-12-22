@@ -1,6 +1,8 @@
 //! Zotero port compatibility settings, live port status classification,
 //! cross-platform start-at-login registration, and daemon/GUI handoff helpers.
 
+pub mod on_demand;
+
 use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,7 +20,7 @@ use std::process::{Command, Stdio};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +80,10 @@ pub struct ZoteroCompatSettings {
     pub background_mode: BackgroundServiceMode,
     /// Register Zinc background service to start automatically at OS login.
     pub start_at_login: bool,
+    /// Start the citation engine when an app needs it. Until the user decides, this follows
+    /// [`Self::engine_on_demand_enabled`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_on_demand: Option<bool>,
     /// Show a startup notification when the Word add-in or Browser connector is not installed.
     pub prompt_missing_connectors: bool,
 }
@@ -90,8 +96,18 @@ impl Default for ZoteroCompatSettings {
             word_processor_port_enabled: true,
             background_mode: BackgroundServiceMode::Off,
             start_at_login: false,
+            engine_on_demand: None,
             prompt_missing_connectors: true,
         }
+    }
+}
+
+impl ZoteroCompatSettings {
+    /// Whether apps may start the citation engine. Unless the user chose, only when Zotero is not
+    /// on this computer: the engine's ports are Zotero's.
+    pub fn engine_on_demand_enabled(&self) -> bool {
+        self.engine_on_demand
+            .unwrap_or_else(|| !on_demand::zotero_on_this_computer())
     }
 }
 
@@ -305,34 +321,42 @@ fn escape_xml(raw: &str) -> String {
     out
 }
 
-/// Build a valid macOS LaunchAgent `.plist` XML document for `org.zinc.app.service`.
-pub fn macos_launch_agent_plist(exe: &Path, mode: BackgroundServiceMode) -> String {
+/// The `ProgramArguments` entry of a LaunchAgent that runs `exe` with `args`.
+fn plist_program_arguments(exe: &Path, args: &[&str]) -> String {
     let escaped_exe = escape_xml(&exe.to_string_lossy());
-    let mut program_args = format!("    <string>{escaped_exe}</string>\n");
-    for arg in launch_args_for_mode(mode) {
+    let mut out = format!(
+        "  <key>ProgramArguments</key>\n  <array>\n    <string>{escaped_exe}</string>\n"
+    );
+    for arg in args {
         let escaped_arg = escape_xml(arg);
-        program_args.push_str(&format!("    <string>{escaped_arg}</string>\n"));
+        out.push_str(&format!("    <string>{escaped_arg}</string>\n"));
     }
+    out.push_str("  </array>\n");
+    out
+}
+
+/// A LaunchAgent `.plist` document with `label` and the given entries.
+fn plist_document(label: &str, entries: &str) -> String {
     [
         r#"<?xml version="1.0" encoding="UTF-8"?>"#,
         r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
         r#"<plist version="1.0">"#,
         "<dict>",
         "  <key>Label</key>",
-        &format!("  <string>{MACOS_LAUNCH_AGENT_LABEL}</string>"),
-        "  <key>ProgramArguments</key>",
-        "  <array>",
-        program_args.trim_end_matches('\n'),
-        "  </array>",
-        "  <key>RunAtLoad</key>",
-        "  <true/>",
-        "  <key>KeepAlive</key>",
-        "  <false/>",
+        &format!("  <string>{label}</string>"),
+        entries.trim_end_matches('\n'),
         "</dict>",
         "</plist>",
         "",
     ]
     .join("\n")
+}
+
+/// Build a valid macOS LaunchAgent `.plist` XML document for `org.zinc.app.service`.
+pub fn macos_launch_agent_plist(exe: &Path, mode: BackgroundServiceMode) -> String {
+    let mut entries = plist_program_arguments(exe, launch_args_for_mode(mode));
+    entries.push_str("  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <false/>\n");
+    plist_document(MACOS_LAUNCH_AGENT_LABEL, &entries)
 }
 
 /// Format the Windows `HKCU\...\Run` command-line value (`"<exe>" --serve` or `"<exe>" --tray`).
@@ -355,19 +379,24 @@ where
     current_exe().context("failed to determine current executable path")
 }
 
-/// Register or unregister Zinc's background service at OS login using the current executable.
+/// The path to register with the OS for starting this Zinc later.
 ///
 /// On Linux AppImage launches, prefers `$APPIMAGE` over `std::env::current_exe()` so the
-/// persisted autostart entry does not point at an ephemeral `/tmp/.mount_*` path.
+/// persisted entry does not point at an ephemeral `/tmp/.mount_*` path.
+#[cfg(not(target_arch = "wasm32"))]
+fn stable_exe_path() -> anyhow::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    let appimage = std::env::var("APPIMAGE").ok();
+    #[cfg(not(target_os = "linux"))]
+    let appimage: Option<String> = None;
+    resolve_start_at_login_exe_with(appimage.as_deref(), std::env::current_exe)
+}
+
+/// Register or unregister Zinc's background service at OS login using the current executable.
 pub fn apply_start_at_login(enabled: bool, mode: BackgroundServiceMode) -> anyhow::Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        #[cfg(target_os = "linux")]
-        let appimage = std::env::var("APPIMAGE").ok();
-        #[cfg(not(target_os = "linux"))]
-        let appimage: Option<String> = None;
-        let exe = resolve_start_at_login_exe_with(appimage.as_deref(), std::env::current_exe)?;
-        apply_start_at_login_for_exe(enabled, mode, &exe)
+        apply_start_at_login_for_exe(enabled, mode, &stable_exe_path()?)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -393,12 +422,7 @@ pub fn apply_start_at_login_for_exe(
     }
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var("HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .context("HOME environment variable is not set")?;
-        let agents_dir = PathBuf::from(home).join("Library").join("LaunchAgents");
-        apply_macos_launch_agent_in(&agents_dir, enabled, mode, exe)
+        apply_macos_launch_agent_in(&macos_launch_agents_dir()?, enabled, mode, exe)
     }
     #[cfg(all(
         not(target_arch = "wasm32"),
@@ -406,28 +430,31 @@ pub fn apply_start_at_login_for_exe(
         not(target_os = "macos")
     ))]
     {
-        let autostart_dir = linux_autostart_dir()?;
+        let autostart_dir = xdg_config_dir()?.join("autostart");
         apply_linux_autostart_in(&autostart_dir, enabled, mode, exe)
     }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "windows"),
-    not(target_os = "macos")
-))]
-fn linux_autostart_dir() -> anyhow::Result<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Ok(PathBuf::from(trimmed).join("autostart"));
-        }
-    }
-    let home = std::env::var("HOME")
+#[cfg(not(target_arch = "wasm32"))]
+fn user_home() -> anyhow::Result<PathBuf> {
+    std::env::var("HOME")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .context("HOME environment variable is not set")?;
-    Ok(PathBuf::from(home).join(".config").join("autostart"))
+        .map(PathBuf::from)
+        .context("HOME environment variable is not set")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn macos_launch_agents_dir() -> anyhow::Result<PathBuf> {
+    Ok(user_home()?.join("Library").join("LaunchAgents"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn xdg_config_dir() -> anyhow::Result<PathBuf> {
+    match std::env::var("XDG_CONFIG_HOME") {
+        Ok(xdg) if !xdg.trim().is_empty() => Ok(PathBuf::from(xdg.trim())),
+        _ => Ok(user_home()?.join(".config")),
+    }
 }
 
 /// Write or remove the XDG `.desktop` autostart entry inside `autostart_dir`.
@@ -630,26 +657,53 @@ fn read_http_response(stream: &mut TcpStream) -> Option<(u16, String)> {
     parse_http_response(&buf, false)
 }
 
+/// The Zinc process that answers on the API port.
 #[cfg(not(target_arch = "wasm32"))]
-fn is_daemon_role_response(status: u16, body: &str) -> bool {
-    if !(200..300).contains(&status) {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s == "daemon"))
-        .unwrap_or(false)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortOwner {
+    /// The desktop app.
+    App,
+    /// A `--serve` engine; `leaving` once it was asked to hand the ports over.
+    Engine { leaving: bool },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn is_app_role_response(status: u16, body: &str) -> bool {
+fn parse_role_response(status: u16, body: &str) -> Option<PortOwner> {
     if !(200..300).contains(&status) {
-        return false;
+        return None;
     }
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(|s| s == "app"))
-        .unwrap_or(false)
+    let answer = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    match answer.get("role")?.as_str()? {
+        "app" => Some(PortOwner::App),
+        "daemon" => Some(PortOwner::Engine {
+            leaving: answer
+                .get("leaving")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        }),
+        _ => None,
+    }
+}
+
+/// Asks `GET /api/internal/role` on `127.0.0.1:{api_port}` which Zinc process has the port.
+/// `None` if the port is 0 or closed, nothing answers within 750 ms, or it is not Zinc.
+#[cfg(not(target_arch = "wasm32"))]
+fn port_owner(api_port: u16) -> Option<PortOwner> {
+    if api_port == 0 {
+        return None;
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
+    let io_timeout = Duration::from_millis(750);
+    let mut stream = TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT).ok()?;
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
+    let req = format!(
+        "GET /api/internal/role HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    stream.flush().ok()?;
+    let (status, body) = read_http_response(&mut stream)?;
+    parse_role_response(status, &body)
 }
 
 /// Fast TCP connect timeout for `127.0.0.1` loopback probes.
@@ -670,30 +724,7 @@ const LOOPBACK_CONNECT_TIMEOUT: Duration = Duration::from_millis(25);
 pub fn is_desktop_app_running(api_port: u16) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if api_port == 0 {
-            return false;
-        }
-        let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
-        let io_timeout = Duration::from_millis(750);
-
-        let mut stream = match TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT) {
-            Ok(stream) => stream,
-            Err(_) => return false,
-        };
-        let _ = stream.set_read_timeout(Some(io_timeout));
-        let _ = stream.set_write_timeout(Some(io_timeout));
-
-        let req = format!(
-            "GET /api/internal/role HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nConnection: close\r\n\r\n"
-        );
-        if stream.write_all(req.as_bytes()).is_err() || stream.flush().is_err() {
-            return false;
-        }
-
-        let Some((status, body)) = read_http_response(&mut stream) else {
-            return false;
-        };
-        is_app_role_response(status, &body)
+        port_owner(api_port) == Some(PortOwner::App)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -711,35 +742,11 @@ pub fn is_desktop_app_running(api_port: u16) -> bool {
 pub fn signal_daemon_handoff(api_port: u16) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if api_port == 0 {
+        if !matches!(port_owner(api_port), Some(PortOwner::Engine { .. })) {
             return false;
         }
         let addr = SocketAddr::from(([127, 0, 0, 1], api_port));
         let io_timeout = Duration::from_millis(750);
-
-        let mut role_stream = match TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT) {
-            Ok(stream) => stream,
-            Err(_) => return false,
-        };
-        let _ = role_stream.set_read_timeout(Some(io_timeout));
-        let _ = role_stream.set_write_timeout(Some(io_timeout));
-
-        let get_req = format!(
-            "GET /api/internal/role HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\nConnection: close\r\n\r\n"
-        );
-        if role_stream.write_all(get_req.as_bytes()).is_err() {
-            return false;
-        }
-        let _ = role_stream.flush();
-
-        let Some((status, body)) = read_http_response(&mut role_stream) else {
-            return false;
-        };
-        drop(role_stream);
-
-        if !is_daemon_role_response(status, &body) {
-            return false;
-        }
 
         let mut handoff_stream = match TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT) {
             Ok(stream) => stream,
@@ -797,7 +804,7 @@ pub fn request_daemon_handoff(api_port: u16) -> bool {
                 return false;
             }
             let remaining = deadline.saturating_duration_since(now);
-            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -883,7 +890,10 @@ pub fn poll_remote_daemon_dialog(api_port: u16) -> Option<crate::PendingIntegrat
         let role_resp = agent.get(&role_url).call().ok()?;
         let role_status = role_resp.status().as_u16();
         let role_body = role_resp.into_body().read_to_string().ok()?;
-        if !is_daemon_role_response(role_status, &role_body) {
+        if !matches!(
+            parse_role_response(role_status, &role_body),
+            Some(PortOwner::Engine { .. })
+        ) {
             return None;
         }
 
@@ -996,12 +1006,23 @@ pub fn answer_remote_daemon_dialog(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+static OPEN_CHILDREN: AtomicUsize = AtomicUsize::new(0);
+
+/// Pickers, dialogs and other Zinc processes that this process started and that still run.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_child_windows() -> usize {
+    OPEN_CHILDREN.load(Ordering::SeqCst)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn spawn_detached(exe: &Path, args: &[&str]) -> anyhow::Result<()> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    cmd.envs(on_demand::missing_desktop_env());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1009,9 +1030,20 @@ fn spawn_detached(exe: &Path, args: &[&str]) -> anyhow::Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
     }
-    let _child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {}", exe.display()))?;
+    OPEN_CHILDREN.fetch_add(1, Ordering::SeqCst);
+    let waiting = std::thread::Builder::new()
+        .name("zn-child-wait".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+            OPEN_CHILDREN.fetch_sub(1, Ordering::SeqCst);
+        });
+    if waiting.is_err() {
+        OPEN_CHILDREN.fetch_sub(1, Ordering::SeqCst);
+    }
     Ok(())
 }
 
@@ -1204,6 +1236,7 @@ mod tests {
             word_processor_port_enabled: false,
             background_mode: BackgroundServiceMode::SystemTray,
             start_at_login: true,
+            engine_on_demand: Some(false),
             prompt_missing_connectors: false,
         };
         let json = serde_json::to_string(&custom).expect("serialize settings");
@@ -1237,6 +1270,7 @@ mod tests {
             word_processor_port_enabled: true,
             background_mode: BackgroundServiceMode::HeadlessDaemon,
             start_at_login: true,
+            engine_on_demand: Some(true),
             prompt_missing_connectors: false,
         };
         save_zotero_compat_settings_in(&nested, &saved).expect("save settings");
@@ -1438,6 +1472,18 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_picker_window_counts_as_open_until_it_closes() {
+        spawn_detached(Path::new("/bin/sh"), &["-c", "sleep 0.5"]).expect("start");
+        assert!(open_child_windows() > 0);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while open_child_windows() > 0 {
+            assert!(Instant::now() < deadline, "the closed window still counts");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn wake_debounce_allows_after_interval() {
@@ -1534,6 +1580,10 @@ mod tests {
         .expect("start local connector server");
         let port = server.port();
 
+        // A server that just started opens its library first, which can take longer than one
+        // probe waits when all tests run at once.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while port_owner(port).is_none() && Instant::now() < deadline {}
         assert!(is_desktop_app_running(port));
         ui.set_is_daemon(true);
         assert!(!is_desktop_app_running(port));

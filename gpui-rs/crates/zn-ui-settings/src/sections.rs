@@ -1337,7 +1337,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         keywords: &[
             "zotero", "port", "23119", "23116", "local api", "plugins",
             "libreoffice", "wordcraft", "obsidian", "background", "daemon",
-            "tray", "login", "autostart", "closed",
+            "tray", "login", "autostart", "closed", "citation engine", "on demand",
         ],
     },
     SettingMeta {

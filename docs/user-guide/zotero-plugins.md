@@ -38,13 +38,22 @@ Open **Settings** (**Ctrl+,**) > **Integrations** to see live port status and co
 | **Enable Zotero 10 Local API (`/api/users/0`)** | On | Serves Zotero 10's read-only Local Web API v3 on port 23119 (and on Zinc's local API port 23120). When active, shows `http://127.0.0.1:23119/api/users/0/items` with a **Copy URL** button. |
 | **Use Zotero's Word Processor port (23116)** | On | Lets the official LibreOffice Zotero plugin and WordCraft insert and refresh citations directly from Zinc. |
 | **When Zinc closes** | Quit completely | Chooses whether closing the window stops Zinc completely, hands off to a tiny **Background daemon**, or keeps Zinc in the **System tray**. |
+| **Start Zinc's citation engine when an app needs it** | On, or off when Zotero is on your computer | Lets Word, LibreOffice, WordCraft and your browser use your library while Zinc is closed. See [below](#citing-while-zinc-is-closed). |
 | **Start background service at login** | Off | Automatically starts Zinc's background service when you sign in so Zotero plugins work before you open the window. |
+
+## Citing while Zinc is closed
+
+With **Start Zinc's citation engine when an app needs it** on, you do not have to open Zinc before you cite. When Word, LibreOffice, WordCraft or your browser asks for Zinc, your computer starts a small engine without a window. It stops by itself after 15 minutes without use. When you open Zinc, the window takes over from the engine, and when you close it your computer waits for the next request again.
+
+- **With Zotero on your computer** the switch starts off, because both programs use ports 23119 and 23116 and only one can have them. If you turn it on, Zotero's browser and word-processor plugins reach Zinc instead of Zotero, even while Zinc is closed. Turn it off to give the ports back.
+- **On Linux** this needs systemd, which most distributions use. On other systems, and **on Windows**, nothing can start the engine on request. There it starts when you sign in and keeps running, and closing the Zinc window leaves it running. If you choose **Quit** from the menu, it starts again the next time you sign in or open and close Zinc.
+- **Before you delete Zinc**, turn the switch off so that your computer stops listening for it.
 
 ## Keeping plugins working when the window is closed
 
-By default, closing Zinc stops its local ports. Under **Settings > Integrations > When Zinc closes**, you can keep your Zotero plugins working even with the main window closed:
+Under **Settings > Integrations > When Zinc closes**, you choose what happens to Zinc itself:
 
-- **Quit completely** (default): Closes Zinc and frees ports 23119 and 23116 immediately. On macOS the red close button only closes the window and Zinc stays in the Dock, as Mac apps do: click its Dock icon to bring the library back, and choose **Quit Zinc** (`Cmd+Q`) to stop Zinc and free the ports.
+- **Quit completely** (default): Closes Zinc. Ports 23119 and 23116 are free for other programs, unless apps may start the citation engine (see above). On macOS the red close button only closes the window and Zinc stays in the Dock, as Mac apps do: click its Dock icon to bring the library back, and choose **Quit Zinc** (`Cmd+Q`) to stop Zinc and free the ports.
 - **Background daemon**: Closes the desktop window and keeps a lightweight headless service running in the background. Browser saves, Local API reads, Better BibTeX exports and word-processor refreshes keep working without a window on screen. If LibreOffice or WordCraft asks for a citation picker or Document Preferences dialog, Zinc opens only a compact floating picker window—leaving the main library closed—and exits the picker cleanly once your citation is inserted while the background daemon stays running. Reopening Zinc takes the ports back from the daemon cleanly (waiting for any in-progress citation update to finish first).
 - **System tray**: Keeps Zinc tucked in your taskbar tray (Windows), menu bar (macOS) or desktop panel tray (Linux GNOME, KDE and COSMIC) for instant reopening and interactive citation dialogs. Triggering a citation opens only the standalone floating picker window while the main library stays minimized in the tray. Hovering the tray icon shows which ports are active; its menu offers **Open Zinc**, **Integrations Settings…** and **Quit Zinc**.
 

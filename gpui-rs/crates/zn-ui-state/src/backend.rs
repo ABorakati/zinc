@@ -4787,16 +4787,26 @@ impl AppState {
                 cx,
             );
         }
-        if let Err(err) =
-            zn_services::apply_start_at_login(settings.start_at_login, settings.background_mode)
-        {
-            self.toast(
-                "Could not update start-at-login setting",
-                Some(err.to_string()),
-                ToastKind::Error,
-                cx,
-            );
-        }
+        // Telling the system can take a moment, so not on the UI thread.
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let synced = cx
+                .background_executor()
+                .spawn(async { zn_services::on_demand::sync_registration() })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                if let Err(err) = synced {
+                    st.toast(
+                        "Could not change how Zinc starts in the background",
+                        Some(format!("{err:#}")),
+                        ToastKind::Error,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         let _ = self.refresh_service_status();
         if !settings.prompt_missing_connectors {
             self.connector_setup_notice = None;
@@ -5447,6 +5457,12 @@ impl AppState {
         {
             self.services_rt.connector_probe_started = true;
             self.refresh_integrations_status(true, cx);
+        }
+        // 1e. Let apps start the citation engine once this window is closed, now that there is a
+        // library for it to serve.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.is_demo && !matches!(self.open_dialog, Some(ActiveDialog::FirstRun)) {
+            zn_services::on_demand::sync_registration_once();
         }
         if self.services.take_open_cite_picker_requested() {
             self.open_universal_cite_picker(cx);
