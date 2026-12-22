@@ -14,6 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 - **Citing with Zinc closed:** the Citation Manager finds every item in your library instead of the first 60, and **Insert** pastes into your document. While it is open, Word and the browser can still reach Zinc's background service.
 - **Copied citations on Linux:** they stay on the clipboard after Zinc closes, and formatted and plain text are copied together without installing `wl-clipboard`.
+- **Copy Citation and Copy Bibliography:** they copy formatted text together with plain text, so italics survive in Word and other word processors, and Zinc can refresh a copied citation later.
 - **Refresh Clipboard:** links and italics are kept, and citations with generated citation keys are found.
 - **Shortcut status on COSMIC:** Settings now says that the desktop does not allow the global citation shortcut.
 - **Citation Manager on Sway:** the window grows when you choose an item, so its buttons are visible.

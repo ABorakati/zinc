@@ -2,6 +2,8 @@
 //! returns at once with a "formatting" state, the result lands later, outdated results are
 //! dropped, and with "compare all" off only the chosen engine runs.
 
+use std::sync::{Arc, Mutex};
+
 use gpui::{AppContext as _, Entity, TestAppContext};
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{AppState, CiteEngine, CitePreviewResult};
@@ -145,6 +147,64 @@ fn preview_follows_the_selected_item_while_settings_show_citations(cx: &mut Test
     cx.run_until_parked();
     let citation = active_citation(cx, &r.state);
     assert!(citation.contains("Sobo"), "preview should follow the selection, got {citation}");
+}
+
+#[gpui::test]
+fn library_copies_are_formatted_and_plain_together(cx: &mut TestAppContext) {
+    type Copies = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    for engine in [CiteEngine::CiteprocRs, CiteEngine::Hayagriva] {
+        let r = rig(cx, false);
+        let copies = Copies::default();
+        let sink = Arc::clone(&copies);
+        r.state.update(cx, |s, _| {
+            s.cite_engine = engine;
+            s.set_rich_clipboard_writer(Arc::new(move |plain, html| {
+                sink.lock().unwrap().push((plain.to_owned(), html.map(str::to_owned)));
+                true
+            }));
+        });
+
+        r.state.update(cx, |s, cx| s.copy_citation(seed_keys::ITEM_LANCET, false, cx));
+        cx.run_until_parked();
+        let (plain, html) = copies.lock().unwrap().pop().expect("citation copied");
+        assert!(plain.contains("Patel") && !plain.contains('<'), "{engine:?}: {plain}");
+        let html = html.expect("a citation is copied with its formatted text");
+        assert_eq!(html.matches("<a ").count(), 1, "{engine:?}: {html}");
+        let href = html.split('"').nth(1).unwrap_or_default();
+        let cited = zn_cite_runtime::decode_zn_cite_href(href).expect("a refreshable link");
+        assert_eq!(cited[0].id, seed_keys::ITEM_LANCET);
+        assert_ne!(cited[0].citekey, seed_keys::ITEM_LANCET, "the link names the citation key");
+
+        r.state.update(cx, |s, cx| s.copy_citation(seed_keys::ITEM_LANCET, true, cx));
+        cx.run_until_parked();
+        let (plain, html) = copies.lock().unwrap().pop().expect("bibliography copied");
+        assert!(plain.contains("Patel") && !plain.contains("<i>"), "{engine:?}: {plain}");
+        let html = html.expect("a reference list is copied with its formatted text");
+        assert!(html.contains("Patel") && !html.contains("#zn-cite:"), "{engine:?}: {html}");
+        assert!(copies.lock().unwrap().is_empty(), "each copy is written once");
+        assert!(
+            cx.read_from_clipboard().is_none(),
+            "a second, plain-text copy would replace the rich one"
+        );
+    }
+}
+
+#[gpui::test]
+fn copied_citation_keys_have_no_formatted_text(cx: &mut TestAppContext) {
+    let r = rig(cx, false);
+    let formatted = Arc::new(Mutex::new(None));
+    let sink = Arc::clone(&formatted);
+    r.state.update(cx, |s, cx| {
+        s.set_rich_clipboard_writer(Arc::new(move |_, html| {
+            *sink.lock().unwrap() = html.map(str::to_owned);
+            false
+        }));
+        s.copy_citation_keys(&[seed_keys::ITEM_LANCET.to_owned()], cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(*formatted.lock().unwrap(), None);
+    let copied = cx.read_from_clipboard().and_then(|c| c.text()).expect("a citation key");
+    assert!(copied.to_lowercase().contains("patel"), "{copied}");
 }
 
 #[gpui::test]

@@ -50,7 +50,7 @@ pub type SystemPasteFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Put one copy on the clipboard. The native writer keeps both forms and outlives Zinc, so
 /// GPUI's own plain-text copy, which would replace it, is only the fallback.
-fn write_clipboard(
+pub(super) fn write_clipboard(
     writer: Option<&RichClipboardWriter>,
     plain: &str,
     html: Option<&str>,
@@ -400,6 +400,16 @@ impl AppState {
         self.format_and_write_universal_clipboard(cluster, format, false, cx)
     }
 
+    /// The citation key of an item, made now if it has none yet. Items saved while Zinc was
+    /// closed have none, and `[@ABCD1234]` with Zotero's item key would match nothing in a
+    /// bibliography file.
+    pub(super) fn citation_key_or_make(&self, item_key: &str) -> Option<String> {
+        let info = zn_services::bbt_service::key_info(&*self.db, item_key).ok()??;
+        // A key made just now is Zinc's own change, not one from outside.
+        self.services.acknowledge_db_self_write();
+        (!info.key.is_empty()).then_some(info.key)
+    }
+
     fn format_and_write_universal_clipboard(
         &mut self,
         cluster: &[UniversalCiteItem],
@@ -407,15 +417,12 @@ impl AppState {
         show_toast: bool,
         cx: &mut Context<Self>,
     ) -> Result<UniversalCiteOutput> {
-        // Items saved while Zinc was closed have no citation key until one is asked for, and
-        // `[@ABCD1234]` with Zotero's item key would match nothing in a bibliography file.
         let mut cluster = cluster.to_vec();
         for entry in &mut cluster {
             if (entry.citekey.trim().is_empty() || entry.citekey == entry.id)
-                && let Ok(Some(info)) = zn_services::bbt_service::key_info(&*self.db, &entry.id)
-                && !info.key.is_empty()
+                && let Some(key) = self.citation_key_or_make(&entry.id)
             {
-                entry.citekey = info.key;
+                entry.citekey = key;
             }
         }
 

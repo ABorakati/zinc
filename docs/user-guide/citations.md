@@ -50,7 +50,7 @@ Quick Copy puts a formatted reference on the clipboard in one step. Select one o
 | Copy Citation | Ctrl+Shift+A | In-text citation(s) for the selection |
 | Copy Bibliography | Ctrl+Shift+C | Full bibliography entries for the selection |
 
-Both actions are also in the item right-click menu. The clipboard receives rich text (HTML) and plain text together, so pasting into Word keeps italics and other formatting, while pasting into a plain-text editor gives clean text. A toast confirms what was copied, how many items, and which style was used.
+Both actions are also in the item right-click menu. The clipboard receives rich text (HTML) and plain text together, so pasting into Word keeps italics and other formatting, while pasting into a plain-text editor gives clean text. A copied citation carries the same hidden link as a [Rich Citation](#formats), so **Refresh Clipboard** can update it later. A toast confirms what was copied, how many items, and which style was used.
 
 If you select a child note or attachment, it resolves to its parent item. Duplicate items are dropped and the order you selected is kept.
 
