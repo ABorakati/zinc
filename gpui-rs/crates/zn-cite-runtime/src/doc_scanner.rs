@@ -1919,7 +1919,7 @@ impl CiteRuntime {
         // Build replacement spans (back-to-front so byte offsets remain valid).
         let mut replacements: Vec<(usize, usize, String)> =
             Vec::with_capacity(cluster_to_span_idx.len());
-        let mut alone = AloneTexts::with_limit(usize::MAX);
+        let mut alone = AloneTexts::new();
         for (cite_idx, &span_idx) in cluster_to_span_idx.iter().enumerate() {
             let span = &scanned[span_idx];
             let raw_html = formatted_citations
@@ -1944,7 +1944,6 @@ impl CiteRuntime {
                                 replacements.push((range.start, range.end, text));
                                 continue;
                             }
-                            LinkEdit::NotChecked => NoteProblem::NotCheckedYet { line },
                             LinkEdit::Edited => NoteProblem::EditedLink { line },
                             LinkEdit::Foreign => NoteProblem::ForeignLinkText {
                                 line,

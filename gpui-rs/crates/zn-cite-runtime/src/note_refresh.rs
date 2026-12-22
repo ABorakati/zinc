@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -45,14 +46,12 @@ const MAX_INNER_BRACKETS: usize = 4;
 /// A note with more citations than this is generated text, and formatting it takes too long.
 const MAX_CITATIONS: usize = 3_000;
 const MAX_LISTS: usize = 20;
-/// The most citations formatted on their own in one refresh, at some 5 ms each. The watcher must be
-/// able to stop between two notes.
-const MAX_ALONE: usize = 200;
 
 /// The library a batch of notes is refreshed against, indexed once.
 pub struct NoteLibrary<'a> {
     index: LibraryIndex<'a>,
     empty: bool,
+    stop: Option<&'a AtomicBool>,
 }
 
 impl<'a> NoteLibrary<'a> {
@@ -60,6 +59,16 @@ impl<'a> NoteLibrary<'a> {
         Self {
             index: LibraryIndex::build(items),
             empty: items.is_empty(),
+            stop: None,
+        }
+    }
+
+    /// Have [`CiteRuntime::refresh_note`] give up without a result soon after `stop` is set. A note
+    /// with thousands of new citations takes some seconds.
+    pub fn until(self, stop: &'a AtomicBool) -> Self {
+        Self {
+            stop: Some(stop),
+            ..self
         }
     }
 }
@@ -75,7 +84,7 @@ pub enum NoteProblem {
     UnusualLink { line: usize },
     EditedLink { line: usize },
     ForeignLinkText { line: usize, style: String },
-    NotCheckedYet { line: usize },
+    IndentedRow { line: usize },
     OldLineEndings,
     TooMuch,
     Unsafe,
@@ -116,10 +125,9 @@ impl fmt::Display for NoteProblem {
                  of this note, so Zinc leaves it alone. Cite again with {style}, or change the style \
                  of the note"
             ),
-            Self::NotCheckedYet { line } => write!(
+            Self::IndentedRow { line } => write!(
                 f,
-                "line {line}: this note has many new citations. Zinc checks the ones from here on when \
-                 the note changes again"
+                "line {line}: this table row is indented like code, so Zinc leaves its citations alone"
             ),
             Self::OldLineEndings => write!(
                 f,
@@ -176,13 +184,12 @@ pub(crate) struct NoteLink {
     /// Where the checksum stands in the address, with its `:`. Empty when there is none.
     slot: Range<usize>,
     sum: Option<u32>,
-    /// The text as [`shown_text`] gives it.
-    shown: String,
+    shown: ShownText,
 }
 
 impl NoteLink {
     pub(crate) fn shown(&self) -> &str {
-        &self.shown
+        &self.shown.look
     }
 
     /// From the start of the text to the end of the checksum.
@@ -199,24 +206,10 @@ pub(crate) enum LinkEdit {
     Edited,
     /// There is no checksum, and the text is not one Zinc writes for this citation.
     Foreign,
-    /// [`AloneTexts`] is full.
-    NotChecked,
 }
 
 /// What Zinc writes for citations that stand on their own, for one document.
-pub(crate) struct AloneTexts {
-    known: HashMap<String, Option<String>>,
-    limit: usize,
-}
-
-impl AloneTexts {
-    pub(crate) fn with_limit(limit: usize) -> Self {
-        Self {
-            known: HashMap::new(),
-            limit,
-        }
-    }
-}
+pub(crate) type AloneTexts = HashMap<String, Option<String>>;
 
 struct ListSlot {
     span: Range<usize>,
@@ -342,11 +335,13 @@ impl CiteRuntime {
                 &[],
                 !scan.lists.is_empty(),
             )?;
-            let mut alone = AloneTexts::with_limit(MAX_ALONE);
-            let mut all_checked = true;
+            let mut alone = AloneTexts::new();
             let mut lines = LineCounter::new(note);
             let citations = formatted.citations.unwrap_or_default();
             for ((at, html), cluster) in links.iter().zip(citations).zip(&clusters) {
+                if library.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                    return Ok(out);
+                }
                 let Some(at) = *at else { continue };
                 let Some(link) = &scan.citations[at].link else { continue };
                 let fresh = note_markdown(&html);
@@ -366,11 +361,6 @@ impl CiteRuntime {
                         line,
                         style: summary.title.clone(),
                     }),
-                    LinkEdit::NotChecked if all_checked => {
-                        all_checked = false;
-                        out.problems.push(NoteProblem::NotCheckedYet { line });
-                    }
-                    LinkEdit::NotChecked => {}
                 }
             }
             entries = formatted
@@ -408,7 +398,7 @@ impl CiteRuntime {
 
     /// Whether `shown` is what Zinc writes for a citation of `items` that stands on its own, as one
     /// pasted from the citation picker does: `[1]` wherever it goes, `(Smith, 2020)` before there is
-    /// a 2020b. `None` when `alone` is full.
+    /// a 2020b.
     pub(crate) fn is_shown_alone(
         &self,
         shown: &str,
@@ -417,12 +407,8 @@ impl CiteRuntime {
         values: &[Value],
         items: &[CiteClusterItem],
         alone: &mut AloneTexts,
-    ) -> Option<bool> {
-        let key = format!("{items:?}");
-        if alone.known.len() >= alone.limit && !alone.known.contains_key(&key) {
-            return None;
-        }
-        let text = alone.known.entry(key).or_insert_with(|| {
+    ) -> bool {
+        let text = alone.entry(format!("{items:?}")).or_insert_with(|| {
             let values: Vec<Value> = values
                 .iter()
                 .filter(|value| {
@@ -446,9 +432,9 @@ impl CiteRuntime {
                 false,
             );
             let html = formatted.ok()?.citations?.into_iter().next()?;
-            Some(shown_text(&note_markdown(&html)))
+            Some(ShownText::of(&note_markdown(&html)).look)
         });
-        Some(text.as_deref() == Some(shown))
+        text.as_deref().is_some_and(|written| is_same_text(shown, written))
     }
 }
 
@@ -459,56 +445,131 @@ pub(crate) fn link_edit(
     note: &str,
     link: &NoteLink,
     fresh: &str,
-    is_alone: impl FnOnce() -> Option<bool>,
+    is_alone: impl FnOnce() -> bool,
 ) -> LinkEdit {
     let text = &note[link.text.clone()];
-    let shown = shown_text(fresh);
+    let written = ShownText::of(fresh);
     match link.sum {
-        Some(sum) if sum != link_checksum(&link.shown) => return LinkEdit::Edited,
-        None if link.shown != shown => match is_alone() {
-            Some(true) => {}
-            Some(false) => return LinkEdit::Foreign,
-            None => return LinkEdit::NotChecked,
-        },
+        Some(sum) if sum != link_checksum(link.shown()) => return LinkEdit::Edited,
+        None if !is_same_text(link.shown(), &written.look) && !is_alone() => {
+            return LinkEdit::Foreign;
+        }
         _ => {}
     }
     // Emphasis around the whole text is the user's.
-    let around = ["**", "__", "*", "_"].into_iter().find(|mark| {
-        let inner = text.strip_prefix(mark).and_then(|text| text.strip_suffix(mark));
-        inner.is_some_and(|inner| !inner.contains(&mark[..1])) && !fresh.contains(['*', '_'])
-    });
-    let around = around.unwrap_or_default();
-    let new = format!("{around}{fresh}{around}");
+    let (theirs, own) = (link.shown.around, written.around);
+    let new = if theirs > own {
+        let (open, close) = (&text[..theirs], &text[text.len() - theirs..]);
+        format!("{open}{}{close}", &fresh[own..fresh.len() - own])
+    } else {
+        fresh.to_owned()
+    };
     if link.sum.is_some() && same_words(text, &new) {
         return LinkEdit::UpToDate;
     }
+    // The marks around the text and the ones in it can be read in another way together.
+    if ShownText::of(&new).look != written.look {
+        return LinkEdit::Edited;
+    }
     let address = &note[link.text.end..link.slot.start];
-    LinkEdit::Write(format!("{new}{address}{:06}:", link_checksum(&shown)))
+    LinkEdit::Write(format!("{new}{address}{:06}:", link_checksum(&written.look)))
+}
+
+/// Whether the text of a link that has no checksum is `written`, a text of Zinc's. An editor that
+/// turned a pasted citation into Markdown may have dropped raised and lowered letters.
+fn is_same_text(shown: &str, written: &str) -> bool {
+    let is_raised = |c: char| RAISED_MARKS.contains(&c);
+    shown == written
+        || (!shown.contains(is_raised) && written.chars().filter(|&c| !is_raised(c)).eq(shown.chars()))
 }
 
 /// The checksum in the address of a citation link, always written with six digits. LibreOffice cuts
 /// addresses short when it saves `.docx` files, so it takes no more room than that. One in a million
 /// edits by hand passes as Zinc's own text; the note as it was is then still among the originals
 /// the watcher keeps.
-fn link_checksum(shown: &str) -> u32 {
-    checksum([shown]) % 1_000_000
+fn link_checksum(look: &str) -> u32 {
+    fnv1a(look.bytes()) % 1_000_000
 }
 
-/// The letters a reader sees of Markdown inside a link, whichever way it is escaped or emphasised:
-/// what editors change when they turn a pasted citation into Markdown does not count.
-fn shown_text(markdown: &str) -> String {
-    let link = format!("[{markdown}](#)");
-    let mut shown = String::with_capacity(markdown.len());
-    for event in Parser::new_ext(&link, MARKDOWN) {
-        if let Event::Text(text) = event {
-            shown.push_str(&text);
+/// Stand for `*`, `**`, `<sup>` and `<sub>` in [`ShownText::look`], each opening and closing.
+const EMPHASIS_MARKS: [char; 4] = ['\u{1}', '\u{2}', '\u{3}', '\u{4}'];
+const RAISED_MARKS: [char; 4] = ['\u{5}', '\u{6}', '\u{7}', '\u{8}'];
+
+/// The text of a citation link as a reader sees it, whichever way it is escaped.
+#[derive(Debug, Default, PartialEq)]
+struct ShownText {
+    /// Its letters without white space, and marks where a part of it is emphasised.
+    look: String,
+    /// How many `*` or `_` stand on each side of the whole text. They are not in `look`.
+    around: usize,
+}
+
+impl ShownText {
+    fn of(markdown: &str) -> Self {
+        let link = format!("[{markdown}](#)");
+        let mut text = Self::default();
+        for event in Parser::new_ext(&link, MARKDOWN) {
+            text.push(&event);
+        }
+        text.finish()
+    }
+
+    /// Add what the parser says about the inside of the link.
+    fn push(&mut self, event: &Event<'_>) {
+        let mark = match event {
+            Event::Text(text) => return self.look.push_str(text),
+            Event::Start(Tag::Emphasis) => EMPHASIS_MARKS[0],
+            Event::End(TagEnd::Emphasis) => EMPHASIS_MARKS[1],
+            Event::Start(Tag::Strong) => EMPHASIS_MARKS[2],
+            Event::End(TagEnd::Strong) => EMPHASIS_MARKS[3],
+            Event::InlineHtml(tag) => match &**tag {
+                "<sup>" => RAISED_MARKS[0],
+                "</sup>" => RAISED_MARKS[1],
+                "<sub>" => RAISED_MARKS[2],
+                "</sub>" => RAISED_MARKS[3],
+                _ => return,
+            },
+            _ => return,
+        };
+        self.look.push(mark);
+    }
+
+    fn finish(self) -> Self {
+        let look: String = self.look.nfc().filter(|c| !c.is_whitespace()).collect();
+        let mut inner = look.as_str();
+        let mut around = 0;
+        while let Some((width, rest)) = without_outer_emphasis(inner) {
+            around += width;
+            inner = rest;
+        }
+        Self {
+            look: inner.to_owned(),
+            around,
         }
     }
-    normalized(&shown)
 }
 
-fn normalized(shown: &str) -> String {
-    shown.nfc().filter(|c| !c.is_whitespace()).collect()
+/// `look` without the emphasis that spans all of it, and how many characters mark that in Markdown.
+fn without_outer_emphasis(look: &str) -> Option<(usize, &str)> {
+    let [italic, italic_end, bold, bold_end] = EMPHASIS_MARKS;
+    let width = match look.chars().next()? {
+        c if c == italic => 1,
+        c if c == bold => 2,
+        _ => return None,
+    };
+    let mut depth = 0_usize;
+    for (at, c) in look.char_indices() {
+        if c == italic || c == bold {
+            depth += 1;
+        } else if c == italic_end || c == bold_end {
+            depth -= 1;
+            if depth == 0 {
+                let end = at + c.len_utf8();
+                return (end == look.len()).then(|| (width, &look[1..at]));
+            }
+        }
+    }
+    None
 }
 
 /// Make `edits` in `note`, then read the result again and check that it has the same citations and
@@ -527,7 +588,7 @@ fn apply_edits(note: &str, scan: &NoteScan, edits: &[(Target, String)]) -> Optio
         match target {
             Target::Link(at) => {
                 let link = after.citations[*at].link.as_ref()?;
-                if link.sum != Some(link_checksum(&link.shown)) {
+                if link.sum != Some(link_checksum(link.shown())) {
                     return None;
                 }
             }
@@ -635,13 +696,14 @@ fn list_edit(note: &str, slot: &ListSlot, entries: &[String], eol: &str) -> List
 
 /// FNV-1a over everything but white space and quote marks, which editors move around.
 fn checksum<'t>(texts: impl IntoIterator<Item = &'t str>) -> u32 {
-    let mut hash = 0x811c_9dc5_u32;
-    for byte in texts.into_iter().flat_map(str::bytes) {
-        if !byte.is_ascii_whitespace() && byte != b'>' {
-            hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
-        }
-    }
-    hash
+    let bytes = texts.into_iter().flat_map(str::bytes);
+    fnv1a(bytes.filter(|byte| !byte.is_ascii_whitespace() && *byte != b'>'))
+}
+
+fn fnv1a(bytes: impl Iterator<Item = u8>) -> u32 {
+    bytes.fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
 }
 
 fn same_words(a: &str, b: &str) -> bool {
@@ -759,8 +821,7 @@ struct OpenBracket {
 
 struct OpenLink {
     address: String,
-    /// Its text without the marks around it.
-    shown: String,
+    shown: ShownText,
     /// Where the last thing inside the link ends.
     content_end: usize,
     /// The text is more than Zinc would write: several lines, code, tags, or brackets that are not
@@ -781,6 +842,9 @@ struct Reader<'d> {
     link: Option<OpenLink>,
     /// Where citation links with unusual text start.
     unusual: Vec<usize>,
+    /// The column of the table's first row, and later rows that some programs read as code.
+    table_column: usize,
+    unsure_rows: Vec<Range<usize>>,
     /// How many images are open. Their text is not shown as text.
     images: usize,
     in_code_block: bool,
@@ -797,9 +861,7 @@ impl Reader<'_> {
         {
             link.content_end = link.content_end.max(range.end);
             let text = &self.doc[range.clone()];
-            if let Event::Text(shown) = &event {
-                link.shown.push_str(shown);
-            }
+            link.shown.push(&event);
             link.is_unusual |= match &event {
                 Event::Text(_) => {
                     let escaped = self.doc[..range.start].ends_with('\\');
@@ -842,7 +904,7 @@ impl Reader<'_> {
                 self.brackets.clear();
                 self.link = Some(OpenLink {
                     address: dest_url.into_string(),
-                    shown: String::new(),
+                    shown: ShownText::default(),
                     content_end: range.start + 1,
                     is_unusual: false,
                 });
@@ -856,6 +918,19 @@ impl Reader<'_> {
                 self.new_block();
                 self.in_code_block = true;
             }
+            Tag::TableHead => {
+                self.new_block();
+                self.table_column = column_at(self.doc, range.start);
+            }
+            Tag::TableRow => {
+                self.new_block();
+                // For some programs such a line ends the table and is code. The table itself can be
+                // indented by up to three spaces more than what it stands in.
+                let column = column_at(self.doc, range.start);
+                if column >= 4 && column > self.table_column {
+                    self.unsure_rows.push(range);
+                }
+            }
             _ => self.new_block(),
         }
     }
@@ -866,7 +941,7 @@ impl Reader<'_> {
             TagEnd::Link => {
                 self.brackets.clear();
                 if let Some(link) = self.link.take() {
-                    self.link(&link, range);
+                    self.link(link, range);
                 }
             }
             TagEnd::Image => self.images = self.images.saturating_sub(1),
@@ -885,7 +960,7 @@ impl Reader<'_> {
         self.images == 0 && self.raw_html.is_none()
     }
 
-    fn link(&mut self, link: &OpenLink, range: Range<usize>) {
+    fn link(&mut self, link: OpenLink, range: Range<usize>) {
         if !link.address.contains(LINK_MARK) || !self.is_shown_as_text() {
             return;
         }
@@ -905,7 +980,7 @@ impl Reader<'_> {
             text,
             slot,
             sum,
-            shown: normalized(&link.shown),
+            shown: link.shown.finish(),
         });
         if parts.is_none() {
             self.unusual.push(range.start);
@@ -1059,6 +1134,8 @@ fn scan_note(doc: &str) -> NoteScan {
         brackets: Vec::new(),
         link: None,
         unusual: Vec::new(),
+        table_column: 0,
+        unsure_rows: Vec::new(),
         images: 0,
         in_code_block: false,
         open_comment: None,
@@ -1073,12 +1150,17 @@ fn scan_note(doc: &str) -> NoteScan {
         placeholders,
         code,
         unusual,
+        unsure_rows,
         ..
     } = reader;
 
     let obsidian = ObsidianSyntax::read(doc, body, &code);
     // Is any of these where it can be shown and changed?
-    let is_free = |span: &Range<usize>| !obsidian.touches(span);
+    let unsure_row = |span: &Range<usize>| {
+        let next = unsure_rows.partition_point(|row| row.end <= span.start);
+        unsure_rows.get(next).filter(|row| row.start < span.end)
+    };
+    let is_free = |span: &Range<usize>| !obsidian.touches(span) && unsure_row(span).is_none();
     let mut lines = LineCounter::new(doc);
 
     // The list is filled when its end marker comes before any other start marker.
@@ -1143,6 +1225,17 @@ fn scan_note(doc: &str) -> NoteScan {
             mark,
         });
     }
+    let mut skipped: Vec<usize> = citations
+        .iter()
+        .filter_map(|citation| Some(unsure_row(&citation.span)?.start))
+        .collect();
+    skipped.dedup();
+    let mut lines = LineCounter::new(doc);
+    for at in skipped {
+        scan.problems.push(NoteProblem::IndentedRow {
+            line: lines.line_at(at),
+        });
+    }
     let mut lists = scan.lists.iter().peekable();
     citations.retain(|citation| {
         while lists.next_if(|list| list.span.end <= citation.span.start).is_some() {}
@@ -1161,6 +1254,22 @@ fn scan_note(doc: &str) -> NoteScan {
     }
     scan.citations = citations;
     scan
+}
+
+/// The column of the first character after white space at `at`, with tab stops every four columns.
+fn column_at(doc: &str, at: usize) -> usize {
+    let line = &doc[doc[..at].rfind('\n').map_or(0, |end| end + 1)..];
+    let before = at - (doc.len() - line.len());
+    let mut column = 0;
+    for (at, c) in line.char_indices() {
+        match c {
+            '\t' => column += 4 - column % 4,
+            ' ' => column += 1,
+            _ if at >= before => break,
+            _ => column += 1,
+        }
+    }
+    column
 }
 
 /// Whether nothing but quote marks and white space stands on the line of `span`.
@@ -1379,7 +1488,12 @@ mod tests {
         library_items[0]["date"] = json!("2019");
         let runtime = CiteRuntime::new();
         let text = settled("[(Smith, 2020)](#zn-cite:v1:smith2020)\n", "apa");
-        for words in ["Smith's group, which I think is wrong", "(Smith, 2021)", "(Smith & al., 2020)", "see (Smith, 2020)"] {
+        for words in [
+            "Smith's group, which I think is wrong", "(Smith, 2021)", "(Smith & al., 2020)", "see (Smith, 2020)",
+            "(Smith, > 2020)", ">>(Smith, 2020)>", "(**Smith**, 2020)", "(*Smith*, 2020)", "**(Smith,** **2020)**",
+            "**(Smith, *2020*)**", "(Smith, <sub>2020</sub>)", "<sup>(Smith, 2020)</sup>", "(Smith, 2020)<sup></sup>",
+            "(Smith, 2020)\u{200b}",
+        ] {
             let mine = text.replace("(Smith, 2020)", words);
             for style in ["apa", "ieee"] {
                 let same = refresh_in(&mine, style);
@@ -1416,18 +1530,20 @@ mod tests {
             ("**(Smith, 2020)**", "**"),
             ("*(Smith, 2020)*", "*"),
             ("__(Smith, 2020)__", "__"),
-            ("(*Smith*, 2020)", ""),
+            ("***(Smith, 2020)***", "***"),
+            ("**_(Smith, 2020)_**", "**_"),
             ("\\(Smith, 2020\\)", ""),
             ("&#40;Smith,&nbsp;2020)", ""),
         ] {
             let note = format!("[{written}](#zn-cite:{sum}v1:smith2020)\n");
             assert_eq!(refresh_in(&note, "apa").problems, []);
             let new = settled(&note, "ieee");
-            assert!(new.starts_with(&format!("[{kept}\\[1\\]{kept}](#zn-cite:")), "{new}");
+            let end: String = kept.chars().rev().collect();
+            assert!(new.starts_with(&format!("[{kept}\\[1\\]{end}](#zn-cite:")), "{new}");
         }
         // The same letters in another way of writing them.
-        assert_eq!(shown_text("Mu\u{308}ller \\[1\\]"), shown_text("*M\u{fc}ller*  \\[1\\]"));
-        assert_ne!(shown_text("(Smith, 2020)"), shown_text("(Smith, 2020a)"));
+        assert_eq!(ShownText::of("Mu\u{308}ller \\[1\\]"), ShownText::of("M\u{fc}ller  \\[1\\]"));
+        assert_ne!(ShownText::of("(Smith, 2020)"), ShownText::of("(Smith, 2020a)"));
     }
 
     #[test]
@@ -1633,7 +1749,7 @@ mod tests {
             assert_eq!(result.problems, [NoteProblem::UnusualLink { line: 1 }], "{text}");
         }
         assert_eq!(
-            settled("[a *b* **c**<sup>1</sup> \\[2\\]](#zn-cite:021998:v1:smith2020)\n", "apa"),
+            settled("[a *b* **c**<sup>1</sup> \\[2\\]](#zn-cite:268383:v1:smith2020)\n", "apa"),
             "[(Smith, 2020)](#zn-cite:427161:v1:smith2020)\n"
         );
     }
@@ -1784,7 +1900,7 @@ mod tests {
         let note = "Before [old](#zn-cite:751766:v1:smith2020) after.\n\n{{BIBLIOGRAPHY}}\n\nEnd.\n";
         // An edit of a link takes the text and the address up to its checksum.
         let link = |text: &str| {
-            let sum = link_checksum(&shown_text(text));
+            let sum = link_checksum(&ShownText::of(text).look);
             [(Target::Link(0), format!("{text}](#zn-cite:{sum:06}:"))]
         };
         let good = scan_note(note);
@@ -1808,18 +1924,72 @@ mod tests {
         assert!(refresh_in(&note, "apa").text.is_some());
         println!("{MAX_CITATIONS} citations: {:?}", started.elapsed());
         assert!(started.elapsed().as_secs() < 5);
-        // Pasted in another style, each with a page of its own.
-        let foreign: String = (0..MAX_CITATIONS)
-            .map(|n| format!("[x](#zn-cite:v1:smith2020%7Cloc={n})\n"))
-            .collect();
-        let started = std::time::Instant::now();
-        let problems = refresh_in(&foreign, "apa").problems;
-        assert_eq!(problems.len(), MAX_ALONE + 1);
-        assert_eq!(problems.last(), Some(&NoteProblem::NotCheckedYet { line: MAX_ALONE + 1 }));
-        println!("{MAX_CITATIONS} foreign citations: {:?}", started.elapsed());
-        assert!(started.elapsed().as_secs() < 5);
         let note = format!("{note}{OLD}");
         assert_eq!(refresh_in(&note, "apa").problems, [NoteProblem::TooMuch]);
+    }
+
+    #[test]
+    fn hundreds_of_pasted_citations_are_all_renumbered_at_once() {
+        let items: Vec<Value> = (0..260)
+            .map(|n| json!({"key": format!("K{n}"), "citationKey": format!("k{n}"), "itemType": "book", "title": "B"}))
+            .collect();
+        let library = NoteLibrary::new(&items);
+        let runtime = CiteRuntime::new();
+        let note: String = (0..260).map(|n| format!("[\\[1\\]](#zn-cite:v1:k{n})\n")).collect();
+        let result = runtime.refresh_note(&note, &library, "ieee").unwrap();
+        let text = result.text.expect("the note changes");
+        for (n, line) in text.lines().enumerate() {
+            assert!(line.starts_with(&format!("[\\[{}\\]](#zn-cite:", n + 1)), "{line}");
+        }
+        assert_eq!(result.problems, []);
+        assert_eq!(runtime.refresh_note(&text, &library, "ieee").unwrap().text, None);
+    }
+
+    #[test]
+    fn a_long_refresh_stops_within_a_second_and_leaves_no_half_done_note() {
+        // Pasted in another style, each with a page of its own: every one is formatted alone.
+        let note: String = (0..MAX_CITATIONS)
+            .map(|n| format!("[x](#zn-cite:v1:smith2020%7Cloc={n})\n"))
+            .collect();
+        let note = note.replacen("[x]", "[(Smith, 2020, p. 0)]", 1);
+        let items = library();
+        let stop = AtomicBool::new(false);
+        let library = NoteLibrary::new(&items).until(&stop);
+        let runtime = CiteRuntime::new();
+        std::thread::scope(|scope| {
+            let refresh = scope.spawn(|| runtime.refresh_note(&note, &library, "apa").unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            assert!(!refresh.is_finished(), "too quick to test");
+            stop.store(true, Ordering::Relaxed);
+            let stopped = std::time::Instant::now();
+            assert_eq!(refresh.join().unwrap().text, None);
+            assert!(stopped.elapsed().as_millis() < 1_000, "{:?}", stopped.elapsed());
+        });
+    }
+
+    #[test]
+    fn a_citation_whose_raised_letters_the_editor_dropped_is_taken_over() {
+        let text = settled("[1](#zn-cite:v1:smith2020)\n", "nature");
+        assert!(text.starts_with("[<sup>1</sup>](#zn-cite:"), "{text}");
+        assert_eq!(refresh_in("[**1** x](#zn-cite:v1:smith2020)\n", "nature").text, None);
+    }
+
+    #[test]
+    fn a_table_row_that_may_be_code_is_left_alone() {
+        let link = "[(Smith, 2020)](#zn-cite:v1:smith2020)";
+        for (before, line) in [
+            ("| a |\n|---|\n| b |\n    ", 4),
+            ("| a |\n|---|\n\t", 3),
+            ("> | a |\n> |---|\n>     ", 3),
+            ("- | a |\n  |---|\n      ", 3),
+        ] {
+            let result = refresh_in(&format!("{before}| {link} |\n"), "apa");
+            assert_eq!(result.text, None, "{before}");
+            assert_eq!(result.problems, [NoteProblem::IndentedRow { line }], "{before}");
+        }
+        for before in ["| a |\n|---|\n   ", "- | a |\n  |---|\n  ", "  - | a |\n    |---|\n    "] {
+            assert!(refresh_in(&format!("{before}| {link} |\n"), "apa").text.is_some(), "{before}");
+        }
     }
 
     /// Well-formed blocks: every citation in prose is refreshed, and none in code or the like.
