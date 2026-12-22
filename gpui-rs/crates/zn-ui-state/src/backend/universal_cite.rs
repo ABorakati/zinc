@@ -32,8 +32,13 @@ pub const UNIVERSAL_CITE_DIALOG_PREFIX: &str = "universal-cite-";
 /// Kind string identifying Universal Floating Citation Picker dialogs inside `IntegrationDialogView`.
 pub const UNIVERSAL_CITE_DIALOG_KIND: &str = "universal_citation";
 
-/// Callback signature for writing both plain text and rich HTML to the native OS clipboard.
-pub type RichClipboardWriter = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// Callback signature for writing plain text, and rich HTML when there is any, to the native OS
+/// clipboard so that it stays there after Zinc closes. Returns `false` when that is not possible.
+pub type RichClipboardWriter = Arc<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
+
+/// Callback signature for asking the OS which app is in front
+/// (see `zn_cite_runtime::normalize_app_id`).
+pub type ForegroundAppFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Callback signature for reading `(plain_text, rich_html)` from the native OS clipboard.
 pub type RichClipboardReader = Arc<dyn Fn() -> (Option<String>, Option<String>) + Send + Sync>;
@@ -42,6 +47,42 @@ pub type RichClipboardReader = Arc<dyn Fn() -> (Option<String>, Option<String>) 
 /// previously focused writing application. Returns `true` if the paste event was dispatched, or
 /// `false` when synthetic input is unavailable or blocked.
 pub type SystemPasteFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Put one copy on the clipboard. The native writer keeps both forms and outlives Zinc, so
+/// GPUI's own plain-text copy, which would replace it, is only the fallback.
+fn write_clipboard(
+    writer: Option<&RichClipboardWriter>,
+    plain: &str,
+    html: Option<&str>,
+    cx: &mut gpui::App,
+) {
+    if !writer.is_some_and(|write| write(plain, html)) {
+        cx.write_to_clipboard(ClipboardItem::new_string(plain.to_owned()));
+    }
+}
+
+/// The command that opens the citation picker, to bind to a key in the desktop's settings.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn cite_picker_command() -> String {
+    // An AppImage runs from a folder that is gone once it closes; `APPIMAGE` is the file itself.
+    let exe = std::env::var_os("APPIMAGE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("zinc-gpui"));
+    cite_picker_command_for(&exe)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cite_picker_command_for(exe: &Path) -> String {
+    let exe = exe.to_string_lossy();
+    let plain = |c: char| c.is_alphanumeric() || "/\\:._-+".contains(c);
+    if exe.chars().all(plain) {
+        format!("{exe} --cite-picker")
+    } else {
+        format!("\"{exe}\" --cite-picker")
+    }
+}
 
 impl AppState {
     /// Register the desktop native rich-HTML clipboard writer (`CF_HTML` on Windows,
@@ -63,16 +104,35 @@ impl AppState {
         self.cite_rt.system_paste_fn = Some(f);
     }
 
+    /// Register how to find out which app the user is citing in.
+    pub fn set_foreground_app_fn(&mut self, f: ForegroundAppFn) {
+        self.cite_rt.foreground_app_fn = Some(f);
+    }
+
+    /// Whether a citation the user chose to insert is still on its way to the writing app.
+    pub fn has_pending_paste(&self) -> bool {
+        self.cite_rt.pending_pastes > 0
+    }
+
+    /// Name of the app the open picker was called from, when the desktop tells.
+    pub fn universal_picker_app_name(&self) -> Option<&str> {
+        self.cite_rt
+            .universal_picker_app
+            .as_deref()
+            .map(zn_cite_runtime::app_display_name)
+    }
+
     /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
     /// invoke the registered [`SystemPasteFn`], optionally wait briefly (`80ms`) and reopen a
     /// pinned sidebar without stealing focus back from the user's editor. Shows a subtle fallback
     /// info toast if synthetic paste is unavailable or returns `false`.
     pub fn trigger_system_paste_and_reopen(
-        &self,
+        &mut self,
         delay_ms: u64,
         reopen_sidebar: bool,
         cx: &mut Context<Self>,
     ) {
+        self.cite_rt.pending_pastes += 1;
         let paste_fn = self.cite_rt.system_paste_fn.clone();
         cx.spawn(async move |this, cx| {
             if delay_ms > 0 {
@@ -90,6 +150,7 @@ impl AppState {
                     .await;
             }
             let _ = this.update(cx, |st, cx| {
+                st.cite_rt.pending_pastes -= 1;
                 if reopen_sidebar {
                     st.set_edge_cite_sidebar_open_with_focus(true, false, cx);
                 }
@@ -108,14 +169,22 @@ impl AppState {
     /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
     /// then invoke the registered [`SystemPasteFn`]. Shows a subtle fallback info toast only if
     /// synthetic paste is unavailable or returns `false`.
-    pub fn trigger_system_paste_async(&self, delay_ms: u64, cx: &mut Context<Self>) {
+    pub fn trigger_system_paste_async(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
         self.trigger_system_paste_and_reopen(delay_ms, false, cx);
     }
 
-    /// Output format to open the Universal Floating Citation Picker with:
-    /// remembers the last-used format, falling back to the configured default.
+    /// Output format to open the Universal Floating Citation Picker with: the one the user picked
+    /// for the app they came from, else the one that app takes. When the app is unknown, the last
+    /// format picked, else the configured default.
     pub fn effective_universal_picker_format(&self) -> UniversalCiteFormat {
-        self.universal_picker_last_format
+        self.cite_rt
+            .universal_picker_app
+            .as_deref()
+            .and_then(|app| {
+                let picked = self.universal_picker_app_formats.get(app).copied();
+                picked.or_else(|| zn_cite_runtime::format_for_app(app))
+            })
+            .or(self.universal_picker_last_format)
             .unwrap_or(self.universal_picker_default_format)
     }
 
@@ -155,16 +224,26 @@ impl AppState {
         cx.notify();
     }
 
-    /// Remember the last-used output format chosen inside the floating picker.
+    /// Remember the output format chosen inside the floating picker, also for the app it was
+    /// called from.
     pub fn set_universal_picker_last_format(
         &mut self,
         format: UniversalCiteFormat,
         cx: &mut Context<Self>,
     ) {
-        if self.universal_picker_last_format == Some(format) {
+        if self.effective_universal_picker_format() == format
+            && self.universal_picker_last_format == Some(format)
+        {
             return;
         }
         self.universal_picker_last_format = Some(format);
+        if let Some(app) = self.cite_rt.universal_picker_app.clone() {
+            if zn_cite_runtime::format_for_app(&app) == Some(format) {
+                self.universal_picker_app_formats.remove(&app);
+            } else {
+                self.universal_picker_app_formats.insert(app, format);
+            }
+        }
         self.save_prefs_now();
         cx.notify();
     }
@@ -268,6 +347,9 @@ impl AppState {
     /// Open the floating citation picker in Universal / Anywhere mode (not tied to a word-processor
     /// TCP socket). Never lifts the main Zinc library window when hosted in a standalone window.
     pub fn open_universal_cite_picker(&mut self, cx: &mut Context<Self>) {
+        // Asked before the picker's window takes the focus.
+        self.cite_rt.universal_picker_app =
+            self.cite_rt.foreground_app_fn.as_ref().and_then(|app| app());
         self.cite_rt.universal_picker_seq = self.cite_rt.universal_picker_seq.saturating_add(1);
         let id = format!(
             "{UNIVERSAL_CITE_DIALOG_PREFIX}{}",
@@ -325,13 +407,20 @@ impl AppState {
         show_toast: bool,
         cx: &mut Context<Self>,
     ) -> Result<UniversalCiteOutput> {
-        if self.universal_picker_last_format != Some(format) {
-            self.universal_picker_last_format = Some(format);
-            self.save_prefs_now();
+        // Items saved while Zinc was closed have no citation key until one is asked for, and
+        // `[@ABCD1234]` with Zotero's item key would match nothing in a bibliography file.
+        let mut cluster = cluster.to_vec();
+        for entry in &mut cluster {
+            if (entry.citekey.trim().is_empty() || entry.citekey == entry.id)
+                && let Ok(Some(info)) = zn_services::bbt_service::key_info(&*self.db, &entry.id)
+                && !info.key.is_empty()
+            {
+                entry.citekey = info.key;
+            }
         }
 
         let mut items_json = Vec::with_capacity(cluster.len());
-        for entry in cluster {
+        for entry in &cluster {
             if let Ok(Some(det)) = get_item_detail(&*self.db, &entry.id) {
                 let mut map = det.data;
                 map.entry("key".to_owned())
@@ -352,18 +441,14 @@ impl AppState {
         };
         let output = self
             .cite_runtime
-            .format_universal_cluster(&items_json, cluster, &opts)?;
+            .format_universal_cluster(&items_json, &cluster, &opts)?;
 
-        // Always write plain text through GPUI so in-app tests and plain-text targets see it.
-        cx.write_to_clipboard(ClipboardItem::new_string(output.plain.clone()));
-
-        // On desktop, when rich HTML is available, write both plain text and rich HTML to the OS
-        // clipboard so Google Docs, Notion, Word, Apple Pages, and email keep italics/superscripts.
-        if let Some(ref html) = output.html
-            && let Some(ref writer) = self.cite_rt.rich_clipboard_writer
-        {
-            let _ = writer(&output.plain, html);
-        }
+        write_clipboard(
+            self.cite_rt.rich_clipboard_writer.as_ref(),
+            &output.plain,
+            output.html.as_deref(),
+            cx,
+        );
 
         if show_toast {
             self.toast(
@@ -446,10 +531,12 @@ impl AppState {
             return Ok(result);
         }
 
-        cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
-        if let Some(ref writer) = self.cite_rt.rich_clipboard_writer {
-            let _ = writer(&result.plain, &result.html);
-        }
+        write_clipboard(
+            self.cite_rt.rich_clipboard_writer.as_ref(),
+            &result.plain,
+            Some(&result.html),
+            cx,
+        );
 
         let detail = if result.bibliography_updated {
             format!(
@@ -524,12 +611,9 @@ impl AppState {
                         &runtime,
                         &opts,
                     )?;
-                    if res.citations_found > 0
-                        && let Some(ref w) = writer
-                    {
-                        let _ = w(&res.plain, &res.html);
-                    }
-                    Ok::<Option<ClipboardRefreshResult>, anyhow::Error>(Some(res))
+                    let written = res.citations_found > 0
+                        && writer.is_some_and(|w| w(&res.plain, Some(&res.html)));
+                    Ok::<_, anyhow::Error>(Some((res, written)))
                 })
                 .await;
 
@@ -545,7 +629,7 @@ impl AppState {
                         cx,
                     );
                 }
-                Ok(Some(result)) if result.citations_found == 0 => {
+                Ok(Some((result, _))) if result.citations_found == 0 => {
                     st.toast(
                         "No citations found in clipboard",
                         Some(
@@ -556,8 +640,10 @@ impl AppState {
                         cx,
                     );
                 }
-                Ok(Some(result)) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
+                Ok(Some((result, written))) => {
+                    if !written {
+                        cx.write_to_clipboard(ClipboardItem::new_string(result.plain.clone()));
+                    }
                     let detail = if result.bibliography_updated {
                         format!(
                             "Updated {} citation(s) + bibliography ({} source(s)) — paste (Ctrl+V) to apply",
@@ -594,6 +680,8 @@ impl AppState {
     pub fn load_all_library_items_json(&self) -> Vec<Value> {
         let mut opts = ListOptions {
             library: Some(self.library_id),
+            // Generated keys are not in an item's own data; without them `[@key]` finds nothing.
+            fields: vec!["citationKey".to_owned()],
             ..Default::default()
         };
         let summaries = super::list_all_items(&*self.db, &mut opts)
@@ -1051,6 +1139,19 @@ fn write_new_cited_file(input: &Path, contents: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use crate::types::PersistedPrefs;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn picker_command_can_be_pasted_as_one_program_and_one_argument() {
+        assert_eq!(
+            cite_picker_command_for(Path::new("/home/ann/AppImages/zinc.appimage")),
+            "/home/ann/AppImages/zinc.appimage --cite-picker"
+        );
+        assert_eq!(
+            cite_picker_command_for(Path::new("/home/ann/My Apps/zinc.appimage")),
+            "\"/home/ann/My Apps/zinc.appimage\" --cite-picker"
+        );
+    }
 
     #[test]
     fn persisted_prefs_universal_picker_defaults_and_round_trip() {

@@ -1,4 +1,8 @@
 pub mod app;
+#[cfg(target_os = "linux")]
+pub mod clipboard_owner;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod foreground_app;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod global_hotkey;
 pub mod layout_editor;

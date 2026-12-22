@@ -67,6 +67,46 @@ Open **Settings > Cite**, or use **Citation Style Settings...** in the Tools men
 
 The shortcuts and the right-click commands always use the Quick Copy style and language. "Quick Copy output" and "Quick Copy format" only set the starting point of Create Bibliography. These values are stored in `cite-settings.json` next to the library database. See the [settings reference](settings.md#cite) for the full list.
 
+## Cite from any app
+
+The Citation Manager is a small search box that opens over the app you are writing in. It works with Zinc closed. Search, press `Enter` to choose one or more items, then press **Insert** to paste into your document or **Copy** (`Ctrl+Enter`) to put the citation on the clipboard. The box closes itself, and what you copied stays on the clipboard until you copy something else.
+
+If Zinc is running, press `Ctrl+Alt+K` (`Cmd+Shift+Y` on Mac). To open it with Zinc closed on Linux, see [A shortcut that works with Zinc closed](#a-shortcut-that-works-with-zinc-closed).
+
+### Formats
+
+| Format | What you get | Good for |
+| --- | --- | --- |
+| Plain Text | `(Smith, 2023)` | Anything |
+| Rich Citation | The same text with its italics and a hidden link that lets Zinc update it later | Word, LibreOffice, Google Docs, email |
+| Bibliography | The full reference | Reference lists |
+| LaTeX | `\cite{smith2023}` | LaTeX editors |
+| Pandoc | `[@smith2023]` | Obsidian and other Markdown editors |
+| Scannable | `{Smith, 2023 #smith2023}` | Manuscripts you scan later |
+
+Rich Citation and Bibliography put formatted and plain text on the clipboard together. Word processors take the formatted text, and plain-text editors take the plain text. Obsidian turns a pasted rich citation into a Markdown link such as `[(Smith, 2023)](#zn-cite:v1:smith2023)`.
+
+On Windows, macOS and Linux with X11, Zinc starts with the format that suits the app you came from: Pandoc for Markdown editors, LaTeX for LaTeX editors, and Rich Citation for word processors, mail and browsers. The line under the title says which one and why. If you change it, Zinc remembers your choice for that app.
+
+On Linux with Wayland, apps cannot see which app you came from, so Zinc starts with the format you used last. Change it with `Tab` or `Alt+1` to `Alt+6`.
+
+### Refresh copied citations
+
+To renumber or restyle citations in a document, select all of it, copy it, open the Citation Manager and press **Refresh Clipboard**. Then paste over the selection. This also works with Zinc closed. On GNOME, install `wl-clipboard` first; on X11, install `xclip`. Without them Zinc sees only the plain text.
+
+### A shortcut that works with Zinc closed
+
+Some Linux desktops, COSMIC among them, do not let apps set shortcuts that work in other apps. **Settings > Cite > Global Citation Manager shortcut** says so when that is the case. You can add the shortcut to the desktop yourself, and it then works whether or not Zinc is running:
+
+1. In **Settings > Cite**, press **Copy command** under **Global Citation Manager shortcut**. The command is the location of Zinc followed by `--cite-picker`.
+2. Add a custom shortcut in your desktop's settings and paste the command:
+   - **COSMIC:** Settings > Input devices > Keyboard > Keyboard shortcuts > Custom shortcuts.
+   - **GNOME:** Settings > Keyboard > View and Customize Shortcuts > Custom Shortcuts.
+   - **KDE Plasma:** System Settings > Keyboard > Shortcuts > Add New > Command or Script.
+   - **Sway:** add `bindsym Ctrl+Alt+k exec <command>` to `~/.config/sway/config`.
+
+If you move the Zinc AppImage, copy the command again.
+
 ## Create a bibliography
 
 You can build a bibliography from items or from a whole collection:

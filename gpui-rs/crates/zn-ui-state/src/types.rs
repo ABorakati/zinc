@@ -1352,6 +1352,10 @@ pub struct PersistedPrefs {
     pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    /// Formats the user picked in place of the usual one, by the app they were citing in.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub universal_picker_app_formats:
+        std::collections::BTreeMap<String, zn_cite_runtime::UniversalCiteFormat>,
     #[serde(default = "default_universal_picker_latex_command")]
     pub universal_picker_latex_command: String,
     #[serde(default)]
@@ -1460,6 +1464,7 @@ impl Default for PersistedPrefs {
             universal_picker_hotkey: default_universal_picker_hotkey(),
             universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::PlainText,
             universal_picker_last_format: None,
+            universal_picker_app_formats: Default::default(),
             universal_picker_latex_command: default_universal_picker_latex_command(),
             universal_picker_pinned: false,
             universal_picker_edge_tab_enabled: false,

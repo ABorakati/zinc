@@ -4,15 +4,13 @@
 //! Writes BOTH plain text AND rich HTML to the OS clipboard so pasting into Google Docs,
 //! Notion, Word, Apple Pages, LibreOffice, or email preserves italics, bold, and superscripts,
 //! while plain-text targets (terminals, LaTeX/Markdown editors) still receive clean text.
+//! The copy stays on the clipboard after Zinc closes.
 //!
 //! - **Windows**: Pure Win32 `OpenClipboard` + `CF_UNICODETEXT` + `CF_HTML` (`build_cf_html`).
 //! - **macOS**: Native `NSPasteboard` (`public.utf8-plain-text` + `public.html`).
-//! - **Linux Wayland**: `wl-copy` with proper child reaping and plain-text primary-selection
-//!   fallback, checked before `DISPLAY` so Wayland sessions with XWayland use Wayland natively,
-//!   plus native XDG Desktop Portal `RemoteDesktop` (`zbus`) synthetic paste when `wtype` is not
-//!   installed (works on COSMIC, GNOME, and KDE without extra binaries).
-//! - **Linux X11**: Native `x11rb` multi-target selection owner serving `UTF8_STRING`,
-//!   `text/plain;charset=utf-8`, and `text/html` simultaneously.
+//! - **Linux**: a small process that keeps the copy (`clipboard_owner`). On Wayland, pasting for
+//!   the user goes through the XDG Desktop Portal `RemoteDesktop` (`zbus`) when `wtype` is not
+//!   installed.
 //! - **wasm32 / headless**: No-op (`false`), leaving GPUI's built-in plain-text clipboard active.
 
 use std::ffi::OsStr;
@@ -42,14 +40,11 @@ pub fn select_linux_clipboard_backend(
     }
 }
 
-/// Choose the primary MIME type for `wl-copy` based on whether `html` carries rich markup.
-pub fn wayland_clipboard_mime(html: &str) -> &'static str {
-    let trimmed = html.trim();
-    if !trimmed.is_empty() && trimmed.contains('<') {
-        "text/html"
-    } else {
-        "text/plain;charset=utf-8"
-    }
+/// `html` with its character set named, as browsers do. The clipboard does not say which one it
+/// is, and Cocoa's HTML reader takes Latin-1, which turns "Müller" into "MÃ¼ller".
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn with_charset(html: &str) -> String {
+    format!(r#"<meta http-equiv="content-type" content="text/html; charset=utf-8">{html}"#)
 }
 
 /// Linux evdev keycode for Left Control (`KEY_LEFTCTRL`).
@@ -152,9 +147,9 @@ pub fn read_plain_and_html() -> (Option<String>, Option<String>) {
     }
 }
 
-/// Write BOTH `plain` text and `html` fragment to the OS clipboard.
-/// Returns `true` if the native rich clipboard write succeeded.
-pub fn write_plain_and_html(plain: &str, html: &str) -> bool {
+/// Write `plain` text and, when there is one, the `html` fragment to the OS clipboard.
+/// Returns `true` if the native clipboard write succeeded.
+pub fn write_plain_and_html(plain: &str, html: Option<&str>) -> bool {
     #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
     {
         windows::write(plain, html)
@@ -351,14 +346,17 @@ mod windows {
         }
     }
 
-    pub(super) fn write(plain: &str, html: &str) -> bool {
+    pub(super) fn write(plain: &str, html: Option<&str>) -> bool {
         let wide_plain: Vec<u16> = plain.encode_utf16().chain(Some(0)).collect();
         let plain_bytes: &[u8] =
             // SAFETY: u16 slice has valid initialized memory of length `wide_plain.len() * 2`.
             unsafe { std::slice::from_raw_parts(wide_plain.as_ptr() as *const u8, wide_plain.len() * 2) };
 
-        let mut cf_html_bytes = build_cf_html(html);
-        cf_html_bytes.push(0);
+        let cf_html_bytes = html.map(|html| {
+            let mut bytes = build_cf_html(html);
+            bytes.push(0);
+            bytes
+        });
 
         let fmt_name: Vec<u16> = "HTML Format".encode_utf16().chain(Some(0)).collect();
 
@@ -379,14 +377,16 @@ mod windows {
                 }
             }
 
-            let cf_html_id = RegisterClipboardFormatW(fmt_name.as_ptr());
-            if cf_html_id != 0 {
-                let h_html = alloc_hglobal(&cf_html_bytes);
-                if !h_html.is_null() {
-                    if SetClipboardData(cf_html_id, h_html).is_null() {
-                        GlobalFree(h_html);
-                    } else {
-                        ok = true;
+            if let Some(cf_html_bytes) = cf_html_bytes {
+                let cf_html_id = RegisterClipboardFormatW(fmt_name.as_ptr());
+                if cf_html_id != 0 {
+                    let h_html = alloc_hglobal(&cf_html_bytes);
+                    if !h_html.is_null() {
+                        if SetClipboardData(cf_html_id, h_html).is_null() {
+                            GlobalFree(h_html);
+                        } else {
+                            ok = true;
+                        }
                     }
                 }
             }
@@ -452,18 +452,18 @@ mod macos {
     use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeString};
     use objc2_foundation::NSString;
 
-    pub(super) fn write(plain: &str, html: &str) -> bool {
+    pub(super) fn write(plain: &str, html: Option<&str>) -> bool {
         let pb = NSPasteboard::generalPasteboard();
         pb.clearContents();
         let ns_plain = NSString::from_str(plain);
-        let ns_html = NSString::from_str(html);
+        let ns_html = html.map(|html| NSString::from_str(&super::with_charset(html)));
         // SAFETY: NSPasteboardTypeString and NSPasteboardTypeHTML are constant AppKit externs.
-        let (ok_html, ok_plain) = unsafe {
-            let h = pb.setString_forType(&ns_html, NSPasteboardTypeHTML);
-            let p = pb.setString_forType(&ns_plain, NSPasteboardTypeString);
-            (h, p)
-        };
-        ok_html || ok_plain
+        unsafe {
+            let ok_html =
+                ns_html.is_some_and(|html| pb.setString_forType(&html, NSPasteboardTypeHTML));
+            let ok_plain = pb.setString_forType(&ns_plain, NSPasteboardTypeString);
+            ok_html || ok_plain
+        }
     }
 
     pub(super) fn read() -> (Option<String>, Option<String>) {
@@ -504,24 +504,15 @@ mod linux {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
 
-    use x11rb::connection::Connection;
-    use x11rb::protocol::Event;
-    use x11rb::protocol::xproto::{
-        AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
-        WindowClass,
-    };
-    use x11rb::rust_connection::RustConnection;
-    use x11rb::wrapper::ConnectionExt as _;
     use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
     use super::{
-        LinuxClipboardBackend, select_linux_clipboard_backend, wayland_clipboard_mime,
-        wayland_paste_evdev_sequence,
+        LinuxClipboardBackend, select_linux_clipboard_backend, wayland_paste_evdev_sequence,
+        with_charset,
     };
+    use crate::clipboard_owner;
 
-    static OWNER_GEN: AtomicU64 = AtomicU64::new(0);
     static PORTAL_SEQ: AtomicU64 = AtomicU64::new(1);
     static REMOTE_DESKTOP_SESSION: OnceLock<Mutex<Option<WaylandRemoteDesktopSession>>> =
         OnceLock::new();
@@ -873,6 +864,9 @@ mod linux {
         let x11_display = std::env::var_os("DISPLAY");
         match select_linux_clipboard_backend(wayland_display.as_deref(), x11_display.as_deref()) {
             LinuxClipboardBackend::Wayland => {
+                if let Some(read) = clipboard_owner::read_wayland() {
+                    return read;
+                }
                 if let Some(types_raw) = run_cmd_capture("wl-paste", &["--list-types"]) {
                     let has_html = types_raw.lines().any(|l| l.trim().starts_with("text/html"));
                     let html_mime = types_raw
@@ -936,246 +930,12 @@ mod linux {
         (plain, html)
     }
 
-    pub(super) fn write(plain: &str, html: &str) -> bool {
+    pub(super) fn write(plain: &str, html: Option<&str>) -> bool {
         if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
             return false;
         }
-        let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
-        let x11_display = std::env::var_os("DISPLAY");
-        match select_linux_clipboard_backend(wayland_display.as_deref(), x11_display.as_deref()) {
-            LinuxClipboardBackend::Wayland => {
-                if write_wayland(plain, html) {
-                    return true;
-                }
-                // If `wl-copy` is unavailable on a Wayland session with XWayland, fall back to
-                // the X11 multi-target owner so both `text/html` and `text/plain` are offered.
-                if x11_display.as_deref().is_some_and(|v| !v.is_empty()) {
-                    return spawn_x11_rich_owner(plain, html);
-                }
-                false
-            }
-            LinuxClipboardBackend::X11 => spawn_x11_rich_owner(plain, html),
-            LinuxClipboardBackend::None => false,
-        }
-    }
-
-    fn run_wl_copy(args: &[&str], payload: &[u8]) -> bool {
-        let Ok(mut child) = std::process::Command::new("wl-copy")
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        else {
-            return false;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            if stdin.write_all(payload).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            // Dropping `stdin` closes the pipe so `wl-copy` sees EOF, forks, and exits.
-        }
-        // Reap the short-lived `wl-copy` parent process so we never leak zombie children.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        // Defensive fallback if a wrapper stays in the foreground: reap on a
-                        // background thread so we neither freeze the UI nor leak a zombie.
-                        let _ = std::thread::Builder::new()
-                            .name("zinc-wl-copy-reap".to_owned())
-                            .spawn(move || {
-                                let _ = child.wait();
-                            });
-                        return true;
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => return false,
-            }
-        }
-    }
-
-    fn write_wayland(plain: &str, html: &str) -> bool {
-        let mime = wayland_clipboard_mime(html);
-        if mime == "text/html" {
-            if !run_wl_copy(&["--type", "text/html"], html.as_bytes()) {
-                return false;
-            }
-            // `wl-copy` advertises a single MIME type per selection on the regular clipboard, so
-            // also publish the plain-text fallback to the Wayland primary selection asynchronously
-            // on a background thread so the UI thread never blocks for a second `wl-copy` spawn.
-            if !plain.is_empty() {
-                let plain_bytes = plain.as_bytes().to_vec();
-                let _ = std::thread::Builder::new()
-                    .name("zinc-wl-copy-primary".to_owned())
-                    .spawn(move || {
-                        let _ = run_wl_copy(
-                            &["--primary", "--type", "text/plain;charset=utf-8"],
-                            &plain_bytes,
-                        );
-                    });
-            }
-            true
-        } else {
-            run_wl_copy(&["--type", "text/plain;charset=utf-8"], plain.as_bytes())
-        }
-    }
-
-    fn intern(conn: &RustConnection, name: &[u8]) -> Option<u32> {
-        conn.intern_atom(false, name).ok()?.reply().ok().map(|r| r.atom)
-    }
-
-    fn spawn_x11_rich_owner(plain: &str, html: &str) -> bool {
-        let plain_owned = plain.as_bytes().to_vec();
-        let html_owned = html.as_bytes().to_vec();
-        let gen_id = OWNER_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-
-        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        let spawned = std::thread::Builder::new()
-            .name("zinc-x11-rich-clip".to_owned())
-            .spawn(move || {
-                let Ok((conn, screen_num)) = RustConnection::connect(None) else {
-                    let _ = tx.send(false);
-                    return;
-                };
-                let root = conn.setup().roots[screen_num].root;
-                let Ok(win) = conn.generate_id() else {
-                    let _ = tx.send(false);
-                    return;
-                };
-                if conn
-                    .create_window(
-                        x11rb::COPY_DEPTH_FROM_PARENT,
-                        win,
-                        root,
-                        0,
-                        0,
-                        1,
-                        1,
-                        0,
-                        WindowClass::INPUT_OUTPUT,
-                        0,
-                        &CreateWindowAux::new(),
-                    )
-                    .is_err()
-                {
-                    let _ = tx.send(false);
-                    return;
-                }
-
-                let (
-                    Some(clipboard),
-                    Some(targets),
-                    Some(utf8_string),
-                    Some(text_plain_utf8),
-                    Some(text_plain),
-                    Some(text_html),
-                ) = (
-                    intern(&conn, b"CLIPBOARD"),
-                    intern(&conn, b"TARGETS"),
-                    intern(&conn, b"UTF8_STRING"),
-                    intern(&conn, b"text/plain;charset=utf-8"),
-                    intern(&conn, b"text/plain"),
-                    intern(&conn, b"text/html"),
-                )
-                else {
-                    let _ = tx.send(false);
-                    return;
-                };
-
-                if conn
-                    .set_selection_owner(win, clipboard, x11rb::CURRENT_TIME)
-                    .is_err()
-                    || conn.flush().is_err()
-                {
-                    let _ = tx.send(false);
-                    return;
-                }
-                let _ = tx.send(true);
-
-                let supported_targets: [u32; 6] = [
-                    targets,
-                    text_html,
-                    utf8_string,
-                    text_plain_utf8,
-                    text_plain,
-                    u32::from(AtomEnum::STRING),
-                ];
-
-                // Serve clipboard requests until replaced by another copy, SelectionClear, or 10 min.
-                let deadline = Instant::now() + Duration::from_secs(600);
-                while OWNER_GEN.load(Ordering::Acquire) == gen_id && Instant::now() < deadline {
-                    match conn.poll_for_event() {
-                        Ok(Some(Event::SelectionClear(_))) => break,
-                        Ok(Some(Event::SelectionRequest(req))) => {
-                            let prop = if req.property == 0 {
-                                req.target
-                            } else {
-                                req.property
-                            };
-                            let mut sent_prop = prop;
-                            if req.target == targets {
-                                let _ = conn.change_property32(
-                                    PropMode::REPLACE,
-                                    req.requestor,
-                                    prop,
-                                    AtomEnum::ATOM,
-                                    &supported_targets,
-                                );
-                            } else if req.target == text_html {
-                                let _ = conn.change_property8(
-                                    PropMode::REPLACE,
-                                    req.requestor,
-                                    prop,
-                                    text_html,
-                                    &html_owned,
-                                );
-                            } else if req.target == utf8_string
-                                || req.target == text_plain_utf8
-                                || req.target == text_plain
-                                || req.target == u32::from(AtomEnum::STRING)
-                            {
-                                let _ = conn.change_property8(
-                                    PropMode::REPLACE,
-                                    req.requestor,
-                                    prop,
-                                    req.target,
-                                    &plain_owned,
-                                );
-                            } else {
-                                sent_prop = 0;
-                            }
-                            let notify = SelectionNotifyEvent {
-                                response_type: x11rb::protocol::xproto::SELECTION_NOTIFY_EVENT,
-                                sequence: 0,
-                                time: req.time,
-                                requestor: req.requestor,
-                                selection: req.selection,
-                                target: req.target,
-                                property: sent_prop,
-                            };
-                            let _ = conn.send_event(false, req.requestor, EventMask::NO_EVENT, notify);
-                            let _ = conn.flush();
-                        }
-                        Ok(Some(_)) => {}
-                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                        Err(_) => break,
-                    }
-                }
-                let _ = conn.destroy_window(win);
-                let _ = conn.flush();
-            });
-
-        if spawned.is_err() {
-            return false;
-        }
-        rx.recv_timeout(Duration::from_millis(250)).unwrap_or(false)
+        let html = html.map(with_charset);
+        clipboard_owner::spawn(&clipboard_owner::Contents::new(plain, html.as_deref()))
     }
 }
 
@@ -1185,7 +945,6 @@ mod tests {
 
     use super::{
         LinuxClipboardBackend, extract_cf_html_fragment, select_linux_clipboard_backend,
-        wayland_clipboard_mime,
     };
 
     #[test]
@@ -1229,19 +988,6 @@ mod tests {
             select_linux_clipboard_backend(None, None),
             LinuxClipboardBackend::None
         );
-    }
-
-    #[test]
-    fn wayland_mime_uses_html_only_for_rich_markup() {
-        assert_eq!(
-            wayland_clipboard_mime("<i>Smith</i> et al., 2026"),
-            "text/html"
-        );
-        assert_eq!(
-            wayland_clipboard_mime("Smith et al., 2026"),
-            "text/plain;charset=utf-8"
-        );
-        assert_eq!(wayland_clipboard_mime(""), "text/plain;charset=utf-8");
     }
 
     #[test]

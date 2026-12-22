@@ -107,8 +107,8 @@ pub use export_full::{ExportFullRequest, ExportFullResult, ExportScope};
 pub mod style_preview;
 pub mod universal_cite;
 pub use universal_cite::{
-    RichClipboardReader, RichClipboardWriter, SystemPasteFn, UNIVERSAL_CITE_DIALOG_KIND,
-    UNIVERSAL_CITE_DIALOG_PREFIX,
+    ForegroundAppFn, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
+    UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use cite_jobs::{
     CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample, compute_cite_preview,
@@ -433,6 +433,9 @@ pub struct AppState {
     pub universal_picker_hotkey: String,
     pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
     pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    /// Formats the user picked in place of the usual one, by the app they were citing in.
+    pub universal_picker_app_formats:
+        std::collections::BTreeMap<String, zn_cite_runtime::UniversalCiteFormat>,
     pub universal_picker_latex_command: String,
     pub universal_picker_pinned: bool,
     pub universal_picker_edge_tab_enabled: bool,
@@ -619,6 +622,11 @@ pub(super) struct CiteRuntimeState {
     pub(super) cite_preview_generation: u64,
     pub(super) cite_preview_request: Option<CitePreviewRequest>,
     pub(super) universal_picker_seq: u64,
+    /// App the open picker was called from (`zn_cite_runtime::normalize_app_id`).
+    pub(super) universal_picker_app: Option<String>,
+    pub(super) foreground_app_fn: Option<ForegroundAppFn>,
+    /// Pastes asked for with **Insert** that have not reached the writing app yet.
+    pub(super) pending_pastes: usize,
     pub(super) rich_clipboard_writer: Option<RichClipboardWriter>,
     pub(super) rich_clipboard_reader: Option<RichClipboardReader>,
     pub(super) system_paste_fn: Option<SystemPasteFn>,
@@ -632,6 +640,9 @@ impl Default for CiteRuntimeState {
             cite_preview_generation: 0,
             cite_preview_request: None,
             universal_picker_seq: 0,
+            universal_picker_app: None,
+            foreground_app_fn: None,
+            pending_pastes: 0,
             rich_clipboard_writer: None,
             rich_clipboard_reader: None,
             system_paste_fn: None,
@@ -1001,12 +1012,24 @@ impl AppState {
     /// prepared off-thread by [`Self::prepare_library_with_progress`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_prepared_fast(prepared: PreparedLibrary) -> anyhow::Result<Self> {
+        Self::open_prepared(prepared, true)
+    }
+
+    /// [`Self::open_prepared_fast`] for the citation picker (see [`Self::open_for_picker`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_prepared_for_picker(prepared: PreparedLibrary) -> anyhow::Result<Self> {
+        Self::open_prepared(prepared, false)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_prepared(prepared: PreparedLibrary, with_services: bool) -> anyhow::Result<Self> {
         Self::build_from_backend(
             Box::new(prepared.db),
             prepared.db_path,
             prepared.attachments_base_dir,
             false,
             true,
+            with_services,
         )
     }
 
@@ -1023,6 +1046,14 @@ impl AppState {
                 "AppState::open requires a native SQLite backend; on wasm32 call AppState::open_with_backend instead"
             ))
         }
+    }
+
+    /// [`Self::open_fast`] for the citation picker started on its own. It leaves the local
+    /// services and plugins off: the picker lives for one citation, and holding the ports would
+    /// keep Word, WordCraft and the browser from the engine that serves them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_for_picker(db_path: Option<String>) -> anyhow::Result<Self> {
+        Self::open_library(db_path, false, true, false, &mut |_| {})
     }
 
     /// Fast first-paint startup for the desktop UI:
@@ -1078,7 +1109,7 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         let attachments_base_dir: Option<String> = None;
 
-        Self::build_from_backend(db, db_path, attachments_base_dir, is_demo, false)
+        Self::build_from_backend(db, db_path, attachments_base_dir, is_demo, false, true)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1095,6 +1126,17 @@ impl AppState {
         db_path_opt: Option<String>,
         demo: bool,
         fast_boot: bool,
+        on_progress: &mut dyn FnMut(StartupUpgradeProgress),
+    ) -> anyhow::Result<Self> {
+        Self::open_library(db_path_opt, demo, fast_boot, true, on_progress)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_library(
+        db_path_opt: Option<String>,
+        demo: bool,
+        fast_boot: bool,
+        with_services: bool,
         on_progress: &mut dyn FnMut(StartupUpgradeProgress),
     ) -> anyhow::Result<Self> {
         let _open_span = TraceSpan::start("state_open", if fast_boot { "fast" } else { "sync" })
@@ -1136,7 +1178,14 @@ impl AppState {
                 (Box::new(db), ":memory:".to_owned(), None, true)
             }
         };
-        Self::build_from_backend(db, db_path, attachments_base_dir, is_demo, fast_boot)
+        Self::build_from_backend(
+            db,
+            db_path,
+            attachments_base_dir,
+            is_demo,
+            fast_boot,
+            with_services,
+        )
     }
 
     fn build_from_backend(
@@ -1145,6 +1194,7 @@ impl AppState {
         attachments_base_dir: Option<String>,
         is_demo: bool,
         fast_boot: bool,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] with_services: bool,
     ) -> anyhow::Result<Self> {
         trace_mark("db_open", if is_demo { "demo" } else { "local" });
         // `<library folder>/styles` is searched like the app's own styles folder.
@@ -1452,6 +1502,7 @@ impl AppState {
             universal_picker_hotkey: prefs.universal_picker_hotkey,
             universal_picker_default_format: prefs.universal_picker_default_format,
             universal_picker_last_format: prefs.universal_picker_last_format,
+            universal_picker_app_formats: prefs.universal_picker_app_formats,
             universal_picker_latex_command: prefs.universal_picker_latex_command,
             universal_picker_pinned: prefs.universal_picker_pinned,
             universal_picker_edge_tab_enabled: prefs.universal_picker_edge_tab_enabled,
@@ -1604,7 +1655,14 @@ impl AppState {
             }
             state.sync_services_selection();
             state.sync_translator_status_bridge();
-            state.spawn_background_services();
+            if with_services {
+                state.spawn_background_services();
+            } else {
+                let cite_runtime = Arc::clone(&state.cite_runtime);
+                let _ = std::thread::Builder::new()
+                    .name("zn-picker-styles".into())
+                    .spawn(move || cite_runtime.ensure_disk_styles_loaded());
+            }
             state.spawn_background_hydration();
         } else {
             state.sync_plugins_ui();
@@ -1636,7 +1694,9 @@ impl AppState {
         {
             let _span = TraceSpan::start("local_sync_open", "")
                 .with_slow_warn(Duration::from_millis(50));
-            state.start_zotero_local_sync_on_open();
+            if with_services {
+                state.start_zotero_local_sync_on_open();
+            }
         }
         {
             #[cfg(not(target_arch = "wasm32"))]
@@ -5025,6 +5085,7 @@ impl AppState {
                 Some(ActiveDialog::IntegrationDialog(d)) if d.id == id
             ) {
                 self.open_dialog = None;
+                self.cite_rt.universal_picker_app = None;
             }
             cx.notify();
             return;
@@ -5207,14 +5268,29 @@ impl AppState {
         .detach();
     }
 
-    pub fn poll_service_events(&mut self, cx: &mut Context<Self>) {
-        // Signing out or shutting down ends the process without dropping anything. Every quit
-        // handler runs before any handler's future, so this flush sees their last writes too.
-        #[cfg(not(target_arch = "wasm32"))]
+    /// Signing out or shutting down ends the process without dropping anything. Every quit
+    /// handler runs before any handler's future, so this flush sees their last writes too.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flush_settings_on_quit(&mut self, cx: &mut Context<Self>) {
         if self.persistence_rt.quit_flush.is_none() {
             self.persistence_rt.quit_flush =
                 Some(cx.on_app_quit(|_, _| async { bg_persist::flush() }));
         }
+    }
+
+    /// The part of [`Self::poll_service_events`] a picker opened with [`Self::open_for_picker`]
+    /// needs: the items after the first page, which load in the background.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_picker(&mut self, cx: &mut Context<Self>) {
+        self.flush_settings_on_quit(cx);
+        if self.drain_bg_hydration() {
+            cx.notify();
+        }
+    }
+
+    pub fn poll_service_events(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.flush_settings_on_quit(cx);
         #[cfg(not(target_arch = "wasm32"))]
         self.apply_plugin_ui_actions(cx);
         // Better BibTeX: citation keys, selection hints and automatic exports.
@@ -9682,7 +9758,7 @@ mod tests {
         let _: fn(&mut AppState, f32, &mut Context<AppState>) =
             AppState::set_edge_cite_sidebar_width;
         let _: fn(&mut AppState, &mut Context<AppState>) = AppState::toggle_edge_cite_sidebar;
-        let _: fn(&AppState, u64, bool, &mut Context<AppState>) =
+        let _: fn(&mut AppState, u64, bool, &mut Context<AppState>) =
             AppState::trigger_system_paste_and_reopen;
     }
 

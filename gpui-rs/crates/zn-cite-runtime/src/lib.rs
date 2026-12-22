@@ -81,9 +81,10 @@ pub use doc_scanner_ooxml::{
 };
 pub use universal_cite::{
     LATEX_CITE_COMMANDS, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions,
-    UniversalCiteOutput, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, decode_zn_cite_href,
-    encode_zn_cite_href, format_latex_cluster, format_locator_short, format_pandoc_cluster,
-    format_scannable_cluster, normalize_latex_command, wrap_citation_html_with_anchor,
+    UniversalCiteOutput, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, app_display_name,
+    decode_zn_cite_href, encode_zn_cite_href, format_for_app, format_latex_cluster,
+    format_locator_short, format_pandoc_cluster, format_scannable_cluster, normalize_app_id,
+    normalize_latex_command, wrap_citation_html_with_anchor,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use js_host::{compile_bytecode_cache, precompile_citeproc_files};
