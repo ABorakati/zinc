@@ -38,6 +38,51 @@ pub struct MigrateResult {
     pub backup: Option<String>,
 }
 
+/// Progress milestones reported by [`migrate_with_progress`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationProgress {
+    BackingUp {
+        from: u32,
+        to: u32,
+    },
+    Migrating {
+        from: u32,
+        to: u32,
+        current: u32,
+        name: &'static str,
+        rows_done: usize,
+        rows_total: usize,
+    },
+    CheckingIntegrity,
+    Done,
+}
+
+/// Checks read-only whether the library file at `path` requires a schema upgrade to `SCHEMA_HEAD`.
+///
+/// Returns `Ok(None)` for empty, `:memory:`, or missing paths and when `schema_version >= SCHEMA_HEAD`.
+/// Returns `Ok(Some((from, SCHEMA_HEAD)))` when `from < SCHEMA_HEAD`. Never writes to `-wal`.
+pub fn needs_upgrade(path: &str) -> CoreResult<Option<(u32, u32)>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed == ":memory:" || !std::path::Path::new(trimmed).is_file() {
+            return Ok(None);
+        }
+        let db = crate::db::rusqlite_backend::RusqliteBackend::open_readonly(trimmed)?;
+        let from = read_schema_version(&db)?;
+        if from >= SCHEMA_HEAD {
+            Ok(None)
+        } else {
+            Ok(Some((from, SCHEMA_HEAD)))
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
 fn without_pragmas(sql: &str) -> String {
     sql.lines()
         .filter(|line| !line.starts_with("PRAGMA "))
@@ -600,8 +645,14 @@ fn up_8_tag_trigram(db: &dyn SqlBackend) -> CoreResult<()> {
 // ---- Migration 9: cjk-search-index -----------------------------------------
 
 /// Rewrites the `search` rows that hold CJK text with [`search_text::segment_cjk`], so words
-/// inside a sentence are found. One row is read at a time: full text can be large.
-fn up_9_cjk_search(db: &dyn SqlBackend) -> CoreResult<()> {
+/// inside a sentence are found. Scans in 256-row batches by `rowid` to avoid per-row query
+/// round-trips while keeping peak memory bounded when `fulltext` columns are large.
+fn up_9_cjk_search(
+    db: &dyn SqlBackend,
+    from: u32,
+    on_progress: &mut dyn FnMut(MigrationProgress),
+) -> CoreResult<()> {
+    const CHUNK_SIZE: i64 = 256;
     const COLUMNS: [&str; 7] = [
         "title",
         "creators",
@@ -611,37 +662,97 @@ fn up_9_cjk_search(db: &dyn SqlBackend) -> CoreResult<()> {
         "notes",
         "fulltext",
     ];
-    let select = format!("SELECT {} FROM search WHERE rowid = ?", COLUMNS.join(", "));
+    let rows_total = db
+        .query_rows("SELECT count(*) AS n FROM search", &[])?
+        .first()
+        .and_then(|r| r.at(0))
+        .and_then(SqlValue::as_i64)
+        .unwrap_or(0)
+        .max(0) as usize;
+    let select = format!(
+        "SELECT rowid, {} FROM search WHERE rowid > ? ORDER BY rowid LIMIT {CHUNK_SIZE}",
+        COLUMNS.join(", ")
+    );
     let update = format!(
         "UPDATE search SET {} = ? WHERE rowid = ?",
         COLUMNS.join(" = ?, ")
     );
-    for id in db.query_rows("SELECT rowid AS id FROM search", &[])? {
-        let Some(rowid) = id.get_i64("id") else {
-            continue;
-        };
-        let rows = db.query_rows(&select, &[SqlValue::Integer(rowid)])?;
-        let Some(row) = rows.first() else {
-            continue;
-        };
-        let texts: Vec<Cow<'_, str>> = COLUMNS
-            .iter()
-            .map(|column| search_text::segment_cjk(row.get_str(column).unwrap_or("")))
-            .collect();
-        if texts.iter().all(|t| matches!(t, Cow::Borrowed(_))) {
-            continue;
+    let mut last_rowid = i64::MIN;
+    let mut rows_done: usize = 0;
+
+    on_progress(MigrationProgress::Migrating {
+        from,
+        to: SCHEMA_HEAD,
+        current: 9,
+        name: migration_name(9),
+        rows_done,
+        rows_total,
+    });
+
+    loop {
+        let rows = db.query_rows(&select, &[SqlValue::Integer(last_rowid)])?;
+        if rows.is_empty() {
+            break;
         }
-        let mut params: Vec<SqlValue> = texts
-            .into_iter()
-            .map(|t| SqlValue::Text(t.into_owned()))
-            .collect();
-        params.push(SqlValue::Integer(rowid));
-        db.execute(&update, &params)?;
+        let batch_len = rows.len();
+        for row in &rows {
+            let Some(rowid) = row.at(0).and_then(SqlValue::as_i64) else {
+                continue;
+            };
+            last_rowid = rowid;
+            let texts: [Cow<'_, str>; 7] = std::array::from_fn(|i| {
+                let raw = row.at(i + 1).and_then(SqlValue::as_str).unwrap_or("");
+                search_text::segment_cjk(raw)
+            });
+            if texts.iter().all(|t| matches!(t, Cow::Borrowed(_))) {
+                continue;
+            }
+            let mut params = Vec::with_capacity(8);
+            for t in texts {
+                params.push(SqlValue::Text(t.into_owned()));
+            }
+            params.push(SqlValue::Integer(rowid));
+            db.execute(&update, &params)?;
+        }
+        rows_done = rows_done
+            .saturating_add(batch_len)
+            .min(rows_total.max(rows_done.saturating_add(batch_len)));
+        on_progress(MigrationProgress::Migrating {
+            from,
+            to: SCHEMA_HEAD,
+            current: 9,
+            name: migration_name(9),
+            rows_done,
+            rows_total,
+        });
+        if (batch_len as i64) < CHUNK_SIZE {
+            break;
+        }
     }
     Ok(())
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
+    run_migration_with_progress(id, id.saturating_sub(1), db, &mut |_| {})
+}
+
+fn run_migration_with_progress(
+    id: u32,
+    from: u32,
+    db: &dyn SqlBackend,
+    on_progress: &mut dyn FnMut(MigrationProgress),
+) -> CoreResult<()> {
+    if id != 9 {
+        on_progress(MigrationProgress::Migrating {
+            from,
+            to: SCHEMA_HEAD,
+            current: id,
+            name: migration_name(id),
+            rows_done: 0,
+            rows_total: 0,
+        });
+    }
     match id {
         1 => up_1_baseline(db),
         2 => up_2_venues(db),
@@ -651,7 +762,7 @@ fn run_migration(id: u32, db: &dyn SqlBackend) -> CoreResult<()> {
         6 => up_6_year_added_index(db),
         7 => up_7_quick_all(db),
         8 => up_8_tag_trigram(db),
-        9 => up_9_cjk_search(db),
+        9 => up_9_cjk_search(db, from, on_progress),
         _ => Err(CoreError::InvalidInput(format!(
             "unknown migration id {id}"
         ))),
@@ -742,8 +853,23 @@ fn utc_stamp_now() -> String {
 #[cfg(not(target_arch = "wasm32"))]
 fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str, keep: usize) -> CoreResult<String> {
     let p = std::path::Path::new(path);
-    let dir = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let dir = match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
+    };
     let stem = backup_stem(path);
+    let prefix = format!("{stem}.backup-v");
+
+    // Delete any stale `<stem>.backup-v*.sqlite.partial` files left behind by interrupted backups.
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with(&prefix) && fname.ends_with(".sqlite.partial") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     let mut out = dir.join(format!("{stem}.backup-v{from}-to-v{to}-{stamp}.sqlite"));
     let mut n = 2usize;
     while out.exists() {
@@ -751,14 +877,26 @@ fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str,
         n += 1;
     }
     let out_str = out.to_string_lossy().into_owned();
-    if let Err(e) = db.execute("VACUUM INTO ?", &[SqlValue::Text(out_str.clone())]) {
-        let _ = std::fs::remove_file(&out);
+    let mut partial_os = out.as_os_str().to_os_string();
+    partial_os.push(".partial");
+    let partial = std::path::PathBuf::from(partial_os);
+    let partial_str = partial.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&partial);
+
+    if let Err(e) = db.execute("VACUUM INTO ?", &[SqlValue::Text(partial_str)]) {
+        let _ = std::fs::remove_file(&partial);
         return Err(CoreError::Io(format!(
             "The library was not upgraded: the backup before the upgrade (v{from} to v{to}) could not be made at {out_str} ({e}). The library has not been changed."
         )));
     }
-    // Rotate backups matching `<stem>.backup-v<d>-to-v<d>-<stamp>.sqlite`
-    let prefix = format!("{stem}.backup-v");
+    if let Err(e) = std::fs::rename(&partial, &out) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(CoreError::Io(format!(
+            "The library was not upgraded: the backup before the upgrade (v{from} to v{to}) could not be finalized at {out_str} ({e}). The library has not been changed."
+        )));
+    }
+
+    // Rotate backups matching `<stem>.backup-v<d>-to-v<d>-<stamp>.sqlite` (never `.partial`).
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
         for entry in entries.flatten() {
@@ -796,6 +934,16 @@ fn ensure_indexes(db: &dyn SqlBackend) {
 
 /// Brings the library database to `SCHEMA_HEAD`.
 pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreResult<MigrateResult> {
+    migrate_with_progress(db, path, opts, &mut |_| {})
+}
+
+/// Brings the library database to `SCHEMA_HEAD` while reporting progress milestones.
+pub fn migrate_with_progress(
+    db: &dyn SqlBackend,
+    path: &str,
+    opts: MigrateOptions,
+    on_progress: &mut dyn FnMut(MigrationProgress),
+) -> CoreResult<MigrateResult> {
     db.execute_batch("PRAGMA busy_timeout = 10000")?;
     let from = read_schema_version(db)?;
     if from > SCHEMA_HEAD {
@@ -805,6 +953,7 @@ pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreRes
     }
     if from == SCHEMA_HEAD {
         ensure_indexes(db);
+        on_progress(MigrationProgress::Done);
         return Ok(MigrateResult {
             from,
             to: SCHEMA_HEAD,
@@ -813,11 +962,15 @@ pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreRes
         });
     }
 
-    #[allow(unused_mut)]
+    #[allow(unused_mut, reason = "written on native targets when creating a pre-upgrade backup")]
     let mut backup_path: Option<String> = None;
     #[cfg(not(target_arch = "wasm32"))]
     {
         if (from > 0 || has_data(db)?) && !path.is_empty() && path != ":memory:" && std::path::Path::new(path).exists() {
+            on_progress(MigrationProgress::BackingUp {
+                from,
+                to: SCHEMA_HEAD,
+            });
             let stamp = opts.backup_stamp.unwrap_or_else(utc_stamp_now);
             let keep = opts.keep_backups.unwrap_or(DEFAULT_KEEP_BACKUPS);
             backup_path = Some(make_backup(db, path, from, SCHEMA_HEAD, &stamp, keep)?);
@@ -859,7 +1012,7 @@ pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreRes
             let fk_before = fk_violations(db)?;
             for id in todo {
                 current = Some(id);
-                run_migration(id, db)?;
+                run_migration_with_progress(id, from, db, &mut *on_progress)?;
                 db.execute(
                     "INSERT INTO meta(name, value) VALUES('schema_version', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
                     &[SqlValue::Text(id.to_string())],
@@ -867,6 +1020,7 @@ pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreRes
                 applied.push(id);
             }
             current = None;
+            (&mut *on_progress)(MigrationProgress::CheckingIntegrity);
             if let Some(bad) = integrity_problem(db)? {
                 return Err(CoreError::Sql(bad));
             }
@@ -895,6 +1049,7 @@ pub fn migrate(db: &dyn SqlBackend, path: &str, opts: MigrateOptions) -> CoreRes
     match res {
         Ok(to) => {
             ensure_indexes(db);
+            on_progress(MigrationProgress::Done);
             Ok(MigrateResult {
                 from,
                 to,
@@ -1236,5 +1391,256 @@ mod tests {
         db.execute_batch("DELETE FROM item_tags WHERE tag = 'Shared'")
             .unwrap();
         assert_eq!(indexed_tags(&db), ["Solo"]);
+    }
+
+    #[test]
+    fn interrupted_upgrade_leaves_library_intact_and_cleans_partial_backup() {
+        use std::cell::Cell;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use zn_base::traits::SqlRow;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct FailOnSecondSearchUpdate<'a> {
+            inner: &'a dyn SqlBackend,
+            updates_left: Cell<usize>,
+        }
+        impl SqlBackend for FailOnSecondSearchUpdate<'_> {
+            fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+                self.inner.query_rows(sql, params)
+            }
+            fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+                if sql.starts_with("UPDATE search SET") {
+                    let left = self.updates_left.get();
+                    if left == 0 {
+                        return Err(CoreError::Sql("simulated crash mid-migration".to_owned()));
+                    }
+                    self.updates_left.set(left - 1);
+                }
+                self.inner.execute(sql, params)
+            }
+            fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+                self.inner.execute_batch(sql)
+            }
+            fn last_insert_rowid(&self) -> CoreResult<i64> {
+                self.inner.last_insert_rowid()
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "zn-mig-interrupted-{}-{nanos}",
+            std::process::id()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let db_path = dir.0.join("study.sqlite");
+        let path_str = db_path.to_str().unwrap();
+
+        // 1. Build a real file-backed v8 SQLite library with items, notes, and CJK + English search rows.
+        {
+            let db = RusqliteBackend::open_file(path_str).unwrap();
+            for id in 1..=8 {
+                run_migration(id, &db).unwrap();
+            }
+            db.execute_batch(
+                "INSERT INTO meta(name, value) VALUES('schema_version', '8');",
+            )
+            .unwrap();
+            insert_top_item(
+                &db,
+                "CJK00001",
+                "深層学習と医療画像解析",
+                r#"{"key":"CJK00001","itemType":"journalArticle","title":"深層学習と医療画像解析"}"#,
+            );
+            insert_top_item(
+                &db,
+                "CJK00002",
+                "自然语言处理综述",
+                r#"{"key":"CJK00002","itemType":"journalArticle","title":"自然语言处理综述"}"#,
+            );
+            insert_top_item(
+                &db,
+                "ENG00003",
+                "Quiet Paper Reference Management",
+                r#"{"key":"ENG00003","itemType":"journalArticle","title":"Quiet Paper Reference Management"}"#,
+            );
+            db.execute(
+                "INSERT INTO items(key, item_type, parent_key, title, data, date_added, date_modified, deleted) \
+                 VALUES('NOTE0001', 'note', 'CJK00001', 'Reading note', ?, '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', 0)",
+                &[SqlValue::Text(
+                    r#"{"key":"NOTE0001","itemType":"note","parentItem":"CJK00001","note":"<p>重要な所見</p>"}"#
+                        .to_owned(),
+                )],
+            )
+            .unwrap();
+            db.execute_batch(
+                "INSERT INTO search(rowid, title, creators, abstract, publication, tags, notes, fulltext)
+                 VALUES(1, '深層学習と医療画像解析', '', '', '', '', '重要な所見', '本研究では深層学習を用いた'),
+                       (2, '自然语言处理综述', '', '', '', '', '', '基于大语言模型的临床研究'),
+                       (3, 'Quiet Paper Reference Management', 'Patel', 'fast desktop reader', '', '', 'clean note', 'bibliography engine');",
+            )
+            .unwrap();
+        }
+
+        assert_eq!(needs_upgrade(path_str).unwrap(), Some((8, SCHEMA_HEAD)));
+        assert_eq!(needs_upgrade(":memory:").unwrap(), None);
+        assert_eq!(needs_upgrade("").unwrap(), None);
+        assert_eq!(
+            needs_upgrade(dir.0.join("missing.sqlite").to_str().unwrap()).unwrap(),
+            None
+        );
+
+        // 2. Plant a stale `<stem>.backup-v8-to-v9-*.sqlite.partial` file beside it.
+        let stale_partial = dir
+            .0
+            .join("study.backup-v8-to-v9-20260101-000000-000.sqlite.partial");
+        std::fs::write(&stale_partial, b"half written vacuum").unwrap();
+
+        // 3a. Simulate abrupt process kill mid-transaction: open transaction, rewrite a search row
+        // and bump meta.schema_version = 9, then drop without committing.
+        {
+            let db = RusqliteBackend::open_file(path_str).unwrap();
+            db.begin_transaction().unwrap();
+            db.execute(
+                "UPDATE search SET title = 'CORRUPTED' WHERE rowid = 1",
+                &[],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE meta SET value = '9' WHERE name = 'schema_version'",
+                &[],
+            )
+            .unwrap();
+            // Intentionally drop without commit.
+        }
+
+        // 3b. Verify uncommitted changes were rolled back, then simulate a forced error mid-migration
+        // inside `migrate(...)` and verify atomic rollback.
+        {
+            let db = RusqliteBackend::open_file(path_str).unwrap();
+            assert_eq!(read_schema_version(&db).unwrap(), 8);
+            let failing = FailOnSecondSearchUpdate {
+                inner: &db,
+                updates_left: Cell::new(1),
+            };
+            let err = migrate(&failing, ":memory:", MigrateOptions::default()).unwrap_err();
+            assert!(
+                err.to_string().contains("rolled back"),
+                "expected rollback error, got: {err}"
+            );
+        }
+
+        // 4. Assert schema_version is still 8 and items/notes/search rows are completely intact.
+        {
+            let db = RusqliteBackend::open_readonly(path_str).unwrap();
+            assert_eq!(read_schema_version(&db).unwrap(), 8);
+            let item_count = db
+                .query_rows("SELECT count(*) AS n FROM items", &[])
+                .unwrap()[0]
+                .get_i64("n")
+                .unwrap();
+            assert_eq!(item_count, 4);
+            let note_count = db
+                .query_rows("SELECT count(*) AS n FROM items WHERE item_type = 'note'", &[])
+                .unwrap()[0]
+                .get_i64("n")
+                .unwrap();
+            assert_eq!(note_count, 1);
+            let row1_title = db
+                .query_rows("SELECT title FROM search WHERE rowid = 1", &[])
+                .unwrap()[0]
+                .get_str("title")
+                .unwrap()
+                .to_owned();
+            assert_eq!(row1_title, "深層学習と医療画像解析");
+        }
+        assert!(
+            stale_partial.exists(),
+            "stale partial file still present before clean migration"
+        );
+
+        // 5. Run clean migration to v9 with progress tracking.
+        let mut events = Vec::new();
+        let result = {
+            let db = RusqliteBackend::open_file(path_str).unwrap();
+            migrate_with_progress(
+                &db,
+                path_str,
+                MigrateOptions {
+                    backup_stamp: Some("20261221-120000-000".to_owned()),
+                    ..Default::default()
+                },
+                &mut |ev| events.push(ev),
+            )
+            .unwrap()
+        };
+        assert_eq!(result.from, 8);
+        assert_eq!(result.to, SCHEMA_HEAD);
+        assert_eq!(result.applied, vec![9]);
+        assert!(!stale_partial.exists(), "stale .partial backup must be removed");
+
+        // Verify progress events covered backup, migration, integrity check, and completion.
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MigrationProgress::BackingUp { from: 8, to: 9 })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            MigrationProgress::Migrating {
+                current: 9,
+                rows_done: 3,
+                rows_total: 3,
+                ..
+            }
+        )));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, MigrationProgress::CheckingIntegrity)));
+        assert!(events.iter().any(|e| matches!(e, MigrationProgress::Done)));
+
+        // Verify a real non-partial `.backup-v8-to-v9-*.sqlite` exists and passes PRAGMA integrity_check.
+        let backup_path = PathBuf::from(result.backup.expect("expected pre-upgrade backup path"));
+        assert!(backup_path.is_file());
+        let backup_name = backup_path.file_name().unwrap().to_str().unwrap();
+        assert!(backup_name.starts_with("study.backup-v8-to-v9-"));
+        assert!(backup_name.ends_with(".sqlite"));
+        assert!(!backup_name.ends_with(".partial"));
+        {
+            let backup_db = RusqliteBackend::open_readonly(backup_path.to_str().unwrap()).unwrap();
+            assert_eq!(integrity_problem(&backup_db).unwrap(), None);
+            assert_eq!(read_schema_version(&backup_db).unwrap(), 8);
+        }
+
+        // Verify upgraded library is at v9, needs_upgrade is None, and CJK + English searches succeed.
+        assert_eq!(needs_upgrade(path_str).unwrap(), None);
+        let db = RusqliteBackend::open_readonly(path_str).unwrap();
+        assert_eq!(read_schema_version(&db).unwrap(), SCHEMA_HEAD);
+        let search_ids = |term: &str| -> Vec<i64> {
+            db.query_rows(
+                "SELECT rowid AS id FROM search WHERE search MATCH ? ORDER BY rowid",
+                &[SqlValue::Text(format!(
+                    "\"{}\"",
+                    search_text::segment_cjk(term)
+                ))],
+            )
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get_i64("id"))
+            .collect()
+        };
+        assert_eq!(search_ids("深層学習"), vec![1]);
+        assert_eq!(search_ids("医療画像"), vec![1]);
+        assert_eq!(search_ids("所見"), vec![1]);
+        assert_eq!(search_ids("大语言模型"), vec![2]);
+        assert_eq!(search_ids("bibliography"), vec![3]);
+        assert_eq!(search_ids("Quiet Paper"), vec![3]);
     }
 }

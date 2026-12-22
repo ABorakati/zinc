@@ -17,8 +17,9 @@ use std::path::PathBuf;
 use std::path::Path;
 
 use serde_json::json;
-use zn_base::http::{header, json_response};
+use zn_base::http::{header, is_extension_origin, json_response};
 use zn_base::types::{ApiRequest, ApiResponse};
+use zn_base::util::taskpane_cors::is_task_pane_origin;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::library_location::settings_dir;
 #[cfg(not(target_arch = "wasm32"))]
@@ -167,20 +168,68 @@ pub fn requires_access_token(req: &ApiRequest) -> bool {
     false
 }
 
-/// Standard `401 Unauthorized` JSON response for missing or invalid access tokens.
-pub fn unauthorized_response() -> ApiResponse {
-    let mut res = json_response(
-        401,
-        &json!({
-            "error": "access token required",
-            "code": "AUTH_REQUIRED"
-        }),
-    );
+fn build_unauthorized_response(payload: serde_json::Value) -> ApiResponse {
+    let mut res = json_response(401, &payload);
     res.headers.insert(
         "WWW-Authenticate".to_owned(),
         "Bearer realm=\"Zinc Local API\"".to_owned(),
     );
     res
+}
+
+/// Standard `401 Unauthorized` JSON response for missing or invalid access tokens.
+pub fn unauthorized_response() -> ApiResponse {
+    build_unauthorized_response(json!({
+        "error": "access token required",
+        "code": "AUTH_REQUIRED"
+    }))
+}
+
+/// `401 Unauthorized` JSON response tailored to the calling client so older (0.8.0) clients
+/// without access-token support display an actionable plain-language update message in `error`,
+/// while preserving `code: "AUTH_REQUIRED"` and `WWW-Authenticate` for updated clients'
+/// auto-pairing and retry logic.
+pub fn unauthorized_response_for(req: &ApiRequest) -> ApiResponse {
+    let path = req.path.split(['?', '#']).next().unwrap_or(&req.path);
+    let origin = header(req, "origin").map(str::trim);
+
+    if path == "/mcp" || path.starts_with("/mcp/") {
+        return build_unauthorized_response(json!({
+            "error": "Access token required for Zinc MCP. Copy the Authorization: Bearer header from Zinc Settings > Integrations > AI Assistants (MCP).",
+            "code": "AUTH_REQUIRED",
+            "client": "mcp"
+        }));
+    }
+
+    if is_extension_origin(origin) || path == "/api/browser/db" {
+        return build_unauthorized_response(json!({
+            "error": "This version of Zinc requires an updated browser extension. Update the Zinc browser extension (or pair it in extension settings) to match this version of Zinc.",
+            "code": "AUTH_REQUIRED",
+            "updateRequired": true,
+            "client": "browser-extension"
+        }));
+    }
+
+    if is_task_pane_origin(origin)
+        || path == "/api/cite/document"
+        || path.starts_with("/api/cite/document/")
+        || path == "/zotero-next/integration"
+        || path.starts_with("/zotero-next/integration/")
+    {
+        return build_unauthorized_response(json!({
+            "error": "This version of Zinc requires an updated Word or LibreOffice add-in. Update it from Zinc Settings > Integrations to match this version of Zinc.",
+            "code": "AUTH_REQUIRED",
+            "updateRequired": true,
+            "client": "word-addin"
+        }));
+    }
+
+    build_unauthorized_response(json!({
+        "error": "This version of Zinc requires a local access token. Update your Zinc Word add-in, LibreOffice extension, browser extension, or browser connector host from Zinc Settings > Integrations.",
+        "code": "AUTH_REQUIRED",
+        "updateRequired": true,
+        "client": "local-client"
+    }))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -620,5 +669,82 @@ mod tests {
                 "{method} {path} must NOT require Zinc access token"
             );
         }
+    }
+
+    #[test]
+    fn unauthorized_response_for_tailors_messages_for_080_clients_while_preserving_auth_headers() {
+        let parse = |res: &ApiResponse| -> serde_json::Value {
+            assert_eq!(res.status, 401);
+            assert_eq!(
+                res.headers.get("WWW-Authenticate").map(String::as_str),
+                Some("Bearer realm=\"Zinc Local API\"")
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&res.body).expect("valid JSON 401 body");
+            assert_eq!(parsed["code"], "AUTH_REQUIRED");
+            parsed
+        };
+
+        // Browser extension via Chrome/Firefox Origin or /api/browser/db
+        for req in [
+            mk_req(
+                "POST",
+                "/api/add/url",
+                &[("Origin", "chrome-extension://oldext080")],
+            ),
+            mk_req(
+                "POST",
+                "/api/items",
+                &[("Origin", "moz-extension://oldext080")],
+            ),
+            mk_req("GET", "/api/browser/db?raw=1", &[]),
+        ] {
+            let body = parse(&unauthorized_response_for(&req));
+            assert_eq!(body["client"], "browser-extension");
+            assert_eq!(body["updateRequired"], true);
+            assert_eq!(
+                body["error"],
+                "This version of Zinc requires an updated browser extension. Update the Zinc browser extension (or pair it in extension settings) to match this version of Zinc."
+            );
+        }
+
+        // Word / LibreOffice add-in via taskpane Origin, /api/cite/document*, or /zotero-next/integration/*
+        for req in [
+            mk_req(
+                "POST",
+                "/api/items/by-uri",
+                &[("Origin", "https://localhost:44321")],
+            ),
+            mk_req("POST", "/api/cite/document", &[]),
+            mk_req("POST", "/api/cite/document/update", &[]),
+            mk_req("GET", "/zotero-next/integration/dialogs", &[]),
+        ] {
+            let body = parse(&unauthorized_response_for(&req));
+            assert_eq!(body["client"], "word-addin");
+            assert_eq!(body["updateRequired"], true);
+            assert_eq!(
+                body["error"],
+                "This version of Zinc requires an updated Word or LibreOffice add-in. Update it from Zinc Settings > Integrations to match this version of Zinc."
+            );
+        }
+
+        // MCP
+        for req in [mk_req("POST", "/mcp", &[]), mk_req("GET", "/mcp/", &[])] {
+            let body = parse(&unauthorized_response_for(&req));
+            assert_eq!(body["client"], "mcp");
+            assert_eq!(
+                body["error"],
+                "Access token required for Zinc MCP. Copy the Authorization: Bearer header from Zinc Settings > Integrations > AI Assistants (MCP)."
+            );
+        }
+
+        // Other /api/* writes without Origin (e.g. 0.8.0 native host or Word COM /api/ui/reveal)
+        let reveal = parse(&unauthorized_response_for(&mk_req("POST", "/api/ui/reveal", &[])));
+        assert_eq!(reveal["client"], "local-client");
+        assert_eq!(reveal["updateRequired"], true);
+        assert_eq!(
+            reveal["error"],
+            "This version of Zinc requires a local access token. Update your Zinc Word add-in, LibreOffice extension, browser extension, or browser connector host from Zinc Settings > Integrations."
+        );
     }
 }

@@ -158,6 +158,12 @@ fn has_library_file(db_path: &str) -> bool {
     !db_path.trim().is_empty() && db_path != ":memory:" && Path::new(db_path).is_file()
 }
 
+/// Returns `true` when `db_path` is an existing library file on disk that does not yet have a
+/// first-write backup beside it.
+pub fn needs_backup(db_path: &str) -> bool {
+    has_library_file(db_path) && existing_backup(db_path).is_none()
+}
+
 /// Make the one backup beside `db_path`, or return the backup already there.
 ///
 /// `Ok(None)` means there was nothing to copy (an in-memory or not-yet-created library).

@@ -10667,6 +10667,7 @@ dependencies = [
  "zn-search",
  "zn-services",
  "zn-ui-reader",
+ "zn-ui-state",
  "zn-ui-theme",
  "zn-wasm-runtime",
 ]

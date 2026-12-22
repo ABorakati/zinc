@@ -862,7 +862,154 @@ fn make_plugin_mcp_bridge(host: Arc<Mutex<PluginHostRuntime>>) -> Arc<dyn Plugin
     ))
 }
 
+/// Progress snapshot reported during first-start library backup and schema migration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartupUpgradeProgress {
+    pub phase: String,
+    pub detail: Option<String>,
+    pub fraction: Option<f32>,
+}
+
+/// A backed-up, migrated native SQLite library ready to be handed to [`AppState::open_prepared_fast`]
+/// on the UI thread without blocking window creation.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct PreparedLibrary {
+    db: RusqliteBackend,
+    db_path: String,
+    attachments_base_dir: Option<String>,
+}
+
 impl AppState {
+    /// Returns `true` when opening `db_path` requires a first-write backup or a schema upgrade
+    /// that should run off the UI thread with the startup progress window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn needs_startup_upgrade(db_path: &str) -> bool {
+        library_backup::needs_backup(db_path)
+            || zn_db::migrations::needs_upgrade(db_path)
+                .ok()
+                .flatten()
+                .is_some()
+    }
+
+    /// Performs first-write backup and any pending schema upgrades for a native library while
+    /// emitting user-facing progress updates. Safe to run on a background OS thread; pass the
+    /// returned [`PreparedLibrary`] to [`Self::open_prepared_fast`] on the UI thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prepare_library_with_progress(
+        path: &str,
+        on_progress: &mut dyn FnMut(StartupUpgradeProgress),
+    ) -> anyhow::Result<PreparedLibrary> {
+        let attachments_base_dir = if path == ":memory:" {
+            None
+        } else {
+            PathBuf::from(path)
+                .parent()
+                .map(|p| p.join("attachments").to_string_lossy().into_owned())
+        };
+        // One backup before this app first writes to an existing library; no backup, no open
+        // (`library_backup::backup_once`).
+        {
+            let _span = TraceSpan::start("db_backup_open", "")
+                .with_slow_warn(Duration::from_millis(50));
+            if library_backup::needs_backup(path) {
+                on_progress(StartupUpgradeProgress {
+                    phase: "Backing up your library…".to_owned(),
+                    detail: Some("Creating a safety copy before opening".to_owned()),
+                    fraction: None,
+                });
+            }
+            library_backup::backup_once(path)?;
+        }
+        let db = {
+            let _span = TraceSpan::start("sqlite_open_library", "")
+                .with_slow_warn(Duration::from_millis(50));
+            RusqliteBackend::open_library_with_progress(path, &mut |mp| {
+                let progress = match mp {
+                    zn_db::migrations::MigrationProgress::BackingUp { from, to } => {
+                        StartupUpgradeProgress {
+                            phase: "Backing up your library before upgrade…".to_owned(),
+                            detail: Some(format!(
+                                "Saving a safety copy before updating from version {from} to {to}"
+                            )),
+                            fraction: None,
+                        }
+                    }
+                    zn_db::migrations::MigrationProgress::Migrating {
+                        current,
+                        rows_done,
+                        rows_total,
+                        ..
+                    } => {
+                        if current == 9 && rows_total > 0 {
+                            let frac = (rows_done as f32 / rows_total as f32).clamp(0.0, 1.0);
+                            StartupUpgradeProgress {
+                                phase: format!(
+                                    "Updating the search index… ({} / {})",
+                                    zn_ui_theme::format_number(rows_done as i64),
+                                    zn_ui_theme::format_number(rows_total as i64)
+                                ),
+                                detail: Some(
+                                    "Improving full-text search for your library".to_owned(),
+                                ),
+                                fraction: Some(frac),
+                            }
+                        } else if current == 9 {
+                            StartupUpgradeProgress {
+                                phase: "Updating the search index…".to_owned(),
+                                detail: Some(
+                                    "Improving full-text search for your library".to_owned(),
+                                ),
+                                fraction: None,
+                            }
+                        } else {
+                            StartupUpgradeProgress {
+                                phase: "Updating your library…".to_owned(),
+                                detail: Some(format!("Applying update step {current}")),
+                                fraction: None,
+                            }
+                        }
+                    }
+                    zn_db::migrations::MigrationProgress::CheckingIntegrity => {
+                        StartupUpgradeProgress {
+                            phase: "Checking library integrity…".to_owned(),
+                            detail: Some("Verifying your library after update".to_owned()),
+                            fraction: Some(0.98),
+                        }
+                    }
+                    zn_db::migrations::MigrationProgress::Done => StartupUpgradeProgress {
+                        phase: "Opening your library…".to_owned(),
+                        detail: None,
+                        fraction: Some(1.0),
+                    },
+                };
+                on_progress(progress);
+            })?
+        };
+        on_progress(StartupUpgradeProgress {
+            phase: "Opening your library…".to_owned(),
+            detail: None,
+            fraction: Some(1.0),
+        });
+        Ok(PreparedLibrary {
+            db,
+            db_path: path.to_owned(),
+            attachments_base_dir,
+        })
+    }
+
+    /// Completes fast-boot [`AppState`] initialization on the UI thread from a [`PreparedLibrary`]
+    /// prepared off-thread by [`Self::prepare_library_with_progress`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_prepared_fast(prepared: PreparedLibrary) -> anyhow::Result<Self> {
+        Self::build_from_backend(
+            Box::new(prepared.db),
+            prepared.db_path,
+            prepared.attachments_base_dir,
+            false,
+            true,
+        )
+    }
+
     /// Opens library state synchronously (used by tests and callers needing full immediate hydration).
     pub fn open(db_path_opt: Option<String>, demo: bool) -> anyhow::Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -894,6 +1041,17 @@ impl AppState {
                 "AppState::open_fast requires a native SQLite backend; on wasm32 call AppState::open_with_backend instead"
             ))
         }
+    }
+
+    /// Fast first-paint startup with user-facing progress updates during initial backup and schema
+    /// upgrades.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_fast_with_progress(
+        db_path_opt: Option<String>,
+        demo: bool,
+        on_progress: &mut dyn FnMut(StartupUpgradeProgress),
+    ) -> anyhow::Result<Self> {
+        Self::open_internal_with_progress(db_path_opt, demo, !demo, on_progress)
     }
 
     /// Universal constructor accepting any [`SqlBackend`] implementation (e.g. `RusqliteBackend`
@@ -929,6 +1087,16 @@ impl AppState {
         demo: bool,
         fast_boot: bool,
     ) -> anyhow::Result<Self> {
+        Self::open_internal_with_progress(db_path_opt, demo, fast_boot, &mut |_| {})
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_internal_with_progress(
+        db_path_opt: Option<String>,
+        demo: bool,
+        fast_boot: bool,
+        on_progress: &mut dyn FnMut(StartupUpgradeProgress),
+    ) -> anyhow::Result<Self> {
         let _open_span = TraceSpan::start("state_open", if fast_boot { "fast" } else { "sync" })
             .with_slow_warn(Duration::from_millis(250));
         let (db, db_path, attachments_base_dir, is_demo): (
@@ -942,45 +1110,25 @@ impl AppState {
             seed_demo_library(&db, sample_pdf.as_deref());
             (Box::new(db), ":memory:".to_owned(), None, true)
         } else if let Some(path) = db_path_opt {
-            let base = if path == ":memory:" {
-                None
-            } else {
-                PathBuf::from(&path)
-                    .parent()
-                    .map(|p| p.join("attachments").to_string_lossy().into_owned())
-            };
-            // One backup before this app first writes to an existing library; no backup, no open
-            // (`library_backup::backup_once`).
-            {
-                let _span = TraceSpan::start("db_backup_open", "")
-                    .with_slow_warn(Duration::from_millis(50));
-                library_backup::backup_once(&path)?;
-            }
-            let db = {
-                let _span = TraceSpan::start("sqlite_open_library", "")
-                    .with_slow_warn(Duration::from_millis(50));
-                RusqliteBackend::open_library(&path)?
-            };
-            (Box::new(db), path, base, false)
+            let prepared = Self::prepare_library_with_progress(&path, on_progress)?;
+            (
+                Box::new(prepared.db),
+                prepared.db_path,
+                prepared.attachments_base_dir,
+                false,
+            )
         } else {
             // Safe default: check user config dir DB, else fall back to in-memory demo so we never touch repo `data/library.sqlite`.
             let user_db = default_user_db_path();
             if let Some(p) = user_db.filter(|p| p.exists()) {
                 let path = p.to_string_lossy().into_owned();
-                let base = p
-                    .parent()
-                    .map(|d| d.join("attachments").to_string_lossy().into_owned());
-                {
-                    let _span = TraceSpan::start("db_backup_open", "")
-                        .with_slow_warn(Duration::from_millis(50));
-                    library_backup::backup_once(&path)?;
-                }
-                let db = {
-                    let _span = TraceSpan::start("sqlite_open_library", "")
-                        .with_slow_warn(Duration::from_millis(50));
-                    RusqliteBackend::open_library(&path)?
-                };
-                (Box::new(db), path, base, false)
+                let prepared = Self::prepare_library_with_progress(&path, on_progress)?;
+                (
+                    Box::new(prepared.db),
+                    prepared.db_path,
+                    prepared.attachments_base_dir,
+                    false,
+                )
             } else {
                 let db = RusqliteBackend::open_library(":memory:")?;
                 let sample_pdf = find_sample_pdf();

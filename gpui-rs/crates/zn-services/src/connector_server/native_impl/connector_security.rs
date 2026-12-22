@@ -140,7 +140,7 @@ pub(super) fn reject_request_with_auth(
         let valid = crate::local_auth::extract_request_token(req)
             .is_some_and(|candidate| ui_selection.verify_access_token(candidate));
         if !valid {
-            return Some(crate::local_auth::unauthorized_response());
+            return Some(crate::local_auth::unauthorized_response_for(req));
         }
     }
     None
@@ -231,6 +231,33 @@ mod tests {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
         String::from_utf8_lossy(&response).into_owned()
+    }
+
+    fn parse_http_response(
+        raw: &str,
+    ) -> (u16, std::collections::BTreeMap<String, String>, String) {
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("malformed HTTP response: {raw}"));
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().expect("status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| panic!("missing status code in: {status_line}"));
+        let mut headers = std::collections::BTreeMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        (status, headers, body.to_owned())
+    }
+
+    fn parse_json_body(body: &str) -> serde_json::Value {
+        serde_json::from_str(body)
+            .unwrap_or_else(|e| panic!("expected JSON body ({e}): {body}"))
     }
 
     #[test]
@@ -544,5 +571,291 @@ mod tests {
             assert_eq!(get(path, &[host, ("origin", "https://evil.example")]), Some(403));
             assert_eq!(get(path, &[("host", "evil.example:23120")]), Some(403));
         }
+    }
+
+    #[test]
+    fn compat_080_clients_without_token_keep_working_or_get_clear_update_message() {
+        let server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: true,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start local test server");
+        let host = server
+            .base_url()
+            .strip_prefix("http://")
+            .unwrap()
+            .to_owned();
+
+        // 1. 0.8.0 Word COM add-in (no Origin, no token)
+        let (sel_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!("GET /api/ui/selection HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert_eq!(sel_status, 200);
+
+        let (lookup_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!(
+                "GET /api/references/lookup?doi=10.1000/x HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            ),
+        ));
+        assert_ne!(lookup_status, 401);
+
+        let (com_cite_status, com_cite_headers, com_cite_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /api/cite/document HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        ));
+        assert_eq!(com_cite_status, 401);
+        assert_eq!(
+            com_cite_headers.get("www-authenticate").map(String::as_str),
+            Some("Bearer realm=\"Zinc Local API\"")
+        );
+        let com_cite_json = parse_json_body(&com_cite_body);
+        assert_eq!(com_cite_json["code"], "AUTH_REQUIRED");
+        assert_eq!(com_cite_json["updateRequired"], true);
+        assert_eq!(com_cite_json["client"], "word-addin");
+        let com_cite_err = com_cite_json["error"].as_str().unwrap_or("");
+        assert!(com_cite_err.contains("Word or LibreOffice add-in"), "{com_cite_err}");
+        assert!(com_cite_err.contains("Settings > Integrations"), "{com_cite_err}");
+
+        let reveal_payload = r#"{"key":"ABCD1234"}"#;
+        let (com_reveal_status, com_reveal_headers, com_reveal_body) =
+            parse_http_response(&request(
+                &server,
+                &format!(
+                    "POST /api/ui/reveal HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reveal_payload}",
+                    reveal_payload.len()
+                ),
+            ));
+        assert_eq!(com_reveal_status, 401);
+        assert_eq!(
+            com_reveal_headers.get("www-authenticate").map(String::as_str),
+            Some("Bearer realm=\"Zinc Local API\"")
+        );
+        let com_reveal_json = parse_json_body(&com_reveal_body);
+        assert_eq!(com_reveal_json["code"], "AUTH_REQUIRED");
+        assert_eq!(com_reveal_json["updateRequired"], true);
+        let com_reveal_err = com_reveal_json["error"].as_str().unwrap_or("");
+        assert!(com_reveal_err.contains("Word add-in"), "{com_reveal_err}");
+        assert!(com_reveal_err.contains("Settings > Integrations"), "{com_reveal_err}");
+
+        // 2. 0.8.0 Word Office.js taskpane (Origin: https://localhost:44321, no token)
+        let (opt_status, opt_headers, _) = parse_http_response(&request(
+            &server,
+            &format!(
+                "OPTIONS /api/cite/document HTTP/1.1\r\nHost: {host}\r\nOrigin: https://localhost:44321\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\nConnection: close\r\n\r\n"
+            ),
+        ));
+        assert_eq!(opt_status, 204);
+        assert_eq!(
+            opt_headers.get("access-control-allow-origin").map(String::as_str),
+            Some("https://localhost:44321")
+        );
+        assert_eq!(opt_headers.get("vary").map(String::as_str), Some("Origin"));
+
+        let (ojs_cite_status, ojs_cite_headers, ojs_cite_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /api/cite/document HTTP/1.1\r\nHost: {host}\r\nOrigin: https://localhost:44321\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        ));
+        assert_eq!(ojs_cite_status, 401);
+        assert_eq!(
+            ojs_cite_headers.get("access-control-allow-origin").map(String::as_str),
+            Some("https://localhost:44321")
+        );
+        assert!(
+            ojs_cite_headers
+                .get("vary")
+                .is_some_and(|v| v.contains("Origin")),
+            "{ojs_cite_headers:?}"
+        );
+        assert_eq!(
+            ojs_cite_headers.get("www-authenticate").map(String::as_str),
+            Some("Bearer realm=\"Zinc Local API\"")
+        );
+        let ojs_cite_json = parse_json_body(&ojs_cite_body);
+        assert_eq!(ojs_cite_json["code"], "AUTH_REQUIRED");
+        assert_eq!(ojs_cite_json["updateRequired"], true);
+        assert_eq!(ojs_cite_json["client"], "word-addin");
+        let ojs_cite_err = ojs_cite_json["error"].as_str().unwrap_or("");
+        assert!(ojs_cite_err.contains("Word or LibreOffice add-in"), "{ojs_cite_err}");
+        assert!(ojs_cite_err.contains("Settings > Integrations"), "{ojs_cite_err}");
+
+        let by_uri_payload = r#"{"uris":[]}"#;
+        let (ojs_uri_status, ojs_uri_headers, ojs_uri_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /api/items/by-uri HTTP/1.1\r\nHost: {host}\r\nOrigin: https://localhost:44321\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{by_uri_payload}",
+                by_uri_payload.len()
+            ),
+        ));
+        assert_eq!(ojs_uri_status, 401);
+        assert_eq!(
+            ojs_uri_headers.get("access-control-allow-origin").map(String::as_str),
+            Some("https://localhost:44321")
+        );
+        let ojs_uri_json = parse_json_body(&ojs_uri_body);
+        assert_eq!(ojs_uri_json["code"], "AUTH_REQUIRED");
+        assert_eq!(ojs_uri_json["client"], "word-addin");
+
+        // 3. 0.8.0 LibreOffice extension (no Origin, no token)
+        let (lo_sel_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!("GET /api/ui/selection HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert_eq!(lo_sel_status, 200);
+
+        let (lo_cite_status, _, lo_cite_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /api/cite/document/update HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        ));
+        assert_eq!(lo_cite_status, 401);
+        let lo_cite_json = parse_json_body(&lo_cite_body);
+        assert_eq!(lo_cite_json["code"], "AUTH_REQUIRED");
+        let lo_cite_err = lo_cite_json["error"].as_str().unwrap_or("");
+        assert!(lo_cite_err.contains("Word or LibreOffice add-in"), "{lo_cite_err}");
+
+        // 4. 0.8.0 Browser extension (Origin: chrome-extension://oldext080, no token)
+        let ext_origin = "chrome-extension://oldext080";
+        let (ext_ping_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!(
+                "GET /connector/ping HTTP/1.1\r\nHost: {host}\r\nOrigin: {ext_origin}\r\nConnection: close\r\n\r\n"
+            ),
+        ));
+        assert_eq!(ext_ping_status, 200);
+
+        let save_payload = r#"{"items":[{"itemType":"book","title":"Compat 0.8.0 Extension Save"}]}"#;
+        let (ext_save_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /connector/saveItems HTTP/1.1\r\nHost: {host}\r\nOrigin: {ext_origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{save_payload}",
+                save_payload.len()
+            ),
+        ));
+        assert!(
+            ext_save_status == 201 || ext_save_status == 200,
+            "expected 201/200 for /connector/saveItems, got {ext_save_status}"
+        );
+
+        let (ext_cols_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!(
+                "GET /api/collections HTTP/1.1\r\nHost: {host}\r\nOrigin: {ext_origin}\r\nConnection: close\r\n\r\n"
+            ),
+        ));
+        assert_eq!(ext_cols_status, 200);
+
+        let add_url_payload = r#"{"url":"https://example.org/paper"}"#;
+        let (ext_add_status, ext_add_headers, ext_add_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /api/add/url HTTP/1.1\r\nHost: {host}\r\nOrigin: {ext_origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{add_url_payload}",
+                add_url_payload.len()
+            ),
+        ));
+        assert_eq!(ext_add_status, 401);
+        assert_eq!(
+            ext_add_headers.get("www-authenticate").map(String::as_str),
+            Some("Bearer realm=\"Zinc Local API\"")
+        );
+        let ext_add_json = parse_json_body(&ext_add_body);
+        assert_eq!(ext_add_json["code"], "AUTH_REQUIRED");
+        assert_eq!(ext_add_json["updateRequired"], true);
+        assert_eq!(ext_add_json["client"], "browser-extension");
+        let ext_add_err = ext_add_json["error"].as_str().unwrap_or("");
+        assert!(ext_add_err.contains("browser extension"), "{ext_add_err}");
+
+        let (ext_db_status, ext_db_headers, ext_db_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "GET /api/browser/db HTTP/1.1\r\nHost: {host}\r\nOrigin: {ext_origin}\r\nConnection: close\r\n\r\n"
+            ),
+        ));
+        assert_eq!(ext_db_status, 401);
+        assert_eq!(
+            ext_db_headers.get("www-authenticate").map(String::as_str),
+            Some("Bearer realm=\"Zinc Local API\"")
+        );
+        let ext_db_json = parse_json_body(&ext_db_body);
+        assert_eq!(ext_db_json["code"], "AUTH_REQUIRED");
+        assert_eq!(ext_db_json["updateRequired"], true);
+        assert_eq!(ext_db_json["client"], "browser-extension");
+        let ext_db_err = ext_db_json["error"].as_str().unwrap_or("");
+        assert!(ext_db_err.contains("browser extension"), "{ext_db_err}");
+
+        // 5. 0.8.0 Native messaging host (no Origin, no token)
+        let (host_sel_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!("GET /api/ui/selection HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+        ));
+        assert_eq!(host_sel_status, 200);
+
+        let (host_ping_status, _, _) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /connector/ping HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        ));
+        assert_eq!(host_ping_status, 200);
+
+        let (host_reveal_status, _, host_reveal_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /api/ui/reveal HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reveal_payload}",
+                reveal_payload.len()
+            ),
+        ));
+        assert_eq!(host_reveal_status, 401);
+        let host_reveal_json = parse_json_body(&host_reveal_body);
+        assert_eq!(host_reveal_json["code"], "AUTH_REQUIRED");
+        assert_eq!(host_reveal_json["updateRequired"], true);
+        assert_eq!(host_reveal_json["client"], "local-client");
+        let host_reveal_err = host_reveal_json["error"].as_str().unwrap_or("");
+        assert!(host_reveal_err.contains("connector host"), "{host_reveal_err}");
+        assert!(host_reveal_err.contains("Settings > Integrations"), "{host_reveal_err}");
+
+        // 6. 0.8.0 MCP client (no token)
+        let mcp_payload = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let (mcp_status, mcp_headers, mcp_body) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{mcp_payload}",
+                mcp_payload.len()
+            ),
+        ));
+        assert_eq!(mcp_status, 401);
+        assert_eq!(
+            mcp_headers.get("www-authenticate").map(String::as_str),
+            Some("Bearer realm=\"Zinc Local API\"")
+        );
+        let mcp_json = parse_json_body(&mcp_body);
+        assert_eq!(mcp_json["code"], "AUTH_REQUIRED");
+        assert_eq!(mcp_json["client"], "mcp");
+        let mcp_err = mcp_json["error"].as_str().unwrap_or("");
+        assert!(
+            mcp_err.contains("Settings > Integrations > AI Assistants (MCP)"),
+            "{mcp_err}"
+        );
+
+        // 7. Foreign website (Origin: https://evil.example) -> 403 WITHOUT Access-Control-Allow-Origin
+        let (evil_status, evil_headers, _) = parse_http_response(&request(
+            &server,
+            &format!(
+                "POST /api/cite/document HTTP/1.1\r\nHost: {host}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        ));
+        assert_eq!(evil_status, 403);
+        assert!(
+            !evil_headers.contains_key("access-control-allow-origin"),
+            "foreign origin 403 must not include Access-Control-Allow-Origin: {evil_headers:?}"
+        );
     }
 }

@@ -14,7 +14,7 @@ fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{
-    App, Focusable, Menu, MenuItem, OsAction, SystemMenuType, Window, WindowDecorations,
+    App, Focusable, Menu, MenuItem, OsAction, SystemMenuType, Window,
     WindowOptions, actions, prelude::*, px, size,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -1652,7 +1652,744 @@ fn start_ui_stall_monitor(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct StartupLaunchContext {
+    launch: LaunchArgs,
+    is_automation: bool,
+    first_run: bool,
+    instance: Option<Instance>,
+    explicit_quit: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    had_prev_crash: bool,
+    started_at: std::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn load_initial_upgrade_theme(
+    mode_override: Option<ThemeMode>,
+    system_dark: bool,
+) -> (
+    zn_ui_theme::ThemeTokens,
+    zn_ui_theme::FontChoice,
+    zn_ui_theme::TitleFontChoice,
+) {
+    let prefs = zn_ui_state::backend::prefs_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<zn_ui_state::PersistedPrefs>(&raw).ok())
+        .unwrap_or_default();
+    let mode = mode_override.unwrap_or(prefs.theme_mode);
+    let appearance = zn_ui_theme::ThemeAppearance {
+        base_palette: prefs.base_palette,
+        contrast: prefs.contrast_level,
+        corners: prefs.corner_style,
+        title_font: prefs.title_font,
+        card_surface: prefs.card_surface,
+        section_header: prefs.section_header,
+        item_header: prefs.item_header_style,
+        journal_color: prefs.journal_color_style,
+        custom_journal: prefs.custom_journal,
+        custom_theme: prefs.custom_theme,
+    };
+    let tokens = zn_ui_theme::ThemeTokens::build_with_appearance(
+        mode,
+        system_dark,
+        prefs.color_scheme,
+        &prefs.custom_accent,
+        prefs.font_choice,
+        prefs.base_font_size,
+        appearance,
+    );
+    (tokens, prefs.font_choice, prefs.title_font)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_launch_state_overrides(
+    st: &mut AppState,
+    launch: &LaunchArgs,
+    first_run: bool,
+    startup_error: Option<&StartupError>,
+    bib_open_error: Option<(PathBuf, String)>,
+    cx: &mut gpui::Context<AppState>,
+) {
+    // Nothing added to the stand-in state would survive, so nothing may be added.
+    if startup_error.is_some() {
+        st.library_read_only = true;
+        st.library_read_only_reason = Some("No library is open.".to_owned());
+    }
+    if let Some((bib_path, err)) = bib_open_error {
+        st.toast(
+            "Could not open .bib file",
+            Some(format!("{}: {err}", bib_path.display())),
+            ToastKind::Error,
+            cx,
+        );
+    }
+    if first_run {
+        st.open_dialog = Some(ActiveDialog::FirstRun);
+    }
+    if let Some(m) = launch.mode {
+        st.theme_mode = m;
+    }
+    if let Some(v) = launch.initial_view {
+        st.view_mode = v;
+    }
+    if launch.reading_view {
+        st.reader_open_reading_view = true;
+    }
+    if launch.demo && launch.demo_styled {
+        st.collection_styles.pin("COL00001");
+        st.collection_styles.pin("COL00003");
+        st.collection_styles.set_color("COL00001", Some("blue"));
+        st.collection_styles.set_icon("COL00001", Some("microscope"));
+        st.collection_styles.set_color("COL00002", Some("green"));
+        st.collection_styles
+            .set_icon("COL00002", Some("flask-conical"));
+        st.collection_styles.set_color("COL00003", Some("violet"));
+        st.collection_styles.set_icon("COL00003", Some("zap"));
+        st.collection_styles.set_color("COL00004", Some("amber"));
+        st.collection_styles.set_icon("COL00004", Some("bookmark"));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_startup_with_state(
+    ctx: StartupLaunchContext,
+    app_state: gpui::Entity<AppState>,
+    startup_error: Option<StartupError>,
+    warm_open: bool,
+    cx: &mut App,
+) {
+    let StartupLaunchContext {
+        launch,
+        is_automation,
+        first_run,
+        instance,
+        explicit_quit,
+        had_prev_crash,
+        started_at,
+    } = ctx;
+
+    // Register only the bundled fonts needed for the active UI font choice + heading
+    // font + lightweight RTL fallbacks; secondary UI and reading fonts load on demand.
+    {
+        let (initial_font_choice, initial_title_font) = {
+            let s = app_state.read(cx);
+            (s.font_choice, s.title_font)
+        };
+        let _span = telemetry::TraceSpan::start("fonts_register", "");
+        register_initial_bundled_fonts(cx, initial_font_choice);
+        let ui_sans = gpui::SharedString::from(initial_font_choice.family());
+        let title_family = initial_title_font.font_family(&ui_sans);
+        zn_ui_theme::ensure_font_family_loaded(cx, title_family.as_ref());
+    }
+    telemetry::trace_mark("fonts_ready", "");
+
+    // Initialize global Quiet Paper theme tokens
+    let initial_theme = app_state.read(cx).build_theme_tokens();
+    cx.set_global(initial_theme);
+    register_library_menu_actions(cx, &app_state);
+    if let Some(instance) = instance {
+        follow_library_claim(instance, &app_state, cx);
+    }
+    // The picker, sidebar and dialog modes need a library; without one the main window
+    // opens and says why.
+    let has_library = !first_run && startup_error.is_none();
+
+    // Standalone Universal Floating Citation Picker mode (`--cite-picker`):
+    // Triggered via CLI / OS shortcut when no Zinc GUI is currently running. Opens ONLY
+    // the frosted-translucent floating citation picker in Universal mode (never lifts or
+    // opens the main library window!) and exits cleanly once the user copies or dismisses.
+    if launch.cite_picker && has_library {
+        app_state.update(cx, |st, cx| {
+            st.suppress_startup_connector_prompt();
+            st.set_rich_clipboard_writer(std::sync::Arc::new(
+                zn_gpui_app::rich_clipboard::write_plain_and_html,
+            ));
+            st.set_rich_clipboard_reader(std::sync::Arc::new(
+                zn_gpui_app::rich_clipboard::read_plain_and_html,
+            ));
+            st.set_system_paste_fn(std::sync::Arc::new(
+                zn_gpui_app::rich_clipboard::paste_into_previous_window,
+            ));
+            st.open_universal_cite_picker(cx);
+        });
+        let shortcuts = app_state.read(cx).shortcuts.clone();
+        zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
+
+        let mut dialog_win = zn_gpui_app::open_integration_dialog_window(
+            app_state.clone(),
+            zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND,
+            Some(explicit_quit.clone()),
+            cx,
+        )
+        .expect("failed to open Zinc universal citation picker window");
+        let mut was_pinned = app_state.read(cx).universal_picker_pinned;
+        win_native::apply_window_icon();
+        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+
+        let state_poll = app_state.clone();
+        let quit_flag = explicit_quit.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let should_exit = cx.update(|cx| {
+                    zn_ui_theme::hot_call(|| {
+                        let (still_open, now_pinned, want_edge_sidebar, db_path) = {
+                            let st = state_poll.read(cx);
+                            (
+                                matches!(
+                                    st.open_dialog,
+                                    Some(ActiveDialog::IntegrationDialog(_))
+                                ),
+                                st.universal_picker_pinned,
+                                st.edge_cite_sidebar_open,
+                                st.db_path.clone(),
+                            )
+                        };
+                        if want_edge_sidebar || !still_open {
+                            if want_edge_sidebar {
+                                state_poll.update(cx, |st, _| st.stop_services());
+                                let trimmed = db_path.trim();
+                                let db_opt = (!trimmed.is_empty() && trimmed != ":memory:")
+                                    .then_some(trimmed);
+                                if let Ok(exe) = std::env::current_exe()
+                                    && let Err(err) =
+                                        zn_services::spawn_edge_sidebar(&exe, db_opt)
+                                {
+                                    log::warn!(
+                                        "zinc-gpui --cite-picker: failed to spawn edge sidebar on dock: {err}"
+                                    );
+                                }
+                            }
+                            let _ = dialog_win.update(cx, |_, win, cx| {
+                                win.on_window_should_close(cx, |_, _| true);
+                                win.remove_window();
+                            });
+                            quit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            telemetry::mark_clean_exit();
+                            cx.quit();
+                            true
+                        } else {
+                            if now_pinned != was_pinned {
+                                was_pinned = now_pinned;
+                                if cfg!(target_os = "windows") {
+                                    win_native::set_window_topmost_by_title(
+                                        "Zinc — ",
+                                        now_pinned,
+                                    );
+                                } else {
+                                    let existing_view = dialog_win
+                                        .update(cx, |_view, win, cx| {
+                                            win.on_window_should_close(cx, |_, _| true);
+                                            win.remove_window();
+                                            cx.entity()
+                                        })
+                                        .ok();
+                                    if let Ok(reopened) =
+                                        zn_gpui_app::open_integration_dialog_window_with_view(
+                                            state_poll.clone(),
+                                            zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND,
+                                            Some(quit_flag.clone()),
+                                            existing_view,
+                                            cx,
+                                        )
+                                    {
+                                        dialog_win = reopened;
+                                    }
+                                }
+                            }
+                            false
+                        }
+                    })
+                });
+                if should_exit {
+                    break;
+                }
+            }
+        })
+        .detach();
+        return;
+    }
+
+    // Standalone Right-Edge Citation Tab mode (`--edge-sidebar`):
+    // Keeps the docked right-edge pull tab and resizable slide-out citation sidebar running
+    // cleanly alongside the headless `--serve` daemon without opening the main library
+    // window. Exits automatically when the user hides the edge tab or launches the full
+    // Zinc desktop app (which takes over owning the edge tab).
+    if launch.edge_sidebar && has_library {
+        launch_standalone_edge_sidebar(
+            app_state,
+            explicit_quit,
+            !launch.demo && !is_automation,
+            cx,
+        );
+        return;
+    }
+
+    // Standalone floating picker mode (`--focus-dialog`): woken on demand by the
+    // headless `--serve` background daemon when WordCraft / LibreOffice / Word requests a
+    // citation or Document Preferences. Opens ONLY the compact floating dialog window
+    // (never the main desktop library) and exits cleanly once the interaction finishes,
+    // leaving `--serve` running quietly in the background.
+    if launch.focus_dialog && has_library {
+        app_state.update(cx, |st, _| st.suppress_startup_connector_prompt());
+        let shortcuts = app_state.read(cx).shortcuts.clone();
+        zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
+        let api_port = zn_services::configured_api_port();
+        let initial_remote = zn_services::poll_remote_daemon_dialog(api_port);
+        let initial_kind = initial_remote
+            .as_ref()
+            .map(|d| d.kind.clone())
+            .unwrap_or_else(|| "citation".to_owned());
+        if let Some(dlg) = initial_remote {
+            app_state.update(cx, |st, cx| {
+                st.set_remote_integration_dialog(dlg, cx);
+            });
+        }
+
+        let dialog_win = zn_gpui_app::open_integration_dialog_window(
+            app_state.clone(),
+            &initial_kind,
+            Some(explicit_quit.clone()),
+            cx,
+        )
+        .expect("failed to open Zinc floating citation dialog window");
+        win_native::apply_window_icon();
+        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+
+        let state_poll = app_state.clone();
+        let quit_flag = explicit_quit.clone();
+        cx.spawn(async move |cx| {
+            let mut saw_dialog = cx.update(|cx| {
+                matches!(
+                    state_poll.read(cx).open_dialog,
+                    Some(ActiveDialog::IntegrationDialog(_))
+                )
+            });
+            let mut last_id: Option<String> = cx.update(|cx| match &state_poll.read(cx).open_dialog {
+                Some(ActiveDialog::IntegrationDialog(p)) => Some(p.id.clone()),
+                _ => None,
+            });
+            let mut last_kind: Option<String> = if saw_dialog {
+                Some(initial_kind)
+            } else {
+                None
+            };
+            let mut idle_since: Option<std::time::Instant> = None;
+
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let should_exit = cx.update(|cx| {
+                    zn_ui_theme::hot_call(|| {
+                        state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                        let current = match state_poll.read(cx).open_dialog.clone() {
+                            Some(ActiveDialog::IntegrationDialog(p)) => Some(p),
+                            _ => None,
+                        };
+                        if let Some(pending) = current {
+                            saw_dialog = true;
+                            idle_since = None;
+                            let changed = last_id.as_deref() != Some(pending.id.as_str());
+                            let kind_changed =
+                                last_kind.as_deref() != Some(pending.kind.as_str());
+                            if changed {
+                                last_id = Some(pending.id.clone());
+                                last_kind = Some(pending.kind.clone());
+                                let editing_existing = pending
+                                    .payload
+                                    .get("items")
+                                    .and_then(serde_json::Value::as_array)
+                                    .is_some_and(|items| !items.is_empty());
+                                let is_note = pending
+                                    .payload
+                                    .get("isNote")
+                                    .and_then(serde_json::Value::as_bool)
+                                    .unwrap_or(false);
+                                let _ = dialog_win.update(cx, |view, win, cx| {
+                                    let (title, w, h) =
+                                        zn_ui_chrome::integration_dialog_window_spec(
+                                            &pending.kind,
+                                            editing_existing,
+                                            is_note,
+                                        );
+                                    win.set_window_title(title);
+                                    if kind_changed || pending.kind == "citation" {
+                                        win.resize(size(px(w), px(h)));
+                                    }
+                                    let fh = view.input_focus_handle(cx);
+                                    win.focus(&fh, cx);
+                                    win.activate_window();
+                                    cx.activate(true);
+                                    cx.notify();
+                                });
+                                win_native::force_show_and_lift_title("Zinc — ", false);
+                            }
+                            false
+                        } else {
+                            let now = std::time::Instant::now();
+                            let since = *idle_since.get_or_insert(now);
+                            let timeout_ms = if !saw_dialog {
+                                5_000
+                            } else if last_kind.as_deref() == Some("prefs") {
+                                1_200
+                            } else {
+                                250
+                            };
+                            if now.duration_since(since)
+                                >= std::time::Duration::from_millis(timeout_ms)
+                            {
+                                let _ = dialog_win.update(cx, |_, win, _| {
+                                    win.remove_window();
+                                });
+                                quit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                telemetry::mark_clean_exit();
+                                cx.quit();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    })
+                });
+                if should_exit {
+                    break;
+                }
+            }
+        })
+        .detach();
+        return;
+    }
+
+    // Apply initial tab selection if requested via CLI
+    let initial_tab = if launch.open_reader {
+        "reader"
+    } else {
+        launch.initial_tab.as_str()
+    };
+    match initial_tab {
+        "settings" => {
+            app_state.update(cx, |s, cx| s.open_settings(Some("appearance"), cx));
+        }
+        "reader" => {
+            app_state.update(cx, |s, cx| {
+                let first_att = s.items.iter().find_map(|it| {
+                    it.primary_attachment
+                        .as_ref()
+                        .map(|a| (a.key.clone(), it.title.clone(), it.key.clone()))
+                });
+                if let Some((att_key, title, item_key)) = first_att {
+                    s.open_attachment_tab(&att_key, &title, &item_key, cx);
+                } else {
+                    s.open_attachment_tab("DEMO_PDF", "Sample Paper", "ITEM0001", cx);
+                }
+            });
+        }
+        _ => {}
+    }
+
+    if !launch.demo
+        && !is_automation
+        && has_library
+        && !launch.cite_picker
+        && !launch.edge_sidebar
+        && !launch.focus_dialog
+    {
+        app_state.update(cx, |st, cx| {
+            st.check_and_show_whats_new_on_startup(first_run, cx);
+        });
+    }
+
+    let main_setup = MainWindowSetup {
+        app_state: app_state.clone(),
+        explicit_quit: explicit_quit.clone(),
+        // Reopen where the window was last time, unless this is the demo library or an
+        // automated run (`ZN_AUTOMATION`).
+        // A stand-in state must not overwrite the saved frame.
+        remember_frame: startup_error.is_none()
+            && !window_frame_disabled(
+                launch.demo,
+                std::env::var("ZN_AUTOMATION").ok().as_deref(),
+            ),
+        width: launch.width,
+        height: launch.height,
+        allow_background_handoff: !launch.demo && !is_automation && startup_error.is_none(),
+    };
+
+    let initial_tray = if launch.tray && !launch.demo && !is_automation {
+        let initial_status = zn_gpui_app::tray::TrayStatus {
+            zotero_port_active: false,
+            word_port_active: false,
+            tooltip: zn_gpui_app::tray::format_tray_tooltip(false, false),
+        };
+        match zn_gpui_app::tray::SystemTrayHandle::start(initial_status) {
+            Ok(handle) if handle.is_active() => Some(handle),
+            Ok(mut handle) => {
+                handle.stop();
+                None
+            }
+            Err(err) => {
+                log::debug!(
+                    "zinc-gpui --tray: system tray unavailable ({err}); opening window"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let started_in_tray = initial_tray.is_some() && !launch.focus_dialog;
+
+    let app_state_view = app_state.clone();
+    let explicit_quit_view = explicit_quit.clone();
+    let (window, (win_w, win_h)) = open_main_window(
+        &main_setup,
+        !started_in_tray,
+        move |_window, cx| {
+            cx.new(|cx| {
+                let mut app = ZincApp::new(app_state_view, cx);
+                app.set_explicit_quit_flag(explicit_quit_view);
+                if let Some(error) = startup_error {
+                    app.show_startup_error(error);
+                }
+                if let Some(tray) = initial_tray {
+                    app.install_initial_tray(tray, true);
+                }
+                app
+            })
+        },
+        cx,
+    )
+    .expect("failed to open Zinc GPUI window");
+    // The window that shows the library now; on macOS clicking the Dock icon replaces it
+    // after it was closed (`reopen_main_window`), and the poll loop below follows it.
+    let main_window = std::rc::Rc::new(std::cell::Cell::new(window));
+    if let Ok(view) = window.update(cx, |_view, _window, cx| cx.entity()) {
+        cx.set_global(MainWindow {
+            setup: main_setup,
+            view,
+            handle: main_window.clone(),
+        });
+    }
+
+    // Wire live `subsecond` hot-reload handler via an atomic generation counter
+    // polled lightly on GPUI's foreground executor so patches trigger immediate repaints.
+    // Disabled in release builds where `subsecond` hot-patching is inactive, avoiding
+    // a 12.5 Hz idle wakeup loop.
+    #[cfg(all(debug_assertions, feature = "hot-reload"))]
+    {
+        let patch_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let patch_gen_bg = patch_gen.clone();
+        register_hot_reload_handler(move || {
+            patch_gen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        cx.spawn(async move |cx| {
+            let mut seen = 0u64;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(80))
+                    .await;
+                let cur = patch_gen.load(std::sync::atomic::Ordering::SeqCst);
+                if cur != seen {
+                    seen = cur;
+                    let _ = cx.update(|cx| cx.refresh_windows());
+                }
+            }
+        })
+        .detach();
+    }
+
+    // On Windows, `cx.activate(true)` is a no-op; explicitly activate + lift the HWND,
+    // apply native DWM titlebar/border colors and `.ico` app icon.
+    if started_in_tray {
+        let _span = telemetry::TraceSpan::start("window_activate_lift", "tray")
+            .with_slow_warn(std::time::Duration::from_millis(100));
+        let _ = window.update(cx, |_view, window, _cx| {
+            window.minimize_window();
+        });
+        win_native::apply_window_icon();
+        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+    } else {
+        {
+            let _span = telemetry::TraceSpan::start("window_activate_lift", "")
+                .with_slow_warn(std::time::Duration::from_millis(100));
+            let _ = window.update(cx, |view, window, cx| {
+                let fh = view.focus_handle(cx);
+                window.focus(&fh, cx);
+                window.activate_window();
+                cx.activate(true);
+            });
+            win_native::force_show_and_lift(launch.focus_dialog);
+            win_native::apply_window_icon();
+            sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+        }
+
+        let focus_dialog = launch.focus_dialog;
+        let win_handle = window;
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(180))
+                .await;
+            let _ = cx.update(|cx| {
+                let _ = win_handle.update(cx, |_view, window, cx| {
+                    window.activate_window();
+                    if focus_dialog {
+                        cx.activate(true);
+                    }
+                });
+                win_native::force_show_and_lift(true);
+                win_native::apply_window_icon();
+                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
+            });
+        })
+        .detach();
+    }
+
+    // Poll background startup hydration (fast 50ms cadence until complete) and
+    // steady-state Connector / MCP / Word reveal events (400ms), plus system tray
+    // lifecycle / commands and standalone floating word-processor dialog sync.
+    let state_poll = app_state.clone();
+    let window_poll = main_window;
+    let app_entity_poll = window
+        .update(cx, |_view, _window, cx| cx.entity())
+        .expect("ZincApp entity available");
+    // Mount the docked right-edge citation handle on initial startup when enabled.
+    {
+        let _span = telemetry::TraceSpan::start("edge_cite_init", "")
+            .with_slow_warn(std::time::Duration::from_millis(100));
+        app_entity_poll.update(cx, |view, cx| {
+            view.sync_edge_cite_panel(cx);
+        });
+    }
+    // React immediately to pin/edge-sidebar state changes without waiting for the poll tick.
+    let app_entity_obs = app_entity_poll.clone();
+    let panel_sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
+    cx.observe(&app_state, move |_state, cx| {
+        if panel_sync_scheduled.replace(true) {
+            return;
+        }
+        let app_entity = app_entity_obs.clone();
+        let scheduled = panel_sync_scheduled.clone();
+        cx.defer(move |cx| {
+            scheduled.set(false);
+            zn_ui_theme::hot_call(|| {
+                app_entity.update(cx, |view, cx| {
+                    view.sync_integration_dialog_window(cx);
+                    view.sync_edge_cite_panel(cx);
+                });
+            });
+        });
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        loop {
+            let fast = cx.update(|cx| {
+                let startup = state_poll.read(cx).has_pending_startup_work();
+                let dialog_active =
+                    app_entity_poll.read(cx).has_active_integration_dialog_window(cx);
+                startup || dialog_active
+            });
+            let delay = if fast {
+                std::time::Duration::from_millis(50)
+            } else {
+                std::time::Duration::from_millis(400)
+            };
+            cx.background_executor().timer(delay).await;
+            let _ = cx.update(|cx| {
+                zn_ui_theme::hot_call(|| {
+                    state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                    let window_closed = window_poll
+                        .get()
+                        .update(cx, |view, window, cx| {
+                            view.poll_desktop_integrations(window, cx);
+                        })
+                        .is_err();
+                    // The Mac app keeps running with its window closed: a request to
+                    // show Zinc opens it again.
+                    if window_closed
+                        && state_poll.update(cx, |st, _| st.take_pending_reveal_activate())
+                    {
+                        reopen_main_window(cx);
+                    }
+                    app_entity_poll.update(cx, |view, cx| {
+                        view.sync_integration_dialog_window(cx);
+                        view.sync_edge_cite_panel(cx);
+                    });
+                });
+            });
+        }
+    })
+    .detach();
+
+    // Warm citeproc-js up for the default citation style once launch work has settled,
+    // so the first Copy Citation / Create Bibliography does not wait for it.
+    let state_warm = app_state.clone();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(std::time::Duration::from_secs(3))
+            .await;
+        let _ = cx.update(|cx| state_warm.update(cx, |st, _| st.prewarm_citations()));
+    })
+    .detach();
+
+    // Pre-compile Vello GPU compute pipelines in the background shortly after startup so
+    // opening the first PDF never stalls on shader compilation.
+    if !launch.demo {
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(800))
+                .await;
+            zn_ui_reader::gpu_render::prewarm_pdf_gpu_renderer();
+        })
+        .detach();
+    }
+
+    if !launch.demo && had_prev_crash {
+        app_state.update(cx, |st, cx| {
+            st.toast(
+                "Zinc closed unexpectedly last time",
+                Some("Open Help → Diagnostic Report to view the saved log.".into()),
+                ToastKind::Info,
+                cx,
+            );
+        });
+    }
+
+    let mode_tag = if launch.initial_bib_path.is_some() {
+        "bib"
+    } else if launch.demo {
+        "demo"
+    } else {
+        "local"
+    };
+    telemetry::trace_mark(
+        "window_ready",
+        &format!("{}x{} {mode_tag}", win_w as i32, win_h as i32),
+    );
+    eprintln!(
+        "[zinc-gpui] Window ready ({}x{}, {})",
+        win_w as i32,
+        win_h as i32,
+        if launch.initial_bib_path.is_some() {
+            "standalone .bib"
+        } else if launch.demo {
+            "demo library"
+        } else {
+            "local library"
+        }
+    );
+    if warm_open {
+        let warm_ms = started_at.elapsed().as_millis();
+        eprintln!("[zinc-gpui] warm open ready in {warm_ms}ms");
+        log::info!("[zinc-gpui] warm open ready in {warm_ms}ms");
+        telemetry::trace_mark("warm_open_ready", &format!("{warm_ms}ms"));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() {
+    let app_started_at = std::time::Instant::now();
     // Velopack must run first so its lifecycle hook flags (`--veloapp-install`,
     // `--veloapp-updated`, `--veloapp-obsolete`, `--veloapp-uninstall`) execute and exit
     // before logging, windowing, or library access.
@@ -1907,6 +2644,219 @@ fn main() {
                     resolved_db_path.as_deref(),
                     launch.demo,
                 );
+            let needs_upgrade_window = !first_run
+                && !launch.demo
+                && initial_bib_path.is_none()
+                && already_open.is_none()
+                && resolved_db_path
+                    .as_deref()
+                    .is_some_and(AppState::needs_startup_upgrade);
+
+            let upgrade_window_bundle = if needs_upgrade_window {
+                let (initial_theme, font_choice, title_font) =
+                    load_initial_upgrade_theme(launch.mode, false);
+                {
+                    let _span = telemetry::TraceSpan::start("fonts_register", "upgrade");
+                    register_initial_bundled_fonts(cx, font_choice);
+                    let ui_sans = gpui::SharedString::from(font_choice.family());
+                    let title_family = title_font.font_family(&ui_sans);
+                    zn_ui_theme::ensure_font_family_loaded(cx, title_family.as_ref());
+                }
+                cx.set_global(initial_theme);
+                let upgrade_ui = std::sync::Arc::new(std::sync::Mutex::new(
+                    zn_gpui_app::upgrade_window::UpgradeUiState::default(),
+                ));
+                let cancelled =
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                match zn_gpui_app::upgrade_window::open_upgrade_window(
+                    upgrade_ui.clone(),
+                    cancelled.clone(),
+                    cx,
+                ) {
+                    Ok(win) => {
+                        let ready_ms = app_started_at.elapsed().as_millis();
+                        eprintln!("[zinc-gpui] upgrade window ready in {ready_ms}ms");
+                        log::info!("[zinc-gpui] upgrade window ready in {ready_ms}ms");
+                        telemetry::trace_mark("upgrade_window_ready", &format!("{ready_ms}ms"));
+                        let mode_override = launch.mode;
+                        let _ = win.update(cx, |_view, window, cx| {
+                            let dark = matches!(
+                                window.appearance(),
+                                gpui::WindowAppearance::Dark
+                                    | gpui::WindowAppearance::VibrantDark
+                            );
+                            if dark
+                                && matches!(
+                                    cx.global::<zn_ui_theme::ThemeTokens>().mode,
+                                    ThemeMode::System
+                                )
+                            {
+                                let (dark_theme, _, _) =
+                                    load_initial_upgrade_theme(mode_override, true);
+                                cx.set_global(dark_theme);
+                                sync_native_window_theme(
+                                    cx.global::<zn_ui_theme::ThemeTokens>(),
+                                );
+                                cx.notify();
+                            }
+                        });
+                        Some((win, upgrade_ui, cancelled))
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "zinc-gpui: failed to open upgrade progress window ({err:#}); opening library directly"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some((upgrade_win, upgrade_ui, cancelled)) = upgrade_window_bundle {
+                let (tx, rx) = std::sync::mpsc::channel::<
+                    Result<zn_ui_state::backend::PreparedLibrary, String>,
+                >();
+                let shown_path = resolved_db_path.clone().unwrap_or_default();
+                let db_path_bg = shown_path.clone();
+                let ui_bg = upgrade_ui.clone();
+                let tx_spawn = tx.clone();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("zn-library-upgrade".into())
+                    .spawn(move || {
+                        let res = AppState::prepare_library_with_progress(
+                            &db_path_bg,
+                            &mut |progress| {
+                                if let Ok(mut guard) = ui_bg.lock() {
+                                    guard.apply_progress(progress);
+                                }
+                            },
+                        )
+                        .map_err(|err| format!("{err:#}"));
+                        let _ = tx_spawn.send(res);
+                    })
+                {
+                    let _ = tx.send(Err(format!(
+                        "Could not start the background library update thread: {err}"
+                    )));
+                }
+                drop(tx);
+
+                let startup_ctx = StartupLaunchContext {
+                    launch,
+                    is_automation,
+                    first_run,
+                    instance,
+                    explicit_quit,
+                    had_prev_crash: prev_crash.is_some(),
+                    started_at: app_started_at,
+                };
+                let ui_poll = upgrade_ui;
+                let cancelled_poll = cancelled;
+                cx.spawn(async move |cx| {
+                    let finished = loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(50))
+                            .await;
+
+                        if cancelled_poll.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+
+                        match rx.try_recv() {
+                            Ok(res) => break res,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                let still_open = cx.update(|cx| {
+                                    upgrade_win
+                                        .update(cx, |_view, _window, cx| cx.notify())
+                                        .is_ok()
+                                });
+                                if !still_open {
+                                    cancelled_poll
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    return;
+                                }
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                break Err(
+                                    "Library update worker stopped unexpectedly.".to_owned()
+                                );
+                            }
+                        }
+                    };
+
+                    let elapsed_ms = startup_ctx.started_at.elapsed().as_millis();
+                    eprintln!("[zinc-gpui] upgrade finished in {elapsed_ms}ms");
+                    log::info!("[zinc-gpui] upgrade finished in {elapsed_ms}ms");
+                    telemetry::trace_mark("upgrade_finished", &format!("{elapsed_ms}ms"));
+
+                    if cancelled_poll.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+
+                    cx.update(move |cx| {
+                        let (opened_state, startup_error) = match finished {
+                            Ok(prepared) => match AppState::open_prepared_fast(prepared) {
+                                Ok(st) => (st, None),
+                                Err(err) => {
+                                    log::error!(
+                                        "zinc-gpui: could not finish opening library {shown_path}: {err:#}"
+                                    );
+                                    let fallback = AppState::open_fast(
+                                        Some(":memory:".to_owned()),
+                                        false,
+                                    )
+                                    .expect("failed to initialize Zinc library state");
+                                    let error = StartupError {
+                                        title: "Zinc could not open your library",
+                                        path: shown_path.clone(),
+                                        reason: format!("{err:#}"),
+                                    };
+                                    (fallback, Some(error))
+                                }
+                            },
+                            Err(err_msg) => {
+                                log::error!(
+                                    "zinc-gpui: library upgrade failed for {shown_path}: {err_msg}"
+                                );
+                                if let Ok(mut guard) = ui_poll.lock() {
+                                    guard.error = Some(err_msg.clone());
+                                }
+                                let fallback = AppState::open_fast(
+                                    Some(":memory:".to_owned()),
+                                    false,
+                                )
+                                .expect("failed to initialize Zinc library state");
+                                let error = StartupError {
+                                    title: "Zinc could not open your library",
+                                    path: shown_path.clone(),
+                                    reason: err_msg,
+                                };
+                                (fallback, Some(error))
+                            }
+                        };
+
+                        let app_state = cx.new(|cx| {
+                            let mut st = opened_state;
+                            apply_launch_state_overrides(
+                                &mut st,
+                                &startup_ctx.launch,
+                                startup_ctx.first_run,
+                                startup_error.as_ref(),
+                                None,
+                                cx,
+                            );
+                            st
+                        });
+
+                        finish_startup_with_state(startup_ctx, app_state, startup_error, false, cx);
+                        zn_gpui_app::upgrade_window::close_upgrade_window(upgrade_win, cx);
+                    });
+                })
+                .detach();
+                return;
+            }
+
             let mut startup_error = already_open;
             let app_state = cx.new(|cx| {
                 let mut bib_open_error: Option<(PathBuf, String)> = None;
@@ -1940,662 +2890,32 @@ fn main() {
                     }
                     st
                 });
-                // Nothing added to the stand-in state would survive, so nothing may be added.
-                if startup_error.is_some() {
-                    st.library_read_only = true;
-                    st.library_read_only_reason = Some("No library is open.".to_owned());
-                }
-                if let Some((bib_path, err)) = bib_open_error {
-                    st.toast(
-                        "Could not open .bib file",
-                        Some(format!("{}: {err}", bib_path.display())),
-                        ToastKind::Error,
-                        cx,
-                    );
-                }
-                if first_run {
-                    st.open_dialog = Some(ActiveDialog::FirstRun);
-                }
-                if let Some(m) = launch.mode {
-                    st.theme_mode = m;
-                }
-                if let Some(v) = launch.initial_view {
-                    st.view_mode = v;
-                }
-                if launch.reading_view {
-                    st.reader_open_reading_view = true;
-                }
-                if launch.demo && launch.demo_styled {
-                    st.collection_styles.pin("COL00001");
-                    st.collection_styles.pin("COL00003");
-                    st.collection_styles.set_color("COL00001", Some("blue"));
-                    st.collection_styles.set_icon("COL00001", Some("microscope"));
-                    st.collection_styles.set_color("COL00002", Some("green"));
-                    st.collection_styles
-                        .set_icon("COL00002", Some("flask-conical"));
-                    st.collection_styles.set_color("COL00003", Some("violet"));
-                    st.collection_styles.set_icon("COL00003", Some("zap"));
-                    st.collection_styles.set_color("COL00004", Some("amber"));
-                    st.collection_styles.set_icon("COL00004", Some("bookmark"));
-                }
+                apply_launch_state_overrides(
+                    &mut st,
+                    &launch,
+                    first_run,
+                    startup_error.as_ref(),
+                    bib_open_error,
+                    cx,
+                );
                 st
             });
 
-            // Register only the bundled fonts needed for the active UI font choice + heading
-            // font + lightweight RTL fallbacks; secondary UI and reading fonts load on demand.
-            {
-                let (initial_font_choice, initial_title_font) = {
-                    let s = app_state.read(cx);
-                    (s.font_choice, s.title_font)
-                };
-                let _span = telemetry::TraceSpan::start("fonts_register", "");
-                register_initial_bundled_fonts(cx, initial_font_choice);
-                let ui_sans = gpui::SharedString::from(initial_font_choice.family());
-                let title_family = initial_title_font.font_family(&ui_sans);
-                zn_ui_theme::ensure_font_family_loaded(cx, title_family.as_ref());
-            }
-            telemetry::trace_mark("fonts_ready", "");
-
-            // Initialize global Quiet Paper theme tokens
-            let initial_theme = app_state.read(cx).build_theme_tokens();
-            cx.set_global(initial_theme);
-            register_library_menu_actions(cx, &app_state);
-            if let Some(instance) = instance {
-                follow_library_claim(instance, &app_state, cx);
-            }
-            // The picker, sidebar and dialog modes need a library; without one the main window
-            // opens and says why.
-            let has_library = !first_run && startup_error.is_none();
-
-            // Standalone Universal Floating Citation Picker mode (`--cite-picker`):
-            // Triggered via CLI / OS shortcut when no Zinc GUI is currently running. Opens ONLY
-            // the frosted-translucent floating citation picker in Universal mode (never lifts or
-            // opens the main library window!) and exits cleanly once the user copies or dismisses.
-            if launch.cite_picker && has_library {
-                app_state.update(cx, |st, cx| {
-                    st.suppress_startup_connector_prompt();
-                    st.set_rich_clipboard_writer(std::sync::Arc::new(
-                        zn_gpui_app::rich_clipboard::write_plain_and_html,
-                    ));
-                    st.set_rich_clipboard_reader(std::sync::Arc::new(
-                        zn_gpui_app::rich_clipboard::read_plain_and_html,
-                    ));
-                    st.set_system_paste_fn(std::sync::Arc::new(
-                        zn_gpui_app::rich_clipboard::paste_into_previous_window,
-                    ));
-                    st.open_universal_cite_picker(cx);
-                });
-                let shortcuts = app_state.read(cx).shortcuts.clone();
-                zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
-
-                let mut dialog_win = zn_gpui_app::open_integration_dialog_window(
-                    app_state.clone(),
-                    zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND,
-                    Some(explicit_quit.clone()),
-                    cx,
-                )
-                .expect("failed to open Zinc universal citation picker window");
-                let mut was_pinned = app_state.read(cx).universal_picker_pinned;
-                win_native::apply_window_icon();
-                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
-
-                let state_poll = app_state.clone();
-                let quit_flag = explicit_quit.clone();
-                cx.spawn(async move |cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(60))
-                            .await;
-                        let should_exit = cx.update(|cx| {
-                            zn_ui_theme::hot_call(|| {
-                                let (still_open, now_pinned, want_edge_sidebar, db_path) = {
-                                    let st = state_poll.read(cx);
-                                    (
-                                        matches!(
-                                            st.open_dialog,
-                                            Some(ActiveDialog::IntegrationDialog(_))
-                                        ),
-                                        st.universal_picker_pinned,
-                                        st.edge_cite_sidebar_open,
-                                        st.db_path.clone(),
-                                    )
-                                };
-                                if want_edge_sidebar || !still_open {
-                                    if want_edge_sidebar {
-                                        state_poll.update(cx, |st, _| st.stop_services());
-                                        let trimmed = db_path.trim();
-                                        let db_opt = (!trimmed.is_empty() && trimmed != ":memory:")
-                                            .then_some(trimmed);
-                                        if let Ok(exe) = std::env::current_exe()
-                                            && let Err(err) =
-                                                zn_services::spawn_edge_sidebar(&exe, db_opt)
-                                        {
-                                            log::warn!(
-                                                "zinc-gpui --cite-picker: failed to spawn edge sidebar on dock: {err}"
-                                            );
-                                        }
-                                    }
-                                    let _ = dialog_win.update(cx, |_, win, cx| {
-                                        win.on_window_should_close(cx, |_, _| true);
-                                        win.remove_window();
-                                    });
-                                    quit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                                    telemetry::mark_clean_exit();
-                                    cx.quit();
-                                    true
-                                } else {
-                                    if now_pinned != was_pinned {
-                                        was_pinned = now_pinned;
-                                        if cfg!(target_os = "windows") {
-                                            win_native::set_window_topmost_by_title(
-                                                "Zinc — ",
-                                                now_pinned,
-                                            );
-                                        } else {
-                                            let existing_view = dialog_win
-                                                .update(cx, |_view, win, cx| {
-                                                    win.on_window_should_close(cx, |_, _| true);
-                                                    win.remove_window();
-                                                    cx.entity()
-                                                })
-                                                .ok();
-                                            if let Ok(reopened) =
-                                                zn_gpui_app::open_integration_dialog_window_with_view(
-                                                    state_poll.clone(),
-                                                    zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND,
-                                                    Some(quit_flag.clone()),
-                                                    existing_view,
-                                                    cx,
-                                                )
-                                            {
-                                                dialog_win = reopened;
-                                            }
-                                        }
-                                    }
-                                    false
-                                }
-                            })
-                        });
-                        if should_exit {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-                return;
-            }
-
-            // Standalone Right-Edge Citation Tab mode (`--edge-sidebar`):
-            // Keeps the docked right-edge pull tab and resizable slide-out citation sidebar running
-            // cleanly alongside the headless `--serve` daemon without opening the main library
-            // window. Exits automatically when the user hides the edge tab or launches the full
-            // Zinc desktop app (which takes over owning the edge tab).
-            if launch.edge_sidebar && has_library {
-                launch_standalone_edge_sidebar(
-                    app_state,
-                    explicit_quit,
-                    !launch.demo && !is_automation,
-                    cx,
-                );
-                return;
-            }
-
-            // Standalone floating picker mode (`--focus-dialog`): woken on demand by the
-            // headless `--serve` background daemon when WordCraft / LibreOffice / Word requests a
-            // citation or Document Preferences. Opens ONLY the compact floating dialog window
-            // (never the main desktop library) and exits cleanly once the interaction finishes,
-            // leaving `--serve` running quietly in the background.
-            if launch.focus_dialog && has_library {
-                app_state.update(cx, |st, _| st.suppress_startup_connector_prompt());
-                let shortcuts = app_state.read(cx).shortcuts.clone();
-                zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
-                let api_port = zn_services::configured_api_port();
-                let initial_remote = zn_services::poll_remote_daemon_dialog(api_port);
-                let initial_kind = initial_remote
-                    .as_ref()
-                    .map(|d| d.kind.clone())
-                    .unwrap_or_else(|| "citation".to_owned());
-                if let Some(dlg) = initial_remote {
-                    app_state.update(cx, |st, cx| {
-                        st.set_remote_integration_dialog(dlg, cx);
-                    });
-                }
-
-                let dialog_win = zn_gpui_app::open_integration_dialog_window(
-                    app_state.clone(),
-                    &initial_kind,
-                    Some(explicit_quit.clone()),
-                    cx,
-                )
-                .expect("failed to open Zinc floating citation dialog window");
-                win_native::apply_window_icon();
-                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
-
-                let state_poll = app_state.clone();
-                let quit_flag = explicit_quit.clone();
-                cx.spawn(async move |cx| {
-                    let mut saw_dialog = cx.update(|cx| {
-                        matches!(
-                            state_poll.read(cx).open_dialog,
-                            Some(ActiveDialog::IntegrationDialog(_))
-                        )
-                    });
-                    let mut last_id: Option<String> = cx.update(|cx| match &state_poll.read(cx).open_dialog {
-                        Some(ActiveDialog::IntegrationDialog(p)) => Some(p.id.clone()),
-                        _ => None,
-                    });
-                    let mut last_kind: Option<String> = if saw_dialog {
-                        Some(initial_kind)
-                    } else {
-                        None
-                    };
-                    let mut idle_since: Option<std::time::Instant> = None;
-
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(60))
-                            .await;
-                        let should_exit = cx.update(|cx| {
-                            zn_ui_theme::hot_call(|| {
-                                state_poll.update(cx, |st, cx| st.poll_service_events(cx));
-                                let current = match state_poll.read(cx).open_dialog.clone() {
-                                    Some(ActiveDialog::IntegrationDialog(p)) => Some(p),
-                                    _ => None,
-                                };
-                                if let Some(pending) = current {
-                                    saw_dialog = true;
-                                    idle_since = None;
-                                    let changed = last_id.as_deref() != Some(pending.id.as_str());
-                                    let kind_changed =
-                                        last_kind.as_deref() != Some(pending.kind.as_str());
-                                    if changed {
-                                        last_id = Some(pending.id.clone());
-                                        last_kind = Some(pending.kind.clone());
-                                        let editing_existing = pending
-                                            .payload
-                                            .get("items")
-                                            .and_then(serde_json::Value::as_array)
-                                            .is_some_and(|items| !items.is_empty());
-                                        let is_note = pending
-                                            .payload
-                                            .get("isNote")
-                                            .and_then(serde_json::Value::as_bool)
-                                            .unwrap_or(false);
-                                        let _ = dialog_win.update(cx, |view, win, cx| {
-                                            let (title, w, h) =
-                                                zn_ui_chrome::integration_dialog_window_spec(
-                                                    &pending.kind,
-                                                    editing_existing,
-                                                    is_note,
-                                                );
-                                            win.set_window_title(title);
-                                            if kind_changed || pending.kind == "citation" {
-                                                win.resize(size(px(w), px(h)));
-                                            }
-                                            let fh = view.input_focus_handle(cx);
-                                            win.focus(&fh, cx);
-                                            win.activate_window();
-                                            cx.activate(true);
-                                            cx.notify();
-                                        });
-                                        win_native::force_show_and_lift_title("Zinc — ", false);
-                                    }
-                                    false
-                                } else {
-                                    let now = std::time::Instant::now();
-                                    let since = *idle_since.get_or_insert(now);
-                                    let timeout_ms = if !saw_dialog {
-                                        5_000
-                                    } else if last_kind.as_deref() == Some("prefs") {
-                                        1_200
-                                    } else {
-                                        250
-                                    };
-                                    if now.duration_since(since)
-                                        >= std::time::Duration::from_millis(timeout_ms)
-                                    {
-                                        let _ = dialog_win.update(cx, |_, win, _| {
-                                            win.remove_window();
-                                        });
-                                        quit_flag
-                                            .store(true, std::sync::atomic::Ordering::SeqCst);
-                                        telemetry::mark_clean_exit();
-                                        cx.quit();
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                            })
-                        });
-                        if should_exit {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-                return;
-            }
-
-            // Apply initial tab selection if requested via CLI
-            let initial_tab = if launch.open_reader {
-                "reader"
-            } else {
-                launch.initial_tab.as_str()
+            let startup_ctx = StartupLaunchContext {
+                launch,
+                is_automation,
+                first_run,
+                instance,
+                explicit_quit,
+                had_prev_crash: prev_crash.is_some(),
+                started_at: app_started_at,
             };
-            match initial_tab {
-                "settings" => {
-                    app_state.update(cx, |s, cx| s.open_settings(Some("appearance"), cx));
-                }
-                "reader" => {
-                    app_state.update(cx, |s, cx| {
-                        let first_att = s
-                            .items
-                            .iter()
-                            .find_map(|it| {
-                                it.primary_attachment
-                                    .as_ref()
-                                    .map(|a| (a.key.clone(), it.title.clone(), it.key.clone()))
-                            });
-                        if let Some((att_key, title, item_key)) = first_att {
-                            s.open_attachment_tab(&att_key, &title, &item_key, cx);
-                        } else {
-                            s.open_attachment_tab("DEMO_PDF", "Sample Paper", "ITEM0001", cx);
-                        }
-                    });
-                }
-                _ => {}
-            }
-
-            if !launch.demo
-                && !is_automation
-                && has_library
-                && !launch.cite_picker
-                && !launch.edge_sidebar
-                && !launch.focus_dialog
-            {
-                app_state.update(cx, |st, cx| {
-                    st.check_and_show_whats_new_on_startup(first_run, cx);
-                });
-            }
-
-            let main_setup = MainWindowSetup {
-                app_state: app_state.clone(),
-                explicit_quit: explicit_quit.clone(),
-                // Reopen where the window was last time, unless this is the demo library or an
-                // automated run (`ZN_AUTOMATION`).
-                // A stand-in state must not overwrite the saved frame.
-                remember_frame: startup_error.is_none()
-                    && !window_frame_disabled(
-                        launch.demo,
-                        std::env::var("ZN_AUTOMATION").ok().as_deref(),
-                    ),
-                width: launch.width,
-                height: launch.height,
-                allow_background_handoff: !launch.demo && !is_automation && startup_error.is_none(),
-            };
-
-            let initial_tray = if launch.tray && !launch.demo && !is_automation {
-                let initial_status = zn_gpui_app::tray::TrayStatus {
-                    zotero_port_active: false,
-                    word_port_active: false,
-                    tooltip: zn_gpui_app::tray::format_tray_tooltip(false, false),
-                };
-                match zn_gpui_app::tray::SystemTrayHandle::start(initial_status) {
-                    Ok(handle) if handle.is_active() => Some(handle),
-                    Ok(mut handle) => {
-                        handle.stop();
-                        None
-                    }
-                    Err(err) => {
-                        log::debug!(
-                            "zinc-gpui --tray: system tray unavailable ({err}); opening window"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let started_in_tray = initial_tray.is_some() && !launch.focus_dialog;
-
-            let app_state_view = app_state.clone();
-            let explicit_quit_view = explicit_quit.clone();
-            let (window, (win_w, win_h)) = open_main_window(
-                &main_setup,
-                !started_in_tray,
-                move |_window, cx| {
-                    cx.new(|cx| {
-                        let mut app = ZincApp::new(app_state_view, cx);
-                        app.set_explicit_quit_flag(explicit_quit_view);
-                        if let Some(error) = startup_error {
-                            app.show_startup_error(error);
-                        }
-                        if let Some(tray) = initial_tray {
-                            app.install_initial_tray(tray, true);
-                        }
-                        app
-                    })
-                },
+            finish_startup_with_state(
+                startup_ctx,
+                app_state,
+                startup_error,
+                !needs_upgrade_window,
                 cx,
-            )
-            .expect("failed to open Zinc GPUI window");
-            // The window that shows the library now; on macOS clicking the Dock icon replaces it
-            // after it was closed (`reopen_main_window`), and the poll loop below follows it.
-            let main_window = std::rc::Rc::new(std::cell::Cell::new(window));
-            if let Ok(view) = window.update(cx, |_view, _window, cx| cx.entity()) {
-                cx.set_global(MainWindow {
-                    setup: main_setup,
-                    view,
-                    handle: main_window.clone(),
-                });
-            }
-
-            // Wire live `subsecond` hot-reload handler via an atomic generation counter
-            // polled lightly on GPUI's foreground executor so patches trigger immediate repaints.
-            // Disabled in release builds where `subsecond` hot-patching is inactive, avoiding
-            // a 12.5 Hz idle wakeup loop.
-            #[cfg(all(debug_assertions, feature = "hot-reload"))]
-            {
-                let patch_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                let patch_gen_bg = patch_gen.clone();
-                register_hot_reload_handler(move || {
-                    patch_gen_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                });
-                cx.spawn(async move |cx| {
-                    let mut seen = 0u64;
-                    loop {
-                        cx.background_executor()
-                            .timer(std::time::Duration::from_millis(80))
-                            .await;
-                        let cur = patch_gen.load(std::sync::atomic::Ordering::SeqCst);
-                        if cur != seen {
-                            seen = cur;
-                            let _ = cx.update(|cx| cx.refresh_windows());
-                        }
-                    }
-                })
-                .detach();
-            }
-
-            // On Windows, `cx.activate(true)` is a no-op; explicitly activate + lift the HWND,
-            // apply native DWM titlebar/border colors and `.ico` app icon.
-            if started_in_tray {
-                let _span = telemetry::TraceSpan::start("window_activate_lift", "tray")
-                    .with_slow_warn(std::time::Duration::from_millis(100));
-                let _ = window.update(cx, |_view, window, _cx| {
-                    window.minimize_window();
-                });
-                win_native::apply_window_icon();
-                sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
-            } else {
-                {
-                    let _span = telemetry::TraceSpan::start("window_activate_lift", "")
-                        .with_slow_warn(std::time::Duration::from_millis(100));
-                    let _ = window.update(cx, |view, window, cx| {
-                        let fh = view.focus_handle(cx);
-                        window.focus(&fh, cx);
-                        window.activate_window();
-                        cx.activate(true);
-                    });
-                    win_native::force_show_and_lift(launch.focus_dialog);
-                    win_native::apply_window_icon();
-                    sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
-                }
-
-                let focus_dialog = launch.focus_dialog;
-                let win_handle = window;
-                cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(180))
-                        .await;
-                    let _ = cx.update(|cx| {
-                        let _ = win_handle.update(cx, |_view, window, cx| {
-                            window.activate_window();
-                            if focus_dialog {
-                                cx.activate(true);
-                            }
-                        });
-                        win_native::force_show_and_lift(true);
-                        win_native::apply_window_icon();
-                        sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
-                    });
-                })
-                .detach();
-            }
-
-            // Poll background startup hydration (fast 50ms cadence until complete) and
-            // steady-state Connector / MCP / Word reveal events (400ms), plus system tray
-            // lifecycle / commands and standalone floating word-processor dialog sync.
-            let state_poll = app_state.clone();
-            let window_poll = main_window;
-            let app_entity_poll = window
-                .update(cx, |_view, _window, cx| cx.entity())
-                .expect("ZincApp entity available");
-            // Mount the docked right-edge citation handle on initial startup when enabled.
-            {
-                let _span = telemetry::TraceSpan::start("edge_cite_init", "")
-                    .with_slow_warn(std::time::Duration::from_millis(100));
-                app_entity_poll.update(cx, |view, cx| {
-                    view.sync_edge_cite_panel(cx);
-                });
-            }
-            // React immediately to pin/edge-sidebar state changes without waiting for the poll tick.
-            let app_entity_obs = app_entity_poll.clone();
-            let panel_sync_scheduled = std::rc::Rc::new(std::cell::Cell::new(false));
-            cx.observe(&app_state, move |_state, cx| {
-                if panel_sync_scheduled.replace(true) {
-                    return;
-                }
-                let app_entity = app_entity_obs.clone();
-                let scheduled = panel_sync_scheduled.clone();
-                cx.defer(move |cx| {
-                    scheduled.set(false);
-                    zn_ui_theme::hot_call(|| {
-                        app_entity.update(cx, |view, cx| {
-                            view.sync_integration_dialog_window(cx);
-                            view.sync_edge_cite_panel(cx);
-                        });
-                    });
-                });
-            })
-            .detach();
-            cx.spawn(async move |cx| {
-                loop {
-                    let fast = cx.update(|cx| {
-                        let startup = state_poll.read(cx).has_pending_startup_work();
-                        let dialog_active =
-                            app_entity_poll.read(cx).has_active_integration_dialog_window(cx);
-                        startup || dialog_active
-                    });
-                    let delay = if fast {
-                        std::time::Duration::from_millis(50)
-                    } else {
-                        std::time::Duration::from_millis(400)
-                    };
-                    cx.background_executor().timer(delay).await;
-                    let _ = cx.update(|cx| {
-                        zn_ui_theme::hot_call(|| {
-                            state_poll.update(cx, |st, cx| st.poll_service_events(cx));
-                            let window_closed = window_poll
-                                .get()
-                                .update(cx, |view, window, cx| {
-                                    view.poll_desktop_integrations(window, cx);
-                                })
-                                .is_err();
-                            // The Mac app keeps running with its window closed: a request to
-                            // show Zinc opens it again.
-                            if window_closed
-                                && state_poll.update(cx, |st, _| st.take_pending_reveal_activate())
-                            {
-                                reopen_main_window(cx);
-                            }
-                            app_entity_poll.update(cx, |view, cx| {
-                                view.sync_integration_dialog_window(cx);
-                                view.sync_edge_cite_panel(cx);
-                            });
-                        });
-                    });
-                }
-            })
-            .detach();
-
-            // Warm citeproc-js up for the default citation style once launch work has settled,
-            // so the first Copy Citation / Create Bibliography does not wait for it.
-            let state_warm = app_state.clone();
-            cx.spawn(async move |cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(3))
-                    .await;
-                let _ = cx.update(|cx| state_warm.update(cx, |st, _| st.prewarm_citations()));
-            })
-            .detach();
-
-            // Pre-compile Vello GPU compute pipelines in the background shortly after startup so
-            // opening the first PDF never stalls on shader compilation.
-            if !launch.demo {
-                cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(800))
-                        .await;
-                    zn_ui_reader::gpu_render::prewarm_pdf_gpu_renderer();
-                })
-                .detach();
-            }
-
-            if !launch.demo && prev_crash.is_some() {
-                app_state.update(cx, |st, cx| {
-                    st.toast(
-                        "Zinc closed unexpectedly last time",
-                        Some("Open Help → Diagnostic Report to view the saved log.".into()),
-                        ToastKind::Info,
-                        cx,
-                    );
-                });
-            }
-
-            let mode_tag = if launch.initial_bib_path.is_some() {
-                "bib"
-            } else if launch.demo {
-                "demo"
-            } else {
-                "local"
-            };
-            telemetry::trace_mark(
-                "window_ready",
-                &format!("{}x{} {mode_tag}", win_w as i32, win_h as i32),
-            );
-            eprintln!(
-                "[zinc-gpui] Window ready ({}x{}, {})",
-                win_w as i32,
-                win_h as i32,
-                if launch.initial_bib_path.is_some() {
-                    "standalone .bib"
-                } else if launch.demo {
-                    "demo library"
-                } else {
-                    "local library"
-                }
             );
         });
 }

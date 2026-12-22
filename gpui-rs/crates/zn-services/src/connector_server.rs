@@ -2417,10 +2417,24 @@ fn guard(mut job: Job, ui_selection: &UiSelectionState) -> Option<Job> {
     } else {
         None
     };
-    let early = connector_security::reject_request_with_auth(&job.api, ui_selection)
-        .or_else(|| handle_cors_preflight(&job.api));
-    if let Some(early) = early {
-        let response = http_response(&job.api, early);
+    if let Some(rejected) = connector_security::reject_request_with_auth(&job.api, ui_selection) {
+        // Attach task-pane CORS headers on 401/415 rejections from allowed task-pane origins so
+        // 0.8.0 Office.js clients can read the JSON `error` message (never on 403 Host/Origin
+        // rejections).
+        let response = if rejected.status == 403 {
+            raw_http_response(rejected)
+        } else {
+            http_response(&job.api, rejected)
+        };
+        if let Err(e) = connector_security::respond_unread(job.request, response) {
+            log::debug!("zn-services: failed sending HTTP response: {e}");
+        }
+        return None;
+    }
+    if let Some(preflight) = handle_cors_preflight(&job.api) {
+        // Preflight responses already carry the exact CORS headers (and omit
+        // Access-Control-Allow-Origin on 403 method rejections).
+        let response = raw_http_response(preflight);
         if let Err(e) = connector_security::respond_unread(job.request, response) {
             log::debug!("zn-services: failed sending HTTP response: {e}");
         }
@@ -2452,7 +2466,11 @@ fn take_body(mut job: Job) -> Option<Job> {
     }
     if was_chunked && job.api.body.is_some() {
         if let Some(early) = connector_security::reject_request(&job.api) {
-            let response = http_response(&job.api, early);
+            let response = if early.status == 403 {
+                raw_http_response(early)
+            } else {
+                http_response(&job.api, early)
+            };
             if let Err(e) = job.request.respond(response) {
                 log::debug!("zn-services: failed sending HTTP response: {e}");
             }
@@ -2789,8 +2807,7 @@ pub(super) fn run_server_loop(
     join_workers(workers);
 }
 
-fn http_response(req: &ApiRequest, mut res: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
-    attach_cors_headers(req, &mut res);
+fn raw_http_response(res: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
     let mut response = Response::from_data(res.body).with_status_code(StatusCode(res.status));
     for (k, v) in res.headers {
         if let Ok(header) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
@@ -2798,6 +2815,11 @@ fn http_response(req: &ApiRequest, mut res: ApiResponse) -> Response<std::io::Cu
         }
     }
     response
+}
+
+fn http_response(req: &ApiRequest, mut res: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
+    attach_cors_headers(req, &mut res);
+    raw_http_response(res)
 }
 
 fn handle_cors_preflight(req: &ApiRequest) -> Option<ApiResponse> {

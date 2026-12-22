@@ -20,6 +20,7 @@ zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-services = { path = "../zn-services" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-ui-reader = { path = "../zn-ui-reader" }
+zn-ui-state = { path = "../zn-ui-state" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 ureq.workspace = true
@@ -42,6 +43,10 @@ path = "src/bin/test_library.rs"
 [[bin]]
 name = "zinc-pixel-bench"
 path = "src/bin/pixel_kernels.rs"
+
+[[bin]]
+name = "zinc-upgrade-bench"
+path = "src/bin/upgrade_bench.rs"
 
 [lints]
 workspace = true

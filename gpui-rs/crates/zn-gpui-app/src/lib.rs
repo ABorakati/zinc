@@ -13,6 +13,8 @@ pub mod single_instance;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tray;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod upgrade_window;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod win_native;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window_frame;

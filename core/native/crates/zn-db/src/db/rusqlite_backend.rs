@@ -97,13 +97,26 @@ impl RusqliteBackend {
 
     /// Opens and migrates a Zinc library database, applying the standard runtime PRAGMAs (`openDb` parity).
     pub fn open_library(path: &str) -> CoreResult<Self> {
+        Self::open_library_with_progress(path, &mut |_| {})
+    }
+
+    /// Opens and migrates a Zinc library database while reporting migration progress.
+    pub fn open_library_with_progress(
+        path: &str,
+        on_progress: &mut dyn FnMut(crate::migrations::MigrationProgress),
+    ) -> CoreResult<Self> {
         let mut db = if path == ":memory:" {
             Self::open_in_memory()?
         } else {
             Self::open_file(path)?
         };
         db.execute_batch("PRAGMA busy_timeout = 10000;")?;
-        crate::migrations::migrate(&db, path, crate::migrations::MigrateOptions::default())?;
+        crate::migrations::migrate_with_progress(
+            &db,
+            path,
+            crate::migrations::MigrateOptions::default(),
+            on_progress,
+        )?;
         db.execute_batch(
             "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;",
         )?;

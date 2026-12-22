@@ -69,6 +69,43 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
+        // Snapshot the collection subtree (parent-before-child) and item memberships for Undo.
+        let mut undo_snapshots = Vec::new();
+        if let Ok(all_cols) = zn_db::db::collections::list_collections(&*self.db, self.library_id) {
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(key.to_owned());
+            let mut seen = HashSet::new();
+            while let Some(cur_key) = queue.pop_front() {
+                if !seen.insert(cur_key.clone()) {
+                    continue;
+                }
+                if let Some(col) = all_cols.iter().find(|c| c.key == cur_key) {
+                    let item_keys: Vec<String> = self
+                        .db
+                        .query_rows(
+                            "SELECT item_key FROM collection_items WHERE collection_key = ? ORDER BY item_key",
+                            &[zn_base::traits::SqlValue::Text(col.key.clone())],
+                        )
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|r| r.get_str("item_key").map(str::to_owned))
+                        .collect();
+                    undo_snapshots.push(crate::undo::DeletedCollectionSnapshot {
+                        key: col.key.clone(),
+                        name: col.name.clone(),
+                        parent_key: col.parent_key.clone(),
+                        library_id: self.library_id,
+                        item_keys,
+                    });
+                    for child in all_cols
+                        .iter()
+                        .filter(|c| c.parent_key.as_deref() == Some(col.key.as_str()))
+                    {
+                        queue.push_back(child.key.clone());
+                    }
+                }
+            }
+        }
         if let Err(e) = delete_collection(&*self.db, key) {
             self.toast(
                 "Could not delete collection",
@@ -77,6 +114,15 @@ impl AppState {
                 cx,
             );
             return;
+        }
+        if let Some(root) = undo_snapshots.first() {
+            let label = format!("Delete Collection \"{}\"", root.name);
+            self.undo_stack.push(
+                label,
+                crate::undo::UndoAction::DeleteCollection {
+                    collections: undo_snapshots,
+                },
+            );
         }
         self.services.acknowledge_db_self_write();
         self.collection_styles.forget(key);

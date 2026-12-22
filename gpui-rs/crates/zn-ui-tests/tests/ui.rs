@@ -69,6 +69,7 @@ mod reader_zoom_and_thumbs_ui;
 mod reading_view_interactions;
 mod reference_updates;
 mod retrieve_pdf_metadata;
+mod review_checklist;
 mod saved_search_full;
 mod scenarios;
 mod settings_persistence;

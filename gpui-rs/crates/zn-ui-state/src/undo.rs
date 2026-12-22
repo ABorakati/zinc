@@ -5,7 +5,10 @@
 use serde_json::{Map, Value};
 use zn_base::traits::SqlBackend;
 use zn_db::db::annotations::{delete_annotations, upsert_annotations};
-use zn_db::db::collections::{add_items_to_collection, remove_items_from_collection};
+use zn_db::db::collections::{
+    CreateCollectionOptions, add_items_to_collection, create_collection, delete_collection,
+    remove_items_from_collection,
+};
 use zn_db::db::items::{add_related, patch_item, remove_related, set_items_deleted};
 use zn_db::db::tags::{add_tags, remove_tags};
 
@@ -19,6 +22,16 @@ pub struct ItemFieldSnapshot {
     pub field: String,
     pub before: Option<Value>,
     pub after: Option<Value>,
+}
+
+/// Snapshot of a deleted collection (ordered parent-before-child) for Undo/Redo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeletedCollectionSnapshot {
+    pub key: String,
+    pub name: String,
+    pub parent_key: Option<String>,
+    pub library_id: i64,
+    pub item_keys: Vec<String>,
 }
 
 /// Reversible mutation stored inside an [`UndoEntry`].
@@ -54,6 +67,10 @@ pub enum UndoAction {
         before: Option<Value>,
         after: Option<Value>,
     },
+    /// Deleting a collection (and any nested subcollections) along with their memberships.
+    DeleteCollection {
+        collections: Vec<DeletedCollectionSnapshot>,
+    },
     /// Opt-in plugin-provided reversible action.
     PluginCustom {
         plugin_id: String,
@@ -77,7 +94,7 @@ impl UndoAction {
             | Self::TrashToggle { item_keys, .. } => (&[], item_keys, &[], None),
             Self::RelatedPairs { pairs, .. } => (&[], &[], pairs, None),
             Self::ReaderAnnotation { att_key, .. } => (&[], &[], &[], Some(att_key)),
-            Self::PluginCustom { .. } => (&[], &[], &[], None),
+            Self::DeleteCollection { .. } | Self::PluginCustom { .. } => (&[], &[], &[], None),
         };
         changes
             .iter()
@@ -85,6 +102,13 @@ impl UndoAction {
             .chain(keys.iter().map(String::as_str))
             .chain(pairs.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]))
             .chain(attachment.map(String::as_str))
+            .chain(match self {
+                Self::DeleteCollection { collections } => collections
+                    .iter()
+                    .flat_map(|c| c.item_keys.iter().map(String::as_str))
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
     }
 }
 
@@ -304,6 +328,37 @@ pub fn apply_undo_action(
                     .map_err(|e| e.to_string())?;
             }
             touched.push(att_key.clone());
+        }
+        UndoAction::DeleteCollection { collections } => {
+            if is_redo {
+                if let Some(root) = collections.first() {
+                    delete_collection(db, &root.key).map_err(|e| e.to_string())?;
+                }
+            } else {
+                for col in collections {
+                    create_collection(
+                        db,
+                        &col.name,
+                        col.parent_key.as_deref(),
+                        Some(col.library_id),
+                        CreateCollectionOptions {
+                            key: Some(col.key.clone()),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if !col.item_keys.is_empty() {
+                        add_items_to_collection(db, &col.key, &col.item_keys)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            for col in collections {
+                for k in &col.item_keys {
+                    if !touched.contains(k) {
+                        touched.push(k.clone());
+                    }
+                }
+            }
         }
         UndoAction::PluginCustom { .. } => {
             // Plugin custom undo/redo hooks are dispatched by the caller / plugin host.
