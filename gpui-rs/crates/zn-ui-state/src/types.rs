@@ -1363,6 +1363,9 @@ pub struct PersistedPrefs {
     /// Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts refreshed automatically on save.
     #[serde(default)]
     pub watched_documents: Vec<zn_services::DocWatchConfig>,
+    /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
+    #[serde(default)]
+    pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
     /// Settings > Read Aloud. Older preference files have no such field.
     #[serde(default)]
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
@@ -1376,6 +1379,18 @@ pub struct PersistedPrefs {
     pub semantic_index_pdf_chunks: bool,
     #[serde(default)]
     pub semantic_endpoint_url: String,
+}
+
+impl PersistedPrefs {
+    /// What to watch, for the background engine that runs while Zinc is closed.
+    pub fn cite_watch_config(&self) -> zn_services::CiteWatchConfig {
+        zn_services::CiteWatchConfig {
+            documents: self.watched_documents.clone(),
+            folders: self.watched_note_folders.clone(),
+            default_style: self.cite_style.clone(),
+            include_paper_urls: self.cite_paper_article_urls,
+        }
+    }
 }
 
 impl Default for PersistedPrefs {
@@ -1465,6 +1480,7 @@ impl Default for PersistedPrefs {
             universal_picker_edge_tab_enabled: false,
             edge_cite_sidebar_width: default_edge_cite_sidebar_width(),
             watched_documents: Vec::new(),
+            watched_note_folders: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
             last_seen_version: None,
             semantic_search_enabled: true,

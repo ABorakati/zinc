@@ -278,7 +278,8 @@ impl AppState {
                 universal_picker_pinned: self.universal_picker_pinned,
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
                 edge_cite_sidebar_width: self.edge_cite_sidebar_width,
-                watched_documents: self.doc_watch.configs(),
+                watched_documents: self.watched_documents.clone(),
+                watched_note_folders: self.watched_note_folders.clone(),
                 read_aloud: self.read_aloud.clone(),
                 last_seen_version: self.last_seen_version.clone(),
                 semantic_search_enabled: self.semantic.enabled,
@@ -428,6 +429,22 @@ pub fn default_user_db_path() -> Option<PathBuf> {
 /// - Linux / Unix: `$XDG_CONFIG_HOME/zotero-next-gpui/prefs.json` or `$HOME/.config/zotero-next-gpui/prefs.json`
 pub fn prefs_path() -> Option<PathBuf> {
     platform_config_dir("zotero-next-gpui").map(|dir| dir.join("prefs.json"))
+}
+
+/// What the saved preferences say to watch; `None` when they cannot be read. Reads one small file
+/// and opens no library.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn saved_cite_watch_config() -> Option<zn_services::CiteWatchConfig> {
+    let raw = std::fs::read(prefs_path()?).ok()?;
+    let prefs: PersistedPrefs = serde_json::from_slice(&raw).ok()?;
+    Some(prefs.cite_watch_config())
+}
+
+/// Whether the saved preferences have a document or note folder that is watched and not paused, so
+/// the background engine has work to do while Zinc is closed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn saved_prefs_watch_documents() -> bool {
+    saved_cite_watch_config().is_some_and(|config| config.is_active())
 }
 
 #[cfg(not(target_arch = "wasm32"))]

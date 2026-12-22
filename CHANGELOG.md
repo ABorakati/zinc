@@ -8,9 +8,14 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **Homebrew:** on Apple Silicon Macs, install Zinc with `brew install --cask aborakati/tap/zinc`.
+- **Citations in Obsidian and other Markdown notes:** add a folder in **Tools > Scan Document Citations** and Zinc keeps pasted citations and the `{{BIBLIOGRAPHY}}` list in your notes up to date, with no plugin and with the Zinc window closed.
+
+### Changed
+- **Watched documents** are also refreshed while the Zinc window is closed. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
+- **Markdown exports:** journal names in italics and the numbers of numbered reference lists are now written correctly.
 
 ## [0.8.1] - 2026-12-22
 

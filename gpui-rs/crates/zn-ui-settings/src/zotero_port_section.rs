@@ -96,7 +96,7 @@ pub(crate) fn port_status_presentation(
 pub(crate) fn background_mode_description(mode: BackgroundServiceMode) -> &'static str {
     match mode {
         BackgroundServiceMode::Off => {
-            "Stops Zinc and its local Zotero ports when you close the window."
+            "Stops Zinc and its local Zotero ports when you close the window. While documents or note folders are watched, a tiny headless service keeps them up to date."
         }
         BackgroundServiceMode::HeadlessDaemon => {
             "Closes the window and keeps a tiny headless service running so Zotero plugins keep working."

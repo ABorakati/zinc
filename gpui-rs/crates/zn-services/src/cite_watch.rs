@@ -1,0 +1,999 @@
+//! Keeps the citations of watched documents and note folders current, with or without a window.
+//!
+//! The desktop app and the background engine (`zinc-gpui --serve`) both run [`CiteWatchService`].
+//! A lock file next to the settings lets exactly one of them do the work: the other one waits and
+//! takes over when the lock is free, also after a crash.
+//!
+//! A note folder (an Obsidian vault, say) is walked every couple of seconds, comparing names, sizes
+//! and times; files are read only when one of those changed. There is no file-event library in Zinc,
+//! and a walk also works on network and cloud folders, where events do not arrive.
+//!
+//! What keeps notes safe:
+//! - hidden files and folders (`.obsidian`, `.trash`, `.git`), symbolic links, files over
+//!   [`MAX_NOTE_BYTES`] and cloud files that are not on this computer are never opened;
+//! - a note is touched only after it was left alone for [`NOTE_QUIET_MS`], only when it holds a Zinc
+//!   citation link or reference list, and only when the result differs
+//!   ([`zn_cite_runtime::CiteRuntime::refresh_note`]);
+//! - it is compared with what was read right before it is replaced ([`replace_unchanged`]);
+//! - when another program puts a note back to what Zinc just updated it from, Zinc stops there, so
+//!   two programs never take turns rewriting a file.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::doc_watch_service::{DocWatchConfig, DocWatchEntry};
+
+/// A folder of Markdown notes, with everything below it, whose citations are kept current.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiteFolderConfig {
+    pub path: PathBuf,
+    /// CSL style; empty follows the style chosen in Settings.
+    #[serde(default)]
+    pub style_id: String,
+    #[serde(default)]
+    pub paused: bool,
+    /// The library the folder was added from. Another library would not know its citations.
+    #[serde(default)]
+    pub library: Option<PathBuf>,
+}
+
+/// Everything to watch, as saved in the preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiteWatchConfig {
+    pub documents: Vec<DocWatchConfig>,
+    pub folders: Vec<CiteFolderConfig>,
+    pub default_style: String,
+    /// The "Include URLs of paper articles" setting, which changes reference lists.
+    pub include_paper_urls: bool,
+}
+
+impl CiteWatchConfig {
+    /// Whether any document or folder is watched and not paused.
+    pub fn is_active(&self) -> bool {
+        self.documents.iter().any(|doc| !doc.paused)
+            || self.folders.iter().any(|folder| !folder.paused)
+    }
+}
+
+/// How a watched folder is doing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiteFolderStatus {
+    pub path: PathBuf,
+    /// Markdown notes in the folder.
+    pub notes: usize,
+    /// Notes with a Zinc citation link or reference list.
+    pub citing: usize,
+    /// Notes with something Zinc left as it is.
+    pub with_problems: usize,
+    /// The first few of them, as "Note.md: what is wrong".
+    pub problems: Vec<String>,
+    /// Why the folder cannot be watched right now.
+    pub error: Option<String>,
+}
+
+/// What the service is doing, for the window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CiteWatchStatus {
+    /// `false` while another Zinc does the watching.
+    pub active: bool,
+    pub documents: Vec<DocWatchEntry>,
+    pub folders: Vec<CiteFolderStatus>,
+}
+
+/// A watched document was brought up to date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiteDocumentUpdate {
+    pub output_path: PathBuf,
+    pub matched: usize,
+    pub total: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{CiteWatchEngine, CiteWatchService, MAX_NOTE_BYTES};
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::collections::HashMap;
+    use std::fs::{self, File, Metadata};
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant, SystemTime};
+
+    use anyhow::{Context as _, Result, bail};
+    use serde_json::Value;
+    use zn_cite_runtime::{
+        CiteRuntime, NoteLibrary, NoteRefresh, ScanDocumentOptions, note_may_be_maintained,
+        scan_document_bytes,
+    };
+    use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+    use super::{
+        CiteDocumentUpdate, CiteFolderConfig, CiteFolderStatus, CiteWatchConfig, CiteWatchStatus,
+    };
+    use crate::cite_items::load_citable_items;
+    use crate::db_watcher::{DbStamp, snapshot_db, wal_path_for};
+    use crate::doc_watch_service::{
+        DocFileMeta, DocWatchManager, DocWatchMode, DocWatchPollEvent, NOTE_QUIET_MS,
+        atomic_write_bytes, fnv1a_hash, is_markdown_path, is_note_kept_in_place, metadata_stamp,
+        replace_unchanged,
+    };
+
+    /// Larger Markdown files are exports and logs, not notes.
+    pub const MAX_NOTE_BYTES: u64 = 4 * 1024 * 1024;
+
+    /// How often watched documents are looked at.
+    const DOCUMENT_POLL_MS: u64 = 800;
+    /// How often a folder is walked, at most.
+    const WALK_MS: u64 = 2_000;
+    /// A walk may take one part in this many of the time, so a huge or slow folder is walked less.
+    const WALK_SHARE: u64 = 200;
+    /// How long the library must be unchanged before notes are checked against it.
+    const LIBRARY_QUIET_MS: u64 = 3_000;
+    /// How long loaded library items are kept for the next note.
+    const LIBRARY_KEEP_MS: u64 = 60_000;
+    const LISTED_PROBLEMS: usize = 5;
+    /// How often the service looks whether the Zinc that does the watching has ended.
+    const LOCK_RETRY: Duration = Duration::from_secs(2);
+
+    // -------------------------------------------------------------------------
+    // Library
+    // -------------------------------------------------------------------------
+
+    struct Library {
+        path: PathBuf,
+        wal_path: PathBuf,
+        stamp: DbStamp,
+        /// When the library file last changed, until the notes were checked against it.
+        changed_ms: Option<u64>,
+        items: Option<Vec<Value>>,
+        used_ms: u64,
+        /// Hash of the items last loaded.
+        contents: Option<u64>,
+        /// Hash of the items every note was checked against.
+        checked: Option<u64>,
+    }
+
+    impl Library {
+        fn new(path: PathBuf) -> Self {
+            let wal_path = wal_path_for(&path);
+            Self {
+                stamp: snapshot_db(&path, &wal_path),
+                path,
+                wal_path,
+                changed_ms: None,
+                items: None,
+                used_ms: 0,
+                contents: None,
+                checked: None,
+            }
+        }
+
+        fn poll(&mut self, now_ms: u64) {
+            let stamp = snapshot_db(&self.path, &self.wal_path);
+            if stamp != self.stamp {
+                self.stamp = stamp;
+                self.changed_ms = Some(now_ms);
+                self.items = None;
+            } else if now_ms.saturating_sub(self.used_ms) > LIBRARY_KEEP_MS {
+                self.items = None;
+            }
+        }
+
+        fn items(&mut self, now_ms: u64) -> Result<&[Value]> {
+            self.used_ms = now_ms;
+            if self.items.is_none() {
+                let path = self.path.to_string_lossy();
+                // Not read-only: an item added without a citation key gets its key stored here.
+                let db = RusqliteBackend::open_existing(&path)?;
+                let items = load_citable_items(&db)?;
+                drop(db);
+                // Opening and closing a database can touch its files.
+                self.stamp = snapshot_db(&self.path, &self.wal_path);
+                let mut hasher = DefaultHasher::new();
+                items.hash(&mut hasher);
+                self.contents = Some(hasher.finish());
+                self.checked = self.checked.or(self.contents);
+                self.items = Some(items);
+            }
+            Ok(self.items.as_deref().unwrap_or_default())
+        }
+
+        /// Whether the items differ from the ones every note was checked against. Looks only once
+        /// the library has settled after a change.
+        fn items_changed(&mut self, now_ms: u64) -> bool {
+            let settled = self
+                .changed_ms
+                .is_some_and(|at| now_ms.saturating_sub(at) >= LIBRARY_QUIET_MS);
+            if !settled {
+                return false;
+            }
+            self.changed_ms = None;
+            // Nothing was formatted yet, so nothing can be out of date.
+            if self.checked.is_none() {
+                return false;
+            }
+            if let Err(err) = self.items(now_ms) {
+                log::warn!("cite watch: cannot read the library: {err:#}");
+                self.changed_ms = Some(now_ms);
+                return false;
+            }
+            std::mem::replace(&mut self.checked, self.contents) != self.contents
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Note folders
+    // -------------------------------------------------------------------------
+
+    #[derive(Default)]
+    struct Note {
+        stamp: (u128, u64),
+        /// Last walk that saw the file.
+        walk: u64,
+        /// The file has to be read, once it has been left alone since this time.
+        changed_ms: Option<u64>,
+        maintained: bool,
+        /// Hash of the text Zinc's last update of this file started from.
+        updated_from: Option<u64>,
+        problem: Option<String>,
+    }
+
+    struct Folder {
+        config: CiteFolderConfig,
+        /// The folder belongs to a library other than the open one.
+        other_library: bool,
+        notes: HashMap<PathBuf, Note>,
+        walks: u64,
+        next_walk_ms: u64,
+        error: Option<String>,
+    }
+
+    impl Folder {
+        fn new(config: CiteFolderConfig, library: &Path) -> Self {
+            let other_library = config
+                .library
+                .as_deref()
+                .is_some_and(|own| !same_file(own, library));
+            Self {
+                error: other_library.then(|| {
+                    format!(
+                        "belongs to another library ({})",
+                        config.library.as_deref().unwrap_or(Path::new("")).display()
+                    )
+                }),
+                other_library,
+                config,
+                notes: HashMap::new(),
+                walks: 0,
+                next_walk_ms: 0,
+            }
+        }
+
+        fn is_watched(&self) -> bool {
+            !self.config.paused && !self.other_library
+        }
+
+        /// Have every note Zinc keeps current refreshed again.
+        fn recheck(&mut self) {
+            for note in self.notes.values_mut().filter(|note| note.maintained) {
+                note.updated_from = None;
+                note.changed_ms.get_or_insert(0);
+            }
+            self.next_walk_ms = 0;
+        }
+
+        /// Look for new, changed and removed notes.
+        fn walk(&mut self, now_ms: u64, skip: &[PathBuf], stop: &AtomicBool) {
+            let started = Instant::now();
+            self.walks += 1;
+            let first = self.walks == 1;
+            let walk = self.walks;
+            let notes = &mut self.notes;
+            let walked = fs::canonicalize(&self.config.path).and_then(|root| {
+                walk_notes(&root, skip, stop, &mut |path, meta| {
+                    let stamp = metadata_stamp(meta);
+                    let note = notes.entry(path).or_default();
+                    note.walk = walk;
+                    if note.stamp == stamp {
+                        return;
+                    }
+                    note.stamp = stamp;
+                    // A note nobody has touched for a while needs no waiting when Zinc starts.
+                    let settled = first
+                        && meta
+                            .modified()
+                            .ok()
+                            .and_then(|at| SystemTime::now().duration_since(at).ok())
+                            .is_some_and(|age| age.as_millis() >= u128::from(NOTE_QUIET_MS));
+                    note.changed_ms = Some(if settled { 0 } else { now_ms });
+                })
+            });
+            let took = started.elapsed().as_millis() as u64;
+            self.next_walk_ms = now_ms + WALK_MS.max(took * WALK_SHARE);
+            match walked {
+                Ok(()) if stop.load(Ordering::Relaxed) => {}
+                Ok(()) => {
+                    self.error = None;
+                    self.notes.retain(|_, note| note.walk == walk);
+                }
+                // A drive that is not connected: keep what is known for when it is back.
+                Err(err) => self.error = Some(err.to_string()),
+            }
+        }
+
+        /// The notes that changed and have been left alone since.
+        fn due(&self, now_ms: u64) -> Vec<PathBuf> {
+            self.notes
+                .iter()
+                .filter(|(_, note)| {
+                    note.changed_ms
+                        .is_some_and(|at| at == 0 || now_ms.saturating_sub(at) >= NOTE_QUIET_MS)
+                })
+                .map(|(path, _)| path.clone())
+                .collect()
+        }
+
+        fn status(&self) -> CiteFolderStatus {
+            let mut with_problem: Vec<(&PathBuf, &String)> = self
+                .notes
+                .iter()
+                .filter_map(|(path, note)| Some((path, note.problem.as_ref()?)))
+                .collect();
+            with_problem.sort_unstable();
+            CiteFolderStatus {
+                path: self.config.path.clone(),
+                notes: self.notes.len(),
+                citing: self.notes.values().filter(|note| note.maintained).count(),
+                with_problems: with_problem.len(),
+                problems: with_problem
+                    .iter()
+                    .take(LISTED_PROBLEMS)
+                    .map(|(path, problem)| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        format!("{name}: {problem}")
+                    })
+                    .collect(),
+                error: self.error.clone(),
+            }
+        }
+    }
+
+    fn same_file(a: &Path, b: &Path) -> bool {
+        a == b
+            || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    }
+
+    /// Call `visit` with every Markdown file below `root`. Hidden entries, symbolic links and the
+    /// files and folders in `skip` are left out; folders that cannot be read are passed over.
+    fn walk_notes(
+        root: &Path,
+        skip: &[PathBuf],
+        stop: &AtomicBool,
+        visit: &mut dyn FnMut(PathBuf, &Metadata),
+    ) -> std::io::Result<()> {
+        let mut folders = Vec::new();
+        let mut entries = fs::read_dir(root)?;
+        loop {
+            for entry in entries.flatten() {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let name = entry.file_name();
+                let Ok(kind) = entry.file_type() else { continue };
+                let wanted = kind.is_dir() || (kind.is_file() && is_markdown_path(Path::new(&name)));
+                if !wanted || name.as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let path = entry.path();
+                if skip.contains(&path) {
+                    continue;
+                }
+                if kind.is_dir() {
+                    folders.push(path);
+                } else if let Ok(meta) = entry.metadata() {
+                    visit(path, &meta);
+                }
+            }
+            entries = loop {
+                let Some(next) = folders.pop() else {
+                    return Ok(());
+                };
+                if let Ok(entries) = fs::read_dir(next) {
+                    break entries;
+                }
+            };
+        }
+    }
+
+    /// Whether the contents of a file are still in the cloud: reading it would download it.
+    #[cfg(windows)]
+    fn is_cloud_placeholder(meta: &Metadata) -> bool {
+        use std::os::windows::fs::MetadataExt as _;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_OPEN: u32 = 0x4_0000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+        meta.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_cloud_placeholder(meta: &Metadata) -> bool {
+        use std::os::macos::fs::MetadataExt as _;
+        const SF_DATALESS: u32 = 0x4000_0000;
+        meta.st_flags() & SF_DATALESS != 0
+    }
+
+    // Linux sync clients mark such files in their name, which then does not end in `.md`.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn is_cloud_placeholder(_meta: &Metadata) -> bool {
+        false
+    }
+
+    enum NoteText {
+        /// It changed again since it was last looked at.
+        Changed,
+        /// Not a note Zinc reads, with the reason when the user should know it.
+        Skipped(Option<String>),
+        Read(String),
+    }
+
+    fn read_note(path: &Path, stamp: (u128, u64)) -> std::io::Result<NoteText> {
+        let meta = fs::metadata(path)?;
+        if metadata_stamp(&meta) != stamp {
+            return Ok(NoteText::Changed);
+        }
+        if meta.len() > MAX_NOTE_BYTES || is_cloud_placeholder(&meta) {
+            return Ok(NoteText::Skipped(None));
+        }
+        Ok(match String::from_utf8(fs::read(path)?) {
+            Ok(text) => NoteText::Read(text),
+            Err(err) => {
+                let cites = err.as_bytes().windows(9).any(|part| part == b"#zn-cite:");
+                NoteText::Skipped(cites.then(|| "the file is not saved as UTF-8".to_owned()))
+            }
+        })
+    }
+
+    fn problem_text(refresh: &NoteRefresh) -> Option<String> {
+        let first = refresh.problems.first()?;
+        Some(match refresh.problems.len() - 1 {
+            0 => first.to_string(),
+            more => format!("{first} (and {more} more)"),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Engine
+    // -------------------------------------------------------------------------
+
+    /// The work itself, driven by [`CiteWatchEngine::tick`] with an explicit clock.
+    pub struct CiteWatchEngine {
+        runtime: Arc<CiteRuntime>,
+        library: Library,
+        config: CiteWatchConfig,
+        documents: DocWatchManager,
+        folders: Vec<Folder>,
+        next_document_ms: u64,
+        /// Checked between files, so closing Zinc never waits for a slow drive.
+        stop: Arc<AtomicBool>,
+        /// Called with a note that was read and is about to be written.
+        #[cfg(test)]
+        pub(super) before_write: Option<Box<dyn FnMut(&Path) + Send>>,
+    }
+
+    impl CiteWatchEngine {
+        pub fn new(library: PathBuf, runtime: Arc<CiteRuntime>) -> Self {
+            Self {
+                runtime,
+                library: Library::new(library),
+                config: CiteWatchConfig::default(),
+                documents: DocWatchManager::new(),
+                folders: Vec::new(),
+                next_document_ms: 0,
+                stop: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                before_write: None,
+            }
+        }
+
+        /// Watch what `config` says from now on. What stays watched keeps its state.
+        pub fn configure(&mut self, config: CiteWatchConfig) {
+            let restyled = config.default_style != self.config.default_style
+                || config.include_paper_urls != self.config.include_paper_urls;
+            self.runtime
+                .set_include_paper_urls(config.include_paper_urls);
+
+            self.documents.restore_configs(config.documents.clone());
+            for doc in &config.documents {
+                let output = crate::default_live_cited_output_path(&doc.source_path);
+                let catch_up = if is_note_kept_in_place(&doc.source_path, doc.mode) {
+                    restyled || !self.config.documents.contains(doc)
+                } else {
+                    // Saved while nothing was watching.
+                    let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+                    !self.config.documents.contains(doc)
+                        && doc.mode == DocWatchMode::LiveCitedCopy
+                        && modified(&output).is_some_and(|at| modified(&doc.source_path) > Some(at))
+                };
+                if catch_up {
+                    self.documents.recheck(&doc.source_path);
+                }
+            }
+
+            let mut old = std::mem::take(&mut self.folders);
+            for folder in &config.folders {
+                let known = old.iter().position(|f| {
+                    f.config.path == folder.path && f.config.library == folder.library
+                });
+                let folder = match known {
+                    Some(at) => {
+                        let mut known = old.swap_remove(at);
+                        if restyled || known.config.style_id != folder.style_id {
+                            known.recheck();
+                        }
+                        known.config = folder.clone();
+                        known
+                    }
+                    None => Folder::new(folder.clone(), &self.library.path),
+                };
+                self.folders.push(folder);
+            }
+            self.config = config;
+        }
+
+        /// Scan a watched document at the next tick, without waiting for a change.
+        pub fn scan_now(&mut self, path: &Path) {
+            self.documents.trigger_scan_now(path);
+            self.next_document_ms = 0;
+        }
+
+        /// Do everything that is due at `now_ms`; returns the documents brought up to date.
+        pub fn tick(&mut self, now_ms: u64) -> Vec<CiteDocumentUpdate> {
+            if !self.config.is_active() {
+                return Vec::new();
+            }
+            self.library.poll(now_ms);
+            if self.library.items_changed(now_ms) {
+                for folder in &mut self.folders {
+                    folder.recheck();
+                }
+                for doc in &self.config.documents {
+                    if is_note_kept_in_place(&doc.source_path, doc.mode) {
+                        self.documents.recheck(&doc.source_path);
+                    }
+                }
+            }
+            let updates = if now_ms >= self.next_document_ms {
+                self.next_document_ms = now_ms + DOCUMENT_POLL_MS;
+                self.scan_documents(now_ms)
+            } else {
+                Vec::new()
+            };
+            self.refresh_folders(now_ms);
+            updates
+        }
+
+        /// Milliseconds until [`CiteWatchEngine::tick`] has something to do.
+        fn idle_ms(&self, now_ms: u64) -> u64 {
+            let documents = (!self.documents.is_empty()).then_some(self.next_document_ms);
+            let folders = self.folders.iter().filter(|f| f.is_watched());
+            folders
+                .map(|folder| folder.next_walk_ms)
+                .chain(documents)
+                .min()
+                .map_or(LIBRARY_KEEP_MS, |at| at.saturating_sub(now_ms).max(50))
+        }
+
+        pub fn status(&self) -> CiteWatchStatus {
+            CiteWatchStatus {
+                active: true,
+                documents: self.documents.entries().to_vec(),
+                folders: self.folders.iter().map(Folder::status).collect(),
+            }
+        }
+
+        fn style_or_default<'s>(&'s self, style: &'s str) -> &'s str {
+            match style.trim() {
+                "" => &self.config.default_style,
+                style => style,
+            }
+        }
+
+        fn scan_documents(&mut self, now_ms: u64) -> Vec<CiteDocumentUpdate> {
+            let mut updates = Vec::new();
+            for event in self.documents.poll(now_ms) {
+                let DocWatchPollEvent::ReadyToScan {
+                    source_path,
+                    output_path,
+                    style_id,
+                    mode,
+                    source_meta,
+                } = event
+                else {
+                    continue;
+                };
+                let style = self.style_or_default(&style_id).to_owned();
+                match self.scan_document(&source_path, &output_path, &style, mode, now_ms) {
+                    Ok(Some(done)) => {
+                        self.record_scan(&source_path, source_meta, &done, now_ms);
+                        if done.wrote {
+                            updates.push(CiteDocumentUpdate {
+                                output_path,
+                                matched: done.matched,
+                                total: done.total,
+                            });
+                        }
+                    }
+                    // Saved again meanwhile: the next poll sees the change.
+                    Ok(None) => {}
+                    Err(err) => self
+                        .documents
+                        .record_scan_error(&source_path, format!("{err:#}")),
+                }
+            }
+            updates
+        }
+
+        fn record_scan(&mut self, path: &Path, meta: DocFileMeta, done: &ScannedFile, now_ms: u64) {
+            self.documents
+                .record_scan_success(path, meta, done.hash, done.matched, now_ms);
+            if let Some(problem) = &done.problem {
+                self.documents.record_scan_error(path, problem.clone());
+            }
+        }
+
+        /// `None` when the document changed while it was being formatted.
+        fn scan_document(
+            &mut self,
+            source: &Path,
+            output: &Path,
+            style: &str,
+            mode: DocWatchMode,
+            now_ms: u64,
+        ) -> Result<Option<ScannedFile>> {
+            let bytes =
+                fs::read(source).with_context(|| format!("failed to read {}", source.display()))?;
+            let items = self.library.items(now_ms)?;
+            let mut done = ScannedFile::default();
+            let new = if is_note_kept_in_place(source, mode) {
+                let text = std::str::from_utf8(&bytes).context("the file is not saved as UTF-8")?;
+                let refresh = self
+                    .runtime
+                    .refresh_note(text, &NoteLibrary::new(items), style)?;
+                done.problem = problem_text(&refresh);
+                done.total = refresh.citations;
+                done.matched = refresh.citations.saturating_sub(refresh.problems.len());
+                refresh.text.map(String::into_bytes)
+            } else {
+                let options = ScanDocumentOptions {
+                    style_id: style.to_owned(),
+                    ..ScanDocumentOptions::default()
+                };
+                let (new, result) =
+                    scan_document_bytes(Some(source), &bytes, items, &self.runtime, &options)?;
+                done.total = result.total_clusters;
+                done.matched = result.matched_clusters;
+                Some(new)
+            };
+            let new = match new {
+                Some(new) if mode == DocWatchMode::LiveCitedCopy || new != bytes => new,
+                _ => {
+                    done.hash = fnv1a_hash(&bytes);
+                    return Ok(Some(done));
+                }
+            };
+            done.wrote = true;
+            done.hash = fnv1a_hash(&new);
+            let written = match mode {
+                DocWatchMode::LiveCitedCopy => atomic_write_bytes(output, &new).map(|_| true),
+                DocWatchMode::InPlaceWhenUnlocked => {
+                    replace_unchanged(source, &bytes, &new).map(|stamp| stamp.is_some())
+                }
+            }
+            .with_context(|| format!("failed to write {}", output.display()))?;
+            Ok(written.then_some(done))
+        }
+
+        fn refresh_folders(&mut self, now_ms: u64) {
+            let is_due = |folder: &Folder| folder.is_watched() && now_ms >= folder.next_walk_ms;
+            if !self.folders.iter().any(is_due) {
+                return;
+            }
+            let mut folders = std::mem::take(&mut self.folders);
+            // A folder inside another one follows its own settings, and so does a single document.
+            let roots: Vec<Option<PathBuf>> = folders
+                .iter()
+                .map(|f| fs::canonicalize(&f.config.path).ok())
+                .collect();
+            let documents: Vec<PathBuf> = self
+                .documents
+                .entries()
+                .iter()
+                .flat_map(|doc| [&doc.source_path, &doc.output_path])
+                .filter_map(|path| fs::canonicalize(path).ok())
+                .collect();
+            let mut due = Vec::new();
+            for (at, folder) in folders.iter_mut().enumerate() {
+                if !is_due(folder) {
+                    continue;
+                }
+                let mut skip = documents.clone();
+                skip.extend(roots.iter().flatten().filter(|&r| Some(r) != roots[at].as_ref()).cloned());
+                folder.walk(now_ms, &skip, &self.stop);
+                due.extend(folder.due(now_ms).into_iter().map(|path| (at, path)));
+            }
+            // Read first: the library is loaded only when some note needs it.
+            let mut texts = Vec::new();
+            for (at, path) in due {
+                if self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(note) = folders[at].notes.get_mut(&path) else {
+                    continue;
+                };
+                note.changed_ms = None;
+                note.problem = None;
+                note.maintained = false;
+                match read_note(&path, note.stamp) {
+                    Ok(NoteText::Read(text)) if note_may_be_maintained(&text) => {
+                        texts.push((at, path, text));
+                    }
+                    Ok(NoteText::Read(_)) => {}
+                    Ok(NoteText::Changed) => note.changed_ms = Some(now_ms),
+                    Ok(NoteText::Skipped(problem)) => note.problem = problem,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => note.problem = Some(err.to_string()),
+                }
+            }
+            if !texts.is_empty() {
+                self.refresh_notes(&mut folders, texts, now_ms);
+            }
+            self.folders = folders;
+        }
+
+        fn refresh_notes(
+            &mut self,
+            folders: &mut [Folder],
+            texts: Vec<(usize, PathBuf, String)>,
+            now_ms: u64,
+        ) {
+            let items = match self.library.items(now_ms) {
+                Ok(items) => items,
+                Err(err) => {
+                    for (at, path, _) in texts {
+                        folders[at].error = Some(format!("cannot read the library: {err:#}"));
+                        if let Some(note) = folders[at].notes.get_mut(&path) {
+                            note.changed_ms = Some(now_ms);
+                        }
+                    }
+                    return;
+                }
+            };
+            let library = NoteLibrary::new(items);
+            for (at, path, text) in texts {
+                let folder = &mut folders[at];
+                let Some(note) = folder.notes.get_mut(&path) else {
+                    continue;
+                };
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let style = match folder.config.style_id.trim() {
+                    "" => &self.config.default_style,
+                    style => style,
+                };
+                let refresh = match self.runtime.refresh_note(&text, &library, style) {
+                    Ok(refresh) => refresh,
+                    Err(err) => {
+                        note.problem = Some(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                note.maintained = refresh.maintained;
+                note.problem = problem_text(&refresh);
+                let Some(new) = refresh.text else { continue };
+                let read_hash = fnv1a_hash(text.as_bytes());
+                if note.updated_from == Some(read_hash) {
+                    note.problem =
+                        Some("another program undid Zinc's update, so Zinc left it".to_owned());
+                    continue;
+                }
+                #[cfg(test)]
+                if let Some(before_write) = &mut self.before_write {
+                    before_write(&path);
+                }
+                match replace_unchanged(&path, text.as_bytes(), new.as_bytes()) {
+                    Ok(Some(stamp)) => {
+                        note.stamp = stamp;
+                        note.updated_from = Some(read_hash);
+                    }
+                    Ok(None) => note.changed_ms = Some(now_ms),
+                    Err(err) => note.problem = Some(format!("cannot be updated: {err}")),
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct ScannedFile {
+        hash: u64,
+        matched: usize,
+        total: usize,
+        wrote: bool,
+        problem: Option<String>,
+    }
+
+    // -------------------------------------------------------------------------
+    // Service
+    // -------------------------------------------------------------------------
+
+    #[derive(Default)]
+    struct Mailbox {
+        config: Option<CiteWatchConfig>,
+        scan_now: Vec<PathBuf>,
+        updates: Vec<CiteDocumentUpdate>,
+        status: CiteWatchStatus,
+        /// The status changed since it was last taken.
+        news: bool,
+    }
+
+    struct Shared {
+        mailbox: Mutex<Mailbox>,
+        wake: Condvar,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Shared {
+        fn mailbox(&self) -> MutexGuard<'_, Mailbox> {
+            self.mailbox.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn publish(&self, status: CiteWatchStatus, updates: Vec<CiteDocumentUpdate>) {
+            let mut mailbox = self.mailbox();
+            mailbox.updates.extend(updates);
+            if mailbox.status != status {
+                mailbox.status = status;
+                mailbox.news = true;
+            }
+        }
+    }
+
+    /// A [`CiteWatchEngine`] on its own thread, working while it holds the lock file.
+    pub struct CiteWatchService {
+        shared: Arc<Shared>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl CiteWatchService {
+        pub fn start(
+            library: PathBuf,
+            runtime: Arc<CiteRuntime>,
+            lock_path: PathBuf,
+            config: CiteWatchConfig,
+        ) -> std::io::Result<Self> {
+            let mut engine = CiteWatchEngine::new(library, runtime);
+            let shared = Arc::new(Shared {
+                mailbox: Mutex::new(Mailbox {
+                    config: Some(config),
+                    ..Mailbox::default()
+                }),
+                wake: Condvar::new(),
+                stop: Arc::clone(&engine.stop),
+            });
+            let for_thread = Arc::clone(&shared);
+            let thread = std::thread::Builder::new()
+                .name("zn-cite-watch".to_owned())
+                .spawn(move || run(&for_thread, &mut engine, &lock_path))?;
+            Ok(Self {
+                shared,
+                thread: Some(thread),
+            })
+        }
+
+        pub fn configure(&self, config: CiteWatchConfig) {
+            self.shared.mailbox().config = Some(config);
+            self.shared.wake.notify_all();
+        }
+
+        pub fn scan_now(&self, path: PathBuf) {
+            self.shared.mailbox().scan_now.push(path);
+            self.shared.wake.notify_all();
+        }
+
+        /// The status, when it changed since the last call.
+        pub fn take_status(&self) -> Option<CiteWatchStatus> {
+            let mut mailbox = self.shared.mailbox();
+            std::mem::take(&mut mailbox.news).then(|| mailbox.status.clone())
+        }
+
+        pub fn take_updates(&self) -> Vec<CiteDocumentUpdate> {
+            std::mem::take(&mut self.shared.mailbox().updates)
+        }
+    }
+
+    impl Drop for CiteWatchService {
+        fn drop(&mut self) {
+            {
+                let _mailbox = self.shared.mailbox();
+                self.shared.stop.store(true, Ordering::Relaxed);
+            }
+            self.shared.wake.notify_all();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Hold the lock file, or `None` while another process does. The system lets go of it when the
+    /// process ends, however that happens.
+    fn try_hold(path: &Path) -> Result<Option<File>> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(err)) => bail!(err),
+        }
+    }
+
+    fn run(shared: &Shared, engine: &mut CiteWatchEngine, lock_path: &Path) {
+        let started = Instant::now();
+        let mut lock = None;
+        let mut wait = Duration::ZERO;
+        loop {
+            {
+                let mut mailbox = shared.mailbox();
+                if !wait.is_zero() && mailbox.config.is_none() && mailbox.scan_now.is_empty() {
+                    if shared.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    mailbox = shared
+                        .wake
+                        .wait_timeout(mailbox, wait)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                if shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(config) = mailbox.config.take() {
+                    engine.configure(config);
+                }
+                for path in mailbox.scan_now.drain(..) {
+                    engine.scan_now(&path);
+                }
+            }
+            if lock.is_none() {
+                lock = try_hold(lock_path).unwrap_or_else(|err| {
+                    log::warn!("cite watch: cannot lock {}: {err:#}", lock_path.display());
+                    None
+                });
+                if lock.is_none() {
+                    let status = CiteWatchStatus {
+                        active: false,
+                        ..engine.status()
+                    };
+                    shared.publish(status, Vec::new());
+                    wait = LOCK_RETRY;
+                    continue;
+                }
+            }
+            let now_ms = started.elapsed().as_millis() as u64;
+            let updates = engine.tick(now_ms);
+            shared.publish(engine.status(), updates);
+            wait = Duration::from_millis(engine.idle_ms(started.elapsed().as_millis() as u64));
+        }
+    }
+}

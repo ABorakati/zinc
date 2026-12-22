@@ -24,6 +24,10 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 /// Default settle window in milliseconds used to debounce multi-step editor saves.
 pub const DEFAULT_SETTLE_MS: u64 = 400;
 
+/// How long a Markdown file must be left alone before Zinc writes into it. Obsidian saves about
+/// every two seconds while the user types, so anything shorter would write under their fingers.
+pub const NOTE_QUIET_MS: u64 = 4_000;
+
 /// Output strategy for a watched document.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +200,21 @@ pub fn write_scan_output(dest: &Path, bytes: &[u8], in_place: bool) -> std::io::
     written
 }
 
+/// Whether `path` is a Markdown file (`.md` or `.markdown`, ignoring case).
+pub fn is_markdown_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+    })
+}
+
+/// Whether a document watched in `mode` is a note Zinc refreshes inside the file itself, leaving
+/// Pandoc citations as typed, instead of replacing its markers with formatted text.
+pub(crate) fn is_note_kept_in_place(path: &Path, mode: DocWatchMode) -> bool {
+    mode == DocWatchMode::InPlaceWhenUnlocked
+        && (is_markdown_path(path)
+            || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")))
+}
+
 /// Returns `true` when `path` has a supported watchable document extension
 /// (`.docx`, `.odt`, `.rtf`, `.md`, `.markdown`, `.txt`, case-insensitive).
 pub fn is_watchable_document_path(path: &Path) -> bool {
@@ -218,7 +237,7 @@ fn output_path_for_mode(source_path: &Path, mode: DocWatchMode) -> PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn metadata_stamp(meta: &std::fs::Metadata) -> (u128, u64) {
+pub(crate) fn metadata_stamp(meta: &std::fs::Metadata) -> (u128, u64) {
     let mtime_nanos = meta
         .modified()
         .ok()
@@ -302,6 +321,55 @@ fn cleanup_temp_file(path: &Path) {
 /// into place, returning `fnv1a_hash(bytes)`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<u64> {
+    let tmp_path = write_temp_sibling(dest, bytes, None)?;
+    if let Err(err) = std::fs::rename(&tmp_path, dest) {
+        cleanup_temp_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(fnv1a_hash(bytes))
+}
+
+/// Atomically replaces the contents of `path`, which the caller read as `expected`, keeping its
+/// permissions. Returns the new file's `(mtime_nanos, byte_len)`, or `None` without touching the
+/// file when somebody else changed it since it was read.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn replace_unchanged(
+    path: &Path,
+    expected: &[u8],
+    bytes: &[u8],
+) -> std::io::Result<Option<(u128, u64)>> {
+    // Renaming over a symbolic link would replace the link and leave its target stale.
+    let path = &std::fs::canonicalize(path)?;
+    let permissions = std::fs::metadata(path)?.permissions();
+    if permissions.readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
+    let tmp_path = write_temp_sibling(path, bytes, Some(permissions))?;
+    let replaced = (|| {
+        let stamp = metadata_stamp(&std::fs::metadata(&tmp_path)?);
+        // The last thing before the rename, so an edit made while formatting is never lost.
+        if std::fs::read(path)? != expected {
+            return Ok(None);
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(Some(stamp))
+    })();
+    if !matches!(replaced, Ok(Some(_))) {
+        cleanup_temp_file(&tmp_path);
+    }
+    replaced
+}
+
+/// Writes and syncs `bytes` to a new temporary file next to `dest`, with `permissions` if given.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_temp_sibling(
+    dest: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<PathBuf> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let dir = dest
@@ -322,6 +390,10 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<u64> {
         .open(&tmp_path)?;
 
     let write_res = (|| -> std::io::Result<()> {
+        // Before the contents, so a private file is never readable by others.
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         file.write_all(bytes)?;
         file.sync_all()
     })();
@@ -331,13 +403,7 @@ pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<u64> {
         cleanup_temp_file(&tmp_path);
         return Err(err);
     }
-
-    if let Err(err) = std::fs::rename(&tmp_path, dest) {
-        cleanup_temp_file(&tmp_path);
-        return Err(err);
-    }
-
-    Ok(fnv1a_hash(bytes))
+    Ok(tmp_path)
 }
 
 /// Manages a collection of watched documents and polls them for settled save events.
@@ -468,6 +534,19 @@ impl DocWatchManager {
         }
     }
 
+    /// Treats `source_path` as changed, also when Zinc wrote it last, so the next polls scan it
+    /// once it has settled.
+    pub fn recheck(&mut self, source_path: &Path) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.source_path == source_path)
+        {
+            entry.last_source_meta = None;
+            entry.last_written_hash = None;
+        }
+    }
+
     /// Stops watching `source_path`. Returns `true` if a matching entry was removed.
     pub fn unwatch(&mut self, source_path: &Path) -> bool {
         let Some(idx) = self
@@ -540,22 +619,34 @@ impl DocWatchManager {
             .collect()
     }
 
-    /// Replaces all active watches with the persisted `configs`.
+    /// Makes the active watches match the persisted `configs`. Watches that stay keep their state.
     pub fn restore_configs(&mut self, configs: Vec<DocWatchConfig>) {
-        self.entries.clear();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.force_scan.clear();
-            self.missing_reported.clear();
-            self.pending_observed.clear();
+        let gone: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|entry| configs.iter().all(|c| c.source_path != entry.source_path))
+            .map(|entry| entry.source_path.clone())
+            .collect();
+        for path in gone {
+            self.unwatch(&path);
         }
         for cfg in configs {
-            let paused = cfg.paused;
-            let source_path = cfg.source_path.clone();
-            self.watch(cfg.source_path, cfg.style_id, cfg.mode);
-            if paused {
-                self.set_paused(&source_path, true);
+            let known = self
+                .entries
+                .iter()
+                .find(|entry| entry.source_path == cfg.source_path);
+            match known {
+                Some(entry) => {
+                    if entry.mode != cfg.mode {
+                        self.set_mode(&cfg.source_path, cfg.mode);
+                    }
+                    self.set_style(&cfg.source_path, cfg.style_id);
+                }
+                None => {
+                    self.watch(cfg.source_path.clone(), cfg.style_id, cfg.mode);
+                }
             }
+            self.set_paused(&cfg.source_path, cfg.paused);
         }
     }
 
@@ -677,7 +768,12 @@ impl DocWatchManager {
                     }
                 };
 
-                if now_ms.saturating_sub(change_started) < self.settle_ms {
+                let settle_ms = if is_note_kept_in_place(&entry.source_path, entry.mode) {
+                    self.settle_ms.max(NOTE_QUIET_MS)
+                } else {
+                    self.settle_ms
+                };
+                if now_ms.saturating_sub(change_started) < settle_ms {
                     continue;
                 }
             }

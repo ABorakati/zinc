@@ -15,7 +15,7 @@ use gpui::{
     VisualTestContext, point, px, size,
 };
 use serde_json::json;
-use zn_services::{DEFAULT_SETTLE_MS, PendingIntegrationDialog, default_live_cited_output_path};
+use zn_services::{PendingIntegrationDialog, default_live_cited_output_path};
 use zn_sync::websync::zip::{ZipWriteEntry, is_zip, read_zip, write_zip_with_dos_time};
 use zn_ui_chrome::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,
@@ -45,6 +45,24 @@ fn open_seeded_state(
     let state = cx.update(|cx| cx.new(|_| app_state));
     cx.run_until_parked();
     (state, fixture, env)
+}
+
+/// Run the app's event poll until the background document watcher has reported `done`.
+fn wait_for_watch(
+    state: &Entity<AppState>,
+    vcx: &mut VisualTestContext,
+    done: impl Fn(&AppState) -> bool,
+) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        state.update(vcx, |s, cx| s.poll_service_events(cx));
+        if vcx.read(|cx| done(state.read(cx))) {
+            return;
+        }
+        let status = vcx.read(|cx| state.read(cx).cite_watch_status.clone());
+        assert!(std::time::Instant::now() < deadline, "still waiting: {status:#?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn draw_view<V: gpui::Render + 'static>(
@@ -1591,15 +1609,19 @@ fn libreoffice_odt_document_scanner_modal_and_watch_on_save(cx: &mut TestAppCont
     click_selector(vcx, &overlay, "doc-scan-watch-btn", 1024., 820.);
 
     vcx.read(|cx| {
-        let entries = state.read(cx).doc_watch.entries();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].source_path, input_path);
-        assert_eq!(entries[0].mode, DocWatchMode::LiveCitedCopy);
+        let documents = &state.read(cx).watched_documents;
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].source_path, input_path);
+        assert_eq!(documents[0].mode, DocWatchMode::LiveCitedCopy);
     });
 
-    // Complete initial immediate scan triggered by Watch on Save.
-    let initial_synced = state.update(vcx, |s, cx| s.poll_watched_documents_at(1_000, cx));
-    assert!(initial_synced, "initial watch scan should sync immediately");
+    // Watch on Save scans once right away.
+    wait_for_watch(&state, vcx, |st| {
+        st.cite_watch_status
+            .documents
+            .first()
+            .is_some_and(|doc| doc.last_scan_citations == 1)
+    });
 
     // Modify source `.odt` on disk to add a second citation (`[@sobo2025gpu]`).
     let updated_content_xml = content_xml.replace(
@@ -1609,13 +1631,9 @@ fn libreoffice_odt_document_scanner_modal_and_watch_on_save(cx: &mut TestAppCont
     let updated_odt = build_test_odt_bytes(&updated_content_xml, styles_xml, manifest_xml);
     fs::write(&input_path, &updated_odt).expect("write updated .odt");
 
-    // Poll twice across `DEFAULT_SETTLE_MS`: first observes change, second performs live sync.
-    let first_poll = state.update(vcx, |s, cx| s.poll_watched_documents_at(2_000, cx));
-    assert!(!first_poll, "first poll must debounce within settle window");
-    let second_poll = state.update(vcx, |s, cx| {
-        s.poll_watched_documents_at(2_000 + DEFAULT_SETTLE_MS + 50, cx)
+    wait_for_watch(&state, vcx, |st| {
+        st.cite_watch_status.documents[0].last_scan_citations == 2
     });
-    assert!(second_poll, "second poll past settle window must sync");
 
     let live_cited_path = default_live_cited_output_path(&input_path);
     let live_bytes = fs::read(&live_cited_path).expect("read live cited .odt");
@@ -1630,10 +1648,45 @@ fn libreoffice_odt_document_scanner_modal_and_watch_on_save(cx: &mut TestAppCont
         !live_content.contains("Diagnostic accuracy of foundation models"),
         "tracked deletion must remain excluded after live update: {live_content}"
     );
-    assert_eq!(
-        vcx.read(|cx| state.read(cx).doc_watch.entries()[0].last_scan_citations),
-        2
-    );
+}
+
+#[gpui::test]
+fn note_folder_added_in_the_scanner_is_kept_current_paused_and_restored(cx: &mut TestAppContext) {
+    let (state, fixture, _env) = open_seeded_state(cx, "note-folder");
+    let vault = fixture.dir.join("Vault");
+    fs::create_dir_all(vault.join(".obsidian")).unwrap();
+    let note = vault.join("Note.md");
+    let link = "[old](#zn-cite:v1:smith2026enhanced)";
+    fs::write(&note, format!("{link} [@sobo2025gpu]\n\n{{{{BIBLIOGRAPHY}}}}\n")).unwrap();
+
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+    state.update(vcx, |s, cx| s.open_document_scanner(cx));
+    draw_view(vcx, &overlay, 1024., 820.);
+    assert!(vcx.debug_bounds("note-folder-pause-0").is_none(), "off until a folder is added");
+    assert!(vcx.read(|cx| !state.read(cx).is_watching_documents()));
+
+    state.update(vcx, |s, cx| s.watch_note_folder(vault.clone(), "apa".into(), cx));
+    wait_for_watch(&state, vcx, |_| {
+        fs::read_to_string(&note).unwrap().contains("Enhanced recovery after surgery")
+    });
+    let text = fs::read_to_string(&note).unwrap();
+    assert!(text.starts_with("[(Smith"), "{text}");
+    assert!(text.contains("[@sobo2025gpu]"), "{text}");
+    wait_for_watch(&state, vcx, |st| {
+        st.cite_watch_status.folders.first().is_some_and(|f| f.citing == 1)
+    });
+
+    click_selector(vcx, &overlay, "note-folder-pause-0", 1024., 820.);
+    assert!(!zn_ui_state::backend::saved_prefs_watch_documents());
+    click_selector(vcx, &overlay, "note-folder-pause-0", 1024., 820.);
+    assert!(zn_ui_state::backend::saved_prefs_watch_documents());
+    let saved = zn_ui_state::backend::saved_cite_watch_config().unwrap();
+    assert_eq!(saved.folders[0].path, vault);
+
+    click_selector(vcx, &overlay, "note-folder-remove-0", 1024., 820.);
+    assert!(vcx.debug_bounds("note-folder-pause-0").is_none());
+    assert!(vcx.read(|cx| !state.read(cx).is_watching_documents()));
 }
 
 #[gpui::test]
@@ -1758,6 +1811,7 @@ fn wordcraft_and_word_docx_scanner_watch_on_save_and_live_protocol(cx: &mut Test
                 cx,
             );
         });
+        wait_for_watch(&state, vcx, |st| !st.cite_watch_status.documents.is_empty());
         let lock_path = fixture.dir.join("~$wordcraft_draft.docx");
         fs::write(&lock_path, b"word-lock").expect("create Word lock file");
 
@@ -1774,15 +1828,8 @@ fn wordcraft_and_word_docx_scanner_watch_on_save_and_live_protocol(cx: &mut Test
         );
         fs::write(&input_path, &updated_docx).expect("write modified .docx while locked");
 
-        let poll_observe = state.update(vcx, |s, cx| s.poll_watched_documents_at(1_000, cx));
-        assert!(!poll_observe, "first poll should only start settle timer");
-        let poll_locked = state.update(vcx, |s, cx| {
-            s.poll_watched_documents_at(1_000 + DEFAULT_SETTLE_MS + 50, cx)
-        });
-        assert!(
-            !poll_locked,
-            "in-place watch must defer while Word lock file is present"
-        );
+        // Longer than the settle time and two polls.
+        std::thread::sleep(Duration::from_millis(2_500));
         assert_eq!(
             fs::read(&input_path).expect("read locked .docx"),
             updated_docx,
@@ -1790,13 +1837,9 @@ fn wordcraft_and_word_docx_scanner_watch_on_save_and_live_protocol(cx: &mut Test
         );
 
         fs::remove_file(&lock_path).expect("remove Word lock file");
-        let poll_unlocked = state.update(vcx, |s, cx| {
-            s.poll_watched_documents_at(1_000 + DEFAULT_SETTLE_MS + 100, cx)
+        wait_for_watch(&state, vcx, |st| {
+            st.cite_watch_status.documents[0].last_scan_citations == 2
         });
-        assert!(
-            poll_unlocked,
-            "in-place watch must update once Word lock file is removed"
-        );
 
         let inplace_bytes = fs::read(&input_path).expect("read in-place updated .docx");
         assert_eq!(
@@ -1823,13 +1866,12 @@ fn wordcraft_and_word_docx_scanner_watch_on_save_and_live_protocol(cx: &mut Test
         let inplace_sect = inplace_doc.find("<w:sectPr/>").expect("sectPr in-place");
         assert!(inplace_bib < inplace_sect);
 
-        // Verify self-write echo suppression: subsequent polls must be no-ops.
-        let echo_poll_1 = state.update(vcx, |s, cx| s.poll_watched_documents_at(5_000, cx));
-        let echo_poll_2 = state.update(vcx, |s, cx| {
-            s.poll_watched_documents_at(5_000 + DEFAULT_SETTLE_MS + 100, cx)
-        });
-        assert!(
-            !echo_poll_1 && !echo_poll_2,
+        // Zinc's own write is not taken for a change.
+        let written = fs::metadata(&input_path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(2_500));
+        assert_eq!(
+            fs::metadata(&input_path).unwrap().modified().unwrap(),
+            written,
             "self-write must not echo-loop"
         );
         assert_eq!(

@@ -91,7 +91,7 @@ pub use persistence::{
     load_read_keys_from, platform_config_dir, prefs_path, read_state_path, save_read_keys_atomic,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use persistence::default_user_db_path;
+pub use persistence::{default_user_db_path, saved_cite_watch_config, saved_prefs_watch_documents};
 #[cfg(not(target_arch = "wasm32"))]
 use persistence::bg_persist;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -442,7 +442,12 @@ pub struct AppState {
     pub universal_hotkey_status: String,
     /// Internal citation preview, warm-up, and universal citation picker runtime state.
     cite_rt: CiteRuntimeState,
-    pub doc_watch: zn_services::DocWatchManager,
+    /// Documents whose citations are refreshed after each save.
+    pub watched_documents: Vec<zn_services::DocWatchConfig>,
+    /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
+    pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
+    /// How the watched documents and folders are doing.
+    pub cite_watch_status: zn_services::CiteWatchStatus,
     /// Internal background service, remote-daemon relay, OAuth, and pending reveal state.
     services_rt: ServicesRuntimeState,
     pub reader_default_zoom: String,
@@ -644,9 +649,8 @@ pub(super) struct ServicesRuntimeState {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) doc_watch_last_poll: Option<std::time::Instant>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) doc_watch_in_flight: HashSet<PathBuf>,
+    /// The citation style and paper-address setting the document watcher was last given.
+    pub(super) cite_watch_settings: (String, bool),
     pub(super) oauth_listener: Option<OAuthCallbackHandle>,
     pub(super) connector_probe_started: bool,
     pub(super) remote_daemon_dialog_id: Option<String>,
@@ -668,9 +672,7 @@ impl Default for ServicesRuntimeState {
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
-            doc_watch_last_poll: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            doc_watch_in_flight: HashSet::new(),
+            cite_watch_settings: (String::new(), false),
             oauth_listener: None,
             connector_probe_started: false,
             remote_daemon_dialog_id: None,
@@ -1466,11 +1468,9 @@ impl AppState {
                 "Disabled".to_owned()
             },
             cite_rt: CiteRuntimeState::default(),
-            doc_watch: {
-                let mut mgr = zn_services::DocWatchManager::new();
-                mgr.restore_configs(prefs.watched_documents);
-                mgr
-            },
+            watched_documents: prefs.watched_documents,
+            watched_note_folders: prefs.watched_note_folders,
+            cite_watch_status: zn_services::CiteWatchStatus::default(),
             services_rt: ServicesRuntimeState::default(),
             reader_default_zoom: prefs.reader_default_zoom,
             reader_appearance: prefs.reader_appearance,
@@ -1618,6 +1618,7 @@ impl AppState {
             state.sync_services_selection();
             state.sync_translator_status_bridge();
             state.sync_watched_folders_service();
+            state.sync_cite_watch();
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2392,6 +2393,7 @@ impl AppState {
                 self.sync_services_selection();
                 self.sync_translator_status_bridge();
                 self.sync_watched_folders_service();
+                self.sync_cite_watch();
                 if self.zotero_local.data_dir.is_empty() {
                     self.refresh_zotero_local_dir();
                 }
@@ -5061,6 +5063,8 @@ impl AppState {
     pub fn stop_services(&mut self) {
         self.services.stop_connector();
         self.services.stop_watched_folders();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.services.stop_cite_watch();
         let _ = self.refresh_service_status();
     }
 
@@ -5440,10 +5444,9 @@ impl AppState {
             should_notify = true;
         }
 
-        // 1b4. Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts auto-formatted on save
-        // (throttled to ~1 s; O(1) zero syscalls when no documents are watched).
+        // 1b4. Watched documents and note folders, which a background thread keeps current.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.poll_watched_documents_if_due(cx) {
+        if self.poll_cite_watch(cx) {
             should_notify = true;
         }
 
