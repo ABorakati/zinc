@@ -14,6 +14,7 @@ mod api_routes;
 mod cite_document_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cite_items;
+pub mod cite_watch;
 pub mod connector_server;
 pub mod bbt_service;
 pub mod db_watcher;
@@ -61,6 +62,11 @@ use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::files::storage::resolve_stored_path_with_base;
 use zn_zport::bbt_rpc::export_better_format;
 
+pub use cite_watch::{
+    CiteDocumentUpdate, CiteFolderConfig, CiteFolderStatus, CiteWatchConfig, CiteWatchStatus,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use cite_watch::{CiteWatchEngine, CiteWatchService};
 pub use connector_server::{
     ClientPairingDecision, ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle,
     DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen,
@@ -247,6 +253,8 @@ pub struct ServicesManager {
     db_self_write_state: DbSelfWriteState,
     db_watcher: Option<DbChangeWatcher>,
     watched_folder: Option<WatchedFolderService>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cite_watch: Option<CiteWatchService>,
 }
 
 impl Default for ServicesManager {
@@ -266,6 +274,8 @@ impl Default for ServicesManager {
             db_self_write_state: DbSelfWriteState::new(),
             db_watcher: None,
             watched_folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            cite_watch: None,
         }
     }
 }
@@ -932,6 +942,52 @@ impl ServicesManager {
         if let Some(mut watcher) = self.watched_folder.take() {
             watcher.stop();
         }
+    }
+
+    /// Keep the citations of the documents and note folders in `config` current, in the library
+    /// this manager serves. Nothing runs while `config` has nothing to watch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn configure_cite_watch(&mut self, config: CiteWatchConfig) {
+        let library = self
+            .db_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty() && *path != ":memory:");
+        let Some(library) = library.filter(|_| config.is_active()) else {
+            self.cite_watch = None;
+            return;
+        };
+        if let Some(watch) = &self.cite_watch {
+            watch.configure(config);
+            return;
+        }
+        match CiteWatchService::start(
+            PathBuf::from(library),
+            Arc::clone(self.ui_selection.cite_runtime()),
+            settings_file_path().with_file_name("cite-watch.lock"),
+            config,
+        ) {
+            Ok(watch) => self.cite_watch = Some(watch),
+            Err(err) => log::warn!("zn-services: cannot watch documents: {err}"),
+        }
+    }
+
+    /// Stop watching documents and note folders, and let another Zinc take over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_cite_watch(&mut self) {
+        self.cite_watch = None;
+    }
+
+    /// The document watcher, while something is watched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cite_watch(&self) -> Option<&CiteWatchService> {
+        self.cite_watch.as_ref()
+    }
+
+    /// Whether documents or note folders are being watched, so this process is not idle.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_watching_documents(&self) -> bool {
+        self.cite_watch.is_some()
     }
 
     /// Returns `true` when the watched-folder background monitor is currently running.

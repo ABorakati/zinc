@@ -131,6 +131,40 @@ In **LibreOffice Writer** (via the official Zotero LibreOffice plugin) and **Wor
 
 ![Floating Add Citation picker over WordCraft with two selected citations and locator, prefix, suffix and suppress-author options](../screenshots/citation-picker-expanded.png)
 
+## Citing in Obsidian and other Markdown notes
+
+Zinc can keep the citations in a folder of Markdown notes, such as an Obsidian vault, up to date inside the notes. You need no Obsidian plugin.
+
+1. Open **Tools > Scan Document Citations (RTF / Markdown)...**, choose the citation style and click **Add Folder...** under **Note folders**. Nothing is watched until you do this. Folders inside the one you choose are included.
+2. Cite as you write. Zinc understands two forms:
+   - A **rich citation** pasted from Zinc's citation picker. It arrives as a link, `[(Smith, 2024)](#zn-cite:v1:...)`. Zinc keeps the visible text correct, for example when you change the style, correct the item, or add a citation before it in a numbered style.
+   - A **Pandoc citation**, `[@smith2024, p. 12]`. Zinc never changes it, but lists its source.
+3. Put `{{BIBLIOGRAPHY}}` on a line of its own where the reference list should go. Zinc replaces it with the list once the note has a citation.
+
+About five seconds after you stop typing, the note is up to date. This goes on after you close the Zinc window. It stops when you quit Zinc. After a restart of the computer it goes on once Zinc is open, or right away with **Settings > Integrations > Start background service at login**.
+
+The list stands between two comments, `<!-- ZINC_BIBLIOGRAPHY -->` and `<!-- /ZINC_BIBLIOGRAPHY ... -->`, which Obsidian does not show in reading view. Do not write between them: if you change the list by hand, Zinc leaves it alone from then on and says so under **Note folders**. To get a fresh list, delete it with both comments and type `{{BIBLIOGRAPHY}}` again. The placeholder also works inside a callout.
+
+To use another style in one note, name it in the note's properties:
+
+```yaml
+---
+zinc-style: vancouver
+---
+```
+
+Pandoc's `csl: vancouver.csl` works too. The style must be installed in Zinc.
+
+What Zinc leaves alone:
+
+- Notes with no rich citation and no reference list.
+- Code, math, properties, comments, `[[wikilinks]]` and `![[embeds]]`.
+- Hidden folders (`.obsidian`, `.trash`, `.git`), linked folders, notes over 4 MB, and cloud files that are not on this computer.
+- Citations whose item is not in your library. Their text stays, and **Note folders** names them.
+- A note that changed while Zinc was working on it. Zinc tries again once you stop typing.
+
+A single Markdown file can be watched too: choose it in the same window, click **Watch on Save** and switch **Safe Copy** to **In-Place**.
+
 ## Dragging items out of the app
 
 You can drag items (one or several) from the item list, in both the card view and the table view: hold the left mouse button and move the pointer a few pixels.

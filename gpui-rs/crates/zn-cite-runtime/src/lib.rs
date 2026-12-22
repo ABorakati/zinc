@@ -23,6 +23,7 @@ pub mod doc_scanner;
 pub mod doc_scanner_ooxml;
 #[cfg(not(target_arch = "wasm32"))]
 mod js_host;
+pub mod note_refresh;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod resilience_tests;
 #[cfg(not(target_arch = "wasm32"))]
@@ -79,6 +80,7 @@ pub use doc_scanner_ooxml::{
     html_to_odt_inline, html_to_ooxml_runs, preview_docx_bytes, preview_odt_bytes, scan_docx_bytes,
     scan_odt_bytes,
 };
+pub use note_refresh::{NoteLibrary, NoteProblem, NoteRefresh, note_may_be_maintained};
 pub use universal_cite::{
     LATEX_CITE_COMMANDS, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions,
     UniversalCiteOutput, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, app_display_name,

@@ -19,6 +19,11 @@ use zn_cite_runtime::{
     normalize_latex_command, refresh_clipboard_citations as runtime_refresh_clipboard,
 };
 use zn_db::db::items::{ListOptions, get_item_detail};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_services::DocWatchMode;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_services::CiteFolderConfig;
+use zn_services::{CiteWatchConfig, DocWatchConfig};
 
 use super::AppState;
 use crate::types::{
@@ -803,7 +808,7 @@ impl AppState {
         &mut self,
         source_path: PathBuf,
         style_id: String,
-        mode: zn_services::DocWatchMode,
+        mode: DocWatchMode,
         scan_now: bool,
         cx: &mut Context<Self>,
     ) {
@@ -812,270 +817,182 @@ impl AppState {
         } else {
             style_id.trim().to_owned()
         };
-        self.doc_watch
-            .watch(source_path.clone(), effective_style, mode);
-        if scan_now {
-            self.doc_watch.trigger_scan_now(&source_path);
-        }
-        self.save_prefs_now();
         let label = source_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("document")
             .to_owned();
+        let watched = DocWatchConfig {
+            source_path: source_path.clone(),
+            style_id: effective_style,
+            mode,
+            paused: false,
+        };
+        match self
+            .watched_documents
+            .iter_mut()
+            .find(|doc| doc.source_path == source_path)
+        {
+            Some(doc) => *doc = watched,
+            None => self.watched_documents.push(watched),
+        }
+        self.cite_watch_changed(cx);
+        if scan_now && let Some(watch) = self.services.cite_watch() {
+            watch.scan_now(source_path);
+        }
         self.toast(
             format!("Watching {label} on save"),
             Some("Citations and bibliography will refresh automatically after each save.".into()),
             ToastKind::Success,
             cx,
         );
-        cx.notify();
     }
 
     /// Stop watching a document on save.
     pub fn unwatch_document(&mut self, source_path: &Path, cx: &mut Context<Self>) {
-        if self.doc_watch.unwatch(source_path) {
-            self.save_prefs_now();
-            cx.notify();
-        }
+        self.watched_documents
+            .retain(|doc| doc.source_path != source_path);
+        self.cite_watch_changed(cx);
     }
 
-    /// Pause or resume Watch-on-Save for a document.
-    pub fn set_watched_document_paused(
+    /// Change how a watched document is watched: paused or not, and in place or as a copy.
+    pub fn update_watched_document(
         &mut self,
         source_path: &Path,
-        paused: bool,
+        change: impl FnOnce(&mut DocWatchConfig),
         cx: &mut Context<Self>,
     ) {
-        if self.doc_watch.set_paused(source_path, paused) {
-            self.save_prefs_now();
-            cx.notify();
-        }
-    }
-
-    /// Switch a watched document between `LiveCitedCopy` and `InPlaceWhenUnlocked`.
-    pub fn set_watched_document_mode(
-        &mut self,
-        source_path: &Path,
-        mode: zn_services::DocWatchMode,
-        cx: &mut Context<Self>,
-    ) {
-        if self.doc_watch.set_mode(source_path, mode) {
-            self.save_prefs_now();
-            cx.notify();
-        }
-    }
-
-    /// Throttled (~800 ms) Watch-on-Save poll invoked from `poll_service_events`.
-    /// O(1) with zero syscalls when no documents are watched; dispatches actual ZIP/XML/CSL
-    /// formatting onto GPUI's background executor so saving a large `.docx`/`.odt` never stalls
-    /// the UI thread.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn poll_watched_documents_if_due(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.doc_watch.is_empty() {
-            return false;
-        }
-        let now_inst = std::time::Instant::now();
-        if let Some(last) = self.services_rt.doc_watch_last_poll
-            && now_inst.duration_since(last) < std::time::Duration::from_millis(800)
+        if let Some(doc) = self
+            .watched_documents
+            .iter_mut()
+            .find(|doc| doc.source_path == source_path)
         {
-            return false;
+            change(doc);
+            self.cite_watch_changed(cx);
         }
-        self.services_rt.doc_watch_last_poll = Some(now_inst);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let events = self.doc_watch.poll(now_ms);
-        if events.is_empty() {
-            return false;
-        }
-
-        let mut changed = false;
-        let mut library_items: Option<Arc<Vec<Value>>> = None;
-        for ev in events {
-            match ev {
-                zn_services::DocWatchPollEvent::ReadyToScan {
-                    source_path,
-                    output_path,
-                    style_id,
-                    mode: _,
-                    source_meta,
-                } => {
-                    if !self.services_rt.doc_watch_in_flight.insert(source_path.clone()) {
-                        continue;
-                    }
-                    let items = Arc::clone(
-                        library_items
-                            .get_or_insert_with(|| Arc::new(self.load_all_library_items_json())),
-                    );
-                    let runtime = Arc::clone(&self.cite_runtime);
-                    let effective_style = if style_id.trim().is_empty() {
-                        self.cite_style.clone()
-                    } else {
-                        style_id
-                    };
-                    let src_for_bg = source_path.clone();
-                    let out_for_bg = output_path.clone();
-
-                    cx.spawn(async move |this, cx| {
-                        let bg_res = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let opts = ScanDocumentOptions {
-                                    style_id: effective_style,
-                                    locale: None,
-                                    kind: None,
-                                    include_bibliography: true,
-                                };
-                                let bytes = std::fs::read(&src_for_bg).with_context(|| {
-                                    format!("failed to read {}", src_for_bg.display())
-                                })?;
-                                let (out_bytes, res) = zn_cite_runtime::scan_document_bytes(
-                                    Some(&src_for_bg),
-                                    &bytes,
-                                    &items,
-                                    &runtime,
-                                    &opts,
-                                )?;
-                                let written_hash =
-                                    zn_services::atomic_write_bytes(&out_for_bg, &out_bytes)
-                                        .with_context(|| {
-                                            format!("failed to write {}", out_for_bg.display())
-                                        })?;
-                                Ok::<(u64, ScanDocumentResult), anyhow::Error>((written_hash, res))
-                            })
-                            .await;
-
-                        let _ = this.update(cx, |st, cx| {
-                            st.services_rt.doc_watch_in_flight.remove(&source_path);
-                            match bg_res {
-                                Ok((written_hash, res)) => {
-                                    st.doc_watch.record_scan_success(
-                                        &source_path,
-                                        source_meta,
-                                        written_hash,
-                                        res.matched_clusters,
-                                        now_ms,
-                                    );
-                                    let name = output_path
-                                        .file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("document");
-                                    st.toast(
-                                        format!("Auto-formatted {name}"),
-                                        Some(format!(
-                                            "{} of {} citation(s) refreshed",
-                                            res.matched_clusters, res.total_clusters
-                                        )),
-                                        ToastKind::Success,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }
-                                Err(err) => {
-                                    st.doc_watch
-                                        .record_scan_error(&source_path, format!("{err:#}"));
-                                    cx.notify();
-                                }
-                            }
-                        });
-                    })
-                    .detach();
-                }
-                zn_services::DocWatchPollEvent::SkippedLocked { .. } => {}
-                zn_services::DocWatchPollEvent::SourceMissing { .. } => {
-                    changed = true;
-                }
-            }
-        }
-        changed
     }
 
-    /// Deterministic Watch-on-Save poll at an explicit millisecond timestamp (also used in tests).
+    /// Open the system's folder dialog to pick a note folder, such as an Obsidian vault.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn poll_watched_documents_at(&mut self, now_ms: u64, cx: &mut Context<Self>) -> bool {
-        let events = self.doc_watch.poll(now_ms);
-        if events.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        let mut library_items: Option<Vec<Value>> = None;
-        for ev in events {
-            match ev {
-                zn_services::DocWatchPollEvent::ReadyToScan {
-                    source_path,
-                    output_path,
-                    style_id,
-                    mode: _,
-                    source_meta,
-                } => {
-                    let items =
-                        library_items.get_or_insert_with(|| self.load_all_library_items_json());
-                    let opts = ScanDocumentOptions {
-                        style_id: if style_id.trim().is_empty() {
-                            self.cite_style.clone()
-                        } else {
-                            style_id
-                        },
-                        locale: None,
-                        kind: None,
-                        include_bibliography: true,
-                    };
-                    match std::fs::read(&source_path)
-                        .with_context(|| format!("failed to read {}", source_path.display()))
-                        .and_then(|bytes| {
-                            zn_cite_runtime::scan_document_bytes(
-                                Some(&source_path),
-                                &bytes,
-                                items,
-                                &self.cite_runtime,
-                                &opts,
-                            )
-                        })
-                        .and_then(|(out_bytes, res)| {
-                            let written_hash =
-                                zn_services::atomic_write_bytes(&output_path, &out_bytes)
-                                    .with_context(|| {
-                                        format!("failed to write {}", output_path.display())
-                                    })?;
-                            Ok((written_hash, res))
-                        }) {
-                        Ok((written_hash, res)) => {
-                            self.doc_watch.record_scan_success(
-                                &source_path,
-                                source_meta,
-                                written_hash,
-                                res.matched_clusters,
-                                now_ms,
-                            );
-                            let name = output_path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("document");
-                            self.toast(
-                                format!("Auto-formatted {name}"),
-                                Some(format!(
-                                    "{} of {} citation(s) refreshed",
-                                    res.matched_clusters, res.total_clusters
-                                )),
-                                ToastKind::Success,
-                                cx,
-                            );
-                            changed = true;
-                        }
-                        Err(err) => {
-                            self.doc_watch
-                                .record_scan_error(&source_path, format!("{err:#}"));
-                            changed = true;
-                        }
-                    }
-                }
-                zn_services::DocWatchPollEvent::SkippedLocked { .. } => {}
-                zn_services::DocWatchPollEvent::SourceMissing { .. } => {
-                    changed = true;
-                }
+    pub fn choose_note_folder_to_watch(&mut self, style_id: String, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a folder of Markdown notes, such as an Obsidian vault".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |st, cx| st.watch_note_folder(path, style_id, cx));
             }
+        })
+        .detach();
+    }
+
+    /// Keep the citations of every Markdown note below `path` current, in `style_id`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn watch_note_folder(&mut self, path: PathBuf, style_id: String, cx: &mut Context<Self>) {
+        match self
+            .watched_note_folders
+            .iter_mut()
+            .find(|folder| folder.path == path)
+        {
+            Some(folder) => folder.style_id = style_id,
+            None => self.watched_note_folders.push(CiteFolderConfig {
+                path,
+                style_id,
+                paused: false,
+                library: Some(PathBuf::from(&self.db_path)),
+            }),
+        }
+        self.cite_watch_changed(cx);
+    }
+
+    pub fn unwatch_note_folder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.watched_note_folders
+            .retain(|folder| folder.path != path);
+        self.cite_watch_changed(cx);
+    }
+
+    pub fn set_note_folder_paused(&mut self, path: &Path, paused: bool, cx: &mut Context<Self>) {
+        if let Some(folder) = self
+            .watched_note_folders
+            .iter_mut()
+            .find(|folder| folder.path == path)
+        {
+            folder.paused = paused;
+            self.cite_watch_changed(cx);
+        }
+    }
+
+    /// Whether a document or note folder is watched, which goes on after the window closes.
+    pub fn is_watching_documents(&self) -> bool {
+        self.cite_watch_config().is_active()
+    }
+
+    fn cite_watch_config(&self) -> CiteWatchConfig {
+        CiteWatchConfig {
+            documents: self.watched_documents.clone(),
+            folders: self.watched_note_folders.clone(),
+            default_style: self.cite_style.clone(),
+            include_paper_urls: self.cite_paper_article_urls,
+        }
+    }
+
+    fn cite_watch_changed(&mut self, cx: &mut Context<Self>) {
+        self.save_prefs_now();
+        self.sync_cite_watch();
+        cx.notify();
+    }
+
+    /// Hand the watched documents and folders to the background watcher.
+    pub(crate) fn sync_cite_watch(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.services_rt.cite_watch_settings =
+                (self.cite_style.clone(), self.cite_paper_article_urls);
+            if self.is_demo {
+                self.services.stop_cite_watch();
+            } else {
+                let config = self.cite_watch_config();
+                self.services.configure_cite_watch(config);
+            }
+        }
+    }
+
+    /// Pick up what the background watcher did; `true` when the window should repaint.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn poll_cite_watch(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(watch) = self.services.cite_watch() else {
+            return false;
+        };
+        let status = watch.take_status();
+        let updates = watch.take_updates();
+        let (style, paper_urls) = &self.services_rt.cite_watch_settings;
+        if *style != self.cite_style || *paper_urls != self.cite_paper_article_urls {
+            self.sync_cite_watch();
+        }
+        let changed = status.is_some();
+        if let Some(status) = status {
+            self.cite_watch_status = status;
+        }
+        for update in updates {
+            let name = update
+                .output_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("document");
+            self.toast(
+                format!("Auto-formatted {name}"),
+                Some(format!(
+                    "{} of {} citation(s) refreshed",
+                    update.matched, update.total
+                )),
+                ToastKind::Success,
+                cx,
+            );
         }
         changed
     }

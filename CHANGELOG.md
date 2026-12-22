@@ -9,11 +9,13 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 - **Homebrew:** on Apple Silicon Macs, install Zinc with `brew install --cask aborakati/tap/zinc`.
 - **Cite while Zinc is closed:** Word, LibreOffice, WordCraft and your browser can start Zinc's citation engine when they need it, and it stops after 15 minutes without use. This is on unless Zotero is on your computer; change it in **Settings > Integrations**.
+- **Citations in Obsidian and other Markdown notes:** add a folder in **Tools > Scan Document Citations** and Zinc keeps pasted citations and the `{{BIBLIOGRAPHY}}` list in your notes up to date, with no plugin and with the Zinc window closed.
 - **The right citation format for each app:** the Citation Manager starts with Pandoc in Obsidian and other Markdown editors, LaTeX in LaTeX editors, and rich text in word processors, mail and browsers, and it remembers a different choice for each app. On Linux with Wayland it starts with the format you used last.
 - **A citation shortcut that works with Zinc closed:** on Linux, **Settings > Cite** shows the command to bind to a key in your desktop's own settings.
 
 ### Changed
 - **Citing in Word with Zinc closed:** the Word add-in starts only Zinc's citation engine, in the background, instead of opening the whole app.
+- **Watched documents** are also refreshed while the Zinc window is closed. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
 
 ### Fixed
 - **Citing with Zinc closed:** the Citation Manager finds every item in your library instead of the first 60, and **Insert** pastes into your document. While it is open, Word and the browser can still reach Zinc's background service.
@@ -31,6 +33,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Pasted citations in .docx and .odt files:** scanning a document now also updates rich citations that were pasted into it, in the text and in footnotes and endnotes. Only the citation's text changes.
 - **WordCraft:** the status bar no longer shows an error after a citation command that worked.
 - **LibreOffice:** switching a document between in-text and footnote styles sends the plugin the commands it knows, so the citations move.
+- **Markdown exports:** journal names in italics and the numbers of numbered reference lists are now written correctly.
 
 ## [0.8.1] - 2026-12-22
 

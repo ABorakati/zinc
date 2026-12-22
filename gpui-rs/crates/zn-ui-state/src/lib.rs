@@ -71,7 +71,8 @@ pub use backend::universal_cite::{
     UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
 };
 pub use zn_services::{
-    DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode, is_watchable_document_path,
+    CiteFolderConfig, CiteFolderStatus, CiteWatchStatus, DocWatchConfig, DocWatchEntry,
+    DocWatchMode, is_watchable_document_path,
 };
 pub use zn_cite_runtime::{
     CiteprocJsSource, CiteprocJsStatus, ClipboardRefreshResult, LATEX_CITE_COMMANDS,

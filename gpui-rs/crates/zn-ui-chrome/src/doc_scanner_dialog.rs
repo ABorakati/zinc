@@ -15,7 +15,7 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_ui_state::{DocWatchMode, ToastKind};
+use zn_ui_state::{CiteFolderStatus, DocWatchMode, ToastKind};
 use zn_ui_state::{AppState, ScanPreviewResult, default_scanned_output_path};
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, ZnTextInput, button, icon, with_alpha,
@@ -229,6 +229,266 @@ impl DocumentScannerDialog {
             );
             cx.notify();
         }
+    }
+}
+
+/// One watched document or folder: its name, how it is doing, and its buttons.
+#[cfg(not(target_arch = "wasm32"))]
+fn watch_row(name: String, status: String, buttons: Vec<AnyElement>, theme: &ThemeTokens) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .px(px(6.))
+        .py(px(4.))
+        .rounded(px(theme.radius_md))
+        .bg(theme.muted)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(11.5 * theme.scale))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.popover_foreground)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(name)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(status)),
+                ),
+        )
+        .child(div().flex().items_center().gap(px(4.)).children(buttons))
+}
+
+/// A titled box around the rows of [`watch_row`].
+#[cfg(not(target_arch = "wasm32"))]
+fn watch_list(
+    id: &'static str,
+    title: &'static str,
+    rows: Vec<gpui::Div>,
+    theme: &ThemeTokens,
+) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11.5 * theme.scale))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(title),
+        )
+        .when(!rows.is_empty(), |d| {
+            d.child(
+                div()
+                    .id(id)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .max_h(px(150.))
+                    .overflow_y_scroll()
+                    .rounded(px(theme.radius_lg))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .p(px(6.))
+                    .children(rows),
+            )
+        })
+}
+
+/// How a watched note folder is doing, in one line.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_folder_status(paused: bool, watching: bool, status: Option<&CiteFolderStatus>) -> String {
+    if paused {
+        return "Paused".to_owned();
+    }
+    let Some(status) = status else {
+        return "Starting…".to_owned();
+    };
+    if let Some(error) = &status.error {
+        return format!("Not watched: {error}");
+    }
+    if !watching {
+        return "Another Zinc is keeping this folder up to date".to_owned();
+    }
+    let mut line = format!(
+        "{} note(s), {} with Zinc citations",
+        status.notes, status.citing
+    );
+    if status.with_problems > 0 {
+        line.push_str(&format!(
+            " · {} left as they are: {}",
+            status.with_problems,
+            status.problems.join("; ")
+        ));
+    }
+    line
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl DocumentScannerDialog {
+    fn watched_documents(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let st = self.state.read(cx);
+        let documents = st.watched_documents.clone();
+        if documents.is_empty() {
+            return None;
+        }
+        let entries = st.cite_watch_status.documents.clone();
+        let mut rows = Vec::with_capacity(documents.len());
+        for (idx, doc) in documents.into_iter().enumerate() {
+            let paused = doc.paused;
+            let entry = entries.iter().find(|e| e.source_path == doc.source_path);
+            let status = match entry {
+                _ if paused => "Paused".to_owned(),
+                Some(entry) if entry.last_error.is_some() => {
+                    format!("Error: {}", entry.last_error.as_deref().unwrap_or_default())
+                }
+                Some(entry) if entry.last_scan_ms.is_some() => {
+                    format!("{} · {} citation(s) synced", doc.style_id, entry.last_scan_citations)
+                }
+                _ => format!("{} · watching on save", doc.style_id),
+            };
+            let name = doc
+                .source_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("document")
+                .to_owned();
+            let (mode_label, other_mode) = match doc.mode {
+                DocWatchMode::LiveCitedCopy => ("Safe Copy", DocWatchMode::InPlaceWhenUnlocked),
+                DocWatchMode::InPlaceWhenUnlocked => ("In-Place", DocWatchMode::LiveCitedCopy),
+            };
+            let (for_mode, for_pause) = (doc.source_path.clone(), doc.source_path.clone());
+            let buttons = vec![
+                button(("doc-watch-mode", idx), mode_label, None, ButtonVariant::Outline, 22., theme)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.update_watched_document(&for_mode, |doc| doc.mode = other_mode, cx);
+                        });
+                    }))
+                    .into_any_element(),
+                button(
+                    ("doc-watch-pause", idx),
+                    if paused { "Resume" } else { "Pause" },
+                    None,
+                    ButtonVariant::Outline,
+                    22.,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.update_watched_document(&for_pause, |doc| doc.paused = !paused, cx);
+                    });
+                }))
+                .into_any_element(),
+                button(("doc-watch-remove", idx), "Remove", None, ButtonVariant::Ghost, 22., theme)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.unwatch_document(&doc.source_path, cx);
+                        });
+                    }))
+                    .into_any_element(),
+            ];
+            rows.push(watch_row(name, status, buttons, theme));
+        }
+        Some(watch_list(
+            "doc-scan-watched-list",
+            "Watched manuscripts (auto-refresh on save)",
+            rows,
+            theme,
+        ))
+    }
+
+    /// Folders of Markdown notes whose citation links and reference lists are kept current.
+    fn note_folders(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> gpui::Div {
+        let st = self.state.read(cx);
+        let folders = st.watched_note_folders.clone();
+        let status = st.cite_watch_status.clone();
+        let any = !folders.is_empty();
+        let mut rows = Vec::with_capacity(folders.len());
+        for (idx, folder) in folders.into_iter().enumerate() {
+            let paused = folder.paused;
+            let line = note_folder_status(
+                paused,
+                status.active,
+                status.folders.iter().find(|s| s.path == folder.path),
+            );
+            let name = folder.path.to_string_lossy().into_owned();
+            let for_pause = folder.path.clone();
+            let buttons = vec![
+                button(
+                    ("note-folder-pause", idx),
+                    if paused { "Resume" } else { "Pause" },
+                    None,
+                    ButtonVariant::Outline,
+                    22.,
+                    theme,
+                )
+                .debug_selector(move || format!("note-folder-pause-{idx}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.set_note_folder_paused(&for_pause, !paused, cx);
+                    });
+                }))
+                .into_any_element(),
+                button(("note-folder-remove", idx), "Remove", None, ButtonVariant::Ghost, 22., theme)
+                    .debug_selector(move || format!("note-folder-remove-{idx}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| {
+                            st.unwatch_note_folder(&folder.path, cx);
+                        });
+                    }))
+                    .into_any_element(),
+            ];
+            rows.push(watch_row(name, line, buttons, theme));
+        }
+        let hint = if any {
+            "Goes on after you close the Zinc window, but not after Quit. After a restart of the computer, open Zinc once, or turn on \"Start background service at login\" in Settings."
+        } else {
+            "Zinc keeps citations and {{BIBLIOGRAPHY}} lists in your Obsidian or other Markdown notes up to date, in the notes themselves. Notes without them are never changed."
+        };
+        let add = button(
+            "note-folder-add",
+            "Add Folder…",
+            Some("folder-open"),
+            ButtonVariant::Outline,
+            26.,
+            theme,
+        )
+        .debug_selector(|| "note-folder-add".into())
+        .on_click(cx.listener(|this, _, _, cx| {
+            let style = this.selected_style.clone();
+            this.state
+                .update(cx, |st, cx| st.choose_note_folder_to_watch(style, cx));
+        }));
+        watch_list("doc-scan-note-folders", "Note folders", rows, theme).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(hint),
+                )
+                .child(add),
+        )
     }
 }
 
@@ -577,163 +837,13 @@ impl Render for DocumentScannerDialog {
             );
         }
 
-        // Watched documents list (auto-refresh on save)
+        // Documents and note folders kept current in the background
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let watched = self.state.read(cx).doc_watch.entries().to_vec();
-            if !watched.is_empty() {
-                let mut watch_list = div()
-                    .id("doc-scan-watched-list")
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .rounded(px(theme.radius_lg))
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .p(px(6.));
-                for (idx, entry) in watched.into_iter().enumerate() {
-                    let src = entry.source_path.clone();
-                    let src_pause = src.clone();
-                    let src_mode = src.clone();
-                    let src_remove = src.clone();
-                    let paused = entry.paused;
-                    let mode = entry.mode;
-                    let file_name = entry
-                        .source_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("document")
-                        .to_owned();
-                    let mode_label = match mode {
-                        DocWatchMode::LiveCitedCopy => "Safe Copy",
-                        DocWatchMode::InPlaceWhenUnlocked => "In-Place",
-                    };
-                    let status_text = if let Some(ref err) = entry.last_error {
-                        format!("Error: {err}")
-                    } else if paused {
-                        "Paused".to_owned()
-                    } else if entry.last_scan_ms.is_some() {
-                        format!("{} · {} citation(s) synced", entry.style_id, entry.last_scan_citations)
-                    } else {
-                        format!("{} · watching on save", entry.style_id)
-                    };
-                    watch_list = watch_list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .px(px(6.))
-                            .py(px(4.))
-                            .rounded(px(theme.radius_md))
-                            .bg(theme.muted)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5 * theme.scale))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.popover_foreground)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(SharedString::from(file_name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5 * theme.scale))
-                                            .text_color(theme.muted_foreground)
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(SharedString::from(status_text)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        button(
-                                            ("doc-watch-mode", idx),
-                                            mode_label,
-                                            None,
-                                            ButtonVariant::Outline,
-                                            22.,
-                                            &theme,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let next = match mode {
-                                                DocWatchMode::LiveCitedCopy => {
-                                                    DocWatchMode::InPlaceWhenUnlocked
-                                                }
-                                                DocWatchMode::InPlaceWhenUnlocked => {
-                                                    DocWatchMode::LiveCitedCopy
-                                                }
-                                            };
-                                            this.state.update(cx, |st, cx| {
-                                                st.set_watched_document_mode(&src_mode, next, cx);
-                                            });
-                                        })),
-                                    )
-                                    .child(
-                                        button(
-                                            ("doc-watch-pause", idx),
-                                            if paused { "Resume" } else { "Pause" },
-                                            None,
-                                            ButtonVariant::Outline,
-                                            22.,
-                                            &theme,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.update(cx, |st, cx| {
-                                                st.set_watched_document_paused(
-                                                    &src_pause,
-                                                    !paused,
-                                                    cx,
-                                                );
-                                            });
-                                        })),
-                                    )
-                                    .child(
-                                        button(
-                                            ("doc-watch-remove", idx),
-                                            "Remove",
-                                            None,
-                                            ButtonVariant::Ghost,
-                                            22.,
-                                            &theme,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.update(cx, |st, cx| {
-                                                st.unwatch_document(&src_remove, cx);
-                                            });
-                                        })),
-                                    ),
-                            ),
-                    );
-                }
-                col = col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(11.5 * theme.scale))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.muted_foreground)
-                                .child("Watched manuscripts (auto-refresh on save)"),
-                        )
-                        .child(watch_list),
-                );
+            if let Some(documents) = self.watched_documents(&theme, cx) {
+                col = col.child(documents);
             }
+            col = col.child(self.note_folders(&theme, cx));
         }
 
         let can_export = !raw_path.is_empty();
@@ -746,10 +856,9 @@ impl Render for DocumentScannerDialog {
             && self
                 .state
                 .read(cx)
-                .doc_watch
-                .entries()
+                .watched_documents
                 .iter()
-                .any(|e| e.source_path == PathBuf::from(&watch_path_str));
+                .any(|doc| doc.source_path == PathBuf::from(&watch_path_str));
         #[cfg_attr(
             target_arch = "wasm32",
             expect(unused_mut, reason = "watch-on-save button is native-only")

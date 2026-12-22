@@ -475,6 +475,15 @@ fn load_daemon_hotkey_pref() -> (bool, String) {
     load_daemon_hotkey_pref_from(path.as_deref())
 }
 
+/// Keep the documents and note folders in the saved preferences current while no window is open.
+/// Preferences that cannot be read right now change nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_daemon_cite_watch(services: &mut zn_services::ServicesManager) {
+    if let Some(config) = zn_ui_state::backend::saved_cite_watch_config() {
+        services.configure_cite_watch(config);
+    }
+}
+
 /// Without a display a window process would run, and count as showing its dialog, unseen.
 #[cfg(not(target_arch = "wasm32"))]
 fn ensure_display() -> anyhow::Result<()> {
@@ -625,6 +634,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     }
 
     let prefs_path = zn_ui_state::backend::prefs_path();
+    configure_daemon_cite_watch(&mut services);
     let mut last_prefs_mtime = prefs_path
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -686,6 +696,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
                 .and_then(|m| m.modified().ok());
             if current_mtime != last_prefs_mtime {
                 last_prefs_mtime = current_mtime;
+                configure_daemon_cite_watch(&mut services);
                 let (next_enabled, next_shortcut) = load_daemon_hotkey_pref();
                 if next_enabled != hotkey_enabled || next_shortcut != hotkey_shortcut {
                     hotkey_enabled = next_enabled;
@@ -702,6 +713,9 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
 
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+
+    // The desktop app watches documents itself.
+    services.stop_cite_watch();
 
     // Release the OS global hotkey cleanly before the desktop app re-registers it.
     drop(hotkey);
@@ -1297,6 +1311,17 @@ fn open_main_window(
                 let tray_active = app_view
                     .upgrade()
                     .is_some_and(|v| v.read(cx).has_active_tray());
+                // Watched documents and note folders stay current after the window closes. On
+                // macOS the app itself keeps running then.
+                let bg_mode = if bg_mode == zn_services::BackgroundServiceMode::Off
+                    && !tray_active
+                    && !cfg!(target_os = "macos")
+                    && state_close.read(cx).is_watching_documents()
+                {
+                    zn_services::BackgroundServiceMode::HeadlessDaemon
+                } else {
+                    bg_mode
+                };
 
                 match bg_mode {
                     zn_services::BackgroundServiceMode::HeadlessDaemon => {

@@ -1,0 +1,401 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use zn_base::traits::{SqlBackend as _, SqlValue};
+use zn_cite_runtime::CiteRuntime;
+use zn_db::db::items::{CreateItemOptions, create_item};
+use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+use super::*;
+use crate::doc_watch_service::{DocWatchMode, NOTE_QUIET_MS, replace_unchanged};
+
+const LINK: &str = "[x](https://x.org#zn-cite:v1:smith2020)";
+const FRESH_LINK: &str = "[(Smith, 2020)](https://x.org#zn-cite:v1:smith2020)";
+
+/// A library and a vault in a temporary folder, and an engine with a clock of its own.
+struct Bench {
+    dir: PathBuf,
+    vault: PathBuf,
+    db: RusqliteBackend,
+    engine: CiteWatchEngine,
+    now: u64,
+}
+
+impl Bench {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "zn-cite-watch-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let vault = dir.join("vault");
+        fs::create_dir_all(&vault).unwrap();
+        let library = dir.join("library.sqlite");
+        let db = RusqliteBackend::open_library(library.to_str().unwrap()).unwrap();
+        add_item(&db, "smith2020", "Smith", "Hepatic resection", "2020");
+        add_item(&db, "jones2021", "Jones", "Trial design", "2021");
+        add_item(&db, "", "Keyless", "Added a moment ago", "2023");
+        let engine = CiteWatchEngine::new(library, Arc::new(CiteRuntime::new()));
+        Self {
+            dir,
+            vault,
+            db,
+            engine,
+            now: 1_000,
+        }
+    }
+
+    fn folder(&self) -> CiteFolderConfig {
+        CiteFolderConfig {
+            path: self.vault.clone(),
+            style_id: String::new(),
+            paused: false,
+            library: None,
+        }
+    }
+
+    fn config(&self) -> CiteWatchConfig {
+        CiteWatchConfig {
+            folders: vec![self.folder()],
+            default_style: "apa".to_owned(),
+            ..CiteWatchConfig::default()
+        }
+    }
+
+    fn write(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.vault.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Let `ms` pass, ticking every half second.
+    fn wait(&mut self, ms: u64) {
+        let end = self.now + ms;
+        while self.now < end {
+            self.now += 500;
+            self.engine.tick(self.now);
+        }
+    }
+
+    fn settle(&mut self) {
+        self.wait(NOTE_QUIET_MS + 4_500);
+    }
+
+    fn problems(&self) -> Vec<String> {
+        self.engine.status().folders[0].problems.clone()
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn add_item(db: &RusqliteBackend, citekey: &str, last: &str, title: &str, year: &str) {
+    let data = json!({
+        "itemType": "journalArticle", "title": title, "citationKey": citekey, "date": year,
+        "publicationTitle": "The Lancet",
+        "creators": [{"creatorType": "author", "firstName": "Jane", "lastName": last}],
+    });
+    create_item(db, data.as_object().unwrap(), None, CreateItemOptions::default()).unwrap();
+}
+
+fn read(path: &Path) -> String {
+    String::from_utf8(fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn a_note_in_a_folder_is_updated_once_it_is_left_alone_and_then_stays_put() {
+    let mut bench = Bench::new();
+    let note = bench.write("sub/Note.md", &format!("{LINK}\n\n{{{{BIBLIOGRAPHY}}}}\n"));
+    bench.engine.configure(bench.config());
+    // Obsidian saves every two seconds while the user types.
+    for n in 0..5 {
+        fs::write(&note, format!("{LINK} {n}\n\n{{{{BIBLIOGRAPHY}}}}\n")).unwrap();
+        bench.wait(2_000);
+        assert!(read(&note).starts_with(LINK), "written while typing");
+    }
+    bench.settle();
+    let text = read(&note);
+    assert!(text.starts_with(&format!("{FRESH_LINK} 4\n")), "{text}");
+    assert!(text.contains("Hepatic resection"), "{text}");
+
+    let written = fs::metadata(&note).unwrap().modified().unwrap();
+    bench.settle();
+    bench.settle();
+    assert_eq!(fs::metadata(&note).unwrap().modified().unwrap(), written);
+
+    fs::write(&note, text.replace(" 4\n", " and [@jones2021]\n")).unwrap();
+    bench.settle();
+    let text = read(&note);
+    assert!(text.contains("[@jones2021]") && text.contains("Trial design"), "{text}");
+    assert_eq!(bench.engine.status().folders[0].citing, 1);
+}
+
+#[test]
+fn hidden_linked_large_and_uncited_files_are_never_written() {
+    let mut bench = Bench::new();
+    let outside = bench.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("Out.md"), LINK).unwrap();
+    let mut kept = vec![
+        bench.write(".obsidian/templates.md", LINK),
+        bench.write(".trash/Old.md", LINK),
+        bench.write(".git/Note.md", LINK),
+        bench.write(".Hidden.md", LINK),
+        bench.write("data.txt", LINK),
+        bench.write("Plain.md", "No citations, [@smith2020] aside.\n"),
+        bench.write("Template.md", "{{BIBLIOGRAPHY}}\n"),
+        bench.write("Big.md", &format!("{LINK}{}", " ".repeat(4 * 1024 * 1024))),
+        outside.join("Out.md"),
+    ];
+    let latin = bench.write("Latin.md", "");
+    fs::write(&latin, [b"caf\xe9 ".as_slice(), LINK.as_bytes()].concat()).unwrap();
+    kept.push(latin);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, bench.vault.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.join("Out.md"), bench.vault.join("Link.md")).unwrap();
+    }
+    let before: Vec<_> = kept
+        .iter()
+        .map(|path| (fs::read(path).unwrap(), fs::metadata(path).unwrap().modified().unwrap()))
+        .collect();
+    let control = bench.write("Control.md", LINK);
+    bench.engine.configure(bench.config());
+    bench.settle();
+    assert_eq!(read(&control), FRESH_LINK);
+    for (path, (bytes, modified)) in kept.iter().zip(before) {
+        assert_eq!(fs::read(path).unwrap(), bytes, "{}", path.display());
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+    }
+    assert_eq!(bench.problems(), ["Latin.md: the file is not saved as UTF-8"]);
+}
+
+#[test]
+fn windows_line_endings_byte_order_mark_and_permissions_survive() {
+    let mut bench = Bench::new();
+    let note = bench.write(
+        "Crlf.md",
+        &format!("\u{feff}One\r\n{LINK}\r\n\r\n<!-- ZINC_BIBLIOGRAPHY -->"),
+    );
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&note, fs::Permissions::from_mode(0o640)).unwrap();
+        move || fs::metadata(&note).unwrap().permissions().mode() & 0o777
+    };
+    let note = bench.vault.join("Crlf.md");
+    bench.engine.configure(bench.config());
+    bench.settle();
+    let text = read(&note);
+    assert!(text.starts_with(&format!("\u{feff}One\r\n{FRESH_LINK}\r\n")), "{text:?}");
+    assert!(text.contains("Hepatic resection"), "{text:?}");
+    assert_eq!(text.matches('\n').count(), text.matches("\r\n").count());
+    assert!(!text.ends_with('\n'));
+    #[cfg(unix)]
+    assert_eq!(mode(), 0o640);
+    let names: Vec<_> = fs::read_dir(&bench.vault).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(names, ["Crlf.md"], "a temporary file was left behind");
+}
+
+#[test]
+fn an_edit_between_reading_and_writing_wins() {
+    let bench = Bench::new();
+    let note = bench.write("Note.md", "as read");
+    fs::write(&note, "typed meanwhile").unwrap();
+    assert_eq!(replace_unchanged(&note, b"as read", b"new").unwrap(), None);
+    assert_eq!(read(&note), "typed meanwhile");
+    assert_eq!(fs::read_dir(&bench.vault).unwrap().count(), 1);
+    assert!(replace_unchanged(&note, b"typed meanwhile", b"new").unwrap().is_some());
+    assert_eq!(read(&note), "new");
+}
+
+#[test]
+fn a_save_while_zinc_formats_the_note_is_kept_and_formatted_later() {
+    let mut bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    bench.engine.configure(bench.config());
+    // The user saves once, after Zinc read the note and before it writes.
+    let mut saves = 0;
+    bench.engine.before_write = Some(Box::new(move |path| {
+        saves += 1;
+        if saves == 1 {
+            fs::write(path, format!("{LINK} typed meanwhile")).unwrap();
+        }
+    }));
+    while !read(&note).contains("typed") {
+        bench.wait(500);
+    }
+    assert_eq!(read(&note), format!("{LINK} typed meanwhile"));
+    bench.wait(NOTE_QUIET_MS - 500);
+    assert_eq!(read(&note), format!("{LINK} typed meanwhile"), "written too soon");
+    bench.settle();
+    assert_eq!(read(&note), format!("{FRESH_LINK} typed meanwhile"));
+}
+
+#[test]
+fn a_program_that_undoes_the_update_is_not_fought() {
+    let mut bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    bench.engine.configure(bench.config());
+    bench.settle();
+    assert_eq!(read(&note), FRESH_LINK);
+    fs::write(&note, LINK).unwrap();
+    bench.settle();
+    assert_eq!(read(&note), LINK);
+    assert!(bench.problems()[0].contains("undid"), "{:?}", bench.problems());
+    // The next real edit is handled again.
+    fs::write(&note, format!("{LINK} more")).unwrap();
+    bench.settle();
+    assert_eq!(read(&note), format!("{FRESH_LINK} more"));
+}
+
+#[test]
+fn unknown_keys_are_reported_until_the_library_has_them() {
+    let mut bench = Bench::new();
+    let note = bench.write("Note.md", &format!("{LINK} [old text](#zn-cite:v1:brown2022)\n"));
+    bench.engine.configure(bench.config());
+    bench.settle();
+    assert_eq!(read(&note), format!("{FRESH_LINK} [old text](#zn-cite:v1:brown2022)\n"));
+    assert_eq!(bench.problems(), ["Note.md: line 1: \"brown2022\" is not in your library"]);
+
+    add_item(&bench.db, "brown2022", "Brown", "Later work", "2022");
+    bench.settle();
+    assert_eq!(read(&note), format!("{FRESH_LINK} [(Brown, 2022)](#zn-cite:v1:brown2022)\n"));
+    assert!(bench.problems().is_empty());
+}
+
+#[test]
+fn a_corrected_item_and_a_new_style_reach_every_citing_note() {
+    let mut bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    bench.engine.configure(bench.config());
+    bench.settle();
+    // The new note loads the changed library before the change has settled.
+    bench.write("New.md", LINK);
+    bench.wait(3_000);
+    bench
+        .db
+        .execute(
+            "UPDATE items SET data = replace(data, '\"2020\"', '\"2019\"') WHERE data LIKE ?",
+            &[SqlValue::Text("%Hepatic%".to_owned())],
+        )
+        .unwrap();
+    bench.settle();
+    assert!(read(&note).starts_with("[(Smith, 2019)]"), "{}", read(&note));
+
+    let mut config = bench.config();
+    config.folders[0].style_id = "ieee".to_owned();
+    bench.engine.configure(config);
+    bench.settle();
+    assert!(read(&note).starts_with("[\\[1\\]]"), "{}", read(&note));
+}
+
+#[test]
+fn a_folder_of_another_library_is_left_alone() {
+    let mut bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    let mut config = bench.config();
+    config.folders[0].library = Some(bench.dir.join("other.sqlite"));
+    bench.engine.configure(config.clone());
+    bench.settle();
+    assert_eq!(read(&note), LINK);
+    assert!(bench.engine.status().folders[0].error.is_some());
+    config.folders[0].library = Some(bench.dir.join("library.sqlite"));
+    bench.engine.configure(config);
+    bench.settle();
+    assert_eq!(read(&note), FRESH_LINK);
+}
+
+#[test]
+fn a_markdown_document_watched_in_place_keeps_its_pandoc_keys() {
+    let mut bench = Bench::new();
+    let text = format!("[@jones2021] {LINK}\n\n{{{{BIBLIOGRAPHY}}}}\n");
+    let note = bench.write("Paper.md", &text);
+    let copy = bench.write("Copied.md", "[@jones2021]\n");
+    let document = |source_path: &Path, mode| DocWatchConfig {
+        source_path: source_path.to_path_buf(),
+        style_id: String::new(),
+        mode,
+        paused: false,
+    };
+    bench.engine.configure(CiteWatchConfig {
+        documents: vec![
+            document(&note, DocWatchMode::InPlaceWhenUnlocked),
+            document(&copy, DocWatchMode::LiveCitedCopy),
+        ],
+        ..bench.config()
+    });
+    bench.engine.scan_now(&copy);
+    bench.settle();
+    let updated = read(&note);
+    assert!(updated.starts_with(&format!("[@jones2021] {FRESH_LINK}\n")), "{updated}");
+    assert!(updated.contains("Trial design") && updated.contains("Hepatic resection"));
+    assert_eq!(read(&copy), "[@jones2021]\n");
+    assert!(read(&bench.vault.join("Copied (cited).md")).starts_with("(Jones, 2021)\n"));
+}
+
+#[test]
+fn only_one_service_works_and_the_next_takes_over() {
+    let bench = Bench::new();
+    let start = || {
+        CiteWatchService::start(
+            bench.dir.join("library.sqlite"),
+            Arc::new(CiteRuntime::new()),
+            bench.dir.join("watch.lock"),
+            bench.config(),
+        )
+        .unwrap()
+    };
+    let wait_for_active = |service: &CiteWatchService, active: bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while service.take_status().is_none_or(|status| status.active != active) {
+            assert!(Instant::now() < deadline, "active never became {active}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let first = start();
+    wait_for_active(&first, true);
+    let second = start();
+    wait_for_active(&second, false);
+    drop(first);
+    wait_for_active(&second, true);
+}
+
+/// `cargo test -p zn-services --lib vault_of_2000 --release -- --ignored --nocapture`
+#[test]
+#[ignore = "prints timings"]
+fn timings_for_a_vault_of_2000_notes() {
+    let mut bench = Bench::new();
+    let filler = "Some ordinary prose about surgery and its outcomes. ".repeat(60);
+    for n in 0..2_000 {
+        let cited = if n % 10 == 0 { LINK } else { "" };
+        bench.write(&format!("folder{}/Note {n}.md", n % 40), &format!("{filler}{cited}\n"));
+    }
+    bench.engine.configure(bench.config());
+    let timed = |bench: &mut Bench, what: &str| {
+        bench.now += NOTE_QUIET_MS + 2_000;
+        let started = Instant::now();
+        bench.engine.tick(bench.now);
+        println!("{what}: {:?}", started.elapsed());
+    };
+    timed(&mut bench, "first walk");
+    timed(&mut bench, "read 2,000 notes, update 200");
+    for _ in 0..5 {
+        timed(&mut bench, "idle walk");
+    }
+    let note = bench.vault.join("folder0/Note 0.md");
+    fs::write(&note, format!("{LINK} edited")).unwrap();
+    timed(&mut bench, "walk that finds an edit");
+    timed(&mut bench, "update it");
+    assert_eq!(read(&note), format!("{FRESH_LINK} edited"));
+}
