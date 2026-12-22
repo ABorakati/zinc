@@ -2,7 +2,7 @@
 
 The core serves a local HTTP API for the app's UI, the Word sidebar and add-in, the browser connector, and MCP clients. This page is an overview. It lists the route groups so you can find the code; it does not repeat every request and response shape.
 
-The pure-Rust desktop app serves this API in-process via `zn-services::connector_server` (`tiny_http`) on `127.0.0.1:23120` (plus Zotero's ports `23119` and `23116`; see [Architecture](architecture.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md)). The legacy TypeScript/Bun server (`core/src/server.ts`, `core/src/api.ts`, `core/src/api-types.ts`) remains in the repository as a reference and test server:
+The pure-Rust desktop app serves this API in-process via `zn-services::connector_server` (on `http_server.rs`, which uses `ureq-proto`) on `127.0.0.1:23120` (plus Zotero's ports `23119` and `23116`; see [Architecture](architecture.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md)). The legacy TypeScript/Bun server (`core/src/server.ts`, `core/src/api.ts`, `core/src/api-types.ts`) remains in the repository as a reference and test server:
 
 ```
 bun core/src/server.ts --db <library copy> [--port 23120] [--host 127.0.0.1] [--mount /prefix/=<dir> ...]

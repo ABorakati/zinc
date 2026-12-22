@@ -186,12 +186,6 @@
   "repository": "https://github.com/japaric/as-slice"
  },
  {
-  "name": "ascii",
-  "version": "1.1.0",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/tomprogrammer/rust-ascii"
- },
- {
   "name": "ash",
   "version": "0.38.0+1.3.281",
   "license": "MIT OR Apache-2.0",
@@ -646,12 +640,6 @@
   "version": "0.4.45",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/chronotope/chrono"
- },
- {
-  "name": "chunked_transfer",
-  "version": "1.5.0",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/frewsxcv/rust-chunked-transfer"
  },
  {
   "name": "cipher",
@@ -2170,12 +2158,6 @@
   "version": "1.10.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/seanmonstar/httparse"
- },
- {
-  "name": "httpdate",
-  "version": "1.0.3",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/pyfisch/httpdate"
  },
  {
   "name": "hybrid-array",
@@ -4750,12 +4732,6 @@
   "version": "0.2.6",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/boa-dev/temporal"
- },
- {
-  "name": "tiny_http",
-  "version": "0.12.0",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/tiny-http/tiny-http"
  },
  {
   "name": "tiny-keccak",
