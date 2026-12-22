@@ -92,8 +92,8 @@ byteorder = { version = "1" }
 cipher = { version = "0.4", default-features = false, features = ["zeroize"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
-crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["getrandom", "std"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+digest = { version = "0.10", features = ["mac", "std"] }
 event-listener = { version = "5" }
 fastrand = { version = "2" }
 fnv = { version = "1" }
@@ -171,6 +171,7 @@ windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", feat
 zeroize = { version = "1", features = ["derive"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+aes = { version = "0.8", default-features = false, features = ["zeroize"] }
 ahash = { version = "0.8", features = ["compile-time-rng"] }
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
@@ -180,13 +181,11 @@ bit-vec = { version = "0.10" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 byteorder = { version = "1" }
-cipher = { version = "0.4", default-features = false, features = ["zeroize"] }
+cipher = { version = "0.4", default-features = false, features = ["block-padding", "zeroize"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
-crypto-common-6f8ce4dd05d13bba = { package = "crypto-common", version = "0.2", default-features = false, features = ["zeroize"] }
-crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["getrandom", "std"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
+crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+digest = { version = "0.10", features = ["mac", "std"] }
 event-listener = { version = "5" }
 event-listener-strategy = { version = "0.5" }
 fastrand = { version = "2" }
@@ -202,9 +201,9 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 httparse = { version = "1" }
-hybrid-array = { version = "0.4", default-features = false, features = ["zeroize"] }
 icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
+inout = { version = "0.1", default-features = false, features = ["block-padding"] }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
 litemap = { version = "0.8", default-features = false, features = ["alloc"] }
@@ -216,9 +215,7 @@ once_cell = { version = "1" }
 phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
-proc-macro2 = { version = "1" }
 pulley-interpreter = { version = "51", default-features = false, features = ["disas", "interp", "std"] }
-quote = { version = "1" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rustix = { version = "1", features = ["event", "mm", "net", "param", "pipe", "process", "shm", "system", "time"] }
@@ -242,10 +239,10 @@ wgpu = { version = "30", default-features = false, features = ["dx12", "metal", 
 wgpu-core = { version = "30", features = ["dx12", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
 wgpu-core-deps-windows-linux-android = { version = "30", default-features = false, features = ["dx12", "renderdoc", "vulkan"] }
 wgpu-hal = { version = "30", default-features = false, features = ["dx12", "portable-atomic", "renderdoc", "vulkan"] }
-winnow = { version = "1" }
 writeable = { version = "0.6", default-features = false, features = ["alloc"] }
 zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
+zvariant = { version = "5", features = ["enumflags2", "gvariant", "serde_bytes"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 anyhow = { version = "1" }
@@ -277,14 +274,13 @@ smallvec = { version = "1", default-features = false, features = ["const_new", "
 subtle = { version = "2" }
 toml = { version = "1" }
 toml_datetime = { version = "1", features = ["serde"] }
-toml_parser = { version = "1" }
 ureq = { version = "3", features = ["native-tls", "socks-proxy"] }
 ureq-proto = { version = "0.7", default-features = false, features = ["client", "server"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "51", default-features = false, features = ["serde", "std"] }
-winnow = { version = "1" }
 zeroize = { version = "1", features = ["derive"] }
+zvariant = { version = "5", features = ["enumflags2", "gvariant", "serde_bytes"] }
 
 [target.aarch64-apple-darwin.dependencies]
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
@@ -298,8 +294,8 @@ byteorder = { version = "1" }
 cipher = { version = "0.4", default-features = false, features = ["zeroize"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
-crypto-common-c65f7effa3be6d31 = { package = "crypto-common", version = "0.1", default-features = false, features = ["getrandom", "std"] }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
+crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+digest = { version = "0.10", features = ["mac", "std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
 event-listener = { version = "5" }

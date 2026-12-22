@@ -83,6 +83,7 @@ so where no Zinc test is named the check is by hand, on the system named. To run
 
 | File | What | Why (commit) | How to test | Upstream |
 | --- | --- | --- | --- | --- |
+| `Cargo.toml` | `oo7` is 0.6, not 0.7. | 0.7 adds a second `zbus` and `ashpd` to the build, and the keyring code needs nothing from it. | `cargo tree -d`; by hand on Linux: a saved password is still read. | No. |
 | `src/linux/platform.rs` | `SCROLL_LINES` is 5, not 3. | Faster wheel scrolling on Wayland and X11 (`2d5dabea`). | Turn a mouse wheel over the item list. | No: a matter of taste. |
 | `src/linux/wayland/window.rs` | A layer surface leaves a stretched axis to the compositor, keeps what it asked for, and resizes only on `Configure`. | Sidebar drags on Wayland kept a fixed surface (`cee2f4af`). | Unit tests in `layer_size_tests`. By hand: drag the citation sidebar's edge under Sway. | Yes. |
 

@@ -148,7 +148,7 @@ default-features = false
 version = "4"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.oo7]
-version = "0.7.3"
+version = "0.6"
 features = [
     "async-std",
     "native_crypto",

@@ -72,12 +72,6 @@
   "repository": "https://github.com/RustCrypto/block-ciphers"
  },
  {
-  "name": "aes",
-  "version": "0.9.4",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/block-ciphers"
- },
- {
   "name": "ahash",
   "version": "0.8.15",
   "license": "MIT OR Apache-2.0",
@@ -206,12 +200,6 @@
  {
   "name": "ashpd",
   "version": "0.13.13",
-  "license": "MIT",
-  "repository": "https://github.com/bilelmoussaoui/ashpd"
- },
- {
-  "name": "ashpd",
-  "version": "0.14.3",
   "license": "MIT",
   "repository": "https://github.com/bilelmoussaoui/ashpd"
  },
@@ -439,7 +427,7 @@
  },
  {
   "name": "block-padding",
-  "version": "0.4.2",
+  "version": "0.3.3",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/utils"
  },
@@ -565,7 +553,7 @@
  },
  {
   "name": "cbc",
-  "version": "0.2.1",
+  "version": "0.1.2",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/block-modes"
  },
@@ -654,12 +642,6 @@
   "repository": "https://github.com/RustCrypto/traits"
  },
  {
-  "name": "cipher",
-  "version": "0.5.3",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/traits"
- },
- {
   "name": "citationberg",
   "version": "0.6.1",
   "license": "MIT OR Apache-2.0",
@@ -724,12 +706,6 @@
   "version": "1.1.2",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/clap-rs/clap"
- },
- {
-  "name": "cmov",
-  "version": "0.5.4",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/utils"
  },
  {
   "name": "cobs",
@@ -892,12 +868,6 @@
   "version": "0.5.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/gimli-rs/cpp_demangle"
- },
- {
-  "name": "cpubits",
-  "version": "0.1.1",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/utils"
  },
  {
   "name": "cpufeatures",
@@ -1078,12 +1048,6 @@
   "version": "1.0.13",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/mmastrac/linktime"
- },
- {
-  "name": "ctutils",
-  "version": "0.4.9",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/utils"
  },
  {
   "name": "curve25519-dalek",
@@ -2028,20 +1992,8 @@
   "repository": "https://github.com/RustCrypto/KDFs/"
  },
  {
-  "name": "hkdf",
-  "version": "0.13.0",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/KDFs/"
- },
- {
   "name": "hmac",
   "version": "0.12.1",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/MACs"
- },
- {
-  "name": "hmac",
-  "version": "0.13.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/MACs"
  },
@@ -2240,12 +2192,6 @@
  {
   "name": "inout",
   "version": "0.1.4",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/utils"
- },
- {
-  "name": "inout",
-  "version": "0.2.6",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/utils"
  },
@@ -2586,12 +2532,6 @@
   "repository": "https://github.com/RustCrypto/hashes"
  },
  {
-  "name": "md-5",
-  "version": "0.11.0",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/hashes"
- },
- {
   "name": "memchr",
   "version": "2.8.3",
   "license": "Unlicense OR MIT",
@@ -2626,12 +2566,6 @@
   "version": "0.9.1",
   "license": "MIT OR Zlib OR Apache-2.0",
   "repository": "https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide"
- },
- {
-  "name": "mio",
-  "version": "1.2.6",
-  "license": "MIT",
-  "repository": "https://github.com/tokio-rs/mio"
  },
  {
   "name": "moxcms",
@@ -3031,7 +2965,7 @@
  },
  {
   "name": "oo7",
-  "version": "0.7.3",
+  "version": "0.6.0",
   "license": "MIT",
   "repository": "https://github.com/linux-credentials/oo7"
  },
@@ -3175,9 +3109,9 @@
  },
  {
   "name": "pbkdf2",
-  "version": "0.13.0",
+  "version": "0.12.2",
   "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/password-hashes"
+  "repository": "https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2"
  },
  {
   "name": "pem-rfc7468",
@@ -4206,12 +4140,6 @@
   "repository": "https://github.com/rust-lang/rust-analyzer/tree/master/lib/smol_str"
  },
  {
-  "name": "socket2",
-  "version": "0.6.7",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/rust-lang/socket2"
- },
- {
   "name": "soup3",
   "version": "0.9.0",
   "license": "MIT",
@@ -4534,12 +4462,6 @@
   "version": "1.13.3",
   "license": "Zlib OR Apache-2.0 OR MIT",
   "repository": "https://github.com/Lokathor/tinyvec"
- },
- {
-  "name": "tokio",
-  "version": "1.55.0",
-  "license": "MIT",
-  "repository": "https://github.com/tokio-rs/tokio"
  },
  {
   "name": "toml",
@@ -5509,12 +5431,6 @@
  },
  {
   "name": "windows-link",
-  "version": "0.101.0",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/microsoft/windows-rs"
- },
- {
-  "name": "windows-link",
   "version": "0.2.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/microsoft/windows-rs"
@@ -5564,12 +5480,6 @@
  {
   "name": "windows-strings",
   "version": "0.5.1",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/microsoft/windows-rs"
- },
- {
-  "name": "windows-sys",
-  "version": "0.101.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/microsoft/windows-rs"
  },
@@ -5802,32 +5712,14 @@
   "repository": "https://github.com/z-galaxy/zbus/"
  },
  {
-  "name": "zbus",
-  "version": "6.8.0",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zbus/"
- },
- {
   "name": "zbus_macros",
   "version": "5.19.0",
   "license": "MIT",
   "repository": "https://github.com/z-galaxy/zbus/"
  },
  {
-  "name": "zbus_macros",
-  "version": "6.8.0",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zbus/"
- },
- {
   "name": "zbus_names",
   "version": "4.3.5",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zbus/"
- },
- {
-  "name": "zbus_utils",
-  "version": "6.2.0",
   "license": "MIT",
   "repository": "https://github.com/z-galaxy/zbus/"
  },
@@ -5946,18 +5838,6 @@
   "repository": "https://github.com/unicode-org/icu4x"
  },
  {
-  "name": "zgvariant",
-  "version": "2.0.0",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zgvariant/"
- },
- {
-  "name": "zgvariant_derive",
-  "version": "2.0.0",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zgvariant/"
- },
- {
   "name": "zip",
   "version": "9.10.0",
   "license": "MIT",
@@ -5976,28 +5856,10 @@
   "repository": "https://github.com/dtolnay/zmij"
  },
  {
-  "name": "zocket",
-  "version": "0.2.1",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zocket"
- },
- {
   "name": "zopfli",
   "version": "0.8.4",
   "license": "Apache-2.0",
   "repository": "https://github.com/zopfli-rs/zopfli"
- },
- {
-  "name": "zoter",
-  "version": "0.3.0",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zoter"
- },
- {
-  "name": "zruntime",
-  "version": "0.2.5",
-  "license": "MIT",
-  "repository": "https://github.com/z-galaxy/zruntime"
  },
  {
   "name": "zune-core",
