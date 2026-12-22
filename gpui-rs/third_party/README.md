@@ -5,10 +5,11 @@
 `[patch.crates-io]` in `gpui-rs/Cargo.toml`. The first commit that adds them changes nothing.
 Examples, tests and benches were left out of `gpui/` to keep the copy small.
 
-Zinc's changes are marked `Zinc:` in comments. They fix right-to-left text
-(Arabic, Hebrew and other right-to-left scripts) and are ported from the GPUIX
-fork's Zed patches (`patches/zed/0005`, `0008` and the Windows part of `0009`),
-which came from Quiet.md (https://github.com/s1dashu/quiet-md, MIT).
+The right-to-left changes (Arabic, Hebrew and other right-to-left scripts) are
+marked `Zinc:` in comments and are ported from the GPUIX fork's Zed patches
+(`patches/zed/0005`, `0008` and the Windows part of `0009`), which came from
+Quiet.md (https://github.com/s1dashu/quiet-md, MIT). Every other change is
+under [Other changes](#other-changes); several of those have no `Zinc:` comment.
 
 ## `gpui_windows/src/direct_write.rs`
 
@@ -52,6 +53,48 @@ which came from Quiet.md (https://github.com/s1dashu/quiet-md, MIT).
   new size. Upstream sends it with the last buffer of the old size, and Sway then keeps showing
   the window at its old size with the bottom cut off.
 
+## Other changes
+
+"Why" is taken from the commit named and from the code's comments. "Upstream"
+says whether the change looks suitable for Zed's GPUI; none has been sent.
+The workspace does not run the vendored crates' own tests (they are not members),
+so where no Zinc test is named the check is by hand, on the system named.
+
+### `gpui/`
+
+| File | What | Why (commit) | How to test | Upstream |
+| --- | --- | --- | --- | --- |
+| `src/text_system/line.rs` | `paint_line` and `paint_line_background` return early when the whole line is above or below the content mask. | Reading view scroll speed (`09b702ec`). | Scroll a long reading view; no line may vanish at the top or bottom edge. | Yes. |
+| `src/text_system.rs` | `add_fonts` keeps fonts already resolved directly and bumps `font_generation` only when a missing or fallback entry is dropped. | Loading a font lazily no longer reshapes every window's text (`ded1193c`, `1cdc09af`). | Unit test `add_fonts_retains_direct_entries_and_only_bumps_generation_when_needed`. By hand: pick another reading font. | Yes. |
+| `src/elements/text.rs` | `InteractiveText::on_right_click`; a redraw on mouse move only when the range or the cursor shape under the pointer changes. | Right-click link previews, hover cards (`537bbe26`). | `zn-ui-tests` `reader_link_preview`. | Yes, as two changes. |
+| `src/window/a11y.rs`, `a11y/debug.rs`, `src/window.rs` | Accessibility tree pushes are skipped when unchanged and limited to one per 80 ms unless focus changes. The debug copy of the tree is off in release builds. | Screen reader traffic froze scrolling (`c69cbf71`). | Unit tests `platform_push_*` and `debug_recording_can_be_disabled_without_capturing_tree`. By hand: scroll with a screen reader on. | Yes. |
+| `src/app/test_context.rs`, `src/window.rs` | `VisualTestContext::draw` also prepaints and paints deferred draws. | Tests could not see dropdowns once they floated (`3aebb4f5`). | The dropdown and context menu tests of `zn-ui-tests`. | Yes. |
+| `Cargo.toml` | Examples and tests removed; `icu_segmenter` asks for 2.2.0, not 2.3.0. | Vendoring and the 1.32.0 upgrade (`6da8efea`, `55aa154f`). | `cargo metadata --locked`. | No. |
+
+`Cargo.toml.orig` in the three GPUI folders is left over from 1.30.2. Cargo does
+not read it.
+
+### `gpui_linux/`
+
+| File | What | Why (commit) | How to test | Upstream |
+| --- | --- | --- | --- | --- |
+| `src/linux/platform.rs` | `SCROLL_LINES` is 5, not 3. | Faster wheel scrolling on Wayland and X11 (`2d5dabea`). | Turn a mouse wheel over the item list. | No: a matter of taste. |
+| `src/linux/wayland/window.rs` | A layer surface leaves a stretched axis to the compositor, keeps what it asked for, and resizes only on `Configure`. | Sidebar drags on Wayland kept a fixed surface (`cee2f4af`). | Unit tests in `layer_size_tests`. By hand: drag the citation sidebar's edge under Sway. | Yes. |
+
+### `gpui_windows/`
+
+| File | What | Why (commit) | How to test | Upstream |
+| --- | --- | --- | --- | --- |
+| `src/direct_write.rs` | The system font collection is read without checking for updates, a missing family is cached, and `add_fonts` with nothing to add only forgets those misses. | Font service rescans delayed startup by 100 to 380 ms and stalled drawing (`81ba08aa`, `ded1193c`). | Windows: the unit tests next to the change; time startup. | Partly: a font installed while the app runs is no longer found. |
+| `src/directx_atlas.rs` | Up to 8 emptied atlas pages are kept and reused. | Creating textures while painting stalled scrolling (`ded1193c`). | Windows: unit test `test_empty_page_is_pooled_and_reused`. | Yes. |
+| `src/platform.rs`, `src/window.rs`, `src/events.rs` | The vsync thread sleeps until a window needs a frame. | Idle CPU wakeups (`1cdc09af`). | Windows: an idle window uses no CPU; animations and resizing still draw. | Yes, after wider testing. |
+| `src/platform.rs`, `src/window.rs` | Small and big window icons are loaded and set before the window is shown. | Blank taskbar icon (`13a34bf3`). | `zn-gpui-app` `tests/app_icon_regression.rs`; look at the Windows taskbar. | Yes. |
+| `src/window.rs` | `zoom` restores a maximized window. | The custom title bar button only maximized (`4afcbbec`). | Windows: press maximize twice. | Yes. |
+| `src/events.rs`, `src/window.rs` | Mouse tracking is re-armed between title bar and content, and hover is kept while the pointer stays on the window. | Tab hover flickered (`c1a9d981`). | Windows: move between the title bar and the tabs. | Yes. |
+| `src/events.rs` | Losing mouse capture sends a mouse-up with click count 0; a caption button press is recorded before the input handler runs. A slow frame (50 ms or more) is logged. | Drags and pressed states stayed stuck (`c1a9d981` and later fixes). | Windows: Alt+Tab while dragging. | Yes, without the log line. |
+| `src/direct_manipulation.rs`, `src/events.rs` | The fingers lifting reports `TouchPhase::Ended` before momentum; frames are polled for as long as a contact, gesture or reset needs them. | Elastic overscroll, and touchpad gestures lost when vsync idled (`fa819530`, `1cdc09af`, `6c1fe1ce`). | Windows touchpad: scroll past the end of a list, then scroll again at once. | Yes. |
+| `build.rs`, `src/prebuilt_shaders_bytes.rs` | A release build without `fxc.exe` uses checked-in compiled shaders. | Cross-compiling Windows builds on Linux (`b1ba1911`). | The `windows-portable` cargo-xwin build. Regenerate the file when `shaders.hlsl` changes. | No: a generated file in the tree. |
+
 ## Not carried
 
 GPUIX 0006 (wrap right-to-left text in reading order), 0007 (right-align
@@ -64,7 +107,7 @@ note editor works around them too.
 ## Updating
 
 To move to a newer GPUI release, copy the new crates.io sources over these
-folders, then re-apply the `Zinc:` changes.
+folders, then re-apply the changes listed above.
 
 ---
 
@@ -193,6 +236,17 @@ work-buffer sizing (`render_to_texture_sized`, `bump_usage`,
 intrinsic rewrites, targeting standard crates.io `wgpu = "30.0.0"` on desktop
 for hardware-accelerated PDF rendering (`zn-ui-reader::gpu_render`) with
 automatic seamless fallback to `vello_cpu`.
+
+Two further changes (`e68d69c1`):
+
+- **`vello` (`src/lib.rs`, `Cargo.toml`).** The `util` module of surface and
+  device helpers is left out and `wgpu/default` is off, because Zinc's reader
+  owns its device. `vello_shaders` is taken from the folder next to it. Test:
+  build `zn-ui-reader` and open a PDF. Upstream: no.
+- **`vello_shaders/build.rs`.** Finds the shaders from the crate being built
+  when the script runs, not when it was compiled, so checkouts that share a
+  target directory do not read each other's shaders. Test: build two checkouts
+  into one target directory. Upstream: yes.
 
 ---
 
