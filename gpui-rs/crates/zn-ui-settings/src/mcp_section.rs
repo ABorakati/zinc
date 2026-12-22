@@ -109,7 +109,7 @@ pub(crate) struct ClientSetupSpec {
 
 /// Local Streamable HTTP MCP endpoint served while Zinc is running (respects `ZN_PORT`).
 pub(crate) fn mcp_http_url() -> String {
-    format!("http://127.0.0.1:{}/mcp", zn_services::configured_api_port())
+    format!("http://127.0.0.1:{}/mcp", zn_engine_ctl::configured_api_port())
 }
 
 /// Resolve the current Zinc desktop executable path for `--mcp-stdio`, falling back to `"zinc-gpui"`.
@@ -742,7 +742,7 @@ pub(crate) fn render_mcp_row(
         ))
         .when(!cfg!(target_arch = "wasm32"), |card| {
             let st_tok = state.clone();
-            let token_path = zn_services::local_auth::token_file_path()
+            let token_path = zn_engine_ctl::local_auth::token_file_path()
                 .display()
                 .to_string();
             card.child(
@@ -790,7 +790,7 @@ pub(crate) fn render_mcp_row(
                                 )
                                 .on_click(cx.listener(move |_this, _ev, _window, cx| {
                                     #[cfg(not(target_arch = "wasm32"))]
-                                    match zn_services::local_auth::load_or_create_token() {
+                                    match zn_engine_ctl::local_auth::load_or_create_token() {
                                         Ok(tok) => {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 format!("Authorization: Bearer {tok}"),

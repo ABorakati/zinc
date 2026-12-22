@@ -749,7 +749,7 @@ pub(crate) struct SettingsSnapshot {
     plugin_blocklist_hash: u64,
     blocked_plugins: Vec<Option<BlockedPluginNotice>>,
     service_status: ServiceStatus,
-    integrations_status: zn_services::IntegrationsStatus,
+    integrations_status: zn_engine_ctl::integrations::IntegrationsStatus,
     integrations_loaded: bool,
     integrations_busy: Option<String>,
     prompt_missing_connectors: bool,

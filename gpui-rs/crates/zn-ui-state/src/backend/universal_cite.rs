@@ -362,7 +362,7 @@ impl AppState {
             "latexCommand": self.universal_picker_latex_command,
             "items": [],
         });
-        let dlg = zn_services::PendingIntegrationDialog {
+        let dlg = zn_engine_ctl::PendingIntegrationDialog {
             id,
             secret: String::new(),
             kind: UNIVERSAL_CITE_DIALOG_KIND.to_owned(),

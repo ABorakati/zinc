@@ -32,7 +32,8 @@ use zn_notes::{
     batch_html_to_markdown_json, html_to_markdown, markdown_to_html, note_plain_text_and_title,
 };
 use zn_pdf_annot::{read_pdf_annotations_json, write_pdf_annotations_json};
-use zn_services::{ServicesManager, DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT};
+use zn_services::ServicesManager;
+use zn_engine_ctl::{DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT};
 use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
 use zn_ui_state::ActiveTab;
 use zn_ui_tests::{

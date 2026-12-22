@@ -22,6 +22,7 @@ zn-mcp.workspace = true
 zn-epub.workspace = true
 zn-core.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-engine-ctl = { path = "../zn-engine-ctl" }
 zn-http-fetch = { path = "../zn-http-fetch" }
 zn-http-server = { path = "../zn-http-server" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }

@@ -313,7 +313,7 @@ fn capture_headless_screenshots_and_gif_frames() {
 #[ignore]
 fn capture_zotero_10_11_showcase() {
     use serde_json::json;
-    use zn_services::PendingIntegrationDialog;
+    use zn_engine_ctl::PendingIntegrationDialog;
     use zn_ui_state::{ActiveDialog, LibraryView, PendingExternalAttachment};
 
     let out_dir = std::env::var("ZN_SHOT_DIR")

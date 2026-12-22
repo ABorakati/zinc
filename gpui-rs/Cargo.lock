@@ -10819,6 +10819,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-engine-ctl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "serde",
+ "serde_json",
+ "ureq",
+ "zn-base",
+]
+
+[[package]]
 name = "zn-epub"
 version = "0.1.0"
 dependencies = [
@@ -10853,6 +10865,7 @@ dependencies = [
  "zn-cite-runtime",
  "zn-clipboard",
  "zn-db",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-mcp",
  "zn-services",
@@ -11234,6 +11247,7 @@ dependencies = [
  "zn-connector-host",
  "zn-core",
  "zn-db",
+ "zn-engine-ctl",
  "zn-epub",
  "zn-gpui-workspace-hack",
  "zn-http-fetch",
@@ -11300,9 +11314,9 @@ version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
  "serde_json",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-plugin-sup",
- "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
  "zn-updater",
@@ -11408,6 +11422,7 @@ dependencies = [
  "serde_json",
  "zn-base",
  "zn-cite-runtime",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-http-fetch",
  "zn-services",
@@ -11431,6 +11446,7 @@ dependencies = [
  "zn-cite-runtime",
  "zn-connector",
  "zn-db",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-http-fetch",
  "zn-io",
@@ -11466,6 +11482,7 @@ dependencies = [
  "zn-cite",
  "zn-cite-runtime",
  "zn-db",
+ "zn-engine-ctl",
  "zn-gpui-app",
  "zn-gpui-workspace-hack",
  "zn-http-fetch",

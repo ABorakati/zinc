@@ -30,6 +30,7 @@ workspace-members = [
 [final-excludes]
 # Build without the workspace-hack, so their tests stay small; their dependencies still unify.
 workspace-members = [
+    "zn-engine-ctl",
     "zn-http-fetch",
     "zn-http-server",
     "zn-updater",

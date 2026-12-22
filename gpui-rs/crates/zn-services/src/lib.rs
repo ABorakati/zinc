@@ -19,18 +19,21 @@ pub mod bbt_service;
 pub mod db_watcher;
 pub mod doc_watch_service;
 pub mod duplicates_service;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod engine_activity;
-pub mod integrations;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod listen_sockets;
 pub mod live_bib_service;
-pub mod local_auth;
 pub mod oauth_and_mendeley;
+pub mod on_demand;
 pub mod sync_service;
 pub mod watched_folder;
 pub mod word_processor_server;
-pub mod zotero_compat;
+// Tests of `zn-engine-ctl` that need the servers here.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod listen_sockets {
+    mod drain_tests;
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod zotero_compat {
+    mod server_tests;
+}
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -49,6 +52,17 @@ use zn_bbt::types::BbtExportFormat;
 use zn_connector::connector::session::SessionManager;
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::files::storage::resolve_stored_path_with_base;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::engine_activity::EngineActivity;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::listen_sockets::ListenSockets;
+use zn_engine_ctl::zotero_compat::{
+    ZoteroCompatSettings, ZoteroPortState, classify_port_state, load_zotero_compat_settings,
+};
+use zn_engine_ctl::{
+    DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT, PendingIntegrationDialog,
+    configured_api_port,
+};
 use zn_http_fetch::{FullTextJobProgress, fulltext_sources};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_http_fetch::{UreqHttpBackend, fulltext_finder};
@@ -56,9 +70,7 @@ use zn_zport::bbt_rpc::export_better_format;
 
 pub use connector_server::{
     ClientPairingDecision, ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle,
-    DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen,
     ProgramOpenDecision, RevealRequest, UiSelectionSnapshot, UiSelectionState,
-    configured_api_port,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use db_watcher::DbSelfWriteState;
@@ -74,12 +86,6 @@ pub use doc_watch_service::{
 };
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
-};
-pub use integrations::{
-    CONNECTOR_EXTENSION_ID, ChromeIntegrationStatus, ConnectorSetupNotice, IntegrationsStatus,
-    WordIntegrationStatus, detect_missing_connectors, detect_missing_connectors_for_host,
-    handle_integrations_api, install_browser_connector, install_word_addin, integrations_status,
-    integrations_status_for_repo, uninstall_browser_connector, uninstall_word_addin,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use live_bib_service::open_standalone_bib;
@@ -105,28 +111,10 @@ pub use watched_folder::{
     default_watched_extensions, is_ignored_filename, is_supported_watched_file,
 };
 pub use word_processor_server::{
-    DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
+    WordProcessorServerConfig, WordProcessorServerHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use connector_server::{PendingPrompt, PromptWake};
-#[cfg(not(target_arch = "wasm32"))]
-pub use engine_activity::{BusyHold, EngineActivity};
-#[cfg(not(target_arch = "wasm32"))]
-pub use listen_sockets::ListenSockets;
-pub use zotero_compat::on_demand;
-#[cfg(not(target_arch = "wasm32"))]
-pub use zotero_compat::{
-    PROMPT_KEY_ENV, answer_engine_prompt, engine_prompt, open_child_windows, open_prompt_window,
-};
-pub use zotero_compat::{
-    BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
-    answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
-    classify_port_state, is_desktop_app_running, load_zotero_compat_settings,
-    load_zotero_compat_settings_in, poll_remote_daemon_dialog, request_daemon_handoff,
-    request_running_app_open_cite_picker, save_zotero_compat_settings,
-    save_zotero_compat_settings_in, settings_file_path, signal_daemon_handoff, spawn_cite_picker,
-    spawn_edge_sidebar, spawn_headless_daemon, wake_gui_for_dialog,
-};
+pub use connector_server::PromptWake;
 
 /// Unified service events drained by the GPUI event loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,17 +150,6 @@ impl From<ConnectorEvent> for ServiceEvent {
             ConnectorEvent::PdfThumbPrewarm { att_keys } => Self::PdfThumbPrewarm { att_keys },
         }
     }
-}
-
-/// An interactive dialog requested by a connected word processor (Word, LibreOffice, WordCraft).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingIntegrationDialog {
-    pub id: String,
-    pub secret: String,
-    /// `"citation"`, `"prefs"`, or `"bibliography"`.
-    pub kind: String,
-    pub payload: Value,
 }
 
 /// Snapshot of background service runtime status for settings/status bar UI.
@@ -1314,6 +1291,8 @@ pub fn export_bibtex_bbt(
 mod tests {
     use super::*;
     use serde_json::json;
+    use zn_engine_ctl::DEFAULT_API_PORT;
+    use zn_engine_ctl::integrations::IntegrationsStatus;
     use zn_db::db::items::{CreateItemOptions, create_item};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
 

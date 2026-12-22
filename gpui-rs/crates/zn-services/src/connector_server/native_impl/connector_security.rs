@@ -114,11 +114,11 @@ pub(super) fn reject_request_with_auth(
     if let Some(rejected) = reject_request(req) {
         return Some(rejected);
     }
-    if crate::local_auth::requires_access_token(req) {
-        let valid = crate::local_auth::extract_request_token(req)
+    if zn_engine_ctl::local_auth::requires_access_token(req) {
+        let valid = zn_engine_ctl::local_auth::extract_request_token(req)
             .is_some_and(|candidate| ui_selection.verify_access_token(candidate));
         if !valid {
-            return Some(crate::local_auth::unauthorized_response_for(req));
+            return Some(zn_engine_ctl::local_auth::unauthorized_response_for(req));
         }
     }
     None
