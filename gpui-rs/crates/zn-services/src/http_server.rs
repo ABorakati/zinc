@@ -29,12 +29,15 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 const HEAD_LIMIT: Duration = Duration::from_secs(30);
 /// How long a connection stays open for a next request.
 const IDLE_LIMIT: Duration = Duration::from_secs(10);
-/// `shutdown` ends a read that another thread waits in on Unix, but not on Windows: there a
-/// connection that waits for a request looks this often whether it was closed.
-const LOOK_EVERY: Duration = if cfg!(windows) {
-    Duration::from_millis(250)
-} else {
+/// Ending the receiving side of a connection from another thread wakes a thread that reads from it,
+/// and leaves it what has arrived. Only Linux does both: Windows does not wake it, and macOS throws
+/// away what has arrived.
+const CAN_END_READING: bool = cfg!(target_os = "linux");
+/// Elsewhere a connection that waits for a request looks this often whether it is to end.
+const LOOK_EVERY: Duration = if CAN_END_READING {
     Duration::MAX
+} else {
+    Duration::from_millis(250)
 };
 /// How long a client may pause within a body, or not take the answer.
 const STALL_LIMIT: Duration = Duration::from_secs(60);
@@ -48,6 +51,9 @@ const SMALL_REST_BYTES: u64 = 64 * 1024;
 /// the answer away from it.
 const REST_LIMIT: Duration = Duration::from_secs(30);
 const REST_STALL_LIMIT: Duration = Duration::from_secs(2);
+/// A connection used this recently is not ended to make room: its client may be sending the next
+/// request at this moment, and could not know that nobody hears it.
+const FRESH: Duration = Duration::from_millis(250);
 /// How long a thread without a connection waits for one.
 const SPARE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -134,10 +140,20 @@ struct Connection {
     stream: Arc<TcpStream>,
     phase: Phase,
     since: Instant,
+    /// To end once what has arrived is answered.
+    is_leaving: bool,
 }
 
 impl Connection {
-    /// Ends a connection that waits for the client; see [`LOOK_EVERY`].
+    /// Ends an unused connection. A request that the client has just sent is still answered.
+    fn leave(&mut self) {
+        self.is_leaving = true;
+        if CAN_END_READING {
+            let _ = self.stream.shutdown(Shutdown::Read);
+        }
+    }
+
+    /// Ends a connection that waits for the client, whatever has arrived.
     fn close(&mut self) {
         self.phase = Phase::Closing;
         let _ = self.stream.shutdown(Shutdown::Both);
@@ -157,6 +173,8 @@ struct State {
     connections: HashMap<u64, Connection>,
     last_id: u64,
     ending: Option<Ending>,
+    /// A client waits for a place.
+    is_full: bool,
     /// Wakes the accepting thread; stays open until that has accepted it.
     wake: Option<TcpStream>,
     accepting_ended: bool,
@@ -166,19 +184,22 @@ struct State {
 }
 
 impl State {
-    /// Ends the connection that has been unused the longest. One that never asked for anything
-    /// counts once its request should have come.
-    fn close_longest_unused(&mut self) -> bool {
+    /// Ends the connection that has been unused the longest, unless that is [`FRESH`]. One that
+    /// never asked for anything counts once its request should have come.
+    fn end_longest_unused(&mut self) {
         let unused = self
             .connections
             .values_mut()
+            .filter(|c| !c.is_leaving)
             .filter(|c| match c.phase {
-                Phase::Idle => true,
+                Phase::Idle => c.since.elapsed() >= FRESH,
                 Phase::New => c.since.elapsed() >= FIRST_REQUEST_LIMIT,
                 Phase::Asking | Phase::Busy | Phase::Closing => false,
             })
             .min_by_key(|c| c.since);
-        unused.map(Connection::close).is_some()
+        if let Some(unused) = unused {
+            unused.leave();
+        }
     }
 }
 
@@ -296,11 +317,11 @@ impl HttpServer {
         let handle = Arc::new(handle);
         let mut failing = false;
         loop {
-            self.make_room();
             match listener.accept() {
                 Ok((_, peer)) if self.is_wake(peer) => break,
                 Ok((stream, _)) => {
                     failing = false;
+                    self.make_room();
                     self.start(stream, &handle);
                 }
                 Err(e) if is_about_the_client(&e) => {}
@@ -308,7 +329,7 @@ impl HttpServer {
                     if !std::mem::replace(&mut failing, true) {
                         log::warn!("zn-services: could not accept a connection: {e}");
                     }
-                    self.lock().close_longest_unused();
+                    self.lock().end_longest_unused();
                     std::thread::sleep(ACCEPT_PAUSE);
                 }
             }
@@ -333,10 +354,13 @@ impl HttpServer {
     fn make_room(&self) {
         let mut state = self.lock();
         while state.connections.len() >= self.limits.connections && state.ending.is_none() {
-            state.close_longest_unused();
-            // Looks again now and then: a connection can become unused without a sign.
-            state = wait(&self.changed, state, Duration::from_secs(1));
+            // Until there is room, answers tell the client not to use its connection again.
+            state.is_full = true;
+            state.end_longest_unused();
+            // Looks again soon: that a connection counts as unused is not signalled.
+            state = wait(&self.changed, state, FRESH / 4);
         }
+        state.is_full = false;
     }
 
     fn start<H>(self: &Arc<Self>, stream: TcpStream, handle: &Arc<H>)
@@ -352,6 +376,7 @@ impl HttpServer {
                 stream: Arc::new(stream),
                 phase: Phase::New,
                 since: Instant::now(),
+                is_leaving: false,
             },
         );
         if state.spare_threads > state.handed.len() {
@@ -421,13 +446,18 @@ impl HttpServer {
             for connection in state.connections.values_mut() {
                 let patience = match connection.phase {
                     Phase::Busy | Phase::Closing => continue,
+                    Phase::New | Phase::Idle if connection.is_leaving && !at_once => continue,
                     _ if at_once => Duration::ZERO,
                     Phase::New | Phase::Asking => FIRST_REQUEST_LIMIT,
                     Phase::Idle => NEXT_REQUEST_LIMIT,
                 };
                 let until = connection.since.max(started) + patience;
                 if now >= until {
-                    connection.close();
+                    if at_once || connection.phase == Phase::Asking {
+                        connection.close();
+                    } else {
+                        connection.leave();
+                    }
                 } else {
                     look_again = look_again.min(until);
                 }
@@ -491,11 +521,22 @@ impl Open<'_> {
         true
     }
 
-    /// `false` when the connection was told to end.
+    /// `false` when the connection is to end now. One that is only leaving may finish its request.
     fn is_open(&self) -> bool {
         let state = self.server.lock();
         let connection = state.connections.get(&self.id);
-        connection.is_some_and(|connection| connection.phase != Phase::Closing)
+        connection.is_some_and(|c| match c.phase {
+            Phase::New | Phase::Idle => !c.is_leaving,
+            Phase::Asking | Phase::Busy => true,
+            Phase::Closing => false,
+        })
+    }
+
+    /// Whether the client may use its connection again after this answer.
+    fn may_go_on(&self) -> bool {
+        let state = self.server.lock();
+        let connection = state.connections.get(&self.id);
+        !state.is_full && state.ending.is_none() && connection.is_some_and(|c| !c.is_leaving)
     }
 
     fn converse<H>(&self, handle: &H) -> io::Result<()>
@@ -542,7 +583,7 @@ impl Open<'_> {
 
             stage.skip_small_rest(&mut input);
             let is_whole = stage.is_ended() && input.bytes.is_empty();
-            let is_last = self.server.lock().ending.is_some();
+            let is_last = !self.may_go_on();
             if send(response, stage, &mut input, is_head, is_last)? {
                 return if is_whole {
                     Ok(())
@@ -880,8 +921,9 @@ fn send(
     is_head: bool,
     is_last: bool,
 ) -> io::Result<bool> {
-    // Nobody can tell whether a client that was not told to go on will send the body anyway.
-    let is_last = is_last || matches!(stage, Stage::Asks(_));
+    // The rest of the body would be in the way of a next request. Nobody can tell whether a client
+    // that was not told to go on will send it anyway.
+    let is_last = is_last || !stage.is_ended();
     let reply = match stage {
         Stage::Asks(reply) => reply.reject(),
         Stage::Body(reply) => reply.abandon(),

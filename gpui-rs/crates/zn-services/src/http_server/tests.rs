@@ -225,6 +225,9 @@ fn a_client_is_told_to_go_on_only_when_its_body_is_wanted() {
     client.write_all(b"abc").expect("send");
     assert!(read_one(&mut client).ends_with("<POST 3>"));
 
+    let half = running.ask("POST /unread HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n");
+    assert!(half.contains("\r\nconnection: close\r\n"), "{half}");
+
     client.write_all(head("/unread").as_bytes()).expect("send");
     let answer = read_all(&mut client);
     assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
@@ -402,6 +405,50 @@ fn a_server_that_stops_finishes_only_what_it_answers() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(read_all(&mut asking).ends_with("<GET 0>"));
     drop(waiting);
+}
+
+/// More clients than places, each keeping its connection for as long as the answers allow it.
+#[test]
+fn no_request_is_lost_when_connections_are_scarce() {
+    let running = Running::with_limits(Limits {
+        connections: 4,
+        ..Limits::default()
+    });
+    std::thread::scope(|scope| {
+        for n in 0..16u64 {
+            let running = &running;
+            scope.spawn(move || {
+                let mut random = Random(n + 1);
+                let mut kept: Option<TcpStream> = None;
+                for round in 0..60 {
+                    let is_new = kept.is_none();
+                    let mut client = kept.take().unwrap_or_else(|| running.connect());
+                    let mut answer = Vec::new();
+                    let mut part = [0; 512];
+                    let sent = client.write_all(GET.as_bytes());
+                    let ended = loop {
+                        match client.read(&mut part) {
+                            Ok(read) if read > 0 => answer.extend(&part[..read]),
+                            other => break other.map(|_| ()),
+                        }
+                        if answer.ends_with(b"<GET 0>") {
+                            break Ok(());
+                        }
+                    };
+                    assert!(
+                        answer.ends_with(b"<GET 0>"),
+                        "{round}, new: {is_new}: {sent:?} {ended:?}"
+                    );
+                    if !String::from_utf8_lossy(&answer).contains("connection: close") {
+                        kept = Some(client);
+                    }
+                    std::thread::sleep(Duration::from_micros(random.below(300) as u64));
+                }
+            });
+        }
+    });
+    assert_eq!(running.handled.load(Ordering::SeqCst), 16 * 60);
+    running.end();
 }
 
 /// Runs itself again with a low limit for open files.
