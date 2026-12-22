@@ -827,6 +827,8 @@ impl AppState {
             style_id: effective_style,
             mode,
             paused: false,
+            // The message below says so.
+            while_closed: true,
         };
         match self
             .watched_documents
@@ -836,8 +838,6 @@ impl AppState {
             Some(doc) => *doc = watched,
             None => self.watched_documents.push(watched),
         }
-        // The message below says so.
-        self.watch_documents_while_closed = true;
         self.cite_watch_changed(cx);
         if scan_now && let Some(watch) = self.services.cite_watch() {
             watch.scan_now(source_path);
@@ -853,10 +853,17 @@ impl AppState {
         );
     }
 
-    /// Whether watched documents are also refreshed while the window is closed.
-    pub fn set_watch_documents_while_closed(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.watch_documents_while_closed = on;
-        self.cite_watch_changed(cx);
+    /// Tell whether Zinc now runs on without its main window. Documents the user did not allow to be
+    /// refreshed then have to wait.
+    pub fn set_main_window_closed(&mut self, closed: bool) {
+        if self.main_window_closed == closed {
+            return;
+        }
+        self.main_window_closed = closed;
+        // Closing the window may have handed the watching over to the background engine.
+        if !closed || self.is_watching_documents() {
+            self.sync_cite_watch();
+        }
     }
 
     /// Stop watching a document on save.
@@ -938,16 +945,28 @@ impl AppState {
         }
     }
 
+    /// Whether this process watches a document or note folder right now.
+    pub fn is_watching_documents(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.services.is_watching_documents();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Whether a document or note folder is to be watched after the window closes.
     pub fn watches_while_closed(&self) -> bool {
         self.watched_note_folders.iter().any(|folder| !folder.paused)
-            || (self.watch_documents_while_closed
-                && self.watched_documents.iter().any(|doc| !doc.paused))
+            || self.watched_documents.iter().any(|doc| doc.while_closed && !doc.paused)
     }
 
     fn cite_watch_config(&self) -> CiteWatchConfig {
         CiteWatchConfig {
-            documents: self.watched_documents.clone(),
+            documents: self
+                .watched_documents
+                .iter()
+                .filter(|doc| doc.while_closed || !self.main_window_closed)
+                .cloned()
+                .collect(),
             folders: self.watched_note_folders.clone(),
             default_style: self.cite_style.clone(),
             include_paper_urls: self.cite_paper_article_urls,

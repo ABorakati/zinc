@@ -43,8 +43,14 @@ velopack = { workspace = true, optional = true }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-# The same with `ReplaceFileW`.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+# The same in two steps, and asks which programs have a note open.
+windows-sys = { version = "0.61", features = [
+  "Wdk_Storage_FileSystem",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Asks whether this user may replace Zinc.app before a silent Velopack update.

@@ -1265,6 +1265,27 @@ fn open_main_window(
             .detach();
     });
 
+    // While Zinc runs on with its window closed (macOS) or in the tray, only what the user allowed
+    // for that is refreshed.
+    app_state.update(cx, |s, _| s.set_main_window_closed(false));
+    let _ = window.update(cx, |_view, window, cx| {
+        let state = app_state.clone();
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                state.update(cx, |s, _| s.set_main_window_closed(false));
+            }
+        })
+        .detach();
+        let state = app_state.downgrade();
+        let this = window.window_handle().window_id();
+        cx.on_window_closed(move |cx, closed| {
+            if closed == this && open_main_window_count(cx) == 0 {
+                let _ = state.update(cx, |s, _| s.set_main_window_closed(true));
+            }
+        })
+        .detach();
+    });
+
     // Closing the window saves a note edit still waiting for its save delay, saves the
     // window frame, and handles background-service handoff or minimize-to-tray (unless
     // the user explicitly triggered Quit).
@@ -1320,6 +1341,10 @@ fn open_main_window(
                 // macOS the app itself keeps running then.
                 let watching = !cfg!(target_os = "macos")
                     && state_close.read(cx).watches_while_closed();
+                let minimize_to_tray = |window: &mut Window, cx: &mut App| {
+                    window.minimize_window();
+                    state_close.update(cx, |st, _| st.set_main_window_closed(true));
+                };
 
                 match bg_mode {
                     zn_services::BackgroundServiceMode::HeadlessDaemon => {
@@ -1333,7 +1358,7 @@ fn open_main_window(
                     }
                     zn_services::BackgroundServiceMode::SystemTray => {
                         if tray_active {
-                            window.minimize_window();
+                            minimize_to_tray(window, cx);
                             false
                         } else {
                             close_auxiliary_windows(cx);
@@ -1347,7 +1372,7 @@ fn open_main_window(
                     }
                     zn_services::BackgroundServiceMode::Off => {
                         if tray_active {
-                            window.minimize_window();
+                            minimize_to_tray(window, cx);
                             false
                         } else if watching
                             || zn_services::on_demand::engine_start()
@@ -2433,8 +2458,9 @@ fn finish_startup_with_state(
     if started_in_tray {
         let _span = telemetry::TraceSpan::start("window_activate_lift", "tray")
             .with_slow_warn(std::time::Duration::from_millis(100));
-        let _ = window.update(cx, |_view, window, _cx| {
+        let _ = window.update(cx, |_view, window, cx| {
             window.minimize_window();
+            app_state.update(cx, |st, _| st.set_main_window_closed(true));
         });
         win_native::apply_window_icon();
         sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());

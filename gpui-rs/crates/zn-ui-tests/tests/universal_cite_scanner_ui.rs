@@ -1812,22 +1812,21 @@ fn note_folder_added_in_the_scanner_is_kept_current_paused_and_restored(cx: &mut
     assert!(vcx.read(|cx| !state.read(cx).watches_while_closed()));
 }
 
-/// Documents watched since before Zinc did this with its window closed wait for the user's yes.
+/// Documents watched since before Zinc did this with its window closed wait for the user's yes, one
+/// by one, also where Zinc itself runs on without a window.
 #[gpui::test]
-fn documents_watched_before_the_upgrade_are_refreshed_only_while_open(cx: &mut TestAppContext) {
+fn only_documents_the_user_agreed_to_are_refreshed_with_the_window_closed(cx: &mut TestAppContext) {
     let (state, fixture, _env) = open_seeded_state(cx, "watch-upgrade");
-    let watched = |path: &str| zn_services::DocWatchConfig {
-        source_path: fixture.dir.join(path),
-        style_id: "apa".into(),
-        mode: DocWatchMode::InPlaceWhenUnlocked,
-        paused: false,
-    };
-    let old = zn_ui_state::PersistedPrefs {
-        watched_documents: vec![watched("Old.md")],
-        ..Default::default()
-    };
-    let mut old = serde_json::to_value(&old).unwrap();
-    old.as_object_mut().unwrap().remove("watch_documents_while_closed");
+    let link = "[old](#zn-cite:751766:v1:smith2026enhanced)";
+    let (old_note, new_note) = (fixture.dir.join("Old.md"), fixture.dir.join("New.md"));
+    for note in [&old_note, &new_note] {
+        fs::write(note, "nothing yet").unwrap();
+    }
+    // As a version before this one saved it.
+    let mut old = serde_json::to_value(zn_ui_state::PersistedPrefs::default()).unwrap();
+    old["watched_documents"] = json!([
+        {"source_path": old_note, "style_id": "apa", "mode": "in_place_when_unlocked"}
+    ]);
     let old: zn_ui_state::PersistedPrefs = serde_json::from_value(old).unwrap();
     assert!(!old.cite_watch_config().is_active());
 
@@ -1835,15 +1834,46 @@ fn documents_watched_before_the_upgrade_are_refreshed_only_while_open(cx: &mut T
     let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
     state.update(vcx, |s, cx| {
         s.watched_documents = old.watched_documents;
-        s.watch_documents_while_closed = old.watch_documents_while_closed;
+        s.watch_document_on_save(
+            new_note.clone(),
+            "apa".into(),
+            DocWatchMode::InPlaceWhenUnlocked,
+            false,
+            cx,
+        );
         s.open_document_scanner(cx);
     });
-    assert!(vcx.read(|cx| !state.read(cx).watches_while_closed()));
-    click_selector(vcx, &overlay, "doc-watch-while-closed", 1024., 820.);
-    assert!(vcx.read(|cx| state.read(cx).watches_while_closed()));
-    assert!(zn_ui_state::backend::saved_prefs_watch_documents());
-    click_selector(vcx, &overlay, "doc-watch-while-closed", 1024., 820.);
+    let saved = zn_ui_state::backend::saved_cite_watch_config().unwrap();
+    let paths: Vec<_> = saved.documents.iter().map(|doc| &doc.source_path).collect();
+    assert_eq!(paths, [&new_note], "the new document is no yes for the old one");
+
+    let is_fresh = |note: &std::path::Path| fs::read_to_string(note).unwrap().starts_with("[(Smith");
+    state.update(vcx, |s, _| s.set_main_window_closed(true));
+    fs::write(&old_note, link).unwrap();
+    fs::write(&new_note, link).unwrap();
+    wait_for_watch(&state, vcx, |_| is_fresh(&new_note));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!is_fresh(&old_note), "refreshed with the window closed");
+    state.update(vcx, |s, _| s.set_main_window_closed(false));
+    wait_for_watch(&state, vcx, |_| is_fresh(&old_note));
+
+    // Row 0 is the old document, row 1 the new one.
+    click_selector(vcx, &overlay, "doc-watch-while-closed-0", 1024., 820.);
+    click_selector(vcx, &overlay, "doc-watch-while-closed-1", 1024., 820.);
+    let saved = zn_ui_state::backend::saved_cite_watch_config().unwrap();
+    let paths: Vec<_> = saved.documents.iter().map(|doc| &doc.source_path).collect();
+    assert_eq!(paths, [&old_note]);
+    click_selector(vcx, &overlay, "doc-watch-while-closed-0", 1024., 820.);
     assert!(!zn_ui_state::backend::saved_prefs_watch_documents());
+    assert!(vcx.read(|cx| !state.read(cx).watches_while_closed()));
+
+    // On Linux and Windows the services stop before the window goes, and the engine takes over.
+    state.update(vcx, |s, _| {
+        assert!(s.is_watching_documents());
+        s.stop_services();
+        s.set_main_window_closed(true);
+        assert!(!s.is_watching_documents(), "the closing window watches again");
+    });
 }
 
 #[gpui::test]

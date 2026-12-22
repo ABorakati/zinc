@@ -14,8 +14,8 @@
 //! - a note is touched only after it was left alone for [`NOTE_QUIET_MS`], only when it holds a Zinc
 //!   citation link or reference list, and only when the result differs
 //!   ([`zn_cite_runtime::CiteRuntime::refresh_note`]);
-//! - the original is saved in Zinc's data folder first, and the new text is swapped in so that a
-//!   save at the same moment is never lost ([`crate::note_write`]);
+//! - the original is saved first, on the drive the note is on, and the new text is swapped in so
+//!   that a save at the same moment is never lost ([`crate::note_write`]);
 //! - when another program puts a note back to what Zinc just updated it from, Zinc stops there, so
 //!   two programs never take turns rewriting a file.
 
@@ -81,7 +81,7 @@ pub struct CiteWatchStatus {
     pub documents: Vec<DocWatchEntry>,
     pub folders: Vec<CiteFolderStatus>,
     /// Where text is that another program saved while Zinc updated a note, when it could not go
-    /// back into the note.
+    /// back into the note, and why Zinc changes nothing for now.
     pub notices: Vec<String>,
 }
 
@@ -559,7 +559,8 @@ mod native {
         pub(super) writer: NoteWriter,
         /// What earlier runs left in Zinc's own folder was looked for.
         adopted: bool,
-        notices: Vec<String>,
+        /// There is no room for more originals.
+        is_full: bool,
         pub(super) gate: Gate,
         /// Checked between files, so closing Zinc never waits for a slow drive.
         stop: Arc<AtomicBool>,
@@ -581,7 +582,7 @@ mod native {
                 documents_updated_from: HashMap::new(),
                 writer: NoteWriter::new(originals),
                 adopted: false,
-                notices: Vec::new(),
+                is_full: false,
                 gate: Gate::default(),
                 stop: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
@@ -624,7 +625,11 @@ mod native {
                     for file in left_behind_in(folder) {
                         self.writer.adopt(file, 0);
                     }
+                    self.writer.adopt_local(&doc.source_path, 0);
                 }
+            }
+            for folder in &config.folders {
+                self.writer.adopt_local(&folder.path, 0);
             }
 
             let mut old = std::mem::take(&mut self.folders);
@@ -666,9 +671,11 @@ mod native {
                 self.adopted = true;
                 self.writer.adopt_own(now_ms);
             }
-            let notices = self.writer.settle(now_ms, |owner| self.gate.pass(owner));
-            self.notices.extend(notices);
-            if !self.config.is_active() {
+            self.writer.settle(now_ms, |owner| self.gate.pass(owner));
+            let today = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            self.writer.tidy(today.map_or(0, |now| now.as_secs() / (24 * 60 * 60)));
+            self.is_full = self.writer.is_full();
+            if self.is_full || !self.config.is_active() {
                 return Vec::new();
             }
             self.library.poll(now_ms);
@@ -694,6 +701,9 @@ mod native {
 
         /// Milliseconds until [`CiteWatchEngine::tick`] has something to do.
         fn idle_ms(&self, now_ms: u64) -> u64 {
+            if self.is_full {
+                return WALK_MS;
+            }
             let documents = (!self.documents.is_empty()).then_some(self.next_document_ms);
             let folders = self.folders.iter().filter(|f| f.is_watched());
             folders
@@ -709,7 +719,7 @@ mod native {
                 active: true,
                 documents: self.documents.entries().to_vec(),
                 folders: self.folders.iter().map(Folder::status).collect(),
-                notices: self.notices.clone(),
+                notices: self.writer.notices(),
             }
         }
 
@@ -780,7 +790,10 @@ mod native {
                 let text = std::str::from_utf8(&bytes).context("the file is not saved as UTF-8")?;
                 let refresh = self
                     .runtime
-                    .refresh_note(text, &NoteLibrary::new(items), style)?;
+                    .refresh_note(text, &NoteLibrary::new(items).until(&self.stop), style)?;
+                if self.stop.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
                 done.problem = problem_text(&refresh);
                 done.total = refresh.citations;
                 done.matched = refresh.citations.saturating_sub(refresh.problems.len());
@@ -918,7 +931,7 @@ mod native {
                     return;
                 }
             };
-            let library = NoteLibrary::new(items);
+            let library = NoteLibrary::new(items).until(&self.stop);
             for (at, path, text) in texts {
                 let folder = &mut folders[at];
                 let Some(note) = folder.notes.get_mut(&path) else {
@@ -940,6 +953,9 @@ mod native {
                         continue;
                     }
                 };
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 note.maintained = refresh.maintained;
                 note.problem = problem_text(&refresh);
                 let Some(new) = refresh.text else { continue };

@@ -123,6 +123,8 @@ fn a_note_in_a_folder_is_updated_once_it_is_left_alone_and_then_stays_put() {
     for n in 0..5 {
         fs::write(&note, format!("{LINK} {n}\n\n{{{{BIBLIOGRAPHY}}}}\n")).unwrap();
         bench.wait(2_000);
+        // The clock of a file ticks only every 16 ms on Windows, and all texts are equally long.
+        std::thread::sleep(Duration::from_millis(40));
         assert!(read(&note).starts_with(LINK), "written while typing");
     }
     bench.settle();
@@ -260,20 +262,61 @@ fn the_text_from_before_each_change_is_kept_outside_the_vault() {
 #[test]
 fn a_note_that_stays_open_in_another_program_waits_and_is_then_formatted() {
     use std::io::Write as _;
+    use std::process::{Command, Stdio};
     let mut bench = Bench::new();
-    let note = bench.write("Log.md", "");
-    let mut open = fs::OpenOptions::new().append(true).open(&note).unwrap();
-    writeln!(open, "{LINK} first line").unwrap();
+    let note = bench.write("Log.md", &format!("{LINK} first line\n"));
+    // A shell that writes a line when it is told to, and closes the note when it is told again.
+    let (shell, script) = if cfg!(windows) {
+        ("cmd", ["/C", "(set /p x= & echo second line& set /p y=) >> Log.md"])
+    } else {
+        ("sh", ["-c", "{ read x; echo 'second line'; read y; } >> Log.md"])
+    };
+    let mut other = Command::new(shell)
+        .args(script)
+        .current_dir(&bench.vault)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut tell = other.stdin.take().unwrap();
+    let lines = |note: &Path| read(note).lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+    std::thread::sleep(Duration::from_millis(500));
     bench.engine.configure(bench.config());
     bench.settle();
-    writeln!(open, "second line").unwrap();
+    assert_eq!(lines(&note), format!("{LINK} first line"));
+    writeln!(tell).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !read(&note).contains("second") {
+        assert!(Instant::now() < deadline, "the shell writes nothing");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     bench.settle();
-    assert_eq!(read(&note), format!("{LINK} first line\nsecond line\n"));
+    assert_eq!(lines(&note), format!("{LINK} first line\nsecond line"));
     assert!(bench.problems()[0].contains("open"), "{:?}", bench.problems());
-    drop(open);
+    drop(tell);
+    other.wait().unwrap();
     bench.settle();
-    assert_eq!(read(&note), format!("{FRESH_LINK} first line\nsecond line\n"));
+    assert_eq!(lines(&note), format!("{FRESH_LINK} first line\nsecond line"));
     assert!(bench.problems().is_empty());
+}
+
+/// More text than Zinc may keep that is in no note: it says so and changes nothing until there is
+/// room again.
+#[test]
+fn zinc_stops_and_says_why_when_it_may_not_delete_what_it_keeps() {
+    let mut bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    let kept = bench.dir.join("originals/Note (2026-01-01T00-00-00.000Z 00000000-1 unsaved).md");
+    fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    fs::File::create(&kept).unwrap().set_len(201 * 1024 * 1024).unwrap();
+    bench.engine.configure(bench.config());
+    bench.settle();
+    assert_eq!(read(&note), LINK);
+    let notices = bench.engine.status().notices;
+    assert!(notices.len() == 2 && notices[0].contains("changes no notes"), "{notices:?}");
+    fs::remove_file(&kept).unwrap();
+    bench.settle();
+    assert_eq!(read(&note), FRESH_LINK);
+    assert!(bench.engine.status().notices.is_empty());
 }
 
 #[test]
@@ -376,6 +419,7 @@ fn two_computers_do_not_rewrite_a_watched_document_forever() {
             style_id: "apa".to_owned(),
             mode: DocWatchMode::InPlaceWhenUnlocked,
             paused: false,
+            while_closed: true,
         }],
         ..CiteWatchConfig::default()
     };
@@ -483,6 +527,7 @@ fn a_markdown_document_watched_in_place_keeps_its_pandoc_keys() {
         style_id: String::new(),
         mode,
         paused: false,
+        while_closed: true,
     };
     bench.engine.configure(CiteWatchConfig {
         documents: vec![

@@ -147,10 +147,9 @@ The list stands between two comments, `<!-- ZINC_BIBLIOGRAPHY -->` and `<!-- /ZI
 
 Zinc changes only citation text that it wrote itself. To know its own text, it adds a six-digit number to the link, `#zn-cite:123456:v1:...`. What this means for you:
 
-- **You reword a citation:** your words stay from then on, and **Note folders** says so. The source stays in the reference list. To give the citation back to Zinc, delete it and cite again.
-- **You make a whole citation bold or italic:** it stays that way and is still kept up to date. Bold or italic on only a part of it is lost when the citation next changes.
+- **You reword a citation:** your words stay from then on, and **Note folders** says so. The source stays in the reference list. To give the citation back to Zinc, delete it and cite again. Changing only spaces does not count as rewording.
+- **You make a whole citation bold or italic:** it stays that way and is still kept up to date. Bold or italic on only a part of it counts as rewording.
 - **You paste a citation in another style than the note's:** Zinc leaves it alone and says so. Cite again with the note's style, or change the style of the note.
-- **You paste more than 200 different citations at once:** Zinc brings the first 200 up to date, and the others when the note changes again.
 - **You type exactly what Zinc would write:** Zinc cannot tell it from its own text and keeps it up to date. About one reworded citation in a million also passes as Zinc's by chance. The note as it was is then in the folder of originals below.
 
 To use another style in one note, name it in the note's properties:
@@ -171,18 +170,23 @@ What Zinc leaves alone:
 - Citations whose item is not in your library. Their text stays, and **Note folders** names them.
 - Everything after a `%%` comment, a `$$` block or a `---` property list that is never closed.
 - Citations whose text holds code, tags, unescaped brackets or several lines.
+- Citations in a table row that is indented by four spaces or more. Some programs read such a line as code.
 - A note that changed while Zinc was working on it, or that another program keeps open for writing. Zinc tries again later.
 - Notes on a drive that cannot swap two files in one step, such as some network and USB drives, and files with more than one name (hard links). **Note folders** names them.
 
-Before Zinc changes a note, it saves the note as it was in its own data folder. Copies are removed after 30 days, or sooner when they take more than 200 MB together. The folder is:
+Before Zinc changes a note, it saves the note as it was in its own data folder:
 
 - **Windows:** `%LOCALAPPDATA%\zotero-next\note-originals`
 - **macOS:** `~/Library/Application Support/zotero-next/note-originals`
 - **Linux:** `~/.local/share/zotero-next/note-originals`
 
-Text that another program saves at the very moment Zinc updates a note goes back into the note. If that is not possible because the note has changed again, Zinc puts it in the folder above, with "unsaved" in its name, and says so under **Note folders**. When your notes are on another drive than Zinc's data folder, you may see a hidden file named `.zinc-old-...` next to a note for ten seconds.
+A note never leaves the drive it is on. When your notes are on another drive than this folder, or in an encrypted folder, Zinc keeps the copies in a hidden folder named `.zinc` at the top of the note folder, or beside a single watched file. If Zinc cannot make that folder, it does not change the note. A sync service copies the `.zinc` folder along with your notes.
 
-A single Markdown file can be watched too: choose it in the same window, click **Watch on Save** and switch **Safe Copy** to **In-Place**. Watched files are also refreshed while the Zinc window is closed. Files you watched before Zinc could do this wait until you choose **Also While Closed** in the same window.
+Copies are removed after 30 days, or sooner when they take more than 200 MB together.
+
+Text that another program saves at the very moment Zinc updates a note goes back into the note. If the note has a newer text by then, Zinc keeps the older one with the copies, with "unsaved" in its name, and says so under **Note folders**. Zinc never deletes these files: that is up to you. If they take more than 200 MB, Zinc stops changing notes until you delete some.
+
+A single Markdown file can be watched too: choose it in the same window, click **Watch on Save** and switch **Safe Copy** to **In-Place**. It is then also refreshed while the Zinc window is closed. Files you watched before Zinc could do this are refreshed only while the window is open. Choose **Also While Closed** beside a file to change that.
 
 ## Dragging items out of the app
 

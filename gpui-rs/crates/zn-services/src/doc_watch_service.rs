@@ -67,7 +67,7 @@ pub struct DocWatchEntry {
     pub last_error: Option<String>,
 }
 
-/// Persistable configuration subset of a [`DocWatchEntry`].
+/// A document to watch, as saved in the preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocWatchConfig {
     pub source_path: PathBuf,
@@ -76,6 +76,10 @@ pub struct DocWatchConfig {
     pub mode: DocWatchMode,
     #[serde(default)]
     pub paused: bool,
+    /// The user agreed that it is also refreshed while the Zinc window is closed. Documents watched
+    /// by versions that did not do so have no such field.
+    #[serde(default)]
+    pub while_closed: bool,
 }
 
 /// Actionable event emitted by [`DocWatchManager::poll`].
@@ -558,19 +562,6 @@ impl DocWatchManager {
         entry.mode = mode;
         entry.output_path = output_path_for_mode(&entry.source_path, mode);
         true
-    }
-
-    /// Exports the persistable configuration subset for every tracked document.
-    pub fn configs(&self) -> Vec<DocWatchConfig> {
-        self.entries
-            .iter()
-            .map(|entry| DocWatchConfig {
-                source_path: entry.source_path.clone(),
-                style_id: entry.style_id.clone(),
-                mode: entry.mode,
-                paused: entry.paused,
-            })
-            .collect()
     }
 
     /// Makes the active watches match the persisted `configs`. Watches that stay keep their state.
@@ -1133,18 +1124,22 @@ mod tests {
         let first = dir.file("paper.docx");
         let second = dir.file("notes.md");
 
-        let mut manager = DocWatchManager::new();
-        manager.watch(first.clone(), "apa".to_owned(), DocWatchMode::LiveCitedCopy);
-        manager.watch(
-            second.clone(),
-            "chicago-author-date".to_owned(),
-            DocWatchMode::InPlaceWhenUnlocked,
-        );
-        assert!(manager.set_paused(&second, true));
-
-        let configs = manager.configs();
-        assert_eq!(configs.len(), 2);
-
+        let configs = [
+            DocWatchConfig {
+                source_path: first.clone(),
+                style_id: "apa".to_owned(),
+                mode: DocWatchMode::LiveCitedCopy,
+                paused: false,
+                while_closed: true,
+            },
+            DocWatchConfig {
+                source_path: second.clone(),
+                style_id: "chicago-author-date".to_owned(),
+                mode: DocWatchMode::InPlaceWhenUnlocked,
+                paused: true,
+                while_closed: false,
+            },
+        ];
         let json = serde_json::to_string(&configs).expect("serialize configs");
         assert!(json.contains("\"live_cited_copy\""));
         assert!(json.contains("\"in_place_when_unlocked\""));
@@ -1155,7 +1150,6 @@ mod tests {
 
         let mut restored = DocWatchManager::new();
         restored.restore_configs(decoded);
-        assert_eq!(restored.configs(), configs);
         assert_eq!(restored.entries().len(), 2);
         assert!(!restored.entries()[0].paused);
         assert_eq!(

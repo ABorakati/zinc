@@ -365,7 +365,7 @@ impl DocumentScannerDialog {
             return None;
         }
         let entries = st.cite_watch_status.documents.clone();
-        let while_closed = st.watch_documents_while_closed;
+        let all_while_closed = documents.iter().all(|doc| doc.while_closed);
         let mut rows = Vec::with_capacity(documents.len());
         for (idx, doc) in documents.into_iter().enumerate() {
             let paused = doc.paused;
@@ -380,6 +380,12 @@ impl DocumentScannerDialog {
                 }
                 _ => format!("{} · watching on save", doc.style_id),
             };
+            let while_closed = doc.while_closed;
+            let status = if while_closed {
+                status
+            } else {
+                format!("{status} · only while Zinc is open")
+            };
             let name = doc
                 .source_path
                 .file_name()
@@ -391,6 +397,7 @@ impl DocumentScannerDialog {
                 DocWatchMode::InPlaceWhenUnlocked => ("In-Place", DocWatchMode::LiveCitedCopy),
             };
             let (for_mode, for_pause) = (doc.source_path.clone(), doc.source_path.clone());
+            let for_closed = doc.source_path.clone();
             let buttons = vec![
                 button(("doc-watch-mode", idx), mode_label, None, ButtonVariant::Outline, 22., theme)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -399,6 +406,25 @@ impl DocumentScannerDialog {
                         });
                     }))
                     .into_any_element(),
+                button(
+                    ("doc-watch-while-closed", idx),
+                    if while_closed { "Only While Open" } else { "Also While Closed" },
+                    None,
+                    ButtonVariant::Outline,
+                    22.,
+                    theme,
+                )
+                .debug_selector(move || format!("doc-watch-while-closed-{idx}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.state.update(cx, |st, cx| {
+                        st.update_watched_document(
+                            &for_closed,
+                            |doc| doc.while_closed = !while_closed,
+                            cx,
+                        );
+                    });
+                }))
+                .into_any_element(),
                 button(
                     ("doc-watch-pause", idx),
                     if paused { "Resume" } else { "Pause" },
@@ -423,38 +449,22 @@ impl DocumentScannerDialog {
             ];
             rows.push(watch_row(name, status, buttons, theme));
         }
-        let (hint, label) = if while_closed {
-            (
-                "Also refreshed while the Zinc window is closed.",
-                "Only While Open",
-            )
-        } else {
-            (
-                "Refreshed only while the Zinc window is open. New in this version: Zinc can go on after you close it.",
-                "Also While Closed",
-            )
-        };
-        let toggle = button(
-            "doc-watch-while-closed",
-            label,
-            None,
-            ButtonVariant::Outline,
-            22.,
-            theme,
-        )
-        .debug_selector(|| "doc-watch-while-closed".into())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.state.update(cx, |st, cx| {
-                st.set_watch_documents_while_closed(!while_closed, cx);
-            });
-        }));
         let list = watch_list(
             "doc-scan-watched-list",
             "Watched manuscripts (auto-refresh on save)",
             rows,
             theme,
         );
-        Some(list.child(hint_row(hint, toggle.into_any_element(), theme)))
+        Some(list.when(!all_while_closed, |list| {
+            list.child(
+                div()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        "New: Zinc can also refresh a document while its window is closed. Choose \"Also While Closed\" for the ones you want.",
+                    ),
+            )
+        }))
     }
 
     /// Folders of Markdown notes whose citation links and reference lists are kept current.

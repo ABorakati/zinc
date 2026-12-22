@@ -280,7 +280,6 @@ impl AppState {
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
                 edge_cite_sidebar_width: self.edge_cite_sidebar_width,
                 watched_documents: self.watched_documents.clone(),
-                watch_documents_while_closed: self.watch_documents_while_closed,
                 watched_note_folders: self.watched_note_folders.clone(),
                 read_aloud: self.read_aloud.clone(),
                 last_seen_version: self.last_seen_version.clone(),
@@ -433,8 +432,8 @@ pub fn prefs_path() -> Option<PathBuf> {
     platform_config_dir("zotero-next-gpui").map(|dir| dir.join("prefs.json"))
 }
 
-/// What the saved preferences say to watch while Zinc is closed; `None` when they cannot be read. Reads one small file
-/// and opens no library.
+/// What the saved preferences say to watch while Zinc is closed; `None` when they cannot be read.
+/// Reads one small file and opens no library.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn saved_cite_watch_config() -> Option<zn_services::CiteWatchConfig> {
     let raw = std::fs::read(prefs_path()?).ok()?;
