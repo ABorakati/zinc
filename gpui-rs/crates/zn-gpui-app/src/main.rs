@@ -2923,6 +2923,7 @@ fn main() {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use gpui::WindowDecorations;
 
     struct LibraryDirs {
         root: PathBuf,
