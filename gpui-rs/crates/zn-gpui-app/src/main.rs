@@ -1319,7 +1319,7 @@ fn open_main_window(
                 // Watched documents and note folders stay current after the window closes. On
                 // macOS the app itself keeps running then.
                 let watching = !cfg!(target_os = "macos")
-                    && state_close.read(cx).is_watching_documents();
+                    && state_close.read(cx).watches_while_closed();
 
                 match bg_mode {
                     zn_services::BackgroundServiceMode::HeadlessDaemon => {

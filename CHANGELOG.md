@@ -15,7 +15,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 - **Citing in Word with Zinc closed:** the Word add-in starts only Zinc's citation engine, in the background, instead of opening the whole app.
-- **Watched documents** are also refreshed while the Zinc window is closed. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
+- **Watched documents** can also be refreshed while the Zinc window is closed. For documents you already watch, turn it on with **Also While Closed** in **Tools > Scan Document Citations**. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
 
 ### Fixed
 - **Citing with Zinc closed:** the Citation Manager finds every item in your library instead of the first 60, and **Insert** pastes into your document. While it is open, Word and the browser can still reach Zinc's background service.

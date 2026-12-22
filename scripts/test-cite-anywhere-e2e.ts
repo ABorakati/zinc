@@ -34,13 +34,12 @@ function wrapCitationHtmlWithAnchor(formattedHtml: string, items: AnchorItem[]):
 
 function extractCitationAnchorsFromHtml(html: string): Array<{ href: string; items: AnchorItem[] }> {
 	const out: Array<{ href: string; items: AnchorItem[] }> = [];
-	const re = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*#zn-cite:v1:[^"]*)"|'([^']*#zn-cite:v1:[^']*)')[^>]*>/gi;
+	const re = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*#zn-cite:(?:\d+:)?v1:[^"]*)"|'([^']*#zn-cite:(?:\d+:)?v1:[^']*)')[^>]*>/gi;
 	let m: RegExpExecArray | null;
 	while ((m = re.exec(html)) !== null) {
 		const rawHref = m[1] ?? m[2] ?? "";
-		const idx = rawHref.indexOf("#zn-cite:v1:");
-		if (idx < 0) continue;
-		const payload = rawHref.slice(idx + "#zn-cite:v1:".length);
+		// Links from Markdown notes carry a checksum before the version.
+		const payload = rawHref.replace(/^.*?#zn-cite:(?:\d+:)?v1:/, "");
 		const items = payload
 			.split(";")
 			.map((s) => s.trim())
@@ -71,7 +70,7 @@ function refreshHtmlWithFormattedClusters(
 ): { html: string; replacedCount: number; updatedBibliography: boolean } {
 	let idx = 0;
 	const replaced = html.replace(
-		/(<a\b[^>]*\bhref\s*=\s*(?:"[^"]*#zn-cite:v1:[^"]*"|'[^']*#zn-cite:v1:[^']*')[^>]*>)([\s\S]*?)(<\/a>)/gi,
+		/(<a\b[^>]*\bhref\s*=\s*(?:"[^"]*#zn-cite:(?:\d+:)?v1:[^"]*"|'[^']*#zn-cite:(?:\d+:)?v1:[^']*')[^>]*>)([\s\S]*?)(<\/a>)/gi,
 		(_full, open: string, inner: string, close: string) => {
 			const next = formattedClusters[idx++];
 			return `${open}${next ?? inner}${close}`;

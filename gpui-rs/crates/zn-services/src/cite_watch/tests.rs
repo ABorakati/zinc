@@ -11,10 +11,11 @@ use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 
 use super::*;
-use crate::doc_watch_service::{DocWatchMode, NOTE_QUIET_MS, replace_unchanged};
+use crate::doc_watch_service::{DocWatchMode, NOTE_QUIET_MS};
+use crate::note_write::KEEP_DISPLACED_MS;
 
-const LINK: &str = "[x](https://x.org#zn-cite:v1:smith2020)";
-const FRESH_LINK: &str = "[(Smith, 2020)](https://x.org#zn-cite:v1:smith2020)";
+const LINK: &str = "[x](https://x.org#zn-cite:442695:v1:smith2020)";
+const FRESH_LINK: &str = "[(Smith, 2020)](https://x.org#zn-cite:427161:v1:smith2020)";
 
 /// A library and a vault in a temporary folder, and an engine with a clock of its own.
 struct Bench {
@@ -41,7 +42,8 @@ impl Bench {
         add_item(&db, "smith2020", "Smith", "Hepatic resection", "2020");
         add_item(&db, "jones2021", "Jones", "Trial design", "2021");
         add_item(&db, "", "Keyless", "Added a moment ago", "2023");
-        let engine = CiteWatchEngine::new(library, Arc::new(CiteRuntime::new()));
+        let engine =
+            CiteWatchEngine::new(library, Arc::new(CiteRuntime::new()), dir.join("originals"));
         Self {
             dir,
             vault,
@@ -203,20 +205,9 @@ fn windows_line_endings_byte_order_mark_and_permissions_survive() {
     assert!(!text.ends_with('\n'));
     #[cfg(unix)]
     assert_eq!(mode(), 0o640);
+    bench.wait(KEEP_DISPLACED_MS + 500);
     let names: Vec<_> = fs::read_dir(&bench.vault).unwrap().flatten().map(|e| e.file_name()).collect();
     assert_eq!(names, ["Crlf.md"], "a temporary file was left behind");
-}
-
-#[test]
-fn an_edit_between_reading_and_writing_wins() {
-    let bench = Bench::new();
-    let note = bench.write("Note.md", "as read");
-    fs::write(&note, "typed meanwhile").unwrap();
-    assert_eq!(replace_unchanged(&note, b"as read", b"new").unwrap(), None);
-    assert_eq!(read(&note), "typed meanwhile");
-    assert_eq!(fs::read_dir(&bench.vault).unwrap().count(), 1);
-    assert!(replace_unchanged(&note, b"typed meanwhile", b"new").unwrap().is_some());
-    assert_eq!(read(&note), "new");
 }
 
 #[test]
@@ -242,6 +233,171 @@ fn a_save_while_zinc_formats_the_note_is_kept_and_formatted_later() {
     assert_eq!(read(&note), format!("{FRESH_LINK} typed meanwhile"));
 }
 
+fn original_texts(bench: &Bench) -> Vec<String> {
+    let copies = fs::read_dir(bench.dir.join("originals")).into_iter().flatten().flatten();
+    let mut texts: Vec<String> = copies
+        .filter(|copy| !copy.file_name().as_encoded_bytes().starts_with(b"."))
+        .map(|copy| read(&copy.path()))
+        .collect();
+    texts.sort();
+    texts
+}
+
+#[test]
+fn the_text_from_before_each_change_is_kept_outside_the_vault() {
+    let mut bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    bench.write("Plain.md", "nothing to do");
+    bench.engine.configure(bench.config());
+    bench.settle();
+    let second = format!("{LINK} {FRESH_LINK}");
+    fs::write(&note, &second).unwrap();
+    bench.settle();
+    assert_eq!(original_texts(&bench), [LINK.to_owned(), second]);
+}
+
+/// A program that appends to a note through a file it keeps open loses none of its lines.
+#[test]
+fn a_note_that_stays_open_in_another_program_waits_and_is_then_formatted() {
+    use std::io::Write as _;
+    let mut bench = Bench::new();
+    let note = bench.write("Log.md", "");
+    let mut open = fs::OpenOptions::new().append(true).open(&note).unwrap();
+    writeln!(open, "{LINK} first line").unwrap();
+    bench.engine.configure(bench.config());
+    bench.settle();
+    writeln!(open, "second line").unwrap();
+    bench.settle();
+    assert_eq!(read(&note), format!("{LINK} first line\nsecond line\n"));
+    assert!(bench.problems()[0].contains("open"), "{:?}", bench.problems());
+    drop(open);
+    bench.settle();
+    assert_eq!(read(&note), format!("{FRESH_LINK} first line\nsecond line\n"));
+    assert!(bench.problems().is_empty());
+}
+
+#[test]
+fn a_folder_removed_or_paused_during_an_update_is_not_written() {
+    let mut bench = Bench::new();
+    let notes: Vec<PathBuf> = (0..5).map(|n| bench.write(&format!("{n}.md"), LINK)).collect();
+    bench.engine.configure(bench.config());
+    // Removed after the notes were read and one of them was about to be written.
+    let gate = bench.engine.gate.clone();
+    bench.engine.before_write =
+        Some(Box::new(move |_| gate.set(&CiteWatchConfig::default())));
+    bench.settle();
+    assert!(notes.iter().all(|note| read(note) == LINK));
+    assert!(original_texts(&bench).is_empty());
+    // Watched again, the notes are done.
+    bench.engine.before_write = None;
+    bench.engine.configure(bench.config());
+    bench.settle();
+    assert!(notes.iter().all(|note| read(note) == FRESH_LINK));
+}
+
+#[test]
+fn nothing_is_written_after_a_running_service_was_told_to_stop_watching() {
+    let bench = Bench::new();
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    let notes: Vec<PathBuf> = (0..300)
+        .map(|n| {
+            let note = bench.write(&format!("{n}.md"), LINK);
+            fs::File::options().write(true).open(&note).unwrap().set_modified(old).unwrap();
+            note
+        })
+        .collect();
+    let service = CiteWatchService::start(
+        bench.dir.join("library.sqlite"),
+        Arc::new(CiteRuntime::new()),
+        bench.dir.join("watch.lock"),
+        bench.dir.join("originals"),
+        bench.config(),
+    )
+    .unwrap();
+    let done = || notes.iter().filter(|note| read(note) == FRESH_LINK).count();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while done() == 0 {
+        assert!(Instant::now() < deadline, "nothing was updated");
+    }
+    service.configure(CiteWatchConfig::default());
+    let at_removal = done();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(done(), at_removal);
+    assert!(at_removal < notes.len(), "all notes were done before the folder was removed");
+}
+
+/// A drive that stops answering holds up the thread for as long as it likes, but not the window.
+#[test]
+fn removing_and_closing_do_not_wait_for_a_stuck_drive() {
+    let bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    fs::File::options().write(true).open(&note).unwrap().set_modified(old).unwrap();
+    let mut engine = CiteWatchEngine::new(
+        bench.dir.join("library.sqlite"),
+        Arc::new(CiteRuntime::new()),
+        bench.dir.join("originals"),
+    );
+    let (stuck, is_stuck) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    engine.writer.swap = Box::new(move |_, _| {
+        stuck.send(()).ok();
+        answered.recv().ok();
+        Err(std::io::ErrorKind::TimedOut.into())
+    });
+    let lock = bench.dir.join("watch.lock");
+    let service = CiteWatchService::start_engine(engine, lock, bench.config()).unwrap();
+    is_stuck.recv_timeout(Duration::from_secs(10)).expect("the write is stuck");
+    let started = Instant::now();
+    service.configure(CiteWatchConfig::default());
+    assert!(started.elapsed() < Duration::from_secs(1), "remove: {:?}", started.elapsed());
+    let started = Instant::now();
+    drop(service);
+    assert!(started.elapsed() < Duration::from_secs(1), "close: {:?}", started.elapsed());
+    drop(answer);
+}
+
+/// Two computers with different libraries share one file through a sync service.
+#[test]
+fn two_computers_do_not_rewrite_a_watched_document_forever() {
+    let mut first = Bench::new();
+    let mut second = Bench::new();
+    second
+        .db
+        .execute(
+            "UPDATE items SET data = replace(data, '\"2020\"', '\"2019\"') WHERE data LIKE ?",
+            &[SqlValue::Text("%Hepatic%".to_owned())],
+        )
+        .unwrap();
+    let note = first.write("Paper.md", LINK);
+    let config = CiteWatchConfig {
+        documents: vec![DocWatchConfig {
+            source_path: note.clone(),
+            style_id: "apa".to_owned(),
+            mode: DocWatchMode::InPlaceWhenUnlocked,
+            paused: false,
+        }],
+        ..CiteWatchConfig::default()
+    };
+    first.engine.configure(config.clone());
+    second.engine.configure(config);
+    let mut texts = Vec::new();
+    for _ in 0..8 {
+        first.settle();
+        second.settle();
+        texts.push(read(&note));
+    }
+    assert!(texts[0].contains("2019"), "both computers wrote: {}", texts[0]);
+    let written = fs::metadata(&note).unwrap().modified().unwrap();
+    first.settle();
+    second.settle();
+    assert_eq!(fs::metadata(&note).unwrap().modified().unwrap(), written, "{texts:?}");
+    let stopped = [&first, &second]
+        .iter()
+        .any(|bench| bench.engine.status().documents[0].last_error.is_some());
+    assert!(stopped, "one of them says why it stopped");
+}
+
 #[test]
 fn a_program_that_undoes_the_update_is_not_fought() {
     let mut bench = Bench::new();
@@ -262,15 +418,15 @@ fn a_program_that_undoes_the_update_is_not_fought() {
 #[test]
 fn unknown_keys_are_reported_until_the_library_has_them() {
     let mut bench = Bench::new();
-    let note = bench.write("Note.md", &format!("{LINK} [old text](#zn-cite:v1:brown2022)\n"));
+    let note = bench.write("Note.md", &format!("{LINK} [old text](#zn-cite:548101:v1:brown2022)\n"));
     bench.engine.configure(bench.config());
     bench.settle();
-    assert_eq!(read(&note), format!("{FRESH_LINK} [old text](#zn-cite:v1:brown2022)\n"));
+    assert_eq!(read(&note), format!("{FRESH_LINK} [old text](#zn-cite:548101:v1:brown2022)\n"));
     assert_eq!(bench.problems(), ["Note.md: line 1: \"brown2022\" is not in your library"]);
 
     add_item(&bench.db, "brown2022", "Brown", "Later work", "2022");
     bench.settle();
-    assert_eq!(read(&note), format!("{FRESH_LINK} [(Brown, 2022)](#zn-cite:v1:brown2022)\n"));
+    assert_eq!(read(&note), format!("{FRESH_LINK} [(Brown, 2022)](#zn-cite:166564:v1:brown2022)\n"));
     assert!(bench.problems().is_empty());
 }
 
@@ -352,6 +508,7 @@ fn only_one_service_works_and_the_next_takes_over() {
             bench.dir.join("library.sqlite"),
             Arc::new(CiteRuntime::new()),
             bench.dir.join("watch.lock"),
+            bench.dir.join("originals"),
             bench.config(),
         )
         .unwrap()

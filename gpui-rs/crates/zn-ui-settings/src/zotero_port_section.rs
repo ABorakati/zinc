@@ -626,7 +626,7 @@ pub(crate) fn render_zotero_port_row(
             },
         );
 
-        let watching = state.read(cx).is_watching_documents();
+        let watching = state.read(cx).watches_while_closed();
         let engine_on = compat.engine_on_demand_enabled();
         let engine_start = zn_services::on_demand::engine_start_when_on();
         let st_engine = state.clone();

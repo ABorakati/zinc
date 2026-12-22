@@ -1367,6 +1367,10 @@ pub struct PersistedPrefs {
     /// Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts refreshed automatically on save.
     #[serde(default)]
     pub watched_documents: Vec<zn_services::DocWatchConfig>,
+    /// Also refresh `watched_documents` while the Zinc window is closed. Off in preferences from
+    /// versions that did so only while it was open, until the user turns it on.
+    #[serde(default)]
+    pub watch_documents_while_closed: bool,
     /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
     #[serde(default)]
     pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
@@ -1389,7 +1393,11 @@ impl PersistedPrefs {
     /// What to watch, for the background engine that runs while Zinc is closed.
     pub fn cite_watch_config(&self) -> zn_services::CiteWatchConfig {
         zn_services::CiteWatchConfig {
-            documents: self.watched_documents.clone(),
+            documents: if self.watch_documents_while_closed {
+                self.watched_documents.clone()
+            } else {
+                Vec::new()
+            },
             folders: self.watched_note_folders.clone(),
             default_style: self.cite_style.clone(),
             include_paper_urls: self.cite_paper_article_urls,
@@ -1485,6 +1493,7 @@ impl Default for PersistedPrefs {
             universal_picker_edge_tab_enabled: false,
             edge_cite_sidebar_width: default_edge_cite_sidebar_width(),
             watched_documents: Vec::new(),
+            watch_documents_while_closed: false,
             watched_note_folders: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
             last_seen_version: None,

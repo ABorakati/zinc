@@ -209,6 +209,7 @@ pub fn is_markdown_path(path: &Path) -> bool {
 
 /// Whether a document watched in `mode` is a note Zinc refreshes inside the file itself, leaving
 /// Pandoc citations as typed, instead of replacing its markers with formatted text.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_note_kept_in_place(path: &Path, mode: DocWatchMode) -> bool {
     mode == DocWatchMode::InPlaceWhenUnlocked
         && (is_markdown_path(path)
@@ -321,55 +322,6 @@ fn cleanup_temp_file(path: &Path) {
 /// into place, returning `fnv1a_hash(bytes)`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> std::io::Result<u64> {
-    let tmp_path = write_temp_sibling(dest, bytes, None)?;
-    if let Err(err) = std::fs::rename(&tmp_path, dest) {
-        cleanup_temp_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(fnv1a_hash(bytes))
-}
-
-/// Atomically replaces the contents of `path`, which the caller read as `expected`, keeping its
-/// permissions. Returns the new file's `(mtime_nanos, byte_len)`, or `None` without touching the
-/// file when somebody else changed it since it was read.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn replace_unchanged(
-    path: &Path,
-    expected: &[u8],
-    bytes: &[u8],
-) -> std::io::Result<Option<(u128, u64)>> {
-    // Renaming over a symbolic link would replace the link and leave its target stale.
-    let path = &std::fs::canonicalize(path)?;
-    let permissions = std::fs::metadata(path)?.permissions();
-    if permissions.readonly() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "the file is read-only",
-        ));
-    }
-    let tmp_path = write_temp_sibling(path, bytes, Some(permissions))?;
-    let replaced = (|| {
-        let stamp = metadata_stamp(&std::fs::metadata(&tmp_path)?);
-        // The last thing before the rename, so an edit made while formatting is never lost.
-        if std::fs::read(path)? != expected {
-            return Ok(None);
-        }
-        std::fs::rename(&tmp_path, path)?;
-        Ok(Some(stamp))
-    })();
-    if !matches!(replaced, Ok(Some(_))) {
-        cleanup_temp_file(&tmp_path);
-    }
-    replaced
-}
-
-/// Writes and syncs `bytes` to a new temporary file next to `dest`, with `permissions` if given.
-#[cfg(not(target_arch = "wasm32"))]
-fn write_temp_sibling(
-    dest: &Path,
-    bytes: &[u8],
-    permissions: Option<std::fs::Permissions>,
-) -> std::io::Result<PathBuf> {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let dir = dest
@@ -390,10 +342,6 @@ fn write_temp_sibling(
         .open(&tmp_path)?;
 
     let write_res = (|| -> std::io::Result<()> {
-        // Before the contents, so a private file is never readable by others.
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
         file.write_all(bytes)?;
         file.sync_all()
     })();
@@ -403,7 +351,13 @@ fn write_temp_sibling(
         cleanup_temp_file(&tmp_path);
         return Err(err);
     }
-    Ok(tmp_path)
+
+    if let Err(err) = std::fs::rename(&tmp_path, dest) {
+        cleanup_temp_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(fnv1a_hash(bytes))
 }
 
 /// Manages a collection of watched documents and polls them for settled save events.

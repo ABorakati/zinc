@@ -280,6 +280,7 @@ impl AppState {
                 universal_picker_edge_tab_enabled: self.universal_picker_edge_tab_enabled,
                 edge_cite_sidebar_width: self.edge_cite_sidebar_width,
                 watched_documents: self.watched_documents.clone(),
+                watch_documents_while_closed: self.watch_documents_while_closed,
                 watched_note_folders: self.watched_note_folders.clone(),
                 read_aloud: self.read_aloud.clone(),
                 last_seen_version: self.last_seen_version.clone(),
@@ -432,7 +433,7 @@ pub fn prefs_path() -> Option<PathBuf> {
     platform_config_dir("zotero-next-gpui").map(|dir| dir.join("prefs.json"))
 }
 
-/// What the saved preferences say to watch; `None` when they cannot be read. Reads one small file
+/// What the saved preferences say to watch while Zinc is closed; `None` when they cannot be read. Reads one small file
 /// and opens no library.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn saved_cite_watch_config() -> Option<zn_services::CiteWatchConfig> {
@@ -441,8 +442,8 @@ pub fn saved_cite_watch_config() -> Option<zn_services::CiteWatchConfig> {
     Some(prefs.cite_watch_config())
 }
 
-/// Whether the saved preferences have a document or note folder that is watched and not paused, so
-/// the background engine has work to do while Zinc is closed.
+/// Whether the saved preferences have a document or note folder to watch while Zinc is closed, so
+/// the background engine has work to do.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn saved_prefs_watch_documents() -> bool {
     saved_cite_watch_config().is_some_and(|config| config.is_active())

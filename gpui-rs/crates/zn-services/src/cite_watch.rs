@@ -14,7 +14,8 @@
 //! - a note is touched only after it was left alone for [`NOTE_QUIET_MS`], only when it holds a Zinc
 //!   citation link or reference list, and only when the result differs
 //!   ([`zn_cite_runtime::CiteRuntime::refresh_note`]);
-//! - it is compared with what was read right before it is replaced ([`replace_unchanged`]);
+//! - the original is saved in Zinc's data folder first, and the new text is swapped in so that a
+//!   save at the same moment is never lost ([`crate::note_write`]);
 //! - when another program puts a note back to what Zinc just updated it from, Zinc stops there, so
 //!   two programs never take turns rewriting a file.
 
@@ -79,6 +80,9 @@ pub struct CiteWatchStatus {
     pub active: bool,
     pub documents: Vec<DocWatchEntry>,
     pub folders: Vec<CiteFolderStatus>,
+    /// Where text is that another program saved while Zinc updated a note, when it could not go
+    /// back into the note.
+    pub notices: Vec<String>,
 }
 
 /// A watched document was brought up to date.
@@ -97,13 +101,12 @@ mod tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::fs::{self, File, Metadata};
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-    use std::thread::JoinHandle;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, mpsc};
     use std::time::{Duration, Instant, SystemTime};
 
     use anyhow::{Context as _, Result, bail};
@@ -122,8 +125,8 @@ mod native {
     use crate::doc_watch_service::{
         DocFileMeta, DocWatchManager, DocWatchMode, DocWatchPollEvent, NOTE_QUIET_MS,
         atomic_write_bytes, fnv1a_hash, is_markdown_path, is_note_kept_in_place, metadata_stamp,
-        replace_unchanged,
     };
+    use crate::note_write::{Change, NoteWriter, Replaced, is_left_behind, left_behind_in};
 
     /// Larger Markdown files are exports and logs, not notes.
     pub const MAX_NOTE_BYTES: u64 = 4 * 1024 * 1024;
@@ -139,8 +142,12 @@ mod native {
     /// How long loaded library items are kept for the next note.
     const LIBRARY_KEEP_MS: u64 = 60_000;
     const LISTED_PROBLEMS: usize = 5;
+    const IN_USE: &str = "another program has it open, so Zinc waits";
+    const UNDONE: &str = "another program undid Zinc's update, so Zinc left it";
     /// How often the service looks whether the Zinc that does the watching has ended.
     const LOCK_RETRY: Duration = Duration::from_secs(2);
+    /// The longest the window waits for a write or for the thread to end.
+    const UI_WAIT: Duration = Duration::from_millis(400);
 
     // -------------------------------------------------------------------------
     // Library
@@ -240,9 +247,25 @@ mod native {
         /// The file has to be read, once it has been left alone since this time.
         changed_ms: Option<u64>,
         maintained: bool,
-        /// Hash of the text Zinc's last update of this file started from.
-        updated_from: Option<u64>,
+        updated_from: UpdatedFrom,
         problem: Option<String>,
+    }
+
+    /// Hashes of the texts Zinc's last updates of a file started from. When the file is back at one
+    /// of them, another program or another computer undid the update, and doing it again would go on
+    /// forever.
+    #[derive(Default)]
+    struct UpdatedFrom(VecDeque<u64>);
+
+    impl UpdatedFrom {
+        fn has(&self, hash: u64) -> bool {
+            self.0.contains(&hash)
+        }
+
+        fn add(&mut self, hash: u64) {
+            self.0.truncate(15);
+            self.0.push_front(hash);
+        }
     }
 
     struct Folder {
@@ -283,21 +306,22 @@ mod native {
         /// Have every note Zinc keeps current refreshed again.
         fn recheck(&mut self) {
             for note in self.notes.values_mut().filter(|note| note.maintained) {
-                note.updated_from = None;
+                note.updated_from = UpdatedFrom::default();
                 note.changed_ms.get_or_insert(0);
             }
             self.next_walk_ms = 0;
         }
 
-        /// Look for new, changed and removed notes.
-        fn walk(&mut self, now_ms: u64, skip: &[PathBuf], stop: &AtomicBool) {
+        /// Look for new, changed and removed notes. Returns files earlier runs of Zinc left there.
+        fn walk(&mut self, now_ms: u64, skip: &[PathBuf], stop: &AtomicBool) -> Vec<PathBuf> {
+            let mut left_behind = Vec::new();
             let started = Instant::now();
             self.walks += 1;
             let first = self.walks == 1;
             let walk = self.walks;
             let notes = &mut self.notes;
             let walked = fs::canonicalize(&self.config.path).and_then(|root| {
-                walk_notes(&root, skip, stop, &mut |path, meta| {
+                walk_notes(&root, skip, stop, &mut left_behind, &mut |path, meta| {
                     let stamp = metadata_stamp(meta);
                     let note = notes.entry(path).or_default();
                     note.walk = walk;
@@ -326,6 +350,7 @@ mod native {
                 // A drive that is not connected: keep what is known for when it is back.
                 Err(err) => self.error = Some(err.to_string()),
             }
+            left_behind
         }
 
         /// The notes that changed and have been left alone since.
@@ -372,10 +397,12 @@ mod native {
 
     /// Call `visit` with every Markdown file below `root`. Hidden entries, symbolic links and the
     /// files and folders in `skip` are left out; folders that cannot be read are passed over.
+    /// Files that Zinc may have left there are added to `left_behind`.
     fn walk_notes(
         root: &Path,
         skip: &[PathBuf],
         stop: &AtomicBool,
+        left_behind: &mut Vec<PathBuf>,
         visit: &mut dyn FnMut(PathBuf, &Metadata),
     ) -> std::io::Result<()> {
         let mut folders = Vec::new();
@@ -387,6 +414,10 @@ mod native {
                 }
                 let name = entry.file_name();
                 let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_file() && is_left_behind(&name) {
+                    left_behind.push(entry.path());
+                    continue;
+                }
                 let wanted = kind.is_dir() || (kind.is_file() && is_markdown_path(Path::new(&name)));
                 if !wanted || name.as_encoded_bytes().starts_with(b".") {
                     continue;
@@ -472,6 +503,50 @@ mod native {
     // Engine
     // -------------------------------------------------------------------------
 
+    /// The folders and documents that may be written to right now.
+    #[derive(Clone, Default)]
+    pub(super) struct Gate(Arc<GateState>);
+
+    #[derive(Default)]
+    struct GateState {
+        /// Never held while a file is read or written.
+        open: Mutex<HashSet<PathBuf>>,
+        /// Held while a file changes.
+        writing: Mutex<()>,
+    }
+
+    impl Gate {
+        /// Let through what `config` watches, and nothing else. A write that is going on is waited
+        /// for, so nothing `config` leaves out is touched once this returns. Only a drive that has
+        /// stopped answering takes longer than [`UI_WAIT`]; the window is not held up by it.
+        pub(super) fn set(&self, config: &CiteWatchConfig) {
+            let documents = config.documents.iter().filter(|doc| !doc.paused);
+            let folders = config.folders.iter().filter(|folder| !folder.paused);
+            let open = documents
+                .map(|doc| doc.source_path.clone())
+                .chain(folders.map(|folder| folder.path.clone()))
+                .collect();
+            *self.0.open.lock().unwrap_or_else(|e| e.into_inner()) = open;
+            let deadline = Instant::now() + UI_WAIT;
+            while matches!(self.0.writing.try_lock(), Err(TryLockError::WouldBlock))
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn is_open(&self, path: &Path) -> bool {
+            let open = self.0.open.lock().unwrap_or_else(|e| e.into_inner());
+            open.contains(path)
+        }
+
+        /// Whoever changes a file of `path` holds this meanwhile.
+        fn pass(&self, path: &Path) -> Option<MutexGuard<'_, ()>> {
+            let writing = self.0.writing.lock().unwrap_or_else(|e| e.into_inner());
+            self.is_open(path).then_some(writing)
+        }
+    }
+
     /// The work itself, driven by [`CiteWatchEngine::tick`] with an explicit clock.
     pub struct CiteWatchEngine {
         runtime: Arc<CiteRuntime>,
@@ -480,6 +555,12 @@ mod native {
         documents: DocWatchManager,
         folders: Vec<Folder>,
         next_document_ms: u64,
+        documents_updated_from: HashMap<PathBuf, UpdatedFrom>,
+        pub(super) writer: NoteWriter,
+        /// What earlier runs left in Zinc's own folder was looked for.
+        adopted: bool,
+        notices: Vec<String>,
+        pub(super) gate: Gate,
         /// Checked between files, so closing Zinc never waits for a slow drive.
         stop: Arc<AtomicBool>,
         /// Called with a note that was read and is about to be written.
@@ -488,7 +569,8 @@ mod native {
     }
 
     impl CiteWatchEngine {
-        pub fn new(library: PathBuf, runtime: Arc<CiteRuntime>) -> Self {
+        /// `originals` is the folder that keeps the text of notes from before they were changed.
+        pub fn new(library: PathBuf, runtime: Arc<CiteRuntime>, originals: PathBuf) -> Self {
             Self {
                 runtime,
                 library: Library::new(library),
@@ -496,6 +578,11 @@ mod native {
                 documents: DocWatchManager::new(),
                 folders: Vec::new(),
                 next_document_ms: 0,
+                documents_updated_from: HashMap::new(),
+                writer: NoteWriter::new(originals),
+                adopted: false,
+                notices: Vec::new(),
+                gate: Gate::default(),
                 stop: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 before_write: None,
@@ -504,6 +591,13 @@ mod native {
 
         /// Watch what `config` says from now on. What stays watched keeps its state.
         pub fn configure(&mut self, config: CiteWatchConfig) {
+            self.gate.set(&config);
+            self.apply(config);
+        }
+
+        /// [`CiteWatchEngine::configure`] for a gate that was set when `config` was handed in, and
+        /// may have been set again since.
+        fn apply(&mut self, config: CiteWatchConfig) {
             let restyled = config.default_style != self.config.default_style
                 || config.include_paper_urls != self.config.include_paper_urls;
             self.runtime
@@ -522,7 +616,14 @@ mod native {
                         && modified(&output).is_some_and(|at| modified(&doc.source_path) > Some(at))
                 };
                 if catch_up {
-                    self.documents.recheck(&doc.source_path);
+                    self.recheck_document(&doc.source_path);
+                }
+                if let Some(folder) = doc.source_path.parent()
+                    && !self.config.documents.contains(doc)
+                {
+                    for file in left_behind_in(folder) {
+                        self.writer.adopt(file, 0);
+                    }
                 }
             }
 
@@ -547,14 +648,26 @@ mod native {
             self.config = config;
         }
 
+        fn recheck_document(&mut self, path: &Path) {
+            self.documents_updated_from.remove(path);
+            self.documents.recheck(path);
+        }
+
         /// Scan a watched document at the next tick, without waiting for a change.
         pub fn scan_now(&mut self, path: &Path) {
+            self.documents_updated_from.remove(path);
             self.documents.trigger_scan_now(path);
             self.next_document_ms = 0;
         }
 
         /// Do everything that is due at `now_ms`; returns the documents brought up to date.
         pub fn tick(&mut self, now_ms: u64) -> Vec<CiteDocumentUpdate> {
+            if !self.adopted {
+                self.adopted = true;
+                self.writer.adopt_own(now_ms);
+            }
+            let notices = self.writer.settle(now_ms, |owner| self.gate.pass(owner));
+            self.notices.extend(notices);
             if !self.config.is_active() {
                 return Vec::new();
             }
@@ -563,9 +676,9 @@ mod native {
                 for folder in &mut self.folders {
                     folder.recheck();
                 }
-                for doc in &self.config.documents {
+                for doc in self.config.documents.clone() {
                     if is_note_kept_in_place(&doc.source_path, doc.mode) {
-                        self.documents.recheck(&doc.source_path);
+                        self.recheck_document(&doc.source_path);
                     }
                 }
             }
@@ -586,6 +699,7 @@ mod native {
             folders
                 .map(|folder| folder.next_walk_ms)
                 .chain(documents)
+                .chain(self.writer.next_ms())
                 .min()
                 .map_or(LIBRARY_KEEP_MS, |at| at.saturating_sub(now_ms).max(50))
         }
@@ -595,6 +709,7 @@ mod native {
                 active: true,
                 documents: self.documents.entries().to_vec(),
                 folders: self.folders.iter().map(Folder::status).collect(),
+                notices: self.notices.clone(),
             }
         }
 
@@ -648,7 +763,7 @@ mod native {
             }
         }
 
-        /// `None` when the document changed while it was being formatted.
+        /// `None` when the document changed, or stopped being watched, while it was being formatted.
         fn scan_document(
             &mut self,
             source: &Path,
@@ -688,15 +803,41 @@ mod native {
                     return Ok(Some(done));
                 }
             };
+            let read_hash = fnv1a_hash(&bytes);
+            let in_place = mode == DocWatchMode::InPlaceWhenUnlocked;
+            let updated_from = self.documents_updated_from.get(source);
+            if in_place && updated_from.is_some_and(|texts| texts.has(read_hash)) {
+                done.hash = read_hash;
+                done.problem = Some(UNDONE.to_owned());
+                return Ok(Some(done));
+            }
             done.wrote = true;
             done.hash = fnv1a_hash(&new);
-            let written = match mode {
-                DocWatchMode::LiveCitedCopy => atomic_write_bytes(output, &new).map(|_| true),
-                DocWatchMode::InPlaceWhenUnlocked => {
-                    replace_unchanged(source, &bytes, &new).map(|stamp| stamp.is_some())
+            let permit = || self.gate.pass(source);
+            let written = if in_place {
+                let change = Change {
+                    owner: source,
+                    note: source,
+                    expected: &bytes,
+                    new: &new,
+                    now_ms,
+                };
+                self.writer
+                    .replace(&change, permit)
+                    .map(|replaced| matches!(replaced, Replaced::Done(_)))
+            } else {
+                match permit() {
+                    Some(_permit) => atomic_write_bytes(output, &new).map(|_| true),
+                    None => Ok(false),
                 }
             }
             .with_context(|| format!("failed to write {}", output.display()))?;
+            if in_place && written {
+                self.documents_updated_from
+                    .entry(source.to_path_buf())
+                    .or_default()
+                    .add(read_hash);
+            }
             Ok(written.then_some(done))
         }
 
@@ -725,7 +866,9 @@ mod native {
                 }
                 let mut skip = documents.clone();
                 skip.extend(roots.iter().flatten().filter(|&r| Some(r) != roots[at].as_ref()).cloned());
-                folder.walk(now_ms, &skip, &self.stop);
+                for file in folder.walk(now_ms, &skip, &self.stop) {
+                    self.writer.adopt(file, now_ms);
+                }
                 due.extend(folder.due(now_ms).into_iter().map(|path| (at, path)));
             }
             // Read first: the library is loaded only when some note needs it.
@@ -781,8 +924,10 @@ mod native {
                 let Some(note) = folder.notes.get_mut(&path) else {
                     continue;
                 };
-                if self.stop.load(Ordering::Relaxed) {
-                    return;
+                if !self.gate.is_open(&folder.config.path) {
+                    // Removed or paused: what is left is done if the folder is watched again.
+                    note.changed_ms = Some(now_ms);
+                    continue;
                 }
                 let style = match folder.config.style_id.trim() {
                     "" => &self.config.default_style,
@@ -799,21 +944,31 @@ mod native {
                 note.problem = problem_text(&refresh);
                 let Some(new) = refresh.text else { continue };
                 let read_hash = fnv1a_hash(text.as_bytes());
-                if note.updated_from == Some(read_hash) {
-                    note.problem =
-                        Some("another program undid Zinc's update, so Zinc left it".to_owned());
+                if note.updated_from.has(read_hash) {
+                    note.problem = Some(UNDONE.to_owned());
                     continue;
                 }
                 #[cfg(test)]
                 if let Some(before_write) = &mut self.before_write {
                     before_write(&path);
                 }
-                match replace_unchanged(&path, text.as_bytes(), new.as_bytes()) {
-                    Ok(Some(stamp)) => {
+                let change = Change {
+                    owner: &folder.config.path,
+                    note: &path,
+                    expected: text.as_bytes(),
+                    new: new.as_bytes(),
+                    now_ms,
+                };
+                match self.writer.replace(&change, || self.gate.pass(change.owner)) {
+                    Ok(Replaced::Done(stamp)) => {
                         note.stamp = stamp;
-                        note.updated_from = Some(read_hash);
+                        note.updated_from.add(read_hash);
                     }
-                    Ok(None) => note.changed_ms = Some(now_ms),
+                    Ok(Replaced::Changed | Replaced::NotAllowed) => note.changed_ms = Some(now_ms),
+                    Ok(Replaced::InUse) => {
+                        note.changed_ms = Some(now_ms);
+                        note.problem = Some(IN_USE.to_owned());
+                    }
                     Err(err) => note.problem = Some(format!("cannot be updated: {err}")),
                 }
             }
@@ -846,6 +1001,7 @@ mod native {
     struct Shared {
         mailbox: Mutex<Mailbox>,
         wake: Condvar,
+        gate: Gate,
         stop: Arc<AtomicBool>,
     }
 
@@ -867,7 +1023,8 @@ mod native {
     /// A [`CiteWatchEngine`] on its own thread, working while it holds the lock file.
     pub struct CiteWatchService {
         shared: Arc<Shared>,
-        thread: Option<JoinHandle<()>>,
+        /// Closed when the thread ends.
+        ended: mpsc::Receiver<()>,
     }
 
     impl CiteWatchService {
@@ -875,28 +1032,43 @@ mod native {
             library: PathBuf,
             runtime: Arc<CiteRuntime>,
             lock_path: PathBuf,
+            originals: PathBuf,
             config: CiteWatchConfig,
         ) -> std::io::Result<Self> {
-            let mut engine = CiteWatchEngine::new(library, runtime);
+            let engine = CiteWatchEngine::new(library, runtime, originals);
+            Self::start_engine(engine, lock_path, config)
+        }
+
+        pub(super) fn start_engine(
+            mut engine: CiteWatchEngine,
+            lock_path: PathBuf,
+            config: CiteWatchConfig,
+        ) -> std::io::Result<Self> {
+            engine.gate.set(&config);
             let shared = Arc::new(Shared {
                 mailbox: Mutex::new(Mailbox {
                     config: Some(config),
                     ..Mailbox::default()
                 }),
                 wake: Condvar::new(),
+                gate: engine.gate.clone(),
                 stop: Arc::clone(&engine.stop),
             });
             let for_thread = Arc::clone(&shared);
-            let thread = std::thread::Builder::new()
+            let (running, ended) = mpsc::channel();
+            std::thread::Builder::new()
                 .name("zn-cite-watch".to_owned())
-                .spawn(move || run(&for_thread, &mut engine, &lock_path))?;
-            Ok(Self {
-                shared,
-                thread: Some(thread),
-            })
+                .spawn(move || {
+                    run(&for_thread, &mut engine, &lock_path);
+                    drop(engine);
+                    drop(running);
+                })?;
+            Ok(Self { shared, ended })
         }
 
+        /// Watch what `config` says. Once this returns, nothing it leaves out is written to.
         pub fn configure(&self, config: CiteWatchConfig) {
+            self.shared.gate.set(&config);
             self.shared.mailbox().config = Some(config);
             self.shared.wake.notify_all();
         }
@@ -918,15 +1090,15 @@ mod native {
     }
 
     impl Drop for CiteWatchService {
+        /// Nothing is written once this returns. A thread that does not end in time, because a drive
+        /// does not answer or it is formatting a large document, ends by itself later.
         fn drop(&mut self) {
-            {
-                let _mailbox = self.shared.mailbox();
-                self.shared.stop.store(true, Ordering::Relaxed);
-            }
+            self.shared.gate.set(&CiteWatchConfig::default());
+            self.shared.stop.store(true, Ordering::Relaxed);
+            // Taking the lock once makes sure the thread is waiting or has yet to look at `stop`.
+            drop(self.shared.mailbox());
             self.shared.wake.notify_all();
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
+            let _ = self.ended.recv_timeout(UI_WAIT);
         }
     }
 
@@ -953,7 +1125,7 @@ mod native {
         let mut lock = None;
         let mut wait = Duration::ZERO;
         loop {
-            {
+            let (config, scan_now) = {
                 let mut mailbox = shared.mailbox();
                 if !wait.is_zero() && mailbox.config.is_none() && mailbox.scan_now.is_empty() {
                     if shared.stop.load(Ordering::Relaxed) {
@@ -965,15 +1137,17 @@ mod native {
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
                 }
-                if shared.stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Some(config) = mailbox.config.take() {
-                    engine.configure(config);
-                }
-                for path in mailbox.scan_now.drain(..) {
-                    engine.scan_now(&path);
-                }
+                (mailbox.config.take(), std::mem::take(&mut mailbox.scan_now))
+            };
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            // Both look at files, so the window must be able to use the mailbox meanwhile.
+            if let Some(config) = config {
+                engine.apply(config);
+            }
+            for path in scan_now {
+                engine.scan_now(&path);
             }
             if lock.is_none() {
                 lock = try_hold(lock_path).unwrap_or_else(|err| {

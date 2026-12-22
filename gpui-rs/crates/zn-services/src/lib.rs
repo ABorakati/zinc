@@ -31,6 +31,8 @@ pub mod integrations;
 pub mod listen_sockets;
 pub mod live_bib_service;
 pub mod local_auth;
+#[cfg(not(target_arch = "wasm32"))]
+mod note_write;
 pub mod oauth_and_mendeley;
 pub mod proxies;
 pub mod sync_service;
@@ -255,6 +257,14 @@ pub struct ServicesManager {
     watched_folder: Option<WatchedFolderService>,
     #[cfg(not(target_arch = "wasm32"))]
     cite_watch: Option<CiteWatchService>,
+}
+
+/// Where the text of notes from before Zinc changed them is kept: `zotero-next/note-originals` in
+/// the user's local data folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_originals_dir() -> PathBuf {
+    let data = zn_base::util::platform_dirs::local_data_dir(&Default::default());
+    PathBuf::from(data).join("zotero-next").join("note-originals")
 }
 
 impl Default for ServicesManager {
@@ -965,6 +975,7 @@ impl ServicesManager {
             PathBuf::from(library),
             Arc::clone(self.ui_selection.cite_runtime()),
             settings_file_path().with_file_name("cite-watch.lock"),
+            note_originals_dir(),
             config,
         ) {
             Ok(watch) => self.cite_watch = Some(watch),

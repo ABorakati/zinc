@@ -38,6 +38,14 @@ ureq.workspace = true
 zn-connector-host.workspace = true
 velopack = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# Swaps a note with its new version in one step and copies its extended attributes.
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# The same with `ReplaceFileW`.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Asks whether this user may replace Zinc.app before a silent Velopack update.
 libc = { workspace = true, optional = true }

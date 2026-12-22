@@ -3594,6 +3594,12 @@
   "repository": "https://github.com/rust-lang/stacker/"
  },
  {
+  "name": "pulldown-cmark",
+  "version": "0.13.6",
+  "license": "MIT",
+  "repository": "https://github.com/raphlinus/pulldown-cmark"
+ },
+ {
   "name": "pulley-interpreter",
   "version": "50.0.3",
   "license": "Apache-2.0 WITH LLVM-exception",
@@ -4954,6 +4960,12 @@
   "version": "0.9.0",
   "license": "MIT/Apache-2.0",
   "repository": "https://github.com/open-i18n/rust-unic/"
+ },
+ {
+  "name": "unicase",
+  "version": "2.10.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/seanmonstar/unicase"
  },
  {
   "name": "unicode-bidi",
