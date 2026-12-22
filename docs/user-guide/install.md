@@ -39,6 +39,16 @@ Zinc updates itself in place via Velopack ([Updates](updates.md)) when the AppIm
 
 ## macOS
 
+Zinc runs on Apple Silicon Macs with macOS 13 or later. With [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask aborakati/tap/zinc
+```
+
+Then start at step 2 below. Zinc updates itself, so you do not need `brew upgrade`. To remove the app, run `brew uninstall --cask zinc`.
+
+Without Homebrew:
+
 1. Download `Zinc-osx-arm64-Setup.pkg` and run it (or unzip `Zinc-osx-arm64-Portable.zip` and drag **Zinc.app** to `/Applications`).
 2. Because the build is ad-hoc signed rather than Apple-notarized yet, approve the first launch in Gatekeeper: right-click **Zinc.app** → **Open** → **Open**. On macOS 15+, try opening it once, then open **System Settings → Privacy & Security** and click **Open Anyway**.
 3. Follow First-Run Setup to open or import a library and configure connectors.
@@ -113,7 +123,7 @@ The steps below are written for the agent.
      ```
 
    - **Linux**: move `Zinc-linux-x64.AppImage` to a permanent folder the user agrees to (for example `~/AppImages/Zinc-linux-x64.AppImage` or `~/Applications/Zinc-linux-x64.AppImage`) and run `chmod +x` on it. Optionally check whether `libwebkit2gtk-4.1.so.0` is installed (`ldconfig -p | grep libwebkit2gtk-4.1`); if missing, mention it as optional for embedded web tabs — never install system packages without asking.
-   - **macOS**: either install the `.pkg` with user confirmation or unzip `Zinc-osx-arm64-Portable.zip` into `/Applications/Zinc.app`:
+   - **macOS**: if `brew` is installed, run `brew install --cask aborakati/tap/zinc` (no download needed). Otherwise install the `.pkg` with user confirmation or unzip `Zinc-osx-arm64-Portable.zip` into `/Applications/Zinc.app`:
 
      ```sh
      ditto -xk <temporary folder>/Zinc-osx-arm64-Portable.zip /tmp/zinc-mac

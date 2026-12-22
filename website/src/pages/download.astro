@@ -132,7 +132,7 @@ const agentPrompt = (url: string) => `Install Zinc (desktop app and/or Zinc Web)
 					<div class="card">
 						<div class="card-head"><span>ZN {version}</span><span>macOS 13+ (Apple Silicon)</span></div>
 						<ol class="card-steps">
-							<li><div><strong>Install the package or portable app.</strong><p>Run <code>Zinc-osx-arm64-Setup.pkg</code>, or unzip <code>Zinc-osx-arm64-Portable.zip</code> and drag <strong>Zinc.app</strong> into <code>/Applications</code>.</p></div></li>
+							<li><div><strong>Install with Homebrew, the package or the portable app.</strong><p>Run <code>brew install --cask aborakati/tap/zinc</code>. Without Homebrew, run <code>Zinc-osx-arm64-Setup.pkg</code>, or unzip <code>Zinc-osx-arm64-Portable.zip</code> and drag <strong>Zinc.app</strong> into <code>/Applications</code>.</p></div></li>
 							<li><div><strong>Approve first launch in Gatekeeper.</strong><p>Right-click <strong>Zinc.app</strong> → <strong>Open</strong> → <strong>Open</strong>. On macOS 15+, try opening it once, then open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong> (or run <code>xattr -dr com.apple.quarantine /Applications/Zinc.app</code>).</p></div></li>
 							<li><div><strong>Connect browsers and editors.</strong><p>Use Zinc Web (Chrome, Edge, Firefox) or Zotero Connector on port <code>23119</code>, LibreOffice/WordCraft on <code>23116</code>, and <code>Cmd+Shift+Y</code> for Quick Cite Anywhere.</p></div></li>
 						</ol>
