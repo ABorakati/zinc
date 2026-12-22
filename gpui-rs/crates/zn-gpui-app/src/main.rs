@@ -954,13 +954,13 @@ fn launch_standalone_edge_sidebar(
     app_state.update(cx, |st, _cx| {
         st.suppress_startup_connector_prompt();
         st.set_rich_clipboard_writer(std::sync::Arc::new(
-            zn_gpui_app::rich_clipboard::write_plain_and_html,
+            zn_clipboard::write_plain_and_html,
         ));
         st.set_rich_clipboard_reader(std::sync::Arc::new(
-            zn_gpui_app::rich_clipboard::read_plain_and_html,
+            zn_clipboard::read_plain_and_html,
         ));
         st.set_system_paste_fn(std::sync::Arc::new(
-            zn_gpui_app::rich_clipboard::paste_into_previous_window,
+            zn_gpui_app::paste_into_previous_window,
         ));
         st.universal_picker_edge_tab_enabled = true;
     });
@@ -1990,13 +1990,13 @@ fn finish_startup_with_state(
         app_state.update(cx, |st, cx| {
             st.suppress_startup_connector_prompt();
             st.set_rich_clipboard_writer(std::sync::Arc::new(
-                zn_gpui_app::rich_clipboard::write_plain_and_html,
+                zn_clipboard::write_plain_and_html,
             ));
             st.set_rich_clipboard_reader(std::sync::Arc::new(
-                zn_gpui_app::rich_clipboard::read_plain_and_html,
+                zn_clipboard::read_plain_and_html,
             ));
             st.set_system_paste_fn(std::sync::Arc::new(
-                zn_gpui_app::rich_clipboard::paste_into_previous_window,
+                zn_gpui_app::paste_into_previous_window,
             ));
             st.set_foreground_app_fn(std::sync::Arc::new(move || source_app.clone()));
             st.open_universal_cite_picker(cx);
@@ -2616,9 +2616,9 @@ fn main() {
     // Keeps one copy on the clipboard after the Zinc that made it has closed. Runs first: it is
     // started at every copy, and needs nothing below.
     #[cfg(target_os = "linux")]
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == zn_gpui_app::clipboard_owner::OWNER_ARG)
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == zn_clipboard::clipboard_owner::OWNER_ARG)
     {
-        std::process::exit(zn_gpui_app::clipboard_owner::run());
+        std::process::exit(zn_clipboard::clipboard_owner::run());
     }
 
     // One-shot AOT compiler fast-path: compiles `translator_guest.wasm.gz` to a native `.cwasm`

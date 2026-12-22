@@ -13,6 +13,9 @@
 //!   installed.
 //! - **wasm32 / headless**: No-op (`false`), leaving GPUI's built-in plain-text clipboard active.
 
+#[cfg(target_os = "linux")]
+pub mod clipboard_owner;
+
 use std::ffi::OsStr;
 
 /// Native Linux clipboard backend selected from display environment variables.
@@ -70,18 +73,43 @@ pub const fn wayland_paste_evdev_sequence() -> [(i32, u32); 4] {
 /// Resolve the persisted Wayland XDG `RemoteDesktop` portal restore-token file path alongside
 /// `prefs.json` (`<prefs_dir>/remote-desktop-token`).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn remote_desktop_token_path() -> Option<std::path::PathBuf> {
-    remote_desktop_token_path_from_prefs(zn_ui_state::backend::prefs_path().as_deref())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn remote_desktop_token_path_from_prefs(
+pub fn remote_desktop_token_path(
     prefs_file: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
     prefs_file
         .and_then(|p| p.parent())
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(|dir| dir.join("remote-desktop-token"))
+}
+
+/// Build a byte-exact Windows `CF_HTML` ("HTML Format") 0.9 document wrapping `fragment`.
+///
+/// Offsets in the ASCII header are byte offsets into the resulting UTF-8 payload,
+/// matching `gpui-ui/src/features/cfhtml.ts` and Microsoft's HTML Clipboard Format spec.
+pub fn build_cf_html(fragment: &str) -> Vec<u8> {
+    const PRE: &str = "<html><body><!--StartFragment-->";
+    const POST: &str = "<!--EndFragment--></body></html>";
+
+    // Fixed-width 10-digit ASCII header: length is always 105 bytes.
+    let head_len = format!(
+        "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
+        0, 0, 0, 0
+    )
+    .len();
+
+    let start_html = head_len;
+    let start_frag = head_len + PRE.len();
+    let end_frag = start_frag + fragment.len();
+    let end_html = end_frag + POST.len();
+
+    let mut out = String::with_capacity(end_html);
+    out.push_str(&format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n"
+    ));
+    out.push_str(PRE);
+    out.push_str(fragment);
+    out.push_str(POST);
+    out.into_bytes()
 }
 
 /// Extract the HTML fragment (or full HTML body) from a Windows `CF_HTML` clipboard payload.
@@ -177,7 +205,13 @@ pub fn write_plain_and_html(plain: &str, html: Option<&str>) -> bool {
 /// previously focused writing application. Returns `true` iff the OS paste event was dispatched;
 /// returns `false` cleanly on `wasm32`, headless tests, or Wayland compositors blocking synthetic
 /// input so the UI can show a graceful `"Copied — press Ctrl+V"` hint.
-pub fn paste_into_previous_window() -> bool {
+///
+/// `prefs_path` is Zinc's `prefs.json`; on Wayland the portal's restore token is kept next to it.
+#[cfg_attr(
+    not(all(target_os = "linux", not(target_arch = "wasm32"))),
+    allow(unused_variables, reason = "only the Wayland portal keeps a token")
+)]
+pub fn paste_into_previous_window(prefs_path: Option<&std::path::Path>) -> bool {
     #[cfg(all(target_os = "windows", not(target_arch = "wasm32")))]
     {
         windows::paste()
@@ -188,7 +222,7 @@ pub fn paste_into_previous_window() -> bool {
     }
     #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
     {
-        linux::paste()
+        linux::paste(prefs_path)
     }
     #[cfg(not(any(
         all(target_os = "windows", not(target_arch = "wasm32")),
@@ -205,7 +239,7 @@ mod windows {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
-    use crate::win_native::build_cf_html;
+    use super::build_cf_html;
 
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
@@ -502,6 +536,7 @@ mod macos {
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 mod linux {
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
@@ -548,8 +583,8 @@ mod linux {
         }
     }
 
-    fn load_remote_desktop_restore_token() -> Option<String> {
-        let path = super::remote_desktop_token_path()?;
+    fn load_remote_desktop_restore_token(path: Option<&Path>) -> Option<String> {
+        let path = path?;
         let raw = std::fs::read_to_string(path).ok()?;
         let token = raw.trim();
         if token.is_empty() {
@@ -559,12 +594,12 @@ mod linux {
         }
     }
 
-    fn save_remote_desktop_restore_token(token: &str) {
+    fn save_remote_desktop_restore_token(path: Option<&Path>, token: &str) {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return;
         }
-        let Some(path) = super::remote_desktop_token_path() else {
+        let Some(path) = path else {
             return;
         };
         if let Some(parent) = path.parent()
@@ -580,7 +615,7 @@ mod linux {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .open(&path)
+            .open(path)
         {
             Ok(mut file) => {
                 if let Err(err) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
@@ -680,7 +715,9 @@ mod linux {
         None
     }
 
-    fn create_wayland_remote_desktop_session() -> Result<WaylandRemoteDesktopSession, PortalError> {
+    fn create_wayland_remote_desktop_session(
+        token_path: Option<&Path>,
+    ) -> Result<WaylandRemoteDesktopSession, PortalError> {
         let conn =
             zbus::blocking::Connection::session().map_err(|e| PortalError::Other(e.to_string()))?;
         let proxy = zbus::blocking::Proxy::new(
@@ -722,7 +759,7 @@ mod linux {
 
         let select_token = format!("{base}_select");
         let saved_restore_token = if version >= 2 {
-            load_remote_desktop_restore_token()
+            load_remote_desktop_restore_token(token_path)
         } else {
             None
         };
@@ -758,7 +795,7 @@ mod linux {
         };
 
         if let Some(new_token) = extract_result_string(&mut start_results, "restore_token") {
-            save_remote_desktop_restore_token(&new_token);
+            save_remote_desktop_restore_token(token_path, &new_token);
         }
 
         Ok(WaylandRemoteDesktopSession { conn, session_path })
@@ -786,7 +823,7 @@ mod linux {
         Ok(())
     }
 
-    fn paste_via_wayland_remote_desktop() -> bool {
+    fn paste_via_wayland_remote_desktop(prefs_path: Option<&Path>) -> bool {
         let cache = REMOTE_DESKTOP_SESSION.get_or_init(|| Mutex::new(None));
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -804,7 +841,8 @@ mod linux {
             }
         }
 
-        match create_wayland_remote_desktop_session() {
+        let token_path = super::remote_desktop_token_path(prefs_path);
+        match create_wayland_remote_desktop_session(token_path.as_deref()) {
             Ok(session) => match send_ctrl_v_on_session(&session) {
                 Ok(()) => {
                     *guard = Some(session);
@@ -831,7 +869,7 @@ mod linux {
         }
     }
 
-    pub(super) fn paste() -> bool {
+    pub(super) fn paste(prefs_path: Option<&Path>) -> bool {
         if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
             return false;
         }
@@ -841,7 +879,7 @@ mod linux {
             if run_cmd_ok("wtype", &["-M", "ctrl", "-k", "v", "-m", "ctrl"]) {
                 return true;
             }
-            if paste_via_wayland_remote_desktop() {
+            if paste_via_wayland_remote_desktop(prefs_path) {
                 return true;
             }
             if run_cmd_ok("ydotool", &["key", "29:1", "47:1", "47:0", "29:0"]) {
@@ -944,8 +982,50 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        LinuxClipboardBackend, extract_cf_html_fragment, select_linux_clipboard_backend,
+        LinuxClipboardBackend, build_cf_html, extract_cf_html_fragment,
+        select_linux_clipboard_backend,
     };
+
+    fn parse_offset(doc: &str, name: &str) -> usize {
+        let prefix = format!("{name}:");
+        let line = doc
+            .lines()
+            .find(|l| l.starts_with(&prefix))
+            .expect("missing CF_HTML header line");
+        line[prefix.len()..].trim().parse::<usize>().unwrap()
+    }
+
+    #[test]
+    fn build_cf_html_has_byte_exact_offsets_for_utf8() {
+        let fragment = "<div class=\"csl-entry\">Patel, D. (2026). <i>Quiet Paper — Café “Test”</i>.</div>";
+        let bytes = build_cf_html(fragment);
+        let doc = std::str::from_utf8(&bytes).expect("valid utf8");
+
+        assert!(doc.starts_with("Version:0.9\r\n"));
+        let start_html = parse_offset(doc, "StartHTML");
+        let end_html = parse_offset(doc, "EndHTML");
+        let start_frag = parse_offset(doc, "StartFragment");
+        let end_frag = parse_offset(doc, "EndFragment");
+
+        assert_eq!(end_html, bytes.len());
+        assert_eq!(
+            &bytes[start_frag..end_frag],
+            fragment.as_bytes(),
+            "StartFragment..EndFragment must slice the exact UTF-8 fragment"
+        );
+        let html_slice = std::str::from_utf8(&bytes[start_html..end_html]).unwrap();
+        assert!(html_slice.starts_with("<html><body><!--StartFragment-->"));
+        assert!(html_slice.ends_with("<!--EndFragment--></body></html>"));
+    }
+
+    #[test]
+    fn build_cf_html_handles_empty_fragment() {
+        let bytes = build_cf_html("");
+        let doc = std::str::from_utf8(&bytes).unwrap();
+        let start_frag = parse_offset(doc, "StartFragment");
+        let end_frag = parse_offset(doc, "EndFragment");
+        assert_eq!(start_frag, end_frag);
+    }
 
     #[test]
     fn extract_cf_html_fragment_parses_header_offsets_and_falls_back_cleanly() {
@@ -992,7 +1072,7 @@ mod tests {
 
     #[test]
     fn paste_into_previous_window_is_noop_in_tests() {
-        assert!(!super::paste_into_previous_window());
+        assert!(!super::paste_into_previous_window(None));
     }
 
     #[test]
@@ -1009,28 +1089,17 @@ mod tests {
         use std::path::{Path, PathBuf};
 
         assert_eq!(
-            super::remote_desktop_token_path_from_prefs(Some(Path::new(
+            super::remote_desktop_token_path(Some(Path::new(
                 "/home/user/.config/zinc/prefs.json"
             ))),
             Some(PathBuf::from(
                 "/home/user/.config/zinc/remote-desktop-token"
             ))
         );
-        assert_eq!(super::remote_desktop_token_path_from_prefs(None), None);
+        assert_eq!(super::remote_desktop_token_path(None), None);
         assert_eq!(
-            super::remote_desktop_token_path_from_prefs(Some(Path::new("prefs.json"))),
+            super::remote_desktop_token_path(Some(Path::new("prefs.json"))),
             None
-        );
-
-        let prefs = zn_ui_state::backend::prefs_path();
-        let token = super::remote_desktop_token_path();
-        assert_eq!(
-            token,
-            prefs
-                .as_deref()
-                .and_then(|p| p.parent())
-                .filter(|d| !d.as_os_str().is_empty())
-                .map(|d| d.join("remote-desktop-token"))
         );
     }
 

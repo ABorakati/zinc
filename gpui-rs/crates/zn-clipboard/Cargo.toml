@@ -1,0 +1,22 @@
+[package]
+name = "zn-clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zinc's rich-text clipboard: formatted and plain copies that outlive the app, and pasting them."
+
+[target.'cfg(target_os = "linux")'.dependencies]
+log.workspace = true
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+x11rb = { version = "0.13", default-features = false }
+# Copies that outlive Zinc on Wayland (`clipboard_owner`). GPUI already builds these three.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard", "std"] }
+
+[lints]
+workspace = true

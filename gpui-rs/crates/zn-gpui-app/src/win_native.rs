@@ -5,7 +5,6 @@
 //! - `apply_window_icon`: DPI-aware titlebar / taskbar / Alt-Tab window icon via `user32.dll`.
 //! - `begin_ole_quick_copy_drag`: Native OLE `DoDragDrop` offering `CF_UNICODETEXT` + `CF_HTML`
 //!   so users can drag Quick Copy citations directly into Word, Google Docs, or any editor.
-//! - `build_cf_html`: Byte-exact Microsoft `CF_HTML` 0.9 envelope builder.
 //! - `force_show_and_lift`: Lifts the Zinc HWND above console launchers on startup.
 //! - `set_window_topmost_by_title`: Pins or unpins a titled Zinc HWND in Win32 `HWND_TOPMOST`.
 //!
@@ -24,37 +23,6 @@ pub const fn rgb_to_colorref(rgb: u32) -> u32 {
     (b << 16) | (g << 8) | r
 }
 
-/// Build a byte-exact Windows `CF_HTML` ("HTML Format") 0.9 document wrapping `fragment`.
-///
-/// Offsets in the ASCII header are byte offsets into the resulting UTF-8 payload,
-/// matching `gpui-ui/src/features/cfhtml.ts` and Microsoft's HTML Clipboard Format spec.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub fn build_cf_html(fragment: &str) -> Vec<u8> {
-    const PRE: &str = "<html><body><!--StartFragment-->";
-    const POST: &str = "<!--EndFragment--></body></html>";
-
-    // Fixed-width 10-digit ASCII header: length is always 105 bytes.
-    let head_len = format!(
-        "Version:0.9\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\nStartFragment:{:010}\r\nEndFragment:{:010}\r\n",
-        0, 0, 0, 0
-    )
-    .len();
-
-    let start_html = head_len;
-    let start_frag = head_len + PRE.len();
-    let end_frag = start_frag + fragment.len();
-    let end_html = end_frag + POST.len();
-
-    let mut out = String::with_capacity(end_html);
-    out.push_str(&format!(
-        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n"
-    ));
-    out.push_str(PRE);
-    out.push_str(fragment);
-    out.push_str(POST);
-    out.into_bytes()
-}
-
 #[cfg(target_os = "windows")]
 #[allow(
     unsafe_op_in_unsafe_fn,
@@ -69,7 +37,9 @@ mod imp {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    use super::{build_cf_html, rgb_to_colorref};
+    use zn_clipboard::build_cf_html;
+
+    use super::rgb_to_colorref;
 
     // -------------------------------------------------------------------------
     // Shared Win32 types & constants
@@ -1147,16 +1117,7 @@ pub fn set_window_topmost_by_title(title_prefix: &str, topmost: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_cf_html, rgb_to_colorref};
-
-    fn parse_offset(doc: &str, name: &str) -> usize {
-        let prefix = format!("{name}:");
-        let line = doc
-            .lines()
-            .find(|l| l.starts_with(&prefix))
-            .expect("missing CF_HTML header line");
-        line[prefix.len()..].trim().parse::<usize>().unwrap()
-    }
+    use super::rgb_to_colorref;
 
     #[test]
     fn rgb_to_colorref_swaps_red_and_blue() {
@@ -1164,37 +1125,5 @@ mod tests {
         assert_eq!(rgb_to_colorref(0x2F6FDC), 0x00DC6F2F);
         assert_eq!(rgb_to_colorref(0xFFFFFF), 0x00FFFFFF);
         assert_eq!(rgb_to_colorref(0x000000), 0x00000000);
-    }
-
-    #[test]
-    fn build_cf_html_has_byte_exact_offsets_for_utf8() {
-        let fragment = "<div class=\"csl-entry\">Patel, D. (2026). <i>Quiet Paper — Café “Test”</i>.</div>";
-        let bytes = build_cf_html(fragment);
-        let doc = std::str::from_utf8(&bytes).expect("valid utf8");
-
-        assert!(doc.starts_with("Version:0.9\r\n"));
-        let start_html = parse_offset(doc, "StartHTML");
-        let end_html = parse_offset(doc, "EndHTML");
-        let start_frag = parse_offset(doc, "StartFragment");
-        let end_frag = parse_offset(doc, "EndFragment");
-
-        assert_eq!(end_html, bytes.len());
-        assert_eq!(
-            &bytes[start_frag..end_frag],
-            fragment.as_bytes(),
-            "StartFragment..EndFragment must slice the exact UTF-8 fragment"
-        );
-        let html_slice = std::str::from_utf8(&bytes[start_html..end_html]).unwrap();
-        assert!(html_slice.starts_with("<html><body><!--StartFragment-->"));
-        assert!(html_slice.ends_with("<!--EndFragment--></body></html>"));
-    }
-
-    #[test]
-    fn build_cf_html_handles_empty_fragment() {
-        let bytes = build_cf_html("");
-        let doc = std::str::from_utf8(&bytes).unwrap();
-        let start_frag = parse_offset(doc, "StartFragment");
-        let end_frag = parse_offset(doc, "EndFragment");
-        assert_eq!(start_frag, end_frag);
     }
 }
