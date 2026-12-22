@@ -444,6 +444,8 @@ pub struct AppState {
     cite_rt: CiteRuntimeState,
     /// Documents whose citations are refreshed after each save.
     pub watched_documents: Vec<zn_services::DocWatchConfig>,
+    /// The watched documents are also refreshed while the window is closed.
+    pub watch_documents_while_closed: bool,
     /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
     pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
     /// How the watched documents and folders are doing.
@@ -1469,6 +1471,7 @@ impl AppState {
             },
             cite_rt: CiteRuntimeState::default(),
             watched_documents: prefs.watched_documents,
+            watch_documents_while_closed: prefs.watch_documents_while_closed,
             watched_note_folders: prefs.watched_note_folders,
             cite_watch_status: zn_services::CiteWatchStatus::default(),
             services_rt: ServicesRuntimeState::default(),

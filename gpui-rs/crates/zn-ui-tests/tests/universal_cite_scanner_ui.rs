@@ -1664,7 +1664,7 @@ fn note_folder_added_in_the_scanner_is_kept_current_paused_and_restored(cx: &mut
     state.update(vcx, |s, cx| s.open_document_scanner(cx));
     draw_view(vcx, &overlay, 1024., 820.);
     assert!(vcx.debug_bounds("note-folder-pause-0").is_none(), "off until a folder is added");
-    assert!(vcx.read(|cx| !state.read(cx).is_watching_documents()));
+    assert!(vcx.read(|cx| !state.read(cx).watches_while_closed()));
 
     state.update(vcx, |s, cx| s.watch_note_folder(vault.clone(), "apa".into(), cx));
     wait_for_watch(&state, vcx, |_| {
@@ -1686,7 +1686,41 @@ fn note_folder_added_in_the_scanner_is_kept_current_paused_and_restored(cx: &mut
 
     click_selector(vcx, &overlay, "note-folder-remove-0", 1024., 820.);
     assert!(vcx.debug_bounds("note-folder-pause-0").is_none());
-    assert!(vcx.read(|cx| !state.read(cx).is_watching_documents()));
+    assert!(vcx.read(|cx| !state.read(cx).watches_while_closed()));
+}
+
+/// Documents watched since before Zinc did this with its window closed wait for the user's yes.
+#[gpui::test]
+fn documents_watched_before_the_upgrade_are_refreshed_only_while_open(cx: &mut TestAppContext) {
+    let (state, fixture, _env) = open_seeded_state(cx, "watch-upgrade");
+    let watched = |path: &str| zn_services::DocWatchConfig {
+        source_path: fixture.dir.join(path),
+        style_id: "apa".into(),
+        mode: DocWatchMode::InPlaceWhenUnlocked,
+        paused: false,
+    };
+    let old = zn_ui_state::PersistedPrefs {
+        watched_documents: vec![watched("Old.md")],
+        ..Default::default()
+    };
+    let mut old = serde_json::to_value(&old).unwrap();
+    old.as_object_mut().unwrap().remove("watch_documents_while_closed");
+    let old: zn_ui_state::PersistedPrefs = serde_json::from_value(old).unwrap();
+    assert!(!old.cite_watch_config().is_active());
+
+    let st = state.clone();
+    let (overlay, vcx) = cx.add_window_view(move |_, cx| OverlayHostView::new(st, cx));
+    state.update(vcx, |s, cx| {
+        s.watched_documents = old.watched_documents;
+        s.watch_documents_while_closed = old.watch_documents_while_closed;
+        s.open_document_scanner(cx);
+    });
+    assert!(vcx.read(|cx| !state.read(cx).watches_while_closed()));
+    click_selector(vcx, &overlay, "doc-watch-while-closed", 1024., 820.);
+    assert!(vcx.read(|cx| state.read(cx).watches_while_closed()));
+    assert!(zn_ui_state::backend::saved_prefs_watch_documents());
+    click_selector(vcx, &overlay, "doc-watch-while-closed", 1024., 820.);
+    assert!(!zn_ui_state::backend::saved_prefs_watch_documents());
 }
 
 #[gpui::test]

@@ -121,7 +121,9 @@ What Zinc leaves alone:
 - Code, math, properties, comments, `[[wikilinks]]` and `![[embeds]]`.
 - Hidden folders (`.obsidian`, `.trash`, `.git`), linked folders, notes over 4 MB, and cloud files that are not on this computer.
 - Citations whose item is not in your library. Their text stays, and **Note folders** names them.
-- A note that changed while Zinc was working on it. Zinc tries again once you stop typing.
+- Everything after a `%%` comment, a `$$` block or a `---` property list that is never closed.
+- Citations whose text holds code, tags, unescaped brackets or several lines.
+- A note that changed while Zinc was working on it, or that another program keeps open for writing. Zinc tries again later.
 - Notes on a drive that cannot swap two files in one step, such as some network and USB drives, and files with more than one name (hard links). **Note folders** names them.
 
 Before Zinc changes a note, it saves the note as it was in its own data folder. Copies are removed after 30 days, or sooner when they take more than 200 MB together. The folder is:
@@ -130,9 +132,9 @@ Before Zinc changes a note, it saves the note as it was in its own data folder. 
 - **macOS:** `~/Library/Application Support/zotero-next/note-originals`
 - **Linux:** `~/.local/share/zotero-next/note-originals`
 
-For ten seconds after a change, a hidden file named `.zinc-old-...` stays next to the note. It catches text that another program saves at the same moment. If that text cannot go back into the note, Zinc puts it in the folder above with "unsaved" in its name, and **Note folders** says so.
+Text that another program saves at the very moment Zinc updates a note goes back into the note. If that is not possible because the note has changed again, Zinc puts it in the folder above, with "unsaved" in its name, and says so under **Note folders**. When your notes are on another drive than Zinc's data folder, you may see a hidden file named `.zinc-old-...` next to a note for ten seconds.
 
-A single Markdown file can be watched too: choose it in the same window, click **Watch on Save** and switch **Safe Copy** to **In-Place**.
+A single Markdown file can be watched too: choose it in the same window, click **Watch on Save** and switch **Safe Copy** to **In-Place**. Watched files are also refreshed while the Zinc window is closed. Files you watched before Zinc could do this wait until you choose **Also While Closed** in the same window.
 
 ## Dragging items out of the app
 

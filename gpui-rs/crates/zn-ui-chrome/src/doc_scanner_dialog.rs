@@ -308,6 +308,25 @@ fn watch_list(
         })
 }
 
+/// A line that explains a list, and the button that goes with it.
+#[cfg(not(target_arch = "wasm32"))]
+fn hint_row(hint: &'static str, action: AnyElement, theme: &ThemeTokens) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.muted_foreground)
+                .child(hint),
+        )
+        .child(action)
+}
+
 /// How a watched note folder is doing, in one line.
 #[cfg(not(target_arch = "wasm32"))]
 fn note_folder_status(paused: bool, watching: bool, status: Option<&CiteFolderStatus>) -> String {
@@ -346,6 +365,7 @@ impl DocumentScannerDialog {
             return None;
         }
         let entries = st.cite_watch_status.documents.clone();
+        let while_closed = st.watch_documents_while_closed;
         let mut rows = Vec::with_capacity(documents.len());
         for (idx, doc) in documents.into_iter().enumerate() {
             let paused = doc.paused;
@@ -403,12 +423,38 @@ impl DocumentScannerDialog {
             ];
             rows.push(watch_row(name, status, buttons, theme));
         }
-        Some(watch_list(
+        let (hint, label) = if while_closed {
+            (
+                "Also refreshed while the Zinc window is closed.",
+                "Only While Open",
+            )
+        } else {
+            (
+                "Refreshed only while the Zinc window is open. New in this version: Zinc can go on after you close it.",
+                "Also While Closed",
+            )
+        };
+        let toggle = button(
+            "doc-watch-while-closed",
+            label,
+            None,
+            ButtonVariant::Outline,
+            22.,
+            theme,
+        )
+        .debug_selector(|| "doc-watch-while-closed".into())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.state.update(cx, |st, cx| {
+                st.set_watch_documents_while_closed(!while_closed, cx);
+            });
+        }));
+        let list = watch_list(
             "doc-scan-watched-list",
             "Watched manuscripts (auto-refresh on save)",
             rows,
             theme,
-        ))
+        );
+        Some(list.child(hint_row(hint, toggle.into_any_element(), theme)))
     }
 
     /// Folders of Markdown notes whose citation links and reference lists are kept current.
@@ -473,22 +519,16 @@ impl DocumentScannerDialog {
             this.state
                 .update(cx, |st, cx| st.choose_note_folder_to_watch(style, cx));
         }));
-        watch_list("doc-scan-note-folders", "Note folders", rows, theme).child(
+        // Text of the user's that Zinc could not put back into its note comes first.
+        let notices = status.notices.into_iter().map(|notice| {
             div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(hint),
-                )
-                .child(add),
-        )
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.destructive)
+                .child(SharedString::from(notice))
+        });
+        watch_list("doc-scan-note-folders", "Note folders", rows, theme)
+            .children(notices)
+            .child(hint_row(hint, add.into_any_element(), theme))
     }
 }
 

@@ -741,16 +741,28 @@ impl AppState {
             Some(doc) => *doc = watched,
             None => self.watched_documents.push(watched),
         }
+        // The message below says so.
+        self.watch_documents_while_closed = true;
         self.cite_watch_changed(cx);
         if scan_now && let Some(watch) = self.services.cite_watch() {
             watch.scan_now(source_path);
         }
         self.toast(
             format!("Watching {label} on save"),
-            Some("Citations and bibliography will refresh automatically after each save.".into()),
+            Some(
+                "Citations and bibliography refresh after each save, also while the Zinc window is closed."
+                    .into(),
+            ),
             ToastKind::Success,
             cx,
         );
+    }
+
+    /// Whether watched documents are also refreshed while the window is closed.
+    pub fn set_watch_documents_while_closed(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.watch_documents_while_closed = on;
+        self.save_prefs_now();
+        cx.notify();
     }
 
     /// Stop watching a document on save.
@@ -832,9 +844,11 @@ impl AppState {
         }
     }
 
-    /// Whether a document or note folder is watched, which goes on after the window closes.
-    pub fn is_watching_documents(&self) -> bool {
-        self.cite_watch_config().is_active()
+    /// Whether a document or note folder is to be watched after the window closes.
+    pub fn watches_while_closed(&self) -> bool {
+        self.watched_note_folders.iter().any(|folder| !folder.paused)
+            || (self.watch_documents_while_closed
+                && self.watched_documents.iter().any(|doc| !doc.paused))
     }
 
     fn cite_watch_config(&self) -> CiteWatchConfig {

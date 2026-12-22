@@ -11,7 +11,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Citations in Obsidian and other Markdown notes:** add a folder in **Tools > Scan Document Citations** and Zinc keeps pasted citations and the `{{BIBLIOGRAPHY}}` list in your notes up to date, with no plugin and with the Zinc window closed.
 
 ### Changed
-- **Watched documents** are also refreshed while the Zinc window is closed. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
+- **Watched documents** can also be refreshed while the Zinc window is closed. For documents you already watch, turn it on with **Also While Closed** in **Tools > Scan Document Citations**. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.

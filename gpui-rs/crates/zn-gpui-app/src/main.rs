@@ -1150,7 +1150,7 @@ fn open_main_window(
                 let bg_mode = if bg_mode == zn_services::BackgroundServiceMode::Off
                     && !tray_active
                     && !cfg!(target_os = "macos")
-                    && state_close.read(cx).is_watching_documents()
+                    && state_close.read(cx).watches_while_closed()
                 {
                     zn_services::BackgroundServiceMode::HeadlessDaemon
                 } else {
