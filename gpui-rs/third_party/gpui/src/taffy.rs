@@ -1142,7 +1142,22 @@ mod tests {
         randomized_element_tree::{RandomizedElementTree, RandomizedElementTreeConfig},
         rems,
     };
-    use std::{cell::Cell, rc::Rc};
+    use crate::{
+        DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem,
+        Pixels, PlatformTextSystem, RenderGlyphParams, ShapedGlyph, ShapedGlyphs, ShapedRun, Size,
+        TestDispatcher, TextRenderingMode, point,
+    };
+    use anyhow::Result;
+    use parking_lot::Mutex;
+    use std::{
+        borrow::Cow,
+        cell::Cell,
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
 
     type Frame = Box<dyn Fn(&mut Window) -> AnyElement>;
 
@@ -1549,31 +1564,20 @@ mod tests {
         assert_frames_match_uncached(cx, vec![at_scale(1.0), at_scale(2.0), at_scale(1.0)]);
     }
 
-    #[crate::test]
-    fn text_is_measured_again_when_fonts_are_added(cx: &mut TestAppContext) {
-        let with_text = || {
-            frame(|_| {
-                div()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(200.))
-                            .debug_selector(|| "wrapper".into())
-                            .child("Some text"),
-                    )
-                    .into_any_element()
-            })
-        };
+    // Zinc: `add_fonts` drops layouts only when some text's family was missing, so upstream's
+    // test, which added nothing to a window whose families were all found, now adds the
+    // family that its text asks for.
+    #[test]
+    fn text_is_measured_again_when_fonts_are_added() {
+        let (mut cx, _fonts) = late_font_context();
+        let with_text = || frame(|_| text_in("Late"));
         let mut frame_index = 0;
         let measurements = assert_frames_match_uncached_with(
-            cx,
+            &mut cx,
             vec![with_text(), with_text(), with_text()],
             |window| {
                 if frame_index == 1 {
-                    window
-                        .text_system()
-                        .add_fonts(Vec::new())
-                        .expect("noop text system accepts empty font list");
+                    add_late_font(window);
                 }
                 frame_index += 1;
             },
@@ -1588,6 +1592,184 @@ mod tests {
             [false, true, false],
             "text measurements per frame: {measurements:?}"
         );
+    }
+
+    const FOUND_FONT: FontId = FontId(1);
+    const LATE_FONT: FontId = FontId(2);
+
+    /// Every family is found at once, except "Late", which is missing until its data is
+    /// added. Glyphs of "Late" are twice as wide as the others.
+    #[derive(Default)]
+    struct LateFontTextSystem {
+        added: AtomicBool,
+        /// Lines shaped, so a test can tell whether text was measured again.
+        shaped: AtomicUsize,
+        /// The font of every glyph whose bounds were asked for, which painting does.
+        painted: Mutex<Vec<FontId>>,
+    }
+
+    impl PlatformTextSystem for LateFontTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            if !fonts.is_empty() {
+                self.added.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, font: &Font) -> Result<FontId> {
+            if font.family != "Late" {
+                return Ok(FOUND_FONT);
+            }
+            anyhow::ensure!(self.added.load(Ordering::SeqCst), "not added yet");
+            Ok(LATE_FONT)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            self.painted.lock().push(params.font_id);
+            Ok(Bounds::default())
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.shaped.fetch_add(1, Ordering::SeqCst);
+            let mut x = px(0.);
+            let mut start = 0;
+            let runs = runs
+                .iter()
+                .map(|run| {
+                    let mut glyphs = ShapedGlyphs::default();
+                    for (ix, _) in text[start..start + run.len].char_indices() {
+                        glyphs.push(ShapedGlyph {
+                            id: GlyphId(1),
+                            position: point(x, px(0.)),
+                            index: start + ix,
+                            is_emoji: false,
+                        });
+                        x += px(10. * run.font_id.0 as f32);
+                    }
+                    start += run.len;
+                    ShapedRun {
+                        font_id: run.font_id,
+                        glyphs,
+                    }
+                })
+                .collect();
+            LineLayout {
+                font_size,
+                width: x,
+                ascent: px(8.),
+                descent: px(2.),
+                runs,
+                len: text.len(),
+            }
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    fn late_font_context() -> (TestAppContext, Arc<LateFontTextSystem>) {
+        let fonts = Arc::new(LateFontTextSystem::default());
+        let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, fonts.clone());
+        (cx, fonts)
+    }
+
+    /// "abc" in `family`, in a box as wide as the text.
+    fn text_in(family: &'static str) -> AnyElement {
+        div()
+            .flex()
+            .child(
+                div()
+                    .debug_selector(|| "text".into())
+                    .font_family(family)
+                    .child("abc"),
+            )
+            .into_any_element()
+    }
+
+    fn add_late_font(window: &Window) {
+        window
+            .text_system()
+            .add_fonts(vec![Cow::Borrowed(b"Late".as_slice())])
+            .expect("the test text system accepts any data");
+    }
+
+    struct Drawn {
+        width: Pixels,
+        /// The font the window's own cache gives for the family of the text.
+        resolved: FontId,
+        shaped: usize,
+        painted: Vec<FontId>,
+    }
+
+    /// Draws "abc" in `family`, adds the "Late" font, and draws it again.
+    fn draw_before_and_after_adding_a_font(family: &'static str) -> [Drawn; 2] {
+        let (mut cx, fonts) = late_font_context();
+        let window = cx.open_window(size(px(800.), px(600.)), move |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(move |_| text_in(family))]),
+        });
+        [false, true].map(|add| {
+            cx.update_window(window.into(), |_, window, cx| {
+                if add {
+                    add_late_font(window);
+                }
+                fonts.shaped.store(0, Ordering::SeqCst);
+                fonts.painted.lock().clear();
+                window.refresh();
+                window.draw(cx).clear(cx);
+                Drawn {
+                    width: window.rendered_frame.debug_bounds["text"].size.width,
+                    resolved: window.text_system().resolve_font(&crate::font(family)),
+                    shaped: fonts.shaped.load(Ordering::SeqCst),
+                    painted: fonts.painted.lock().clone(),
+                }
+            })
+            .expect("window should remain open")
+        })
+    }
+
+    #[test]
+    fn text_of_a_missing_family_is_measured_and_painted_with_the_font_once_added() {
+        let [before, after] = draw_before_and_after_adding_a_font("Late");
+
+        assert_eq!(before.resolved, FOUND_FONT, "a fallback stands in");
+        assert_eq!(before.width, px(30.));
+        assert_eq!(after.resolved, LATE_FONT);
+        assert_eq!(after.width, px(60.));
+        assert!(after.shaped > 0);
+        assert!(after.painted.contains(&LATE_FONT));
+    }
+
+    #[test]
+    fn text_of_a_found_family_is_not_measured_again_when_a_font_is_added() {
+        let [before, after] = draw_before_and_after_adding_a_font("Found");
+
+        assert_eq!((before.width, after.width), (px(30.), px(30.)));
+        assert_eq!(after.resolved, FOUND_FONT);
+        assert_eq!(after.shaped, 0);
     }
 
     #[crate::test]

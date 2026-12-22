@@ -11,6 +11,13 @@ To run these crates' tests, add the folder to the workspace `members` for the ru
 `--features test-support`. The `gpui` tests also need upstream's `examples/` and the IBM Plex
 Sans and Lilex fonts under `gpui-rs/assets/fonts/`.
 
+One upstream test is changed: `text_is_measured_again_when_fonts_are_added` (`src/taffy.rs`)
+added an empty list and expected every layout to be dropped. Zinc's `add_fonts` drops them
+only when some family was missing, so the test now adds the family its text asks for. The two
+tests after it cover a missing family (measured again and painted with the new font) and a
+found one (left alone). The generation is one for the whole app, so when any family was
+missing, all text is measured again.
+
 The right-to-left changes (Arabic, Hebrew and other right-to-left scripts) are
 marked `Zinc:` in comments and are ported from the GPUIX fork's Zed patches
 (`patches/zed/0008` and the Windows part of `0009`), which came from
