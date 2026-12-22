@@ -26,7 +26,6 @@ zn-mcp = { path = "../zn-mcp" }
 zn-pdf-annot = { path = "../zn-pdf-annot" }
 zn-notes = { path = "../zn-notes" }
 zn-plugin-sup = { path = "../zn-plugin-sup" }
-serde.workspace = true
 serde_json.workspace = true
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 

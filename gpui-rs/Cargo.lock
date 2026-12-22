@@ -10554,7 +10554,6 @@ dependencies = [
  "rusty_alloc-api",
  "serde",
  "serde_json",
- "ureq",
  "zn-base",
  "zn-cite-runtime",
  "zn-db",
@@ -10564,7 +10563,6 @@ dependencies = [
  "zn-services",
  "zn-ui-reader",
  "zn-ui-state",
- "zn-ui-theme",
  "zn-wasm-runtime",
 ]
 
@@ -10635,7 +10633,6 @@ dependencies = [
 name = "zn-core"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "zn-base",
  "zn-bbt",
@@ -10947,7 +10944,6 @@ dependencies = [
 name = "zn-notes"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "zn-base",
  "zn-core-workspace-hack",
@@ -10965,7 +10961,6 @@ dependencies = [
  "rten",
  "rten-tensor",
  "serde",
- "serde_json",
  "windows 0.62.2",
  "zn-base",
  "zn-core-workspace-hack",
@@ -10977,7 +10972,6 @@ version = "0.1.0"
 dependencies = [
  "ort",
  "serde",
- "serde_json",
  "zn-base",
  "zn-core-workspace-hack",
 ]
@@ -11040,7 +11034,6 @@ name = "zn-richtext"
 version = "0.1.0"
 dependencies = [
  "html5ever",
- "markup5ever",
  "rustc-hash 2.1.3",
  "serde_json",
  "unicode-normalization",
@@ -11219,15 +11212,12 @@ dependencies = [
  "ureq",
  "vello",
  "wgpu",
- "zn-base",
  "zn-connector",
  "zn-db",
  "zn-gpui-workspace-hack",
- "zn-notes",
  "zn-ocr",
  "zn-pdf",
  "zn-pdf-annot",
- "zn-search",
  "zn-services",
  "zn-speech",
  "zn-ui-state",
@@ -11240,7 +11230,6 @@ name = "zn-ui-richtext"
 version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
- "log",
  "serde_json",
  "web-time",
  "zn-gpui-workspace-hack",
@@ -11355,7 +11344,6 @@ dependencies = [
 name = "zn-ui-webview"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "gpui-unofficial",
  "log",
  "raw-window-handle",

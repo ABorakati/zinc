@@ -21,9 +21,7 @@ zn-services = { path = "../zn-services" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-state = { path = "../zn-ui-state" }
-zn-ui-theme = { path = "../zn-ui-theme" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
-ureq.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusty_alloc-api.workspace = true

@@ -2735,7 +2735,6 @@ dependencies = [
 name = "zn-core"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "zn-base",
  "zn-bbt",
@@ -2847,7 +2846,6 @@ dependencies = [
  "unicode-normalization",
  "zn-base",
  "zn-core-workspace-hack",
- "zn-sync",
 ]
 
 [[package]]
@@ -2873,7 +2871,6 @@ dependencies = [
 name = "zn-notes"
 version = "0.1.0"
 dependencies = [
- "serde",
  "serde_json",
  "zn-base",
  "zn-core-workspace-hack",
@@ -2891,7 +2888,6 @@ dependencies = [
  "rten",
  "rten-tensor",
  "serde",
- "serde_json",
  "windows",
  "zn-base",
  "zn-core-workspace-hack",
@@ -2903,7 +2899,6 @@ version = "0.1.0"
 dependencies = [
  "ort",
  "serde",
- "serde_json",
  "zn-base",
  "zn-core-workspace-hack",
 ]
@@ -2967,7 +2962,6 @@ name = "zn-richtext"
 version = "0.1.0"
 dependencies = [
  "html5ever",
- "markup5ever",
  "rustc-hash",
  "serde_json",
  "unicode-normalization",
