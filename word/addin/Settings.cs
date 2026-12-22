@@ -151,8 +151,8 @@ namespace ZoteroNext.Word
         public const string RegistryKey = @"Software\ZoteroNextWord";
 
         /// <summary>
-        /// The Zinc executable to start for "Open in Zinc": ZN_LAUNCHER, the path install.ps1 registered, a "launcher" entry a person put in settings.json
-        /// (page script cannot write it), then the places the installer puts it (per-user Programs\Zinc and Programs\Zotero Next), the uninstall entries'
+        /// The Zinc executable to start (<see cref="ZincProcess"/>): ZN_LAUNCHER, the path install.ps1 registered, a "launcher" entry a person put in settings.json
+        /// (page script cannot write it), then the places the installers put it (Velopack's Zinc\current, per-user Programs\Zinc and Programs\Zotero Next), the uninstall entries'
         /// InstallLocation, and last the old Electrobun launcher. Returns the first that exists, else the first candidate (so the message names it).
         /// </summary>
         public static string LauncherPath()
@@ -175,6 +175,7 @@ namespace ZoteroNext.Word
             catch { }
             add(Get("launcher"));
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            add(Path.Combine(local, "Zinc", "current", "zinc-gpui.exe"));
             foreach (var exeName in new[] { "zinc-gpui.exe", "zotero-next-gpui.exe" })
                 foreach (var dir in new[] { "Zinc", "Zotero Next" })
                     add(Path.Combine(local, "Programs", dir, exeName));

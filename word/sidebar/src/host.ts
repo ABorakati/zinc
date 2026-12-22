@@ -15,8 +15,9 @@ interface WebViewApi {
 /** A request the add-in never answers (a modal dialog in Word, a dropped message) fails after this long instead of locking the sidebar for good. */
 export const CALL_TIMEOUT_MS = 120_000;
 
-/** Calls that wait on Zinc, not on Word (cite.document, zn.*): the add-in starts Zinc when needed (up to 40 s) and then
- * allows it 120 s to format (ZnClient.cs), so the page waits longer than both and the add-in's own message arrives. */
+/** Calls that wait on Zinc, not on Word (cite.document, zn.*): the add-in starts Zinc when needed (ZincProcess.cs: up to 30 s
+ * for a start under way, then 15 s for its own) and then allows it 120 s to format (ZnClient.cs), so the page waits longer
+ * than all of it and the add-in's own message arrives. */
 export const ZINC_CALL_TIMEOUT_MS = 200_000;
 
 /** Host backed by window.chrome.webview. Throws when the page is not inside the add-in. */

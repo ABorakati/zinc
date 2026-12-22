@@ -2,15 +2,20 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
 namespace ZoteroNext.Word
 {
-    /// <summary>The optional link to a running zotero-next (HTTP API on 127.0.0.1:23120). Nothing else here needs it.</summary>
+    /// <summary>What answers on Zinc's API port: nothing, the windowless engine (zinc-gpui --serve), or the app with its window.</summary>
+    internal enum ZincRole { None, Engine, App }
+
+    /// <summary>The link to Zinc (HTTP API on 127.0.0.1:23120): formatting, "Open in Zinc", lookups. The library itself is read directly (Library.cs).</summary>
     internal static class ZnClient
     {
         static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };
@@ -22,20 +27,52 @@ namespace ZoteroNext.Word
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
 
-        /// <summary>Anything that answers HTTP on the API port counts as running.</summary>
-        public static bool IsUp(int timeoutMs = 800)
+        /// <summary>
+        /// Whether something listens on the API port. A program that listens is connected to at once, but Windows keeps trying a
+        /// closed port for a second or two, so the wait is cut short. An API on another computer is not probed: its requests tell.
+        /// </summary>
+        public static bool Listening()
+        {
+            var api = new Uri(Settings.ApiBase());
+            if (!api.IsLoopback) return true;
+            IPAddress ip;
+            if (!IPAddress.TryParse(api.DnsSafeHost, out ip)) ip = IPAddress.Loopback;
+            try
+            {
+                using (var s = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp))
+                {
+                    var connect = s.BeginConnect(ip, api.Port, null, null);
+                    if (!connect.AsyncWaitHandle.WaitOne(100)) return false;
+                    s.EndConnect(connect);
+                    return true;
+                }
+            }
+            catch (SocketException) { return false; }
+        }
+
+        /// <summary>Who answers on the API port. A Zinc from before the engine existed does not know the question: that is the app.</summary>
+        public static ZincRole Role()
         {
             try
             {
-                using (var cts = new CancellationTokenSource(timeoutMs))
-                using (var req = new HttpRequestMessage(HttpMethod.Get, Settings.ApiBase() + "/api/ui/selection"))
+                if (!Listening()) return ZincRole.None;
+                using (var cts = new CancellationTokenSource(1000))
+                using (var req = new HttpRequestMessage(HttpMethod.Get, Settings.ApiBase() + "/api/internal/role"))
                 {
                     AddAuth(req);
-                    using (var r = Http.SendAsync(req, cts.Token).GetAwaiter().GetResult()) return true;
+                    using (var r = Http.SendAsync(req, cts.Token).GetAwaiter().GetResult())
+                    {
+                        if (!r.IsSuccessStatusCode) return ZincRole.App;
+                        var role = Json.Str(Json.Obj(Json.Parse(r.Content.ReadAsStringAsync().GetAwaiter().GetResult())), "role");
+                        return role == "daemon" ? ZincRole.Engine : ZincRole.App;
+                    }
                 }
             }
-            catch { return false; }
+            catch { return ZincRole.None; }
         }
+
+        /// <summary>Zinc answers, as the app or as the engine.</summary>
+        static bool IsUp() { return Role() != ZincRole.None; }
 
         public static Dictionary<string, object> Status()
         {
@@ -64,18 +101,17 @@ namespace ZoteroNext.Word
         }
 
         /// <summary>
-        /// Show an item in Zinc: open its PDF / EPUB / snapshot, or select it in the library when it has none. Starts the app when it
-        /// is not running (and waits up to ~40 s for its API), then POSTs /api/ui/reveal {key, open: true}. Returns {ok, started, error?}.
+        /// Show an item in Zinc: open its PDF / EPUB / snapshot, or select it in the library when it has none. Starts the app when only
+        /// the engine runs (it answers a reveal with "ok" but has no window to show it in) or nothing does, then POSTs /api/ui/reveal
+        /// {key, open: true}; an app that is still loading its library keeps the request. Returns {ok, started, error?}.
         /// </summary>
         public static Dictionary<string, object> Reveal(string key)
         {
-            bool started = false;
-            if (!IsUp())
+            bool started = Role() != ZincRole.App;
+            if (started)
             {
-                string err = Start();
-                if (err != null) return Json.Map("ok", false, "started", err.StartsWith("Zinc was started"), "error", err);
-                started = true;
-                Thread.Sleep(1500); // let the window load its page and start polling
+                string err = ZincProcess.StartApp();
+                if (err != null) return Json.Map("ok", false, "started", false, "error", err);
             }
             try
             {
@@ -101,18 +137,6 @@ namespace ZoteroNext.Word
             return Json.Map("ok", true, "started", started);
         }
 
-        /// <summary>Start Zinc and wait up to ~40 s for its API. Null when it answers, else why not.</summary>
-        static string Start()
-        {
-            var exe = Settings.LauncherPath();
-            if (!File.Exists(exe)) return "Zinc is not running and its launcher was not found: " + exe;
-            try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) }); }
-            catch (Exception e) { return "could not start Zinc: " + e.Message; }
-            var until = DateTime.UtcNow.AddSeconds(40);
-            while (DateTime.UtcNow < until && !IsUp(1000)) Thread.Sleep(500);
-            return IsUp() ? null : "Zinc was started but its API did not answer in time";
-        }
-
         /// <summary>Formatting a whole long document can take a while; nothing else here waits this long.</summary>
         static readonly HttpClient CiteHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
 
@@ -120,8 +144,8 @@ namespace ZoteroNext.Word
 
         /// <summary>
         /// The sidebar's citation formatting: one request to Zinc's document API (POST /api/cite/document[/action]), sent from
-        /// here so the sidebar page needs no cross-origin access to the app. Zinc is started when it is not running, as Zotero's
-        /// own plugin needs Zotero. Returns {status, body} (body: the app's JSON answer); throws only when Zinc cannot be reached.
+        /// here so the sidebar page needs no cross-origin access to Zinc. With Zinc closed its windowless engine is started.
+        /// Returns {status, body} (body: Zinc's JSON answer); throws only when Zinc cannot be reached.
         /// </summary>
         public static Dictionary<string, object> CiteDocument(string action, object body)
         {
@@ -131,6 +155,11 @@ namespace ZoteroNext.Word
             var json = Json.Dump(body ?? Json.Map());
             for (int attempt = 0; ; attempt++)
             {
+                if (!Listening())
+                {
+                    var err = ZincProcess.StartEngine();
+                    if (err != null) throw new InvalidOperationException("Citations are formatted by Zinc. " + err);
+                }
                 try
                 {
                     using (var req = new HttpRequestMessage(HttpMethod.Post, url))
@@ -146,11 +175,8 @@ namespace ZoteroNext.Word
                         }
                     }
                 }
-                catch (HttpRequestException) when (attempt == 0 && !IsUp())
-                {
-                    var err = Start();
-                    if (err != null) throw new InvalidOperationException("Citations are formatted by Zinc. " + err);
-                }
+                // gone between the check and the request (the engine stops when idle and when the app takes over): once more
+                catch (HttpRequestException) when (attempt == 0 && !Listening()) { }
                 catch (HttpRequestException e)
                 {
                     throw new InvalidOperationException("Could not reach Zinc at " + Settings.ApiBase() + " to format citations: " + e.Message);

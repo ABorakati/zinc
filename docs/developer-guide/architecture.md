@@ -193,7 +193,7 @@ The host does no citation formatting: its `/api/cite/*` and `/api/translate/*` r
 
 When the Word add-in or connector popup triggers **Open in Zinc**:
 
-1. The caller launches `zinc-gpui.exe` if needed, waits for port 23120, and sends `POST /api/ui/reveal` with `{key, open: true}`.
+1. The caller launches `zinc-gpui.exe` if the app is not running (`GET /api/internal/role` answers `daemon` when only the windowless engine is), waits for port 23120, and sends `POST /api/ui/reveal` with `{key, open: true}`.
 2. `zn-services` records the reveal request with a monotonic sequence number and resolves the best readable attachment (PDF, EPUB, or HTML snapshot).
 3. `zn-ui-state` drains service events, selects the item (switching to My Library if filtered out), scrolls the list to it, and opens the attachment tab when `open` is true.
 

@@ -29,6 +29,7 @@ The Rust commands run in CI (`.github/workflows/gpui-rs.yml`, `.github/workflows
 | `word/sidebar` | `cd word/sidebar && bun check && bun test` | Live Word COM tests (`word-e2e*.test.ts`, `word-track.test.ts`, `mcp-e2e.test.ts`) skip unless `ZN_WORD_E2E=1`; see [Word with real Word](#word-with-real-word) |
 | `word/officejs` | `cd word/officejs && bun test` | Cross-platform Office.js host and citation formatting tests |
 | `word/addin` | `dotnet build word/addin -c Release -nologo -v q -o "$TEMP/addin-out"` | `-o` keeps the build out of `word/dist` |
+| `word/start-test` | `dotnet build word/start-test -c Release -nologo -v q -o "$TEMP/start-test"`, then `"$TEMP/start-test/ZincStartTest.exe"` | How the add-in starts Zinc, against a stand-in for `zinc-gpui.exe`. Windows only; needs neither Word nor Zinc |
 | `connector-host` | `cd connector-host && bun run build && bun test` | Not in CI; the test needs the compiled exe |
 
 The Rust and Bun commands work on Windows, Linux, and macOS, apart from `word/addin`, live Word COM tests, and `connector-host`, which are Windows only. The `--timeout 30000` matters on a cold Windows machine: a few translator tests copy about 750 files and exceed Bun's 5 s default.
@@ -221,7 +222,7 @@ The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNE
 | Job | Runner | Steps |
 | --- | --- | --- |
 | `core` ("core/native") | `windows-latest` and `ubuntu-latest` (matrix, no fail-fast), 40 min timeout (a cold Windows build takes over 20) | install `core`; fetch the vendored Zotero code with `zinc-vendor` through `scripts/zinc-vendor.sh` (cached on the hash of its source, `gpui-rs/crates/zn-vendor/src/main.rs`); create the empty fulltext placeholder; run `cargo nextest run --workspace` and `cargo test --workspace --doc` in `core/native`, then `cargo check -p zn-core-wasm --target wasm32-unknown-unknown`. The browser connector's native host is the Rust `zn-connector-host`, tested in that workspace; the earlier TypeScript host in `connector-host/` runs on the deprecated TypeScript core and is no longer tested in CI |
-| `word` | `windows-latest`, 20 min timeout | install `core` and `word/sidebar`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"` |
+| `word` | `windows-latest`, 20 min timeout | install `core` and `word/sidebar`; `word/sidebar` `bun check` and `bun test`; build the add-in with `dotnet build ... -o "$RUNNER_TEMP/addin-out"`; build and run `word/start-test` |
 | `commit-messages` | `ubuntu-latest`, 5 min timeout | the commit-message rules and the workflows' own rules (`scripts/commit-lint.test.ts`, `scripts/workflows.test.ts`); on a pull request, its title and commits |
 
 CI no longer runs the legacy TypeScript `core` and `gpui-ui` suites or the legacy UI harness; run them locally if you change that code.

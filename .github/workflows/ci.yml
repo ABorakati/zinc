@@ -169,6 +169,12 @@ jobs:
       - name: word/addin build (.NET Framework 4.8)
         run: dotnet build word/addin/ZoteroNextWord.csproj -c Release -nologo -v q -o "$RUNNER_TEMP/addin-out"
 
+      # The add-in starts a stand-in for zinc-gpui.exe; no Word and no Zinc.
+      - name: word/start-test (starting Zinc from the add-in)
+        run: |
+          dotnet build word/start-test/ZincStartTest.csproj -c Release -nologo -v q -o "$RUNNER_TEMP/start-test"
+          "$RUNNER_TEMP/start-test/ZincStartTest.exe"
+
   commit-messages:
     name: commit messages
     runs-on: ubuntu-latest

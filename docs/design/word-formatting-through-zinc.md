@@ -69,8 +69,13 @@ sidebar (app.ts)
 
 ## Zinc must be running
 
-Formatting now needs the app, as Zotero's plugin needs Zotero.
-- **COM add-in:** starts Zinc through its launcher when the API does not answer, and waits up to about 40 s, as "Show in Zinc" already did.
+Formatting needs Zinc's engine, not its window.
+- **COM add-in and LibreOffice sidebar** (`ZincProcess.cs`): when nothing listens on the API port, they start `zinc-gpui --serve --on-demand`, which has no window and exits by itself after 15 idle minutes. They look for the port every 20 ms at first and give up after 15 s, or at once when the process exits with an error.
+  - **One start at a time.** A mutex for the user's session makes a second click, or the other office program, wait for the start under way. A second engine would not notice the first and would keep running.
+  - **Library.** The add-in passes `--db` with the file it reads itself. Its own "Database path" setting is unknown to Zinc, and the two search for an unsaved library in a different order, so without `--db` they could use different libraries. A missing file is not passed, because Zinc would create an empty library there.
+  - **Older Zinc.** `--serve` with an unknown flag exits with code 2. The add-in then starts plain `--serve`, which runs until the app takes over.
+  - **Open in Zinc** needs the window. `GET /api/internal/role` tells the app from the engine. The engine answers `/api/ui/reveal` with `ok` but cannot show anything, so the add-in starts the app (which takes over the ports from the engine), waits up to 30 s for the role `app`, and then posts the reveal. An app that is still loading its library keeps the request.
+  - **Tests.** `word/start-test` runs this against a stand-in for `zinc-gpui.exe`, without Word.
 - **Office.js add-in:** says Zinc cannot be reached.
 - **Website demo:** runs without an app, so `local-cite.ts` stands in for the API in the page. Only `demo-host.ts` and the tests import it. The bundles Word loads contain no citeproc.
 
@@ -122,7 +127,7 @@ None of this has run in real Word yet. The gated tests (`ZN_WORD_E2E=1`, `word/s
 
 _Superseded 2026-12-02: the real-Word suites now exist and have run. See Status 2026-12-02 and [Testing](../developer-guide/testing.md#word-with-real-word). They drive the COM add-in. The Office.js add-in (item 4) was tried in Word for Windows on 2026-11-20 (see `word/officejs/README.md`), before the formatting moved to the app; no real-Word suite covers it._
 
-1. Insert, edit and delete citations, refresh, and the bibliography, with the COM add-in against a running Zinc. This includes the first format starting Zinc when it is closed.
+1. Insert, edit and delete citations, refresh, and the bibliography, with the COM add-in against a running Zinc. This includes the first format starting Zinc's engine when Zinc is closed.
 2. The same with Track Changes on (the rewrite must not leave tracked JSON in field codes) and with footnote and endnote styles.
 3. A document written by Zotero (its field codes and `ZOTERO_PREF_n`) refreshed by Zinc, and then opened in Zotero again.
 4. The Office.js add-in in Word on the web or desktop, calling the app across origins.
