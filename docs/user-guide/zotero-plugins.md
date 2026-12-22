@@ -87,6 +87,23 @@ Citations use the same Zotero field format and the citation formatter you chose 
 
 For Microsoft Word on Windows, see [The Word add-in](word.md) for Zinc's dedicated Word sidebar and Word MCP server.
 
+### If no window opens
+
+With only the background service running, Zinc opens the citation window itself. If it cannot (for example, the service started before your desktop did, so it has no display), the document says "Zinc is not showing its citation dialog. Open Zinc and try again" within 20 seconds and is left as it was. Open Zinc once and repeat the command.
+
+## ArtCraft office apps: WordCraft, DeckCraft and GridCraft
+
+No plugin is needed for any of them, but only WordCraft can cite live:
+
+| | WordCraft (documents) | DeckCraft (slides) | GridCraft (sheets) |
+| --- | --- | --- | --- |
+| Add or edit a citation, add a bibliography, change style, refresh, unlink, insert a note | Yes, from its **Citations** tab | No | No |
+| Move citations between the text, footnotes and endnotes | Yes, in **Document Preferences** | No | No |
+| Paste a citation or reference list copied from Zinc | Yes | Text only | Text only |
+| Zinc can update the pasted citation later | Use the **Citations** tab instead of pasting | No | No |
+
+DeckCraft and GridCraft 0.20 keep only the text of what you paste and drop the hidden link that Zinc needs to find a citation again. If you change style or edit a reference, paste the citation again.
+
 ## Browser connectors
 
 The official **Zotero Connector** works in Chrome, Edge, Firefox and Safari on Windows, Linux and macOS via port `23119`. Click the Zotero save button on any journal article, book page or search results list, and it saves metadata, PDFs and snapshots directly into your Zinc library (into whichever collection is currently selected).
