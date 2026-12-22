@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use gpui::{AppContext as _, IntoElement, TestAppContext, point, px, size};
 use zn_ui_state::AppState;
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_webview::host::CreateHook;
 use zn_ui_webview::{WebTabKind, WebTabView};
 

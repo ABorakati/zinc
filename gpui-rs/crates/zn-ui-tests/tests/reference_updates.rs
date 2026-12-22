@@ -29,7 +29,7 @@ use zn_ui_state::{
     ActiveDialog, AppState, MenuAction, PopupMenuItem, ReferenceUpdateChangeKind, ToastKind,
     UpdateCheckStatus,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 struct MockUpdatesHttp;
 

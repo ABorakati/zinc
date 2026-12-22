@@ -1,6 +1,7 @@
 name: Fuzz (nightly)
 
-# The pure-Rust property-based fuzz suite (gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs) with 5000 cases per property.
+# The pure-Rust property-based fuzz suites (gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs and the `fuzz_parity` modules
+# of zn-wasm-runtime and zn-services) with 5000 cases per property.
 # Seeds are random per run; every failure prints "replay: ZN_FUZZ_SEED=..." and those lines are uploaded.
 on:
   schedule:
@@ -70,7 +71,12 @@ jobs:
           ZN_FUZZ_SEED: ${{ inputs.seed || 'random' }}
         run: |
           set -o pipefail
-          cargo test --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target -p zn-ui-tests --test fuzz_rust -- --nocapture 2>&1 | tee "$RUNNER_TEMP/fuzz-rust.log"
+          status=0
+          fuzz() { cargo test --manifest-path gpui-rs/Cargo.toml --target-dir gpui-rs/target "$@" -- --nocapture 2>&1 | tee -a "$RUNNER_TEMP/fuzz-rust.log" || status=1; }
+          fuzz -p zn-ui-tests --test fuzz_rust
+          fuzz -p zn-wasm-runtime --lib fuzz_parity::
+          fuzz -p zn-services --test extension_sync_e2e fuzz_parity::
+          exit $status
 
       - name: Stateful GPUI UI fuzzer (with shrinking)
         if: always()

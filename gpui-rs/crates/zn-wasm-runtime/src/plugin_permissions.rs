@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use zn_wasm_runtime::plugin_grants::{save_grants_file, GrantMap, GrantRecord};
-use zn_wasm_runtime::plugin_secrets;
-use zn_wasm_runtime::PluginHostRuntime;
+use crate::plugin_grants::{save_grants_file, GrantMap, GrantRecord};
+use crate::plugin_secrets;
+use crate::PluginHostRuntime;
 
 fn temp_root(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()

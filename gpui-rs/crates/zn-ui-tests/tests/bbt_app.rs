@@ -10,7 +10,7 @@ use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_base::types::ApiRequest;
 use zn_services::bbt_service::{handle_bbt_api, AutoExportStatus};
 use zn_ui_state::AppState;
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 
 const SMITH: &str = "AAAAAAA1";
 const JONES: &str = "AAAAAAA2";

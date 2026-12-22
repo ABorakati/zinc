@@ -20,7 +20,7 @@ use zn_ui_itempane::{
     HEADER_STAGE_THRESHOLD_H, ItemPaneView,
 };
 use zn_ui_state::{AppState, ItemPaneHeaderMode};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 use zn_ui_theme::{ThemeMode, ThemeTokens};
 
 const CUSTOM_KEY: &str = "ITEMHDR1";

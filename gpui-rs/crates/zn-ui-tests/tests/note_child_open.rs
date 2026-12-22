@@ -5,7 +5,7 @@ use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::ItemsPaneView;
 use zn_ui_state::{AppState, GroupBy, ViewMode};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn child_note_opens(cx: &mut TestAppContext, mode: ViewMode, selector: &'static str) {
     let fixture = TempLibraryFixture::empty("child-note-open").expect("fixture");

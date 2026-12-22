@@ -21,6 +21,7 @@ platforms = [
 [traversal-excludes]
 workspace-members = [
     "zn-clipboard",
+    "zn-test-fixtures",
     "zn-ui-tests",
     "zn-bench",
 ]

@@ -13,7 +13,7 @@ use zn_base::traits::SqlBackend;
 use zn_db::db::items::{create_item, get_item_detail, patch_item, CreateItemOptions};
 use zn_ui_itempane::{item_copy_menu_items, ItemPaneView};
 use zn_ui_state::{AppState, MenuAction, PopupMenuItem};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn put(db: &dyn SqlBackend, key: &str, value: Value) {
     create_item(

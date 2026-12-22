@@ -15,6 +15,16 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+// This is `zn-services`' one in-process integration program; further suites join it as modules.
+#[path = "extension_sync_e2e/connectors_and_wasm.rs"]
+mod connectors_and_wasm;
+#[path = "extension_sync_e2e/fuzz_parity.rs"]
+mod fuzz_parity;
+#[path = "extension_sync_e2e/web_sync.rs"]
+mod web_sync;
+#[path = "extension_sync_e2e/word_integration_coverage.rs"]
+mod word_integration_coverage;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;

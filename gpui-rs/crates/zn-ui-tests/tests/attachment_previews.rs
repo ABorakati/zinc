@@ -15,7 +15,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::AppState;
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const PARENT: &str = seed_keys::ITEM_LANCET;
 

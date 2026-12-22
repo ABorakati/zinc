@@ -15,7 +15,7 @@ use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_list::{ItemsPaneView, tools_menu};
 use zn_ui_state::{ActiveDialog, AppState, MenuAction, PopupMenuItem, ViewMode};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn seed_three_items(db: &dyn SqlBackend) {
     for (idx, (key, title)) in [

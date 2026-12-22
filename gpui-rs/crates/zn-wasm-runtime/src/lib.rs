@@ -28,9 +28,13 @@ pub mod host_ui;
 
 pub mod document_format;
 pub mod events;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod fuzz_parity;
 pub mod io_bridge;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_grants;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod plugin_permissions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_secrets;
 pub mod plugin_ui;

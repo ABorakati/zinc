@@ -19,7 +19,7 @@ use zn_db::db::libraries::{USER_LIBRARY, library_of_item};
 use zn_services::FullTextMatch;
 use zn_services::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{AppState, MenuAction};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 /// An article host the proxy rule covers, and one it does not.
 const PROXIED_HOST: &str = "journals.example.test";

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{AppState, CiteEngine, CitePreviewResult};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 
 struct Rig {
     state: Entity<AppState>,

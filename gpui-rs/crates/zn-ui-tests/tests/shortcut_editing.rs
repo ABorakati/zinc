@@ -13,7 +13,7 @@ use gpui::{
 use zn_gpui_app::ZincApp;
 use zn_ui_settings::SettingsView;
 use zn_ui_state::AppState;
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 /// The main shortcut key as the test platform spells it.
 const MAIN: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };

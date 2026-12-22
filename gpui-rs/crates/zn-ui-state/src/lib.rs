@@ -7,6 +7,8 @@ pub mod item_sections;
 pub mod locate;
 pub mod menu_layout;
 pub mod read_aloud;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod saved_search_full;
 pub mod shortcuts;
 pub mod types;
 pub mod undo;

@@ -16,7 +16,8 @@ use zn_ui_reader::{
     PageAppearance, ReaderView, RightPanelAction, pdf_engine::rasterize_page_bgra, plugin_pages,
 };
 use zn_ui_state::{AttachmentKind, classify_attachment, reader_type_label};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, ZnTestHarness, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_ui_tests::ZnTestHarness;
 use zn_wasm_runtime::document_format::mock_component::{
     MOCK_FORMAT_LABEL, MOCK_MIME, MOCK_PLUGIN_ID, MOCK_PLUGIN_NAME,
     build_mock_document_format_component, mock_document_bytes, mock_manifest,

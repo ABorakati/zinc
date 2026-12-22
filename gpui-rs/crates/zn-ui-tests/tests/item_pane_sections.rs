@@ -12,7 +12,7 @@ use gpui::{
 };
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::{AppState, ItemSection, MenuAction, SectionDestination, SectionMove};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 
 use ItemSection::{Abstract, Attachments, Collections, Info, Notes, Related, Tags};
 

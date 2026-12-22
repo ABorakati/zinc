@@ -22,7 +22,7 @@ use zn_ui_list::item_context_menu;
 use zn_ui_state::{
     AddItemsDialog, AddItemsPrompt, AppState, DuplicateChoice, MenuAction, PopupMenuItem, ToastKind,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const ALPHA_DOI: &str = "10.1000/alpha-paper";
 const BETA_ISBN: &str = "9780134685991";

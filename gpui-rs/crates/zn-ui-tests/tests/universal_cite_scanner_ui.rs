@@ -27,7 +27,7 @@ use zn_ui_state::{
     EDGE_CITE_SIDEBAR_MIN_W, ItemSummary, MenuAction, ScanDocumentKind, UNIVERSAL_CITE_DIALOG_KIND,
     UniversalCiteFormat, default_scanned_output_path,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
 
 fn open_seeded_state(

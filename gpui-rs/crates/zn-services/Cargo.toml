@@ -31,8 +31,14 @@ ureq-proto.workspace = true
 # The library API routes (items, collections, searches, maintenance, ...) of the browser host.
 zn-connector-host.workspace = true
 
+# Only the integration tests use these.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tiny_http.workspace = true
+hayro.workspace = true
+zn-cite.workspace = true
+zn-notes.workspace = true
+zn-pdf-annot.workspace = true
+zn-test-fixtures = { path = "../zn-test-fixtures" }
 
 # Starts the app's local server and a separate browser-connector host process on one library.
 # Own `main` (no libtest harness): the test binary re-runs itself as the host process.

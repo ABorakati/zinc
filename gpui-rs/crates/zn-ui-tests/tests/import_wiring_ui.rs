@@ -16,7 +16,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_ui_chrome::OverlayHostView;
 use zn_ui_state::{ActiveDialog, AppState, MenuAction};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
 
 #[cfg(target_os = "macos")]

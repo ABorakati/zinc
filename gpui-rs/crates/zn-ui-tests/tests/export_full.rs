@@ -6,7 +6,7 @@ use std::fs;
 use gpui::{AppContext as _, Entity, TestAppContext};
 use zn_ui_state::backend::{ExportFullRequest, ExportScope};
 use zn_ui_state::AppState;
-use zn_ui_tests::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
 
 struct Rig {
     state: Entity<AppState>,

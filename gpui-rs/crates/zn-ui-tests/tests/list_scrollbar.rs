@@ -14,7 +14,8 @@ use gpui::{
 };
 use zn_ui_list::ItemsPaneView;
 use zn_ui_state::{AppState, GroupBy};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_large_library};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::seed_large_library;
 
 const ITEMS: usize = 1500;
 const YEARS: usize = 21;

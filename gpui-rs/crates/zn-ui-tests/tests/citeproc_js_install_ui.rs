@@ -10,7 +10,7 @@ use gpui::{
 use zn_cite_runtime::{CITEPROC_JS_FILENAME, CiteprocJsSource, user_vendor_dir};
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{AppState, CiteEngine};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
 
 struct UnsetCiteprocEnvGuard {

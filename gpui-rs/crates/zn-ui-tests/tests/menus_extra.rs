@@ -19,7 +19,8 @@ use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, ExtraState, ItemMenuEntry, LibraryView, PersistedPrefs,
     PopupMenuItem, ReaderTabInfo,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, ZnTestHarness};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::ZnTestHarness;
 
 const ALPHA: &str = "MENUA001";
 const BETA: &str = "MENUB002";
