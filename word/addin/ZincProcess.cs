@@ -19,6 +19,9 @@ namespace ZoteroNext.Word
         /// <summary>How long a started Zinc may take to answer. The first start after an update is the slow one (virus scan).</summary>
         internal static TimeSpan EngineLimit = TimeSpan.FromSeconds(15), AppLimit = TimeSpan.FromSeconds(30);
 
+        /// <summary>How long an update of Zinc is believed to run: one that broke off must not stop citing for good. The same as in Zinc.</summary>
+        static readonly TimeSpan UpdateLimit = TimeSpan.FromMinutes(5);
+
         /// <summary>zinc-gpui's exit code for arguments it does not know (and for "no library found").</summary>
         const int UsageExit = 2;
 
@@ -49,9 +52,30 @@ namespace ZoteroNext.Word
                 bool mine;
                 try { mine = gate.WaitOne(AppLimit); } catch (AbandonedMutexException) { mine = true; }
                 if (!mine) return "Zinc is still starting. Try again in a moment.";
-                try { return ready() ? null : start(); }
+                try { return ready() ? null : WaitForUpdate(ready) ?? (ready() ? null : start()); }
                 finally { gate.ReleaseMutex(); }
             }
+        }
+
+        /// <summary>
+        /// While Zinc's updater replaces the program files nothing may be started from them: it would be stopped, or make the update
+        /// fail. Null when no update runs any more, else what to tell the person.
+        /// </summary>
+        static string WaitForUpdate(Func<bool> ready)
+        {
+            var clock = Stopwatch.StartNew();
+            while (Updating() && !ready())
+            {
+                if (clock.Elapsed > AppLimit) return "Zinc is being updated. Try again in a minute.";
+                Thread.Sleep(200);
+            }
+            return null;
+        }
+
+        static bool Updating()
+        {
+            var marker = Settings.UpdateMarkerFile();
+            return File.Exists(marker) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(marker)).Duration() < UpdateLimit;
         }
 
         /// <summary>Run Zinc and wait until it is ready, it exits with an error (exit: its code, else 0) or the limit is over.</summary>

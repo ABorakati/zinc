@@ -33,7 +33,9 @@ pub fn restart_to_update(
     {
         #[cfg(feature = "velopack")]
         if zn_services::velopack_update::active_for_current_install() {
-            return match zn_services::velopack_update::wait_exit_then_apply_updates() {
+            return match zn_services::update_marker::while_updating(
+                zn_services::velopack_update::wait_exit_then_apply_updates,
+            ) {
                 Ok(()) => {
                     // `cx.quit()` runs GPUI's `on_app_quit` handlers (flushing pending note edits
                     // in `ItemPaneView` and saving window state) before exiting so Velopack's
@@ -58,7 +60,11 @@ pub fn restart_to_update(
         }
 
         let outcome = zn_services::update_install::install_plan(manifest, path)
-            .and_then(|plan| plan.restart_to_update(std::process::id()));
+            .and_then(|plan| {
+                zn_services::update_marker::while_updating(|| {
+                    plan.restart_to_update(std::process::id())
+                })
+            });
         match outcome {
             Ok(()) => {
                 zn_ui_theme::telemetry::mark_clean_exit();

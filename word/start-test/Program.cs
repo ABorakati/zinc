@@ -77,6 +77,30 @@ internal static class Tests
             ZincProcess.EngineLimit = TimeSpan.FromSeconds(1);
             Contains("did not answer within 1 s", CiteError());
         });
+        test("while Zinc is being updated nothing is started, and citing goes on when the update is done", () =>
+        {
+            var marker = MarkUpdate();
+            int during = -1;
+            var update = new Thread(() => { Thread.Sleep(1500); during = StartCount(); File.Delete(marker); });
+            update.Start();
+            Cite();
+            update.Join();
+            Same(0, during, "starts during the update");
+            Starts(new[] { "--serve", "--on-demand", "--db", _library });
+        });
+        test("an update that takes long is named", () =>
+        {
+            MarkUpdate();
+            ZincProcess.AppLimit = TimeSpan.FromSeconds(1);
+            Contains("Zinc is being updated", CiteError());
+            Same(0, StartCount(), "starts");
+        });
+        test("an update that broke off is forgotten", () =>
+        {
+            File.SetLastWriteTimeUtc(MarkUpdate(), DateTime.UtcNow.AddMinutes(-6));
+            Cite();
+            Same(1, StartCount(), "starts");
+        });
         test("a missing Zinc is named", () =>
         {
             File.Delete(_exe);
@@ -153,12 +177,23 @@ internal static class Tests
         free.Stop();
         Settings.OverrideFile = Path.Combine(_dir, "settings.json");
         ZincProcess.EngineLimit = TimeSpan.FromSeconds(15);
+        ZincProcess.AppLimit = TimeSpan.FromSeconds(30);
+        Set("ZN_CONFIG_DIR", _dir);
         Set("ZN_API", "http://127.0.0.1:" + _port);
         Set("ZN_API_TOKEN", "test");
         Set("ZN_LAUNCHER", _exe);
         Set("ZN_DB", _library);
         Set(StandIn.DirVariable, _dir);
         Set(StandIn.ModeVariable, null);
+    }
+
+    /// <summary>What Zinc does before it starts its updater (gpui-rs zn-services update_marker.rs).</summary>
+    static string MarkUpdate()
+    {
+        var marker = Path.Combine(_dir, "zotero-next-gpui", "updating");
+        Directory.CreateDirectory(Path.GetDirectoryName(marker));
+        File.WriteAllText(marker, "");
+        return marker;
     }
 
     static void StopZinc()

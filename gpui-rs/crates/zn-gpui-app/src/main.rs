@@ -564,6 +564,11 @@ fn engine_has_work(services: &zn_services::ServicesManager) -> bool {
 /// no library (the Word add-in relies on both), 1 for any other failure.
 #[cfg(not(target_arch = "wasm32"))]
 fn run_headless_daemon(args: ServeArgs) -> ! {
+    // Running from the folder the updater is about to rename would make the update fail. The
+    // updated app answers in a moment.
+    if zn_services::update_marker::is_updating() {
+        std::process::exit(0);
+    }
     let passed = if args.on_demand {
         zn_services::ListenSockets::from_supervisor()
     } else {
@@ -1518,6 +1523,8 @@ mod velopack_hooks {
         register_zinc_url_protocol(&exe);
         run_installer_helper(exe_dir, "PostInstall");
         zn_gpui_app::win_native::notify_shell_icon_change();
+        // The updated app itself can start much later.
+        zn_services::update_marker::clear();
     }
 
     pub(super) fn velopack_windows_before_uninstall() {
@@ -2806,6 +2813,7 @@ fn main() {
         && !launch.cite_picker
         && !launch.edge_sidebar
     {
+        zn_services::update_marker::clear();
         zn_services::on_demand::manage_registration();
         // Without a library no server starts, and nobody would answer on the ports.
         if resolved_db_path.is_some() {

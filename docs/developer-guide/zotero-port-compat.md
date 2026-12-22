@@ -188,6 +188,8 @@ Two short gaps remain in which a connection is refused: between the engine closi
 
 **One engine at a time.** Port 23120 decides. A `--serve` that was not started by the OS binds it first. If another engine or the window answers there, it exits with 0; if that engine is leaving, it waits. An engine the OS started leaves the helper of step 2 behind when it stops for lack of use, in case a process that gave way to it had already made the OS stop listening.
 
+**Windows updates.** Velopack's `Update.exe` waits for the app to quit, unpacks the new version, stops every process whose program is in the install folder, and renames `current`. It tries the rename for 10 seconds. A process started from `current` in that time makes the update fail, and the old version starts again. So the app writes `updating` into its settings folder before it starts the updater (`update_marker.rs`). `--serve` exits with 0 while that file is there, and the Word add-in starts nothing. The new version's `--veloapp-updated` hook and the next start of the window remove it, and it is ignored after 5 minutes.
+
 **The setting.** `engineOnDemand` is absent until the user decides. Until then the engine is registered only when Zotero is neither installed nor set up, because holding 23116 and 23119 would keep Zotero from using them. The window applies this at startup and on every change of the setting (`sync_registration`). Debug builds do not change the registration at startup.
 
 ### Persisted settings & start-at-login
