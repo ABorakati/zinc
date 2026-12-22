@@ -4,9 +4,11 @@ import Site from "../layouts/Site.astro";
 
 const base = import.meta.env.BASE_URL;
 // the current release: every version and date on this page comes from these two (bump them with each release)
-const version = "0.8.0";
-const released = "21 Dec 2026";
+const version = "0.8.1";
+const released = "22 Dec 2026";
+const webVersion = "0.8.0";
 const dlBase = `https://github.com/ABorakati/zinc/releases/download/v${version}`;
+const webDlBase = `https://github.com/ABorakati/zinc/releases/download/v${webVersion}`;
 const winSetup = `${dlBase}/Zinc-win-Setup.exe`;
 const winPortable = `${dlBase}/Zinc-win-Portable.zip`;
 const macPkg = `${dlBase}/Zinc-osx-arm64-Setup.pkg`;
@@ -14,8 +16,8 @@ const macPortable = `${dlBase}/Zinc-osx-arm64-Portable.zip`;
 const linuxAppImage = `${dlBase}/Zinc-linux-x64.AppImage`;
 const linuxTarGz = `${dlBase}/Zinc-${version}-linux-x64.tar.gz`;
 // Zinc Web — Chrome/Edge and Firefox packages (attached by .github/workflows/extension.yml)
-const webChromeZip = `${dlBase}/Zinc-Web-Chrome-${version}.zip`;
-const webFirefoxXpi = `${dlBase}/Zinc-Web-Firefox-${version}.xpi`;
+const webChromeZip = `${webDlBase}/Zinc-Web-Chrome-${webVersion}.zip`;
+const webFirefoxXpi = `${webDlBase}/Zinc-Web-Firefox-${webVersion}.xpi`;
 const releases = `https://github.com/ABorakati/zinc/releases/tag/v${version}`;
 // what to paste into an agent; the page's address is filled in by the script below (the site has no fixed origin)
 const agentGuide = `${base}user-guide/install.md`;

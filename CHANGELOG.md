@@ -6,21 +6,28 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
-**Before you upgrade:** a library opened by this version can no longer be opened by older Zinc versions. Zinc makes a backup of the library first.
+### Fixed
+- **Firefox add-on:** releases are now signed, so Firefox can install it.
+
+## [0.8.1] - 2026-12-22
+
+**Before you upgrade:** a library opened by this version can no longer be opened by older Zinc versions. Zinc makes a crash-safe backup of the library first.
 
 ### Security
 - **Your files stay private from web pages:** web pages and other programs can no longer read files on your computer through Zinc's local services.
-- **Local access token and program confirmation:** local API writes, MCP, and browser library export require a per-user access token handed automatically to the Word add-in, LibreOffice, and browser native host, and opening an external program asks for confirmation inside Zinc.
+- **Local access token and program confirmation:** local API writes, MCP, and browser library export require a per-user access token handed automatically to the Word add-in, LibreOffice, and browser native host, and opening an external program asks for confirmation inside Zinc. Older 0.8.0 integrations either keep working on compatible routes or show a clear message naming which integration to update in **Settings > Integrations**.
 - **EPUB books:** scripts inside a book can no longer reach your library.
 - **Signed updates:** installed copies now accept only releases that are signed with the Zinc release key.
 - **AI assistants:** the citation scan tool can no longer create or overwrite files where it should not.
 - **Plugins:** a plugin allowed to reach one website can no longer reach services on your computer, and each plugin action now needs its own permission. A plugin can no longer permanently delete items just because it may edit your library.
 
 ### Fixed
+- **No start-up freeze when updating a library:** opening a library that needs a first-write backup or database upgrade now shows an **Updating your Zinc library** progress window immediately while the backup and search-index update run off the UI thread. Backups write to a `.partial` file until verified, and schema upgrades run in a single transaction so closing Zinc mid-upgrade leaves your library untouched.
 - **Renaming no longer loses files:** changing only the capitalization of a file name keeps the file, and renaming leaves files in Zotero's own storage folder unchanged.
 - **PDF annotations are saved where you made them:** one unusual annotation no longer blocks saving, highlights in a second paper are saved, editing one annotation leaves your others unchanged, and rotated or cropped pages keep correct positions. A damaged PDF is reported instead of being replaced by sample content. Saving into the PDF writes only annotations you added or changed.
 - **Notes keep their content:** editing the source or plain text of a note keeps its images, citations and lists, and one edit conflict no longer creates a new copy of the note on every save.
 - **Unfinished typing is kept:** a field you are still editing is saved when you close or quit Zinc.
+- **Undo collection deletion:** deleting a collection can now be undone with `Ctrl+Z` (`Cmd+Z` on Mac), restoring the collection and its item memberships.
 - **First start:** pressing Escape no longer leaves you in a temporary library that is lost on quit.
 - **One Zinc at a time:** starting Zinc again brings the open window to the front.
 - **Two-way `.bib` sync is safer:** turning it on keeps what your file says, only what you change is copied, an empty or unfinished file pauses syncing, many entries disappearing at once are kept, and fields you clear in Zinc stay cleared.
@@ -30,7 +37,6 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Browser extension library tab:** the tab is now read-only, because changes made there were not saved.
 - **Web app:** a second tab opens read-only so it cannot overwrite the first, a failed save is reported and tried again, and a reset link asks before deleting your library.
 - **Unpacked browser extension:** Chrome and Edge now give it the ID the desktop app accepts, so it works while Zinc is closed.
-- **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Importing from Zotero:** existing annotations and the text of standalone PDFs can be searched.
 - **BibTeX import:** LaTeX commands no longer appear in titles and abstracts.
 - **Citation keys:** the browser connector and AI assistants use the same keys as the app.
@@ -921,7 +927,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.8.0...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/ABorakati/zinc/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/ABorakati/zinc/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ABorakati/zinc/compare/v0.6.5...v0.7.0
 [0.6.5]: https://github.com/ABorakati/zinc/compare/v0.6.0...v0.6.5
