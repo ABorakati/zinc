@@ -2,10 +2,10 @@
 #[derive(Debug, Eq, PartialEq, Hash, Clone)]
 pub struct InspectorElementId {
     /// Stable part of the ID.
-    #[cfg(debug_assertions)]
+    #[cfg(any(feature = "inspector", debug_assertions))]
     pub path: std::rc::Rc<InspectorElementPath>,
     /// Disambiguates elements that have the same path.
-    #[cfg(debug_assertions)]
+    #[cfg(any(feature = "inspector", debug_assertions))]
     pub instance_id: usize,
 }
 
@@ -15,10 +15,10 @@ impl Into<InspectorElementId> for &InspectorElementId {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(feature = "inspector", debug_assertions))]
 pub use conditional::*;
 
-#[cfg(debug_assertions)]
+#[cfg(any(feature = "inspector", debug_assertions))]
 mod conditional {
     use super::*;
     use crate::{AnyElement, App, Context, Empty, IntoElement, Render, Window};
@@ -32,10 +32,10 @@ mod conditional {
     #[derive(Debug, Eq, PartialEq, Hash)]
     pub struct InspectorElementPath {
         /// The path to the nearest ancestor element that has an `ElementId`.
-        #[cfg(debug_assertions)]
+        #[cfg(any(feature = "inspector", debug_assertions))]
         pub global_id: crate::GlobalElementId,
         /// Source location where this element was constructed.
-        #[cfg(debug_assertions)]
+        #[cfg(any(feature = "inspector", debug_assertions))]
         pub source_location: &'static std::panic::Location<'static>,
     }
 
@@ -243,7 +243,7 @@ mod conditional {
 }
 
 /// Provides definitions used by `#[derive_inspector_reflection]`.
-#[cfg(debug_assertions)]
+#[cfg(any(feature = "inspector", debug_assertions))]
 pub mod inspector_reflection {
     use std::any::Any;
 

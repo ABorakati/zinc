@@ -1,6 +1,7 @@
 use std::{
     cell::{RefCell, RefMut},
     hash::Hash,
+    ops::Range,
     os::{
         fd::{AsRawFd, BorrowedFd, FromRawFd as _, RawFd},
         unix::net::UnixStream,
@@ -83,7 +84,6 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    scroll::{KINETIC_TICK_INTERVAL, KineticPhysics, TOUCHPAD_SCROLL_SCALE, TouchpadScrollTracker},
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
@@ -110,7 +110,7 @@ use gpui::{
     ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
     WindowParams, point, px, size,
 };
-use gpui_wgpu::{CompositorGpuHint, GpuContext};
+use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
@@ -373,6 +373,7 @@ pub(crate) struct WaylandClientState {
     text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
     pre_edit_text: Option<String>,
     ime_pre_edit: Option<String>,
+    ime_pre_edit_range: Option<Range<usize>>,
     composing: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
@@ -394,18 +395,13 @@ pub(crate) struct WaylandClientState {
     repeat: KeyRepeat,
     pub modifiers: Modifiers,
     pub capslock: Capslock,
-    // Zinc: Option<AxisSource> cleared on each wl_pointer::Event::Frame so Axis events arriving
-    // before AxisSource are not dropped.
-    axis_source: Option<AxisSource>,
+    axis_source: AxisSource,
     pub mouse_location: Option<Point<Pixels>>,
     continuous_scroll_delta: Option<Point<Pixels>>,
     discrete_scroll_delta: Option<Point<f32>>,
     vertical_modifier: f32,
     horizontal_modifier: f32,
     scroll_event_received: bool,
-    // Zinc: Wayland touchpad gesture & kinetic momentum state.
-    finger_scroll: TouchpadScrollTracker,
-    kinetic_scroll: Option<KineticScrollState>,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
@@ -424,32 +420,6 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     pub common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
-}
-
-struct KineticScrollState {
-    token: RegistrationToken,
-    window: WaylandWindowStatePtr,
-    position: Point<Pixels>,
-    modifiers: Modifiers,
-    physics: KineticPhysics,
-    last_tick: Instant,
-}
-
-impl WaylandClientState {
-    /// Zinc: Stop any running kinetic scroll timer and return the closing `TouchPhase::Ended`
-    /// event so views with elastic overscroll cleanly exit their momentum phase.
-    fn cancel_kinetic_scroll(&mut self) -> Option<(WaylandWindowStatePtr, PlatformInput)> {
-        let kinetic = self.kinetic_scroll.take()?;
-        self.loop_handle.remove(kinetic.token);
-        let input = PlatformInput::Scroll(ScrollEvent {
-            position: kinetic.position,
-            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
-            modifiers: kinetic.modifiers,
-            touch_phase: TouchPhase::Ended,
-            source: ScrollSource::Pointer,
-        });
-        Some((kinetic.window, input))
-    }
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -689,111 +659,6 @@ impl WaylandClientStatePtr {
         }
     }
 
-    /// Zinc: Start a calloop timer driving smooth exponential-friction kinetic scroll after a
-    /// touchpad finger lift (`wl_pointer::Event::AxisStop`).
-    fn start_kinetic_scroll(
-        &self,
-        window: WaylandWindowStatePtr,
-        position: Point<Pixels>,
-        modifiers: Modifiers,
-        velocity: Point<f32>,
-    ) {
-        let client = self.get_client();
-        let mut state = client.borrow_mut();
-        // Drop any previous timer without emitting an extra Ended; we just emitted finger-lift Ended.
-        let _ = state.cancel_kinetic_scroll();
-
-        let this = self.clone();
-        match state.loop_handle.insert_source(
-            Timer::from_duration(KINETIC_TICK_INTERVAL),
-            move |_, _, _| {
-                let Some(client) = this.0.upgrade() else {
-                    return TimeoutAction::Drop;
-                };
-                let (window, motion_input, end_input, finished) = {
-                    let mut state = client.borrow_mut();
-                    let focused_same = state
-                        .mouse_focused_window
-                        .as_ref()
-                        .zip(state.kinetic_scroll.as_ref())
-                        .is_some_and(|(focused, k)| focused.ptr_eq(&k.window));
-                    let mouse_loc = state.mouse_location;
-
-                    let Some(kinetic) = state.kinetic_scroll.as_mut() else {
-                        return TimeoutAction::Drop;
-                    };
-                    if focused_same && let Some(loc) = mouse_loc {
-                        kinetic.position = loc;
-                    }
-
-                    let now = Instant::now();
-                    let dt = now.saturating_duration_since(kinetic.last_tick).as_secs_f32();
-                    kinetic.last_tick = now;
-
-                    let step = kinetic.physics.step(dt);
-                    let finished = step.is_none() || kinetic.physics.is_finished();
-                    let window = kinetic.window.clone();
-                    let position = kinetic.position;
-                    let modifiers = kinetic.modifiers;
-
-                    let motion_input = step
-                        .filter(|d| d.x != px(0.0) || d.y != px(0.0))
-                        .map(|delta| {
-                            PlatformInput::Scroll(ScrollEvent {
-                                position,
-                                delta: ScrollDelta::Pixels(delta),
-                                modifiers,
-                                touch_phase: TouchPhase::Moved,
-                                source: ScrollSource::Pointer,
-                            })
-                        });
-
-                    let end_input = if finished {
-                        state.kinetic_scroll = None;
-                        Some(PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
-                            modifiers,
-                            touch_phase: TouchPhase::Ended,
-                            source: ScrollSource::Pointer,
-                        }))
-                    } else {
-                        None
-                    };
-
-                    (window, motion_input, end_input, finished)
-                };
-
-                if let Some(input) = motion_input {
-                    window.handle_input(input);
-                }
-                if let Some(input) = end_input {
-                    window.handle_input(input);
-                }
-
-                if finished {
-                    TimeoutAction::Drop
-                } else {
-                    TimeoutAction::ToDuration(KINETIC_TICK_INTERVAL)
-                }
-            },
-        ) {
-            Ok(token) => {
-                state.kinetic_scroll = Some(KineticScrollState {
-                    token,
-                    window,
-                    position,
-                    modifiers,
-                    physics: KineticPhysics::new(velocity),
-                    last_tick: Instant::now(),
-                });
-            }
-            Err(err) => {
-                log::error!("Failed to start kinetic scroll timer: {err}");
-            }
-        }
-    }
-
     pub fn get_serial(&self, kind: SerialKind) -> Serial {
         self.0.upgrade().unwrap().borrow().serial_tracker.get(kind)
     }
@@ -1023,7 +888,6 @@ impl Drop for WaylandConnection {
     fn drop(&mut self) {
         let (loop_handle, registrations) = {
             let mut state = self.0.borrow_mut();
-            let _ = state.cancel_kinetic_scroll();
             (
                 state.loop_handle.clone(),
                 std::mem::take(&mut state.registrations),
@@ -1215,6 +1079,7 @@ impl WaylandConnection {
             text_input: None,
             pre_edit_text: None,
             ime_pre_edit: None,
+            ime_pre_edit_range: None,
             composing: false,
             last_ime_cursor_rectangle: None,
             outputs: FxHashMap::default(),
@@ -1254,9 +1119,7 @@ impl WaylandConnection {
             },
             capslock: Capslock { on: false },
             scroll_event_received: false,
-            axis_source: None,
-            finger_scroll: TouchpadScrollTracker::default(),
-            kinetic_scroll: None,
+            axis_source: AxisSource::Wheel,
             mouse_location: None,
             continuous_scroll_delta: None,
             discrete_scroll_delta: None,
@@ -2256,7 +2119,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
-                let prev_modifiers = state.modifiers;
                 let keymap_state = state.keymap_state.as_mut().unwrap();
                 let old_layout =
                     keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
@@ -2265,26 +2127,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let keymap_state = state.keymap_state.as_mut().unwrap();
                 state.capslock = capslock_from_xkb(keymap_state);
 
-                // Zinc: Cancel kinetic glide if Ctrl/Meta/Alt changes so pressing Ctrl right
-                // after a flick never turns leftover momentum into an accidental zoom.
-                let kinetic_end = if state.modifiers.control != prev_modifiers.control
-                    || state.modifiers.platform != prev_modifiers.platform
-                    || state.modifiers.alt != prev_modifiers.alt
-                {
-                    state.cancel_kinetic_scroll()
-                } else {
-                    None
-                };
-
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
                     capslock: state.capslock,
                 });
                 drop(state);
-
-                if let Some((kinetic_window, end_input)) = kinetic_end {
-                    kinetic_window.handle_input(end_input);
-                }
 
                 if let Some(focused_window) = focused_window {
                     focused_window.handle_input(input);
@@ -2335,7 +2182,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     let pre_edit =
                                         state.pre_edit_text.clone().unwrap_or(String::default());
                                     drop(state);
-                                    focused_window.handle_ime(ImeInput::SetMarkedText(pre_edit));
+                                    focused_window
+                                        .handle_ime(ImeInput::SetMarkedText(pre_edit, None));
                                     state = client.borrow_mut();
                                 }
 
@@ -2356,7 +2204,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                     }
                                     if let Some(current_key) = new_pre_edit {
                                         focused_window
-                                            .handle_ime(ImeInput::SetMarkedText(current_key));
+                                            .handle_ime(ImeInput::SetMarkedText(current_key, None));
                                     }
                                     compose.feed(keysym);
                                     state = client.borrow_mut();
@@ -2479,8 +2327,15 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     }
                 }
             }
-            zwp_text_input_v3::Event::PreeditString { text, .. } => {
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
                 state.composing = true;
+                state.ime_pre_edit_range = text.as_deref().and_then(|text| {
+                    utf8_byte_range_to_utf16_range(text, cursor_begin, cursor_end)
+                });
                 state.ime_pre_edit = text;
             }
             zwp_text_input_v3::Event::Done { serial } => {
@@ -2491,8 +2346,9 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                 };
 
                 if let Some(text) = state.ime_pre_edit.take() {
+                    let range = state.ime_pre_edit_range.take();
                     drop(state);
-                    window.handle_ime(ImeInput::SetMarkedText(text));
+                    window.handle_ime(ImeInput::SetMarkedText(text, range));
                     if let Some(area) = window.get_ime_area() {
                         let mut state = client.borrow_mut();
                         set_ime_cursor_rectangle_after_done(
@@ -2504,6 +2360,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                     }
                 } else {
                     state.composing = false;
+                    state.ime_pre_edit_range = None;
                     drop(state);
                     window.handle_ime(ImeInput::DeleteText);
                 }
@@ -2511,6 +2368,21 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             _ => {}
         }
     }
+}
+
+fn utf8_byte_range_to_utf16_range(
+    text: &str,
+    cursor_begin: i32,
+    cursor_end: i32,
+) -> Option<Range<usize>> {
+    let begin = usize::try_from(cursor_begin).ok()?;
+    let end = usize::try_from(cursor_end).ok()?;
+    if begin > end {
+        return None;
+    }
+    let start_utf16 = text.get(..begin)?.encode_utf16().count();
+    let end_utf16 = text.get(..end)?.encode_utf16().count();
+    Some(start_utf16..end_utf16)
 }
 
 fn linux_button_to_gpui(button: u32) -> Option<MouseButton> {
@@ -2589,32 +2461,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 }
             }
             wl_pointer::Event::Leave { .. } => {
-                let kinetic_end = state.cancel_kinetic_scroll();
-                let finger_was_active = state.finger_scroll.active;
-                state.finger_scroll.reset();
-                state.axis_source = None;
-                state.continuous_scroll_delta = None;
-                state.discrete_scroll_delta = None;
-                state.scroll_event_received = false;
-
                 if let Some(focused_window) = state.mouse_focused_window.clone() {
-                    let position = state.mouse_location.unwrap();
-                    let modifiers = state.modifiers;
-                    let finger_end = if finger_was_active {
-                        Some(PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
-                            modifiers,
-                            touch_phase: TouchPhase::Ended,
-                            source: ScrollSource::Pointer,
-                        }))
-                    } else {
-                        None
-                    };
                     let input = PlatformInput::MouseExited(MouseExitEvent {
-                        position,
+                        position: state.mouse_location.unwrap(),
                         pressed_button: state.button_pressed,
-                        modifiers,
+                        modifiers: state.modifiers,
                     });
                     state.mouse_focused_window = None;
                     state.mouse_location = None;
@@ -2622,19 +2473,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     state.cursor_hidden_window = None;
 
                     drop(state);
-                    if let Some((kinetic_window, end_input)) = kinetic_end {
-                        kinetic_window.handle_input(end_input);
-                    }
-                    if let Some(end_input) = finger_end {
-                        focused_window.handle_input(end_input);
-                    }
                     focused_window.handle_input(input);
                     focused_window.set_hovered(false);
-                } else {
-                    drop(state);
-                    if let Some((kinetic_window, end_input)) = kinetic_end {
-                        kinetic_window.handle_input(end_input);
-                    }
                 }
             }
             wl_pointer::Event::Motion {
@@ -2755,8 +2595,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                         state.click.last_location = state.mouse_location.unwrap();
 
                         state.button_pressed = Some(button);
-                        // Zinc: Clicking stops any kinetic scroll glide immediately.
-                        let kinetic_end = state.cancel_kinetic_scroll();
 
                         if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::MouseDown(MouseDownEvent {
@@ -2767,13 +2605,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 first_mouse: state.enter_token.take().is_some(),
                             });
                             drop(state);
-                            if let Some((kinetic_window, end_input)) = kinetic_end {
-                                kinetic_window.handle_input(end_input);
-                            }
                             window.handle_input(input);
-                        } else if let Some((kinetic_window, end_input)) = kinetic_end {
-                            drop(state);
-                            kinetic_window.handle_input(end_input);
                         }
                     }
                     wl_pointer::ButtonState::Released => {
@@ -2795,27 +2627,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             }
 
             // Axis Events
-            // Zinc: Buffer Axis / AxisSource / AxisStop until `wl_pointer::Event::Frame`, use
-            // 1:1 logical pixel deltas (instead of upstream's 3.0x multiplier), emit real
-            // `TouchPhase` transitions, and synthesize kinetic momentum after `AxisStop`.
             wl_pointer::Event::AxisSource {
                 axis_source: WEnum::Value(axis_source),
             } => {
-                state.axis_source = Some(axis_source);
-                if axis_source == AxisSource::Finger {
-                    // Catch-to-stop when fingers touch down again.
-                    if let Some((kinetic_window, end_input)) = state.cancel_kinetic_scroll() {
-                        drop(state);
-                        kinetic_window.handle_input(end_input);
-                    }
-                }
+                state.axis_source = axis_source;
             }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
                 ..
             } => {
-                // Buffer unconditionally; Wayland allows `axis` before `axis_source` in a frame.
+                if state.axis_source == AxisSource::Wheel {
+                    return;
+                }
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -2830,29 +2654,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 let scroll_delta = state
                     .continuous_scroll_delta
                     .get_or_insert(point(px(0.0), px(0.0)));
+                let modifier = 3.0;
                 match axis {
                     wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * TOUCHPAD_SCROLL_SCALE * axis_modifier);
+                        scroll_delta.y += px(value as f32 * modifier * axis_modifier);
                     }
                     wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * TOUCHPAD_SCROLL_SCALE * axis_modifier);
+                        scroll_delta.x += px(value as f32 * modifier * axis_modifier);
                     }
                     _ => unreachable!(),
                 }
-            }
-            wl_pointer::Event::AxisStop {
-                axis: WEnum::Value(axis),
-                ..
-            } => {
-                let axis = if state.modifiers.shift {
-                    wl_pointer::Axis::HorizontalScroll
-                } else {
-                    axis
-                };
-                state.scroll_event_received = true;
-                state
-                    .finger_scroll
-                    .mark_axis_stopped(axis == wl_pointer::Axis::VerticalScroll);
             }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
@@ -2912,109 +2723,32 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
             wl_pointer::Event::Frame => {
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
-                    let axis_source = state.axis_source.take();
                     let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
-                    let stopped = state.finger_scroll.finish_frame_axes(continuous);
-
-                    // 1. Discrete mouse wheel ticks (`AxisValue120` / `AxisDiscrete`).
-                    if let Some(discrete) = discrete {
-                        let kinetic_end = state.cancel_kinetic_scroll();
-                        state.finger_scroll.reset();
-                        if let Some((window, position)) =
-                            state.mouse_focused_window.clone().zip(state.mouse_location)
-                        {
+                    if let Some(continuous) = continuous {
+                        if let Some(window) = state.mouse_focused_window.clone() {
                             let input = PlatformInput::Scroll(ScrollEvent {
-                                position,
-                                delta: ScrollDelta::Lines(discrete),
+                                position: state.mouse_location.unwrap(),
+                                delta: ScrollDelta::Pixels(continuous),
                                 modifiers: state.modifiers,
                                 touch_phase: TouchPhase::Moved,
                                 source: ScrollSource::Pointer,
                             });
                             drop(state);
-                            if let Some((kinetic_window, end_input)) = kinetic_end {
-                                kinetic_window.handle_input(end_input);
-                            }
                             window.handle_input(input);
-                        } else if let Some((kinetic_window, end_input)) = kinetic_end {
-                            drop(state);
-                            kinetic_window.handle_input(end_input);
                         }
-                        return;
-                    }
-
-                    // Ignore paired `Axis` values from a discrete wheel if no `discrete` arrived.
-                    if axis_source == Some(AxisSource::Wheel) {
-                        return;
-                    }
-
-                    // 2. Continuous touchpad scrolling + `AxisStop` kinetic momentum.
-                    let now = Instant::now();
-                    let Some((window, position)) =
-                        state.mouse_focused_window.clone().zip(state.mouse_location)
-                    else {
-                        if stopped {
-                            state.finger_scroll.reset();
-                        }
-                        return;
-                    };
-                    let modifiers = state.modifiers;
-
-                    let mut kinetic_end = None;
-                    let motion_input = if let Some(continuous) = continuous {
-                        kinetic_end = state.cancel_kinetic_scroll();
-                        let touch_phase = if !state.finger_scroll.active {
-                            state.finger_scroll.active = true;
-                            TouchPhase::Started
-                        } else {
-                            TouchPhase::Moved
-                        };
-                        state.finger_scroll.record_sample(continuous, now);
-                        Some(PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta: ScrollDelta::Pixels(continuous),
-                            modifiers,
-                            touch_phase,
-                            source: ScrollSource::Pointer,
-                        }))
-                    } else {
-                        None
-                    };
-
-                    let (lift_end_input, fling_velocity) = if stopped && state.finger_scroll.active
+                    } else if let Some(discrete) = discrete
+                        && let Some(window) = state.mouse_focused_window.clone()
                     {
-                        let velocity = state.finger_scroll.finish_and_take_fling_velocity(now);
-                        let end_input = PlatformInput::Scroll(ScrollEvent {
-                            position,
-                            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
-                            modifiers,
-                            touch_phase: TouchPhase::Ended,
+                        let input = PlatformInput::Scroll(ScrollEvent {
+                            position: state.mouse_location.unwrap(),
+                            delta: ScrollDelta::Lines(discrete),
+                            modifiers: state.modifiers,
+                            touch_phase: TouchPhase::Moved,
                             source: ScrollSource::Pointer,
                         });
-                        // Never fling zoom gestures (Ctrl/Meta + scroll).
-                        let velocity = if modifiers.control || modifiers.platform {
-                            None
-                        } else {
-                            velocity
-                        };
-                        (Some(end_input), velocity)
-                    } else {
-                        (None, None)
-                    };
-
-                    drop(state);
-
-                    if let Some((kinetic_window, end_input)) = kinetic_end {
-                        kinetic_window.handle_input(end_input);
-                    }
-                    if let Some(input) = motion_input {
+                        drop(state);
                         window.handle_input(input);
-                    }
-                    if let Some(input) = lift_end_input {
-                        window.handle_input(input);
-                    }
-                    if let Some(velocity) = fling_velocity {
-                        this.start_kinetic_scroll(window, position, modifiers, velocity);
                     }
                 }
             }
@@ -3495,6 +3229,67 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn ascii_ranges_map_one_to_one() {
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 1, 2), Some(1..2));
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 0, 3), Some(0..3));
+    }
+
+    #[test]
+    fn empty_range_is_a_plain_cursor() {
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 0, 0), Some(0..0));
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 3, 3), Some(3..3));
+        assert_eq!(utf8_byte_range_to_utf16_range("", 0, 0), Some(0..0));
+    }
+
+    #[test]
+    fn bmp_multibyte_chars_count_as_one_utf16_unit() {
+        assert_eq!(utf8_byte_range_to_utf16_range("çğ", 2, 4), Some(1..2));
+        assert_eq!(utf8_byte_range_to_utf16_range("çğ", 0, 4), Some(0..2));
+        assert_eq!(utf8_byte_range_to_utf16_range("日本語", 3, 6), Some(1..2));
+        assert_eq!(utf8_byte_range_to_utf16_range("日本語", 0, 9), Some(0..3));
+    }
+
+    #[test]
+    fn mixed_ascii_and_multibyte_offsets_are_converted() {
+        assert_eq!(utf8_byte_range_to_utf16_range("aあb", 1, 4), Some(1..2));
+        assert_eq!(utf8_byte_range_to_utf16_range("aあb", 4, 5), Some(2..3));
+    }
+
+    #[test]
+    fn surrogate_pairs_count_as_two_utf16_units() {
+        assert_eq!(utf8_byte_range_to_utf16_range("a😀b", 1, 5), Some(1..3));
+        assert_eq!(utf8_byte_range_to_utf16_range("a😀b", 5, 6), Some(3..4));
+        assert_eq!(utf8_byte_range_to_utf16_range("a😀b", 0, 6), Some(0..4));
+    }
+
+    #[test]
+    fn offset_inside_a_char_is_rejected() {
+        assert_eq!(utf8_byte_range_to_utf16_range("çğ", 1, 2), None);
+        assert_eq!(utf8_byte_range_to_utf16_range("日本", 1, 3), None);
+        assert_eq!(utf8_byte_range_to_utf16_range("日本", 0, 2), None);
+        assert_eq!(utf8_byte_range_to_utf16_range("😀", 0, 2), None);
+    }
+
+    #[test]
+    fn negative_offsets_are_rejected() {
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", -1, -1), None);
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", -1, 2), None);
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 0, -1), None);
+    }
+
+    #[test]
+    fn inverted_range_is_rejected() {
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 2, 1), None);
+    }
+
+    #[test]
+    fn out_of_bounds_offsets_are_rejected() {
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 0, 4), None);
+        assert_eq!(utf8_byte_range_to_utf16_range("abc", 4, 4), None);
+        assert_eq!(utf8_byte_range_to_utf16_range("", 0, 1), None);
+    }
 
     #[test]
     fn rejects_required_globals_below_supported_versions() {

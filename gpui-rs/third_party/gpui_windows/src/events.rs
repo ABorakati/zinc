@@ -17,18 +17,19 @@ use windows::{
     core::PCWSTR,
 };
 
+#[cfg(feature = "d3d11")]
+use crate::graphics::GraphicsSession;
 use crate::*;
 use gpui::*;
 
 pub(crate) const WM_GPUI_CURSOR_STYLE_CHANGED: u32 = WM_USER + 1;
-pub(crate) const WM_GPUI_CLOSE_ONE_WINDOW: u32 = WM_USER + 2;
-pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_USER + 3;
-pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
-pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
-pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
-pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
-pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
-pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 11;
+pub(crate) const WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD: u32 = WM_GPUI_CURSOR_STYLE_CHANGED + 1;
+pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD + 1;
+pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_GPUI_DOCK_MENU_ACTION + 1;
+pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WINDOW + 1;
+pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
+pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
+pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -108,10 +109,9 @@ impl WindowsWindowInner {
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
-            WM_DESTROY => self.handle_destroy_msg(handle),
+            WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE => self.handle_mouse_leave_msg(handle, TME_LEAVE),
-            WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle, TME_LEAVE | TME_NONCLIENT),
+            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -157,14 +157,14 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
-            WM_CAPTURECHANGED => self.handle_capture_changed_msg(handle, lparam),
-            WM_CANCELMODE => self.handle_cancel_mode_msg(),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
-            WM_GPUI_CURSOR_STYLE_CHANGED
-            | WM_GPUI_FORCE_UPDATE_WINDOW
-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
+            WM_GPUI_CURSOR_STYLE_CHANGED | WM_GPUI_FORCE_UPDATE_WINDOW => {
+                self.handle_gpui_events(handle, msg, wparam, lparam)
+            }
+            #[cfg(feature = "d3d11")]
+            WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
         if let Some(n) = handled {
@@ -265,14 +265,8 @@ impl WindowsWindowInner {
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
-        if should_resize_renderer
-            && let Err(e) = self.state.renderer.borrow_mut().resize(device_size)
-        {
-            log::error!("Failed to resize renderer, invalidating devices: {}", e);
-            self.state
-                .invalidate_devices
-                .store(true, std::sync::atomic::Ordering::Release);
-            self.state.vsync_wake.wake();
+        if should_resize_renderer {
+            self.state.renderer.borrow_mut().resize(device_size);
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -322,13 +316,26 @@ impl WindowsWindowInner {
     }
 
     fn handle_close_msg(&self) -> Option<isize> {
-        let mut callback = self.state.callbacks.should_close.take()?;
-        let should_close = callback();
-        self.state.callbacks.should_close.set(Some(callback));
-        if should_close { None } else { Some(0) }
+        if let Some(mut callback) = self.state.callbacks.should_close.take() {
+            let should_close = callback();
+            self.state.callbacks.should_close.set(Some(callback));
+            if !should_close {
+                return Some(0);
+            }
+        }
+
+        // DefWindowProcW would destroy the HWND before GPUI processes the close.
+        // Leave native destruction to WindowsWindow::drop.
+        if let Some(callback) = self.state.callbacks.close.take() {
+            callback();
+        }
+        Some(0)
     }
 
-    fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+    fn handle_destroy_msg(&self) -> Option<isize> {
+        self.destroyed.set(true);
+        // Windows also destroys owned windows when their owner is destroyed.
+        self.unregister();
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {
@@ -340,15 +347,6 @@ impl WindowsWindowInner {
 
         if let Some(callback) = callback {
             callback();
-        }
-        unsafe {
-            PostMessageW(
-                Some(self.platform_window_handle),
-                WM_GPUI_CLOSE_ONE_WINDOW,
-                WPARAM(self.validation_number),
-                LPARAM(handle.0 as isize),
-            )
-            .log_err();
         }
         Some(0)
     }
@@ -398,25 +396,7 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(
-        &self,
-        handle: HWND,
-        leaving_flags: TRACKMOUSEEVENT_FLAGS,
-    ) -> Option<isize> {
-        if self.state.mouse_track_flags.get() == Some(leaving_flags) {
-            self.state.mouse_track_flags.set(None);
-        }
-        // Moving between non-client chrome (e.g. custom titlebar HTCAPTION / HTTOP / caption
-        // buttons) and client content (e.g. tabs) emits WM_NCMOUSELEAVE / WM_MOUSELEAVE while
-        // the pointer is still on this window. Keep `hovered` alive so hover styles on tabs
-        // are not dropped on boundary crossings.
-        let mut cursor_pos = POINT::default();
-        // SAFETY: `cursor_pos` is a valid out-pointer and `WindowFromPoint` is a pure Win32 query.
-        let still_on_window = unsafe { GetCursorPos(&mut cursor_pos).is_ok() }
-            && unsafe { WindowFromPoint(cursor_pos) == handle };
-        if still_on_window {
-            return Some(0);
-        }
+    fn handle_mouse_leave_msg(&self) -> Option<isize> {
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -507,7 +487,6 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
-        self.state.captured_button.set(Some(button));
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -537,7 +516,6 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
-        self.state.captured_button.set(None);
         unsafe { ReleaseCapture().log_err() };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -838,16 +816,6 @@ impl WindowsWindowInner {
 
         if !activated {
             this.state.cursor_visible.store(true, Ordering::Relaxed);
-            this.state.direct_manipulation.cancel_if_active();
-            let dm_events = this.state.direct_manipulation.drain_events();
-            if !dm_events.is_empty()
-                && let Some(mut func) = this.state.callbacks.input.take()
-            {
-                for event in dm_events {
-                    func(event);
-                }
-                this.state.callbacks.input.set(Some(func));
-            }
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -1105,18 +1073,6 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let nc_button = if button == MouseButton::Left {
-            match wparam.0 as u32 {
-                code @ (HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => Some(code),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(code) = nc_button {
-            self.state.nc_button_pressed.set(Some(code));
-        }
-
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1144,7 +1100,17 @@ impl WindowsWindowInner {
         };
 
         // Since these are handled in handle_nc_mouse_up_msg we must prevent the default window proc
-        if nc_button.is_some() { Some(0) } else { None }
+        if button == MouseButton::Left {
+            match wparam.0 as u32 {
+                HTMINBUTTON => self.state.nc_button_pressed.set(Some(HTMINBUTTON)),
+                HTMAXBUTTON => self.state.nc_button_pressed.set(Some(HTMAXBUTTON)),
+                HTCLOSE => self.state.nc_button_pressed.set(Some(HTCLOSE)),
+                _ => return None,
+            };
+            Some(0)
+        } else {
+            None
+        }
     }
 
     fn handle_nc_mouse_up_msg(
@@ -1154,11 +1120,6 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        let last_pressed = if button == MouseButton::Left {
-            self.state.nc_button_pressed.take()
-        } else {
-            None
-        };
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
 
@@ -1182,7 +1143,10 @@ impl WindowsWindowInner {
         } else {
         }
 
-        if let Some(last_pressed) = last_pressed {
+        let last_pressed = self.state.nc_button_pressed.take();
+        if button == MouseButton::Left
+            && let Some(last_pressed) = last_pressed
+        {
             let handled = match (wparam.0 as u32, last_pressed) {
                 (HTMINBUTTON, HTMINBUTTON) if self.is_minimizable => {
                     unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
@@ -1376,23 +1340,21 @@ impl WindowsWindowInner {
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+            #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
 
+    #[cfg(feature = "d3d11")]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         if lparam.0 == 0 {
             return None;
         }
-        let devices = lparam.0 as *const DirectXDevices;
-        let devices = unsafe { &*devices };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(&devices)
-        {
+        let graphics = lparam.0 as *const GraphicsSession;
+        // The sender keeps the graphics handle alive for the synchronous message.
+        let graphics = unsafe { &*graphics };
+        if let Err(err) = graphics.recover_renderer(&mut self.state.renderer.borrow_mut()) {
             panic!("Device lost: {err}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes
@@ -1400,45 +1362,11 @@ impl WindowsWindowInner {
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
-        self.state.request_vsync_frame();
         Some(0)
     }
 
-    fn handle_capture_changed_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        if HWND(lparam.0 as *mut std::ffi::c_void) != handle {
-            self.cancel_captured_mouse_button();
-        }
-        None
-    }
-
-    fn handle_cancel_mode_msg(&self) -> Option<isize> {
-        self.cancel_captured_mouse_button();
-        None
-    }
-
-    fn cancel_captured_mouse_button(&self) {
-        let Some(button) = self.state.captured_button.take() else {
-            return;
-        };
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return;
-        };
-        // Dispatch off-window with click_count 0 so active drags, scrollbar captures, and
-        // pressed states unwind cleanly without firing an unintended click under the cursor.
-        let input = PlatformInput::MouseUp(MouseUpEvent {
-            button,
-            position: point(px(-1.0), px(-1.0)),
-            modifiers: current_modifiers(),
-            click_count: 0,
-        });
-        func(input);
-        self.state.callbacks.input.set(Some(func));
-    }
-
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-        if self.state.direct_manipulation.on_pointer_hit_test(wparam) {
-            self.state.request_vsync_frame();
-        }
+        self.state.direct_manipulation.on_pointer_hit_test(wparam);
         None
     }
 
@@ -1451,19 +1379,16 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds, and wake the vsync
-            // thread so the deferred frame is drawn on the next vsync.
+            // loop until the in-progress draw unwinds. The vsync thread
+            // re-invalidates every window on each vsync (see
+            // `begin_vsync_thread`), so the deferred frame still gets drawn,
+            // at most one vsync late.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
-            self.state.request_vsync_frame();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
-        let draw_started = std::time::Instant::now();
 
         self.state.direct_manipulation.update();
-        if self.state.direct_manipulation.needs_polling() {
-            self.state.request_vsync_frame();
-        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
@@ -1474,7 +1399,6 @@ impl WindowsWindowInner {
                 self.state.callbacks.input.set(Some(func));
             }
         }
-        let dm_ms = draw_started.elapsed().as_secs_f64() * 1000.0;
 
         let force_render = force_render || self.state.force_render_pending.take();
         if force_render {
@@ -1486,24 +1410,16 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
-        let req_started = std::time::Instant::now();
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
             signal_at,
             signal_source,
         });
-        let req_ms = req_started.elapsed().as_secs_f64() * 1000.0;
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
-        let total_ms = draw_started.elapsed().as_secs_f64() * 1000.0;
-        if total_ms >= 50.0 {
-            log::warn!(
-                "[zinc::frame] draw_window total_ms={total_ms:.1} dm_ms={dm_ms:.1} req_ms={req_ms:.1} force={force_render}"
-            );
-        }
 
         Some(0)
     }
@@ -1550,9 +1466,8 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if self.state.mouse_track_flags.get() != Some(flags) {
-            self.state.mouse_track_flags.set(Some(flags));
-            // SAFETY: `TRACKMOUSEEVENT` is stack-allocated with its exact byte size and valid `handle`.
+        if !self.state.hovered.get() {
+            self.state.hovered.set(true);
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1562,9 +1477,6 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
-        }
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
                 self.state
