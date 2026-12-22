@@ -8207,16 +8207,15 @@ mod worker_pool_tests {
             client
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("timeout");
-            write!(
-                client,
-                "GET /connector/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}\r\n{body}"
-            )
-            .expect("send");
-            client
-                .shutdown(std::net::Shutdown::Write)
-                .expect("end of requests");
+            // In one piece: closing a connection with bytes still on their way resets it, and the
+            // client may then not see the answer.
+            let request = format!(
+                "GET /connector/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+                 {headers}\r\n{body}"
+            );
+            client.write_all(request.as_bytes()).expect("send");
             let mut answer = String::new();
-            let _ = client.read_to_string(&mut answer);
+            client.read_to_string(&mut answer).expect("an answer");
             answer
         };
         for headers in [
