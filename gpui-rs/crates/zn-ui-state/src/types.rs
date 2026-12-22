@@ -2,9 +2,8 @@ use std::collections::HashMap;
 
 use gpui::{Pixels, Point};
 use serde::{Deserialize, Serialize};
-pub use zn_services::{
-    ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict,
-};
+pub use zn_services::{ConflictResolution, OAuthCallbackPayload, SyncConflict};
+pub use zn_http_fetch::FullTextJobProgress;
 use zn_ui_theme::tokens::{
     BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
     FontChoice, ItemHeaderStyle, JournalColorStyle, SectionHeaderStyle, ThemeMode, TitleFontChoice,
@@ -474,11 +473,11 @@ pub struct ServiceStatus {
     pub connector_running: bool,
     pub connector_port: u16,
     pub api_port: u16,
-    pub zotero_port_state: zn_services::ZoteroPortState,
+    pub zotero_port_state: zn_engine_ctl::zotero_compat::ZoteroPortState,
     pub word_processor_running: bool,
     pub word_processor_port: u16,
-    pub word_processor_port_state: zn_services::ZoteroPortState,
-    pub zotero_compat: zn_services::ZoteroCompatSettings,
+    pub word_processor_port_state: zn_engine_ctl::zotero_compat::ZoteroPortState,
+    pub zotero_compat: zn_engine_ctl::zotero_compat::ZoteroCompatSettings,
     pub mcp_enabled: bool,
     pub translator_count: usize,
     pub citeproc_ready: bool,
@@ -1073,9 +1072,9 @@ pub enum ActiveDialog {
         name: String,
     },
     /// In-app confirmation before a local API request opens an executable or script attachment.
-    ConfirmProgramOpen(zn_services::PendingProgramOpen),
+    ConfirmProgramOpen(zn_engine_ctl::PendingProgramOpen),
     /// In-app confirmation before pairing a local client or browser extension with the API token.
-    ConfirmClientPairing(zn_services::PendingClientPairing),
+    ConfirmClientPairing(zn_engine_ctl::PendingClientPairing),
     CustomizeCards,
     ImportFile,
     ExportLibrary {
@@ -1132,7 +1131,7 @@ pub enum ActiveDialog {
         keys: Vec<String>,
         action: BulkEdit,
     },
-    IntegrationDialog(zn_services::PendingIntegrationDialog),
+    IntegrationDialog(zn_engine_ctl::PendingIntegrationDialog),
     ReferenceUpdates,
     DocumentScanner,
     /// Cross-platform in-app modal to rename one attachment file in place.
@@ -1327,7 +1326,7 @@ pub struct PersistedPrefs {
     #[serde(default)]
     pub openurl_resolver: String,
     #[serde(default)]
-    pub fulltext_settings: Option<zn_services::fulltext_sources::FullTextSettings>,
+    pub fulltext_settings: Option<zn_http_fetch::fulltext_sources::FullTextSettings>,
     /// Order of the item right-click menu's entries (ids, top to bottom). Empty means the default
     /// order; older preference files have no such field.
     #[serde(default)]

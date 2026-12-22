@@ -31,7 +31,8 @@ use zn_notes::{
     batch_html_to_markdown_json, html_to_markdown, markdown_to_html, note_plain_text_and_title,
 };
 use zn_pdf_annot::{read_pdf_annotations_json, write_pdf_annotations_json};
-use zn_services::{ServicesManager, DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT};
+use zn_engine_ctl::{DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT};
+use zn_services::ServicesManager;
 use zn_test_fixtures::{find_repo_demo_pdf, seed_keys, EnvIsolationGuard, TempLibraryFixture};
 
 // =================================================================================================

@@ -44,9 +44,13 @@ use zn_db::db::collections::{create_collection, list_collections, CreateCollecti
 use zn_db::db::items::{get_item_detail, list_items, ListOptions};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_services::{
-    ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle, ServicesManager,
-    UreqHttpBackend, ZoteroSyncConfig,
+    ConnectorEvent,
+    ConnectorServerConfig,
+    ConnectorServerHandle,
+    ServicesManager,
+    ZoteroSyncConfig,
 };
+use zn_http_fetch::UreqHttpBackend;
 
 const API_KEY: &str = "e2e-zotero-sync-key";
 const USER_ID: i64 = 77;

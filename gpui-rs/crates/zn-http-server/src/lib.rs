@@ -6,9 +6,11 @@
 //! used again for later connections.
 //!
 //! **When `ureq` is updated:** `ureq-proto` is a crate for `ureq` and may change with it.
-//! `cargo tree -i ureq-proto` must show one version. The tests in `http_server/tests.rs` pin what
+//! `cargo tree -i ureq-proto` must show one version. The tests in `tests.rs` pin what
 //! this file relies on: where a request ends (`force_recv_body`, lengths, `chunked`), `abandon`,
 //! `must_close_connection`, and that `provide` accepts the headers made in [`send`].
+
+#![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -75,25 +77,25 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const WAKE_ATTEMPTS: usize = 3;
 
 /// A request; the body is read when asked for.
-pub(crate) struct Request<'a> {
+pub struct Request<'a> {
     /// In capitals.
-    pub(crate) method: String,
-    pub(crate) path: String,
-    pub(crate) query: Option<String>,
+    pub method: String,
+    pub path: String,
+    pub query: Option<String>,
     /// By name in small letters. Of headers with the same name, the last.
-    pub(crate) headers: BTreeMap<String, String>,
-    pub(crate) body: Body<'a>,
+    pub headers: BTreeMap<String, String>,
+    pub body: Body<'a>,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Response {
-    pub(crate) status: u16,
+pub struct Response {
+    pub status: u16,
     headers: Vec<(http::HeaderName, http::HeaderValue)>,
     body: Vec<u8>,
 }
 
 impl Response {
-    pub(crate) fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
+    pub fn new(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
             headers: Vec::new(),
@@ -103,7 +105,7 @@ impl Response {
 
     /// Leaves out a header that is not valid, such as one with a line break, and those that say
     /// how the answer is sent, which this server decides.
-    pub(crate) fn with_header(mut self, name: &str, value: &str) -> Self {
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
         let (Ok(name), Ok(value)) = (
             http::HeaderName::from_bytes(name.as_bytes()),
             http::HeaderValue::from_str(value),
@@ -223,7 +225,7 @@ impl Default for Limits {
 }
 
 /// One listening socket and its connections.
-pub(crate) struct HttpServer {
+pub struct HttpServer {
     limits: Limits,
     addr: SocketAddr,
     listener: Mutex<Option<TcpListener>>,
@@ -235,7 +237,7 @@ pub(crate) struct HttpServer {
 }
 
 impl HttpServer {
-    pub(crate) fn new(listener: TcpListener) -> io::Result<Self> {
+    pub fn new(listener: TcpListener) -> io::Result<Self> {
         Ok(Self {
             limits: Limits::default(),
             addr: listener.local_addr()?,
@@ -246,19 +248,19 @@ impl HttpServer {
         })
     }
 
-    pub(crate) fn port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         self.addr.port()
     }
 
     /// Stops accepting. Clients that have connected are still answered, within limits. The port
     /// closes when none is left in its queue, unless there is another handle to the socket: then
     /// later clients wait there, and nothing of this server is left among them.
-    pub(crate) fn drain(&self) {
+    pub fn drain(&self) {
         self.end(Ending::Drain);
     }
 
     /// Stops accepting, and ends every connection that has no request being answered.
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.end(Ending::Stop);
     }
 
@@ -304,7 +306,7 @@ impl HttpServer {
 
     /// Accepts and answers until [`Self::drain`] or [`Self::stop`], then until the last connection
     /// has ended. `handle` runs on the connection's thread, several at once.
-    pub(crate) fn serve<H>(self: &Arc<Self>, handle: H)
+    pub fn serve<H>(self: &Arc<Self>, handle: H)
     where
         H: Fn(Request<'_>) -> Response + Send + Sync + 'static,
     {
@@ -882,7 +884,7 @@ impl Stage {
 
 /// The body of the request being answered. Reading it ends with an error if the client stalls or
 /// breaks the rules.
-pub(crate) struct Body<'a> {
+pub struct Body<'a> {
     input: &'a mut Input,
     stage: &'a mut Stage,
     declared: Option<u64>,
@@ -892,12 +894,12 @@ pub(crate) struct Body<'a> {
 
 impl Body<'_> {
     /// Whether nothing (more) is to be read.
-    pub(crate) fn is_ended(&self) -> bool {
+    pub fn is_ended(&self) -> bool {
         self.stage.is_ended()
     }
 
     /// How long the rest is, if the client has said so.
-    pub(crate) fn len(&self) -> Option<u64> {
+    pub fn len(&self) -> Option<u64> {
         match &*self.stage {
             Stage::Asks(_) => self.declared,
             Stage::Body(reply) => reply.remaining(),

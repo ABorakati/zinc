@@ -20,7 +20,7 @@ use zn_cite_runtime::{
     ThreeEnginePreview,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_services::proxies::{ProxyConfig, ProxyRule};
+use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardViewConfig, Chord,
     CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
@@ -749,7 +749,7 @@ pub(crate) struct SettingsSnapshot {
     plugin_blocklist_hash: u64,
     blocked_plugins: Vec<Option<BlockedPluginNotice>>,
     service_status: ServiceStatus,
-    integrations_status: zn_services::IntegrationsStatus,
+    integrations_status: zn_engine_ctl::integrations::IntegrationsStatus,
     integrations_loaded: bool,
     integrations_busy: Option<String>,
     prompt_missing_connectors: bool,

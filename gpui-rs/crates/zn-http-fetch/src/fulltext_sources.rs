@@ -529,11 +529,11 @@ pub(crate) fn query(
 /// Public-only requests for open-access lookups. Keep redirects manual so every destination
 /// passes the same checks before a connection, and keep API keys on their original origin.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct PublicFullTextHttp(crate::http_client::UreqHttpBackend);
+pub struct PublicFullTextHttp(crate::http_client::UreqHttpBackend);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl PublicFullTextHttp {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self(crate::http_client::UreqHttpBackend::public_web())
     }
 }

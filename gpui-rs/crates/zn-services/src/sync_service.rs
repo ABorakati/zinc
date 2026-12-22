@@ -42,7 +42,7 @@ use zn_sync::websync::service::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_client::UreqHttpBackend;
+use zn_http_fetch::http_client::UreqHttpBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::base64::encode_base64;
 

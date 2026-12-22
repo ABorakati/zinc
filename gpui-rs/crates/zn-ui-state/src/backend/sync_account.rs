@@ -689,7 +689,7 @@ impl AppState {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use zn_services::UreqHttpBackend;
+            use zn_http_fetch::UreqHttpBackend;
 
             self.zotero_sync.pending += 1;
             let token = self.zotero_sync.pending;

@@ -12,7 +12,7 @@ use serde_json::json;
 use zn_base::traits::SqlBackend;
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
 use zn_db::db::libraries::{GroupInfo, USER_LIBRARY, library_of_item, upsert_group_library};
-use zn_services::FullTextMatch;
+use zn_http_fetch::FullTextMatch;
 use zn_ui_list::item_context_menu;
 use zn_ui_state::{AppState, MenuAction, PopupMenuItem, ToastKind};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};

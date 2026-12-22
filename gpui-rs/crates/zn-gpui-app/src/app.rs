@@ -450,7 +450,7 @@ pub struct ZincApp {
     force_tray: bool,
     /// Last observed `BackgroundServiceMode` so we can detect user changes in Settings.
     #[cfg(not(target_arch = "wasm32"))]
-    last_background_mode: Option<zn_services::BackgroundServiceMode>,
+    last_background_mode: Option<zn_engine_ctl::zotero_compat::BackgroundServiceMode>,
     /// Shared flag set when the user explicitly chooses Quit (keyboard shortcut, menu, or tray).
     #[cfg(not(target_arch = "wasm32"))]
     explicit_quit: Option<Arc<AtomicBool>>,
@@ -1279,7 +1279,7 @@ impl ZincApp {
                     .await;
                 let _ = std::thread::Builder::new()
                     .name("zinc-host-sync".into())
-                    .spawn(zn_services::integrations::sync_native_host_on_startup);
+                    .spawn(zn_engine_ctl::integrations::sync_native_host_on_startup);
             })
             .detach();
         }
@@ -5508,8 +5508,8 @@ impl ZincApp {
             (
                 st.is_demo,
                 st.zotero_compat_settings().background_mode,
-                st.service_status.zotero_port_state == zn_services::ZoteroPortState::Active,
-                st.service_status.word_processor_port_state == zn_services::ZoteroPortState::Active,
+                st.service_status.zotero_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
+                st.service_status.word_processor_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
             )
         };
 
@@ -5517,19 +5517,19 @@ impl ZincApp {
         let allow_tray = !is_demo && !is_automation;
 
         if self.last_background_mode != Some(bg_mode) {
-            if self.last_background_mode == Some(zn_services::BackgroundServiceMode::SystemTray)
-                && bg_mode != zn_services::BackgroundServiceMode::SystemTray
+            if self.last_background_mode == Some(zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray)
+                && bg_mode != zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray
             {
                 self.force_tray = false;
             }
-            if bg_mode != zn_services::BackgroundServiceMode::SystemTray {
+            if bg_mode != zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray {
                 self.tray_start_failed = false;
             }
             self.last_background_mode = Some(bg_mode);
         }
 
         let want_tray = allow_tray
-            && (self.force_tray || bg_mode == zn_services::BackgroundServiceMode::SystemTray);
+            && (self.force_tray || bg_mode == zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray);
 
         if want_tray && self.tray.is_none() && !self.tray_start_failed {
             let initial_status = crate::tray::TrayStatus {

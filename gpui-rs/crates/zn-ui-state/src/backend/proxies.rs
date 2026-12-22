@@ -1,7 +1,7 @@
 //! Desktop preferences for library proxies learned from the browser or added in Settings.
 
 use gpui::Context;
-use zn_services::proxies::{ProxyConfig, ProxyRule};
+use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 
 use crate::types::ToastKind;
 

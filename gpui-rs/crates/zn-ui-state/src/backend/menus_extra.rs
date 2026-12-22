@@ -662,12 +662,12 @@ impl AppState {
         url: Option<&str>,
         doi: Option<&str>,
     ) -> (Option<String>, Option<std::path::PathBuf>) {
-        let host = zn_services::favicon_cache::resolve_favicon_host(url, doi);
+        let host = zn_http_fetch::favicon_cache::resolve_favicon_host(url, doi);
         #[cfg(not(target_arch = "wasm32"))]
         let cached = if self.card_fetch_site_icons {
-            let existing = zn_services::favicon_cache::cached_favicon_path(url, doi);
+            let existing = zn_http_fetch::favicon_cache::cached_favicon_path(url, doi);
             if existing.is_none() && host.is_some() {
-                zn_services::favicon_cache::prewarm_favicon_for_url(url, doi, None);
+                zn_http_fetch::favicon_cache::prewarm_favicon_for_url(url, doi, None);
             }
             existing
         } else {
@@ -740,7 +740,7 @@ impl AppState {
                 use std::collections::BTreeMap;
                 use zn_base::traits::{HttpBackend, HttpRequest};
                 let fetch = move || -> Result<String, String> {
-                    let response = zn_services::UreqHttpBackend::web()
+                    let response = zn_http_fetch::UreqHttpBackend::web()
                         .send(HttpRequest {
                             method: "GET".to_owned(),
                             url: address,

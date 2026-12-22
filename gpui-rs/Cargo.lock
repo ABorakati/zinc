@@ -10687,6 +10687,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-engine-ctl"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "serde",
+ "serde_json",
+ "ureq",
+ "zn-base",
+]
+
+[[package]]
 name = "zn-epub"
 version = "0.1.0"
 dependencies = [
@@ -10721,6 +10733,7 @@ dependencies = [
  "zn-cite-runtime",
  "zn-clipboard",
  "zn-db",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-mcp",
  "zn-services",
@@ -10902,6 +10915,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-http-fetch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "quick_cache",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "ureq",
+ "zn-base",
+ "zn-connector",
+]
+
+[[package]]
+name = "zn-http-server"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "ureq",
+ "ureq-proto",
+]
+
+[[package]]
 name = "zn-io"
 version = "0.1.0"
 dependencies = [
@@ -11057,12 +11094,10 @@ dependencies = [
  "anyhow",
  "hayro",
  "log",
- "quick_cache",
  "serde",
  "serde_json",
  "tiny_http",
  "ureq",
- "ureq-proto",
  "zn-base",
  "zn-bbt",
  "zn-cite",
@@ -11071,8 +11106,11 @@ dependencies = [
  "zn-connector-host",
  "zn-core",
  "zn-db",
+ "zn-engine-ctl",
  "zn-epub",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
+ "zn-http-server",
  "zn-io",
  "zn-mcp",
  "zn-notes",
@@ -11149,9 +11187,9 @@ version = "0.1.0"
 dependencies = [
  "gpui-unofficial",
  "serde_json",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
  "zn-plugin-sup",
- "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
  "zn-updater",
@@ -11252,7 +11290,9 @@ dependencies = [
  "serde_json",
  "zn-base",
  "zn-cite-runtime",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
  "zn-services",
  "zn-tts",
  "zn-ui-state",
@@ -11274,7 +11314,9 @@ dependencies = [
  "zn-cite-runtime",
  "zn-connector",
  "zn-db",
+ "zn-engine-ctl",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
  "zn-io",
  "zn-notes",
  "zn-onnx",
@@ -11309,8 +11351,10 @@ dependencies = [
  "zn-cite",
  "zn-cite-runtime",
  "zn-db",
+ "zn-engine-ctl",
  "zn-gpui-app",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
  "zn-notes",
  "zn-ops",
  "zn-pdf-annot",

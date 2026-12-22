@@ -16,8 +16,8 @@ use serde_json::json;
 use zn_base::traits::SqlBackend;
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
 use zn_db::db::libraries::{USER_LIBRARY, library_of_item};
-use zn_services::FullTextMatch;
-use zn_services::proxies::{ProxyConfig, ProxyRule};
+use zn_http_fetch::FullTextMatch;
+use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{AppState, MenuAction};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 

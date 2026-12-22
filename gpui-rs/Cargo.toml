@@ -6,6 +6,9 @@ members = [
     "crates/zn-cite-runtime",
     "crates/zn-clipboard",
     "crates/zn-wasm-runtime",
+    "crates/zn-engine-ctl",
+    "crates/zn-http-fetch",
+    "crates/zn-http-server",
     "crates/zn-services",
     "crates/zn-updater",
     "crates/zn-ui-state",
@@ -63,7 +66,7 @@ wasmtime = { version = "51.0.2", default-features = false, features = ["runtime"
 # Test servers only.
 tiny_http = "0.12"
 ureq = "3"
-# The HTTP server half of what `ureq` itself uses (`zn-services/src/http_server.rs`): keep to the
+# The HTTP server half of what `ureq` itself uses (`zn-http-server`): keep to the
 # version that `ureq` needs, so that there is one copy.
 ureq-proto = { version = "0.7.2", default-features = false, features = ["server"] }
 wry = "0.58"

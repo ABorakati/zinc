@@ -80,7 +80,7 @@ fn lock_offered() -> std::sync::MutexGuard<'static, Vec<TcpListener>> {
 }
 
 /// The offered socket for `127.0.0.1:<port>`, or a newly bound one.
-pub(crate) fn listen_on(port: u16) -> io::Result<TcpListener> {
+pub fn listen_on(port: u16) -> io::Result<TcpListener> {
     let offered = {
         let mut offered = lock_offered();
         offered
@@ -100,7 +100,7 @@ pub(crate) fn listen_on(port: u16) -> io::Result<TcpListener> {
 }
 
 /// Waits for `thread`, but not for ever: ending the process must not depend on it.
-pub(crate) fn ends_within<T>(thread: &JoinHandle<T>, limit: Duration) -> bool {
+pub fn ends_within<T>(thread: &JoinHandle<T>, limit: Duration) -> bool {
     let started = Instant::now();
     while !thread.is_finished() {
         if started.elapsed() >= limit {
@@ -172,9 +172,6 @@ fn adopt(fd: i32) -> Option<TcpListener> {
         .is_ok_and(|addr| addr.ip().is_loopback())
         .then_some(socket)
 }
-
-#[cfg(test)]
-mod drain_tests;
 
 #[cfg(test)]
 mod tests {

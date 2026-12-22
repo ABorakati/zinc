@@ -457,7 +457,7 @@ fn no_request_is_lost_when_connections_are_scarce() {
 fn too_many_open_files_do_not_end_the_server() {
     const INSIDE: &str = "ZN_TEST_FEW_FILES";
     if std::env::var_os(INSIDE).is_none() {
-        let name = "http_server::tests::too_many_open_files_do_not_end_the_server";
+        let name = "tests::too_many_open_files_do_not_end_the_server";
         let status = std::process::Command::new("sh")
             .args(["-c", "ulimit -n 48 && exec \"$0\" --exact \"$1\" --nocapture"])
             .arg(std::env::current_exe().expect("test program"))

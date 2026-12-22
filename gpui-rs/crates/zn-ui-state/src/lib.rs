@@ -14,10 +14,9 @@ pub mod types;
 pub mod undo;
 pub mod window_frame;
 
-pub use zn_services::{
-    ConnectorSetupNotice, IntegrationsStatus, WatchedFileAction, WatchedFolderConfig,
-    WatchedFoldersSettings, ZoteroPortState,
-};
+pub use zn_engine_ctl::integrations::{ConnectorSetupNotice, IntegrationsStatus};
+pub use zn_services::{WatchedFileAction, WatchedFolderConfig, WatchedFoldersSettings};
+pub use zn_engine_ctl::zotero_compat::ZoteroPortState;
 #[cfg(target_arch = "wasm32")]
 pub use backend::register_web_add_by_identifier_hook;
 #[cfg(target_arch = "wasm32")]

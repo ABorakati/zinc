@@ -18,6 +18,8 @@ zn-ui-theme = { path = "../zn-ui-theme" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-services = { path = "../zn-services" }
+zn-engine-ctl = { path = "../zn-engine-ctl" }
+zn-http-fetch = { path = "../zn-http-fetch" }
 zn-updater = { path = "../zn-updater" }
 zn-base.workspace = true
 zn-db.workspace = true

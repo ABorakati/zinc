@@ -15,7 +15,8 @@ use gpui::{
     VisualTestContext, point, px, size,
 };
 use serde_json::json;
-use zn_services::{DEFAULT_SETTLE_MS, PendingIntegrationDialog, default_live_cited_output_path};
+use zn_services::{DEFAULT_SETTLE_MS, default_live_cited_output_path};
+use zn_engine_ctl::PendingIntegrationDialog;
 use zn_sync::websync::zip::{ZipWriteEntry, is_zip, read_zip, write_zip_with_dos_time};
 use zn_ui_chrome::{
     EDGE_CITE_HANDLE_H, EDGE_CITE_HANDLE_W, EDGE_CITE_SIDEBAR_W, EdgeCiteHandleView,

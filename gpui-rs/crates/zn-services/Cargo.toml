@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
-quick_cache.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zn-base.workspace = true
@@ -23,11 +22,13 @@ zn-mcp.workspace = true
 zn-epub.workspace = true
 zn-core.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-engine-ctl = { path = "../zn-engine-ctl" }
+zn-http-fetch = { path = "../zn-http-fetch" }
+zn-http-server = { path = "../zn-http-server" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
-ureq-proto.workspace = true
 # The library API routes (items, collections, searches, maintenance, ...) of the browser host.
 zn-connector-host.workspace = true
 

@@ -16,7 +16,7 @@ pub use native::finds_display;
 pub(super) use native::missing_desktop_env;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    EnginePorts, claim_engine_ports, idle_limit, keep_ports_after_exit, listen_again_after_exit,
+    EnginePorts, claim, claim_engine_ports, idle_limit, keep_ports_after_exit, listen_again_after_exit,
     manage_registration, registration_files, sync_registration, sync_registration_once,
     take_over_ports,
 };
@@ -54,20 +54,6 @@ pub fn engine_start_when_on() -> EngineStart {
     EngineStart::OnRequest
 }
 
-/// Whether Zotero is installed or set up for this user. It uses the same ports as the engine.
-/// Checked once per process.
-pub fn zotero_on_this_computer() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *FOUND.get_or_init(|| native::zotero_present(&native::zotero_places()))
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        false
-    }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::path::{Path, PathBuf};
@@ -77,8 +63,6 @@ mod native {
     use std::time::{Duration, Instant};
 
     use anyhow::Context;
-    use zn_db::files::storage::{DataDirInfo, LocateOptions, NativeFs, locate_zotero_with};
-
     use super::super::{
         BackgroundServiceMode, PortOwner, ZoteroCompatSettings, apply_start_at_login,
         load_zotero_compat_settings, plist_document, plist_program_arguments, port_owner,
@@ -580,7 +564,9 @@ done"#;
         EnginePorts::Claimed(sockets)
     }
 
-    fn claim(api_port: u16, ports: &[u16], wait: Duration) -> Option<ListenSockets> {
+    /// Public for the tests in `zn-services` that put a real server on the port.
+    #[doc(hidden)]
+    pub fn claim(api_port: u16, ports: &[u16], wait: Duration) -> Option<ListenSockets> {
         let mut sockets = ListenSockets::default();
         let started = Instant::now();
         while api_port != 0 {
@@ -610,7 +596,7 @@ done"#;
     }
 
     /// [`sync_registration`] at startup, once per process and in the background.
-    pub fn sync_registration_once() {
+    pub fn sync_registration_once(zotero_here: fn() -> bool) {
         static ONCE: Once = Once::new();
         if !MANAGES.load(Ordering::SeqCst) {
             return;
@@ -618,7 +604,7 @@ done"#;
         ONCE.call_once(|| {
             let spawned = std::thread::Builder::new()
                 .name("zn-engine-registration".into())
-                .spawn(|| {
+                .spawn(move || {
                     // A development build does not put itself in place of the installed Zinc.
                     let synced = if cfg!(debug_assertions) {
                         if let Some(file) = registered_file() {
@@ -627,7 +613,7 @@ done"#;
                         }
                         return;
                     } else {
-                        sync_registration()
+                        sync_registration(zotero_here)
                     };
                     if let Err(err) = synced {
                         log::warn!("zn-services: could not register the citation engine: {err:#}");
@@ -641,13 +627,13 @@ done"#;
 
     /// Makes the OS registrations match the saved settings: starting the engine on request, and
     /// starting Zinc's background service at login.
-    pub fn sync_registration() -> anyhow::Result<EngineStart> {
+    pub fn sync_registration(zotero_here: fn() -> bool) -> anyhow::Result<EngineStart> {
         static SYNC: Mutex<()> = Mutex::new(());
         let _one_at_a_time = lock(&SYNC);
         // Read under the lock, so that the last change wins.
         let settings = load_zotero_compat_settings();
         let start = if MANAGES.load(Ordering::SeqCst) {
-            register(&settings)?
+            register(&settings, zotero_here)?
         } else {
             EngineStart::Off
         };
@@ -664,16 +650,19 @@ done"#;
         Ok(start)
     }
 
-    fn register(settings: &ZoteroCompatSettings) -> anyhow::Result<EngineStart> {
+    fn register(
+        settings: &ZoteroCompatSettings,
+        zotero_here: fn() -> bool,
+    ) -> anyhow::Result<EngineStart> {
         if !cfg!(unix) {
-            return Ok(if settings.engine_on_demand_enabled() {
+            return Ok(if settings.engine_on_demand_enabled(zotero_here) {
                 EngineStart::AtLogin
             } else {
                 EngineStart::Off
             });
         }
         let dir = registration_dir()?;
-        if !settings.engine_on_demand_enabled() {
+        if !settings.engine_on_demand_enabled(zotero_here) {
             keep_ports_after_exit();
             if cfg!(target_os = "macos") {
                 if let Some(file) = registered_file() {
@@ -706,60 +695,6 @@ done"#;
             return_ports_on_exit(&file);
         }
         Ok(EngineStart::OnRequest)
-    }
-
-    // ------------------------------------------------------------ Zotero
-
-    /// Where Zotero is looked for on this computer.
-    pub(super) fn zotero_places() -> LocateOptions {
-        let mut options = LocateOptions::default();
-        // On Windows the shared code knows the install folders.
-        if !cfg!(windows) {
-            let home = zn_base::util::platform_dirs::home_dir(
-                &zn_base::util::platform_dirs::DirInput::default(),
-            );
-            let mut programs = vec![
-                "/Applications/Zotero.app".to_owned(),
-                format!("{home}/Applications/Zotero.app"),
-                "/opt/zotero/zotero".to_owned(),
-                "/usr/share/applications/zotero.desktop".to_owned(),
-                format!("{home}/.local/share/applications/zotero.desktop"),
-                "/var/lib/flatpak/app/org.zotero.Zotero".to_owned(),
-                format!("{home}/.local/share/flatpak/app/org.zotero.Zotero"),
-                "/snap/zotero-snap".to_owned(),
-            ];
-            if let Some(path) = std::env::var_os("PATH") {
-                programs.extend(
-                    std::env::split_paths(&path)
-                        .map(|dir| dir.join("zotero").to_string_lossy().into_owned()),
-                );
-            }
-            options.exe_candidates = Some(programs);
-        }
-        options
-    }
-
-    pub(super) fn zotero_present(options: &LocateOptions) -> bool {
-        // Only whether a library exists: opening it to count items would be slow.
-        let look = |dir: &str| {
-            let database = Path::new(dir).join("zotero.sqlite");
-            DataDirInfo {
-                dir: dir.to_owned(),
-                exists: Path::new(dir).exists(),
-                has_database: database.exists(),
-                database_path: database.to_string_lossy().into_owned(),
-                size_bytes: None,
-                item_count: None,
-                collection_count: None,
-                attachment_count: None,
-                last_modified: None,
-                has_storage_folder: false,
-                readable: false,
-                error: None,
-            }
-        };
-        let found = locate_zotero_with(options, false, &NativeFs, &look, &str::to_owned);
-        !found.profiles.is_empty() || found.recommended.is_some() || found.installed_exe.is_some()
     }
 
     #[cfg(test)]
