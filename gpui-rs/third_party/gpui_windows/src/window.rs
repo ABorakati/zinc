@@ -58,12 +58,18 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    pub needs_frame: Arc<AtomicBool>,
+    pub vsync_wake: Arc<VSyncWake>,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
     pub last_reported_modifiers: Cell<Option<Modifiers>>,
     pub last_reported_capslock: Cell<Option<Capslock>>,
     pub hovered: Cell<bool>,
+    /// Currently armed Win32 `TrackMouseEvent` flags (`TME_LEAVE` vs `TME_LEAVE | TME_NONCLIENT`),
+    /// tracked separately from `hovered` so crossing client <-> non-client boundaries (e.g.
+    /// custom titlebar drag area <-> tab strip) re-arms tracking without clearing window hover.
+    pub mouse_track_flags: Cell<Option<TRACKMOUSEEVENT_FLAGS>>,
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
@@ -78,6 +84,7 @@ pub struct WindowsWindowState {
     pub force_render_pending: Cell<bool>,
 
     pub click_state: ClickState,
+    pub captured_button: Cell<Option<MouseButton>>,
     pub current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub cursor_visible: Arc<AtomicBool>,
@@ -124,6 +131,7 @@ impl WindowsWindowState {
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
+        vsync_wake: Arc<VSyncWake>,
         draw_coordinator: Rc<DrawCoordinator>,
     ) -> Result<Self> {
         let scale_factor = {
@@ -174,16 +182,20 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            needs_frame: Arc::new(AtomicBool::new(true)),
+            vsync_wake,
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
             last_reported_modifiers: Cell::new(last_reported_modifiers),
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
+            mouse_track_flags: Cell::new(None),
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
+            captured_button: Cell::new(None),
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
@@ -196,6 +208,13 @@ impl WindowsWindowState {
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
         })
+    }
+
+    #[inline]
+    pub(crate) fn request_vsync_frame(&self) {
+        if !self.needs_frame.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.vsync_wake.wake();
+        }
     }
 
     #[inline]
@@ -285,6 +304,7 @@ impl WindowsWindowInner {
             context.display,
             context.min_size,
             context.appearance,
+            context.vsync_wake.clone(),
             context.draw_coordinator.clone(),
         )?;
 
@@ -439,6 +459,7 @@ struct WindowCreateContext {
     appearance: WindowAppearance,
     windows_build_number: u32,
     graphics: GraphicsSession,
+    vsync_wake: Arc<VSyncWake>,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
 }
@@ -457,6 +478,7 @@ impl WindowsWindow {
 
         let WindowCreationInfo {
             icon,
+            icon_small,
             executor,
             current_cursor,
             cursor_visible,
@@ -467,9 +489,10 @@ impl WindowsWindow {
             platform,
             windows_build_number,
             graphics,
+            vsync_wake,
             draw_coordinator,
         } = creation_info;
-        register_window_class(icon);
+        register_window_class(icon, icon_small);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
             let parent_window = unsafe { GetActiveWindow() };
             if parent_window.is_invalid() {
@@ -552,6 +575,7 @@ impl WindowsWindow {
             appearance,
             windows_build_number,
             graphics,
+            vsync_wake,
             draw_coordinator,
             parent_hwnd,
         };
@@ -577,6 +601,29 @@ impl WindowsWindow {
         let this = context.inner.take().transpose()?;
         let hwnd = creation_result?;
         let this = this.unwrap();
+
+        // Populate per-window icons before the window is first shown so Explorer/Taskbar
+        // observes valid big + small icons on `HSHELL_WINDOWCREATED`.
+        if !icon.is_invalid() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            }
+        }
+        if !icon_small.is_invalid() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(icon_small.0 as isize)),
+                );
+            }
+        }
 
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
@@ -968,7 +1015,12 @@ impl PlatformWindow for WindowsWindow {
     fn zoom(&self) {
         unsafe {
             if IsWindowVisible(self.inner.hwnd).as_bool() {
-                ShowWindowAsync(self.inner.hwnd, SW_MAXIMIZE).ok().log_err();
+                let cmd = if self.state.is_maximized() {
+                    SW_NORMAL
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindowAsync(self.inner.hwnd, cmd).ok().log_err();
             } else if let Some(mut status) = self.state.initial_placement.take() {
                 status.state = WindowOpenState::Maximized;
                 self.state.initial_placement.set(Some(status));
@@ -987,6 +1039,16 @@ impl PlatformWindow for WindowsWindow {
 
     fn is_fullscreen(&self) -> bool {
         self.state.is_fullscreen()
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let needs_frame = self.state.needs_frame.clone();
+        let vsync_wake = self.state.vsync_wake.clone();
+        Some(Rc::new(move || {
+            if !needs_frame.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                vsync_wake.wake();
+            }
+        }))
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -1067,6 +1129,10 @@ impl PlatformWindow for WindowsWindow {
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+    }
+
+    fn schedule_frame(&self) {
+        self.state.request_vsync_frame();
     }
 
     #[cfg(feature = "test-support")]
@@ -1452,19 +1518,21 @@ enum WindowOpenState {
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("Zed::Window");
 
-fn register_window_class(icon_handle: HICON) {
+fn register_window_class(icon_handle: HICON, small_icon_handle: HICON) {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_procedure),
             hIcon: icon_handle,
+            hIconSm: small_icon_handle,
             lpszClassName: PCWSTR(WINDOW_CLASS_NAME.as_ptr()),
             style: CS_HREDRAW | CS_VREDRAW,
             hInstance: get_module_handle().into(),
             hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x00000000)) },
             ..Default::default()
         };
-        unsafe { RegisterClassW(&wc) };
+        unsafe { RegisterClassExW(&wc) };
     });
 }
 

@@ -111,7 +111,8 @@ impl WindowsWindowInner {
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
-            WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
+            WM_MOUSELEAVE => self.handle_mouse_leave_msg(handle, TME_LEAVE),
+            WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle, TME_LEAVE | TME_NONCLIENT),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
             // If you don't interact with any elements, this will fall through to the windows default
@@ -157,6 +158,8 @@ impl WindowsWindowInner {
             WM_SETTINGCHANGE => self.handle_system_settings_changed(handle, wparam, lparam),
             WM_INPUTLANGCHANGE => self.handle_input_language_changed(),
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
+            WM_CAPTURECHANGED => self.handle_capture_changed_msg(handle, lparam),
+            WM_CANCELMODE => self.handle_cancel_mode_msg(),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
@@ -267,6 +270,8 @@ impl WindowsWindowInner {
         self.state.logical_size.set(new_logical_size);
         if should_resize_renderer {
             self.state.renderer.borrow_mut().resize(device_size);
+            // Zinc: a failed resize asks the vsync thread to recreate the devices, so wake it.
+            self.state.request_vsync_frame();
         }
         if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(new_logical_size, scale_factor);
@@ -396,7 +401,25 @@ impl WindowsWindowInner {
         if handled { Some(0) } else { Some(1) }
     }
 
-    fn handle_mouse_leave_msg(&self) -> Option<isize> {
+    fn handle_mouse_leave_msg(
+        &self,
+        handle: HWND,
+        leaving_flags: TRACKMOUSEEVENT_FLAGS,
+    ) -> Option<isize> {
+        if self.state.mouse_track_flags.get() == Some(leaving_flags) {
+            self.state.mouse_track_flags.set(None);
+        }
+        // Moving between non-client chrome (e.g. custom titlebar HTCAPTION / HTTOP / caption
+        // buttons) and client content (e.g. tabs) emits WM_NCMOUSELEAVE / WM_MOUSELEAVE while
+        // the pointer is still on this window. Keep `hovered` alive so hover styles on tabs
+        // are not dropped on boundary crossings.
+        let mut cursor_pos = POINT::default();
+        // SAFETY: `cursor_pos` is a valid out-pointer and `WindowFromPoint` is a pure Win32 query.
+        let still_on_window = unsafe { GetCursorPos(&mut cursor_pos).is_ok() }
+            && unsafe { WindowFromPoint(cursor_pos) == handle };
+        if still_on_window {
+            return Some(0);
+        }
         self.state.hovered.set(false);
         // The next window's `WM_SETCURSOR` picks its own cursor, so we just clear
         // the flag for tight `is_cursor_visible()` semantics.
@@ -487,6 +510,7 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
+        self.state.captured_button.set(Some(button));
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -516,6 +540,7 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.state.captured_button.set(None);
         unsafe { ReleaseCapture().log_err() };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -816,6 +841,16 @@ impl WindowsWindowInner {
 
         if !activated {
             this.state.cursor_visible.store(true, Ordering::Relaxed);
+            this.state.direct_manipulation.cancel_if_active();
+            let dm_events = this.state.direct_manipulation.drain_events();
+            if !dm_events.is_empty()
+                && let Some(mut func) = this.state.callbacks.input.take()
+            {
+                for event in dm_events {
+                    func(event);
+                }
+                this.state.callbacks.input.set(Some(func));
+            }
         }
 
         // When the window is activated (gains focus), reset the modifier tracking state.
@@ -1073,6 +1108,18 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let nc_button = if button == MouseButton::Left {
+            match wparam.0 as u32 {
+                code @ (HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => Some(code),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(code) = nc_button {
+            self.state.nc_button_pressed.set(Some(code));
+        }
+
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
             let mut cursor_point = POINT {
@@ -1100,17 +1147,7 @@ impl WindowsWindowInner {
         };
 
         // Since these are handled in handle_nc_mouse_up_msg we must prevent the default window proc
-        if button == MouseButton::Left {
-            match wparam.0 as u32 {
-                HTMINBUTTON => self.state.nc_button_pressed.set(Some(HTMINBUTTON)),
-                HTMAXBUTTON => self.state.nc_button_pressed.set(Some(HTMAXBUTTON)),
-                HTCLOSE => self.state.nc_button_pressed.set(Some(HTCLOSE)),
-                _ => return None,
-            };
-            Some(0)
-        } else {
-            None
-        }
+        if nc_button.is_some() { Some(0) } else { None }
     }
 
     fn handle_nc_mouse_up_msg(
@@ -1120,6 +1157,11 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let last_pressed = if button == MouseButton::Left {
+            self.state.nc_button_pressed.take()
+        } else {
+            None
+        };
         if let Some(mut func) = self.state.callbacks.input.take() {
             let scale_factor = self.state.scale_factor.get();
 
@@ -1143,10 +1185,7 @@ impl WindowsWindowInner {
         } else {
         }
 
-        let last_pressed = self.state.nc_button_pressed.take();
-        if button == MouseButton::Left
-            && let Some(last_pressed) = last_pressed
-        {
+        if let Some(last_pressed) = last_pressed {
             let handled = match (wparam.0 as u32, last_pressed) {
                 (HTMINBUTTON, HTMINBUTTON) if self.is_minimizable => {
                     unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
@@ -1362,11 +1401,45 @@ impl WindowsWindowInner {
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        self.state.request_vsync_frame();
         Some(0)
     }
 
+    fn handle_capture_changed_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        if HWND(lparam.0 as *mut std::ffi::c_void) != handle {
+            self.cancel_captured_mouse_button();
+        }
+        None
+    }
+
+    fn handle_cancel_mode_msg(&self) -> Option<isize> {
+        self.cancel_captured_mouse_button();
+        None
+    }
+
+    fn cancel_captured_mouse_button(&self) {
+        let Some(button) = self.state.captured_button.take() else {
+            return;
+        };
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return;
+        };
+        // Dispatch off-window with click_count 0 so active drags, scrollbar captures, and
+        // pressed states unwind cleanly without firing an unintended click under the cursor.
+        let input = PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: point(px(-1.0), px(-1.0)),
+            modifiers: current_modifiers(),
+            click_count: 0,
+        });
+        func(input);
+        self.state.callbacks.input.set(Some(func));
+    }
+
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
-        self.state.direct_manipulation.on_pointer_hit_test(wparam);
+        if self.state.direct_manipulation.on_pointer_hit_test(wparam) {
+            self.state.request_vsync_frame();
+        }
         None
     }
 
@@ -1379,16 +1452,19 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. The vsync thread
-            // re-invalidates every window on each vsync (see
-            // `begin_vsync_thread`), so the deferred frame still gets drawn,
-            // at most one vsync late.
+            // loop until the in-progress draw unwinds, and wake the vsync
+            // thread so the deferred frame is drawn on the next vsync.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.state.request_vsync_frame();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        let draw_started = std::time::Instant::now();
 
         self.state.direct_manipulation.update();
+        if self.state.direct_manipulation.needs_polling() {
+            self.state.request_vsync_frame();
+        }
 
         let events = self.state.direct_manipulation.drain_events();
         if !events.is_empty() {
@@ -1399,6 +1475,7 @@ impl WindowsWindowInner {
                 self.state.callbacks.input.set(Some(func));
             }
         }
+        let dm_ms = draw_started.elapsed().as_secs_f64() * 1000.0;
 
         let force_render = force_render || self.state.force_render_pending.take();
         if force_render {
@@ -1410,16 +1487,24 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        let req_started = std::time::Instant::now();
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
             signal_at,
             signal_source,
         });
+        let req_ms = req_started.elapsed().as_secs_f64() * 1000.0;
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+        let total_ms = draw_started.elapsed().as_secs_f64() * 1000.0;
+        if total_ms >= 50.0 {
+            log::warn!(
+                "[zinc::frame] draw_window total_ms={total_ms:.1} dm_ms={dm_ms:.1} req_ms={req_ms:.1} force={force_render}"
+            );
+        }
 
         Some(0)
     }
@@ -1466,8 +1551,9 @@ impl WindowsWindowInner {
     }
 
     fn start_tracking_mouse(&self, handle: HWND, flags: TRACKMOUSEEVENT_FLAGS) {
-        if !self.state.hovered.get() {
-            self.state.hovered.set(true);
+        if self.state.mouse_track_flags.get() != Some(flags) {
+            self.state.mouse_track_flags.set(Some(flags));
+            // SAFETY: `TRACKMOUSEEVENT` is stack-allocated with its exact byte size and valid `handle`.
             unsafe {
                 TrackMouseEvent(&mut TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1477,6 +1563,9 @@ impl WindowsWindowInner {
                 })
                 .log_err()
             };
+        }
+        if !self.state.hovered.get() {
+            self.state.hovered.set(true);
             if let Some(mut callback) = self.state.callbacks.hovered_status_change.take() {
                 callback(true);
                 self.state

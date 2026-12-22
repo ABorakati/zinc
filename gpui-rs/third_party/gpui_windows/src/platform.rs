@@ -39,9 +39,47 @@ use crate::*;
 use gpui::*;
 use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow};
 
+pub(crate) struct VSyncWake {
+    mutex: std::sync::Mutex<bool>,
+    condvar: std::sync::Condvar,
+}
+
+impl VSyncWake {
+    pub(crate) fn new() -> Self {
+        Self {
+            mutex: std::sync::Mutex::new(false),
+            condvar: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        let mut woken = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        if !*woken {
+            *woken = true;
+            self.condvar.notify_one();
+        }
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let mut woken = self.mutex.lock().unwrap_or_else(|p| p.into_inner());
+        if *woken {
+            *woken = false;
+            return true;
+        }
+        let (mut guard, _) = self
+            .condvar
+            .wait_timeout(woken, timeout)
+            .unwrap_or_else(|p| p.into_inner());
+        let was_woken = *guard;
+        *guard = false;
+        was_woken
+    }
+}
+
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    needs_frame: Arc<AtomicBool>,
     /// Whether the window was presentable at the last vsync. Only the vsync
     /// thread uses it.
     presentable: AtomicBool,
@@ -64,10 +102,12 @@ pub struct WindowsPlatform {
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
     icon: HICON,
+    icon_small: HICON,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     drop_target_helper: Option<IDropTargetHelper>,
+    vsync_wake: Arc<VSyncWake>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
@@ -266,10 +306,13 @@ impl WindowsPlatform {
         } else {
             None
         };
-        let icon = if !headless {
-            load_icon().unwrap_or_default()
+        let (icon, icon_small) = if !headless {
+            (
+                load_icon().unwrap_or_default(),
+                load_small_icon().unwrap_or_default(),
+            )
         } else {
-            HICON::default()
+            (HICON::default(), HICON::default())
         };
 
         Ok(Self {
@@ -280,6 +323,7 @@ impl WindowsPlatform {
             vsync_stop: RefCell::new(None),
             headless,
             icon,
+            icon_small,
             background_executor,
             foreground_executor,
             text_system,
@@ -289,6 +333,7 @@ impl WindowsPlatform {
             windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
             drop_target_helper,
+            vsync_wake: Arc::new(VSyncWake::new()),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
         })
@@ -318,6 +363,7 @@ impl WindowsPlatform {
             .context("cannot open windows while headless")?;
         Ok(WindowCreationInfo {
             icon: self.icon,
+            icon_small: self.icon_small,
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
@@ -331,6 +377,7 @@ impl WindowsPlatform {
             platform: Rc::downgrade(&self.inner),
             windows_build_number: self.windows_build_number,
             graphics,
+            vsync_wake: self.vsync_wake.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         })
     }
@@ -459,6 +506,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.vsync_wake.wake();
         }
         self.inner.state.graphics.borrow_mut().take();
     }
@@ -468,24 +516,59 @@ impl WindowsPlatform {
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
         let validation_number = self.inner.validation_number;
         let all_windows = Arc::downgrade(&self.raw_window_handles);
+        let vsync_wake = self.vsync_wake.clone();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
                 loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(all_windows_strong) = all_windows.upgrade() else {
+                        break;
+                    };
+                    let any_demand = all_windows_strong
+                        .read()
+                        .iter()
+                        .any(|w| w.needs_frame.load(Ordering::Acquire));
+                    if !any_demand {
+                        drop(all_windows_strong);
+                        let woken = vsync_wake.wait_timeout(std::time::Duration::from_secs(1));
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(all_windows_strong) = all_windows.upgrade() else {
+                            break;
+                        };
+                        if !woken {
+                            if let Err(err) = device_monitor() {
+                                panic!("Device lost: {err}");
+                            }
+                            continue;
+                        }
+                        let still_needed = all_windows_strong
+                            .read()
+                            .iter()
+                            .any(|w| w.needs_frame.load(Ordering::Acquire));
+                        if !still_needed {
+                            continue;
+                        }
+                    }
+
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
+                    let Some(all_windows_strong) = all_windows.upgrade() else {
+                        break;
+                    };
                     if let Err(err) = device_monitor() {
                         panic!("Device lost: {err}");
                     }
-                    let Some(all_windows) = all_windows.upgrade() else {
-                        break;
-                    };
-                    for hwnd in all_windows.read().iter() {
+                    for hwnd in all_windows_strong.read().iter() {
                         let presentable = is_window_presentable(hwnd.as_raw());
                         if hwnd.presentable.swap(presentable, Ordering::Relaxed) != presentable {
                             unsafe {
@@ -497,6 +580,9 @@ impl WindowsPlatform {
                                 )
                             }
                             .log_err();
+                        }
+                        if !hwnd.needs_frame.swap(false, Ordering::AcqRel) {
+                            continue;
                         }
                         if let Some(signal_at) = signal_at {
                             if presentable {
@@ -782,8 +868,10 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            needs_frame: window.state.needs_frame.clone(),
             presentable: AtomicBool::new(false),
         });
+        self.vsync_wake.wake();
 
         Ok(Box::new(window))
     }
@@ -1513,6 +1601,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.vsync_wake.wake();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1532,6 +1621,7 @@ impl Drop for WindowsPlatform {
 
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
+    pub(crate) icon_small: HICON,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
@@ -1542,6 +1632,7 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) platform: Weak<WindowsPlatformInner>,
     pub(crate) windows_build_number: u32,
     pub(crate) graphics: GraphicsSession,
+    pub(crate) vsync_wake: Arc<VSyncWake>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }
@@ -1751,6 +1842,24 @@ fn load_icon() -> Result<HICON> {
             LR_DEFAULTSIZE | LR_SHARED,
         )
         .context("unable to load icon file")?
+    };
+    Ok(HICON(handle.0))
+}
+
+fn load_small_icon() -> Result<HICON> {
+    let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    let handle = unsafe {
+        LoadImageW(
+            Some(module.into()),
+            windows::core::PCWSTR(1 as _),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_SHARED,
+        )
+        .context("unable to load small icon resource")?
     };
     Ok(HICON(handle.0))
 }
