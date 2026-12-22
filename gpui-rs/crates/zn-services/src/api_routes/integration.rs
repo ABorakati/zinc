@@ -13,7 +13,8 @@
 //! - Dialogs are answered over HTTP only (no in-process `IntegrationUi`): the app window polls
 //!   `GET /zotero-next/integration/dialogs` (at least once a minute, or the dialogs are skipped:
 //!   new documents take the Quick Copy style and the citation dialog alerts in Word) and answers
-//!   with `POST /zotero-next/integration/dialogs/:id`.
+//!   with `POST /zotero-next/integration/dialogs/:id`. The headless engine has no window, so it
+//!   queues every dialog and opens a window for it ([`set_dialog_wake`]).
 //!
 //! The old server held the `respond` request open while a person used a dialog, and the official
 //! plugins rely on that. A `respond` that reaches a dialog is therefore held on the listener's
@@ -24,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +58,42 @@ pub(crate) struct Shared {
     pub(crate) state: IntegrationState,
     /// The command that followed an answered dialog; handed out by the next `respond`.
     pub(crate) parked: Option<ClientCommand>,
+    /// Set in the headless engine, which has no window of its own.
+    window: Option<DialogWindow>,
+}
+
+/// Opens a window that polls and shows the queued dialog. Runs with the dialog queue locked.
+pub type DialogWake = Box<dyn Fn() -> anyhow::Result<()> + Send>;
+
+struct DialogWindow {
+    open: DialogWake,
+    /// How long a window may take to show a dialog it was opened for.
+    attach_ms: i64,
+    /// When a window was last opened, and for which dialog.
+    opened: Option<(i64, String)>,
+}
+
+/// How long a new window may take to show its dialog before the command ends with an alert.
+const ATTACH_MS: i64 = 20_000;
+/// A window opened for an earlier dialog this recently is still starting; it takes the new one.
+const STARTING_MS: i64 = 5_000;
+/// A dialog window that polled this recently may still be open (it lingers after an answer) ...
+const LINGER_MS: i64 = 2_000;
+/// ... so it gets this long to take the next dialog before another window is opened.
+const LINGER_WAIT_MS: i64 = 1_500;
+/// A window showing a dialog polls all the time; after this long without a poll it is gone.
+const GONE_MS: i64 = 15_000;
+
+/// Queue word-processor dialogs even when no window polls, and open one with `wake` to show them.
+pub(crate) fn set_dialog_wake(ui: &Arc<UiSelectionState>, wake: DialogWake) {
+    let slot = slot_for(ui);
+    let mut shared = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    shared.state.opens_dialog_window = true;
+    shared.window = Some(DialogWindow {
+        open: wake,
+        attach_ms: ATTACH_MS,
+        opened: None,
+    });
 }
 
 /// Mutex + Condvar pair backing one app's integration slot so waiters (both HTTP `respond`
@@ -111,6 +149,7 @@ pub(crate) fn slot_for(ui: &Arc<UiSelectionState>) -> Slot {
     let slot = Arc::new(SlotState::new(Shared {
         state: IntegrationState::new(),
         parked: None,
+        window: None,
     }));
     registry.push((Arc::downgrade(ui), Arc::clone(&slot)));
     slot
@@ -219,8 +258,9 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
         }
     } // the lock is released: the hold below takes it only for each check
 
-    let held = hold_for_dialog(&slot, HOLD_MS, |shared, now| {
-        expire_dialog(shared, ctx.db, &fmt, now)
+    let never_stops = AtomicBool::new(false);
+    let held = hold_for_dialog(&slot, HOLD_MS, &never_stops, |shared, now| {
+        tick_dialog(shared, ctx.db, &fmt, now)
     });
     Some(match held {
         Held::Command(cmd) => command_json(&cmd),
@@ -242,8 +282,8 @@ const HOLD_MS: u64 = 200;
 /// checked periodically even when no answer notification arrives.
 const HOLD_WAIT_SLICE_MS: u64 = 250;
 
-/// What a held `respond` ends with.
-enum Held {
+/// What a wait for a dialog ends with.
+pub(crate) enum Held {
     /// The dialog was answered (or cancelled): the command that follows it.
     Command(ClientCommand),
     /// Still open after the hold: the id of the open dialog.
@@ -253,19 +293,23 @@ enum Held {
 }
 
 /// The official Word and Google Docs plugins expect `respond` to answer only once the person has
-/// used the dialog, as the old server did. This holds the request on the listener thread using the
-/// slot's `Condvar` (waking immediately when answered or aborted, and re-checking expiry at most
-/// every [`HOLD_WAIT_SLICE_MS`]) until the dialog is answered, cancelled or timed out, or `hold_ms`
-/// has passed.
-fn hold_for_dialog(
+/// used the dialog, as the old server did, and port 23116 has to wait the same way. This holds the
+/// calling thread using the slot's `Condvar` (waking immediately when answered or aborted, and
+/// running `tick` at most every [`HOLD_WAIT_SLICE_MS`]) until the dialog is answered, cancelled or
+/// timed out, `stop` is set, or `hold_ms` has passed.
+pub(crate) fn hold_for_dialog(
     slot: &SlotState,
     hold_ms: u64,
+    stop: &AtomicBool,
     mut tick: impl FnMut(&mut Shared, i64),
 ) -> Held {
     let start = Instant::now();
     let limit = Duration::from_millis(hold_ms);
     let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Held::Gone;
+        }
         let now = now_ms();
         tick(&mut guard, now);
         guard.state.tick_timeouts(now);
@@ -328,6 +372,42 @@ pub(crate) fn expire_dialog(
         shared.parked = next;
     }
     shared.state.last_poll_ms = last_poll;
+}
+
+/// Runs while a word processor waits for a dialog: opens a window for a dialog nobody shows, and
+/// ends the command with an alert when none can be opened or none comes.
+pub(crate) fn tick_dialog(
+    shared: &mut Shared,
+    db: &dyn SqlBackend,
+    fmt: &dyn IntegrationFormatter,
+    now: i64,
+) {
+    expire_dialog(shared, db, fmt, now);
+    let (Some(window), Some(dialog)) = (&mut shared.window, &shared.state.pending_dialog) else {
+        return;
+    };
+    let polled = shared.state.last_poll_ms;
+    let created = dialog.created_at_ms;
+    let showing = polled > created && now - polled < GONE_MS;
+    let lingering =
+        polled <= created && created - polled < LINGER_MS && now - created < LINGER_WAIT_MS;
+    if showing || lingering {
+        return;
+    }
+    let failed = match &window.opened {
+        Some((at, id)) if *id == dialog.id && polled <= *at => now - at >= window.attach_ms,
+        Some((at, id)) if *id != dialog.id && polled <= *at && now - at < STARTING_MS => false,
+        _ => {
+            window.opened = Some((now, dialog.id.clone()));
+            (window.open)()
+                .inspect_err(|e| log::warn!("zn-services: no window for a dialog: {e:#}"))
+                .is_err()
+        }
+    };
+    if failed {
+        window.opened = None;
+        shared.parked = shared.state.dialog_not_shown(now);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -813,6 +893,8 @@ fn entry_runs(html: &str, trailing: &str) -> Vec<Run> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use crate::api_routes::test_support::{Reply, TestServer};
     use zn_db::db::items::{create_item, CreateItemOptions};
@@ -1183,6 +1265,121 @@ mod tests {
         assert_eq!(exec(&srv, "refresh").status, 200);
     }
 
+    #[test]
+    fn with_only_the_engine_running_a_window_opens_once_and_answers_the_dialog() {
+        let srv = server("int-engine");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        set_dialog_wake(
+            srv.server.ui_selection(),
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        let mut word = FakeWord::new(vancouver_doc());
+        let reply = pump(&srv, &mut word, exec(&srv, "addEditCitation"));
+        assert_eq!(reply.status, 202, "{} {:?}", reply.text(), word.log);
+        // Word repeats `respond` while the window starts: no second window
+        let reply = srv.post("/connector/document/respond", &Value::Null);
+        assert_eq!(reply.status, 202);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        let listing = srv.get("/zotero-next/integration/dialogs").json();
+        let dialog = &listing["pending"][0];
+        let answered = srv.post(
+            &format!(
+                "/zotero-next/integration/dialogs/{}",
+                dialog["id"].as_str().expect("dialog id")
+            ),
+            &json!({ "secret": dialog["secret"], "result": { "items": [{ "key": "AAAAAAA1" }] } }),
+        );
+        assert_eq!(answered.status, 200, "{}", answered.text());
+        let next = srv.post("/connector/document/respond", &Value::Null);
+        let done = pump(&srv, &mut word, next);
+        assert_eq!(done.json()["command"], json!("Document.complete"));
+        assert_eq!(word.fields.len(), 1, "{:?}", word.log);
+        assert!(word.alerts.is_empty(), "{:?}", word.alerts);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_window_that_cannot_open_alerts_and_the_next_command_works() {
+        let srv = server("int-no-window");
+        set_dialog_wake(
+            srv.server.ui_selection(),
+            Box::new(|| Err(anyhow::anyhow!("no display"))),
+        );
+        let mut word = FakeWord::new(vancouver_doc());
+        let done = pump(&srv, &mut word, exec(&srv, "addEditCitation"));
+        assert_eq!(done.json()["command"], json!("Document.complete"));
+        assert_eq!(word.alerts.len(), 1, "{:?}", word.alerts);
+        assert!(word.alerts[0].contains("not showing its citation dialog"));
+        assert!(word.fields.is_empty());
+        assert_eq!(exec(&srv, "refresh").status, 200);
+    }
+
+    #[test]
+    fn windows_open_only_when_none_shows_or_starts_and_a_missing_one_ends_the_wait() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let rt = CiteRuntime::new();
+        let fmt = AppFormatter {
+            rt: &rt,
+            hint_style: String::new(),
+            settings_file: None,
+        };
+        let ui = Arc::new(UiSelectionState::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        set_dialog_wake(
+            &ui,
+            Box::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+        let slot = slot_for(&ui);
+        let mut shared = slot.lock().unwrap();
+        let open = |shared: &mut Shared, id: &str, at: i64| {
+            shared.state.pending_dialog = Some(zn_zport::integration::PendingDialogInfo {
+                id: id.to_owned(),
+                kind: zn_zport::integration::DialogKind::Citation,
+                payload: Value::Null,
+                secret: String::new(),
+                created_at_ms: at,
+            });
+        };
+        let mut tick = |shared: &mut Shared, at: i64| {
+            tick_dialog(shared, &db, &fmt, at);
+            wakes.load(Ordering::SeqCst)
+        };
+        let t = 1_000_000;
+        open(&mut shared, "a", t);
+        assert_eq!(tick(&mut shared, t), 1);
+        // the client gave up on it; the window still starting takes the next dialog
+        open(&mut shared, "b", t + 1_000);
+        assert_eq!(tick(&mut shared, t + 1_000), 1);
+        let _ = shared.state.poll_dialogs(t + 2_000);
+        assert_eq!(tick(&mut shared, t + 2_100), 1);
+
+        // answered at once and closed: the next citation, within 5 s of the first window, waits
+        // only for a window that lingers and then gets one of its own
+        shared.state.last_poll_ms = t + 2_500;
+        open(&mut shared, "c", t + 3_000);
+        assert_eq!(tick(&mut shared, t + 3_000), 1);
+        assert_eq!(tick(&mut shared, t + 4_600), 2);
+        assert_eq!(tick(&mut shared, t + 20_000), 2);
+        assert!(shared.state.pending_dialog.is_some());
+
+        // that window never came
+        tick(&mut shared, t + 4_600 + ATTACH_MS);
+        assert!(shared.state.pending_dialog.is_none());
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        // ... and the next command does not wait for it
+        open(&mut shared, "d", t + 4_700 + ATTACH_MS);
+        assert_eq!(tick(&mut shared, t + 4_700 + ATTACH_MS), 3);
+    }
+
     fn shared_with_dialog(id: &str) -> SlotState {
         let mut state = IntegrationState::new();
         state.pending_dialog = Some(zn_zport::integration::PendingDialogInfo {
@@ -1195,6 +1392,7 @@ mod tests {
         SlotState::new(Shared {
             state,
             parked: None,
+            window: None,
         })
     }
 
@@ -1215,7 +1413,7 @@ mod tests {
             })
         };
         let started = Instant::now();
-        let held = hold_for_dialog(&slot, 5_000, |_, _| {});
+        let held = hold_for_dialog(&slot, 5_000, &AtomicBool::new(false), |_, _| {});
         answerer.join().unwrap();
         let elapsed = started.elapsed();
         match held {
@@ -1235,7 +1433,7 @@ mod tests {
     fn a_held_request_that_is_not_answered_reports_the_open_dialog() {
         let slot = shared_with_dialog("dlg2");
         let started = Instant::now();
-        let held = hold_for_dialog(&slot, 200, |_, _| {});
+        let held = hold_for_dialog(&slot, 200, &AtomicBool::new(false), |_, _| {});
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(matches!(held, Held::Waiting(id) if id == "dlg2"));
         // the dialog was never touched
@@ -1247,7 +1445,7 @@ mod tests {
         let slot = shared_with_dialog("dlg3");
         slot.lock().unwrap().state.pending_dialog = None;
         assert!(matches!(
-            hold_for_dialog(&slot, 1_000, |_, _| {}),
+            hold_for_dialog(&slot, 1_000, &AtomicBool::new(false), |_, _| {}),
             Held::Gone
         ));
     }

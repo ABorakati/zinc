@@ -11,6 +11,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
+- **Citing with the Zinc window closed:** when only Zinc's background service runs, Add Citation and Document Preferences in WordCraft, LibreOffice and connector-based documents now open Zinc's small citation window. Before, the document only said "Open Zinc and try again".
+- **WordCraft:** the status bar no longer shows an error after a citation command that worked.
+- **LibreOffice:** switching a document between in-text and footnote styles sends the plugin the commands it knows, so the citations move.
 
 ## [0.8.1] - 2026-12-22
 
