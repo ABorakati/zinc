@@ -1,5 +1,4 @@
-// Interactive real-time bar race controller shared by Race.astro and CiteRace.astro.
-// Idempotent via data-race-init so multiple [data-race] widgets on the same page each run independently.
+// Runs the bar races of Race.astro in real time. Safe to call more than once: each [data-race] is set up only once.
 export function initRaces(): void {
 	const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 1 : 2)} s` : `${Math.round(n)} ms`);
 	const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -35,7 +34,7 @@ export function initRaces(): void {
 				l.classList.add("done");
 				l.style.setProperty("--p", "1");
 				const read = l.querySelector<HTMLElement>(".lane-read");
-				if (read) read.textContent = isMem(panel) ? `${l.dataset.v} MB` : fmt(Number(l.dataset.v));
+				if (read) read.textContent = l.dataset.read ?? "";
 			}
 			clock.hidden = isMem(panel);
 			if (!isMem(panel)) clock.textContent = fmt(Math.max(...lanesOf(panel).map((l) => Number(l.dataset.v))));
@@ -62,7 +61,7 @@ export function initRaces(): void {
 					const p = mem ? 1 - Math.pow(1 - Math.min(1, t / GROW), 3) : Math.min(1, t / v);
 					l.style.setProperty("--p", String(p));
 					const read = l.querySelector<HTMLElement>(".lane-read");
-					if (read) read.textContent = mem ? `${Math.round(v * p)} MB` : fmt(Math.min(t, v));
+					if (read) read.textContent = p >= 1 ? (l.dataset.read ?? "") : mem ? `${Math.round(v * p)} MB` : fmt(t);
 					if (p >= 1) l.classList.add("done");
 				}
 				if (t < end) raf = requestAnimationFrame(tick);
@@ -73,7 +72,7 @@ export function initRaces(): void {
 
 		for (const tab of tabs) {
 			tab.addEventListener("click", () => {
-				for (const t of tabs) t.setAttribute("aria-selected", String(t === tab));
+				for (const t of tabs) t.setAttribute("aria-pressed", String(t === tab));
 				for (const p of panels) p.hidden = p.dataset.panel !== tab.dataset.tab;
 				const nextPanel = panels.find((p) => !p.hidden);
 				if (nextPanel) {

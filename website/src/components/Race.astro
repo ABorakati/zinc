@@ -1,69 +1,35 @@
 ---
-// The speed claim as a race run in real time: Zotero 10 and Zinc as two lanes, filling over their measured medians
-// (README benchmark table). It starts when it scrolls into view; "Run again" replays it. The Memory tab is not a race: its bars grow
-// to the measured memory each app holds in RAM (working set), both sides on one scale. The HTML shows the finished state, so
-// without JS or with reduced motion the result is still all there.
+// Two measured times (or sizes) as bars that fill in real time: the race starts when it scrolls into view, and "Run again" replays
+// it. The HTML holds the finished state, so without JS or with reduced motion the result is still all there.
 import Icon from "./Icon.astro";
-import { section, tables } from "../lib/readme";
-
-const rows = tables(section("### Zinc against Zotero 10"))[0].rows;
-const pick = (prefix: string) => rows.find((r) => r[0].startsWith(prefix))!;
-const ms = (v: string) => { const m = /^([\d.,]+)\s*(ms|s)/.exec(v.trim())!; const n = Number(m[1].replace(/,/g, "")); return m[2] === "s" ? n * 1000 : n; };
-const mb = (v: string) => Number(/^([\d.,]+)\s*MB/.exec(v.trim())![1].replace(/,/g, ""));
-const races = [
-	{ id: "ready", label: "Library ready", what: "from launch until the library's items are loaded", row: pick("Library ready") },
-	{ id: "search", label: "Search", what: "one search of the 12,400-item library for a common word", row: pick("Search through the local API, common word") },
-].map((r) => ({ ...r, zotero: ms(r.row[1]), next: ms(r.row[2]) }));
-const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 1 : 2)} s` : `${Math.round(n)} ms`);
-
-const ws = pick("Memory, working set"), procs = pick("Processes");
-const memory = [{ label: "Memory in use", zotero: mb(ws[1]), next: mb(ws[2]) }];
-const memMax = Math.max(...memory.flatMap((m) => [m.zotero, m.next]));
-const pct = (v: number) => `${(v / memMax) * 100}%`;
-const tabs = [...races.map((r) => ({ id: r.id, label: r.label })), { id: "memory", label: "Memory" }];
+import { times, type RaceData } from "../lib/figures";
+interface Props { label: string; races: RaceData[]; names: [zinc: string, zotero: string] }
+const { label, races, names } = Astro.props;
+const read = (r: RaceData, n: number) => (r.kind === "memory" ? `${n} MB` : n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 1 : 2)} s` : `${n} ms`);
 ---
 <div class="race" data-race>
 	<div class="race-top">
-		<div class="seg" role="tablist" aria-label="Race">
-			{tabs.map((t, i) => <button type="button" role="tab" aria-selected={i === 0 ? "true" : "false"} data-tab={t.id}>{t.label}</button>)}
+		<div class="seg" role="group" aria-label={label}>
+			{races.map((r, i) => <button type="button" aria-pressed={i === 0 ? "true" : "false"} data-tab={r.id}><Icon name={r.icon} size={17} />{r.label}</button>)}
 		</div>
-		<span class="race-clock mono" aria-hidden="true">0.00 s</span>
-		<button type="button" class="btn btn-secondary btn-sm race-again"><Icon name="rotate-ccw" size={14} />Run again</button>
+		<div class="race-run">
+			<span class="race-clock" aria-hidden="true">{read(races[0], races[0].zotero)}</span>
+			<button type="button" class="text-btn race-again"><Icon name="rotate-ccw" size={16} />Run again</button>
+		</div>
 	</div>
 	{races.map((r, i) => (
-		<div class="race-panel" data-panel={r.id} data-kind="time" hidden={i !== 0}>
-			<p class="race-what">{r.what}</p>
-			<div class="lane done" data-lane="next" data-v={r.next} style={`--w:${(r.next / r.zotero) * 100}%`}>
-				<span class="lane-name"><img src={`${import.meta.env.BASE_URL}icon.svg`} alt="" width="16" height="16" />Zinc</span>
-				<span class="lane-track"><span class="lane-fill"></span></span>
-				<span class="lane-time mono"><span class="lane-done"><Icon name="check" size={14} /></span><span class="lane-read">{fmt(r.next)}</span></span>
-			</div>
-			<div class="lane lane-zotero done" data-lane="zotero" data-v={r.zotero} style="--w:100%">
-				<span class="lane-name"><Icon name="hourglass" size={16} />Zotero 10.0.7</span>
-				<span class="lane-track"><span class="lane-fill"></span></span>
-				<span class="lane-time mono"><span class="lane-done"><Icon name="check" size={14} /></span><span class="lane-read">{fmt(r.zotero)}</span></span>
-			</div>
+		<div data-panel={r.id} data-kind={r.kind} hidden={i !== 0}>
+			<p class="race-what"><strong>{times(r.zinc, r.zotero)} {r.kind === "memory" ? "less memory" : "faster"}</strong>{r.what}</p>
+			{([["zinc", names[0], r.zinc], ["zotero", names[1], r.zotero]] as const).map(([lane, name, v]) => (
+				<div class:list={["lane", `lane-${lane}`, "done"]} data-v={v} data-read={read(r, v)} style={`--w:${(v / Math.max(r.zinc, r.zotero)) * 100}%`}>
+					<span class="lane-name">{name}</span>
+					<strong class="lane-read">{read(r, v)}</strong>
+					<span class="lane-track"><span class="lane-fill"></span></span>
+				</div>
+			))}
 		</div>
 	))}
-	<div class="race-panel" data-panel="memory" data-kind="memory" hidden>
-		<p class="race-what">Memory each app holds in RAM, every process counted, 12 seconds after the library is ready. Zinc runs as {procs[2]} process, Zotero as {procs[1]}.</p>
-		{memory.map((m) => (
-			<div class="mem-group">
-				<div class="lane done" data-lane="next" data-v={m.next} style={`--w:${pct(m.next)}`}>
-					<span class="lane-name"><img src={`${import.meta.env.BASE_URL}icon.svg`} alt="" width="16" height="16" />Zinc</span>
-					<span class="lane-track"><span class="lane-fill"></span></span>
-					<span class="lane-time mono"><span class="lane-read">{m.next} MB</span></span>
-				</div>
-				<div class="lane lane-zotero done" data-lane="zotero" data-v={m.zotero} style={`--w:${pct(m.zotero)}`}>
-					<span class="lane-name"><Icon name="memory-stick" size={16} />Zotero 10.0.7</span>
-					<span class="lane-track"><span class="lane-fill"></span></span>
-					<span class="lane-time mono"><span class="lane-read">{m.zotero} MB</span></span>
-				</div>
-			</div>
-		))}
-		<p class="mem-note">Zinc uses less than half the memory of Zotero 10 with the same library open.</p>
-	</div>
-	<p class="race-note">Measured medians: the same 12,400-item library, three runs each, Windows 11. Times play in real time. <a href={`${import.meta.env.BASE_URL}compare/`}>Full results and method</a>.</p>
+	<p class="race-note"><slot /></p>
 </div>
 
 <script>

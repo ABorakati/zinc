@@ -1,0 +1,35 @@
+/* The app's component values, copied from gpui-rs/crates/zn-ui-theme/src/tokens.rs (shadows, corners) and glass.rs (hover halo, press,
+   pointer light). Loaded with the top bar, so the product pages and the docs both have them. */
+:root {
+	--zn-radius-sm: 5px; /* the app's 4, 7, 10 and 14 px; the small ones a little larger for the site's larger controls */
+	--zn-radius-md: 8px;
+	--zn-radius-lg: 10px;
+	--zn-radius-panel: 14px;
+	--zn-input: #D2CEC5; /* border of an outlined button */
+	--zn-muted: #F4F2EE;
+	--zn-primary-line: #C9D7EC;
+	--zn-wash: rgb(35 34 31 / 6%); /* a see-through button under the pointer */
+	--zn-primary-shadow: 0 1px 2px rgb(43 95 168 / 35%), 0 6px 14px rgb(43 95 168 / 25%);
+	--zn-sm-shadow: 0 1px 3px rgb(0 0 0 / 10%), 0 1px 2px -1px rgb(0 0 0 / 8%);
+	--zn-pill-shadow: 0 1px 2px rgb(35 34 31 / 6%), 0 4px 12px rgb(35 34 31 / 8%), 0 0 14px rgb(42 40 36 / 6%);
+	--zn-raised-shadow: 0 2px 4px rgb(35 34 31 / 4%), 0 12px 32px rgb(35 34 31 / 8%);
+	--zn-rest-shadow: 0 2px 3px rgb(0 0 0 / 6%);
+	--zn-halo: 0 0 14px rgb(0 0 0 / 12%);
+	--zn-hover-shadow: 0 2px 4px rgb(0 0 0 / 8%), var(--zn-halo);
+	--zn-pressed: inset 0 1px 2px rgb(0 0 0 / 10%);
+	--zn-light: rgb(42 40 36 / 6%); /* the light under the pointer: a faint warm shade here, white in the dark theme */
+}
+:root[data-theme="dark"] {
+	--zn-input: #47443E;
+	--zn-muted: #272623;
+	--zn-primary-line: #35507E;
+	--zn-wash: rgb(237 235 230 / 6%);
+	--zn-primary-shadow: 0 1px 2px rgb(123 163 230 / 35%), 0 6px 14px rgb(123 163 230 / 25%);
+	--zn-pill-shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 4px 12px rgb(0 0 0 / 30%), 0 0 14px rgb(255 255 255 / 8%);
+	--zn-raised-shadow: 0 2px 4px rgb(0 0 0 / 25%), 0 12px 32px rgb(0 0 0 / 35%);
+	--zn-rest-shadow: 0 2px 3px rgb(0 0 0 / 35%);
+	--zn-halo: 0 0 14px rgb(255 255 255 / 18%);
+	--zn-hover-shadow: 0 2px 4px rgb(0 0 0 / 40%), var(--zn-halo);
+	--zn-pressed: inset 0 1px 2px rgb(0 0 0 / 18%);
+	--zn-light: rgb(255 255 255 / 5%);
+}

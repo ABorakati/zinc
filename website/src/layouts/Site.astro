@@ -4,11 +4,13 @@
 // the theme choice through Starlight's localStorage key.
 import "@fontsource-variable/inter/opsz.css";
 import "@fontsource-variable/manrope/wght.css";
+import Icon from "../components/Icon.astro";
 import Masthead from "../components/Masthead.astro";
 import "../styles/site.css";
+import "../styles/pages.css";
 
-interface Props { title?: string; description?: string; page?: "home" | "features" | "demo" | "compare" | "download" }
-const { title, description = "Same library, new engine. A free, open-source reference manager for your Zotero library that opens in under a second, cites in Word and saves from your browser, on Windows, Linux and macOS.", page } = Astro.props;
+interface Props { title?: string; description?: string; page?: "home" | "features" | "demo" | "compare" | "download"; /** the footer's heading, beside a Download button */ close?: string }
+const { title, description = "Same library, new engine. A free, open-source reference manager for your Zotero library that opens in under a second, cites in Word and saves from your browser, on Windows, Linux and macOS.", page, close } = Astro.props;
 const base = import.meta.env.BASE_URL;
 const fullTitle = title ? `${title} · Zinc` : "Zinc: a faster way into your Zotero library";
 ---
@@ -27,6 +29,7 @@ const fullTitle = title ? `${title} · Zinc` : "Zinc: a faster way into your Zot
 			const dark = t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
 			const root = document.documentElement;
 			root.dataset.theme = dark ? "dark" : "light";
+			root.classList.add("js");
 			// entrance motion only with JS and without a reduced-motion preference; content is visible otherwise
 			if ("IntersectionObserver" in window && !matchMedia("(prefers-reduced-motion: reduce)").matches) root.classList.add("motion");
 		})();
@@ -43,36 +46,40 @@ const fullTitle = title ? `${title} · Zinc` : "Zinc: a faster way into your Zot
 	</main>
 
 	<footer class="colophon">
-		<div class="wrap colophon-grid">
-			<div class="colophon-about">
-				<a class="brand" href={base}><img src={`${base}icon.svg`} alt="" width="24" height="24" /><span class="brand-name">Zinc</span></a>
-				<p>A free, open-source (<a href="https://github.com/ABorakati/zinc/blob/main/LICENSE-APACHE">Apache-2.0</a>) reference manager that works with your Zotero library, for Windows, Linux and macOS. Not affiliated with the Zotero project; Zotero is a trademark of the Corporation for Digital Scholarship.</p>
-				<p class="credits">Proudly coded with vibes and Claude. Thanks to <a href="https://www.zotero.org">Zotero</a>, <a href="https://www.rust-lang.org">Rust</a>, <a href="https://www.gpui.rs">GPUI</a>, <a href="https://github.com/LaurenzV/hayro">hayro</a>, <a href="https://github.com/cormacrelf/citeproc-rs">citeproc-rs</a> and <a href="https://github.com/typst/hayagriva">Hayagriva</a>, and to Mendeley and Papers for the inspiration.</p>
-			</div>
-			<div>
-				<h2>Product</h2>
+		<div class="wrap">
+			{close && (
+				<div class="colophon-close">
+					<p class="h2">{close}</p>
+					<a class="btn btn-primary btn-lg" href={`${base}download/`}><Icon name="download" size={18} />Download Zinc</a>
+				</div>
+			)}
+			<nav class="colophon-links" aria-label="Footer">
 				<a href={`${base}features/`}>Features</a>
-				<a href={`${base}compare/`}>Compare with Zotero</a>
-				<a href={`${base}download/`}>Download</a>
-			</div>
-			<div>
-				<h2>Docs</h2>
+				<a href={`${base}compare/`}>Compare</a>
+				<a href={`${base}demo/`}>Demo</a>
 				<a href={`${base}user-guide/`}>User guide</a>
-				<a href={`${base}developer-guide/`}>Developer guide</a>
 				<a href={`${base}user-guide/troubleshooting/`}>Troubleshooting</a>
-				<a href={`${base}llms.txt`} title="The docs as Markdown, for language models (llmstxt.org)">llms.txt</a>
-			</div>
-			<div>
-				<h2>Project</h2>
+				<a href={`${base}developer-guide/`}>Developer guide</a>
+				<a href={`${base}developer-guide/architecture/`}>How it is built</a>
 				<a href="https://github.com/ABorakati/zinc">Source on GitHub</a>
 				<a href="https://github.com/ABorakati/zinc/releases">Releases</a>
-				<a href={`${base}developer-guide/contributing/`}>Contributing</a>
-			</div>
+				<a href={`${base}llms.txt`} title="The docs as Markdown, for language models (llmstxt.org)">llms.txt</a>
+			</nav>
+			<p>Free and open source (<a href="https://github.com/ABorakati/zinc/blob/main/LICENSE-APACHE">Apache-2.0</a>). Not affiliated with the Zotero project; Zotero is a trademark of the Corporation for Digital Scholarship.</p>
+			<p>Proudly coded with vibes and Claude. Thanks to <a href="https://www.zotero.org">Zotero</a>, <a href="https://www.rust-lang.org">Rust</a>, <a href="https://www.gpui.rs">GPUI</a>, <a href="https://github.com/LaurenzV/hayro">hayro</a>, <a href="https://github.com/cormacrelf/citeproc-rs">citeproc-rs</a> and <a href="https://github.com/typst/hayagriva">Hayagriva</a>, and to Mendeley and Papers for the inspiration.</p>
 		</div>
 	</footer>
 
 	<script is:inline>
 		(() => {
+			// the pointer light on cards and rows (styles/pages.css) needs the pointer's place in them
+			document.addEventListener("pointermove", (e) => {
+				const el = e.target.closest?.(".race, .system, .suits, .prompt, .next-grid > div, .closed-item, .rows tbody tr");
+				if (!el) return;
+				const r = el.getBoundingClientRect();
+				el.style.setProperty("--lx", `${e.clientX - r.left}px`);
+				el.style.setProperty("--ly", `${e.clientY - r.top}px`);
+			}, { passive: true });
 			// (the light/dark button is wired by components/Masthead.astro)
 			if (!document.documentElement.classList.contains("motion")) return;
 			const io = new IntersectionObserver((entries) => {

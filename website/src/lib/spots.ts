@@ -1,6 +1,6 @@
 // Hotspots on the app screenshots: numbered dots that, on hover, focus or tap, zoom the screenshot towards that part and show
 // what it does. Keyed by the screenshot's base name (without -light/-dark: both captures share one layout). x and y are percentages
-// of the image. Wording follows the user guide (docs/user-guide/*.md).
+// of the image: check them again when a screenshot is retaken. Wording follows the user guide (docs/user-guide/*.md).
 
 /** `shows`: a screenshot of the app after that control is clicked; selecting the spot swaps to it instead of zooming. */
 export interface Spot {
@@ -13,29 +13,12 @@ export interface Spot {
 
 export const SPOTS: Record<string, Spot[]> = {
 	"library-cards": [
-		{
-			x: 8.6,
-			y: 49,
-			title: "Collections your way",
-			text: "Give collections colours and icons, pin favourites, and group them into sections you name: here Pinned, Projects and Topics.",
-		},
-		{
-			x: 61.4,
-			y: 9.6,
-			title: "Cards or Classic",
-			text: "Switch between cards and a sortable table at any time.",
-			shows: "classic-table-dark.png",
-		},
-		{ x: 40, y: 15, title: "Group and sort", text: "Group by year, item type or publication, and sort on up to four levels." },
-		{ x: 65.7, y: 15, title: "Customise", text: "Choose what each card shows, and Comfortable or Compact density." },
-		{ x: 24.3, y: 27.5, title: "Coloured tags", text: "Tags with a colour show as badges on the card." },
-		{
-			x: 35.7,
-			y: 33.6,
-			title: "One-click actions",
-			text: "Open the PDF or web page, copy a citation, find the full text, or open notes.",
-		},
-		{ x: 81.4, y: 76, title: "Citation key", text: "A Better BibTeX citation key on every item. Pin it to keep it." },
+		{ x: 14, y: 42.4, title: "Collections", text: "Give collections colours and icons, and pin your favourites." },
+		{ x: 61.6, y: 9.9, title: "Table view", text: "Switch between cards and a sortable table at any time.", shows: "classic-table-dark.png" },
+		{ x: 32.8, y: 15.5, title: "Group and sort", text: "Group by year, type or publication, and sort on up to four levels." },
+		{ x: 35.6, y: 34.7, title: "Coloured tags", text: "Tags with a colour show on the card." },
+		{ x: 51.6, y: 30, title: "One-click actions", text: "Open the PDF or web page, or copy a citation." },
+		{ x: 92, y: 63.1, title: "Citation key", text: "Every item has a Better BibTeX citation key. Pin it to keep it." },
 	],
 	"classic-table": [
 		{
@@ -55,38 +38,11 @@ export const SPOTS: Record<string, Spot[]> = {
 		{ x: 8.6, y: 62, title: "Sections", text: "Collections grouped into sections you name, each with its own colour and icon." },
 	],
 	"pdf-reader-annotations": [
-		{
-			x: 6.8,
-			y: 6.6,
-			title: "Side panel",
-			text: "Thumbnails, outline, annotations, figures and tables, the paper's references, and supplementary files.",
-		},
-		{
-			x: 8.2,
-			y: 31.8,
-			title: "Annotations",
-			text: "Every annotation with its page, comment and tags. Search them, and filter by colour or tag.",
-		},
-		{
-			x: 57.9,
-			y: 90.5,
-			title: "Highlights",
-			text: "Highlight, underline, note, ink, image and eraser, in colours. They are stored in the library, so they sync.",
-		},
-		{
-			x: 77.9,
-			y: 91,
-			title: "Hover to preview",
-			text: "Hover a figure mention or a citation to see the figure or the reference. Click to pin the card.",
-		},
-		{ x: 85, y: 3, title: "Annotation tools", text: "Pick a tool and colour, then mark up the page." },
-		{
-			x: 95,
-			y: 3,
-			title: "Reading view",
-			text: "Reflow the paper into one column in your own font, size and width.",
-			shows: "reading-view-table.png",
-		},
+		{ x: 11.6, y: 30.7, title: "Annotations", text: "Every mark, with its page, comment and tags. Filter by colour or tag." },
+		{ x: 73.6, y: 57.9, title: "Highlights", text: "Mark up the page in colour. Marks are stored in your library, so they sync." },
+		{ x: 26, y: 70.1, title: "Hover to preview", text: "Hover over a figure or citation to see it without losing your place." },
+		{ x: 67.2, y: 10.8, title: "Annotation tools", text: "Pick a tool and a colour, then mark up the page." },
+		{ x: 94.8, y: 11, title: "Reading view", text: "Reflow the paper into one column, in your own font, size and width.", shows: "reading-view-table.png" },
 	],
 	"reading-view-table": [
 		{ x: 50, y: 35, title: "Tables as cards", text: "Figures and tables stay in place as cards you can open." },
@@ -119,17 +75,11 @@ export const SPOTS: Record<string, Spot[]> = {
 		{ x: 61.3, y: 77.6, title: "Reading typography", text: "Font, text size, line spacing and text width for the reading view." },
 	],
 	"word-sidebar": [
-		{ x: 10, y: 9.2, title: "Ribbon tab", text: "Sidebar, Add/Edit Citation, Bibliography and Refresh, in their own tab." },
-		{
-			x: 47.3,
-			y: 45.6,
-			title: "Live citations",
-			text: "Zotero-compatible citation fields: Zotero itself can still refresh and edit them.",
-		},
-		{ x: 37.4, y: 69.5, title: "Bibliography", text: "Built in any CSL style, from the same styles as the app." },
-		{ x: 90.9, y: 41.8, title: "Cited here", text: "The sidebar shows the item cited where the cursor is." },
-		{ x: 89.7, y: 79.4, title: "Edit citation", text: "Locator, prefix, suffix and several items; split or merge citations." },
-		{ x: 91.4, y: 90.7, title: "Search your library", text: "Find and insert references without opening the app." },
+		{ x: 23, y: 7, title: "Zinc tab", text: "Citation and bibliography commands have their own tab in Word." },
+		{ x: 60.2, y: 34, title: "Live citations", text: "Zotero can still refresh and edit these citations." },
+		{ x: 12, y: 50, title: "Bibliography", text: "Built in any citation style." },
+		{ x: 96.6, y: 25, title: "Cited here", text: "The sidebar shows the paper cited at your cursor." },
+		{ x: 96.6, y: 53.4, title: "Search", text: "Find a paper and cite it without opening the app." },
 	],
 };
 

@@ -1,44 +1,32 @@
 /* The top bar (components/Masthead.astro), self-contained so it looks the same on the product pages and in the docs: the app's
-   colours (Quiet Paper, gpui-ui/src/theme.ts) are set on .zn-head itself, light and dark, and every rule is scoped to it. */
+   colours (Quiet Paper) are set on .zn-head itself, light and dark, and every rule is scoped to it. */
 .zn-head {
-	--ground-2: #F1EFEA;
-	--card: #FFFFFF;
 	--ink: #23221F;
 	--ink-2: #4A4740;
-	--ink-3: #6B675F;
-	--rule: #E4E1DA;
-	--rule-soft: #ECE9E3;
 	--primary: #2B5FA8;
+	--primary-deep: #1D467F;
 	--on-primary: #FFFFFF;
-	--secondary: #F1EFEA;
-	--hover: #E9E6DF;
-	--primary-shadow: 0 1px 2px rgb(43 95 168 / 35%), 0 6px 14px rgb(43 95 168 / 25%);
-	--pill-shadow: 0 0 0 1px rgba(35, 34, 31, 0.06), 0 1px 2px rgba(35, 34, 31, 0.06), 0 4px 12px rgba(35, 34, 31, 0.08);
+	--card: #FFFFFF;
 	--f-head: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 	display: flex;
 	align-items: center;
-	gap: 1.25rem;
+	gap: 0.25rem;
 	height: 4rem;
+	font: 500 0.9375rem/1 var(--f-head);
 }
 :root[data-theme="dark"] .zn-head {
-	--ground-2: #1A1917;
-	--card: #1E1D1B;
 	--ink: #EDEBE6;
 	--ink-2: #CFCBC3;
-	--ink-3: #A29E94;
-	--rule: #35332F;
-	--rule-soft: #2C2A27;
 	--primary: #7BA3E6;
+	--primary-deep: #A9C4F0;
 	--on-primary: #0E121C;
-	--secondary: #2A2926;
-	--hover: #2A2926;
-	--primary-shadow: 0 1px 2px rgb(123 163 230 / 35%), 0 6px 14px rgb(123 163 230 / 22%);
-	--pill-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 12px rgba(0, 0, 0, 0.3);
+	--card: #1E1D1B;
 }
 .zn-head .brand {
 	display: inline-flex;
 	align-items: center;
 	gap: 0.6rem;
+	min-height: 2.75rem;
 	text-decoration: none;
 	flex: none;
 }
@@ -46,167 +34,133 @@
 	display: block;
 }
 .zn-head .brand-name {
-	font: 650 1.02rem/1 var(--f-head);
+	font: 700 1.125rem/1 var(--f-head);
 	letter-spacing: -0.01em;
 	color: var(--ink);
-}
-.zn-head .masthead-nav {
-	display: flex;
-	gap: 2px;
-	margin-left: 1.25rem;
-	padding: 3px;
-	border-radius: 8px;
-	background: var(--secondary);
-	border: 1px solid var(--rule-soft);
-	flex: none;
-}
-.zn-head .masthead-nav a {
-	font: 500 0.8125rem/1 var(--f-head);
-	color: var(--ink-3);
-	text-decoration: none;
-	padding: 0.45rem 0.8rem;
-	border-radius: 6px;
-}
-.zn-head .masthead-nav a:hover {
-	color: var(--ink);
-}
-.zn-head .masthead-nav a[aria-current] {
-	color: var(--ink);
-	background: var(--card);
-	box-shadow: var(--pill-shadow);
 }
 .zn-head .masthead-search {
 	flex: 1;
 	min-width: 0;
 	display: flex;
-	justify-content: flex-end;
+	margin-inline: 1rem;
 }
-.zn-head .btn {
+.zn-head .masthead-nav {
+	display: flex;
+	gap: inherit;
+	flex: none;
+}
+/* the links are the app's window tabs: see-through, a wash and a halo under the pointer, raised when current */
+.zn-head .masthead-nav a,
+.zn-head .theme,
+.zn-head .masthead-download {
 	display: inline-flex;
 	align-items: center;
-	justify-content: center;
-	gap: 0.375rem;
-	height: 2.25rem;
-	padding: 0 0.875rem;
-	border-radius: 6px;
-	border: 0;
-	font: 500 0.8125rem/1 var(--f-head);
-	white-space: nowrap;
+	height: 2.5rem;
+	padding: 0 0.8rem;
+	flex: none;
+	border-radius: var(--zn-radius-md);
+	color: var(--ink-2);
 	text-decoration: none;
-	cursor: pointer;
 	transition:
 		background-color 0.15s,
 		box-shadow 0.15s,
 		color 0.15s;
+}
+.zn-head .masthead-nav a:hover,
+.zn-head .theme:hover {
+	color: var(--ink);
+	background: var(--zn-wash);
+	box-shadow: var(--zn-halo);
+}
+.zn-head .masthead-nav a:active,
+.zn-head .theme:active {
+	box-shadow: var(--zn-pressed);
+}
+.zn-head .masthead-nav a[aria-current] {
+	color: var(--ink);
+	background: var(--card);
+	box-shadow: var(--zn-sm-shadow);
+}
+.zn-head .masthead-download {
+	gap: 0.4rem;
+	margin-left: 0.5rem;
+	font-weight: 500;
+	color: var(--on-primary);
+	background: var(--primary);
+	box-shadow: var(--zn-primary-shadow);
+}
+.zn-head .icon {
+	display: block;
 	flex: none;
 }
-.zn-head .btn .icon {
-	width: 14px;
-	height: 14px;
-	flex: none;
-}
-.zn-head .btn-sm {
-	height: 1.75rem;
-	padding: 0 0.625rem;
-	font-size: 0.75rem;
-}
-.zn-head .btn-icon {
-	width: 2rem;
-	height: 2rem;
+.zn-head :is(.theme, .masthead-nav .masthead-github) {
+	justify-content: center;
+	width: 2.5rem;
 	padding: 0;
 }
-.zn-head .btn-icon .icon {
-	width: 16px;
-	height: 16px;
+.zn-head .theme {
+	font: inherit;
+	background: none;
+	border: 0;
+	cursor: pointer;
 }
-.zn-head .btn-primary {
-	background: var(--primary);
-	color: var(--on-primary);
-	box-shadow: var(--primary-shadow);
-}
-.zn-head .btn-primary:hover {
-	background: color-mix(in srgb, var(--primary) 90%, transparent);
-	color: var(--on-primary);
-}
-.zn-head .btn-ghost {
-	background: transparent;
-	color: var(--ink-2);
-}
-.zn-head .btn-ghost:hover {
-	background: var(--hover);
-	color: var(--ink);
-}
-.zn-head .btn:focus-visible {
-	outline: 2px solid var(--primary);
-	outline-offset: 2px;
-}
-.zn-head .theme .i-moon,
-:root[data-theme="dark"] .zn-head .theme .i-sun {
+.zn-head .to-light,
+:root[data-theme="dark"] .zn-head .to-dark {
 	display: none;
 }
-:root[data-theme="dark"] .zn-head .theme .i-moon {
+:root[data-theme="dark"] .zn-head .to-light {
 	display: block;
 }
-.zn-head .masthead-github {
-	color: var(--ink-2);
+.zn-head .masthead-download:hover {
+	color: var(--on-primary);
+	background: color-mix(in srgb, var(--primary) 90%, var(--card));
+	box-shadow: var(--zn-primary-shadow), var(--zn-halo);
 }
-.zn-head .masthead-github:hover {
-	color: var(--ink);
+.zn-head .masthead-download:active {
+	box-shadow: var(--zn-pressed);
+}
+.zn-head :is(a, button):focus-visible {
+	outline: 2px solid var(--primary);
+	outline-offset: 2px;
 }
 
 /* in the docs the bar sits inside Starlight's header, which sets the height and side padding */
 .zn-head.is-docs {
 	height: 100%;
-	gap: 1rem;
 }
-.zn-head.is-docs .masthead-nav {
-	margin-left: 0.5rem;
+.zn-head.is-docs .masthead-nav a {
+	padding-inline: 0.6rem;
 }
-
-@media (max-width: 760px) {
-	.zn-head {
-		gap: 0.4rem;
-	}
-	.zn-head .masthead-nav {
-		margin-left: 0.2rem;
-	}
-	.zn-head .masthead-nav a {
-		padding: 0.45rem 0.55rem;
-	}
-	.zn-head .theme,
-	.zn-head .masthead-download {
-		display: none !important;
-	} /* phones follow the system theme; the hero carries the download */
-	.zn-head .masthead-github-label {
-		display: none;
-	}
-	.zn-head .masthead-github {
-		padding-inline: 0.5rem;
-	}
-	.zn-head.is-docs .brand-name,
+@media (max-width: 72rem) {
 	.zn-head.is-docs .masthead-github {
 		display: none;
-	} /* the docs also fit the search and menu buttons */
+	}
 }
-@media (max-width: 420px) {
-	.zn-head .brand-name {
+
+/* phones: the footer carries the links */
+@media (max-width: 760px) {
+	.zn-head:not(.is-docs) {
+		height: 3.75rem;
+	}
+	.zn-head:not(.is-docs) .masthead-nav {
+		display: none;
+	}
+	.zn-head.is-docs :is(.brand-name, .theme, .masthead-download) {
 		display: none;
 	}
 }
 /* docs below 50rem: Starlight narrows its header for the menu button at the right, and its search becomes an icon button */
 @media (max-width: 50rem) {
 	.zn-head.is-docs {
-		gap: 0.3rem;
+		gap: 0.1rem;
+		font-size: 0.8rem;
+	}
+	.zn-head.is-docs .masthead-nav a {
+		padding-inline: 0.4rem;
 	}
 	.zn-head.is-docs .masthead-search {
 		flex: none;
+		order: 1;
 		margin-left: auto;
-	}
-	.zn-head.is-docs .masthead-nav {
-		margin-left: 0;
-	}
-	.zn-head.is-docs .masthead-nav a {
-		padding: 0.45rem 0.35rem;
-		font-size: 0.72rem;
 	}
 }

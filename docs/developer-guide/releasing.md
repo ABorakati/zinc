@@ -39,7 +39,7 @@ gh secret set ZN_UPDATE_KEY -R ABorakati/zinc < release-key.private.json
 3. Build candidate packages and look at them: `gh workflow run gpui-rs.yml -f version=<version>`. Install the candidate from the run's artifacts and use it.
 4. Tag that commit `v<version>` and publish the GitHub release. The release runs build and attach the files.
 5. Check that both workflows passed and every file above is on the release.
-6. Update `version` and `released` in `website/src/pages/download.astro` and the two Zinc Web links in `website/src/pages/index.astro`, then push. `web.yml` publishes the site.
+6. Update `version` and `released` in `website/src/lib/release.ts` (also `webVersion` when the release has the Chrome package, and `firefoxWebVersion` when it has the signed Firefox one), then push. `web.yml` publishes the site.
 
 To attach files to a release that exists already, run the workflows by hand from the tag:
 

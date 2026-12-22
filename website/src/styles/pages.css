@@ -1,0 +1,924 @@
+/* The Home, Download and Compare pages. Colours, type and buttons come from site.css; these add three surfaces of the same paper. */
+:root {
+	--frame: #E4E1DA; /* a message in the chat */
+	--foot: #ECE9E3; /* the footer, empty bars */
+	--bar: #B9B4A9; /* the slower bar */
+}
+:root[data-theme="dark"] {
+	--frame: #2A2926;
+	--foot: #1A1917;
+	--bar: #5F5B53;
+}
+
+/* ---------- shared parts ---------- */
+.part {
+	padding-top: clamp(4.5rem, 8vw, 7.5rem);
+}
+.part-last {
+	padding-bottom: clamp(4.5rem, 8vw, 7.5rem);
+}
+.part h2 + p {
+	margin-top: 1rem;
+	max-width: 30em;
+	color: var(--ink-2);
+}
+.small {
+	font-size: 0.9375rem;
+	color: var(--ink-3);
+}
+/* links that lead on: the app's outlined button, as beside a paper (Cite, Locate) */
+.strong-link {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.45rem;
+	min-height: 2.5rem;
+	padding: 0 0.9rem;
+	border: 1px solid var(--rule);
+	border-radius: var(--zn-radius-md);
+	background: var(--card);
+	box-shadow: var(--zn-rest-shadow);
+	color: var(--ink);
+	font: 500 0.9375rem/1.2 var(--f-head);
+	text-decoration: none;
+	transition:
+		background-color 0.15s,
+		box-shadow 0.15s;
+}
+.strong-link:hover {
+	color: var(--ink);
+	background: var(--zn-muted);
+	box-shadow: var(--zn-hover-shadow);
+}
+.strong-link:active {
+	box-shadow: var(--zn-pressed);
+}
+.strong-link .icon {
+	flex: none;
+	color: var(--primary);
+}
+.link-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.75rem;
+}
+/* the app's see-through button */
+.text-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.45rem;
+	min-height: 2.5rem;
+	padding: 0 0.75rem;
+	border: 0;
+	border-radius: var(--zn-radius-md);
+	background: none;
+	color: var(--ink-2);
+	font: 500 0.9375rem/1 var(--f-text);
+	cursor: pointer;
+	transition:
+		background-color 0.15s,
+		box-shadow 0.15s;
+}
+.text-btn:hover {
+	color: var(--ink);
+	background: var(--zn-wash);
+	box-shadow: var(--zn-halo);
+}
+.text-btn:active {
+	box-shadow: var(--zn-pressed);
+}
+/* icons: beside a line of text they sit on its first line */
+.icon-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	display: grid;
+	gap: 0.7rem;
+}
+:is(.icon-list, .same-list) li,
+.with-icon,
+.chat .msg-step {
+	display: flex;
+	align-items: flex-start;
+	gap: 0.7rem;
+}
+.icon-list li > .icon,
+.with-icon > .icon,
+.chat .msg-step > .icon {
+	flex: none;
+	margin-top: calc((1lh - 1.2em) / 2);
+}
+.same-list li > .icon {
+	flex: none;
+}
+:is(.icon-list, .same-list, .with-icon, .next-grid h3, .closed-item h3) .icon,
+.system-get h2 .icon {
+	color: var(--primary);
+}
+:is(.closed-item, .next-grid) h3,
+.system-get h2 {
+	display: flex;
+	align-items: center;
+	gap: 0.7rem;
+}
+:is(.closed-item, .next-grid) h3 .icon,
+.system-get h2 .icon,
+.text-btn .icon {
+	flex: none;
+}
+[data-state="playing"] .when-paused,
+[data-state="paused"] .when-playing,
+[data-copy]:not([data-copied]) .when-copied,
+[data-copied] .when-idle {
+	display: none;
+}
+/* a page's heading, with a short text at its right */
+.top {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: flex-end;
+	justify-content: space-between;
+	gap: 1.5rem 4rem;
+}
+.hero .top h1 {
+	flex: 999 1 min(34rem, 100%);
+	margin: 0;
+}
+.top-side {
+	flex: 1 1 21rem;
+	max-width: 27.5rem;
+	font-size: 1.125rem;
+	line-height: 1.5;
+	color: var(--ink-2);
+}
+.top-side .actions {
+	margin-top: 1.25rem;
+	gap: 0.75rem;
+}
+.top-side .actions .strong-link {
+	min-height: 3rem;
+	padding: 0 1.2rem;
+	font-size: 1rem;
+}
+.top-side .small {
+	margin-top: 0.6rem;
+}
+/* text beside a wide panel; stacks when either gets too narrow */
+.duo,
+.aside {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 2rem 4.5rem;
+}
+.duo {
+	align-items: center;
+}
+.duo > *,
+.aside > * {
+	flex: 1 1 min(19rem, 100%);
+	min-width: 0;
+}
+.duo > .duo-wide {
+	flex: 1.6 1 min(33rem, 100%);
+}
+.aside > .aside-body {
+	flex: 2.2 1 min(35rem, 100%);
+}
+@media (min-width: 1000px) {
+	.duo-flip > .duo-wide {
+		order: -1;
+	}
+}
+/* the app's window tabs; the current one is raised */
+.tabs {
+	display: flex;
+	gap: 0.25rem;
+}
+.tabs button {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.55rem;
+	font: 600 clamp(0.9375rem, 1.3vw, 1.0625rem)/1 var(--f-text);
+	min-height: 2.75rem;
+	padding: 0 clamp(0.6rem, 1.6vw, 1.1rem);
+	border: 0;
+	border-radius: var(--zn-radius-md);
+	background: transparent;
+	color: var(--ink-3);
+	cursor: pointer;
+	transition:
+		background-color 0.15s,
+		box-shadow 0.15s,
+		color 0.15s;
+}
+.tabs button:hover {
+	color: var(--ink);
+	background: var(--zn-wash);
+	box-shadow: var(--zn-halo);
+}
+.tabs button[aria-pressed="true"] {
+	color: var(--ink);
+	background: var(--card);
+	box-shadow: var(--zn-sm-shadow);
+}
+.tabs button[aria-pressed="true"] .icon {
+	color: var(--primary);
+}
+
+/* phones: tab icons go above their names, and Pause/Play is only its icon */
+@media (max-width: 560px) {
+	.tabs button {
+		flex-direction: column;
+		gap: 0.4rem;
+		min-height: 3.75rem;
+	}
+	.show-play {
+		justify-content: center;
+		width: 2.75rem;
+	}
+	.show-play [data-label] {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+	}
+	.seg .icon {
+		display: none;
+	}
+}
+
+/* ---------- home: the screenshots ---------- */
+.show,
+.systems,
+.suits {
+	margin-top: clamp(2.25rem, 4vw, 3.5rem);
+}
+.show-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+}
+html:not(.js) :is(.show-bar, .show-points, .show .spot, .systems .tabs) {
+	display: none;
+}
+.show-bar,
+.systems > .tabs {
+	margin-bottom: 0.75rem;
+}
+.show-frame,
+.race,
+.system,
+.suits,
+.prompt,
+.chat,
+.next-grid > div {
+	border: 1px solid var(--rule);
+	border-radius: var(--zn-radius-panel);
+	background-color: var(--card);
+	box-shadow: var(--zn-raised-shadow);
+}
+.show-frame {
+	overflow: hidden;
+}
+.show-screen {
+	position: relative;
+	aspect-ratio: 1400 / 857;
+	overflow: hidden;
+	background: var(--foot);
+}
+.show-view {
+	--z: 1;
+	position: absolute;
+	inset: 0 auto auto 0;
+	width: 100%;
+	height: 100%;
+	transform: scale(var(--z));
+	opacity: 0;
+	visibility: hidden;
+	transition:
+		transform 0.7s var(--ease),
+		opacity 0.6s ease,
+		visibility 0.6s;
+}
+.show-view.is-on {
+	opacity: 1;
+	visibility: visible;
+}
+.show-img,
+.show .plate-after {
+	position: absolute;
+	inset: -2px; /* hides the dark window edge in the screenshots; the frame has its own */
+	width: calc(100% + 4px);
+	max-width: none;
+	height: calc(100% + 4px);
+	object-fit: cover;
+	object-position: 50% 0;
+}
+.show-view.is-popup .show-img {
+	inset: 50% auto auto 50%;
+	transform: translate(-50%, -50%);
+	width: auto;
+	max-width: none;
+	height: 76%;
+	border-radius: 10px;
+	box-shadow: 0 12px 32px rgb(0 0 0 / 18%);
+}
+.show .is-swapped .spot {
+	opacity: 0;
+	pointer-events: none;
+}
+.show-foot {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem 3.5rem;
+	margin-top: 1.1rem;
+	min-height: 5.5rem; /* the text below stays put when the tab changes */
+}
+.show-foot[hidden] {
+	display: none;
+}
+.show-foot > * {
+	flex: 1 1 min(27.5rem, 100%);
+}
+.show-caption {
+	font-size: 1.125rem;
+	line-height: 1.6;
+	color: var(--ink-2);
+}
+.show-caption strong {
+	color: var(--ink);
+}
+.show-points {
+	display: flex;
+	flex-wrap: wrap;
+	align-content: flex-start;
+	gap: 0.5rem;
+}
+/* the app's rounded chips (Group, Sort, tags) */
+.show-points button,
+.same-list li {
+	border: 1px solid var(--rule);
+	border-radius: 999px;
+	background: var(--card);
+	box-shadow: var(--zn-rest-shadow);
+	color: var(--ink);
+}
+.show-points button {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	min-height: 2.5rem;
+	padding: 0 0.9rem 0 0.5rem;
+	font: 500 0.9375rem/1 var(--f-text);
+	cursor: pointer;
+	transition:
+		background-color 0.15s,
+		box-shadow 0.15s;
+}
+.show-points button:hover {
+	background: var(--zn-muted);
+	box-shadow: var(--zn-hover-shadow);
+}
+.show-points button[aria-pressed="true"] {
+	border-color: var(--zn-primary-line);
+	background: var(--primary-tint);
+	color: var(--primary-deep);
+}
+/* the app's count badge */
+.show-points span,
+.system-steps li::before {
+	display: grid;
+	place-items: center;
+	min-width: 1.5rem;
+	height: 1.5rem;
+	border-radius: 999px;
+	background: var(--primary-tint);
+	color: var(--primary-deep);
+	font: 600 0.8125rem/1 var(--f-text);
+	font-variant-numeric: tabular-nums;
+}
+.show-points [aria-pressed="true"] span {
+	background: var(--primary);
+	color: var(--on-primary);
+}
+/* phones: a taller frame shows half of the picture's width at a readable size, moved sideways to the part that matters */
+@media (max-width: 640px) {
+	.show-screen {
+		aspect-ratio: 4 / 5;
+	}
+	.show-view {
+		width: 204%;
+		transform: translateX(var(--pan));
+	}
+	.show .spot {
+		transform: translate(-50%, -50%);
+	}
+	.show-foot {
+		min-height: 15.5rem;
+		align-content: flex-start;
+	}
+}
+
+/* ---------- home: the races ---------- */
+.race {
+	padding: clamp(1.1rem, 2.4vw, 2rem);
+}
+.race-top,
+.race-run {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem 1.1rem;
+}
+.race-clock {
+	min-width: 4rem;
+	font-weight: 700;
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+}
+.race-clock[hidden] {
+	display: none;
+}
+.race-what {
+	margin: 1.25rem 0 1.1rem;
+	min-height: 5.6rem;
+	color: var(--ink-2);
+}
+.race-what strong {
+	display: block;
+	margin-bottom: 0.3rem;
+	font: 800 clamp(1.75rem, 2.6vw, 2.25rem) / 1.15 var(--f-display);
+	letter-spacing: -0.03em;
+	color: var(--primary);
+}
+.lane {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	gap: 0.4rem 0.9rem;
+	font-variant-numeric: tabular-nums;
+}
+.lane + .lane {
+	margin-top: 1rem;
+}
+.lane-name {
+	font-weight: 600;
+}
+.lane-read {
+	color: var(--ink-3);
+}
+.lane.done .lane-read {
+	color: var(--ink);
+}
+.lane-track {
+	grid-column: 1 / -1;
+	height: 1.6rem;
+	border-radius: 4px;
+	background: var(--foot);
+	overflow: hidden;
+}
+.lane-fill {
+	display: block;
+	height: 100%;
+	width: calc(var(--w) * var(--p, 1));
+	border-radius: 4px;
+	background: var(--bar);
+}
+.lane-zinc .lane-fill {
+	background: var(--primary);
+}
+.race-note {
+	margin-top: 1.25rem;
+	font-size: 0.9375rem;
+	color: var(--ink-3);
+}
+
+/* ---------- home: works with the app closed ---------- */
+/* a pinned stage on the left shows the picture of the item in view on the right */
+.closed {
+	display: grid;
+	grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+	gap: clamp(2rem, 5vw, 5rem);
+	margin-top: 2.25rem;
+}
+.closed-pin {
+	position: sticky;
+	top: 6rem;
+	height: 35rem;
+}
+.closed-slide {
+	position: absolute;
+	inset: 50% 0 auto;
+	transform: translateY(-50%);
+	opacity: 0;
+	visibility: hidden;
+	transition:
+		opacity 0.45s ease,
+		visibility 0.45s;
+}
+.closed-slide.is-active {
+	opacity: 1;
+	visibility: visible;
+}
+/* the item in view is raised like the app's selected sidebar row */
+.closed-item {
+	padding: clamp(1.75rem, 4vw, 3.5rem) clamp(0px, 2.2vw, 2rem);
+	border-radius: var(--zn-radius-panel);
+	transition:
+		background-color 0.3s ease,
+		box-shadow 0.3s ease;
+}
+.closed-item + .closed-item {
+	margin-top: 1.5rem;
+}
+.closed-item h3 {
+	font-weight: 800;
+	font-size: clamp(1.5rem, 2.2vw, 1.875rem);
+	line-height: 1.2;
+	letter-spacing: -0.02em;
+	transition: color 0.3s ease;
+}
+.closed-item p {
+	margin-top: 0.8rem;
+	max-width: 32em;
+	color: var(--ink-2);
+}
+.closed-inline {
+	display: none;
+	margin-top: 1.5rem;
+}
+.slide-shot {
+	width: 100%;
+	border-radius: var(--zn-radius-lg);
+	box-shadow:
+		0 0 0 1px var(--rule),
+		var(--zn-raised-shadow);
+}
+.slide-popup {
+	width: min(100%, 25rem);
+	margin-inline: auto;
+}
+.chat {
+	display: grid;
+	gap: 0.75rem;
+	padding: clamp(1.1rem, 2vw, 1.75rem);
+	font-size: 0.9375rem;
+	line-height: 1.5;
+}
+.chat p {
+	margin: 0;
+	max-width: none;
+	color: var(--ink);
+}
+.chat .msg-user {
+	margin-left: 12%;
+	padding: 0.75rem 1rem;
+	border-radius: 12px 12px 4px 12px;
+	background: var(--frame);
+}
+.chat .msg-step {
+	color: var(--ink-3);
+}
+.chat ol {
+	margin: 0.5rem 0 0;
+	padding-left: 1.4em;
+	display: grid;
+	gap: 0.4rem;
+}
+/* the chat plays message by message each time its slide becomes active */
+.closed-slide.is-active .msg {
+	animation: msg-in 0.4s var(--ease) both;
+	animation-delay: calc(0.25s + var(--i, 0) * 0.55s);
+}
+@keyframes msg-in {
+	from {
+		opacity: 0;
+		transform: translateY(0.5rem);
+	}
+}
+@media (min-width: 901px) {
+	.closed-item.is-current {
+		background-color: var(--card);
+		box-shadow: var(--zn-pill-shadow);
+	}
+	.closed-item:not(.is-current) h3 .icon {
+		color: var(--ink-3);
+	}
+}
+@media (max-width: 900px) {
+	.closed {
+		grid-template-columns: minmax(0, 1fr);
+	}
+	.closed-stage {
+		display: none;
+	}
+	.closed-inline {
+		display: block;
+	}
+}
+
+/* ---------- download ---------- */
+.system {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 2.5rem 4.5rem;
+	padding: clamp(1.25rem, 3.5vw, 3rem);
+}
+.js .system:not(.is-on) {
+	display: none;
+}
+html:not(.js) .system + .system {
+	margin-top: 1rem;
+}
+.system p {
+	color: var(--ink-2);
+	overflow-wrap: anywhere;
+}
+.system-get {
+	flex: 1 1 min(20rem, 100%);
+	min-width: 0;
+}
+.system-get h2,
+.suits h2 {
+	font-weight: 800;
+	font-size: clamp(1.6rem, 2.4vw, 2.1rem);
+	line-height: 1.15;
+	letter-spacing: -0.025em;
+}
+.system-get h2 + p {
+	margin: 0.5rem 0 1.5rem;
+}
+.system-get .btn + p {
+	margin: 0.9rem 0 1.25rem;
+}
+.system-steps {
+	flex: 1.4 1 min(26rem, 100%);
+	min-width: 0;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	counter-reset: step;
+	display: grid;
+	gap: 1.5rem;
+	align-content: start;
+}
+.system-steps li {
+	counter-increment: step;
+	position: relative;
+	padding-left: 2.5rem;
+}
+.system-steps li::before {
+	content: counter(step);
+	position: absolute;
+	left: 0;
+	top: 0.05rem;
+}
+.system-steps h3,
+.next-grid h3 {
+	font: 700 1.125rem/1.4 var(--f-text);
+}
+.system-steps p {
+	margin-top: 0.25rem;
+}
+.systems-note {
+	margin-top: 1.1rem;
+}
+.next-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(17.5rem, 100%), 1fr));
+	gap: 1rem;
+}
+.next-grid > div {
+	display: flex;
+	flex-direction: column;
+	padding: 1.4rem 1.5rem 1.5rem;
+}
+.next-grid > div > p:last-child {
+	margin-top: auto;
+	padding-top: 1.1rem;
+}
+.next-grid p {
+	margin-top: 0.4rem;
+	color: var(--ink-2);
+}
+.prompt {
+	padding: 1.5rem;
+	overflow-wrap: anywhere;
+}
+.prompt + .link-row,
+.icon-list + .link-row {
+	margin-top: 1.25rem;
+}
+
+/* ---------- compare ---------- */
+.suits {
+	padding: clamp(1.25rem, 3vw, 2.25rem);
+}
+.suits ul {
+	margin-top: 1.25rem;
+	grid-template-columns: repeat(auto-fit, minmax(min(23rem, 100%), 1fr));
+	gap: 0.75rem 3.5rem;
+}
+.rows {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: clamp(0.9375rem, 1.2vw, 1.0625rem);
+	overflow-wrap: break-word;
+}
+.rows :is(th, td) {
+	padding: 1rem 0.75rem;
+	border-bottom: 1px solid var(--rule);
+	text-align: left;
+	vertical-align: top;
+}
+.rows :is(th, td):first-child {
+	padding-left: 0;
+	width: 26%;
+}
+.rows :is(th, td):last-child {
+	padding-right: 0;
+	width: 42%;
+}
+.rows thead th {
+	font-size: 0.9375rem;
+	font-weight: 600;
+}
+.rows tbody th {
+	font-weight: 600;
+}
+.rows td {
+	color: var(--ink-2);
+}
+.rows tbody tr:last-child > * {
+	border-bottom: 0;
+}
+.speed :is(th, td):first-child {
+	width: 42%;
+}
+.speed :is(th, td):not(:first-child) {
+	width: 20%;
+	text-align: right;
+	white-space: nowrap;
+}
+.speed :is(th, td):last-child {
+	width: 38%;
+}
+/* how many times better, in the app's tinted badge */
+.times {
+	display: inline-block;
+	margin-right: 0.9rem;
+	padding: 0.3rem 0.65rem;
+	border-radius: 999px;
+	background: var(--primary-tint);
+	color: var(--primary-deep);
+	font: 600 0.875rem/1 var(--f-text);
+}
+.times.worse {
+	background: var(--secondary);
+	color: var(--ink-2);
+}
+@media (max-width: 640px) {
+	.times {
+		display: block;
+		width: fit-content;
+		margin: 0 0 0.4rem auto;
+	}
+}
+.speed tbody th {
+	font-weight: 400;
+}
+.speed .best {
+	font-weight: 700;
+	color: var(--primary);
+}
+.method {
+	margin-top: 1.25rem;
+	max-width: 44em;
+	color: var(--ink-2);
+}
+.method summary {
+	display: flex;
+	align-items: center;
+	min-height: 2.75rem;
+	font-weight: 600;
+	color: var(--primary);
+	cursor: pointer;
+}
+.method p {
+	margin-top: 0.6rem;
+}
+.same-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	display: flex;
+	flex-wrap: wrap;
+	align-content: flex-start;
+	gap: 0.6rem;
+}
+.same-list li {
+	align-items: center;
+	gap: 0.5rem;
+	padding: 0.35rem 0.95rem 0.35rem 0.75rem;
+	font-weight: 500;
+	font-size: 0.9375rem;
+}
+.match p:first-child {
+	max-width: 34em;
+	font-size: 1.25rem;
+	line-height: 1.5;
+	text-wrap: pretty;
+}
+.match p + p {
+	margin-top: 0.9rem;
+	max-width: 40em;
+	color: var(--ink-2);
+}
+
+/* ---------- footer ---------- */
+.colophon {
+	padding: clamp(3rem, 6vw, 5rem) 0 2.5rem;
+	background: var(--foot);
+	color: var(--ink-3);
+	font-size: 0.9375rem;
+}
+.colophon-close {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1.5rem 3rem;
+	margin-bottom: 3.5rem;
+	color: var(--ink);
+}
+.colophon-links {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.75rem 1.75rem;
+	margin-bottom: 1.5rem;
+}
+.colophon-links + p,
+.colophon p + p {
+	max-width: 58rem;
+}
+.colophon p + p {
+	margin-top: 0.4rem;
+}
+
+/* ---------- the app's pointer light ---------- */
+/* a soft spot that follows the pointer over cards and table rows; layouts/Site.astro sets --lx and --ly */
+@property --lit {
+	syntax: "<color>";
+	inherits: false;
+	initial-value: transparent;
+}
+.race,
+.system,
+.suits,
+.prompt,
+.next-grid > div,
+.closed-item,
+.rows tbody tr {
+	background-image: radial-gradient(180px circle at var(--lx, 50%) var(--ly, 50%), var(--lit), transparent);
+	transition:
+		--lit 0.28s,
+		background-color 0.3s ease,
+		box-shadow 0.3s ease;
+}
+@media (hover: hover) {
+	:is(.race, .system, .suits, .prompt, .next-grid > div, .closed-item, .rows tbody tr):hover {
+		--lit: var(--zn-light);
+		transition-duration: 0.1s, 0.3s, 0.3s;
+	}
+}
+
+/* ---------- motion (only with JS and no reduced-motion preference: layouts/Site.astro) ---------- */
+.motion .hero :is(.top-side, .show, .systems, .suits) {
+	animation: rise 1s var(--ease) 0.12s both;
+}
+.motion :is(.duo-wide, .aside-body)[data-reveal] {
+	opacity: 0;
+	transform: translateY(2rem);
+	transition:
+		opacity 0.8s var(--ease),
+		transform 0.9s var(--ease);
+}
+.motion :is(.duo-wide, .aside-body).is-in {
+	opacity: 1;
+	transform: none;
+}
+.motion .rows[data-reveal] tbody tr {
+	opacity: 0;
+	transform: translateY(0.6rem);
+	transition:
+		--lit 0.28s,
+		opacity 0.5s var(--ease) calc(var(--r, 0) * 50ms),
+		transform 0.5s var(--ease) calc(var(--r, 0) * 50ms);
+}
+.motion .rows.is-in tbody tr {
+	opacity: 1;
+	transform: none;
+}

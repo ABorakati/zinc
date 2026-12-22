@@ -1,51 +1,32 @@
 ---
-// One picture for the "Works with the app closed" slideshow: the Word sidebar screenshot, the connector's save popup beside how a
-// browser save reaches the library (a diagram), or an example agent chat over the core's MCP server: the question and answer are written for the
-// page, the three tool calls and their results are real (run on a copy of the demo library). The chat plays message by message when
-// its slide becomes active.
+// One picture for the home page's "Works with the app closed": the Word sidebar, the browser button's popup, or an example chat with
+// an AI assistant. The chat's question and answer are written for the page; the three steps and their results are real (run on a copy
+// of the demo library). It plays message by message when its slide becomes active.
 import Icon from "./Icon.astro";
 interface Props { id: "word" | "browser" | "agent" }
 const { id } = Astro.props;
-const base = import.meta.env.BASE_URL;
+const shots = `${import.meta.env.BASE_URL}screenshots/`;
 ---
-{id === "word" && (
-	<figure class="slide-shot">
-		<img src={`${base}screenshots/word-sidebar.png`} width="1400" height="839" loading="lazy"
-			alt="Word with the Zinc sidebar beside a paragraph with six numbered citations and a Vancouver bibliography; the sidebar shows the citation under the cursor" />
-		<figcaption>The Word sidebar showing the citation under the cursor. Zinc is not running.</figcaption>
-	</figure>
-)}
+{id === "word" && <img class="slide-shot" src={`${shots}word-sidebar.png`} width="1400" height="839" loading="lazy" alt="Word with the Zinc sidebar beside a document with six numbered citations and a Vancouver bibliography" />}
 {id === "browser" && (
-	<figure class="slide-flow slide-popup">
-		<div class="slide-popup-shot">
-			<img class="only-light" src={`${base}screenshots/connector-popup-light.png`} width="720" height="762" loading="lazy"
-				alt="The Zinc save popup under the toolbar button: the saved article and its PDF, the collection picker, and Open PDF, Open in Zinc and Open library" />
-			<img class="only-dark" src={`${base}screenshots/connector-popup-dark.png`} width="720" height="762" loading="lazy"
-				alt="The Zinc save popup in dark mode, after moving the saved article to the Thesis collection" />
-		</div>
-		<p class="slide-off"><Icon name="power-off" size={14} />Zinc stays closed</p>
-		<figcaption>The save popup, directly under the toolbar button.</figcaption>
-	</figure>
+	<div class="slide-popup">
+		<img class="slide-shot only-light" src={`${shots}connector-popup-light.png`} width="720" height="762" loading="lazy" alt="The browser popup after saving a paper: the article, its PDF and the collection picker" />
+		<img class="slide-shot only-dark" src={`${shots}connector-popup-dark.png`} width="720" height="762" loading="lazy" alt="The browser popup after saving a paper, in the dark theme" />
+	</div>
 )}
 {id === "agent" && (
-	<figure class="slide-chat">
-		<div class="chat" role="img" aria-label="An example chat: someone asks an agent for their deep learning papers; the agent searches the library, reads an item and returns a Vancouver reference list">
-			<div class="chat-bar"><Icon name="bot" size={15} /><span>Agent</span><em>Zinc MCP · your library</em></div>
-			<div class="chat-body">
-				<p class="msg msg-user" style="--i:0">Which papers in my library are about deep learning? Give me a Vancouver reference list.</p>
-				<p class="msg msg-tool" style="--i:1"><Icon name="search" size={13} /><code>search_library</code> "deep learning" <span>→ 3 items</span></p>
-				<p class="msg msg-tool" style="--i:2"><Icon name="file-text" size={13} /><code>get_item</code> ARTILGX9 <span>→ Nature 521(7553), DOI 10.1038/nature14539</span></p>
-				<p class="msg msg-tool" style="--i:3"><Icon name="list-ordered" size={13} /><code>format_bibliography</code> vancouver <span>→ 3 references</span></p>
-				<div class="msg msg-agent" style="--i:4">
-					<p>You have three: LeCun et al. in <i>Nature</i> (2015), Gulshan et al. in <i>JAMA</i> (2016) and He et al. at CVPR (2016).</p>
-					<ol>
-						<li>LeCun Y, Bengio Y, Hinton G. Deep learning. Nature. 2015;521(7553):436–44.</li>
-						<li>Gulshan V, Peng L, Coram M. Development and Validation of a Deep Learning Algorithm for Detection of Diabetic Retinopathy in Retinal Fundus Photographs. JAMA. 2016;316(22):2402–10.</li>
-						<li>He K, Zhang X, Ren S, Sun J. Deep Residual Learning for Image Recognition. In: Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition. 2016. p. 770–8.</li>
-					</ol>
-				</div>
-			</div>
+	<div class="chat" role="img" aria-label="An example chat: someone asks for their deep learning papers, and the assistant searches the library and returns a Vancouver reference list">
+		<p class="msg msg-user" style="--i:0">Which papers in my library are about deep learning? Give me a Vancouver reference list.</p>
+		<p class="msg msg-step" style="--i:1"><Icon name="search" />Searched your library for "deep learning": 3 items</p>
+		<p class="msg msg-step" style="--i:2"><Icon name="book-open" />Opened Deep learning, Nature 521(7553)</p>
+		<p class="msg msg-step" style="--i:3"><Icon name="quote" />Formatted 3 references in Vancouver</p>
+		<div class="msg" style="--i:4">
+			<p>You have three:</p>
+			<ol>
+				<li>LeCun Y, Bengio Y, Hinton G. Deep learning. Nature. 2015;521(7553):436–44.</li>
+				<li>Gulshan V, Peng L, Coram M. Development and Validation of a Deep Learning Algorithm for Detection of Diabetic Retinopathy in Retinal Fundus Photographs. JAMA. 2016;316(22):2402–10.</li>
+				<li>He K, Zhang X, Ren S, Sun J. Deep Residual Learning for Image Recognition. In: Proceedings of the IEEE Conference on Computer Vision and Pattern Recognition. 2016. p. 770–8.</li>
+			</ol>
 		</div>
-		<figcaption>An example chat. The tool calls and their results are real, run on the demo library; DOIs left out of the list for space.</figcaption>
-	</figure>
+	</div>
 )}

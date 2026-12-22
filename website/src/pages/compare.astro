@@ -1,150 +1,82 @@
 ---
 import Icon from "../components/Icon.astro";
 import Site from "../layouts/Site.astro";
-import { bullets, inline, mark, paragraphs, section, tables } from "../lib/readme";
+import { speedTable } from "../lib/figures";
 
 const base = import.meta.env.BASE_URL;
-
-const vsBody = section("### Zinc against Zotero 10");
-const vs = tables(vsBody)[0];
-const vsIntro = paragraphs(vsBody)[0];
-const vsMethod = bullets(vsBody);
-const benchIntro = paragraphs(section("## Benchmarks"))[0];
-
-// Lower is better in every row; mark the lower figure when the two are comparable numbers.
-const num = (v: string) => {
-	const m = /^([\d.,]+)\s*(ms|s|MB)?/.exec(v.trim());
-	if (!m) return null;
-	const n = Number(m[1].replace(/,/g, ""));
-	return m[2] === "s" ? n * 1000 : n;
-};
-const better = (row: string[]) => {
-	const a = num(row[1]), b = num(row[2]);
-	if (a == null || b == null || a === b) return -1;
-	return a < b ? 1 : 2;
-};
-
-// "0.49 s (0.49 to 3.30)" -> the median and its range, shown apart
-const split = (v: string) => {
-	const m = /^(.*?)\s*\((.+)\)$/.exec(v.trim());
-	if (!m) return { v, rng: "" };
-	const unit = /\s(ms|s|MB)$/.exec(m[1])?.[1];
-	return { v: m[1], rng: `range ${m[2].replace(/\s+to\s+/, "–")}${unit ? " " + unit : ""}` };
-};
-// how much better Zinc is, when it is: "3.7× faster" for times, "54% less" for sizes
-const gain = (row: string[]) => {
-	const a = num(row[1]), b = num(row[2]);
-	if (a == null || b == null || b >= a || b === 0) return "";
-	if (/MB/.test(row[2])) return `${Math.round((1 - b / a) * 100)}% less`;
-	if (!/\d\s*(ms|s)\b/.test(row[2])) return "";
-	const x = a / b;
-	return `${x >= 10 ? Math.round(x) : x.toFixed(1)}× faster`;
-};
-
-const ownBody = section("### Zinc on its own");
-const own = tables(ownBody);
-const ownParas = paragraphs(ownBody);
-
-const gridBody = section("## Feature comparison with Zotero 10");
-const grid = tables(gridBody)[0];
-// the README's emoji legend is replaced by the stamps here
-const gridIntro = paragraphs(gridBody).map((p) => p.replace(/^✅ yes, ⚠️ partly, ❌ no\.\s*/u, ""));
+const readme = "https://github.com/ABorakati/zinc";
+const suits = [["gauge", "Your library is large and Zotero feels slow"], ["panel-right", "You write in Word on Windows"], ["braces", "You use LaTeX and want .bib files without a plugin"], ["bot", "You want an AI assistant to search your papers"]];
+// from the README's "Feature comparison with Zotero 10"
+const more = [
+	["bot", "AI assistants", "No built-in connection found", "Built in, with 25 tools"],
+	["braces", "BibTeX keys and .bib files", "Needs the Better BibTeX plugin", "Built in, and opens .bib files directly"],
+	["folder-tree", "Your own attachment folder", "Needs the ZotMoov plugin", "Built in"],
+	["refresh-cw", "Sync with Zotero on the same computer", "Does not apply", "Reads and writes the Zotero data folder"],
+];
+const same = [["tags", "Collections and tags"], ["notebook-pen", "Notes"], ["book-open-text", "Reading view"], ["volume-2", "Read Aloud"], ["archive", "Snapshots and EPUB"], ["panel-right", "Word on Windows"], ["file-text", "LibreOffice"], ["globe", "Browser button"], ["arrow-left-right", "Import and export"], ["quote", "Citation styles"], ["move", "Drag citations into other apps"], ["key-round", "Library sign-in for PDFs"], ["file-search", "Find full text"], ["compass", "Lookup engines"], ["copy-minus", "Duplicate merging"], ["user-round", "My Publications"], ["plug", "Local API"]];
 ---
-<Site page="compare" title="Compare with Zotero 10" description="Start-up, memory and search benchmarks against Zotero 10.0.7, and a feature-by-feature comparison.">
-	<section class="hero" style="padding-bottom: 2rem">
+<Site page="compare" title="Compare with Zotero 10" description="Zinc beside Zotero 10: start-up, search and memory measured on the same size of library, and what Zinc adds." close="Try it beside Zotero">
+	<section class="hero">
 		<div class="wrap">
-			<h1 class="display" style="margin-bottom: 1.5rem">Zinc and Zotero 10, side by side</h1>
-			<p class="lede" set:html={inline(benchIntro, base)} />
+			<div class="top">
+				<h1 class="display">Zinc beside Zotero</h1>
+				<p class="top-side">You can use both on the same library. This page compares Zinc with Zotero 10.0.7.</p>
+			</div>
+			<div class="suits">
+				<h2>Zinc suits you if</h2>
+				<ul class="icon-list">{suits.map(([icon, s]) => <li><Icon name={icon} size={20} />{s}</li>)}</ul>
+			</div>
 		</div>
 	</section>
 
-	<section class="room-tight">
-		<div class="wrap">
-			<div class="head">
+	<section class="part">
+		<div class="wrap aside">
+			<div>
 				<h2 class="h2">Speed and size</h2>
-				<p set:html={inline(vsIntro, base)} />
+				<p>Each figure is the middle of several runs. Only the library file is larger in Zinc, which keeps a full-text index.</p>
 			</div>
-			<div class="register stack" data-reveal>
-				<table>
-					<thead><tr>{vs.head.map((h, j) => <th class:list={{ ours: j === 2 }}>{h}</th>)}</tr></thead>
-					<tbody>
-						{vs.rows.map((r, i) => {
-							const w = better(r);
-							const a = split(r[1]), b = split(r[2]), g = gain(r);
-							return (
-								<tr style={`--r:${i}`}>
-									<td>{r[0]}</td>
-									<td class:list={["num", { better: w === 1 }]} data-label={vs.head[1]}><span class="v">{a.v}</span>{a.rng && <span class="rng">{a.rng}</span>}</td>
-									<td class:list={["num", "ours", { better: w === 2 }]} data-label={vs.head[2]}><span class="v">{b.v}</span>{g && <span class="gain">{g}</span>}{b.rng && <span class="rng">{b.rng}</span>}</td>
-								</tr>
-							);
-						})}
-					</tbody>
+			<div class="aside-body">
+				<table class="rows speed" data-reveal>
+					<thead><tr><th scope="col">Lower is better</th><th scope="col">Zotero 10</th><th scope="col">Zinc</th></tr></thead>
+					<tbody>{speedTable.map((r, i) => <tr style={`--r:${i}`}><th scope="row"><span class="with-icon"><Icon name={r.icon} size={18} />{r.label}</span></th><td class:list={{ best: !r.zincWins }}>{r.zotero}</td><td class:list={{ best: r.zincWins }}><span class:list={["times", { worse: !r.zincWins }]}>{r.times}</span>{r.zinc}</td></tr>)}</tbody>
 				</table>
-			</div>
-			<p class="register-caption">Lower is better in every row. Each figure is the middle of three runs, with their range underneath. The green note shows how far ahead Zinc is where it leads.</p>
-
-			<details class="method" style="margin-top: 2rem">
-				<summary class="h3" style="font-size: 1.15rem; cursor: pointer">How this was measured</summary>
-				<ul class="points" style="margin-top: 1rem; max-width: 52rem">{vsMethod.map((b) => <li set:html={inline(b, base)} />)}</ul>
-			</details>
-
-			{own.length > 0 && (
-				<div style="margin-top: 4rem">
-					<h2 class="h3" style="margin-bottom: 0.75rem">Zinc on its own</h2>
-					{ownParas[0] && <p style="margin-bottom: 1.25rem; color: var(--ink-2)" set:html={inline(ownParas[0], base)} />}
-					<div class:list={{ pair: own.length > 1 }} style={own.length > 1 ? undefined : "max-width: 40rem"}>
-						{own.map((t) => (
-							<div class="register" data-reveal>
-								<table>
-									<thead><tr>{t.head.map((h) => <th>{h}</th>)}</tr></thead>
-									<tbody>{t.rows.map((r, i) => <tr style={`--r:${i}`}>{r.map((c, j) => <td class:list={{ num: j > 0 }} set:html={inline(c, base)} />)}</tr>)}</tbody>
-								</table>
-							</div>
-						))}
-					</div>
-					<div class="prose" style="margin-top: 1.25rem; max-width: 52rem">
-						{ownParas.slice(1).map((p) => <p style="font-size: 0.95rem" set:html={inline(p, base)} />)}
-					</div>
-				</div>
-			)}
-			<div style="margin-top: 4rem; max-width: 52rem">
-				<h2 class="h3" style="margin-bottom: 0.75rem">Citations</h2>
-				<p style="color: var(--ink-2)">Across all 2,867 official citation styles, 97.8% of 5,728 test citations and reference lists come out character for character as Zotero's own formatter makes them. The rest are known mistakes in Zotero's formatter, such as superscript French ordinals in some styles, that Zinc does not copy. Zinc's built-in Rust formatter (citeproc-rs) is the default across Desktop, Word, and browser WASM, with optional user-supplied citeproc-js supported in Settings &gt; Cite. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a>.</p>
+				<details class="method">
+					<summary>How this was measured</summary>
+					<p>All tests ran on one Windows 11 computer, with 12,454 items in 82 collections. Zotero 10.0.7 ran three times on a copy of a real library. Zinc 0.6.5 started four times warm, on a synthetic library of the same size.</p>
+					<p>The first launch after unpacking Zinc was slower: 1.64 s to a window and 2.12 s to a ready library. The library file sizes come from real libraries in both apps. <a href={`${readme}#benchmarks`}>All results and ranges</a></p>
+				</details>
 			</div>
 		</div>
 	</section>
 
-	<section class="room" id="features" style="background: var(--ground-2); margin-top: clamp(3rem, 7vw, 6rem)">
-		<div class="wrap">
-			<div class="head">
-				<h2 class="h2">Feature by feature</h2>
-				{gridIntro.map((p) => <p set:html={inline(p, base)} />)}
-			</div>
-			<div class="register" data-reveal>
-				<table>
-					<thead>
-						<tr>
-							<th>{grid.head[0]}</th>
-							<th class="center">{grid.head[1]}</th>
-							<th class="center">{grid.head[2]}</th>
-							<th>{grid.head[3]}</th>
-						</tr>
-					</thead>
-					<tbody>
-						{grid.rows.map((r, i) => (
-							<tr style={`--r:${i}`}>
-								<td>{r[0]}</td>
-								{[r[1], r[2]].map((c) => {
-									const m = mark(c);
-									const icon = m && { yes: "check", part: "circle-dashed", no: "x", na: "minus" }[m.tone];
-									return <td class="center">{m ? <span class={`stamp ${m.tone}`}>{icon && <Icon name={icon} size={12} />}{m.label}</span> : c}</td>;
-								})}
-								<td class="note" set:html={inline(r[3] ?? "", base)} />
-							</tr>
-						))}
-					</tbody>
+	<section class="part" id="features">
+		<div class="wrap aside">
+			<h2 class="h2">Where Zinc does more</h2>
+			<div class="aside-body">
+				<table class="rows" data-reveal>
+					<thead><tr><th scope="col">Feature</th><th scope="col">Zotero 10</th><th scope="col">Zinc</th></tr></thead>
+					<tbody>{more.map(([icon, f, a, b], i) => <tr style={`--r:${i}`}><th scope="row"><span class="with-icon"><Icon name={icon} size={18} />{f}</span></th><td>{a}</td><td>{b}</td></tr>)}</tbody>
 				</table>
+			</div>
+		</div>
+	</section>
+
+	<section class="part">
+		<div class="wrap aside">
+			<div>
+				<h2 class="h2">The same in both</h2>
+				<p>Small differences are in the <a href={`${readme}#feature-comparison-with-zotero-10`}>full list on GitHub</a>.</p>
+			</div>
+			<ul class="aside-body same-list" data-reveal>{same.map(([icon, s]) => <li><Icon name={icon} size={18} />{s}</li>)}</ul>
+		</div>
+	</section>
+
+	<section class="part part-last">
+		<div class="wrap aside">
+			<h2 class="h2">Citations match</h2>
+			<div class="aside-body match">
+				<p>In 2,867 citation styles, 97.8% of 5,728 test citations and reference lists match Zotero's character for character.</p>
+				<p>The rest are known mistakes in Zotero's formatter that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a></p>
 			</div>
 		</div>
 	</section>

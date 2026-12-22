@@ -1,0 +1,122 @@
+---
+// The home page's main picture: four tabs (Browse, Read, Cite, Save) over one frame. It moves to the next tab every few seconds
+// until someone pauses it, picks a zoom point, or has the pointer or keyboard focus on it; it never starts for people who ask for
+// reduced motion. Zoom points (lib/spots.ts) enlarge a part of the screenshot, or swap in the screenshot that control leads to.
+import Icon from "./Icon.astro";
+import { spotsFor } from "../lib/spots";
+interface View { id: string; tab: string; icon: string; src: string; dark?: string; alt: string; caption: string; pan: number; popup?: boolean }
+// `pan`: how far left a phone shifts the picture, in % of its width, so the part that matters is in view
+const views: View[] = [
+	{ id: "browse", tab: "Browse", icon: "library", src: "library-cards-light.png", dark: "library-cards-dark.png", pan: 15, alt: "The library: collections on the left, papers grouped by year in the middle, the selected paper's details on the right",
+		caption: "Cards with authors, journal and tags. Group by year, colour your collections, and drop in a PDF or a DOI to add a paper." },
+	{ id: "read", tab: "Read", icon: "highlighter", src: "pdf-reader-annotations-light.png", dark: "pdf-reader-annotations-dark.png", pan: 22, alt: "A paper open in the PDF reader, with highlights and the list of annotations",
+		caption: "Highlight, underline and add notes in the PDF. Your marks sync to zotero.org and appear in Zotero too." },
+	{ id: "cite", tab: "Cite", icon: "quote", src: "word-sidebar.png", pan: 51, alt: "The Zinc sidebar in Word, beside a document with numbered citations and a bibliography",
+		caption: "Click a paper in the sidebar to cite it. Zinc can stay closed. Word for Windows only." },
+	{ id: "save", tab: "Save", icon: "globe", src: "connector-popup-light.png", dark: "connector-popup-dark.png", pan: 25.5, popup: true, alt: "The browser popup after saving a paper, with its PDF and collection",
+		caption: "One click on a journal page saves the paper and its PDF, in Chrome, Edge or Firefox." },
+];
+const url = (f: string) => `${import.meta.env.BASE_URL}screenshots/${f}`;
+---
+<div class="show" data-show>
+	<div class="show-bar">
+		<div class="tabs" role="group" aria-label="What to show">
+			{views.map((v, i) => <button type="button" aria-pressed={i === 0 ? "true" : "false"} data-tab={v.id}><Icon name={v.icon} size={18} />{v.tab}</button>)}
+		</div>
+		<button type="button" class="text-btn show-play" data-play data-state="playing"><Icon name="pause" class="when-playing" /><Icon name="play" class="when-paused" /><span data-label>Pause</span></button>
+	</div>
+	<div class="show-frame">
+		<div class="show-screen">
+			{views.map((v, i) => (
+				<div class:list={["show-view", { "is-on": i === 0, "is-popup": v.popup }]} data-view={v.id} data-pan={v.pan} style={`--pan:-${v.pan}%`}>
+					<img class:list={["show-img", { "only-light": !!v.dark }]} src={url(v.src)} alt={v.alt} loading={i === 0 ? "eager" : "lazy"} fetchpriority={i === 0 ? "high" : undefined} />
+					{v.dark && <img class="show-img only-dark" src={url(v.dark)} alt={v.alt} loading="lazy" />}
+					{!v.popup && spotsFor(v.src).map((s, j) => s.shows && <img class="plate-after" data-after={j} src={url(s.shows)} alt="" loading="lazy" />)}
+					{spotsFor(v.src).map((s, j) => <button type="button" class="spot" style={`left:${s.x}%;top:${s.y}%`} data-spot={j} data-x={s.x} data-y={s.y} data-shows={s.shows ? "" : undefined} aria-pressed="false" aria-label={`${j + 1}. ${s.title}`}>{j + 1}</button>)}
+				</div>
+			))}
+		</div>
+	</div>
+	{views.map((v, i) => (
+		<div class="show-foot" data-foot={v.id} hidden={i !== 0}>
+			<p class="show-caption" aria-live="polite" data-caption={v.caption}>{v.caption}</p>
+			<div class="show-points" role="group" aria-label="Look closer">
+				{spotsFor(v.src).map((s, j) => <button type="button" data-spot={j} data-title={s.title} data-text={s.text} aria-pressed="false"><span>{j + 1}</span>{s.title}</button>)}
+			</div>
+		</div>
+	))}
+</div>
+
+<script>
+	const DWELL = 6000;
+	const ZOOM = 1.8;
+	const HALF_A_PHONE = 24.5; // a phone shows 49% of the picture's width, so this centres a point
+
+	for (const show of document.querySelectorAll<HTMLElement>("[data-show]")) {
+		const all = <T extends HTMLElement>(sel: string, root: HTMLElement = show) => [...root.querySelectorAll<T>(sel)];
+		const tabs = all<HTMLButtonElement>("[data-tab]");
+		const views = all("[data-view]");
+		const feet = all("[data-foot]");
+		const play = show.querySelector<HTMLButtonElement>("[data-play]")!;
+		let at = 0;
+		let spot = -1;
+		let held = false;
+		let playing = !matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+		const draw = () => {
+			tabs.forEach((t, i) => t.setAttribute("aria-pressed", String(i === at)));
+			views.forEach((v, i) => v.classList.toggle("is-on", i === at));
+			feet.forEach((f, i) => (f.hidden = i !== at));
+			play.dataset.state = playing ? "playing" : "paused";
+			play.querySelector("[data-label]")!.textContent = playing ? "Pause" : "Play";
+
+			const view = views[at], foot = feet[at];
+			const dot = all(".spot", view)[spot];
+			const swap = dot?.dataset.shows !== undefined;
+			const zoomed = !!dot && !swap;
+			view.classList.toggle("is-swapped", swap);
+			all("[data-after]", view).forEach((a) => a.classList.toggle("is-shown", swap && a.dataset.after === String(spot)));
+			if (dot) view.style.transformOrigin = `${dot.dataset.x}% ${dot.dataset.y}%`;
+			view.style.setProperty("--z", zoomed ? String(ZOOM) : "1");
+			const pan = zoomed ? Math.min(51, Math.max(0, Number(dot.dataset.x) - HALF_A_PHONE)) : Number(view.dataset.pan);
+			view.style.setProperty("--pan", `-${pan}%`);
+
+			for (const b of [...all("[data-spot]", view), ...all("[data-spot]", foot)]) b.setAttribute("aria-pressed", String(Number(b.dataset.spot) === spot));
+			const caption = foot.querySelector<HTMLElement>("[data-caption]")!;
+			const point = all(".show-points [data-spot]", foot)[spot];
+			// screen readers hear a caption someone asked for, not each automatic change
+			caption.setAttribute("aria-live", playing && !point ? "off" : "polite");
+			if (point) {
+				const title = document.createElement("strong");
+				title.textContent = `${point.dataset.title}.`;
+				caption.replaceChildren(title, ` ${point.dataset.text}`);
+			} else caption.textContent = caption.dataset.caption ?? "";
+		};
+		const go = (i: number, s = -1) => {
+			if (i !== at) { spot = -1; draw(); } // leave the old picture unzoomed
+			at = i;
+			spot = s;
+			draw();
+		};
+
+		let timer = 0;
+		const start = () => {
+			clearInterval(timer);
+			timer = window.setInterval(() => { if (playing && !held && spot < 0 && !document.hidden) go((at + 1) % views.length); }, DWELL);
+		};
+		tabs.forEach((t, i) => t.addEventListener("click", () => { go(i); start(); }));
+		[...views, ...feet].forEach((el) => all("[data-spot]", el).forEach((b) => b.addEventListener("click", () => {
+			const i = Number(b.dataset.spot);
+			go(at, spot === i ? -1 : i);
+		})));
+		play.addEventListener("click", () => { playing = !playing; go(at); start(); });
+		show.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") held = true; });
+		show.addEventListener("pointerleave", () => (held = false));
+		// keyboard focus only: a mouse click also leaves focus on a button, and must not stop the show for good
+		show.addEventListener("focusin", (e) => { if ((e.target as HTMLElement).matches(":focus-visible")) held = true; });
+		show.addEventListener("focusout", () => (held = false));
+		show.addEventListener("keydown", (e) => { if (e.key === "Escape") go(at); });
+		draw();
+		start();
+	}
+</script>

@@ -1,429 +1,123 @@
 ---
 import Icon from "../components/Icon.astro";
 import Site from "../layouts/Site.astro";
+import { inline } from "../lib/readme";
+import { allFiles, files, released, version } from "../lib/release";
 
 const base = import.meta.env.BASE_URL;
-// the current release: every version and date on this page comes from these two (bump them with each release)
-const version = "0.8.1";
-const released = "22 Dec 2026";
-const webVersion = "0.8.1";
-const firefoxWebVersion = "0.8.0";
-const dlBase = `https://github.com/ABorakati/zinc/releases/download/v${version}`;
-const webDlBase = `https://github.com/ABorakati/zinc/releases/download/v${webVersion}`;
-const firefoxDlBase = `https://github.com/ABorakati/zinc/releases/download/v${firefoxWebVersion}`;
-const winSetup = `${dlBase}/Zinc-win-Setup.exe`;
-const winPortable = `${dlBase}/Zinc-win-Portable.zip`;
-const macPkg = `${dlBase}/Zinc-osx-arm64-Setup.pkg`;
-const macPortable = `${dlBase}/Zinc-osx-arm64-Portable.zip`;
-const linuxAppImage = `${dlBase}/Zinc-linux-x64.AppImage`;
-const linuxTarGz = `${dlBase}/Zinc-${version}-linux-x64.tar.gz`;
-// Zinc Web — Chrome/Edge and Firefox packages (attached by .github/workflows/extension.yml)
-const webChromeZip = `${webDlBase}/Zinc-Web-Chrome-${webVersion}.zip`;
-const webFirefoxXpi = `${firefoxDlBase}/Zinc-Web-Firefox-${firefoxWebVersion}.xpi`;
-const releases = `https://github.com/ABorakati/zinc/releases/tag/v${version}`;
-// what to paste into an agent; the page's address is filled in by the script below (the site has no fixed origin)
-const agentGuide = `${base}user-guide/install.md`;
-const agentPrompt = (url: string) => `Install Zinc (desktop app and/or Zinc Web) on this computer for me. Follow the steps under "Install with an AI agent" in ${url} . Ask me before anything that needs my choice, and do not change any security settings.`;
+const library = ["Bring your library", "Import from Zotero, EndNote, Mendeley, Citavi, Papers 3, BibTeX or RIS, or start with an empty one."];
+const systems = [
+	{ id: "windows", tab: "Windows", icon: "windows", name: "Zinc for Windows", needs: "Windows 10 or 11, 64-bit", action: "Download for Windows", file: files.winSetup, alt: "Portable version (.zip)", altFile: files.winPortable,
+		steps: [["Open the installer", "Windows may warn about an unknown publisher, because the installer is not signed yet. Choose **More info**, then **Run anyway**."], library, ["Look for the Zinc tab in Word", "Close Word before you install, so that the add-in can be set up."]] },
+	{ id: "macos", tab: "macOS", icon: "apple", name: "Zinc for macOS", needs: "macOS 13 or later, Apple Silicon", action: "Download for macOS", file: files.macPkg, alt: "Portable app (.zip)", altFile: files.macPortable,
+		steps: [["Open the package", "It installs Zinc in your Applications folder. If you use Homebrew, run `brew install --cask aborakati/tap/zinc` instead."], ["Allow it once", "Apple has not notarised the app yet, so macOS blocks the first launch. On macOS 15 or later, open **System Settings**, then **Privacy & Security**, and choose **Open Anyway**. On older versions, right-click Zinc and choose **Open**."], library] },
+	{ id: "linux", tab: "Linux", icon: "linux", name: "Zinc for Linux", needs: "x86-64, X11 or Wayland", action: "Download for Linux", file: files.linuxAppImage, alt: "Archive without AppImage (.tar.gz)", altFile: files.linuxTarGz,
+		steps: [["Allow the file to run", `Do this in your file manager, or run \`chmod +x ${files.linuxAppImage.name}\`.`], library, ["Cite in LibreOffice", "Zinc works with the official Zotero plugin for LibreOffice."]] },
+	{ id: "browser", tab: "Browser", icon: "globe", name: "Zinc Web for browsers", needs: "Chrome, Edge or Firefox, with or without the desktop app", action: "Download for Chrome and Edge", file: files.webChrome, alt: "Download for Firefox (.xpi)", altFile: files.webFirefox,
+		steps: [["Unzip it into a folder you will keep", "The browser loads Zinc Web from that folder. Skip this step in Firefox."], ["Add it to the browser", "In Chrome, open `chrome://extensions`, turn on **Developer mode** and choose **Load unpacked**. In Edge, start at `edge://extensions`. In Firefox, open `about:addons` and choose **Install Add-on From File**. If Firefox says the file is not verified, load it from `about:debugging` instead."], ["Save your first paper", "Click the Zinc button on a journal page. Right-click it to open your library in a tab, where you can read but not make changes."]] },
+];
+const next = [
+	["library", "Bring your library across", "See what Zinc copies from Zotero and what stays where it is.", "First-run guide", "user-guide/first-run/"],
+	["panel-right", "Cite in Word", "The installer for Windows adds a Zinc tab to Word.", "Word guide", "user-guide/word/"],
+	["bot", "Connect an AI assistant", "Let Claude Code or another assistant search your library.", "Assistant setup", "user-guide/mcp/"],
+	["hammer", "Build it yourself", "Compile the desktop app from source.", "Building guide", "developer-guide/building/"],
+];
+// what to paste into an agent; the script below makes the guide's address absolute (the site has no fixed origin)
+const guide = `${base}user-guide/install.md`;
 ---
-<Site page="download" title="Download" description="Download Zinc, free and open source, for Windows, macOS, Linux, or Zinc Web for Chrome, Edge, and Firefox. Set up the Word add-in and browser connector, or let an AI agent install it.">
+<Site page="download" title="Download" description="Download Zinc, free and open source, for Windows, macOS and Linux, or Zinc Web for Chrome, Edge and Firefox.">
 	<section class="hero">
-		<div class="wrap slip-wrap">
+		<div class="wrap">
+			<div class="top">
+				<h1 class="display">Download Zinc</h1>
+				<p class="top-side">Free, with no administrator rights needed. Installing it does not change your Zotero library.</p>
+			</div>
+			<div class="systems" id="install">
+				<div class="tabs" role="group" aria-label="Your system">
+					{systems.map((s, i) => <button type="button" aria-pressed={i === 0 ? "true" : "false"} data-tab={s.id}><Icon name={s.icon} size={18} />{s.tab}</button>)}
+				</div>
+				{systems.map((s, i) => (
+					<div class:list={["system", { "is-on": i === 0 }]} data-system={s.id}>
+						<div class="system-get">
+							<h2><Icon name={s.icon} size={30} />{s.name}</h2>
+							<p>{s.needs}</p>
+							<a class="btn btn-primary btn-xl" href={s.file.url}><Icon name="download" size={20} />{s.action}</a>
+							<p class="small">{s.file.name}</p>
+							<p><a class="strong-link" href={s.altFile.url}>{s.alt}</a></p>
+						</div>
+						<ol class="system-steps">
+							{s.steps.map(([title, text]) => <li><h3>{title}</h3><p set:html={inline(text, base)} /></li>)}
+						</ol>
+					</div>
+				))}
+				<p class="small systems-note">Version {version}, released {released}. Desktop apps update themselves. <a href={allFiles}>All files on GitHub</a> · <a href={`${base}user-guide/install/`}>Full install guide</a></p>
+			</div>
+		</div>
+	</section>
+
+	<section class="part">
+		<div class="wrap aside">
+			<h2 class="h2">Once it is installed</h2>
+			<div class="aside-body next-grid" data-reveal>
+				{next.map(([icon, title, text, link, href]) => <div><h3><Icon name={icon} size={20} />{title}</h3><p>{text}</p><p><a class="strong-link" href={base + href}>{link}</a></p></div>)}
+			</div>
+		</div>
+	</section>
+
+	<section class="part part-last" id="agent">
+		<div class="wrap aside">
 			<div>
-				<p class="fine" style="margin-bottom: 0.65rem">
-					<span class="os-badge" data-detected-badge>Showing downloads for Windows</span>
-					<span class="mono" style="margin-left: 0.5rem">v{version}</span>
-				</p>
-				<h1 class="display" style="margin-bottom: 1.25rem">Download Zinc</h1>
-				<p class="lede" style="margin-bottom: 1.75rem" data-hero-lede>
-					Zinc is free and open source (Apache-2.0). Download the native desktop app for your system, or install Zinc Web to save pages from Chrome, Edge, or Firefox and browse your library there with zero local server — nothing needs administrator rights, and nothing changes your Zotero library.
-				</p>
-				<div class="actions">
-					<a class="btn btn-primary btn-lg" href={winSetup} data-primary-dl>
-						<Icon name="download" /><span data-primary-label>Download {version} for Windows</span>
-					</a>
-					<a class="btn btn-outline btn-lg" href={webChromeZip}>
-						<Icon name="globe" />Zinc Web (Chrome / Edge)
-					</a>
-					<a class="btn btn-outline btn-lg" href={webFirefoxXpi}>
-						<Icon name="globe" />Zinc Web (Firefox)
-					</a>
-					<a class="btn btn-ghost btn-lg" href={`${base}demo/`}>
-						<Icon name="mouse-pointer-click" />Try hosted demo
-					</a>
-				</div>
-				<p class="fine" style="margin-top: 1rem" data-hero-note>
-					Also available: <a href={winPortable} data-secondary-dl>Portable ZIP</a> · <a href={releases}>All v{version} files on GitHub</a> · <a href="#agent">Install with an AI agent</a>
-				</p>
+				<h2 class="h2">Or have an AI agent install it</h2>
+				<p>Paste this into an agent that can run commands, such as Claude Code. It asks before anything that needs your choice.</p>
 			</div>
-			<div class="slip" data-reveal>
-				<h3>At a glance</h3>
-				<table>
-					<tbody>
-						<tr style="--r:0"><td>Windows</td><td><a href="#install" data-pick-os="windows">Setup .exe / Portable .zip</a></td></tr>
-						<tr style="--r:0"><td>macOS</td><td><a href="#install" data-pick-os="macos">Apple Silicon .pkg / .zip</a></td></tr>
-						<tr style="--r:1"><td>Linux</td><td><a href="#install" data-pick-os="linux">x86-64 AppImage / .tar.gz</a></td></tr>
-						<tr style="--r:1"><td>Zinc Web</td><td><a href="#install" data-pick-os="web">Chrome/Edge .zip · Firefox .xpi</a></td></tr>
-						<tr style="--r:2"><td>License</td><td>Apache-2.0</td></tr>
-						<tr style="--r:3"><td>Updates</td><td>Desktop apps update themselves</td></tr>
-						<tr style="--r:4"><td>Released</td><td class="typed-date">{released}</td></tr>
-					</tbody>
-				</table>
+			<div class="aside-body">
+				<p class="prompt" data-prompt data-guide={guide}>{`Install Zinc (desktop app and/or Zinc Web) on this computer for me. Follow the steps under "Install with an AI agent" in ${guide} . Ask me before anything that needs my choice, and do not change any security settings.`}</p>
+				<p class="link-row"><button type="button" class="btn btn-secondary btn-lg" aria-live="polite" data-copy><Icon name="copy" size={17} class="when-idle" /><Icon name="check" size={17} class="when-copied" /><span data-label>Copy the prompt</span></button><a class="strong-link" href={`${base}user-guide/install/#install-with-an-ai-agent`}>Read the steps first</a></p>
 			</div>
 		</div>
 	</section>
-
-	<section class="room" id="install" style="background: var(--ground-2)">
-		<div class="wrap">
-			<div class="os-bar" role="tablist" aria-label="Choose your platform">
-				<button type="button" class="os-tab is-active" role="tab" aria-selected="true" data-os-tab="windows">
-					<Icon name="laptop" size={15} />Windows
-				</button>
-				<button type="button" class="os-tab" role="tab" aria-selected="false" data-os-tab="macos">
-					<Icon name="laptop" size={15} />macOS
-				</button>
-				<button type="button" class="os-tab" role="tab" aria-selected="false" data-os-tab="linux">
-					<Icon name="terminal" size={15} />Linux
-				</button>
-				<button type="button" class="os-tab" role="tab" aria-selected="false" data-os-tab="web">
-					<Icon name="globe" size={15} />Zinc Web (All OS)
-				</button>
-			</div>
-
-			<!-- Windows -->
-			<div class="os-panel is-active" data-os-panel="windows">
-				<div class="volume" style="align-items: start">
-					<div class="prose">
-						<h2 class="h2" style="margin-bottom: 1.1rem">Install on Windows</h2>
-						<p>One installer sets up the native desktop app, Microsoft Word COM add-in, and optional closed-app browser connector helper without administrator rights. Your installed copy lives in <code>%LOCALAPPDATA%\Zinc</code>, and the Word add-in is staged in <code>%LOCALAPPDATA%\zinc-word-addin</code> so auto-updates apply cleanly even while Word is open. Uninstalling never touches your library.</p>
-						<p>The installer is not code-signed yet, so Windows SmartScreen may show an "unknown publisher" warning: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
-						<div class="actions" style="margin-top: 1.25rem">
-							<a class="btn btn-primary" href={winSetup}><Icon name="download" />Zinc-win-Setup.exe</a>
-							<a class="btn btn-outline" href={winPortable}><Icon name="download" />Portable ZIP</a>
-							<a class="btn btn-ghost" href={webChromeZip}><Icon name="globe" />Zinc Web (Chrome / Edge)</a>
-						</div>
-					</div>
-					<div class="card">
-						<div class="card-head"><span>ZN {version}</span><span>Windows 10 / 11 (x64)</span></div>
-						<ol class="card-steps">
-							<li><div><strong>Run <code>Zinc-win-Setup.exe</code>.</strong><p>If SmartScreen warns about an unknown publisher, click <strong>More info</strong>, then <strong>Run anyway</strong>. Close Word first if you plan to install the Word add-in.</p></div></li>
-							<li><div><strong>Follow First-Run Setup.</strong><p>Create a library or import from Zotero, EndNote, Mendeley, Citavi, Papers 3, BibTeX, or RIS, pick your citation engine, and set up Word and browser connectors.</p></div></li>
-							<li><div><strong>Cite in Word, LibreOffice, or any editor.</strong><p>Use the Zinc tab in Word, port <code>23116</code> for LibreOffice/WordCraft, or <code>Ctrl+Alt+K</code> anywhere for Quick Cite Anywhere.</p></div></li>
-						</ol>
-					</div>
-				</div>
-				<div style="margin-top: 1.75rem">
-					<p class="fine">Prefer the portable archive or running in your browser? Unzip <code>Zinc-win-Portable.zip</code> anywhere, or install Zinc Web for <a href={webChromeZip}>Chrome/Edge (<code>Zinc-Web-Chrome-{version}.zip</code>)</a> or <a href={webFirefoxXpi}>Firefox (<code>Zinc-Web-Firefox-{version}.xpi</code>)</a> with no local server.</p>
-				</div>
-			</div>
-
-			<!-- macOS -->
-			<div class="os-panel" data-os-panel="macos">
-				<div class="volume" style="align-items: start">
-					<div class="prose">
-						<h2 class="h2" style="margin-bottom: 1.1rem">Install on macOS</h2>
-						<p>Native GPU-accelerated Apple Silicon app (macOS 13+) with a themed window title bar, hardware-accelerated PDF rendering with photo-preserving Dark Mode, the same SQLite library, PDF/EPUB reader, 15-format importer, native macOS menu bar, and Velopack auto-updates.</p>
-						<p>Because the package is ad-hoc signed rather than Apple notarized yet, macOS Gatekeeper asks you to approve opening it once by hand (steps on the right).</p>
-						<div class="actions" style="margin-top: 1.25rem">
-							<a class="btn btn-primary" href={macPkg}><Icon name="download" />Zinc-osx-arm64-Setup.pkg</a>
-							<a class="btn btn-outline" href={macPortable}><Icon name="download" />Portable .app ZIP</a>
-							<a class="btn btn-ghost" href={webChromeZip}><Icon name="globe" />Zinc Web (Chrome / Edge)</a>
-						</div>
-					</div>
-					<div class="card">
-						<div class="card-head"><span>ZN {version}</span><span>macOS 13+ (Apple Silicon)</span></div>
-						<ol class="card-steps">
-							<li><div><strong>Install with Homebrew, the package or the portable app.</strong><p>Run <code>brew install --cask aborakati/tap/zinc</code>. Without Homebrew, run <code>Zinc-osx-arm64-Setup.pkg</code>, or unzip <code>Zinc-osx-arm64-Portable.zip</code> and drag <strong>Zinc.app</strong> into <code>/Applications</code>.</p></div></li>
-							<li><div><strong>Approve first launch in Gatekeeper.</strong><p>Right-click <strong>Zinc.app</strong> → <strong>Open</strong> → <strong>Open</strong>. On macOS 15+, try opening it once, then open <strong>System Settings → Privacy &amp; Security</strong> and click <strong>Open Anyway</strong> (or run <code>xattr -dr com.apple.quarantine /Applications/Zinc.app</code>).</p></div></li>
-							<li><div><strong>Connect browsers and editors.</strong><p>Use Zinc Web (Chrome, Edge, Firefox) or Zotero Connector on port <code>23119</code>, LibreOffice/WordCraft on <code>23116</code>, and <code>Cmd+Shift+Y</code> for Quick Cite Anywhere.</p></div></li>
-						</ol>
-					</div>
-				</div>
-			</div>
-
-			<!-- Linux -->
-			<div class="os-panel" data-os-panel="linux">
-				<div class="volume" style="align-items: start">
-					<div class="prose">
-						<h2 class="h2" style="margin-bottom: 1.1rem">Install on Linux</h2>
-						<p>Single-file x86-64 AppImage (or portable <code>.tar.gz</code>) with a themed window title bar, hardware-accelerated PDF rendering, native Vulkan/GPUI interface, X11/Wayland support, pure-Rust PDF/EPUB reader, 15-format importer, and in-place Velopack self-updates. No root or administrator rights needed.</p>
-						<p>LibreOffice Writer (official Zotero plugin) and WordCraft connect automatically over port <code>23116</code>, and browser connectors work over port <code>23119</code> or via the native messaging host.</p>
-						<div class="actions" style="margin-top: 1.25rem">
-							<a class="btn btn-primary" href={linuxAppImage}><Icon name="download" />Zinc-linux-x64.AppImage</a>
-							<a class="btn btn-outline" href={linuxTarGz}><Icon name="download" />Portable .tar.gz</a>
-							<a class="btn btn-ghost" href={webChromeZip}><Icon name="globe" />Zinc Web (Chrome / Edge)</a>
-						</div>
-					</div>
-					<div class="card">
-						<div class="card-head"><span>ZN {version}</span><span>Linux (x86-64)</span></div>
-						<ol class="card-steps">
-							<li><div><strong>Make the AppImage executable and run it.</strong><p><code>chmod +x Zinc-linux-x64.AppImage &amp;&amp; ./Zinc-linux-x64.AppImage</code> (or enable <em>Allow executing file as program</em> in your file manager).</p></div></li>
-							<li><div><strong>Optional: portable tarball.</strong><p>If FUSE is unavailable, extract <code>tar -xzf Zinc-{version}-linux-x64.tar.gz</code> and run <code>./zinc-{version}-linux-x64/zinc-gpui</code> directly.</p></div></li>
-							<li><div><strong>Optional WebView dependency.</strong><p>PDFs, citations, and imports are 100% built-in. Embedded rich web tabs use WebKitGTK (<code>libwebkit2gtk-4.1-0</code>); on Wayland, you can also open reader tabs in your system browser.</p></div></li>
-						</ol>
-					</div>
-				</div>
-			</div>
-
-			<!-- Zinc Web -->
-			<div class="os-panel" data-os-panel="web">
-				<div class="volume" style="align-items: start">
-					<div class="prose">
-						<h2 class="h2" style="margin-bottom: 1.1rem">Zinc Web (Chrome, Edge &amp; Firefox)</h2>
-						<p><strong>Zinc Web</strong> saves any webpage in one click from Chrome, Edge, or Firefox, and opens your library in a browser tab (library, PDF/EPUB reader, reading view, and citations) with <strong>zero local server</strong>. The library tab is read-only. It works offline and connects automatically to Desktop Zinc whenever it is open.</p>
-						<p>Pick your browser below to install Zinc Web, or try the hosted online demo without installing anything.</p>
-						<div class="actions" style="margin-top: 1.25rem">
-							<a class="btn btn-primary" href={webChromeZip}><Icon name="download" />Zinc-Web-Chrome-{version}.zip</a>
-							<a class="btn btn-outline" href={webFirefoxXpi}><Icon name="download" />Zinc-Web-Firefox-{version}.xpi</a>
-							<a class="btn btn-ghost" href={`${base}demo/`}><Icon name="mouse-pointer-click" />Try Hosted Demo</a>
-						</div>
-					</div>
-					<div class="card">
-						<div class="card-head"><span>ZN {version}</span><span>Chrome, Edge &amp; Firefox</span></div>
-						<ol class="card-steps">
-							<li><div><strong>Chrome &amp; Edge:</strong><p>Download and unzip <code>Zinc-Web-Chrome-{version}.zip</code> to a permanent folder. Open <code>chrome://extensions</code> or <code>edge://extensions</code>, turn on <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>.</p></div></li>
-							<li><div><strong>Firefox:</strong><p>Download <code>Zinc-Web-Firefox-{version}.xpi</code> and install it via <code>about:addons</code> (gear menu → <strong>Install Add-on From File…</strong>). If Firefox says the file is not verified, load it in <code>about:debugging#/runtime/this-firefox</code> → <strong>Load Temporary Add-on</strong>; it stays until you restart Firefox.</p></div></li>
-							<li><div><strong>Open Zinc in a browser tab anytime.</strong><p>Click the Zinc toolbar icon to save any paper, or right-click → <strong>Open Zinc library</strong> to browse your library with no local server needed.</p></div></li>
-						</ol>
-					</div>
-				</div>
-			</div>
-
-			<!-- Always-visible side-by-side Zinc Web strip for every platform -->
-			<div class="web-alongside" id="browser">
-				<div>
-					<h3 style="margin: 0 0 0.35rem; font-size: 1.05rem">Want Zinc Web alongside Desktop?</h3>
-					<p class="fine" style="margin: 0">Install Zinc Web for Chrome, Edge, or Firefox — 1-click webpage saver + read-only library tab, with zero local server required.</p>
-				</div>
-				<div class="actions" style="margin: 0; flex-shrink: 0">
-					<a class="btn btn-outline btn-sm" href={webChromeZip}><Icon name="download" size={14} />Zinc Web — Chrome/Edge (.zip)</a>
-					<a class="btn btn-outline btn-sm" href={webFirefoxXpi}><Icon name="download" size={14} />Zinc Web — Firefox (.xpi)</a>
-					<a class="btn btn-ghost btn-sm" href={`${base}demo/`}><Icon name="mouse-pointer-click" size={14} />Try hosted demo</a>
-				</div>
-			</div>
-		</div>
-	</section>
-
-	<section class="room" id="connector">
-		<div class="wrap volume" style="align-items: start">
-			<div class="prose">
-				<h2 class="h2" style="margin-bottom: 1.1rem">Zinc Web &amp; page capture</h2>
-				<p>Zinc Web works across Chrome, Edge, and Firefox with no helper program required: it saves directly to Desktop Zinc when open and falls back to its built-in offline browser library when closed. You can also register the optional native-messaging helper in <strong>Settings → Integrations</strong> (or during First-Run Setup) on Windows, macOS, or Linux to write straight to your desktop library while Zinc is closed.</p>
-				<p>Click the toolbar button to save any page, DOI, or PDF. Right-click the button and choose <strong>Open Zinc library</strong> to browse your library in a browser tab. The tab is read-only: make changes in the desktop app.</p>
-				<figure class="slide-popup-shot" style="max-width: 300px; margin: 1.25rem 0">
-					<img src={`${base}screenshots/connector-popup-picker-light.png`} width="720" height="916" loading="lazy" alt="The save popup with the collection search open: My Library and its collections, with a search field" />
-				</figure>
-				<p>The official Zotero Connector also works unchanged on port 23119 while Zinc is running. Keep one connector enabled per browser so pages don't show two Save buttons.</p>
-			</div>
-			<div class="card">
-				<div class="card-head"><span>ZN {version}</span><span>Zinc Web</span></div>
-				<ol class="card-steps">
-					<li><div><strong>Download Zinc Web for your browser.</strong><p>Chrome/Edge: <a href={webChromeZip}><code>Zinc-Web-Chrome-{version}.zip</code></a> (unzip). Firefox: <a href={webFirefoxXpi}><code>Zinc-Web-Firefox-{version}.xpi</code></a>.</p></div></li>
-					<li><div><strong>Load it in your browser.</strong><p>Chrome/Edge: open <code>chrome://extensions</code> or <code>edge://extensions</code>, enable <strong>Developer mode</strong>, and click <strong>Load unpacked</strong>. Firefox: open <code>about:addons</code> → <strong>Install Add-on From File…</strong> (or <code>about:debugging#/runtime/this-firefox</code>).</p></div></li>
-					<li><div><strong>Pin the Zinc button.</strong><p>Click it on any journal article, preprint, or PDF to save directly into your library.</p></div></li>
-					<li><div><strong>Open your library in a tab.</strong><p>Right-click the toolbar button → <strong>Open Zinc library</strong> to browse items and read PDFs offline (read-only).</p></div></li>
-				</ol>
-			</div>
-		</div>
-	</section>
-
-	<section class="room" id="agent" style="background: var(--ground-2)">
-		<div class="wrap volume" style="align-items: start">
-			<div class="prose">
-				<h2 class="h2" style="margin-bottom: 1.1rem">Install with an agent</h2>
-				<p>An AI agent with a shell, such as Claude Code, can install Desktop Zinc and set up Zinc Web for you on Windows, Linux, or macOS (or set up Zinc Web alone on any platform). It downloads and verifies the latest release with the GitHub CLI, installs it, and hands back the steps that need you: loading Zinc Web in your browser and choosing a library.</p>
-				<p>Copy the prompt and paste it into the agent. The steps it follows are written out at the end of the <a href={`${base}user-guide/install/#install-with-an-ai-agent`}>install guide</a>, so you can read exactly what it will do first.</p>
-			</div>
-			<div class="card">
-				<div class="card-head"><span>Prompt</span><span>Any agent</span></div>
-				<pre class="typed agent-prompt" data-guide={agentGuide}>{agentPrompt(agentGuide)}</pre>
-				<div class="actions" style="margin-top: 1rem">
-					<button type="button" class="btn btn-primary btn-sm agent-copy"><Icon name="copy" size={14} /><span data-label>Copy the prompt</span></button>
-					<a class="btn btn-ghost btn-sm" href={agentGuide}><Icon name="file-text" size={14} />The steps as Markdown</a>
-				</div>
-			</div>
-		</div>
-	</section>
-
-	<section class="room">
-		<div class="wrap">
-			<div class="ledger">
-				<div class="ledger-row">
-					<h3><span class="row-icon"><Icon name="file-text" size={18} /></span>Word &amp; LibreOffice</h3>
-					<p>Insert live Zotero-compatible citations in Microsoft Word (Windows COM add-in), LibreOffice Writer &amp; WordCraft (:23116), or any editor via Quick Cite Anywhere.</p>
-					<a class="btn btn-ghost btn-sm" href={`${base}user-guide/word/`}>Word add-in guide<Icon name="arrow-right" size={14} /></a>
-				</div>
-				<div class="ledger-row">
-					<h3><span class="row-icon"><Icon name="bot" size={18} /></span>MCP for agents</h3>
-					<p>Connect Claude Code or another MCP client to your library over HTTP (:23120/mcp) or stdio (--mcp-stdio) — 25 built-in tools including PDF inspection, rendering, annotation, OCR, and page editing.</p>
-					<a class="btn btn-ghost btn-sm" href={`${base}user-guide/mcp/`}>MCP setup<Icon name="arrow-right" size={14} /></a>
-				</div>
-				<div class="ledger-row">
-					<h3><span class="row-icon"><Icon name="hammer" size={18} /></span>Build from source</h3>
-					<p>Pure Rust (cargo) on Windows, Linux, or macOS — no Bun or Node required for the desktop app.</p>
-					<a class="btn btn-ghost btn-sm" href={`${base}developer-guide/building/`}>Building guide<Icon name="arrow-right" size={14} /></a>
-				</div>
-			</div>
-		</div>
-	</section>
-
-	<script is:inline define:vars={{ version, winSetup, winPortable, macPkg, macPortable, linuxAppImage, linuxTarGz, webChromeZip, webFirefoxXpi }}>
-		(() => {
-			// Platform detection + switcher
-			const meta = {
-				windows: {
-					name: "Windows",
-					primaryHref: winSetup,
-					primaryLabel: `Download ${version} for Windows`,
-					secondaryHref: winPortable,
-					secondaryLabel: "Portable ZIP",
-				},
-				macos: {
-					name: "macOS",
-					primaryHref: macPkg,
-					primaryLabel: `Download ${version} for macOS`,
-					secondaryHref: macPortable,
-					secondaryLabel: "Portable .app ZIP",
-				},
-				linux: {
-					name: "Linux",
-					primaryHref: linuxAppImage,
-					primaryLabel: `Download ${version} for Linux`,
-					secondaryHref: linuxTarGz,
-					secondaryLabel: "Portable .tar.gz",
-				},
-				web: {
-					name: "Zinc Web",
-					primaryHref: webChromeZip,
-					primaryLabel: `Download Zinc Web ${version} (Chrome / Edge)`,
-					secondaryHref: webFirefoxXpi,
-					secondaryLabel: "Zinc Web for Firefox (.xpi)",
-				},
-			};
-
-			function detectOS() {
-				const hint = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
-				const s = String(hint).toLowerCase();
-				if (s.includes("mac") || s.includes("darwin") || s.includes("iphone") || s.includes("ipad")) return "macos";
-				if (s.includes("linux") || s.includes("x11") || s.includes("android") || s.includes("cros")) return "linux";
-				return "windows";
-			}
-
-			const tabs = Array.from(document.querySelectorAll("[data-os-tab]"));
-			const panels = Array.from(document.querySelectorAll("[data-os-panel]"));
-			const badge = document.querySelector("[data-detected-badge]");
-			const primaryDl = document.querySelector("[data-primary-dl]");
-			const primaryLabel = document.querySelector("[data-primary-label]");
-			const secondaryDl = document.querySelector("[data-secondary-dl]");
-
-			function selectOS(os, detected) {
-				const key = meta[os] ? os : "windows";
-				const info = meta[key];
-				for (const t of tabs) {
-					const active = t.dataset.osTab === key;
-					t.classList.toggle("is-active", active);
-					t.setAttribute("aria-selected", active ? "true" : "false");
-				}
-				for (const p of panels) {
-					p.classList.toggle("is-active", p.dataset.osPanel === key);
-				}
-				if (badge) {
-					badge.textContent = detected
-						? `Detected ${info.name} — switch platform below anytime`
-						: `Showing downloads for ${info.name}`;
-				}
-				if (primaryDl && key !== "web") primaryDl.href = info.primaryHref;
-				if (primaryLabel && key !== "web") primaryLabel.textContent = info.primaryLabel;
-				if (secondaryDl && key !== "web") {
-					secondaryDl.href = info.secondaryHref;
-					secondaryDl.textContent = info.secondaryLabel;
-				}
-			}
-
-			for (const t of tabs) {
-				t.addEventListener("click", () => selectOS(t.dataset.osTab, false));
-			}
-			for (const link of document.querySelectorAll("[data-pick-os]")) {
-				link.addEventListener("click", () => selectOS(link.dataset.pickOs, false));
-			}
-
-			selectOS(detectOS(), true);
-
-			// Agent install prompt URL expansion + copy button
-			const pre = document.querySelector(".agent-prompt");
-			const btn = document.querySelector(".agent-copy");
-			if (!pre || !btn) return;
-			const guide = new URL(pre.dataset.guide, location.href).href;
-			pre.textContent = pre.textContent.replace(pre.dataset.guide, guide);
-			const label = btn.querySelector("[data-label]");
-			btn.addEventListener("click", async () => {
-				try {
-					await navigator.clipboard.writeText(pre.textContent.trim());
-					label.textContent = "Copied";
-				} catch {
-					label.textContent = "Select the text to copy it";
-				}
-				setTimeout(() => { label.textContent = "Copy the prompt"; }, 2200);
-			});
-		})();
-	</script>
-	<style>
-		.os-badge {
-			display: inline-block;
-			padding: 0.2rem 0.65rem;
-			border-radius: 999px;
-			background: var(--ground-2);
-			border: 1px solid var(--line);
-			color: var(--ink-2);
-			font-weight: 500;
-		}
-		.os-bar {
-			display: flex;
-			flex-wrap: wrap;
-			gap: 0.5rem;
-			margin-bottom: 2rem;
-		}
-		.os-tab {
-			display: inline-flex;
-			align-items: center;
-			gap: 0.45rem;
-			padding: 0.55rem 1rem;
-			border-radius: 8px;
-			border: 1px solid var(--line);
-			background: var(--ground);
-			color: var(--ink-2);
-			font: inherit;
-			font-size: 0.92rem;
-			font-weight: 500;
-			cursor: pointer;
-			transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
-		}
-		.os-tab:hover {
-			border-color: var(--ink-3, var(--line));
-			color: var(--ink);
-		}
-		.os-tab.is-active {
-			background: var(--accent, #2b5fa8);
-			border-color: var(--accent, #2b5fa8);
-			color: #fff;
-		}
-		.os-panel {
-			display: none;
-		}
-		.os-panel.is-active {
-			display: block;
-		}
-		.web-alongside {
-			margin-top: 2.5rem;
-			padding: 1.25rem 1.4rem;
-			border-radius: 10px;
-			border: 1px solid var(--line);
-			background: var(--ground);
-			display: flex;
-			flex-wrap: wrap;
-			align-items: center;
-			justify-content: space-between;
-			gap: 1rem;
-		}
-		.agent-prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
-	</style>
 </Site>
+
+<script>
+	import { desktopSystem } from "../lib/system";
+
+	const tabs = [...document.querySelectorAll<HTMLButtonElement>(".systems [data-tab]")];
+	const panels = [...document.querySelectorAll<HTMLElement>("[data-system]")];
+	const pick = (id: string) => {
+		for (const t of tabs) t.setAttribute("aria-pressed", String(t.dataset.tab === id));
+		for (const p of panels) p.classList.toggle("is-on", p.dataset.system === id);
+	};
+	for (const t of tabs) t.addEventListener("click", () => pick(t.dataset.tab!));
+
+	// links from other pages name a tab: #browser (or its older name, #connector), #windows, #macos, #linux
+	const fromHash = () => {
+		const id = location.hash === "#connector" ? "browser" : location.hash.slice(1);
+		if (!panels.some((p) => p.dataset.system === id)) return false;
+		pick(id);
+		document.getElementById("install")?.scrollIntoView();
+		return true;
+	};
+	addEventListener("hashchange", fromHash);
+	if (!fromHash()) pick(desktopSystem() ?? "windows");
+
+	const prompt = document.querySelector<HTMLElement>("[data-prompt]");
+	const copy = document.querySelector<HTMLButtonElement>("[data-copy]");
+	if (prompt && copy) {
+		const path = prompt.dataset.guide!;
+		const label = copy.querySelector("[data-label]")!;
+		prompt.textContent = prompt.textContent!.replace(path, new URL(path, location.href).href);
+		copy.addEventListener("click", async () => {
+			try {
+				await navigator.clipboard.writeText(prompt.textContent!);
+				label.textContent = "Copied";
+				copy.dataset.copied = "";
+			} catch {
+				label.textContent = "Select the text to copy it";
+			}
+			setTimeout(() => {
+				label.textContent = "Copy the prompt";
+				delete copy.dataset.copied;
+			}, 2200);
+		});
+	}
+</script>
