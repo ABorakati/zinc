@@ -86,9 +86,10 @@ use crate::doc_watch_service::{has_office_lock_file, scan_output_path, write_sca
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cite_items::{citable_item, ensure_item_citekey, load_citable_items, resolve_cite_item};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_client::{UreqHttpBackend, encode_base64, percent_encode};
+use crate::http_client::{UreqHttpBackend, percent_encode};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::updater::Sha256;
+use zn_base::util::base64::encode_base64;
+use zn_base::util::sha256::Sha256;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::integrations::handle_integrations_api;
 

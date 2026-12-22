@@ -187,7 +187,7 @@ internal static class Tests
         Set(StandIn.ModeVariable, null);
     }
 
-    /// <summary>What Zinc does before it starts its updater (gpui-rs zn-services update_marker.rs).</summary>
+    /// <summary>What Zinc does before it starts its updater (gpui-rs zn-updater update_marker.rs).</summary>
     static string MarkUpdate()
     {
         var marker = Path.Combine(_dir, "zotero-next-gpui", "updating");

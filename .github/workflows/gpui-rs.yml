@@ -584,7 +584,7 @@ jobs:
           worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
           echo "path=$worker" >> "$GITHUB_OUTPUT"
 
-      - name: Check & test --no-default-features (zn-cite-runtime, zn-services, zn-ui-settings)
+      - name: Check & test --no-default-features (zn-cite-runtime, zn-services, zn-ui-settings, zn-updater)
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
@@ -598,7 +598,7 @@ jobs:
         run: |
           source gpui-rs/scripts/ci-forge-store.sh
           forge check --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
-            -p zn-cite-runtime -p zn-services -p zn-ui-settings --tests --target-dir gpui-rs/target
+            -p zn-cite-runtime -p zn-services -p zn-ui-settings -p zn-updater --tests --target-dir gpui-rs/target
           forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
             -p zn-cite-runtime --lib --target-dir gpui-rs/target
 

@@ -42,6 +42,7 @@ zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 zn-plugin-sup.workspace = true
 zn-services = { path = "../zn-services" }
+zn-updater = { path = "../zn-updater" }
 zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 zn-ui-richtext = { path = "../zn-ui-richtext" }
 zn-richtext.workspace = true

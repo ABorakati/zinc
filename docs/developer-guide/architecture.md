@@ -23,7 +23,7 @@ flowchart LR
       sync["zn-sync + zn-connector + zn-zport + zn-mcp + zn-plugin-sup"]
     end
     subgraph rt["gpui-rs runtime & service crates"]
-      svc["zn-services : HTTP/MCP, Zotero port, sync, Full Text, updater"]
+      svc["zn-services : HTTP/MCP, Zotero port, sync, Full Text"]
       cite["zn-cite-runtime : citeproc-rs (default) + Hayagriva + Static Hermes sidecar"]
       wasm["zn-wasm-runtime : Wasmtime 51 plugins + Lumen WASM translators"]
     end
@@ -71,7 +71,7 @@ flowchart LR
 
 | Path | What is in it |
 | --- | --- |
-| `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly workspace: 15 crates (`zn-gpui-app`, `zn-gpui-web`, UI crates, `zn-services`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-ui-tests`, `zn-bench`), bundled assets (variable fonts, Lucide SVG icons), and packaging/WASM build scripts |
+| `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly workspace: 16 crates (`zn-gpui-app`, `zn-gpui-web`, UI crates, `zn-services`, `zn-updater`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-ui-tests`, `zn-bench`), bundled assets (variable fonts, Lucide SVG icons), and packaging/WASM build scripts |
 | `core/native/` | Shared pure-Rust core workspace: 20 crates (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`, plus N-API/WASM bindings) |
 | `core/` | Reference TypeScript core, database schema and migrations, earlier vendor fetcher (`fetch-zotero-vendor.ts`; the Rust `zinc-vendor` in `gpui-rs/crates/zn-bench` replaces it), MCP stdio entry point, and integration/fuzz tests |
 | `gpui-ui/` | Legacy Bun/SolidJS/GPUIX desktop frontend and historical packaging/benchmark scripts |
@@ -101,7 +101,8 @@ All desktop and browser UI code lives in `gpui-rs/crates/`:
 | `zn-ui-reader` | Native PDF reader (`hayro 0.10` + GPU `vello 0.12` with CPU SIMD fallback), high-zoom tiling, scanned-PDF OCR, annotation overlays, hover reference/figure cards, document intelligence, and pure-Rust continuous Reading View |
 | `zn-ui-webview` | Lazy cross-platform embedded native web views via `wry` (WebView2 on Windows, WebKitGTK on Linux, WKWebView on macOS) for HTML snapshots, EPUBs, and institutional sign-in |
 | `zn-ui-settings` | Settings window covering Appearance, Library, Sync, Better BibTeX, ZotMoov, Reader, Citations, Integrations, and Plugins (Install/Uninstall UI) |
-| `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero 10 HTTP port (23119: Connector, BBT, Local Web API v3), Word Processor TCP server (23116: LibreOffice & WordCraft), daemon handoff & OS login autostart, zotero.org & local-Zotero sync, Find Full Text, OAuth, DB watcher, and signed auto-updater |
+| `zn-services` | In-process local HTTP API (`tiny_http` on port 23120, `/api` and `/mcp`), Zotero 10 HTTP port (23119: Connector, BBT, Local Web API v3), Word Processor TCP server (23116: LibreOffice & WordCraft), daemon handoff & OS login autostart, zotero.org & local-Zotero sync, Find Full Text, OAuth and DB watcher |
+| `zn-updater` | Signed auto-updater: update feed, verified download, installing it, and the Velopack backend |
 | `zn-cite-runtime` | Three CSL formatting engines behind `CiteRuntimeEngine`, chosen in Settings > Cite (the saved preference defaults to `CiteprocRs` in `zn-ui-state`): **citeproc-rs** (default; a Rust rewrite of citeproc-js, the `citeproc` git dependency in `gpui-rs/Cargo.toml`, also built for `wasm32`), optional **citeproc-js** (Zotero's own engine) executed out-of-process by the standalone ahead-of-time compiled **Static Hermes** sidecar (`zinc-citeproc-worker`, NDJSON v1 over stdin/stdout, downloaded & SHA-256 verified on demand — zero V8 or Brimstone JS engine embedded in Zinc), and pure-Rust **Hayagriva** (`zn-cite`, "Quick preview"). On `wasm32` citeproc-js runs on the page's JavaScript engine through wasm-bindgen (`web_citeproc.rs`, loaded from `citeproc-web.js`). Hayagriva also takes over per call when citeproc-js is missing or fails. See [Citation engines](#citation-engines) |
 | `zn-wasm-runtime` | Embedded **Wasmtime 51** component-model host for sandboxed `zinc:plugin@0.1.0` plugins (install, AOT compilation cache, capability grants, uninstall) plus sandboxed **Lumen** WebAssembly guest (`zn-translator-guest`) for optional Zotero web translators |
 | `zn-ui-tests` | Headless GPUI end-to-end and integration tests |

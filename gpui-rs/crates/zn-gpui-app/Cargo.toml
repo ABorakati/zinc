@@ -44,6 +44,7 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 gpui_platform.workspace = true
 image.workspace = true
 zn-services = { path = "../zn-services" }
+zn-updater = { path = "../zn-updater" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-mcp.workspace = true
 zn-base.workspace = true

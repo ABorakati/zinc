@@ -1,7 +1,7 @@
 //! The Updates settings row that installs a downloaded update ("Restart to Update").
 //!
 //! The row and its click actions live here so the shared settings view only holds a match arm
-//! and a short method. The install itself is `zn_services::update_install` (Windows NSIS
+//! and a short method. The install itself is `zn_updater::update_install` (Windows NSIS
 //! installer, Linux AppImage swap, macOS Zinc.app swap).
 
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use gpui::prelude::*;
 use gpui::{div, px, Context, Div, Entity, IntoElement, ParentElement, Styled};
 
-use zn_services::UpdateManifest;
+use zn_updater::updater::UpdateManifest;
 use zn_ui_state::{AppState, ToastKind};
 use zn_ui_theme::{button, ButtonVariant, ThemeTokens};
 
@@ -32,9 +32,9 @@ pub fn restart_to_update(
     #[cfg(not(target_arch = "wasm32"))]
     {
         #[cfg(feature = "velopack")]
-        if zn_services::velopack_update::active_for_current_install() {
-            return match zn_services::update_marker::while_updating(
-                zn_services::velopack_update::wait_exit_then_apply_updates,
+        if zn_updater::velopack_update::active_for_current_install() {
+            return match zn_updater::update_marker::while_updating(
+                zn_updater::velopack_update::wait_exit_then_apply_updates,
             ) {
                 Ok(()) => {
                     // `cx.quit()` runs GPUI's `on_app_quit` handlers (flushing pending note edits
@@ -59,9 +59,9 @@ pub fn restart_to_update(
             };
         }
 
-        let outcome = zn_services::update_install::install_plan(manifest, path)
+        let outcome = zn_updater::update_install::install_plan(manifest, path)
             .and_then(|plan| {
-                zn_services::update_marker::while_updating(|| {
+                zn_updater::update_marker::while_updating(|| {
                     plan.restart_to_update(std::process::id())
                 })
             });

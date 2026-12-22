@@ -452,7 +452,7 @@ mod native {
         if payload.len() > MAX_DATA_URL_B64 {
             return None;
         }
-        let bytes = crate::updater::decode_base64(payload).ok()?;
+        let bytes = zn_base::util::base64::decode_base64(payload).ok()?;
         is_cacheable_png(&bytes).then_some(bytes)
     }
 
@@ -678,7 +678,7 @@ mod native {
         }
 
         fn base64(bytes: &[u8]) -> String {
-            crate::http_client::encode_base64(bytes)
+            zn_base::util::base64::encode_base64(bytes)
         }
 
         /// An `.ico` file whose entries are `(width byte, payload)`.

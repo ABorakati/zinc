@@ -397,7 +397,7 @@ pub fn has_valid_magic_header(path: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
     let mut file = File::open(path)?;
-    let mut hasher = crate::updater::Sha256::new();
+    let mut hasher = zn_base::util::sha256::Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;

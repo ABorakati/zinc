@@ -18,6 +18,7 @@ zn-ui-theme = { path = "../zn-ui-theme" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-services = { path = "../zn-services" }
+zn-updater = { path = "../zn-updater" }
 zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
@@ -47,7 +48,7 @@ zn-onnx = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-zn-services = { path = "../zn-services", features = ["velopack"] }
+zn-updater = { path = "../zn-updater", features = ["velopack"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 
 [lints]

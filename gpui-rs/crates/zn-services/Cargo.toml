@@ -4,10 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-# Velopack desktop auto-updater backend (trial; off by default).
-velopack = ["dep:velopack", "dep:libc"]
-
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
@@ -27,8 +23,6 @@ zn-mcp.workspace = true
 zn-epub.workspace = true
 zn-core.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
-# Verifies the Ed25519 signature on update feeds (pure Rust, also builds for wasm32).
-ed25519-dalek = "2.2"
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -36,11 +30,6 @@ tiny_http.workspace = true
 ureq.workspace = true
 # The library API routes (items, collections, searches, maintenance, ...) of the browser host.
 zn-connector-host.workspace = true
-velopack = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-# Asks whether this user may replace Zinc.app before a silent Velopack update.
-libc = { workspace = true, optional = true }
 
 # Starts the app's local server and a separate browser-connector host process on one library.
 # Own `main` (no libtest harness): the test binary re-runs itself as the host process.

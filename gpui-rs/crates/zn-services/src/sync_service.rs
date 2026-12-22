@@ -42,7 +42,8 @@ use zn_sync::websync::service::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_client::{UreqHttpBackend, encode_base64};
+use crate::http_client::UreqHttpBackend;
+use zn_base::util::base64::encode_base64;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod attachment_sync;

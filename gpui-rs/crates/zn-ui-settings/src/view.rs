@@ -159,17 +159,17 @@ enum UpdateUiState {
     Idle,
     Checking,
     UpToDate,
-    Available(zn_services::UpdateManifest),
+    Available(zn_updater::updater::UpdateManifest),
     /// `received` of `total` bytes so far; `total` is the size the signed feed declares.
     Downloading {
-        manifest: zn_services::UpdateManifest,
+        manifest: zn_updater::updater::UpdateManifest,
         received: u64,
         total: u64,
     },
     Downloaded {
         version: String,
         path: PathBuf,
-        manifest: zn_services::UpdateManifest,
+        manifest: zn_updater::updater::UpdateManifest,
         /// Why this copy installs by hand, if it cannot replace itself.
         manual_reason: Option<String>,
         /// Retryable error from the last "Restart to Update" attempt (e.g. Word still open).
@@ -181,8 +181,8 @@ enum UpdateUiState {
 
 /// "Zinc 0.3.0" for a packaged copy (from its version.txt), "Zinc (development build)" otherwise.
 pub(crate) fn zinc_version_label() -> String {
-    match zn_services::updater::installed_version() {
-        Some(stamp) => format!("Zinc {}", zn_services::updater::display_version(stamp)),
+    match zn_updater::updater::installed_version() {
+        Some(stamp) => format!("Zinc {}", zn_updater::updater::display_version(stamp)),
         None => "Zinc (development build)".to_owned(),
     }
 }
@@ -2188,7 +2188,7 @@ impl SettingsView {
     fn use_velopack_updater() -> bool {
         #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
         {
-            zn_services::velopack_update::active_for_current_install()
+            zn_updater::velopack_update::active_for_current_install()
         }
         #[cfg(not(all(feature = "velopack", not(target_arch = "wasm32"))))]
         {
@@ -2213,7 +2213,7 @@ impl SettingsView {
         let current = if use_velopack {
             None
         } else {
-            let Some(current) = zn_services::updater::installed_version() else {
+            let Some(current) = zn_updater::updater::installed_version() else {
                 if quiet {
                     return;
                 }
@@ -2243,17 +2243,17 @@ impl SettingsView {
         let bg = cx.background_executor().spawn(async move {
             #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
             if use_velopack {
-                return zn_services::velopack_update::check_for_update(&channel_key);
+                return zn_updater::velopack_update::check_for_update(&channel_key);
             }
             let current = current.unwrap_or_default();
-            zn_services::updater::check_for_update(current, &channel_key)
+            zn_updater::updater::check_for_update(current, &channel_key)
         });
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let outcome = bg.await;
             let _ = this.update(cx, |view, cx| {
                 match outcome {
-                    zn_services::UpdateCheckOutcome::UpToDate => {
+                    zn_updater::updater::UpdateCheckOutcome::UpToDate => {
                         view.update_state = UpdateUiState::UpToDate;
                         if !quiet {
                         view.state.update(cx, |s, cx| {
@@ -2268,13 +2268,13 @@ impl SettingsView {
                         });
                         }
                     }
-                    zn_services::UpdateCheckOutcome::UpdateAvailable(manifest) => {
-                        let ver = zn_services::updater::display_version(&manifest.version);
+                    zn_updater::updater::UpdateCheckOutcome::UpdateAvailable(manifest) => {
+                        let ver = zn_updater::updater::display_version(&manifest.version);
                         #[cfg(not(target_arch = "wasm32"))]
                         let manual_only = if use_velopack {
                             false
                         } else {
-                            zn_services::update_install::manual_install_reason(&manifest).is_some()
+                            zn_updater::update_install::manual_install_reason(&manifest).is_some()
                         };
                         #[cfg(target_arch = "wasm32")]
                         let manual_only = true;
@@ -2304,7 +2304,7 @@ impl SettingsView {
                             view.download_available_update(for_download, cx);
                         }
                     }
-                    zn_services::UpdateCheckOutcome::NoFeedConfigured => {
+                    zn_updater::updater::UpdateCheckOutcome::NoFeedConfigured => {
                         view.update_state = UpdateUiState::NoFeed;
                         if !quiet {
                         view.state.update(cx, |s, cx| {
@@ -2317,7 +2317,7 @@ impl SettingsView {
                         });
                         }
                     }
-                    zn_services::UpdateCheckOutcome::Error(err) => {
+                    zn_updater::updater::UpdateCheckOutcome::Error(err) => {
                         let friendly = friendly_update_error(&err);
                         view.update_state = UpdateUiState::Error(friendly.clone());
                         if !quiet {
@@ -2362,7 +2362,7 @@ impl SettingsView {
 
     fn download_available_update(
         &mut self,
-        manifest: zn_services::UpdateManifest,
+        manifest: zn_updater::updater::UpdateManifest,
         cx: &mut Context<Self>,
     ) {
         if matches!(self.update_state, UpdateUiState::Downloading { .. }) {
@@ -2370,7 +2370,7 @@ impl SettingsView {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let use_velopack = Self::use_velopack_updater();
-        let display_ver = zn_services::updater::display_version(&manifest.version);
+        let display_ver = zn_updater::updater::display_version(&manifest.version);
         let total_prog = manifest.size;
         self.update_state = UpdateUiState::Downloading {
             manifest: manifest.clone(),
@@ -2395,12 +2395,12 @@ impl SettingsView {
         // Linux must download next to the AppImage so the swap is one atomic rename.
         #[cfg(not(target_arch = "wasm32"))]
         let dest_dir = if use_velopack {
-            zn_services::updater::default_updates_dir()
+            zn_updater::updater::default_updates_dir()
         } else {
-            zn_services::update_install::download_dir(&manifest)
+            zn_updater::update_install::download_dir(&manifest)
         };
         #[cfg(target_arch = "wasm32")]
-        let dest_dir = zn_services::updater::default_updates_dir();
+        let dest_dir = zn_updater::updater::default_updates_dir();
         let manifest_for_install = manifest.clone();
         // The download thread counts bytes; the view reads the count a few times a second.
         let received = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2408,11 +2408,11 @@ impl SettingsView {
         let bg = cx.background_executor().spawn(async move {
             #[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
             if use_velopack {
-                return zn_services::velopack_update::download_update(&mut |r, _| {
+                return zn_updater::velopack_update::download_update(&mut |r, _| {
                     received_bg.store(r, std::sync::atomic::Ordering::Relaxed);
                 });
             }
-            zn_services::updater::download_verified_update(&manifest, &dest_dir, &mut |r, _| {
+            zn_updater::updater::download_verified_update(&manifest, &dest_dir, &mut |r, _| {
                 received_bg.store(r, std::sync::atomic::Ordering::Relaxed);
             })
         });
@@ -2458,7 +2458,7 @@ impl SettingsView {
                         let manual_reason = if use_velopack {
                             None
                         } else {
-                            zn_services::update_install::manual_install_reason(
+                            zn_updater::update_install::manual_install_reason(
                                 &manifest_for_install,
                             )
                         };
@@ -2515,7 +2515,7 @@ impl SettingsView {
     /// self-replacement (Linux AppImage, macOS Zinc.app), and quit. A failure keeps Zinc running.
     pub(crate) fn install_downloaded_update(
         &mut self,
-        manifest: zn_services::UpdateManifest,
+        manifest: zn_updater::updater::UpdateManifest,
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {

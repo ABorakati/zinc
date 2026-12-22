@@ -33,13 +33,6 @@ pub mod local_auth;
 pub mod oauth_and_mendeley;
 pub mod proxies;
 pub mod sync_service;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod update_install;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod update_marker;
-pub mod updater;
-#[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
-pub mod velopack_update;
 pub mod watched_folder;
 pub mod word_processor_server;
 pub mod zotero_compat;
@@ -111,21 +104,6 @@ pub use sync_service::{
     SyncConflictResolutionOutcome, SyncSummary, ZoteroSyncConfig, detect_sync_conflict,
     import_zotero_sqlite, resolve_conflict, run_full_zotero_sync, run_full_zotero_sync_with_http,
     sync_library_once,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use update_install::{
-    INSTALLER_ARGS_ENV, InstallMethod, InstallPlan, InstallerArgsInput, InstallerRunner,
-    RELAUNCH_PARAM, default_installer_args, download_dir, install_plan, installer_args,
-    manual_install_reason, verify_download,
-};
-pub use updater::{
-    Ed25519Verifier, MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, ParsedVersion, PreIdent, Sha256,
-    SignatureVerifier, UpdateCheckOutcome, UpdateError, UpdateManifest, assert_secure_url,
-    canonical_json_bytes, canonical_manifest_bytes, check_for_update, compare_versions,
-    configured_feed_url, configured_public_key, current_platform, decode_base64,
-    default_updates_dir, display_version, download_verified_update, feed_url_for_platform,
-    is_newer, manifest_platform, meets_min_version, parse_version, sha256_hex,
-    validate_manifest_shape, verify_manifest, verify_manifest_with,
 };
 pub use watched_folder::{
     DEFAULT_IMPORTED_SUBFOLDER, DEFAULT_SETTLE_DURATION, DEFAULT_WATCH_POLL_INTERVAL,

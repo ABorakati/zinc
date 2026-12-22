@@ -1,6 +1,6 @@
 #![cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
 //! Cross-platform end-to-end integration tests for Zinc's Velopack auto-updater backend
-//! (`zn_services::velopack_update`).
+//! (`zn_updater::velopack_update`).
 //!
 //! Exercises the full update lifecycle on Windows, macOS, and Linux without touching the
 //! real `%LOCALAPPDATA%\Zinc`, `/Applications`, or `data/library.sqlite`:
@@ -33,12 +33,13 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 use tiny_http::{Header, Response, Server, StatusCode};
 use velopack::locator::VelopackLocatorConfig;
-use zn_services::http_client::encode_base64;
-use zn_services::velopack_update::{
+use zn_base::util::base64::encode_base64;
+use zn_base::util::sha256::{Sha256, sha256_hex};
+use zn_updater::updater::{UpdateCheckOutcome, UpdateError};
+use zn_updater::velopack_update::{
     SIGNED_PACKAGES_FILE, SIGNED_PACKAGES_SIGNATURE_FILE, check_external_addin_lock_in_dir,
     check_for_update_from, download_update_with_locator, wait_exit_then_apply_with_options,
 };
-use zn_services::{Sha256, UpdateCheckOutcome, UpdateError, sha256_hex};
 
 /// Serialize tests sharing `velopack_update`'s process-global `STAGED_UPDATE` slot.
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
