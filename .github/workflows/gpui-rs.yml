@@ -477,7 +477,7 @@ jobs:
               echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
               echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
             fi
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-test-fixtures/|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
               echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
             else
@@ -892,7 +892,7 @@ jobs:
               echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
               echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
             fi
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-test-fixtures/|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
               echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
             else

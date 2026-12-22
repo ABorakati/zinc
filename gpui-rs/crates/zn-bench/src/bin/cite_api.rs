@@ -10,7 +10,7 @@
 //! `citeproc-js` parity timings; otherwise the built-in `citeproc-rs` engine is used.
 //!
 //! For timings (`word/sidebar/test/word-e2e-timing.test.ts`). The sidebar's correctness tests use
-//! the ignored test `serve_for_word_sidebar_tests` in `zn-ui-tests`, which runs the app's full
+//! the ignored test `serve_for_word_sidebar_tests` in `zn-services`, which runs the app's full
 //! services on a temp library.
 
 use anyhow::{Result, bail};
