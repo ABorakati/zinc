@@ -70,18 +70,18 @@ pub use backend::universal_cite::{
     ForegroundAppFn, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
     UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
 };
-pub use zn_services::{
-    CiteFolderConfig, CiteFolderStatus, CiteWatchStatus, DocWatchConfig, DocWatchEntry,
-    DocWatchMode, is_watchable_document_path,
-};
+pub use zn_services::{CiteFolderConfig, CiteFolderStatus, CiteWatchStatus};
+pub use zn_doc_cite::{DocWatchConfig, DocWatchEntry, DocWatchMode, is_watchable_document_path};
 pub use zn_cite_runtime::{
-    CiteprocJsSource, CiteprocJsStatus, ClipboardRefreshResult, LATEX_CITE_COMMANDS,
-    RepoStyleEntry, ScanDocumentKind, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
-    StyleCatalogEntry, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
-    UnmatchedMarker, citeproc_js_download_available, default_scanned_output_path,
-    download_and_install_repo_style, fetch_or_load_repo_index, format_latex_cluster,
-    format_pandoc_cluster, format_scannable_cluster, normalize_latex_command, search_repo_styles,
-    search_styles, styles_index_cache_path,
+    CiteprocJsSource, CiteprocJsStatus, RepoStyleEntry, StyleCatalogEntry,
+    citeproc_js_download_available, download_and_install_repo_style, fetch_or_load_repo_index,
+    search_repo_styles, search_styles, styles_index_cache_path,
+};
+pub use zn_doc_cite::{
+    ClipboardRefreshResult, LATEX_CITE_COMMANDS, ScanDocumentKind, ScanDocumentResult,
+    ScanPreviewResult, ScanPreviewRow, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
+    UnmatchedMarker, default_scanned_output_path, format_latex_cluster, format_pandoc_cluster,
+    format_scannable_cluster, normalize_latex_command,
 };
 pub use backend::{
     AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample,

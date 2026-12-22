@@ -29,10 +29,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, citeproc_failure_falls_back,
-    cluster_to_citeproc_rs_input, format_citeproc_rs_bibliography, format_citeproc_rs_html,
-    guard_citeproc_rs, items_to_citeproc_rs_map,
+    CiteRuntime, citeproc_failure_falls_back, cluster_to_citeproc_rs_input,
+    format_citeproc_rs_bibliography, format_citeproc_rs_html, guard_citeproc_rs,
+    items_to_citeproc_rs_map,
 };
+use zn_cite_format::{CiteCluster, CiteOutputFormat, CiteRuntimeEngine};
 
 /// Session glue shared by the Static Hermes worker and the browser page (after `citeproc_helpers.js`).
 pub const CITEPROC_SESSION_JS: &str = include_str!("../js/citeproc_session.js");
@@ -85,61 +86,6 @@ impl CiteSessionKey {
             self.locale.as_deref().unwrap_or(""),
             self.format.as_str()
         )
-    }
-}
-
-/// One cited item inside a cluster (CSL citation-item fields).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CiteClusterItem {
-    pub id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub locator: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<String>,
-    #[serde(default, rename = "suppress-author", skip_serializing_if = "is_false")]
-    pub suppress_author: bool,
-    #[serde(default, rename = "author-only", skip_serializing_if = "is_false")]
-    pub author_only: bool,
-}
-
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
-/// A citation cluster (one Word citation field).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CiteCluster {
-    /// Stable citation id (Zotero's `citationID`).
-    pub id: String,
-    pub items: Vec<CiteClusterItem>,
-    /// Footnote number for note styles; `None` numbers the citeable clusters 1, 2, 3, ... as
-    /// [`CiteRuntime::format_document`] does. Ignored by in-text styles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note_index: Option<u32>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub unsorted: bool,
-}
-
-impl CiteCluster {
-    /// A cluster of plain item ids (no locators).
-    pub fn from_ids(id: impl Into<String>, item_ids: &[String]) -> Self {
-        Self {
-            id: id.into(),
-            items: item_ids
-                .iter()
-                .map(|i| CiteClusterItem {
-                    id: i.clone(),
-                    ..Default::default()
-                })
-                .collect(),
-            note_index: None,
-            unsorted: false,
-        }
     }
 }
 

@@ -26,9 +26,8 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-};
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, CiteSessionKey};
 
 struct Config {
     engines: Vec<CiteRuntimeEngine>,

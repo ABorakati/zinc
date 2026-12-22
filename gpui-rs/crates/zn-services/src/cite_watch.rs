@@ -13,9 +13,9 @@
 //!   [`MAX_NOTE_BYTES`] and cloud files that are not on this computer are never opened;
 //! - a note is touched only after it was left alone for [`NOTE_QUIET_MS`], only when it holds a Zinc
 //!   citation link or reference list, and only when the result differs
-//!   ([`zn_cite_runtime::CiteRuntime::refresh_note`]);
+//!   ([`zn_doc_cite::refresh_note`]);
 //! - the original is saved first, on the drive the note is on, and the new text is swapped in so
-//!   that a save at the same moment is never lost ([`crate::note_write`]);
+//!   that a save at the same moment is never lost ([`zn_doc_cite::note_write`]);
 //! - when another program puts a note back to what Zinc just updated it from, Zinc stops there, so
 //!   two programs never take turns rewriting a file.
 
@@ -23,7 +23,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::doc_watch_service::{DocWatchConfig, DocWatchEntry};
+use zn_doc_cite::doc_watch_service::{DocWatchConfig, DocWatchEntry};
 
 /// A folder of Markdown notes, with everything below it, whose citations are kept current.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,8 +111,9 @@ mod native {
 
     use anyhow::{Context as _, Result, bail};
     use serde_json::Value;
-    use zn_cite_runtime::{
-        CiteRuntime, NoteLibrary, NoteRefresh, ScanDocumentOptions, note_may_be_maintained,
+    use zn_cite_runtime::CiteRuntime;
+    use zn_doc_cite::{
+        NoteLibrary, NoteRefresh, ScanDocumentOptions, note_may_be_maintained, refresh_note,
         scan_document_bytes,
     };
     use zn_db::db::rusqlite_backend::RusqliteBackend;
@@ -122,11 +123,11 @@ mod native {
     };
     use crate::cite_items::load_citable_items;
     use crate::db_watcher::{DbStamp, snapshot_db, wal_path_for};
-    use crate::doc_watch_service::{
+    use zn_doc_cite::doc_watch_service::{
         DocFileMeta, DocWatchManager, DocWatchMode, DocWatchPollEvent, NOTE_QUIET_MS,
         atomic_write_bytes, fnv1a_hash, is_markdown_path, is_note_kept_in_place, metadata_stamp,
     };
-    use crate::note_write::{Change, NoteWriter, Replaced, is_left_behind, left_behind_in};
+    use zn_doc_cite::note_write::{Change, NoteWriter, Replaced, is_left_behind, left_behind_in};
 
     /// Larger Markdown files are exports and logs, not notes.
     pub const MAX_NOTE_BYTES: u64 = 4 * 1024 * 1024;
@@ -606,7 +607,7 @@ mod native {
 
             self.documents.restore_configs(config.documents.clone());
             for doc in &config.documents {
-                let output = crate::default_live_cited_output_path(&doc.source_path);
+                let output = zn_doc_cite::default_live_cited_output_path(&doc.source_path);
                 let catch_up = if is_note_kept_in_place(&doc.source_path, doc.mode) {
                     restyled || !self.config.documents.contains(doc)
                 } else {
@@ -788,9 +789,12 @@ mod native {
             let mut done = ScannedFile::default();
             let new = if is_note_kept_in_place(source, mode) {
                 let text = std::str::from_utf8(&bytes).context("the file is not saved as UTF-8")?;
-                let refresh = self
-                    .runtime
-                    .refresh_note(text, &NoteLibrary::new(items).until(&self.stop), style)?;
+                let refresh = refresh_note(
+                    &*self.runtime,
+                    text,
+                    &NoteLibrary::new(items).until(&self.stop),
+                    style,
+                )?;
                 if self.stop.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
@@ -804,7 +808,7 @@ mod native {
                     ..ScanDocumentOptions::default()
                 };
                 let (new, result) =
-                    scan_document_bytes(Some(source), &bytes, items, &self.runtime, &options)?;
+                    scan_document_bytes(Some(source), &bytes, items, &*self.runtime, &options)?;
                 done.total = result.total_clusters;
                 done.matched = result.matched_clusters;
                 Some(new)
@@ -946,7 +950,7 @@ mod native {
                     "" => &self.config.default_style,
                     style => style,
                 };
-                let refresh = match self.runtime.refresh_note(&text, &library, style) {
+                let refresh = match refresh_note(&*self.runtime, &text, &library, style) {
                     Ok(refresh) => refresh,
                     Err(err) => {
                         note.problem = Some(format!("{err:#}"));

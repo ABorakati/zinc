@@ -32,12 +32,13 @@ use zn_base::types::{ApiRequest, ApiResponse};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::netguard::ParsedUrl;
 #[cfg(not(target_arch = "wasm32"))]
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
 use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
-    CiteSessionKey, ScanDocumentKind, ScanDocumentOptions, StyleDownloadError,
-    UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, csl_locale_xml,
-    encode_zn_cite_href, normalize_latex_command, preview_document_bytes,
-    refresh_clipboard_citations, resolve_style_xml, scan_document_bytes, search_styles,
+    CiteRuntime, CiteSessionKey, StyleDownloadError, csl_locale_xml, resolve_style_xml,
+    search_styles,
+};
+use zn_doc_cite::{
+    ScanDocumentKind, ScanDocumentOptions, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, encode_zn_cite_href, normalize_latex_command, preview_document_bytes, refresh_clipboard_citations, scan_document_bytes, format_universal_cluster,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::handlers::{
@@ -81,7 +82,7 @@ use zn_zport::bbt_rpc::{handle_bbt_request, handle_rpc, rpc_parse_error};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bbt_service::{handle_bbt_api, fill_stored_citation_keys, AppBbtHost};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::doc_watch_service::{has_office_lock_file, scan_output_path, write_scan_output};
+use zn_doc_cite::doc_watch_service::{has_office_lock_file, scan_output_path, write_scan_output};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cite_items::{citable_item, ensure_item_citekey, load_citable_items, resolve_cite_item};
@@ -804,9 +805,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
                 .map(normalize_latex_command)
                 .unwrap_or_else(|| "\\cite".to_owned()),
         };
-        let rendered = self
-            .runtime
-            .format_universal_cluster(&items_json, &cluster_items, &opts)
+        let rendered = format_universal_cluster(&*self.runtime, &items_json, &cluster_items, &opts)
             .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
         let zn_cite_href =
             (format == UniversalCiteFormat::Formatted).then(|| encode_zn_cite_href(&cluster_items));
@@ -924,7 +923,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             input_path.as_deref(),
             &bytes,
             &library_items,
-            &self.runtime,
+            &*self.runtime,
             &options,
         )
         .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
@@ -995,7 +994,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             include_bibliography: req.include_bibliography,
         };
         let refreshed =
-            refresh_clipboard_citations(plain_in, html_in, &library_items, &self.runtime, &options)
+            refresh_clipboard_citations(plain_in, html_in, &library_items, &*self.runtime, &options)
                 .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
 
         Ok(RefreshRichFormatted {

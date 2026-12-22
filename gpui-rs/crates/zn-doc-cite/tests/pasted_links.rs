@@ -8,9 +8,10 @@ use std::io::{Cursor, Read as _, Write as _};
 use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
-use zn_cite_runtime::{
-    CiteRuntime, NoteLibrary, ScanDocumentOptions, ScanDocumentResult, UniversalCiteFormat,
-    UniversalCiteItem, UniversalCiteOptions, scan_docx_bytes, scan_odt_bytes,
+use zn_cite_runtime::CiteRuntime;
+use zn_doc_cite::{
+    NoteLibrary, ScanDocumentOptions, ScanDocumentResult, UniversalCiteFormat, UniversalCiteItem,
+    UniversalCiteOptions, format_universal_cluster, refresh_note, scan_docx_bytes, scan_odt_bytes,
 };
 
 fn library() -> Vec<Value> {
@@ -382,8 +383,7 @@ fn a_copied_citation_is_refreshed_the_same_in_a_note_and_in_a_docx() {
             style_id: style.into(),
             ..Default::default()
         };
-        runtime
-            .format_universal_cluster(&items, &cluster, &options)
+        format_universal_cluster(&runtime, &items, &cluster, &options)
             .expect("copy")
     };
     let html = copy("vancouver").html.expect("rich text");
@@ -399,8 +399,7 @@ fn a_copied_citation_is_refreshed_the_same_in_a_note_and_in_a_docx() {
     // the note's it stays as it is.
     let note = |text: &str| format!("| a | b |\n|---|---|\n| [{text}]({href}) | x |\n");
     let refresh_note = |note: &str| {
-        runtime
-            .refresh_note(note, &NoteLibrary::new(&items), "apa")
+        refresh_note(&runtime, note, &NoteLibrary::new(&items), "apa")
             .expect("refresh note")
     };
     let foreign = refresh_note(&note("(1,2)"));

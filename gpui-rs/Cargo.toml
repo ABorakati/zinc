@@ -3,7 +3,9 @@ resolver = "3"
 members = [
     "crates/zn-gpui-workspace-hack",
     "crates/zn-ui-theme",
+    "crates/zn-cite-format",
     "crates/zn-cite-runtime",
+    "crates/zn-doc-cite",
     "crates/zn-wasm-runtime",
     "crates/zn-services",
     "crates/zn-ui-state",
@@ -109,6 +111,11 @@ debug = 0
 
 # Citation, WASM plugin, and PDF engines
 [profile.dev.package.zn-cite-runtime]
+opt-level = 2
+debug = 0
+
+# Reading a note must stay quick: its linear-time tests hold it to that.
+[profile.dev.package.zn-doc-cite]
 opt-level = 2
 debug = 0
 

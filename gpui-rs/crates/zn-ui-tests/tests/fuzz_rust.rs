@@ -28,9 +28,8 @@ use serde_json::{json, Value};
 use zn_cite::{
     hayagriva_clear_cache, hayagriva_format_doc_json, hayagriva_format_json, hayagriva_preview_json,
 };
-use zn_cite_runtime::{
-    generate_bbt_citekey, zotero_item_to_csl_json, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
-};
+use zn_cite_runtime::{generate_bbt_citekey, zotero_item_to_csl_json, CiteRuntime};
+use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
 use zn_db::db::attachments::resolve_stored_path_with_base;
 use zn_notes::sanitize::{
     decode_html_entities, escape_html_attr, escape_html_text, is_safe_href, is_safe_img_src,

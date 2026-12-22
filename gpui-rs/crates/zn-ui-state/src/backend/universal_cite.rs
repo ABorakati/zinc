@@ -12,18 +12,17 @@ use anyhow::Result;
 use gpui::{ClipboardItem, Context};
 use serde_json::{Value, json};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_cite_runtime::default_scanned_output_path;
-use zn_cite_runtime::{
-    ClipboardRefreshResult, ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult,
-    UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UniversalCiteOutput,
-    normalize_latex_command, refresh_clipboard_citations as runtime_refresh_clipboard,
+use zn_doc_cite::default_scanned_output_path;
+use zn_doc_cite::{
+    ClipboardRefreshResult, ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UniversalCiteOutput, normalize_latex_command, refresh_clipboard_citations as runtime_refresh_clipboard, format_universal_cluster, preview_scan_document, scan_and_format_document,
 };
 use zn_db::db::items::{ListOptions, get_item_detail};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_services::DocWatchMode;
+use zn_doc_cite::DocWatchMode;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_services::CiteFolderConfig;
-use zn_services::{CiteWatchConfig, DocWatchConfig};
+use zn_services::CiteWatchConfig;
+use zn_doc_cite::DocWatchConfig;
 
 use super::AppState;
 use crate::types::{
@@ -42,7 +41,7 @@ pub const UNIVERSAL_CITE_DIALOG_KIND: &str = "universal_citation";
 pub type RichClipboardWriter = Arc<dyn Fn(&str, Option<&str>) -> bool + Send + Sync>;
 
 /// Callback signature for asking the OS which app is in front
-/// (see `zn_cite_runtime::normalize_app_id`).
+/// (see `zn_doc_cite::normalize_app_id`).
 pub type ForegroundAppFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Callback signature for reading `(plain_text, rich_html)` from the native OS clipboard.
@@ -124,7 +123,7 @@ impl AppState {
         self.cite_rt
             .universal_picker_app
             .as_deref()
-            .map(zn_cite_runtime::app_display_name)
+            .map(zn_doc_cite::app_display_name)
     }
 
     /// Wait `delay_ms` so the citation manager hides and returns OS focus to the writing app,
@@ -187,7 +186,7 @@ impl AppState {
             .as_deref()
             .and_then(|app| {
                 let picked = self.universal_picker_app_formats.get(app).copied();
-                picked.or_else(|| zn_cite_runtime::format_for_app(app))
+                picked.or_else(|| zn_doc_cite::format_for_app(app))
             })
             .or(self.universal_picker_last_format)
             .unwrap_or(self.universal_picker_default_format)
@@ -243,7 +242,7 @@ impl AppState {
         }
         self.universal_picker_last_format = Some(format);
         if let Some(app) = self.cite_rt.universal_picker_app.clone() {
-            if zn_cite_runtime::format_for_app(&app) == Some(format) {
+            if zn_doc_cite::format_for_app(&app) == Some(format) {
                 self.universal_picker_app_formats.remove(&app);
             } else {
                 self.universal_picker_app_formats.insert(app, format);
@@ -451,9 +450,8 @@ impl AppState {
             locale: None,
             latex_command: self.universal_picker_latex_command.clone(),
         };
-        let output = self
-            .cite_runtime
-            .format_universal_cluster(&items_json, &cluster, &opts)?;
+        let output =
+            format_universal_cluster(&*self.cite_runtime, &items_json, &cluster, &opts)?;
 
         write_clipboard(
             self.cite_rt.rich_clipboard_writer.as_ref(),
@@ -529,7 +527,7 @@ impl AppState {
             &plain_in,
             html_in,
             &library_items,
-            &self.cite_runtime,
+            &*self.cite_runtime,
             &opts,
         )?;
 
@@ -620,7 +618,7 @@ impl AppState {
                         &plain_in,
                         html_in,
                         &library_items,
-                        &runtime,
+                        &*runtime,
                         &opts,
                     )?;
                     let written = res.citations_found > 0
@@ -729,8 +727,7 @@ impl AppState {
     /// Preview citations detected in a Markdown or RTF document string against this library.
     pub fn preview_document_scan(&self, content: &str, path: Option<&Path>) -> ScanPreviewResult {
         let library_items = self.load_all_library_items_json();
-        self.cite_runtime
-            .preview_scan_document(content, &library_items, path, None)
+        preview_scan_document(content, &library_items, path, None)
     }
 
     /// Scan and format a Markdown or RTF document string using `style_id`.
@@ -751,8 +748,7 @@ impl AppState {
             kind: None,
             include_bibliography: true,
         };
-        self.cite_runtime
-            .scan_and_format_document(content, &library_items, path, &opts)
+        scan_and_format_document(&*self.cite_runtime, content, &library_items, path, &opts)
     }
 
     /// Preview citations detected in a document file on disk (`.docx`, `.odt`, `.rtf`, `.md`, `.txt`).
@@ -765,7 +761,7 @@ impl AppState {
             kind: None,
             include_bibliography: true,
         };
-        zn_cite_runtime::preview_document_file(input_path, &library_items, &opts)
+        zn_doc_cite::preview_document_file(input_path, &library_items, &opts)
     }
 
     /// Read an input `.docx`, `.odt`, `.rtf`, or Markdown file, scan & format its citations
@@ -791,11 +787,11 @@ impl AppState {
             kind: None,
             include_bibliography: true,
         };
-        let (out_bytes, result) = zn_cite_runtime::scan_document_bytes(
+        let (out_bytes, result) = zn_doc_cite::scan_document_bytes(
             Some(input_path),
             &bytes,
             &library_items,
-            &self.cite_runtime,
+            &*self.cite_runtime,
             &opts,
         )?;
         let out_path = write_new_cited_bytes(input_path, &out_bytes)?;

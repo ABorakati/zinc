@@ -11,8 +11,8 @@ use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 
 use super::*;
-use crate::doc_watch_service::{DocWatchMode, NOTE_QUIET_MS};
-use crate::note_write::KEEP_DISPLACED_MS;
+use zn_doc_cite::doc_watch_service::{DocWatchMode, NOTE_QUIET_MS};
+use zn_doc_cite::note_write::KEEP_DISPLACED_MS;
 
 const LINK: &str = "[x](https://x.org#zn-cite:442695:v1:smith2020)";
 const FRESH_LINK: &str = "[(Smith, 2020)](https://x.org#zn-cite:427161:v1:smith2020)";

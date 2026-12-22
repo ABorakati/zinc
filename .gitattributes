@@ -23,6 +23,7 @@ gpui-ui/assets/fonts/**         linguist-vendored
 # Test fixtures (CSL styles, locale XML)
 core/test/**/fixtures/**        linguist-vendored
 gpui-rs/crates/zn-cite-runtime/tests/fixtures/** linguist-vendored
+gpui-rs/crates/zn-doc-cite/tests/fixtures/** linguist-vendored
 core/native/crates/zn-cite/tests/fixtures/** linguist-vendored
 core/test/**/*.sdt.json         linguist-generated
 

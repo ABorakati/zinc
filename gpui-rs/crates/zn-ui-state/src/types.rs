@@ -1349,13 +1349,13 @@ pub struct PersistedPrefs {
     #[serde(default = "default_universal_picker_hotkey")]
     pub universal_picker_hotkey: String,
     #[serde(default)]
-    pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
+    pub universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    pub universal_picker_last_format: Option<zn_doc_cite::UniversalCiteFormat>,
     /// Formats the user picked in place of the usual one, by the app they were citing in.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub universal_picker_app_formats:
-        std::collections::BTreeMap<String, zn_cite_runtime::UniversalCiteFormat>,
+        std::collections::BTreeMap<String, zn_doc_cite::UniversalCiteFormat>,
     #[serde(default = "default_universal_picker_latex_command")]
     pub universal_picker_latex_command: String,
     #[serde(default)]
@@ -1366,7 +1366,7 @@ pub struct PersistedPrefs {
     pub edge_cite_sidebar_width: f32,
     /// Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts refreshed automatically on save.
     #[serde(default)]
-    pub watched_documents: Vec<zn_services::DocWatchConfig>,
+    pub watched_documents: Vec<zn_doc_cite::DocWatchConfig>,
     /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
     #[serde(default)]
     pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
@@ -1482,7 +1482,7 @@ impl Default for PersistedPrefs {
             watched_folders: zn_services::WatchedFoldersSettings::default(),
             universal_picker_hotkey_enabled: true,
             universal_picker_hotkey: default_universal_picker_hotkey(),
-            universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::PlainText,
+            universal_picker_default_format: zn_doc_cite::UniversalCiteFormat::PlainText,
             universal_picker_last_format: None,
             universal_picker_app_formats: Default::default(),
             universal_picker_latex_command: default_universal_picker_latex_command(),

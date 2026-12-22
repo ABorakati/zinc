@@ -19,7 +19,7 @@ use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
 use zn_base::types::{ApiRequest, ApiResponse};
 use zn_bbt::export_bibtex::{item_to_csl, BbtExportItem, BibOptions};
 use zn_bbt::types::BbtExportFormat;
-use zn_cite_runtime::CiteOutputFormat;
+use zn_cite_format::CiteOutputFormat;
 use zn_db::db::attachments::{get_attachment_with_base, insert_attachment_row, update_attachment_fields};
 use zn_db::db::collections::{
     collection_exists, create_collection, delete_collection, list_collections, update_collection,

@@ -19,9 +19,8 @@ use serde_json::{Map, Value, json};
 #[cfg(target_arch = "wasm32")]
 use zn_base::traits::Clock;
 use zn_base::traits::SqlBackend;
-use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, EnginePreviewOutput, ThreeEnginePreview,
-};
+use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, EnginePreviewOutput, ThreeEnginePreview};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::db::{
@@ -210,7 +209,7 @@ impl Clock for SystemClock {
     }
 
     fn now_iso(&self) -> String {
-        zn_ops::maintenance::format_iso_utc(self.now_ms())
+        zn_base::util::format_iso_utc(self.now_ms())
     }
 }
 
@@ -431,11 +430,11 @@ pub struct AppState {
     /// Universal Floating Citation Picker ("SmartCite Anywhere") settings & state.
     pub universal_picker_hotkey_enabled: bool,
     pub universal_picker_hotkey: String,
-    pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
-    pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    pub universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
+    pub universal_picker_last_format: Option<zn_doc_cite::UniversalCiteFormat>,
     /// Formats the user picked in place of the usual one, by the app they were citing in.
     pub universal_picker_app_formats:
-        std::collections::BTreeMap<String, zn_cite_runtime::UniversalCiteFormat>,
+        std::collections::BTreeMap<String, zn_doc_cite::UniversalCiteFormat>,
     pub universal_picker_latex_command: String,
     pub universal_picker_pinned: bool,
     pub universal_picker_edge_tab_enabled: bool,
@@ -446,7 +445,7 @@ pub struct AppState {
     /// Internal citation preview, warm-up, and universal citation picker runtime state.
     cite_rt: CiteRuntimeState,
     /// Documents whose citations are refreshed after each save.
-    pub watched_documents: Vec<zn_services::DocWatchConfig>,
+    pub watched_documents: Vec<zn_doc_cite::DocWatchConfig>,
     /// Zinc runs on without a main window that anybody can see: closed on macOS, or in the tray.
     pub(crate) main_window_closed: bool,
     /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
@@ -629,7 +628,7 @@ pub(super) struct CiteRuntimeState {
     pub(super) cite_preview_generation: u64,
     pub(super) cite_preview_request: Option<CitePreviewRequest>,
     pub(super) universal_picker_seq: u64,
-    /// App the open picker was called from (`zn_cite_runtime::normalize_app_id`).
+    /// App the open picker was called from (`zn_doc_cite::normalize_app_id`).
     pub(super) universal_picker_app: Option<String>,
     pub(super) foreground_app_fn: Option<ForegroundAppFn>,
     /// Pastes asked for with **Insert** that have not reached the writing app yet.
@@ -6648,7 +6647,7 @@ impl AppState {
                 false,
                 Some(format!(
                     "Clipboard import {}",
-                    &zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms())[..10]
+                    &zn_base::util::format_iso_utc(zn_ops::maintenance::now_ms())[..10]
                 )),
                 cx,
             );

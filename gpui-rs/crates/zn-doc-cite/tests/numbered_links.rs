@@ -6,9 +6,10 @@ use std::io::{Cursor, Read as _, Write as _};
 use serde_json::{Value, json};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
-use zn_cite_runtime::{
-    CiteRuntime, ScanDocumentOptions, decode_zn_cite_href, refresh_clipboard_citations,
-    scan_docx_bytes, scan_odt_bytes,
+use zn_cite_runtime::CiteRuntime;
+use zn_doc_cite::{
+    ScanDocumentOptions, decode_zn_cite_href, refresh_clipboard_citations, scan_docx_bytes,
+    scan_odt_bytes,
 };
 
 const NUMBERS: [&str; 4] = ["000000:", "004217:", "999999:", "4294967295:"];

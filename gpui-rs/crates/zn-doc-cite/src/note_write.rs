@@ -20,10 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use zn_base::util::format_iso_utc;
+
 use crate::doc_watch_service::{fnv1a_hash, metadata_stamp};
 
 /// How long the replaced file is kept at least, to catch a program that still writes into it.
-pub(crate) const KEEP_DISPLACED_MS: u64 = 10_000;
+pub const KEEP_DISPLACED_MS: u64 = 10_000;
 
 /// How long, and up to how much in total, the originals of changed notes are kept.
 const KEEP_ORIGINALS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -49,17 +51,17 @@ const OLD_TEMP: Duration = Duration::from_secs(24 * 60 * 60);
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// One file to replace.
-pub(crate) struct Change<'a> {
+pub struct Change<'a> {
     /// The watched folder or document it belongs to.
-    pub(crate) owner: &'a Path,
-    pub(crate) note: &'a Path,
+    pub owner: &'a Path,
+    pub note: &'a Path,
     /// What the caller read.
-    pub(crate) expected: &'a [u8],
-    pub(crate) new: &'a [u8],
-    pub(crate) now_ms: u64,
+    pub expected: &'a [u8],
+    pub new: &'a [u8],
+    pub now_ms: u64,
 }
 
-pub(crate) enum Replaced {
+pub enum Replaced {
     /// The file is new, and has this `(mtime_nanos, byte_len)`.
     Done((u128, u64)),
     /// Somebody else changed the file since it was read. It holds their text.
@@ -109,7 +111,7 @@ struct Store {
 
 type Swap = Box<dyn Fn(&Path, &Path) -> io::Result<PathBuf> + Send>;
 
-pub(crate) struct NoteWriter {
+pub struct NoteWriter {
     /// Zinc's data folder, then the [`LOCAL_STORE`] folders in use.
     stores: Vec<Store>,
     displaced: Vec<Displaced>,
@@ -119,13 +121,13 @@ pub(crate) struct NoteWriter {
     /// The day old copies were last removed.
     tidied: Option<u64>,
     /// [`swap_files`], replaced by tests that write at the worst moment.
-    pub(crate) swap: Swap,
+    pub swap: Swap,
     /// [`is_as_private`], replaced by tests that have one drive.
     as_private: fn(&File, &Metadata, &Path) -> io::Result<bool>,
 }
 
 impl NoteWriter {
-    pub(crate) fn new(originals: PathBuf) -> Self {
+    pub fn new(originals: PathBuf) -> Self {
         let mut writer = Self {
             stores: Vec::new(),
             displaced: Vec::new(),
@@ -153,7 +155,7 @@ impl NoteWriter {
 
     /// Make `change`, keeping the note's permissions, owner, tags and other attributes. `permit` is
     /// asked last and held while the note changes.
-    pub(crate) fn replace<P>(
+    pub fn replace<P>(
         &mut self,
         change: &Change<'_>,
         permit: impl Fn() -> Option<P>,
@@ -412,7 +414,7 @@ impl NoteWriter {
     }
 
     /// What the user has to know: where text is that is in no note, and why nothing is changed.
-    pub(crate) fn notices(&self) -> Vec<String> {
+    pub fn notices(&self) -> Vec<String> {
         let reports = self.reports.iter().filter(|report| report.file.exists());
         let full = self.stores.iter().filter(|store| store.is_full());
         full.map(Store::why_full)
@@ -421,7 +423,7 @@ impl NoteWriter {
     }
 
     /// Whether there is no room for more originals, so no note may be changed.
-    pub(crate) fn is_full(&mut self) -> bool {
+    pub fn is_full(&mut self) -> bool {
         for store in self.stores.iter_mut().filter(|store| store.is_full()) {
             // The user may have made room.
             store.unsaved = unsaved_bytes(&store.dir);
@@ -430,7 +432,7 @@ impl NoteWriter {
     }
 
     /// Remove old originals when that was not done on `day` yet.
-    pub(crate) fn tidy(&mut self, day: u64) {
+    pub fn tidy(&mut self, day: u64) {
         if self.tidied.replace(day) == Some(day) {
             return;
         }
@@ -453,12 +455,12 @@ impl NoteWriter {
     }
 
     /// Take care of what earlier runs left in Zinc's own folder.
-    pub(crate) fn adopt_own(&mut self, now_ms: u64) {
+    pub fn adopt_own(&mut self, now_ms: u64) {
         self.adopt_store(self.stores[0].dir.clone(), now_ms);
     }
 
     /// The same for a folder or document that is watched from now on, if it has a store of its own.
-    pub(crate) fn adopt_local(&mut self, owner: &Path, now_ms: u64) {
+    pub fn adopt_local(&mut self, owner: &Path, now_ms: u64) {
         let Ok(dir) = local_store_dir(owner) else { return };
         if dir.is_dir() && self.stores.iter().all(|store| store.dir != dir) {
             self.store_at(dir.clone());
@@ -483,7 +485,7 @@ impl NoteWriter {
     }
 
     /// Check a file an earlier run left behind, see [`is_left_behind`].
-    pub(crate) fn adopt(&mut self, file: PathBuf, now_ms: u64) {
+    pub fn adopt(&mut self, file: PathBuf, now_ms: u64) {
         let name = file.file_name().unwrap_or_default();
         if !name.as_encoded_bytes().starts_with(DISPLACED_PREFIX.as_bytes()) {
             remove_if_old(&file);
@@ -524,7 +526,7 @@ impl NoteWriter {
     }
 
     /// When [`NoteWriter::settle`] has something to do next.
-    pub(crate) fn next_ms(&self) -> Option<u64> {
+    pub fn next_ms(&self) -> Option<u64> {
         let since = self.displaced.iter().map(|d| d.since_ms).min()?;
         Some(since + KEEP_DISPLACED_MS)
     }
@@ -532,7 +534,7 @@ impl NoteWriter {
     /// Delete the replaced files that are old enough, unless somebody wrote into them or still can.
     /// `permit` says whether a note of that folder or document may still be changed. Returns what
     /// the user was not told yet.
-    pub(crate) fn settle<P>(
+    pub fn settle<P>(
         &mut self,
         now_ms: u64,
         permit: impl Fn(&Path) -> Option<P>,
@@ -613,7 +615,7 @@ fn note_name_file(file: &Path) -> PathBuf {
 
 /// Whether `name` is a file Zinc made and may have left there: a replaced file, a new text, or an
 /// unfinished cited copy ([`crate::atomic_write_bytes`]).
-pub(crate) fn is_left_behind(name: &OsStr) -> bool {
+pub fn is_left_behind(name: &OsStr) -> bool {
     let name_bytes = name.as_encoded_bytes();
     name_bytes.starts_with(UNFINISHED_PREFIX.as_bytes())
         || (name_bytes.starts_with(DISPLACED_PREFIX.as_bytes()) && !name_bytes.ends_with(b".note"))
@@ -642,7 +644,7 @@ fn remove_if_old(path: &Path) {
 }
 
 /// The files of [`is_left_behind`] directly in `folder`.
-pub(crate) fn left_behind_in(folder: &Path) -> Vec<PathBuf> {
+pub fn left_behind_in(folder: &Path) -> Vec<PathBuf> {
     fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -729,7 +731,10 @@ fn make_private_dir(dir: &Path) -> io::Result<()> {
 fn write_copy(dir: &Path, note: &Path, text: &[u8], mark: &str) -> io::Result<PathBuf> {
     let stem = note.file_stem().unwrap_or_default().to_string_lossy();
     let stem: String = stem.chars().take(60).collect();
-    let now = zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms());
+    let millis = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as i64);
+    let now = format_iso_utc(millis);
     let folder = fnv1a_hash(note.as_os_str().as_encoded_bytes()) as u32;
     let extension = note
         .extension()

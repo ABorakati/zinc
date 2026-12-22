@@ -27,11 +27,11 @@ use crate::doc_scanner_ooxml::{
     preview_docx_bytes, preview_odt_bytes, scan_docx_bytes, scan_odt_bytes,
 };
 use crate::note_refresh::{
-    AloneTexts, LinkEdit, NoteLink, NoteProblem, citation_links, link_edit, note_markdown,
+    AloneTexts, LinkEdit, NoteLink, NoteProblem, citation_links, is_shown_alone, link_edit,
+    note_markdown,
 };
-use crate::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-    decode_html_entities,
+use zn_cite_format::{
+    CiteCluster, CiteClusterItem, CiteFormatter, CiteOutputFormat, CiteRuntimeEngine, FormatRequest, decode_html_entities,
 };
 
 /// Document format detected or requested for scanning.
@@ -1703,7 +1703,7 @@ pub fn scan_document_bytes(
     path: Option<&Path>,
     bytes: &[u8],
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
     let kind = options
@@ -1716,7 +1716,7 @@ pub fn scan_document_bytes(
             let text = String::from_utf8_lossy(bytes);
             let mut effective = options.clone();
             effective.kind = Some(kind);
-            let res = runtime.scan_and_format_document(&text, library_items, path, &effective)?;
+            let res = scan_and_format_document(runtime, &text, library_items, path, &effective)?;
             let out_bytes = res.output.as_bytes().to_vec();
             Ok((out_bytes, res))
         }
@@ -1742,7 +1742,7 @@ pub fn scan_document_file(
     input: &Path,
     output: &Path,
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<ScanDocumentResult> {
     let bytes = std::fs::read(input)
@@ -1754,317 +1754,307 @@ pub fn scan_document_file(
     Ok(res)
 }
 
-impl CiteRuntime {
-    /// Preview citations found in a Markdown or RTF document against `library_items` without
-    /// formatting or writing any files.
-    pub fn preview_scan_document(
-        &self,
-        content: &str,
-        library_items: &[Value],
-        path: Option<&Path>,
-        explicit_kind: Option<ScanDocumentKind>,
-    ) -> ScanPreviewResult {
-        let kind = explicit_kind.unwrap_or_else(|| ScanDocumentKind::detect(path, content));
-        preview_text_document(content, library_items, kind)
+/// Preview citations found in a Markdown or RTF document against `library_items` without
+/// formatting or writing any files.
+pub fn preview_scan_document(
+    content: &str,
+    library_items: &[Value],
+    path: Option<&Path>,
+    explicit_kind: Option<ScanDocumentKind>,
+) -> ScanPreviewResult {
+    let kind = explicit_kind.unwrap_or_else(|| ScanDocumentKind::detect(path, content));
+    preview_text_document(content, library_items, kind)
+}
+
+/// Scan a Markdown or RTF document, resolve markers against `library_items`, format all
+/// matched clusters in document order through `citeproc-rs`, and insert/append the
+/// formatted bibliography.
+pub fn scan_and_format_document(
+    runtime: &dyn CiteFormatter,
+    content: &str,
+    library_items: &[Value],
+    path: Option<&Path>,
+    opts: &ScanDocumentOptions,
+) -> Result<ScanDocumentResult> {
+    let kind = opts
+        .kind
+        .unwrap_or_else(|| ScanDocumentKind::detect(path, content));
+    let mut links = HashMap::new();
+    let scanned = match kind {
+        ScanDocumentKind::Markdown => {
+            let (clusters, link_parts) = parse_markdown_document(content);
+            links = link_parts;
+            clusters
+        }
+        ScanDocumentKind::Rtf => parse_rtf_clusters(content),
+        ScanDocumentKind::Docx | ScanDocumentKind::Odt => {
+            return Err(anyhow!(
+                "{} files are binary archives; use scan_document_bytes or scan_document_file",
+                kind.label()
+            ));
+        }
+    };
+    let index = LibraryIndex::build(library_items);
+
+    let style = runtime.doc_style(&opts.style_id, opts.locale.as_deref());
+    let is_note_style = style.as_ref().is_ok_and(|s| s.class == "note");
+
+    let mut cite_clusters: Vec<CiteCluster> = Vec::new();
+    let mut cluster_to_span_idx: Vec<usize> = Vec::new();
+    let mut referenced_keys: HashSet<String> = HashSet::new();
+    let mut referenced_values: Vec<Value> = Vec::new();
+    let mut unmatched_markers = Vec::new();
+    let mut partial_clusters = 0usize;
+    let mut preview = Vec::with_capacity(scanned.len());
+
+    for (span_idx, cluster) in scanned.iter().enumerate() {
+        let mut matched_keys = Vec::new();
+        let mut matched_titles = Vec::new();
+        let mut unmatched_queries = Vec::new();
+        let mut csl_items = Vec::new();
+        let mut resolved_values: HashMap<String, Value> = HashMap::new();
+
+        for item in &cluster.items {
+            match index.resolve(item) {
+                Ok(found) => {
+                    matched_keys.push(found.item_key.clone());
+                    matched_titles.push(if found.title.is_empty() {
+                        found.item_key.clone()
+                    } else {
+                        found.title.clone()
+                    });
+                    resolved_values
+                        .entry(found.item_key.clone())
+                        .or_insert_with(|| found.value.clone());
+                    csl_items.push(CiteClusterItem {
+                        id: found.item_key.clone(),
+                        locator: item.locator.clone(),
+                        label: item.label.clone(),
+                        prefix: item.prefix.clone(),
+                        suffix: item.suffix.clone(),
+                        suppress_author: item.suppress_author,
+                        author_only: false,
+                    });
+                }
+                Err(query) => {
+                    unmatched_queries.push(query.clone());
+                    unmatched_markers.push(UnmatchedMarker {
+                        line: cluster.line,
+                        raw_marker: cluster.raw_marker.clone(),
+                        query,
+                    });
+                }
+            }
+        }
+
+        // A cluster with any unresolved item is left byte-for-byte in the document: replacing
+        // it with only the resolved citations would silently delete the unresolved source.
+        if !csl_items.is_empty() && unmatched_queries.is_empty() {
+            for item in &csl_items {
+                if referenced_keys.insert(item.id.clone()) {
+                    if let Some(found) = resolved_values.remove(&item.id) {
+                        referenced_values.push(found);
+                    }
+                }
+            }
+            let note_index = if is_note_style {
+                Some((cite_clusters.len() + 1) as u32)
+            } else {
+                None
+            };
+            cite_clusters.push(CiteCluster {
+                id: format!("scan-{}", cite_clusters.len() + 1),
+                items: csl_items,
+                note_index,
+                unsorted: false,
+            });
+            cluster_to_span_idx.push(span_idx);
+        } else if !matched_keys.is_empty() {
+            partial_clusters += 1;
+        }
+
+        preview.push(ScanPreviewRow {
+            line: cluster.line,
+            raw_marker: cluster.raw_marker.clone(),
+            matched_keys,
+            matched_titles,
+            unmatched_queries,
+        });
     }
 
-    /// Scan a Markdown or RTF document, resolve markers against `library_items`, format all
-    /// matched clusters in document order through `citeproc-rs`, and insert/append the
-    /// formatted bibliography.
-    pub fn scan_and_format_document(
-        &self,
-        content: &str,
-        library_items: &[Value],
-        path: Option<&Path>,
-        opts: &ScanDocumentOptions,
-    ) -> Result<ScanDocumentResult> {
-        let kind = opts
-            .kind
-            .unwrap_or_else(|| ScanDocumentKind::detect(path, content));
-        let mut links = HashMap::new();
-        let scanned = match kind {
-            ScanDocumentKind::Markdown => {
-                let (clusters, link_parts) = parse_markdown_document(content);
-                links = link_parts;
-                clusters
-            }
-            ScanDocumentKind::Rtf => parse_rtf_clusters(content),
-            ScanDocumentKind::Docx | ScanDocumentKind::Odt => {
-                return Err(anyhow!(
-                    "{} files are binary archives; use scan_document_bytes or scan_document_file",
-                    kind.label()
-                ));
-            }
-        };
-        let index = LibraryIndex::build(library_items);
-
-        let style = self.style_summary(&opts.style_id, opts.locale.as_deref());
-        let is_note_style = style.as_ref().is_ok_and(|s| s.class == "note");
-
-        let mut cite_clusters: Vec<CiteCluster> = Vec::new();
-        let mut cluster_to_span_idx: Vec<usize> = Vec::new();
-        let mut referenced_keys: HashSet<String> = HashSet::new();
-        let mut referenced_values: Vec<Value> = Vec::new();
-        let mut unmatched_markers = Vec::new();
-        let mut partial_clusters = 0usize;
-        let mut preview = Vec::with_capacity(scanned.len());
-
-        for (span_idx, cluster) in scanned.iter().enumerate() {
-            let mut matched_keys = Vec::new();
-            let mut matched_titles = Vec::new();
-            let mut unmatched_queries = Vec::new();
-            let mut csl_items = Vec::new();
-            let mut resolved_values: HashMap<String, Value> = HashMap::new();
-
-            for item in &cluster.items {
-                match index.resolve(item) {
-                    Ok(found) => {
-                        matched_keys.push(found.item_key.clone());
-                        matched_titles.push(if found.title.is_empty() {
-                            found.item_key.clone()
-                        } else {
-                            found.title.clone()
-                        });
-                        resolved_values
-                            .entry(found.item_key.clone())
-                            .or_insert_with(|| found.value.clone());
-                        csl_items.push(CiteClusterItem {
-                            id: found.item_key.clone(),
-                            locator: item.locator.clone(),
-                            label: item.label.clone(),
-                            prefix: item.prefix.clone(),
-                            suffix: item.suffix.clone(),
-                            suppress_author: item.suppress_author,
-                            author_only: false,
-                        });
-                    }
-                    Err(query) => {
-                        unmatched_queries.push(query.clone());
-                        unmatched_markers.push(UnmatchedMarker {
-                            line: cluster.line,
-                            raw_marker: cluster.raw_marker.clone(),
-                            query,
-                        });
-                    }
-                }
-            }
-
-            // A cluster with any unresolved item is left byte-for-byte in the document: replacing
-            // it with only the resolved citations would silently delete the unresolved source.
-            if !csl_items.is_empty() && unmatched_queries.is_empty() {
-                for item in &csl_items {
-                    if referenced_keys.insert(item.id.clone()) {
-                        if let Some(found) = resolved_values.remove(&item.id) {
-                            referenced_values.push(found);
-                        }
-                    }
-                }
-                let note_index = if is_note_style {
-                    Some((cite_clusters.len() + 1) as u32)
-                } else {
-                    None
-                };
-                cite_clusters.push(CiteCluster {
-                    id: format!("scan-{}", cite_clusters.len() + 1),
-                    items: csl_items,
-                    note_index,
-                    unsorted: false,
-                });
-                cluster_to_span_idx.push(span_idx);
-            } else if !matched_keys.is_empty() {
-                partial_clusters += 1;
-            }
-
-            preview.push(ScanPreviewRow {
-                line: cluster.line,
-                raw_marker: cluster.raw_marker.clone(),
-                matched_keys,
-                matched_titles,
-                unmatched_queries,
-            });
-        }
-
-        let mut matched_clusters = cite_clusters.len();
-        if cite_clusters.is_empty() {
-            return Ok(ScanDocumentResult {
-                kind,
-                output: content.to_owned(),
-                total_clusters: scanned.len(),
-                matched_clusters: 0,
-                partial_clusters,
-                unmatched_markers,
-                bibliography_inserted: false,
-                used_placeholder: false,
-                preview,
-            });
-        }
-
-        let session_key = CiteSessionKey::new(
-            "doc-scanner",
-            &opts.style_id,
-            opts.locale.as_deref(),
-            CiteOutputFormat::Html,
-        );
-        let formatted = self.format_document_once(
-            &session_key,
-            CiteRuntimeEngine::CiteprocRs,
-            &referenced_values,
-            &cite_clusters,
-            &[],
-            opts.include_bibliography,
-        )?;
-
-        let formatted_citations = formatted.citations.unwrap_or_default();
-
-        // Build replacement spans (back-to-front so byte offsets remain valid).
-        let mut replacements: Vec<(usize, usize, String)> =
-            Vec::with_capacity(cluster_to_span_idx.len());
-        let mut alone = AloneTexts::new();
-        for (cite_idx, &span_idx) in cluster_to_span_idx.iter().enumerate() {
-            let span = &scanned[span_idx];
-            let raw_html = formatted_citations
-                .get(cite_idx)
-                .map(String::as_str)
-                .unwrap_or("");
-            // A citation link follows the rules of a watched note: a text of the user's stays.
-            if let Some(link) = links.get(&span.start) {
-                let line = span.line;
-                let problem = match link {
-                    None => NoteProblem::UnusualLink { line },
-                    Some(link) => {
-                        let is_alone = || {
-                            let locale = opts.locale.as_deref();
-                            let items = &cite_clusters[cite_idx].items;
-                            self.is_shown_alone(link.shown(), &opts.style_id, locale, &referenced_values, items, &mut alone)
-                        };
-                        match link_edit(content, link, &note_markdown(raw_html), is_alone) {
-                            LinkEdit::UpToDate => continue,
-                            LinkEdit::Write(text) => {
-                                let range = link.range();
-                                replacements.push((range.start, range.end, text));
-                                continue;
-                            }
-                            LinkEdit::Edited => NoteProblem::EditedLink { line },
-                            LinkEdit::Foreign => NoteProblem::ForeignLinkText {
-                                line,
-                                style: style.as_ref().map_or(&opts.style_id, |s| &s.title).clone(),
-                            },
-                        }
-                    }
-                };
-                matched_clusters -= 1;
-                unmatched_markers.push(UnmatchedMarker {
-                    line,
-                    raw_marker: span.raw_marker.clone(),
-                    query: problem.to_string(),
-                });
-                continue;
-            }
-            let rendered = match kind {
-                ScanDocumentKind::Markdown => html_to_markdown(raw_html),
-                ScanDocumentKind::Rtf => html_to_rtf(raw_html),
-                ScanDocumentKind::Docx | ScanDocumentKind::Odt => String::new(),
-            };
-            if !rendered.is_empty() {
-                replacements.push((span.start, span.end, rendered));
-            }
-        }
-        replacements.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-        let mut output = content.to_owned();
-        for (start, end, replacement) in replacements {
-            if start <= end
-                && end <= output.len()
-                && output.is_char_boundary(start)
-                && output.is_char_boundary(end)
-            {
-                output.replace_range(start..end, &replacement);
-            }
-        }
-
-        // Format and insert / append the bibliography if requested and non-empty.
-        let mut bibliography_inserted = false;
-        let mut used_placeholder = false;
-        if opts.include_bibliography {
-            let entries_html: Vec<String> = formatted
-                .bibliography_detail
-                .as_ref()
-                .map(|d| d.entries.iter().map(|e| e.html.clone()).collect())
-                .filter(|v: &Vec<String>| !v.is_empty())
-                .or_else(|| {
-                    formatted
-                        .bibliography
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|b| vec![b.to_owned()])
-                })
-                .unwrap_or_default();
-
-            if !entries_html.is_empty() {
-                match kind {
-                    ScanDocumentKind::Markdown => {
-                        let bib_md = entries_html
-                            .iter()
-                            .map(|h| html_to_markdown(h))
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n\n");
-                        if !bib_md.is_empty() {
-                            if let Some(new_out) = replace_markdown_bib_placeholder(&output, &bib_md)
-                            {
-                                output = new_out;
-                                used_placeholder = true;
-                                bibliography_inserted = true;
-                            } else {
-                                if !output.ends_with('\n') {
-                                    output.push('\n');
-                                }
-                                output.push_str("\n## References\n\n");
-                                output.push_str(&bib_md);
-                                output.push('\n');
-                                bibliography_inserted = true;
-                            }
-                        }
-                    }
-                    ScanDocumentKind::Rtf => {
-                        let bib_rtf = entries_html
-                            .iter()
-                            .map(|h| html_to_rtf(h))
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\\par\\pard ");
-                        if !bib_rtf.is_empty() {
-                            if let Some(new_out) = replace_rtf_bib_placeholder(&output, &bib_rtf) {
-                                output = new_out;
-                                used_placeholder = true;
-                                bibliography_inserted = true;
-                            } else if let Some(last_brace) = output.rfind('}') {
-                                let block = format!(
-                                    "\\par\\pard {{\\b References}}\\par\\pard {bib_rtf}\\par\n"
-                                );
-                                output.insert_str(last_brace, &block);
-                                bibliography_inserted = true;
-                            }
-                        }
-                    }
-                    ScanDocumentKind::Docx | ScanDocumentKind::Odt => {}
-                }
-            }
-        }
-
-        Ok(ScanDocumentResult {
+    let mut matched_clusters = cite_clusters.len();
+    if cite_clusters.is_empty() {
+        return Ok(ScanDocumentResult {
             kind,
-            output,
+            output: content.to_owned(),
             total_clusters: scanned.len(),
-            matched_clusters,
+            matched_clusters: 0,
             partial_clusters,
             unmatched_markers,
-            bibliography_inserted,
-            used_placeholder,
+            bibliography_inserted: false,
+            used_placeholder: false,
             preview,
-        })
+        });
     }
+
+    let formatted = runtime.format_clusters(&FormatRequest {
+        session: "doc-scanner",
+        style_id: &opts.style_id,
+        locale: opts.locale.as_deref(),
+        format: CiteOutputFormat::Html,
+        engine: CiteRuntimeEngine::CiteprocRs,
+        items: &referenced_values,
+        clusters: &cite_clusters,
+        bibliography: opts.include_bibliography,
+    })?;
+
+    let formatted_citations = formatted.citations;
+
+    // Build replacement spans (back-to-front so byte offsets remain valid).
+    let mut replacements: Vec<(usize, usize, String)> =
+        Vec::with_capacity(cluster_to_span_idx.len());
+    let mut alone = AloneTexts::new();
+    for (cite_idx, &span_idx) in cluster_to_span_idx.iter().enumerate() {
+        let span = &scanned[span_idx];
+        let raw_html = formatted_citations
+            .get(cite_idx)
+            .map(String::as_str)
+            .unwrap_or("");
+        // A citation link follows the rules of a watched note: a text of the user's stays.
+        if let Some(link) = links.get(&span.start) {
+            let line = span.line;
+            let problem = match link {
+                None => NoteProblem::UnusualLink { line },
+                Some(link) => {
+                    let is_alone = || {
+                        let locale = opts.locale.as_deref();
+                        let items = &cite_clusters[cite_idx].items;
+                        is_shown_alone(runtime, link.shown(), &opts.style_id, locale, &referenced_values, items, &mut alone)
+                    };
+                    match link_edit(content, link, &note_markdown(raw_html), is_alone) {
+                        LinkEdit::UpToDate => continue,
+                        LinkEdit::Write(text) => {
+                            let range = link.range();
+                            replacements.push((range.start, range.end, text));
+                            continue;
+                        }
+                        LinkEdit::Edited => NoteProblem::EditedLink { line },
+                        LinkEdit::Foreign => NoteProblem::ForeignLinkText {
+                            line,
+                            style: style.as_ref().map_or(&opts.style_id, |s| &s.title).clone(),
+                        },
+                    }
+                }
+            };
+            matched_clusters -= 1;
+            unmatched_markers.push(UnmatchedMarker {
+                line,
+                raw_marker: span.raw_marker.clone(),
+                query: problem.to_string(),
+            });
+            continue;
+        }
+        let rendered = match kind {
+            ScanDocumentKind::Markdown => html_to_markdown(raw_html),
+            ScanDocumentKind::Rtf => html_to_rtf(raw_html),
+            ScanDocumentKind::Docx | ScanDocumentKind::Odt => String::new(),
+        };
+        if !rendered.is_empty() {
+            replacements.push((span.start, span.end, rendered));
+        }
+    }
+    replacements.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut output = content.to_owned();
+    for (start, end, replacement) in replacements {
+        if start <= end
+            && end <= output.len()
+            && output.is_char_boundary(start)
+            && output.is_char_boundary(end)
+        {
+            output.replace_range(start..end, &replacement);
+        }
+    }
+
+    // Format and insert / append the bibliography if requested and non-empty.
+    let mut bibliography_inserted = false;
+    let mut used_placeholder = false;
+    if opts.include_bibliography {
+        let entries_html: Vec<String> = Some(formatted.entries)
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                formatted
+                    .bibliography
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|b| vec![b.to_owned()])
+            })
+            .unwrap_or_default();
+
+        if !entries_html.is_empty() {
+            match kind {
+                ScanDocumentKind::Markdown => {
+                    let bib_md = entries_html
+                        .iter()
+                        .map(|h| html_to_markdown(h))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    if !bib_md.is_empty() {
+                        if let Some(new_out) = replace_markdown_bib_placeholder(&output, &bib_md)
+                        {
+                            output = new_out;
+                            used_placeholder = true;
+                            bibliography_inserted = true;
+                        } else {
+                            if !output.ends_with('\n') {
+                                output.push('\n');
+                            }
+                            output.push_str("\n## References\n\n");
+                            output.push_str(&bib_md);
+                            output.push('\n');
+                            bibliography_inserted = true;
+                        }
+                    }
+                }
+                ScanDocumentKind::Rtf => {
+                    let bib_rtf = entries_html
+                        .iter()
+                        .map(|h| html_to_rtf(h))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\\par\\pard ");
+                    if !bib_rtf.is_empty() {
+                        if let Some(new_out) = replace_rtf_bib_placeholder(&output, &bib_rtf) {
+                            output = new_out;
+                            used_placeholder = true;
+                            bibliography_inserted = true;
+                        } else if let Some(last_brace) = output.rfind('}') {
+                            let block = format!(
+                                "\\par\\pard {{\\b References}}\\par\\pard {bib_rtf}\\par\n"
+                            );
+                            output.insert_str(last_brace, &block);
+                            bibliography_inserted = true;
+                        }
+                    }
+                }
+                ScanDocumentKind::Docx | ScanDocumentKind::Odt => {}
+            }
+        }
+    }
+
+    Ok(ScanDocumentResult {
+        kind,
+        output,
+        total_clusters: scanned.len(),
+        matched_clusters,
+        partial_clusters,
+        unmatched_markers,
+        bibliography_inserted,
+        used_placeholder,
+        preview,
+    })
 }
 
 fn replace_markdown_bib_placeholder(doc: &str, bib_md: &str) -> Option<String> {
@@ -2109,6 +2099,7 @@ fn replace_rtf_bib_placeholder(doc: &str, bib_rtf: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zn_cite_runtime::CiteRuntime;
     use serde_json::json;
 
     fn sample_library() -> Vec<Value> {
@@ -2197,9 +2188,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
 
 {{BIBLIOGRAPHY}}
 ";
-        let res = rt
-            .scan_and_format_document(
-                md,
+        let res = scan_and_format_document(&rt, md,
                 &lib,
                 Some(Path::new("draft.md")),
                 &ScanDocumentOptions {
@@ -2242,9 +2231,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         let lib = sample_library();
         let md = "First [@jones2021]. Missing [@doesnotexist]. Second [@smith2020a]. Repeat [@jones2021].";
 
-        let res = rt
-            .scan_and_format_document(
-                md,
+        let res = scan_and_format_document(&rt, md,
                 &lib,
                 Some(Path::new("paper.md")),
                 &ScanDocumentOptions {
@@ -2276,9 +2263,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         let lib = sample_library();
         let md = "Note one [@smith2020a, p. 101]. Note two [@smith2020a, p. 105].";
 
-        let res = rt
-            .scan_and_format_document(
-                md,
+        let res = scan_and_format_document(&rt, md,
                 &lib,
                 Some(Path::new("notes.md")),
                 &ScanDocumentOptions {
@@ -2326,9 +2311,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         let rtf = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Times New Roman;}}\n\
 \\pard Results \\{M\\u252?ller, \\cf1 2024 #muller2024\\} and [@muller2024, p. 48].\\par\n}";
 
-        let res = rt
-            .scan_and_format_document(
-                rtf,
+        let res = scan_and_format_document(&rt, rtf,
                 &lib,
                 Some(Path::new("manuscript.rtf")),
                 &ScanDocumentOptions {
@@ -2379,8 +2362,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
             style_id: "ieee".into(),
             ..ScanDocumentOptions::default()
         };
-        let res = CiteRuntime::new()
-            .scan_and_format_document(note, &sample_library(), Some(Path::new("n.md")), &options)
+        let res = scan_and_format_document(&CiteRuntime::new(), note, &sample_library(), Some(Path::new("n.md")), &options)
             .expect("scan note");
         assert_eq!((res.total_clusters, res.matched_clusters), (3, 2));
         assert_eq!(res.unmatched_markers.len(), 1);
@@ -2416,8 +2398,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
     }
 
     fn scan_apa(rt: &CiteRuntime, doc: &str, path: &str) -> ScanDocumentResult {
-        rt.scan_and_format_document(
-            doc,
+        scan_and_format_document(rt, doc,
             &sample_library(),
             Some(Path::new(path)),
             &ScanDocumentOptions {
@@ -2446,8 +2427,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
             assert_eq!(res.preview[0].matched_keys.len(), 1);
             assert_eq!(res.preview[0].unmatched_queries, vec!["missing".to_owned()]);
 
-            let preview = rt.preview_scan_document(
-                &doc,
+            let preview = preview_scan_document(&doc,
                 &sample_library(),
                 Some(Path::new("mixed.md")),
                 None,
@@ -2531,9 +2511,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         let lib = sample_library();
 
         let md = "Text [@smith2020a].\n\n<!-- ZINC_BIBLIOGRAPHY -->\n";
-        let md_res = rt
-            .scan_and_format_document(
-                md,
+        let md_res = scan_and_format_document(&rt, md,
                 &lib,
                 Some(Path::new("a.md")),
                 &ScanDocumentOptions {
@@ -2550,9 +2528,7 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         assert!(md_res.output.contains("First study on hepatic resection"));
 
         let rtf = "{\\rtf1\\ansi\\pard Claim \\{Smith, 2020 #smith2020a\\}.\\par \\{\\{BIBLIOGRAPHY\\}\\}\\par}";
-        let rtf_res = rt
-            .scan_and_format_document(
-                rtf,
+        let rtf_res = scan_and_format_document(&rt, rtf,
                 &lib,
                 Some(Path::new("a.rtf")),
                 &ScanDocumentOptions {

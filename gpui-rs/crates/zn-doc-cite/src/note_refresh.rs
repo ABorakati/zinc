@@ -26,8 +26,8 @@ use crate::doc_scanner::{
     LibraryIndex, ScannedCitationItem, markdown_from_html, parse_pandoc_cluster_inner,
 };
 use crate::universal_cite::{UniversalCiteItem, ZN_CITE_HREF_PREFIX, decode_zn_cite_href};
-use crate::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
+use zn_cite_format::{
+    CiteCluster, CiteClusterItem, CiteFormatter, CiteOutputFormat, CiteRuntimeEngine, FormatRequest,
 };
 
 const LINK_MARK: &str = ZN_CITE_HREF_PREFIX;
@@ -63,7 +63,7 @@ impl<'a> NoteLibrary<'a> {
         }
     }
 
-    /// Have [`CiteRuntime::refresh_note`] give up without a result soon after `stop` is set. A note
+    /// Have [`refresh_note`] give up without a result soon after `stop` is set. A note
     /// with thousands of new citations takes some seconds.
     pub fn until(self, stop: &'a AtomicBool) -> Self {
         Self {
@@ -145,7 +145,7 @@ impl fmt::Display for NoteProblem {
     }
 }
 
-/// What [`CiteRuntime::refresh_note`] found.
+/// What [`refresh_note`] found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoteRefresh {
     /// The new text of the note; `None` when it is up to date.
@@ -157,7 +157,7 @@ pub struct NoteRefresh {
     pub problems: Vec<NoteProblem>,
 }
 
-/// Whether `text` can hold anything [`CiteRuntime::refresh_note`] would change. Cheap enough to ask
+/// Whether `text` can hold anything [`refresh_note`] would change. Cheap enough to ask
 /// of every note in a vault.
 pub fn note_may_be_maintained(text: &str) -> bool {
     text.contains(LINK_MARK) || text.contains(LIST_PLACEHOLDER) || text.contains(LIST_START)
@@ -243,199 +243,199 @@ impl NoteScan {
     }
 }
 
-impl CiteRuntime {
-    /// Bring the citation links and reference lists of `note` up to date with `library`, in
-    /// `default_style` or the style the note's own properties name (`zinc-style` or `csl`).
-    pub fn refresh_note(
-        &self,
-        note: &str,
-        library: &NoteLibrary<'_>,
-        default_style: &str,
-    ) -> Result<NoteRefresh> {
-        if !note_may_be_maintained(note) {
-            return Ok(NoteRefresh::default());
-        }
-        let mut scan = scan_note(note);
-        let has_links = scan.citations.iter().any(|c| c.is_link);
-        let mut out = NoteRefresh {
-            maintained: has_links || !scan.lists.is_empty(),
-            citations: scan.citations.len(),
-            text: None,
-            problems: std::mem::take(&mut scan.problems),
-        };
-        // An empty library is one that is still loading or was opened by mistake.
-        if !out.maintained || library.empty {
-            return Ok(out);
-        }
-        if scan.citations.len() > MAX_CITATIONS || scan.lists.len() > MAX_LISTS {
-            out.problems.push(NoteProblem::TooMuch);
-            return Ok(out);
-        }
-        let style = scan.style.as_deref().unwrap_or(default_style);
-        let Ok(summary) = self.style_summary(style, None) else {
-            out.problems
-                .push(NoteProblem::UnknownStyle(style.to_owned()));
-            return Ok(out);
-        };
+/// Bring the citation links and reference lists of `note` up to date with `library`, in
+/// `default_style` or the style the note's own properties name (`zinc-style` or `csl`).
+pub fn refresh_note(
+    runtime: &dyn CiteFormatter,
+    note: &str,
+    library: &NoteLibrary<'_>,
+    default_style: &str,
+) -> Result<NoteRefresh> {
+    if !note_may_be_maintained(note) {
+        return Ok(NoteRefresh::default());
+    }
+    let mut scan = scan_note(note);
+    let has_links = scan.citations.iter().any(|c| c.is_link);
+    let mut out = NoteRefresh {
+        maintained: has_links || !scan.lists.is_empty(),
+        citations: scan.citations.len(),
+        text: None,
+        problems: std::mem::take(&mut scan.problems),
+    };
+    // An empty library is one that is still loading or was opened by mistake.
+    if !out.maintained || library.empty {
+        return Ok(out);
+    }
+    if scan.citations.len() > MAX_CITATIONS || scan.lists.len() > MAX_LISTS {
+        out.problems.push(NoteProblem::TooMuch);
+        return Ok(out);
+    }
+    let style = scan.style.as_deref().unwrap_or(default_style);
+    let Ok(summary) = runtime.doc_style(style, None) else {
+        out.problems
+            .push(NoteProblem::UnknownStyle(style.to_owned()));
+        return Ok(out);
+    };
 
-        let mut clusters: Vec<CiteCluster> = Vec::with_capacity(scan.citations.len());
-        // For each cluster, the citation whose link text it replaces.
-        let mut links: Vec<Option<usize>> = Vec::with_capacity(scan.citations.len());
-        let mut cited: HashSet<String> = HashSet::new();
-        let mut cited_values: Vec<Value> = Vec::new();
-        let mut unknown = false;
-        let mut lines = LineCounter::new(note);
-        for (at, citation) in scan.citations.iter().enumerate() {
-            let mut items = Vec::with_capacity(citation.items.len());
-            let mut complete = true;
-            for NoteItem { keys, cite } in &citation.items {
-                let found = keys.iter().find_map(|key| library.index.resolve_key(key));
-                let Some(found) = found else {
-                    complete = false;
-                    out.problems.push(NoteProblem::UnknownKey {
-                        line: lines.line_at(citation.span.start),
-                        key: keys.last().cloned().unwrap_or_default(),
-                    });
-                    continue;
-                };
-                if cited.insert(found.item_key.clone()) {
-                    cited_values.push(found.value.clone());
-                }
-                items.push(CiteClusterItem {
-                    id: found.item_key.clone(),
-                    ..cite.clone()
+    let mut clusters: Vec<CiteCluster> = Vec::with_capacity(scan.citations.len());
+    // For each cluster, the citation whose link text it replaces.
+    let mut links: Vec<Option<usize>> = Vec::with_capacity(scan.citations.len());
+    let mut cited: HashSet<String> = HashSet::new();
+    let mut cited_values: Vec<Value> = Vec::new();
+    let mut unknown = false;
+    let mut lines = LineCounter::new(note);
+    for (at, citation) in scan.citations.iter().enumerate() {
+        let mut items = Vec::with_capacity(citation.items.len());
+        let mut complete = true;
+        for NoteItem { keys, cite } in &citation.items {
+            let found = keys.iter().find_map(|key| library.index.resolve_key(key));
+            let Some(found) = found else {
+                complete = false;
+                out.problems.push(NoteProblem::UnknownKey {
+                    line: lines.line_at(citation.span.start),
+                    key: keys.last().cloned().unwrap_or_default(),
                 });
+                continue;
+            };
+            if cited.insert(found.item_key.clone()) {
+                cited_values.push(found.value.clone());
             }
-            unknown |= !complete;
-            if items.is_empty() {
+            items.push(CiteClusterItem {
+                id: found.item_key.clone(),
+                ..cite.clone()
+            });
+        }
+        unknown |= !complete;
+        if items.is_empty() {
+            continue;
+        }
+        clusters.push(CiteCluster {
+            id: format!("note-{}", clusters.len() + 1),
+            items,
+            note_index: (summary.class == "note").then(|| clusters.len() as u32 + 1),
+            unsorted: false,
+        });
+        // Leaving out a source that is not in the library would lose it from the text.
+        links.push((complete && citation.link.is_some()).then_some(at));
+    }
+    // Nothing resolves: this is another library, not a note that lost all its sources.
+    if clusters.is_empty() && unknown {
+        return Ok(out);
+    }
+
+    let mut edits: Vec<(Target, String)> = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    if !clusters.is_empty() {
+        let formatted = runtime.format_clusters(&FormatRequest {
+            session: "note-refresh",
+            style_id: style,
+            locale: None,
+            format: CiteOutputFormat::Html,
+            engine: CiteRuntimeEngine::CiteprocRs,
+            items: &cited_values,
+            clusters: &clusters,
+            bibliography: !scan.lists.is_empty(),
+        })?;
+        let mut alone = AloneTexts::new();
+        let mut lines = LineCounter::new(note);
+        let citations = formatted.citations;
+        for ((at, html), cluster) in links.iter().zip(citations).zip(&clusters) {
+            if library.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                return Ok(out);
+            }
+            let Some(at) = *at else { continue };
+            let Some(link) = &scan.citations[at].link else { continue };
+            let fresh = note_markdown(&html);
+            if fresh.is_empty() {
                 continue;
             }
-            clusters.push(CiteCluster {
-                id: format!("note-{}", clusters.len() + 1),
-                items,
-                note_index: (summary.class == "note").then(|| clusters.len() as u32 + 1),
-                unsorted: false,
+            let edit = link_edit(note, link, &fresh, || {
+                let shown = link.shown();
+                is_shown_alone(runtime, shown, style, None, &cited_values, &cluster.items, &mut alone)
             });
-            // Leaving out a source that is not in the library would lose it from the text.
-            links.push((complete && citation.link.is_some()).then_some(at));
-        }
-        // Nothing resolves: this is another library, not a note that lost all its sources.
-        if clusters.is_empty() && unknown {
-            return Ok(out);
-        }
-
-        let mut edits: Vec<(Target, String)> = Vec::new();
-        let mut entries: Vec<String> = Vec::new();
-        if !clusters.is_empty() {
-            let formatted = self.format_document_once(
-                &CiteSessionKey::new("note-refresh", style, None, CiteOutputFormat::Html),
-                CiteRuntimeEngine::CiteprocRs,
-                &cited_values,
-                &clusters,
-                &[],
-                !scan.lists.is_empty(),
-            )?;
-            let mut alone = AloneTexts::new();
-            let mut lines = LineCounter::new(note);
-            let citations = formatted.citations.unwrap_or_default();
-            for ((at, html), cluster) in links.iter().zip(citations).zip(&clusters) {
-                if library.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
-                    return Ok(out);
-                }
-                let Some(at) = *at else { continue };
-                let Some(link) = &scan.citations[at].link else { continue };
-                let fresh = note_markdown(&html);
-                if fresh.is_empty() {
-                    continue;
-                }
-                let edit = link_edit(note, link, &fresh, || {
-                    let shown = link.shown();
-                    self.is_shown_alone(shown, style, None, &cited_values, &cluster.items, &mut alone)
-                });
-                let line = lines.line_at(link.text.start);
-                match edit {
-                    LinkEdit::UpToDate => {}
-                    LinkEdit::Write(text) => edits.push((Target::Link(at), text)),
-                    LinkEdit::Edited => out.problems.push(NoteProblem::EditedLink { line }),
-                    LinkEdit::Foreign => out.problems.push(NoteProblem::ForeignLinkText {
-                        line,
-                        style: summary.title.clone(),
-                    }),
-                }
-            }
-            entries = formatted
-                .bibliography_detail
-                .map(|detail| detail.entries)
-                .unwrap_or_default()
-                .iter()
-                .map(|entry| note_markdown(&entry.html))
-                .filter(|entry| !entry.is_empty())
-                .collect();
-        }
-        let eol = match note.find('\n') {
-            Some(at) if note[..at].ends_with('\r') => "\r\n",
-            _ => "\n",
-        };
-        let mut lines = LineCounter::new(note);
-        for (at, slot) in scan.lists.iter().enumerate() {
-            match list_edit(note, slot, &entries, eol) {
-                ListEdit::UpToDate => {}
-                ListEdit::Edited => out.problems.push(NoteProblem::EditedList {
-                    line: lines.line_at(slot.span.start),
+            let line = lines.line_at(link.text.start);
+            match edit {
+                LinkEdit::UpToDate => {}
+                LinkEdit::Write(text) => edits.push((Target::Link(at), text)),
+                LinkEdit::Edited => out.problems.push(NoteProblem::EditedLink { line }),
+                LinkEdit::Foreign => out.problems.push(NoteProblem::ForeignLinkText {
+                    line,
+                    style: summary.title.clone(),
                 }),
-                ListEdit::Write(text) => edits.push((Target::List(at), text)),
             }
         }
-        if edits.is_empty() {
-            return Ok(out);
-        }
-        out.text = apply_edits(note, &scan, &edits);
-        if out.text.is_none() {
-            out.problems.push(NoteProblem::Unsafe);
-        }
-        Ok(out)
+        entries = formatted
+            .entries
+            .iter()
+            .map(|entry| note_markdown(entry))
+            .filter(|entry| !entry.is_empty())
+            .collect();
     }
+    let eol = match note.find('\n') {
+        Some(at) if note[..at].ends_with('\r') => "\r\n",
+        _ => "\n",
+    };
+    let mut lines = LineCounter::new(note);
+    for (at, slot) in scan.lists.iter().enumerate() {
+        match list_edit(note, slot, &entries, eol) {
+            ListEdit::UpToDate => {}
+            ListEdit::Edited => out.problems.push(NoteProblem::EditedList {
+                line: lines.line_at(slot.span.start),
+            }),
+            ListEdit::Write(text) => edits.push((Target::List(at), text)),
+        }
+    }
+    if edits.is_empty() {
+        return Ok(out);
+    }
+    out.text = apply_edits(note, &scan, &edits);
+    if out.text.is_none() {
+        out.problems.push(NoteProblem::Unsafe);
+    }
+    Ok(out)
+}
 
-    /// Whether `shown` is what Zinc writes for a citation of `items` that stands on its own, as one
-    /// pasted from the citation picker does: `[1]` wherever it goes, `(Smith, 2020)` before there is
-    /// a 2020b.
-    pub(crate) fn is_shown_alone(
-        &self,
-        shown: &str,
-        style: &str,
-        locale: Option<&str>,
-        values: &[Value],
-        items: &[CiteClusterItem],
-        alone: &mut AloneTexts,
-    ) -> bool {
-        let text = alone.entry(format!("{items:?}")).or_insert_with(|| {
-            let values: Vec<Value> = values
-                .iter()
-                .filter(|value| {
-                    let key = value.get("key").or_else(|| value.get("id")).and_then(Value::as_str);
-                    items.iter().any(|item| key.map(str::trim) == Some(item.id.as_str()))
-                })
-                .cloned()
-                .collect();
-            let cluster = CiteCluster {
-                id: "alone".to_owned(),
-                items: items.to_vec(),
-                note_index: None,
-                unsorted: false,
-            };
-            let formatted = self.format_document_once(
-                &CiteSessionKey::new("note-refresh-alone", style, locale, CiteOutputFormat::Html),
-                CiteRuntimeEngine::CiteprocRs,
-                &values,
-                &[cluster],
-                &[],
-                false,
-            );
-            let html = formatted.ok()?.citations?.into_iter().next()?;
-            Some(ShownText::of(&note_markdown(&html)).look)
+/// Whether `shown` is what Zinc writes for a citation of `items` that stands on its own, as one
+/// pasted from the citation picker does: `[1]` wherever it goes, `(Smith, 2020)` before there is
+/// a 2020b.
+pub(crate) fn is_shown_alone(
+    runtime: &dyn CiteFormatter,
+    shown: &str,
+    style: &str,
+    locale: Option<&str>,
+    values: &[Value],
+    items: &[CiteClusterItem],
+    alone: &mut AloneTexts,
+) -> bool {
+    let text = alone.entry(format!("{items:?}")).or_insert_with(|| {
+        let values: Vec<Value> = values
+            .iter()
+            .filter(|value| {
+                let key = value.get("key").or_else(|| value.get("id")).and_then(Value::as_str);
+                items.iter().any(|item| key.map(str::trim) == Some(item.id.as_str()))
+            })
+            .cloned()
+            .collect();
+        let cluster = CiteCluster {
+            id: "alone".to_owned(),
+            items: items.to_vec(),
+            note_index: None,
+            unsorted: false,
+        };
+        let formatted = runtime.format_clusters(&FormatRequest {
+            session: "note-refresh-alone",
+            style_id: style,
+            locale: locale,
+            format: CiteOutputFormat::Html,
+            engine: CiteRuntimeEngine::CiteprocRs,
+            items: &values,
+            clusters: &[cluster],
+            bibliography: false,
         });
-        text.as_deref().is_some_and(|written| is_same_text(shown, written))
-    }
+        let html = formatted.ok()?.citations.into_iter().next()?;
+        Some(ShownText::of(&note_markdown(&html)).look)
+    });
+    text.as_deref().is_some_and(|written| is_same_text(shown, written))
 }
 
 /// How `link` in `note` becomes `fresh`, the citation as it should read now. Only a text Zinc wrote
@@ -1426,6 +1426,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use zn_cite_runtime::CiteRuntime;
 
     fn library() -> Vec<Value> {
         let article = |key: &str, citekey: &str, last: &str, title: &str, year: &str| {
@@ -1444,8 +1445,7 @@ mod tests {
 
     fn refresh_in(note: &str, style: &str) -> NoteRefresh {
         let items = library();
-        CiteRuntime::new()
-            .refresh_note(note, &NoteLibrary::new(&items), style)
+        refresh_note(&CiteRuntime::new(), note, &NoteLibrary::new(&items), style)
             .expect("refresh note")
     }
 
@@ -1499,7 +1499,7 @@ mod tests {
                 let same = refresh_in(&mine, style);
                 assert_eq!((same.text, same.problems), (None, vec![NoteProblem::EditedLink { line: 1 }]));
             }
-            let corrected = runtime.refresh_note(&mine, &NoteLibrary::new(&library_items), "apa").unwrap();
+            let corrected = refresh_note(&runtime, &mine, &NoteLibrary::new(&library_items), "apa").unwrap();
             assert_eq!(corrected.text, None);
         }
         // Its source still counts.
@@ -1519,7 +1519,7 @@ mod tests {
         }
         let mut items = library();
         items[0]["date"] = json!("2019");
-        let corrected = runtime.refresh_note(&note, &NoteLibrary::new(&items), "apa").unwrap();
+        let corrected = refresh_note(&runtime, &note, &NoteLibrary::new(&items), "apa").unwrap();
         assert!(corrected.text.unwrap().starts_with("[(Smith, 2019)](#zn-cite:"));
     }
 
@@ -1555,9 +1555,9 @@ mod tests {
         }
         let runtime = CiteRuntime::new();
         let refresh = |note: &str, items: &[Value], style: &str| {
-            let result = runtime.refresh_note(note, &NoteLibrary::new(items), style).unwrap();
+            let result = refresh_note(&runtime, note, &NoteLibrary::new(items), style).unwrap();
             if let Some(text) = &result.text {
-                assert_eq!(runtime.refresh_note(text, &NoteLibrary::new(items), style).unwrap().text, None);
+                assert_eq!(refresh_note(&runtime, text, &NoteLibrary::new(items), style).unwrap().text, None);
             }
             result
         };
@@ -1781,10 +1781,10 @@ mod tests {
         let runtime = CiteRuntime::new();
         let note = "[x](#zn-cite:442695:v1:odd)\n\n{{BIBLIOGRAPHY}}\n";
         for style in ["apa", "ieee", "chicago-note-bibliography"] {
-            let first = runtime.refresh_note(note, &library, style).unwrap();
+            let first = refresh_note(&runtime, note, &library, style).unwrap();
             let text = first.text.expect("the list is filled");
             assert_eq!(text.matches("<!--").count(), 2, "{text}");
-            let second = runtime.refresh_note(&text, &library, style).unwrap();
+            let second = refresh_note(&runtime, &text, &library, style).unwrap();
             assert_eq!((second.text, second.problems), (None, Vec::new()), "{text}");
         }
     }
@@ -1875,12 +1875,12 @@ mod tests {
             for _ in 0..2 + random.below(24) {
                 note.push_str(pieces[random.below(pieces.len())]);
             }
-            let result = runtime.refresh_note(&note, &library, "apa").unwrap();
+            let result = refresh_note(&runtime, &note, &library, "apa").unwrap();
             assert!(!result.problems.contains(&NoteProblem::Unsafe) || result.text.is_none());
             let Some(text) = result.text else { continue };
             // The list markers among the pieces are themselves a list Zinc may fill.
             if note.contains("ZINC_BIBLIOGRAPHY") {
-                let again = runtime.refresh_note(&text, &library, "apa").unwrap();
+                let again = refresh_note(&runtime, &text, &library, "apa").unwrap();
                 assert_eq!(again.text, None, "seed {seed}: {note:?}\n{text:?}");
                 continue;
             }
@@ -1889,7 +1889,7 @@ mod tests {
             };
             links += new_links;
             lists += new_lists;
-            let again = runtime.refresh_note(&text, &library, "apa").unwrap();
+            let again = refresh_note(&runtime, &text, &library, "apa").unwrap();
             assert_eq!(again.text, None, "seed {seed}: {note:?}\n{text:?}");
         }
         assert!(links > 500 && lists > 200, "{links} links, {lists} lists");
@@ -1936,13 +1936,13 @@ mod tests {
         let library = NoteLibrary::new(&items);
         let runtime = CiteRuntime::new();
         let note: String = (0..260).map(|n| format!("[\\[1\\]](#zn-cite:v1:k{n})\n")).collect();
-        let result = runtime.refresh_note(&note, &library, "ieee").unwrap();
+        let result = refresh_note(&runtime, &note, &library, "ieee").unwrap();
         let text = result.text.expect("the note changes");
         for (n, line) in text.lines().enumerate() {
             assert!(line.starts_with(&format!("[\\[{}\\]](#zn-cite:", n + 1)), "{line}");
         }
         assert_eq!(result.problems, []);
-        assert_eq!(runtime.refresh_note(&text, &library, "ieee").unwrap().text, None);
+        assert_eq!(refresh_note(&runtime, &text, &library, "ieee").unwrap().text, None);
     }
 
     #[test]
@@ -1957,7 +1957,7 @@ mod tests {
         let library = NoteLibrary::new(&items).until(&stop);
         let runtime = CiteRuntime::new();
         std::thread::scope(|scope| {
-            let refresh = scope.spawn(|| runtime.refresh_note(&note, &library, "apa").unwrap());
+            let refresh = scope.spawn(|| refresh_note(&runtime, &note, &library, "apa").unwrap());
             std::thread::sleep(std::time::Duration::from_millis(900));
             assert!(!refresh.is_finished(), "too quick to test");
             stop.store(true, Ordering::Relaxed);
@@ -2022,7 +2022,7 @@ mod tests {
                     text.push_str("\n\n");
                 }
             }
-            let result = runtime.refresh_note(&note, &library, "apa").unwrap();
+            let result = refresh_note(&runtime, &note, &library, "apa").unwrap();
             let text = result.text.unwrap_or(note);
             assert_eq!(text, expected, "seed {seed}");
         }
@@ -2085,8 +2085,7 @@ mod tests {
         let other = [json!({"key": "OTHER", "citationKey": "other", "itemType": "book", "title": "O"})];
         let runtime = CiteRuntime::new();
         for items in [&other[..], &[]] {
-            let result = runtime
-                .refresh_note(&filled, &NoteLibrary::new(items), "apa")
+            let result = refresh_note(&runtime, &filled, &NoteLibrary::new(items), "apa")
                 .unwrap();
             assert_eq!(result.text, None);
         }

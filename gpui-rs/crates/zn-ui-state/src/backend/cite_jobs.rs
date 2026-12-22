@@ -10,7 +10,7 @@
 use super::universal_cite::write_clipboard;
 use super::*;
 use gpui::AppContext as _;
-use zn_cite_runtime::{UniversalCiteItem, wrap_citation_html_with_anchor};
+use zn_doc_cite::{UniversalCiteItem, wrap_citation_html_with_anchor};
 
 /// Which reference type (or library item) the Settings > Citations live preview formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

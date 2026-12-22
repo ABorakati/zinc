@@ -470,7 +470,7 @@ jobs:
           # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
           if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
             && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-(runtime|format)/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Citation/workspace files changed — running full zn-cite-runtime suite."
               echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
             else
@@ -885,7 +885,7 @@ jobs:
           # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
           if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
             && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-(runtime|format)/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Citation/workspace files changed — running full zn-cite-runtime suite."
               echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
             else

@@ -18,7 +18,7 @@ use super::{
     find_odt_bookmark_end, html_to_ooxml_runs, parse_citeproc_html_segments, parse_xml_tag_at,
     rpr_inner_xml, sdt_tag_value, skip_xml_special,
 };
-use crate::decode_html_entities;
+use zn_cite_format::decode_html_entities;
 use crate::universal_cite::{
     UniversalCiteItem, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, decode_zn_cite_href,
 };

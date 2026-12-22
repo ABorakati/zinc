@@ -148,7 +148,7 @@ fn library_id(library: &str) -> u64 {
     if cfg!(windows) {
         key = key.to_lowercase();
     }
-    zn_services::fnv1a_hash(key.as_bytes())
+    zn_doc_cite::fnv1a_hash(key.as_bytes())
 }
 
 /// Ask the Zinc listening on `127.0.0.1:{port}` to bring its window to the front. `true` only when

@@ -39,6 +39,8 @@ zn-ops.workspace = true
 zn-zport.workspace = true
 zn-ui-webview = { path = "../zn-ui-webview" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-cite-format = { path = "../zn-cite-format" }
+zn-doc-cite = { path = "../zn-doc-cite" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 zn-plugin-sup.workspace = true
 zn-services = { path = "../zn-services" }

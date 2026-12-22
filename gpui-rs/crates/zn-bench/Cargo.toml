@@ -16,6 +16,7 @@ zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
 zn-ops.workspace = true
+zn-cite-format = { path = "../zn-cite-format" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-services = { path = "../zn-services" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }

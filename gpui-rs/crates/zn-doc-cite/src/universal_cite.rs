@@ -13,9 +13,8 @@ use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-    html_to_plain_text,
+use zn_cite_format::{
+    CiteCluster, CiteClusterItem, CiteFormatter, CiteOutputFormat, CiteRuntimeEngine, FormatRequest, html_to_plain_text,
 };
 
 /// Output mode selected in the Universal Floating Citation Picker.
@@ -901,170 +900,145 @@ pub fn wrap_citation_html_with_anchor(formatted_html: &str, items: &[UniversalCi
     format!(r#"<a href="{href}" style="color:inherit;text-decoration:none;">{text}</a>"#)
 }
 
-impl CiteRuntime {
-    /// Format a citation cluster in any [`UniversalCiteFormat`].
-    ///
-    /// - For [`UniversalCiteFormat::Formatted`] and [`UniversalCiteFormat::Bibliography`], runs
-    ///   through `citeproc-rs` and returns both plain text and rich HTML suitable for pasting into
-    ///   Google Docs, Notion, Word, Apple Pages, or email.
-    /// - For `LaTeX`, `Pandoc`, and `Scannable`, formats synchronously without invoking CSL.
-    pub fn format_universal_cluster(
-        &self,
-        items_json: &[Value],
-        cluster_items: &[UniversalCiteItem],
-        opts: &UniversalCiteOptions,
-    ) -> Result<UniversalCiteOutput> {
-        if cluster_items.is_empty() {
-            return Err(anyhow!("cannot format an empty citation cluster"));
+/// Format a citation cluster in any [`UniversalCiteFormat`].
+///
+/// - For [`UniversalCiteFormat::Formatted`] and [`UniversalCiteFormat::Bibliography`], runs
+///   through `citeproc-rs` and returns both plain text and rich HTML suitable for pasting into
+///   Google Docs, Notion, Word, Apple Pages, or email.
+/// - For `LaTeX`, `Pandoc`, and `Scannable`, formats synchronously without invoking CSL.
+pub fn format_universal_cluster(
+    runtime: &dyn CiteFormatter,
+    items_json: &[Value],
+    cluster_items: &[UniversalCiteItem],
+    opts: &UniversalCiteOptions,
+) -> Result<UniversalCiteOutput> {
+    if cluster_items.is_empty() {
+        return Err(anyhow!("cannot format an empty citation cluster"));
+    }
+    match opts.format {
+        UniversalCiteFormat::Latex => Ok(UniversalCiteOutput {
+            plain: format_latex_cluster(cluster_items, &opts.latex_command),
+            html: None,
+        }),
+        UniversalCiteFormat::Pandoc => Ok(UniversalCiteOutput {
+            plain: format_pandoc_cluster(cluster_items),
+            html: None,
+        }),
+        UniversalCiteFormat::Scannable => Ok(UniversalCiteOutput {
+            plain: format_scannable_cluster(cluster_items),
+            html: None,
+        }),
+        UniversalCiteFormat::PlainText => {
+            let cluster = CiteCluster {
+                id: "universal-1".to_owned(),
+                items: cluster_items
+                    .iter()
+                    .map(UniversalCiteItem::to_cite_cluster_item)
+                    .collect(),
+                note_index: None,
+                unsorted: false,
+            };
+            let text_res = runtime.format_clusters(&FormatRequest {
+                session: "universal-picker",
+                style_id: &opts.style_id,
+                locale: opts.locale.as_deref(),
+                format: CiteOutputFormat::Text,
+                engine: CiteRuntimeEngine::CiteprocRs,
+                items: items_json,
+                clusters: std::slice::from_ref(&cluster),
+                bibliography: false,
+            })?;
+            let plain = text_res
+                .citations
+                .first()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            Ok(UniversalCiteOutput { plain, html: None })
         }
-        match opts.format {
-            UniversalCiteFormat::Latex => Ok(UniversalCiteOutput {
-                plain: format_latex_cluster(cluster_items, &opts.latex_command),
-                html: None,
-            }),
-            UniversalCiteFormat::Pandoc => Ok(UniversalCiteOutput {
-                plain: format_pandoc_cluster(cluster_items),
-                html: None,
-            }),
-            UniversalCiteFormat::Scannable => Ok(UniversalCiteOutput {
-                plain: format_scannable_cluster(cluster_items),
-                html: None,
-            }),
-            UniversalCiteFormat::PlainText => {
-                let cluster = CiteCluster {
-                    id: "universal-1".to_owned(),
-                    items: cluster_items
-                        .iter()
-                        .map(UniversalCiteItem::to_cite_cluster_item)
-                        .collect(),
-                    note_index: None,
-                    unsorted: false,
-                };
-                let text_key = CiteSessionKey::new(
-                    "universal-picker",
-                    &opts.style_id,
-                    opts.locale.as_deref(),
-                    CiteOutputFormat::Text,
-                );
-                let text_res = self.format_document_once(
-                    &text_key,
-                    CiteRuntimeEngine::CiteprocRs,
-                    items_json,
-                    std::slice::from_ref(&cluster),
-                    &[],
-                    false,
-                )?;
-                let plain = text_res
-                    .citations
-                    .as_deref()
-                    .and_then(|c| c.first())
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_default();
-                Ok(UniversalCiteOutput { plain, html: None })
-            }
-            UniversalCiteFormat::Formatted => {
-                let cluster = CiteCluster {
-                    id: "universal-1".to_owned(),
-                    items: cluster_items
-                        .iter()
-                        .map(UniversalCiteItem::to_cite_cluster_item)
-                        .collect(),
-                    note_index: None,
-                    unsorted: false,
-                };
-                let html_key = CiteSessionKey::new(
-                    "universal-picker",
-                    &opts.style_id,
-                    opts.locale.as_deref(),
-                    CiteOutputFormat::Html,
-                );
-                let text_key = CiteSessionKey::new(
-                    "universal-picker",
-                    &opts.style_id,
-                    opts.locale.as_deref(),
-                    CiteOutputFormat::Text,
-                );
-                let html_res = self.format_document_once(
-                    &html_key,
-                    CiteRuntimeEngine::CiteprocRs,
-                    items_json,
-                    std::slice::from_ref(&cluster),
-                    &[],
-                    false,
-                )?;
-                let text_res = self.format_document_once(
-                    &text_key,
-                    CiteRuntimeEngine::CiteprocRs,
-                    items_json,
-                    std::slice::from_ref(&cluster),
-                    &[],
-                    false,
-                )?;
-                let raw_html = html_res
-                    .citations
-                    .as_deref()
-                    .and_then(|c| c.first())
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let plain = text_res
-                    .citations
-                    .as_deref()
-                    .and_then(|c| c.first())
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        raw_html
-                            .as_deref()
-                            .map(|h| html_to_plain_text(h).trim().to_owned())
-                    })
-                    .unwrap_or_default();
-                let html = raw_html.map(|h| wrap_citation_html_with_anchor(&h, cluster_items));
-                Ok(UniversalCiteOutput { plain, html })
-            }
-            UniversalCiteFormat::Bibliography => {
-                let item_ids: Vec<String> = cluster_items.iter().map(|i| i.id.clone()).collect();
-                let cluster = CiteCluster::from_ids("universal-bib-1", &item_ids);
-                let html_key = CiteSessionKey::new(
-                    "universal-picker-bib",
-                    &opts.style_id,
-                    opts.locale.as_deref(),
-                    CiteOutputFormat::Html,
-                );
-                let text_key = CiteSessionKey::new(
-                    "universal-picker-bib",
-                    &opts.style_id,
-                    opts.locale.as_deref(),
-                    CiteOutputFormat::Text,
-                );
-                let html_res = self.format_document_once(
-                    &html_key,
-                    CiteRuntimeEngine::CiteprocRs,
-                    items_json,
-                    std::slice::from_ref(&cluster),
-                    &[],
-                    true,
-                )?;
-                let text_res = self.format_document_once(
-                    &text_key,
-                    CiteRuntimeEngine::CiteprocRs,
-                    items_json,
-                    std::slice::from_ref(&cluster),
-                    &[],
-                    true,
-                )?;
-                let html = html_res
-                    .bibliography
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let plain = text_res
-                    .bibliography
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| html.as_deref().map(|h| html_to_plain_text(h).trim().to_owned()))
-                    .unwrap_or_default();
-                Ok(UniversalCiteOutput { plain, html })
-            }
+        UniversalCiteFormat::Formatted => {
+            let cluster = CiteCluster {
+                id: "universal-1".to_owned(),
+                items: cluster_items
+                    .iter()
+                    .map(UniversalCiteItem::to_cite_cluster_item)
+                    .collect(),
+                note_index: None,
+                unsorted: false,
+            };
+            let html_res = runtime.format_clusters(&FormatRequest {
+                session: "universal-picker",
+                style_id: &opts.style_id,
+                locale: opts.locale.as_deref(),
+                format: CiteOutputFormat::Html,
+                engine: CiteRuntimeEngine::CiteprocRs,
+                items: items_json,
+                clusters: std::slice::from_ref(&cluster),
+                bibliography: false,
+            })?;
+            let text_res = runtime.format_clusters(&FormatRequest {
+                session: "universal-picker",
+                style_id: &opts.style_id,
+                locale: opts.locale.as_deref(),
+                format: CiteOutputFormat::Text,
+                engine: CiteRuntimeEngine::CiteprocRs,
+                items: items_json,
+                clusters: std::slice::from_ref(&cluster),
+                bibliography: false,
+            })?;
+            let raw_html = html_res
+                .citations
+                .first()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let plain = text_res
+                .citations
+                .first()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    raw_html
+                        .as_deref()
+                        .map(|h| html_to_plain_text(h).trim().to_owned())
+                })
+                .unwrap_or_default();
+            let html = raw_html.map(|h| wrap_citation_html_with_anchor(&h, cluster_items));
+            Ok(UniversalCiteOutput { plain, html })
+        }
+        UniversalCiteFormat::Bibliography => {
+            let item_ids: Vec<String> = cluster_items.iter().map(|i| i.id.clone()).collect();
+            let cluster = CiteCluster::from_ids("universal-bib-1", &item_ids);
+            let html_res = runtime.format_clusters(&FormatRequest {
+                session: "universal-picker-bib",
+                style_id: &opts.style_id,
+                locale: opts.locale.as_deref(),
+                format: CiteOutputFormat::Html,
+                engine: CiteRuntimeEngine::CiteprocRs,
+                items: items_json,
+                clusters: std::slice::from_ref(&cluster),
+                bibliography: true,
+            })?;
+            let text_res = runtime.format_clusters(&FormatRequest {
+                session: "universal-picker-bib",
+                style_id: &opts.style_id,
+                locale: opts.locale.as_deref(),
+                format: CiteOutputFormat::Text,
+                engine: CiteRuntimeEngine::CiteprocRs,
+                items: items_json,
+                clusters: std::slice::from_ref(&cluster),
+                bibliography: true,
+            })?;
+            let html = html_res
+                .bibliography
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let plain = text_res
+                .bibliography
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| html.as_deref().map(|h| html_to_plain_text(h).trim().to_owned()))
+                .unwrap_or_default();
+            Ok(UniversalCiteOutput { plain, html })
         }
     }
 }
@@ -1072,6 +1046,7 @@ impl CiteRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zn_cite_runtime::CiteRuntime;
     use serde_json::json;
 
     fn sample_items_json() -> Vec<Value> {
@@ -1231,9 +1206,7 @@ mod tests {
             },
         ];
 
-        let plain_only = rt
-            .format_universal_cluster(
-                &items,
+        let plain_only = format_universal_cluster(&rt, &items,
                 &cluster,
                 &UniversalCiteOptions {
                     format: UniversalCiteFormat::PlainText,
@@ -1254,9 +1227,7 @@ mod tests {
             plain_only.html
         );
 
-        let formatted = rt
-            .format_universal_cluster(
-                &items,
+        let formatted = format_universal_cluster(&rt, &items,
                 &cluster,
                 &UniversalCiteOptions {
                     format: UniversalCiteFormat::Formatted,
@@ -1290,9 +1261,7 @@ mod tests {
             formatted.plain
         );
 
-        let bib = rt
-            .format_universal_cluster(
-                &items,
+        let bib = format_universal_cluster(&rt, &items,
                 &cluster,
                 &UniversalCiteOptions {
                     format: UniversalCiteFormat::Bibliography,

@@ -6,7 +6,8 @@
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use zn_cite_runtime::{CiteCluster, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey, ClusterRef};
+use zn_cite_format::{CiteCluster, CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, CiteSessionKey, ClusterRef};
 
 const APA: &str = include_str!("fixtures/apa.csl");
 const VANCOUVER: &str = include_str!("fixtures/vancouver.csl");

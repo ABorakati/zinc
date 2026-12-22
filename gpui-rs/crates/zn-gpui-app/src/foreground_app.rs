@@ -1,13 +1,13 @@
 //! Which app the user is writing in, asked just before the citation picker takes the focus.
 
-/// Id of the app in front, as `zn_cite_runtime::format_for_app` knows it: the program name on
+/// Id of the app in front, as `zn_doc_cite::format_for_app` knows it: the program name on
 /// Windows, the bundle id on macOS, the window class on X11. `None` when Zinc itself is in front,
 /// and always on Wayland, where apps are not told about each other.
 pub fn foreground_app() -> Option<String> {
     if std::env::var_os("ZN_AUTOMATION").is_some() || cfg!(test) {
         return None;
     }
-    let id = zn_cite_runtime::normalize_app_id(&platform::foreground_app()?);
+    let id = zn_doc_cite::normalize_app_id(&platform::foreground_app()?);
     (!id.is_empty() && !is_zinc(&id)).then_some(id)
 }
 

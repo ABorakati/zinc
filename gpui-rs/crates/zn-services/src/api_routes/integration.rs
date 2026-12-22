@@ -34,9 +34,8 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::http::{header, json_response, text_response};
 use zn_base::traits::SqlBackend;
 use zn_base::types::{ApiRequest, ApiResponse};
-use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteSessionKey, CiteSessionUpdate,
-};
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat};
+use zn_cite_runtime::{CiteRuntime, CiteSessionKey, CiteSessionUpdate};
 use zn_zport::integration::{
     handle_integration_request, html_to_runs, ClientCommand, DocCitationInput,
     FormatDocumentOutput, FormattedBibEntry, FormattedBibliography, IntegrationFormatter,

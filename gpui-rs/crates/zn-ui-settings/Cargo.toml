@@ -13,6 +13,8 @@ gpui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-cite-format = { path = "../zn-cite-format" }
+zn-doc-cite = { path = "../zn-doc-cite" }
 zn-services = { path = "../zn-services" }
 zn-base.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }

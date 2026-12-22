@@ -513,7 +513,7 @@ pub fn save_read_keys_atomic(_path: &Path, _keys: &HashSet<String>) -> std::io::
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_read_keys_atomic(path: &Path, keys: &HashSet<String>) -> std::io::Result<()> {
     let mut file = read_state::load_read_state(path).unwrap_or_else(|| read_state::ReadStateFile {
-        installed_at: zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms()),
+        installed_at: zn_base::util::format_iso_utc(zn_ops::maintenance::now_ms()),
         enabled: true,
         items: Default::default(),
     });

@@ -26,7 +26,8 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_cite::{
     hayagriva_clear_cache, hayagriva_format_doc_json, hayagriva_format_json, hayagriva_preview_json,
 };
-use zn_cite_runtime::{zotero_item_to_csl_json, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine};
+use zn_cite_runtime::{zotero_item_to_csl_json, CiteRuntime};
+use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
 use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_notes::{
     batch_html_to_markdown_json, html_to_markdown, markdown_to_html, note_plain_text_and_title,

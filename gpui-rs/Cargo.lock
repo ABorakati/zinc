@@ -10677,6 +10677,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "zn-base",
+ "zn-cite-format",
  "zn-cite-runtime",
  "zn-db",
  "zn-gpui-workspace-hack",
@@ -10701,6 +10702,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-cite-format"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "zn-cite-runtime"
 version = "0.1.0"
 dependencies = [
@@ -10711,18 +10721,17 @@ dependencies = [
  "instant",
  "js-sys",
  "log",
- "pulldown-cmark",
  "quick_cache",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "unicode-normalization",
  "ureq",
  "wasm-bindgen",
  "zip",
  "zn-base",
  "zn-bbt",
  "zn-cite",
+ "zn-cite-format",
  "zn-gpui-workspace-hack",
 ]
 
@@ -10824,6 +10833,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-doc-cite"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "pulldown-cmark",
+ "rustix",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
+ "zip",
+ "zn-base",
+ "zn-cite-format",
+ "zn-cite-runtime",
+]
+
+[[package]]
 name = "zn-epub"
 version = "0.1.0"
 dependencies = [
@@ -10858,8 +10885,10 @@ dependencies = [
  "x11rb",
  "zbus",
  "zn-base",
+ "zn-cite-format",
  "zn-cite-runtime",
  "zn-db",
+ "zn-doc-cite",
  "zn-gpui-workspace-hack",
  "zn-mcp",
  "zn-services",
@@ -11208,20 +11237,20 @@ dependencies = [
  "libc",
  "log",
  "quick_cache",
- "rustix",
  "serde",
  "serde_json",
  "tiny_http",
  "ureq",
  "velopack",
- "windows-sys 0.61.2",
  "zn-base",
  "zn-bbt",
+ "zn-cite-format",
  "zn-cite-runtime",
  "zn-connector",
  "zn-connector-host",
  "zn-core",
  "zn-db",
+ "zn-doc-cite",
  "zn-epub",
  "zn-gpui-workspace-hack",
  "zn-io",
@@ -11391,7 +11420,9 @@ dependencies = [
  "serde",
  "serde_json",
  "zn-base",
+ "zn-cite-format",
  "zn-cite-runtime",
+ "zn-doc-cite",
  "zn-gpui-workspace-hack",
  "zn-services",
  "zn-tts",
@@ -11410,9 +11441,11 @@ dependencies = [
  "serde_json",
  "zn-base",
  "zn-bbt",
+ "zn-cite-format",
  "zn-cite-runtime",
  "zn-connector",
  "zn-db",
+ "zn-doc-cite",
  "zn-gpui-workspace-hack",
  "zn-io",
  "zn-notes",
@@ -11444,8 +11477,10 @@ dependencies = [
  "zn-base",
  "zn-bbt",
  "zn-cite",
+ "zn-cite-format",
  "zn-cite-runtime",
  "zn-db",
+ "zn-doc-cite",
  "zn-gpui-app",
  "zn-gpui-workspace-hack",
  "zn-io",
@@ -11536,9 +11571,11 @@ dependencies = [
  "wit-component",
  "wit-parser",
  "zn-base",
+ "zn-cite-format",
  "zn-cite-runtime",
  "zn-connector",
  "zn-db",
+ "zn-doc-cite",
  "zn-gpui-workspace-hack",
  "zn-io",
  "zn-ops",

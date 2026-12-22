@@ -214,7 +214,7 @@ pub fn is_markdown_path(path: &Path) -> bool {
 /// Whether a document watched in `mode` is a note Zinc refreshes inside the file itself, leaving
 /// Pandoc citations as typed, instead of replacing its markers with formatted text.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn is_note_kept_in_place(path: &Path, mode: DocWatchMode) -> bool {
+pub fn is_note_kept_in_place(path: &Path, mode: DocWatchMode) -> bool {
     mode == DocWatchMode::InPlaceWhenUnlocked
         && (is_markdown_path(path)
             || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt")))
@@ -242,7 +242,7 @@ fn output_path_for_mode(source_path: &Path, mode: DocWatchMode) -> PathBuf {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn metadata_stamp(meta: &std::fs::Metadata) -> (u128, u64) {
+pub fn metadata_stamp(meta: &std::fs::Metadata) -> (u128, u64) {
     let mtime_nanos = meta
         .modified()
         .ok()

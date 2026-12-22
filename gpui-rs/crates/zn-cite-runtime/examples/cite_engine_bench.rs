@@ -7,9 +7,8 @@
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use zn_cite_runtime::{
-    CiteCluster, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey, ClusterRef,
-};
+use zn_cite_format::{CiteCluster, CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, CiteSessionKey, ClusterRef};
 
 fn status_kb(field: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status")

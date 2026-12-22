@@ -26,9 +26,8 @@ use crate::doc_scanner::{
 use crate::universal_cite::{
     UniversalCiteItem, decode_zn_cite_href, wrap_citation_html_with_anchor,
 };
-use crate::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-    decode_html_entities, html_to_plain_text,
+use zn_cite_format::{
+    CiteCluster, CiteClusterItem, CiteFormatter, CiteOutputFormat, CiteRuntimeEngine, FormatRequest, decode_html_entities, html_to_plain_text,
 };
 
 const ZN_BIB_START_COMMENT: &str = "<!-- zn-bib-start -->";
@@ -59,7 +58,7 @@ pub fn refresh_clipboard_citations(
     plain_in: &str,
     html_in: Option<&str>,
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<ClipboardRefreshResult> {
     if let Some(raw_html) = html_in
@@ -188,7 +187,7 @@ fn resolve_spans(spans: &[CitationSpan], library_items: &[Value]) -> ResolvedClu
 
 fn format_plan_with_runtime(
     mut plan: ResolvedClusterPlan,
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<(ResolvedClusterPlan, Vec<String>, Vec<String>)> {
     if plan.cite_clusters.is_empty() {
@@ -196,7 +195,7 @@ fn format_plan_with_runtime(
     }
 
     let is_note_style = runtime
-        .style_summary(&options.style_id, options.locale.as_deref())
+        .doc_style(&options.style_id, options.locale.as_deref())
         .map(|s| s.class == "note")
         .unwrap_or(false);
     if is_note_style {
@@ -205,28 +204,21 @@ fn format_plan_with_runtime(
         }
     }
 
-    let session_key = CiteSessionKey::new(
-        "clipboard-refresh",
-        &options.style_id,
-        options.locale.as_deref(),
-        CiteOutputFormat::Html,
-    );
-    let formatted = runtime.format_document_once(
-        &session_key,
-        CiteRuntimeEngine::CiteprocRs,
-        &plan.referenced_values,
-        &plan.cite_clusters,
-        &[],
-        options.include_bibliography,
-    )?;
+    let formatted = runtime.format_clusters(&FormatRequest {
+        session: "clipboard-refresh",
+        style_id: &options.style_id,
+        locale: options.locale.as_deref(),
+        format: CiteOutputFormat::Html,
+        engine: CiteRuntimeEngine::CiteprocRs,
+        items: &plan.referenced_values,
+        clusters: &plan.cite_clusters,
+        bibliography: options.include_bibliography,
+    })?;
 
-    let citations_html = formatted.citations.unwrap_or_default();
+    let citations_html = formatted.citations;
     let bib_entries_html: Vec<String> = if options.include_bibliography {
-        formatted
-            .bibliography_detail
-            .as_ref()
-            .map(|d| d.entries.iter().map(|e| e.html.clone()).collect())
-            .filter(|v: &Vec<String>| !v.is_empty())
+        Some(formatted.entries)
+            .filter(|v| !v.is_empty())
             .or_else(|| {
                 formatted
                     .bibliography
@@ -291,7 +283,7 @@ fn refresh_rich_html(
     stripped_html: &str,
     spans: Vec<CitationSpan>,
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<ClipboardRefreshResult> {
     let citations_found = spans.len();
@@ -362,7 +354,7 @@ fn refresh_rich_html(
 fn refresh_plain_text(
     plain_in: &str,
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<ClipboardRefreshResult> {
     let stripped_plain = strip_existing_plain_bibliography(plain_in);
@@ -1085,6 +1077,7 @@ fn rich_html_to_readable_plain(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zn_cite_runtime::CiteRuntime;
     use serde_json::json;
 
     fn sample_library() -> Vec<Value> {

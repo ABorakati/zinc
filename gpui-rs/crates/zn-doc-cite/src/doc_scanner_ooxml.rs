@@ -37,9 +37,8 @@ use crate::universal_cite::{
     UniversalCiteItem, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, decode_zn_cite_href,
     encode_zn_cite_href,
 };
-use crate::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-    decode_html_entities,
+use zn_cite_format::{
+    CiteCluster, CiteClusterItem, CiteFormatter, CiteOutputFormat, CiteRuntimeEngine, FormatRequest, decode_html_entities,
 };
 
 const DOCX_MAIN_XML: &str = "word/document.xml";
@@ -72,7 +71,7 @@ pub fn preview_docx_bytes(bytes: &[u8], library_items: &[Value]) -> Result<ScanP
 pub fn scan_docx_bytes(
     bytes: &[u8],
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
     let parts = DocxParts::read(bytes)?;
@@ -103,7 +102,7 @@ pub fn preview_odt_bytes(bytes: &[u8], library_items: &[Value]) -> Result<ScanPr
 pub fn scan_odt_bytes(
     bytes: &[u8],
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<u8>, ScanDocumentResult)> {
     let xml = read_zip_entry_utf8(bytes, ODT_CONTENT_XML)?;
@@ -563,7 +562,7 @@ fn resolve_detected_clusters(
 
 fn format_resolved_doc_plan(
     mut plan: ResolvedDocPlan,
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
     session_doc_id: &str,
 ) -> Result<(ResolvedDocPlan, Vec<String>, Vec<String>)> {
@@ -572,7 +571,7 @@ fn format_resolved_doc_plan(
     }
 
     let is_note_style = runtime
-        .style_summary(&options.style_id, options.locale.as_deref())
+        .doc_style(&options.style_id, options.locale.as_deref())
         .map(|s| s.class == "note")
         .unwrap_or(false);
     for (idx, cluster) in plan.cite_clusters.iter_mut().enumerate() {
@@ -580,28 +579,21 @@ fn format_resolved_doc_plan(
             is_note_style.then(|| cluster.note_index.unwrap_or((idx + 1) as u32));
     }
 
-    let session_key = CiteSessionKey::new(
-        session_doc_id,
-        &options.style_id,
-        options.locale.as_deref(),
-        CiteOutputFormat::Html,
-    );
-    let formatted = runtime.format_document_once(
-        &session_key,
-        CiteRuntimeEngine::CiteprocRs,
-        &plan.referenced_values,
-        &plan.cite_clusters,
-        &[],
-        options.include_bibliography,
-    )?;
+    let formatted = runtime.format_clusters(&FormatRequest {
+        session: session_doc_id,
+        style_id: &options.style_id,
+        locale: options.locale.as_deref(),
+        format: CiteOutputFormat::Html,
+        engine: CiteRuntimeEngine::CiteprocRs,
+        items: &plan.referenced_values,
+        clusters: &plan.cite_clusters,
+        bibliography: options.include_bibliography,
+    })?;
 
-    let citations_html = formatted.citations.unwrap_or_default();
+    let citations_html = formatted.citations;
     let bib_entries_html: Vec<String> = if options.include_bibliography {
-        formatted
-            .bibliography_detail
-            .as_ref()
-            .map(|d| d.entries.iter().map(|e| e.html.clone()).collect())
-            .filter(|v: &Vec<String>| !v.is_empty())
+        Some(formatted.entries)
+            .filter(|v| !v.is_empty())
             .or_else(|| {
                 formatted
                     .bibliography
@@ -1869,7 +1861,7 @@ fn emit_docx_gap_runs(group: &DocxRunGroup, gap_start: usize, gap_end: usize, ou
 fn scan_docx_parts(
     parts: &DocxParts,
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<(Vec<(&'static str, String)>, ScanDocumentResult)> {
     let xml = parts.main.xml.as_str();
@@ -2643,7 +2635,7 @@ fn add_odt_automatic_styles(mut xml: String, definitions: &str) -> String {
 fn scan_odt_content_xml(
     xml: &str,
     library_items: &[Value],
-    runtime: &CiteRuntime,
+    runtime: &dyn CiteFormatter,
     options: &ScanDocumentOptions,
 ) -> Result<(String, ScanDocumentResult)> {
     let (_, text_end) = find_odt_office_text_range(xml)?;
@@ -2812,6 +2804,7 @@ fn scan_odt_content_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zn_cite_runtime::CiteRuntime;
     use serde_json::json;
 
     fn sample_library() -> Vec<Value> {

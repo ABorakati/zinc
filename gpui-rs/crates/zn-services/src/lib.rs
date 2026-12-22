@@ -18,7 +18,6 @@ pub mod cite_watch;
 pub mod connector_server;
 pub mod bbt_service;
 pub mod db_watcher;
-pub mod doc_watch_service;
 pub mod duplicates_service;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_activity;
@@ -31,8 +30,6 @@ pub mod integrations;
 pub mod listen_sockets;
 pub mod live_bib_service;
 pub mod local_auth;
-#[cfg(not(target_arch = "wasm32"))]
-mod note_write;
 pub mod oauth_and_mendeley;
 pub mod proxies;
 pub mod sync_service;
@@ -78,15 +75,6 @@ pub use connector_server::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use db_watcher::DbSelfWriteState;
 pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher, DbSelfWriteGuard};
-#[cfg(not(target_arch = "wasm32"))]
-pub use doc_watch_service::{
-    atomic_write_bytes, has_office_lock_file, stat_and_hash_file, write_scan_output,
-};
-pub use doc_watch_service::{
-    DEFAULT_SETTLE_MS, DocFileMeta, DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode,
-    DocWatchPollEvent, default_live_cited_output_path, fnv1a_hash, is_watchable_document_path,
-    scan_output_path,
-};
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
 };

@@ -15,9 +15,9 @@ use gpui::{
     PathPromptOptions, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, Subscription, WeakEntity, Window, anchored, deferred, div, px, relative, rgb,
 };
+use zn_cite_format::CiteRuntimeEngine;
 use zn_cite_runtime::{
-    CiteRuntimeEngine, CiteprocJsSource, CiteprocJsStatus, EnginePreviewOutput, RepoStyleEntry,
-    ThreeEnginePreview,
+    CiteprocJsSource, CiteprocJsStatus, EnginePreviewOutput, RepoStyleEntry, ThreeEnginePreview,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_services::proxies::{ProxyConfig, ProxyRule};
@@ -716,7 +716,7 @@ pub(crate) struct SettingsSnapshot {
     universal_picker_hotkey_enabled: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_picker_hotkey: String,
-    universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
+    universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
     universal_picker_latex_command: String,
     universal_picker_edge_tab_enabled: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

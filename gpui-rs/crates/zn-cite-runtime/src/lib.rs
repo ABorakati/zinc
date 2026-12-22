@@ -17,19 +17,14 @@ pub mod cite_session;
 mod cite_session_web;
 pub mod citeproc_install;
 pub mod citeproc_js;
-pub mod clipboard_refresh;
 pub mod csl_convert;
-pub mod doc_scanner;
-pub mod doc_scanner_ooxml;
 #[cfg(not(target_arch = "wasm32"))]
 mod js_host;
-pub mod note_refresh;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod resilience_tests;
 #[cfg(not(target_arch = "wasm32"))]
 mod shermes_worker;
 mod styles;
-pub mod universal_cite;
 #[cfg(target_arch = "wasm32")]
 mod web_citeproc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,11 +44,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zn_cite_format::{
+    CiteCluster, CiteFormatter, CiteOutputFormat, CiteRuntimeEngine, DocStyle, FormatRequest,
+    Formatted, decode_html_entities, html_to_plain_text, strip_html_tags,
+};
 
 pub use cite_session::{
-    BibliographyDetail, BibliographyEntry, CiteCluster, CiteClusterItem, CiteSessionErrorKind,
-    CiteSessionKey, CiteSessionUpdate, CiteStyleSummary, ClusterChange, ClusterRef,
-    session_error_kind,
+    BibliographyDetail, BibliographyEntry, CiteSessionErrorKind, CiteSessionKey,
+    CiteSessionUpdate, CiteStyleSummary, ClusterChange, ClusterRef, session_error_kind,
 };
 pub use citeproc_install::{
     CITEPROC_JS_FILENAME, CITEPROC_JS_TARBALL_SHA256, CITEPROC_JS_TARBALL_URL,
@@ -65,29 +63,7 @@ pub use citeproc_install::{
     download_and_install_citeproc_js, install_citeproc_js_from_tarball_bytes,
     remove_user_citeproc_js,
 };
-pub use clipboard_refresh::{ClipboardRefreshResult, refresh_clipboard_citations};
 pub use csl_convert::{zotero_item_to_csl_json, zotero_item_to_csl_json_with};
-pub use doc_scanner::{
-    ScanDocumentKind, ScanDocumentOptions, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
-    ScannedCitationItem, ScannedCluster, UnmatchedMarker, default_scanned_output_path,
-    escape_rtf_plain, html_to_markdown, html_to_rtf, parse_markdown_clusters,
-    parse_pandoc_cluster_inner, parse_rtf_clusters, parse_scannable_cluster_inner,
-    preview_document_bytes, scan_document_bytes, unescape_rtf_text,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use doc_scanner::{preview_document_file, scan_document_file};
-pub use doc_scanner_ooxml::{
-    html_to_odt_inline, html_to_ooxml_runs, preview_docx_bytes, preview_odt_bytes, scan_docx_bytes,
-    scan_odt_bytes,
-};
-pub use note_refresh::{NoteLibrary, NoteProblem, NoteRefresh, note_may_be_maintained};
-pub use universal_cite::{
-    LATEX_CITE_COMMANDS, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions,
-    UniversalCiteOutput, ZN_CITE_HREF_PREFIX, ZN_CITE_TAG_PREFIX, app_display_name,
-    decode_zn_cite_href, encode_zn_cite_href, format_for_app, format_latex_cluster,
-    format_locator_short, format_pandoc_cluster, format_scannable_cluster, normalize_app_id,
-    normalize_latex_command, wrap_citation_html_with_anchor,
-};
 #[cfg(not(target_arch = "wasm32"))]
 pub use js_host::{compile_bytecode_cache, precompile_citeproc_files};
 pub use styles::{
@@ -162,20 +138,6 @@ fn log_web_fallback_once(err: &anyhow::Error) {
     }
 }
 
-/// Which citation formatting backend to use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum CiteRuntimeEngine {
-    /// Optional `citeproc-js` runtime: a persistent Static Hermes (`zinc-citeproc-worker`)
-    /// sidecar process on desktop or the page's JS engine in the browser (when `citeproc-web.js`
-    /// is loaded).
-    CiteprocJs,
-    /// Pure-Rust Hayagriva CSL processor (`zn-cite`).
-    Hayagriva,
-    /// Pure-Rust port of `citeproc-js` (`citeproc-rs`), built into native and `wasm32` (default).
-    #[default]
-    CiteprocRs,
-}
-
 fn engine_code(engine: CiteRuntimeEngine) -> u8 {
     match engine {
         CiteRuntimeEngine::CiteprocJs => 0,
@@ -198,23 +160,6 @@ fn engine_from_code(code: u8) -> CiteRuntimeEngine {
 pub enum CiteJsBackend {
     /// Static Hermes ahead-of-time compiled sidecar worker (`zinc-citeproc-worker`).
     StaticHermes,
-}
-
-/// Output representation for formatted citations and bibliographies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum CiteOutputFormat {
-    #[default]
-    Text,
-    Html,
-}
-
-impl CiteOutputFormat {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Html => "html",
-        }
-    }
 }
 
 /// Result of formatting a batch of items.
@@ -1656,13 +1601,6 @@ impl CiteRuntime {
     }
 }
 
-/// Strip simple inline/block HTML tags and decode common HTML entities for `CiteOutputFormat::Text`.
-pub(crate) fn html_to_plain_text(html: &str) -> String {
-    decode_html_entities(&strip_html_tags(html, false))
-        .trim()
-        .to_owned()
-}
-
 /// One bibliography entry as plain text: the entry's HTML stripped and trimmed, then the spaces
 /// the style ends the entry with (citeproc-js: `"...1321. "`). citeproc-rs reports those spaces
 /// in `trailing`, read from the same render tree as the HTML, so nothing is guessed from the
@@ -1676,98 +1614,39 @@ fn entry_plain_text(entry: &citeproc::ZincDocBibEntryOut) -> String {
     format!("{body}{}", entry.trailing)
 }
 
-/// Strips HTML tags. A `</div>` adds a space before the next text (Vancouver `1.` + text); with
-/// `defer_div_space` that space is skipped when the text already starts with whitespace or
-/// nothing follows, otherwise it is added at once, as `html_to_plain_text` always did.
-fn strip_html_tags(html: &str, defer_div_space: bool) -> String {
-    let mut stripped = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
-    let mut pending_space = false;
+impl CiteFormatter for CiteRuntime {
+    fn doc_style(&self, style_id: &str, locale: Option<&str>) -> Result<DocStyle> {
+        let summary = self.style_summary(style_id, locale)?;
+        Ok(DocStyle {
+            class: summary.class,
+            title: summary.title,
+        })
+    }
 
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                tag_buf.clear();
-            }
-            '>' if in_tag => {
-                in_tag = false;
-                // Add a space between adjacent margin/inline divs (e.g., Vancouver `1.` + text).
-                if tag_buf.starts_with("/div")
-                    && !stripped.is_empty()
-                    && !stripped.ends_with(' ')
-                    && !stripped.ends_with('\n')
-                {
-                    if defer_div_space {
-                        pending_space = true;
-                    } else {
-                        stripped.push(' ');
-                    }
-                }
-            }
-            _ if in_tag => tag_buf.push(ch),
-            _ => {
-                if pending_space && !ch.is_whitespace() {
-                    stripped.push(' ');
-                }
-                pending_space = false;
-                stripped.push(ch);
-            }
-        }
+    fn format_clusters(&self, request: &FormatRequest<'_>) -> Result<Formatted> {
+        let key = CiteSessionKey::new(
+            request.session,
+            request.style_id,
+            request.locale,
+            request.format,
+        );
+        let update = self.format_document_once(
+            &key,
+            request.engine,
+            request.items,
+            request.clusters,
+            &[],
+            request.bibliography,
+        )?;
+        Ok(Formatted {
+            citations: update.citations.unwrap_or_default(),
+            bibliography: update.bibliography,
+            entries: update
+                .bibliography_detail
+                .map(|detail| detail.entries.into_iter().map(|e| e.html).collect())
+                .unwrap_or_default(),
+        })
     }
-    stripped
-}
-
-/// Single-pass HTML entity decoder supporting named entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
-/// `&apos;`, `&nbsp;`, `&ndash;`, `&mdash;`), decimal `&#...;`, and hex `&#x...;` / `&#X...;`.
-///
-/// Decodes in a single forward pass so `&amp;lt;` decodes to `&lt;` (never double-decoded to `<`).
-pub(crate) fn decode_html_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            if semi > 0 && semi <= 16 {
-                let entity = &after_amp[..semi];
-                if !entity.contains('&') {
-                    let decoded = match entity {
-                        "amp" => Some('&'),
-                        "lt" => Some('<'),
-                        "gt" => Some('>'),
-                        "quot" => Some('"'),
-                        "apos" => Some('\''),
-                        "nbsp" => Some(' '),
-                        "ndash" => Some('\u{2013}'),
-                        "mdash" => Some('\u{2014}'),
-                        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                            u32::from_str_radix(&entity[2..], 16)
-                                .ok()
-                                .and_then(char::from_u32)
-                        }
-                        _ if entity.starts_with('#') => {
-                            entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                        }
-                        _ => None,
-                    };
-                    if let Some(ch) = decoded {
-                        out.push(ch);
-                        rest = &after_amp[semi + 1..];
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-    out.push_str(rest);
-    out
 }
 
 /// Normalize whitespace for cross-engine parity comparisons in `preview_all_engines`.
@@ -2940,28 +2819,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn html_to_plain_text_decodes_hex_decimal_and_named_entities_in_single_pass() {
-        // Hex apostrophe emitted by HtmlWriter
-        assert_eq!(html_to_plain_text("<i>O&#x27;Connor</i>"), "O'Connor");
-        assert_eq!(html_to_plain_text("O&#X27;Connor"), "O'Connor");
-        // No double-decoding of escaped entities
-        assert_eq!(html_to_plain_text("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
-        assert_eq!(html_to_plain_text("&amp;amp;"), "&amp;");
-        // Decimal, hex Unicode, and named entities
-        assert_eq!(
-            html_to_plain_text(
-                "pp. 10&ndash;20 &mdash; &#8220;Quote&#x201D; &amp; &#39;ok&#39;&nbsp;end"
-            ),
-            "pp. 10\u{2013}20 \u{2014} \u{201C}Quote\u{201D} & 'ok' end"
-        );
-        // Bare ampersand before a real entity and unknown/invalid entities preserved safely
-        assert_eq!(
-            html_to_plain_text("A & B &lt; C &unknown; &#999999999;"),
-            "A & B < C &unknown; &#999999999;"
-        );
     }
 
     #[test]

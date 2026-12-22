@@ -1,0 +1,40 @@
+[package]
+name = "zn-doc-cite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+# Says what is a link, code, HTML or math in a user's note, with byte offsets.
+pulldown-cmark = { version = "0.13", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+# Compares the text of a citation in a note with what Zinc wrote.
+unicode-normalization = "0.1"
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
+zn-base.workspace = true
+zn-cite-format = { path = "../zn-cite-format" }
+
+[target.'cfg(unix)'.dependencies]
+# Swaps a note with its new version in one step and copies its extended attributes.
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# The same in two steps, and asks which programs have a note open.
+windows-sys = { version = "0.61", features = [
+  "Wdk_Storage_FileSystem",
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+] }
+
+# The tests format with the real engine. It does not depend on this crate, so an edit here does not
+# rebuild it.
+[dev-dependencies]
+zn-cite-runtime = { path = "../zn-cite-runtime" }
+
+[lints]
+workspace = true

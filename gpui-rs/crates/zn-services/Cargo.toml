@@ -27,6 +27,8 @@ zn-mcp.workspace = true
 zn-epub.workspace = true
 zn-core.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-cite-format = { path = "../zn-cite-format" }
+zn-doc-cite = { path = "../zn-doc-cite" }
 # Verifies the Ed25519 signature on update feeds (pure Rust, also builds for wasm32).
 ed25519-dalek = "2.2"
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
@@ -37,20 +39,6 @@ ureq.workspace = true
 # The library API routes (items, collections, searches, maintenance, ...) of the browser host.
 zn-connector-host.workspace = true
 velopack = { workspace = true, optional = true }
-
-[target.'cfg(unix)'.dependencies]
-# Swaps a note with its new version in one step and copies its extended attributes.
-rustix = { version = "1", features = ["fs"] }
-
-[target.'cfg(windows)'.dependencies]
-# The same in two steps, and asks which programs have a note open.
-windows-sys = { version = "0.61", features = [
-  "Wdk_Storage_FileSystem",
-  "Win32_Foundation",
-  "Win32_Security",
-  "Win32_Storage_FileSystem",
-  "Win32_System_IO",
-] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Asks whether this user may replace Zinc.app before a silent Velopack update.

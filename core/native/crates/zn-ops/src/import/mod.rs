@@ -38,12 +38,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::duplicates::{normalize_doi, normalize_isbns};
-use crate::maintenance::{format_iso_utc, index_item, now_ms};
+use crate::maintenance::{index_item, now_ms};
 use files::{add_imported_file, add_link, FileEnv, ImportedFile};
 use paths::{internal_pdf_candidates, is_internal_pdf_url, is_link_url, stored_name};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 use zn_base::types::ParsedAttachment;
+use zn_base::util::format_iso_utc;
 use zn_db::db::collections::{create_collection, CreateCollectionOptions};
 use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_db::db::libraries::{assert_writable, library_of_collection, USER_LIBRARY};

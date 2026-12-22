@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, TestAppContext};
-use zn_cite_runtime::{resolve_repo_preview_xml, resolve_style_xml, CiteRuntimeEngine};
+use zn_cite_runtime::{resolve_repo_preview_xml, resolve_style_xml};
+use zn_cite_format::CiteRuntimeEngine;
 use zn_ui_state::{
     cite_columns_for_pane, cite_preview_column_width, format_duration_ms, settings_pane_width,
     speed_vs_citeproc_js, timing_sentence, AppState, CiteColumns, CiteEngine, CitePreviewSample,
