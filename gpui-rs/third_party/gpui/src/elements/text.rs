@@ -1,6 +1,6 @@
 use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
-    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+    HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
     TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
@@ -1084,6 +1084,7 @@ pub struct InteractiveText {
     text: StyledText,
     click_listener:
         Option<Box<dyn Fn(&[Range<usize>], InteractiveTextClickEvent, &mut Window, &mut App)>>,
+    right_click_listener: Option<Box<dyn Fn(usize, MouseDownEvent, &mut Window, &mut App)>>,
     hover_listener: Option<Box<dyn Fn(Option<usize>, MouseMoveEvent, &mut Window, &mut App)>>,
     tooltip_builder: Option<Rc<dyn Fn(usize, &mut Window, &mut App) -> Option<AnyView>>>,
     tooltip_id: Option<TooltipId>,
@@ -1112,6 +1113,7 @@ impl InteractiveText {
             element_id: id.into(),
             text,
             click_listener: None,
+            right_click_listener: None,
             hover_listener: None,
             tooltip_builder: None,
             tooltip_id: None,
@@ -1135,6 +1137,16 @@ impl InteractiveText {
             }
         }));
         self.clickable_ranges = ranges;
+        self
+    }
+
+    /// on_right_click is called when the user right-clicks on one of the `clickable_ranges`,
+    /// passing the index of the clicked range and the `MouseDownEvent`.
+    pub fn on_right_click(
+        mut self,
+        listener: impl Fn(usize, MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.right_click_listener = Some(Box::new(listener));
         self
     }
 
@@ -1238,6 +1250,7 @@ impl Element for InteractiveText {
             global_id.unwrap(),
             |interactive_state, window| {
                 let interactive_state = interactive_state.unwrap_or_default();
+                let mut cursor_is_pointing = false;
                 if let Some(click_listener) = self.click_listener.take() {
                     let mouse_position = window.mouse_position();
                     if let Ok(ix) = text_layout.index_for_position(mouse_position)
@@ -1246,14 +1259,15 @@ impl Element for InteractiveText {
                             .iter()
                             .any(|range| range.contains(&ix))
                     {
-                        window.set_cursor_style(crate::CursorStyle::PointingHand, hitbox)
+                        window.set_cursor_style(crate::CursorStyle::PointingHand, hitbox);
+                        cursor_is_pointing = true;
                     }
 
                     let text_layout = text_layout.clone();
                     let mouse_down = interactive_state.mouse_down_index.clone();
                     if let Some(mouse_down_index) = mouse_down.get() {
                         let hitbox = hitbox.clone();
-                        let clickable_ranges = mem::take(&mut self.clickable_ranges);
+                        let clickable_ranges = self.clickable_ranges.clone();
                         window.on_mouse_event(
                             move |event: &MouseUpEvent, phase, window: &mut Window, cx| {
                                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
@@ -1291,20 +1305,57 @@ impl Element for InteractiveText {
                     }
                 }
 
+                if let Some(right_click_listener) = self.right_click_listener.take() {
+                    let hitbox = hitbox.clone();
+                    let text_layout = text_layout.clone();
+                    let clickable_ranges = self.clickable_ranges.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Right
+                            && hitbox.is_hovered(window)
+                            && let Ok(index) = text_layout.index_for_position(event.position)
+                            && let Some(range_ix) = clickable_ranges
+                                .iter()
+                                .position(|range| range.contains(&index))
+                        {
+                            cx.stop_propagation();
+                            right_click_listener(range_ix, event.clone(), window, cx);
+                        }
+                    });
+                }
+
                 window.on_mouse_event({
                     let hover_listener = self.hover_listener.take();
                     let hitbox = hitbox.clone();
                     let text_layout = text_layout.clone();
                     let hovered_index = interactive_state.hovered_index.clone();
+                    let clickable_ranges = mem::take(&mut self.clickable_ranges);
+                    let has_tooltip = self.tooltip_builder.is_some();
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
                             let current = hovered_index.get();
                             let updated = text_layout.index_for_position(event.position).ok();
+                            let clickable_range_for = |index: Option<usize>| {
+                                index.and_then(|ix| {
+                                    clickable_ranges.iter().position(|range| range.contains(&ix))
+                                })
+                            };
                             if current != updated {
                                 hovered_index.set(updated);
                                 if let Some(hover_listener) = hover_listener.as_ref() {
                                     hover_listener(updated, event.clone(), window, cx);
                                 }
+                                let current_range = clickable_range_for(current);
+                                let updated_range = clickable_range_for(updated);
+                                if has_tooltip
+                                    || current_range != updated_range
+                                    || updated_range.is_some() != cursor_is_pointing
+                                {
+                                    cx.notify(current_view);
+                                }
+                            } else if !clickable_ranges.is_empty()
+                                && clickable_range_for(updated).is_some() != cursor_is_pointing
+                            {
                                 cx.notify(current_view);
                             }
                         }
