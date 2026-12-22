@@ -122,6 +122,15 @@ What Zinc leaves alone:
 - Hidden folders (`.obsidian`, `.trash`, `.git`), linked folders, notes over 4 MB, and cloud files that are not on this computer.
 - Citations whose item is not in your library. Their text stays, and **Note folders** names them.
 - A note that changed while Zinc was working on it. Zinc tries again once you stop typing.
+- Notes on a drive that cannot swap two files in one step, such as some network and USB drives, and files with more than one name (hard links). **Note folders** names them.
+
+Before Zinc changes a note, it saves the note as it was in its own data folder. Copies are removed after 30 days, or sooner when they take more than 200 MB together. The folder is:
+
+- **Windows:** `%LOCALAPPDATA%\zotero-next\note-originals`
+- **macOS:** `~/Library/Application Support/zotero-next/note-originals`
+- **Linux:** `~/.local/share/zotero-next/note-originals`
+
+For ten seconds after a change, a hidden file named `.zinc-old-...` stays next to the note. It catches text that another program saves at the same moment. If that text cannot go back into the note, Zinc puts it in the folder above with "unsaved" in its name, and **Note folders** says so.
 
 A single Markdown file can be watched too: choose it in the same window, click **Watch on Save** and switch **Safe Copy** to **In-Place**.
 

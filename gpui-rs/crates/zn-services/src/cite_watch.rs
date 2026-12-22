@@ -14,7 +14,8 @@
 //! - a note is touched only after it was left alone for [`NOTE_QUIET_MS`], only when it holds a Zinc
 //!   citation link or reference list, and only when the result differs
 //!   ([`zn_cite_runtime::CiteRuntime::refresh_note`]);
-//! - it is compared with what was read right before it is replaced ([`replace_unchanged`]);
+//! - the original is saved in Zinc's data folder first, and the new text is swapped in so that a
+//!   save at the same moment is never lost ([`crate::note_write`]);
 //! - when another program puts a note back to what Zinc just updated it from, Zinc stops there, so
 //!   two programs never take turns rewriting a file.
 
@@ -97,7 +98,7 @@ mod tests;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs::{self, File, Metadata};
     use std::hash::{DefaultHasher, Hash as _, Hasher as _};
     use std::path::{Path, PathBuf};
@@ -122,8 +123,8 @@ mod native {
     use crate::doc_watch_service::{
         DocFileMeta, DocWatchManager, DocWatchMode, DocWatchPollEvent, NOTE_QUIET_MS,
         atomic_write_bytes, fnv1a_hash, is_markdown_path, is_note_kept_in_place, metadata_stamp,
-        replace_unchanged,
     };
+    use crate::note_write::{NoteWriter, Replaced, displaced_in, is_displaced_name};
 
     /// Larger Markdown files are exports and logs, not notes.
     pub const MAX_NOTE_BYTES: u64 = 4 * 1024 * 1024;
@@ -139,6 +140,7 @@ mod native {
     /// How long loaded library items are kept for the next note.
     const LIBRARY_KEEP_MS: u64 = 60_000;
     const LISTED_PROBLEMS: usize = 5;
+    const UNDONE: &str = "another program undid Zinc's update, so Zinc left it";
     /// How often the service looks whether the Zinc that does the watching has ended.
     const LOCK_RETRY: Duration = Duration::from_secs(2);
 
@@ -253,6 +255,8 @@ mod native {
         walks: u64,
         next_walk_ms: u64,
         error: Option<String>,
+        /// Where text went that another program saved too late.
+        late_texts: Vec<String>,
     }
 
     impl Folder {
@@ -273,6 +277,7 @@ mod native {
                 notes: HashMap::new(),
                 walks: 0,
                 next_walk_ms: 0,
+                late_texts: Vec::new(),
             }
         }
 
@@ -289,15 +294,16 @@ mod native {
             self.next_walk_ms = 0;
         }
 
-        /// Look for new, changed and removed notes.
-        fn walk(&mut self, now_ms: u64, skip: &[PathBuf], stop: &AtomicBool) {
+        /// Look for new, changed and removed notes. Returns replaced files an earlier run left.
+        fn walk(&mut self, now_ms: u64, skip: &[PathBuf], stop: &AtomicBool) -> Vec<PathBuf> {
+            let mut left_behind = Vec::new();
             let started = Instant::now();
             self.walks += 1;
             let first = self.walks == 1;
             let walk = self.walks;
             let notes = &mut self.notes;
             let walked = fs::canonicalize(&self.config.path).and_then(|root| {
-                walk_notes(&root, skip, stop, &mut |path, meta| {
+                walk_notes(&root, skip, stop, &mut left_behind, &mut |path, meta| {
                     let stamp = metadata_stamp(meta);
                     let note = notes.entry(path).or_default();
                     note.walk = walk;
@@ -326,6 +332,7 @@ mod native {
                 // A drive that is not connected: keep what is known for when it is back.
                 Err(err) => self.error = Some(err.to_string()),
             }
+            left_behind
         }
 
         /// The notes that changed and have been left alone since.
@@ -351,14 +358,16 @@ mod native {
                 path: self.config.path.clone(),
                 notes: self.notes.len(),
                 citing: self.notes.values().filter(|note| note.maintained).count(),
-                with_problems: with_problem.len(),
-                problems: with_problem
+                with_problems: self.late_texts.len() + with_problem.len(),
+                problems: self
+                    .late_texts
                     .iter()
-                    .take(LISTED_PROBLEMS)
-                    .map(|(path, problem)| {
+                    .cloned()
+                    .chain(with_problem.iter().map(|(path, problem)| {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         format!("{name}: {problem}")
-                    })
+                    }))
+                    .take(LISTED_PROBLEMS)
                     .collect(),
                 error: self.error.clone(),
             }
@@ -372,10 +381,12 @@ mod native {
 
     /// Call `visit` with every Markdown file below `root`. Hidden entries, symbolic links and the
     /// files and folders in `skip` are left out; folders that cannot be read are passed over.
+    /// Replaced files that wait for their last check are added to `displaced`.
     fn walk_notes(
         root: &Path,
         skip: &[PathBuf],
         stop: &AtomicBool,
+        displaced: &mut Vec<PathBuf>,
         visit: &mut dyn FnMut(PathBuf, &Metadata),
     ) -> std::io::Result<()> {
         let mut folders = Vec::new();
@@ -387,6 +398,10 @@ mod native {
                 }
                 let name = entry.file_name();
                 let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_file() && is_displaced_name(&name) {
+                    displaced.push(entry.path());
+                    continue;
+                }
                 let wanted = kind.is_dir() || (kind.is_file() && is_markdown_path(Path::new(&name)));
                 if !wanted || name.as_encoded_bytes().starts_with(b".") {
                     continue;
@@ -472,6 +487,32 @@ mod native {
     // Engine
     // -------------------------------------------------------------------------
 
+    /// The folders and documents that may be written to right now. Whoever changes a file holds the
+    /// guard from [`Gate::pass`] while doing so, so once [`Gate::set`] returns, nothing that was
+    /// removed or paused is touched any more.
+    #[derive(Clone, Default)]
+    pub(super) struct Gate(Arc<Mutex<HashSet<PathBuf>>>);
+
+    impl Gate {
+        fn open(&self) -> MutexGuard<'_, HashSet<PathBuf>> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub(super) fn set(&self, config: &CiteWatchConfig) {
+            let documents = config.documents.iter().filter(|doc| !doc.paused);
+            let folders = config.folders.iter().filter(|folder| !folder.paused);
+            let open = documents
+                .map(|doc| doc.source_path.clone())
+                .chain(folders.map(|folder| folder.path.clone()))
+                .collect();
+            *self.open() = open;
+        }
+
+        fn pass(&self, path: &Path) -> Option<MutexGuard<'_, HashSet<PathBuf>>> {
+            Some(self.open()).filter(|open| open.contains(path))
+        }
+    }
+
     /// The work itself, driven by [`CiteWatchEngine::tick`] with an explicit clock.
     pub struct CiteWatchEngine {
         runtime: Arc<CiteRuntime>,
@@ -480,6 +521,10 @@ mod native {
         documents: DocWatchManager,
         folders: Vec<Folder>,
         next_document_ms: u64,
+        /// For each document changed in place, the hash of the text the last change started from.
+        documents_updated_from: HashMap<PathBuf, u64>,
+        pub(super) writer: NoteWriter,
+        pub(super) gate: Gate,
         /// Checked between files, so closing Zinc never waits for a slow drive.
         stop: Arc<AtomicBool>,
         /// Called with a note that was read and is about to be written.
@@ -488,7 +533,8 @@ mod native {
     }
 
     impl CiteWatchEngine {
-        pub fn new(library: PathBuf, runtime: Arc<CiteRuntime>) -> Self {
+        /// `originals` is the folder that keeps the text of notes from before they were changed.
+        pub fn new(library: PathBuf, runtime: Arc<CiteRuntime>, originals: PathBuf) -> Self {
             Self {
                 runtime,
                 library: Library::new(library),
@@ -496,6 +542,9 @@ mod native {
                 documents: DocWatchManager::new(),
                 folders: Vec::new(),
                 next_document_ms: 0,
+                documents_updated_from: HashMap::new(),
+                writer: NoteWriter::new(originals),
+                gate: Gate::default(),
                 stop: Arc::new(AtomicBool::new(false)),
                 #[cfg(test)]
                 before_write: None,
@@ -504,6 +553,13 @@ mod native {
 
         /// Watch what `config` says from now on. What stays watched keeps its state.
         pub fn configure(&mut self, config: CiteWatchConfig) {
+            self.gate.set(&config);
+            self.apply(config);
+        }
+
+        /// [`CiteWatchEngine::configure`] for a gate that was set when `config` was handed in, and
+        /// may have been set again since.
+        fn apply(&mut self, config: CiteWatchConfig) {
             let restyled = config.default_style != self.config.default_style
                 || config.include_paper_urls != self.config.include_paper_urls;
             self.runtime
@@ -522,7 +578,14 @@ mod native {
                         && modified(&output).is_some_and(|at| modified(&doc.source_path) > Some(at))
                 };
                 if catch_up {
-                    self.documents.recheck(&doc.source_path);
+                    self.recheck_document(&doc.source_path);
+                }
+                if let Some(folder) = doc.source_path.parent()
+                    && !self.config.documents.contains(doc)
+                {
+                    for file in displaced_in(folder) {
+                        self.writer.adopt(&doc.source_path, file, 0);
+                    }
                 }
             }
 
@@ -547,14 +610,26 @@ mod native {
             self.config = config;
         }
 
+        fn recheck_document(&mut self, path: &Path) {
+            self.documents_updated_from.remove(path);
+            self.documents.recheck(path);
+        }
+
         /// Scan a watched document at the next tick, without waiting for a change.
         pub fn scan_now(&mut self, path: &Path) {
+            self.documents_updated_from.remove(path);
             self.documents.trigger_scan_now(path);
             self.next_document_ms = 0;
         }
 
         /// Do everything that is due at `now_ms`; returns the documents brought up to date.
         pub fn tick(&mut self, now_ms: u64) -> Vec<CiteDocumentUpdate> {
+            for late in self.writer.settle(now_ms, |owner| self.gate.pass(owner)) {
+                match self.folders.iter_mut().find(|f| f.config.path == late.owner) {
+                    Some(folder) => folder.late_texts.push(late.message),
+                    None => self.documents.record_scan_error(&late.owner, late.message),
+                }
+            }
             if !self.config.is_active() {
                 return Vec::new();
             }
@@ -563,9 +638,9 @@ mod native {
                 for folder in &mut self.folders {
                     folder.recheck();
                 }
-                for doc in &self.config.documents {
+                for doc in self.config.documents.clone() {
                     if is_note_kept_in_place(&doc.source_path, doc.mode) {
-                        self.documents.recheck(&doc.source_path);
+                        self.recheck_document(&doc.source_path);
                     }
                 }
             }
@@ -586,6 +661,7 @@ mod native {
             folders
                 .map(|folder| folder.next_walk_ms)
                 .chain(documents)
+                .chain(self.writer.next_ms())
                 .min()
                 .map_or(LIBRARY_KEEP_MS, |at| at.saturating_sub(now_ms).max(50))
         }
@@ -648,7 +724,7 @@ mod native {
             }
         }
 
-        /// `None` when the document changed while it was being formatted.
+        /// `None` when the document changed, or stopped being watched, while it was being formatted.
         fn scan_document(
             &mut self,
             source: &Path,
@@ -688,15 +764,31 @@ mod native {
                     return Ok(Some(done));
                 }
             };
+            let read_hash = fnv1a_hash(&bytes);
+            let in_place = mode == DocWatchMode::InPlaceWhenUnlocked;
+            if in_place && self.documents_updated_from.get(source) == Some(&read_hash) {
+                done.hash = read_hash;
+                done.problem = Some(UNDONE.to_owned());
+                return Ok(Some(done));
+            }
             done.wrote = true;
             done.hash = fnv1a_hash(&new);
-            let written = match mode {
-                DocWatchMode::LiveCitedCopy => atomic_write_bytes(output, &new).map(|_| true),
-                DocWatchMode::InPlaceWhenUnlocked => {
-                    replace_unchanged(source, &bytes, &new).map(|stamp| stamp.is_some())
+            let permit = || self.gate.pass(source);
+            let written = if in_place {
+                self.writer
+                    .replace(source, source, &bytes, &new, now_ms, permit)
+                    .map(|replaced| matches!(replaced, Replaced::Done(_)))
+            } else {
+                match permit() {
+                    Some(_permit) => atomic_write_bytes(output, &new).map(|_| true),
+                    None => Ok(false),
                 }
             }
             .with_context(|| format!("failed to write {}", output.display()))?;
+            if in_place && written {
+                self.documents_updated_from
+                    .insert(source.to_path_buf(), read_hash);
+            }
             Ok(written.then_some(done))
         }
 
@@ -725,7 +817,9 @@ mod native {
                 }
                 let mut skip = documents.clone();
                 skip.extend(roots.iter().flatten().filter(|&r| Some(r) != roots[at].as_ref()).cloned());
-                folder.walk(now_ms, &skip, &self.stop);
+                for file in folder.walk(now_ms, &skip, &self.stop) {
+                    self.writer.adopt(&folder.config.path, file, now_ms);
+                }
                 due.extend(folder.due(now_ms).into_iter().map(|path| (at, path)));
             }
             // Read first: the library is loaded only when some note needs it.
@@ -781,8 +875,10 @@ mod native {
                 let Some(note) = folder.notes.get_mut(&path) else {
                     continue;
                 };
-                if self.stop.load(Ordering::Relaxed) {
-                    return;
+                if self.gate.pass(&folder.config.path).is_none() {
+                    // Removed or paused: what is left is done if the folder is watched again.
+                    note.changed_ms = Some(now_ms);
+                    continue;
                 }
                 let style = match folder.config.style_id.trim() {
                     "" => &self.config.default_style,
@@ -800,20 +896,22 @@ mod native {
                 let Some(new) = refresh.text else { continue };
                 let read_hash = fnv1a_hash(text.as_bytes());
                 if note.updated_from == Some(read_hash) {
-                    note.problem =
-                        Some("another program undid Zinc's update, so Zinc left it".to_owned());
+                    note.problem = Some(UNDONE.to_owned());
                     continue;
                 }
                 #[cfg(test)]
                 if let Some(before_write) = &mut self.before_write {
                     before_write(&path);
                 }
-                match replace_unchanged(&path, text.as_bytes(), new.as_bytes()) {
-                    Ok(Some(stamp)) => {
+                let owner = &folder.config.path;
+                let (text, new) = (text.as_bytes(), new.as_bytes());
+                let permit = || self.gate.pass(owner);
+                match self.writer.replace(owner, &path, text, new, now_ms, permit) {
+                    Ok(Replaced::Done(stamp)) => {
                         note.stamp = stamp;
                         note.updated_from = Some(read_hash);
                     }
-                    Ok(None) => note.changed_ms = Some(now_ms),
+                    Ok(Replaced::Changed | Replaced::NotAllowed) => note.changed_ms = Some(now_ms),
                     Err(err) => note.problem = Some(format!("cannot be updated: {err}")),
                 }
             }
@@ -846,6 +944,7 @@ mod native {
     struct Shared {
         mailbox: Mutex<Mailbox>,
         wake: Condvar,
+        gate: Gate,
         stop: Arc<AtomicBool>,
     }
 
@@ -875,15 +974,18 @@ mod native {
             library: PathBuf,
             runtime: Arc<CiteRuntime>,
             lock_path: PathBuf,
+            originals: PathBuf,
             config: CiteWatchConfig,
         ) -> std::io::Result<Self> {
-            let mut engine = CiteWatchEngine::new(library, runtime);
+            let mut engine = CiteWatchEngine::new(library, runtime, originals);
+            engine.gate.set(&config);
             let shared = Arc::new(Shared {
                 mailbox: Mutex::new(Mailbox {
                     config: Some(config),
                     ..Mailbox::default()
                 }),
                 wake: Condvar::new(),
+                gate: engine.gate.clone(),
                 stop: Arc::clone(&engine.stop),
             });
             let for_thread = Arc::clone(&shared);
@@ -896,7 +998,9 @@ mod native {
             })
         }
 
+        /// Watch what `config` says. Once this returns, nothing it leaves out is written to.
         pub fn configure(&self, config: CiteWatchConfig) {
+            self.shared.gate.set(&config);
             self.shared.mailbox().config = Some(config);
             self.shared.wake.notify_all();
         }
@@ -919,6 +1023,7 @@ mod native {
 
     impl Drop for CiteWatchService {
         fn drop(&mut self) {
+            self.shared.gate.set(&CiteWatchConfig::default());
             {
                 let _mailbox = self.shared.mailbox();
                 self.shared.stop.store(true, Ordering::Relaxed);
@@ -969,7 +1074,7 @@ mod native {
                     return;
                 }
                 if let Some(config) = mailbox.config.take() {
-                    engine.configure(config);
+                    engine.apply(config);
                 }
                 for path in mailbox.scan_now.drain(..) {
                     engine.scan_now(&path);
