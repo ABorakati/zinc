@@ -47,9 +47,8 @@ impl Running {
     /// Sends `requests`, and nothing more, and returns all that comes back.
     fn ask(&self, requests: &str) -> String {
         let mut client = self.connect();
-        // A server that refuses a request may close before all of it is sent.
-        let _ = client.write_all(requests.as_bytes());
-        let _ = client.shutdown(Shutdown::Write);
+        client.write_all(requests.as_bytes()).expect("send");
+        client.shutdown(Shutdown::Write).expect("end of requests");
         read_all(&mut client)
     }
 
@@ -76,12 +75,11 @@ fn answer(mut request: Request<'_>) -> Response {
     }
 }
 
+/// Until the server ends the connection, which it must do without a reset.
 fn read_all(client: &mut TcpStream) -> String {
     let mut out = Vec::new();
-    match client.read_to_end(&mut out) {
-        Err(e) if e.kind() != io::ErrorKind::ConnectionReset => panic!("{e}"),
-        _ => String::from_utf8_lossy(&out).into_owned(),
-    }
+    client.read_to_end(&mut out).expect("answers, then the end");
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Reads one answer of a connection that stays open.
@@ -246,6 +244,21 @@ fn an_answer_reaches_a_client_that_is_still_sending() {
     }
     assert!(read_all(&mut client).ends_with("unread"));
 
+    // Also when the request was refused, and the client reads only once it has sent the rest.
+    for (status, head) in [
+        ("400", "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n".to_owned()),
+        ("431", format!("POST / HTTP/1.1\r\nX-Long: {}", "a".repeat(MAX_HEAD_BYTES + 1))),
+    ] {
+        let mut client = running.connect();
+        client.write_all(head.as_bytes()).expect("send");
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(30));
+            client.write_all(&part).expect("still heard");
+        }
+        let answer = read_all(&mut client);
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{answer}");
+    }
+
     // A small rest is skipped, and the connection goes on.
     let answers = running.ask(&format!(
         "POST /unread HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc{GET}"
@@ -335,17 +348,23 @@ fn unused_slow_and_stalled_connections_end() {
     assert!(started.elapsed() < Duration::from_secs(5));
 
     // Each byte is in time, the head is not. Neither are empty lines without end.
-    for (start, more, wanted) in [("GET / HTTP/1.1\r\nX: ", "a", "HTTP/1.1 408 "), ("", "\r\n", "")]
-    {
+    for (start, more) in [("GET / HTTP/1.1\r\nX: ", "a"), ("", "\r\n")] {
         let mut slow = running.connect();
         slow.write_all(start.as_bytes()).expect("send");
+        let mut reading = slow.try_clone().expect("second handle");
+        let reader = std::thread::spawn(move || {
+            let mut out = [0; 13];
+            reading.read_exact(&mut out).map(|()| out)
+        });
         let started = Instant::now();
         while slow.write_all(more.as_bytes()).is_ok() {
             assert!(started.elapsed() < Duration::from_secs(10), "{start:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let answer = read_all(&mut slow);
-        assert!(answer.is_empty() || answer.starts_with(wanted), "{answer}");
+        let answer = reader.join().expect("reader");
+        if !start.is_empty() {
+            assert_eq!(&answer.expect("told why"), b"HTTP/1.1 408 ");
+        }
     }
 
     let mut stalled = running.connect();

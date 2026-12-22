@@ -524,10 +524,13 @@ impl Open<'_> {
                         http_date(SystemTime::now())
                     );
                     input.write_all(answer.as_bytes())?;
-                    return match refused {
-                        Refused::TooSlow => Ok(()),
-                        Refused::Malformed | Refused::TooLarge => self.hear_out(input),
-                    };
+                    return self.hear_out(
+                        input,
+                        match refused {
+                            Refused::TooSlow => REST_STALL_LIMIT,
+                            Refused::Malformed | Refused::TooLarge => REST_LIMIT,
+                        },
+                    );
                 }
             };
             waiting = Phase::Idle;
@@ -544,7 +547,7 @@ impl Open<'_> {
                 return if is_whole {
                     Ok(())
                 } else {
-                    self.hear_out(input)
+                    self.hear_out(input, REST_LIMIT)
                 };
             }
         }
@@ -552,13 +555,13 @@ impl Open<'_> {
 
     /// Ends a connection whose client may still be sending. Closing with data unread would reset
     /// it, and the client might lose the answer.
-    fn hear_out(&self, mut input: Input) -> io::Result<()> {
+    fn hear_out(&self, mut input: Input, limit: Duration) -> io::Result<()> {
         input.stream.shutdown(Shutdown::Write)?;
         // Like a client that has not asked: it goes first when its place is needed.
         if !self.enter(Phase::New) {
             return Ok(());
         }
-        let until = Instant::now() + REST_LIMIT;
+        let until = Instant::now() + limit;
         loop {
             input.bytes.clear();
             let left = until.saturating_duration_since(Instant::now());
