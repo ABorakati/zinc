@@ -66,6 +66,7 @@ zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
 arrayvec = { version = "0.7", default-features = false, features = ["std"] }
+base64 = { version = "0.23" }
 half = { version = "2", features = ["num-traits"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 indexmap = { version = "2", features = ["serde"] }
@@ -125,8 +126,8 @@ uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "51", default-features = false, features = ["serde", "std"] }
-wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "std", "vulkan", "wgsl"] }
-wgpu-core = { version = "30", features = ["dx12", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "std", "vulkan", "wgsl"] }
+wgpu-core = { version = "30", features = ["dx12", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
 wgpu-core-deps-windows-linux-android = { version = "30", default-features = false, features = ["dx12", "renderdoc", "vulkan"] }
 wgpu-hal = { version = "30", default-features = false, features = ["dx12", "portable-atomic", "renderdoc", "vulkan"] }
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation_Collections", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "UI_Notifications", "UI_ViewManagement", "Wdk_System_SystemServices", "Wdk_System_Threading", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Display", "Win32_Devices_Properties", "Win32_Globalization", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_DirectComposition", "Win32_Graphics_DirectManipulation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Hlsl", "Win32_Media_Audio", "Win32_Media_KernelStreaming", "Win32_Media_Multimedia", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_WindowsProgramming", "Win32_UI_Accessibility", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging"] }
@@ -138,7 +139,6 @@ windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", feat
 [target.x86_64-pc-windows-msvc.build-dependencies]
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
-base64 = { version = "0.23" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
@@ -199,7 +199,7 @@ httparse = { version = "1" }
 inout = { version = "0.1", default-features = false, features = ["block-padding"] }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out"] }
+naga = { version = "30", features = ["glsl-out", "spv-out"] }
 num-rational = { version = "0.4", features = ["num-bigint-std"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
@@ -226,17 +226,16 @@ uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "51", default-features = false, features = ["serde", "std"] }
-wgpu = { version = "30", default-features = false, features = ["dx12", "gles", "metal", "std", "vulkan", "webgpu", "wgsl"] }
-wgpu-core = { version = "30", features = ["dx12", "gles", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
-wgpu-core-deps-windows-linux-android = { version = "30", default-features = false, features = ["dx12", "gles", "renderdoc", "vulkan"] }
-wgpu-hal = { version = "30", default-features = false, features = ["dx12", "gles", "portable-atomic", "renderdoc", "vulkan"] }
+wgpu = { version = "30", default-features = false, features = ["gles", "metal", "std", "vulkan", "webgpu", "wgsl"] }
+wgpu-core = { version = "30", features = ["gles", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
+wgpu-core-deps-windows-linux-android = { version = "30", default-features = false, features = ["gles", "renderdoc", "vulkan"] }
+wgpu-hal = { version = "30", default-features = false, features = ["gles", "portable-atomic", "renderdoc", "vulkan"] }
 wgpu-types = { version = "30", default-features = false, features = ["std", "web"] }
 zvariant = { version = "5", features = ["enumflags2", "gvariant", "serde_bytes"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
-base64 = { version = "0.23" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
 crc32fast = { version = "1" }
@@ -248,7 +247,7 @@ http = { version = "1" }
 httparse = { version = "1" }
 libc = { version = "0.2" }
 memchr = { version = "2" }
-naga = { version = "30", features = ["glsl-out", "hlsl-out", "spv-out"] }
+naga = { version = "30", features = ["glsl-out", "spv-out"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
@@ -329,14 +328,13 @@ uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 wasmtime-internal-core = { version = "51", default-features = false, features = ["serde", "std"] }
-wgpu = { version = "30", default-features = false, features = ["dx12", "metal", "std", "vulkan", "wgsl"] }
-wgpu-core = { version = "30", features = ["dx12", "metal", "portable-atomic", "renderdoc", "vulkan", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["metal", "std", "wgsl"] }
+wgpu-core = { version = "30", features = ["metal", "portable-atomic", "renderdoc", "wgsl"] }
 wgpu-hal = { version = "30", default-features = false, features = ["metal", "portable-atomic"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
-base64 = { version = "0.23" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
