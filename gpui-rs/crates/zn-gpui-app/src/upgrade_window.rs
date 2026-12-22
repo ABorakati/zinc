@@ -8,12 +8,14 @@ use std::sync::{
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, Context, FontWeight, Render, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, prelude::*, px, relative,
-    size,
+    App, Bounds, Context, FontWeight, Render, SharedString, Task, TitlebarOptions, Window,
+    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, prelude::*, px,
+    relative, size,
 };
 use zn_ui_state::backend::StartupUpgradeProgress;
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, icon, spinner, with_alpha};
+
+use crate::window_open::{self, Attempt};
 
 pub const UPGRADE_WINDOW_WIDTH: f32 = 460.0;
 pub const UPGRADE_WINDOW_HEIGHT: f32 = 220.0;
@@ -276,7 +278,8 @@ pub fn open_upgrade_window(
     state: Arc<Mutex<UpgradeUiState>>,
     cancelled: Arc<AtomicBool>,
     cx: &mut App,
-) -> anyhow::Result<WindowHandle<LibraryUpgradeView>> {
+    then: impl FnOnce(anyhow::Result<WindowHandle<LibraryUpgradeView>>, &mut App) + 'static,
+) -> Task<()> {
     let bounds = WindowBounds::Windowed(Bounds::centered(
         None,
         size(px(UPGRADE_WINDOW_WIDTH), px(UPGRADE_WINDOW_HEIGHT)),
@@ -284,7 +287,7 @@ pub fn open_upgrade_window(
     ));
     let state_view = Arc::clone(&state);
     let cancelled_view = Arc::clone(&cancelled);
-    let handle = cx.open_window(
+    let attempt = Attempt::new(
         WindowOptions {
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
@@ -304,9 +307,22 @@ pub fn open_upgrade_window(
             ..Default::default()
         },
         move |_window, cx| cx.new(|_cx| LibraryUpgradeView::new(state_view, cancelled_view)),
-    )?;
+    );
+    window_open::open_window(vec![attempt], cx, move |opened, cx| {
+        if let Ok(handle) = &opened {
+            wire_upgrade_window(handle, &cancelled, cx);
+        }
+        then(opened, cx);
+    })
+}
 
-    let cancelled_close = Arc::clone(&cancelled);
+/// Closing the progress window cancels the start.
+fn wire_upgrade_window(
+    handle: &WindowHandle<LibraryUpgradeView>,
+    cancelled: &Arc<AtomicBool>,
+    cx: &mut App,
+) {
+    let cancelled_close = Arc::clone(cancelled);
     let _ = handle.update(cx, |_view, window, cx| {
         window.activate_window();
         cx.activate(true);
@@ -324,7 +340,6 @@ pub fn open_upgrade_window(
     crate::win_native::force_show_and_lift_title(UPGRADE_WINDOW_TITLE, false);
     crate::win_native::apply_window_icon();
     crate::sync_native_window_theme(cx.global::<ThemeTokens>());
-    Ok(handle)
 }
 
 /// Programmatically closes the startup progress window without triggering user cancellation.

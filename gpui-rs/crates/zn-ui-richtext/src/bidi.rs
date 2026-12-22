@@ -280,13 +280,29 @@ pub fn ranges_for(layout: &LineLayout, text: &str, span: Range<Pixels>, range: R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::shaped_run;
     use core::prelude::v1::test;
-    use gpui::{FontId, GlyphId, ShapedGlyph, ShapedRun, point, px};
+    use gpui::{FontId, GlyphId, ShapedGlyph, point, px};
 
     /// A layout with one 10pt glyph per (byte index, x), in the given order.
     fn layout(glyphs: &[(usize, f32)], width: f32, len: usize) -> LineLayout {
-        let glyphs = glyphs.iter().map(|&(index, x)| ShapedGlyph { id: GlyphId(0), position: point(px(x), px(0.)), index, is_emoji: false }).collect();
-        LineLayout { font_size: px(16.), width: px(width), ascent: px(12.), descent: px(4.), runs: vec![ShapedRun { font_id: FontId(0), glyphs }], len }
+        let glyphs = glyphs
+            .iter()
+            .map(|&(index, x)| ShapedGlyph {
+                id: GlyphId(0),
+                position: point(px(x), px(0.)),
+                index,
+                is_emoji: false,
+            })
+            .collect();
+        LineLayout {
+            font_size: px(16.),
+            width: px(width),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![shaped_run(FontId(0), glyphs)],
+            len,
+        }
     }
 
     #[test]

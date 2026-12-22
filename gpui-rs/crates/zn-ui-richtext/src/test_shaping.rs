@@ -7,6 +7,7 @@
 //! level, and runs are reversed from the highest level down (rule L2).
 
 use crate::bidi;
+use crate::text::shaped_run;
 use gpui::{
     Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem, Pixels, PlatformTextSystem, RenderGlyphParams, ShapedGlyph, ShapedRun,
     Size, TextRenderingMode, point, px,
@@ -74,7 +75,14 @@ pub fn shape_visual(text: &str, adv: f32) -> LineLayout {
     let glyphs: Vec<ShapedGlyph> =
         visual_order(text).into_iter().enumerate().map(|(k, index)| ShapedGlyph { id: GlyphId(1), position: point(px(k as f32 * adv), px(0.)), index, is_emoji: false }).collect();
     let width = px(glyphs.len() as f32 * adv);
-    LineLayout { font_size: px(16.), width, ascent: px(12.), descent: px(4.), runs: vec![ShapedRun { font_id: FontId(1), glyphs }], len: text.len() }
+    LineLayout {
+        font_size: px(16.),
+        width,
+        ascent: px(12.),
+        descent: px(4.),
+        runs: vec![shaped_run(FontId(1), glyphs)],
+        len: text.len(),
+    }
 }
 
 /// The byte indices drawn in each wrapped row, left to right.
@@ -140,7 +148,7 @@ impl PlatformTextSystem for VisualOrderTextSystem {
             x += adv(k);
             match out.last_mut() {
                 Some(r) if r.font_id == glyphs[k].1 => r.glyphs.push(g),
-                _ => out.push(ShapedRun { font_id: glyphs[k].1, glyphs: vec![g] }),
+                _ => out.push(shaped_run(glyphs[k].1, vec![g])),
             }
         }
         layout.runs = out;
