@@ -46,6 +46,12 @@ which came from Quiet.md (https://github.com/s1dashu/quiet-md, MIT).
   `calloop` exponential-friction glide cancelled on finger touch-down, click, pointer leave,
   or modifier changes.
 
+## `gpui_linux/src/linux/wayland/window.rs`
+
+- **Window size after `resize`.** The new window geometry is sent with the first buffer of the
+  new size. Upstream sends it with the last buffer of the old size, and Sway then keeps showing
+  the window at its old size with the bottom cut off.
+
 ## Not carried
 
 GPUIX 0006 (wrap right-to-left text in reading order), 0007 (right-align
