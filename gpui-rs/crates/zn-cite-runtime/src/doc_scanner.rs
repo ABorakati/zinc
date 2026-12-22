@@ -4,6 +4,7 @@
 //! - Pandoc / Markdown syntax: `[@citekey]`, `[@key1, p. 12; -@key2]`
 //! - Scannable curly-brace markers: `{Author, Year #key}`, `{prefix | Author, Year, p. 12 | suffix #key}`,
 //!   or author-year fallback `{Author, Year}`
+//! - Citation links in Markdown, `[(Smith, 2020)](...#zn-cite:v1:...)`, whose text is refreshed
 //! - RTF-escaped markers: `\{Author, Year #key\}` and `[@citekey]` with full RTF escape/Unicode
 //!   decoding and rich-text RTF output (`{\i ...}`, `{\b ...}`, `{\super ...}`, `\uNNNN?`)
 //!
@@ -25,6 +26,7 @@ use zip::ZipArchive;
 use crate::doc_scanner_ooxml::{
     preview_docx_bytes, preview_odt_bytes, scan_docx_bytes, scan_odt_bytes,
 };
+use crate::note_refresh::{citation_links, note_markdown};
 use crate::{
     CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
     decode_html_entities,
@@ -323,14 +325,7 @@ impl<'a> LibraryIndex<'a> {
         if let Some(ck) = &item.citekey {
             // An explicit key that is not in the library never falls back to author and year:
             // that could cite a different work.
-            let lower = ck.trim().to_ascii_lowercase();
-            let found = self.by_exact_key.get(&lower).or_else(|| {
-                let norm = normalize_key(&lower);
-                self.by_norm_key.get(&norm).filter(|_| !norm.is_empty())
-            });
-            return found
-                .and_then(|&idx| self.items.get(idx))
-                .ok_or_else(|| ck.clone());
+            return self.resolve_key(ck).ok_or_else(|| ck.clone());
         }
 
         let (Some(author_hint), Some(year_hint)) =
@@ -368,6 +363,18 @@ impl<'a> LibraryIndex<'a> {
                 several.len()
             )),
         }
+    }
+}
+
+impl<'a> LibraryIndex<'a> {
+    /// The item an item key or citation key names, ignoring case, then punctuation.
+    pub(crate) fn resolve_key(&self, key: &str) -> Option<&IndexedItem<'a>> {
+        let lower = key.trim().to_ascii_lowercase();
+        let found = self.by_exact_key.get(&lower).or_else(|| {
+            let norm = normalize_key(&lower);
+            self.by_norm_key.get(&norm).filter(|_| !norm.is_empty())
+        });
+        found.and_then(|&idx| self.items.get(idx))
     }
 }
 
@@ -835,7 +842,7 @@ fn extract_scannable_key(seg: &str) -> (&str, Option<String>) {
 // Markdown / Plain Text Span Scanner
 // -----------------------------------------------------------------------------
 
-fn line_number_at(text: &str, byte_offset: usize) -> usize {
+pub(crate) fn line_number_at(text: &str, byte_offset: usize) -> usize {
     text[..byte_offset.min(text.len())]
         .bytes()
         .filter(|&b| b == b'\n')
@@ -986,13 +993,38 @@ pub fn parse_markdown_clusters(doc: &str) -> Vec<ScannedCluster> {
     clusters
 }
 
-fn find_closing_delim(slice: &str, open: u8, close: u8) -> Option<usize> {
+/// The clusters of a Markdown document that is exported as a formatted copy: the markers of
+/// [`parse_markdown_clusters`] and the citation links. A link's span is its visible text, so
+/// formatting it keeps the link.
+fn parse_markdown_document(doc: &str) -> Vec<ScannedCluster> {
+    let links = citation_links(doc);
+    let mut clusters = parse_markdown_clusters(doc);
+    if links.is_empty() {
+        return clusters;
+    }
+    clusters.retain(|c| !links.iter().any(|(link, _)| link.span.contains(&c.start)));
+    clusters.extend(links.into_iter().filter_map(|(link, items)| {
+        let text = link.link_text?;
+        Some(ScannedCluster {
+            start: text.start,
+            end: text.end,
+            line: line_number_at(doc, link.span.start),
+            raw_marker: doc[link.span].to_owned(),
+            items,
+        })
+    }));
+    clusters.sort_by_key(|c| c.start);
+    clusters
+}
+
+pub(crate) fn find_closing_delim(slice: &str, open: u8, close: u8) -> Option<usize> {
     let bytes = slice.as_bytes();
     let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\n' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+        if b == b'\n' && (bytes[i + 1..].starts_with(b"\n") || bytes[i + 1..].starts_with(b"\r\n"))
+        {
             // Stop at blank paragraph breaks.
             return None;
         }
@@ -1495,6 +1527,35 @@ pub fn html_to_rtf(html: &str) -> String {
 
 /// Convert `citeproc-rs` HTML into clean Markdown inline text (`*italic*`, `**bold**`, `<sup>...</sup>`).
 pub fn html_to_markdown(html: &str) -> String {
+    markdown_from_html(html, |text, out| out.push_str(text))
+}
+
+/// [`html_to_markdown`] with `push_text` appending the text between tags, so a caller can escape it.
+pub(crate) fn markdown_from_html(html: &str, push_text: impl Fn(&str, &mut String)) -> String {
+    // Emphasis opens right before its first letter and closes right after its last: Markdown
+    // ignores marks with white space on the inner side. Nested tags count as one.
+    fn open(mark: &str, depth: &mut usize, waiting: &mut String) {
+        *depth += 1;
+        if *depth == 1 {
+            waiting.push_str(mark);
+        }
+    }
+    fn close(mark: &str, depth: &mut usize, waiting: &mut String, out: &mut String) {
+        if *depth == 0 {
+            return;
+        }
+        *depth -= 1;
+        if *depth > 0 {
+            return;
+        }
+        if waiting.ends_with(mark) {
+            waiting.truncate(waiting.len() - mark.len());
+        } else {
+            out.insert_str(out.trim_end().len(), mark);
+        }
+    }
+    let (mut italic, mut bold) = (0, 0);
+    let mut waiting = String::new();
     let mut out = String::with_capacity(html.len());
     let mut i = 0;
     let bytes = html.as_bytes();
@@ -1511,13 +1572,19 @@ pub fn html_to_markdown(html: &str) -> String {
                 .next()
                 .unwrap_or("");
             match (name, is_close) {
-                ("i" | "em", false) | ("i" | "em", true) => out.push('*'),
-                ("b" | "strong", false) | ("b" | "strong", true) => out.push_str("**"),
+                ("i" | "em", false) => open("*", &mut italic, &mut waiting),
+                ("i" | "em", true) => close("*", &mut italic, &mut waiting, &mut out),
+                ("b" | "strong", false) => open("**", &mut bold, &mut waiting),
+                ("b" | "strong", true) => close("**", &mut bold, &mut waiting, &mut out),
                 ("sup", false) => out.push_str("<sup>"),
                 ("sup", true) => out.push_str("</sup>"),
                 ("sub", false) => out.push_str("<sub>"),
                 ("sub", true) => out.push_str("</sub>"),
                 ("br", false) => out.push('\n'),
+                // The number and the text of a list entry are separate blocks.
+                ("div", _) if !out.is_empty() && !out.ends_with(char::is_whitespace) => {
+                    out.push(' ');
+                }
                 _ => {}
             }
             i += gt_rel + 1;
@@ -1525,7 +1592,13 @@ pub fn html_to_markdown(html: &str) -> String {
         }
         let next_lt = html[i..].find('<').map_or(html.len(), |rel| i + rel);
         let decoded = decode_html_entities(&html[i..next_lt]);
-        out.push_str(&decoded);
+        let text = decoded.trim_start();
+        out.push_str(&decoded[..decoded.len() - text.len()]);
+        if !text.is_empty() {
+            out.push_str(&waiting);
+            waiting.clear();
+            push_text(text, &mut out);
+        }
         i = next_lt;
     }
     out.trim().to_owned()
@@ -1541,7 +1614,7 @@ fn preview_text_document(
     kind: ScanDocumentKind,
 ) -> ScanPreviewResult {
     let scanned = match kind {
-        ScanDocumentKind::Markdown => parse_markdown_clusters(content),
+        ScanDocumentKind::Markdown => parse_markdown_document(content),
         ScanDocumentKind::Rtf => parse_rtf_clusters(content),
         ScanDocumentKind::Docx | ScanDocumentKind::Odt => Vec::new(),
     };
@@ -1707,7 +1780,7 @@ impl CiteRuntime {
             .kind
             .unwrap_or_else(|| ScanDocumentKind::detect(path, content));
         let scanned = match kind {
-            ScanDocumentKind::Markdown => parse_markdown_clusters(content),
+            ScanDocumentKind::Markdown => parse_markdown_document(content),
             ScanDocumentKind::Rtf => parse_rtf_clusters(content),
             ScanDocumentKind::Docx | ScanDocumentKind::Odt => {
                 return Err(anyhow!(
@@ -1848,6 +1921,10 @@ impl CiteRuntime {
                 .map(String::as_str)
                 .unwrap_or("");
             let rendered = match kind {
+                // Only a citation link ends in `)`; its text needs its brackets escaped.
+                ScanDocumentKind::Markdown if span.raw_marker.ends_with(')') => {
+                    note_markdown(raw_html)
+                }
                 ScanDocumentKind::Markdown => html_to_markdown(raw_html),
                 ScanDocumentKind::Rtf => html_to_rtf(raw_html),
                 ScanDocumentKind::Docx | ScanDocumentKind::Odt => String::new(),
@@ -1958,10 +2035,17 @@ fn replace_markdown_bib_placeholder(doc: &str, bib_md: &str) -> Option<String> {
     const PLACEHOLDERS: &[&str] = &["{{BIBLIOGRAPHY}}", "<!-- ZINC_BIBLIOGRAPHY -->"];
     for ph in PLACEHOLDERS {
         if let Some(idx) = doc.find(ph) {
+            // A list Zinc filled in earlier ends at its own marker and is replaced as a whole.
+            let after = &doc[idx + ph.len()..];
+            let rest = after
+                .find("<!-- /ZINC_BIBLIOGRAPHY")
+                .filter(|&end| !after[..end].contains(ph))
+                .and_then(|end| after[end..].split_once("-->"))
+                .map_or(after, |(_, rest)| rest);
             let mut out = String::with_capacity(doc.len() + bib_md.len());
             out.push_str(&doc[..idx]);
             out.push_str(bib_md);
-            out.push_str(&doc[idx + ph.len()..]);
+            out.push_str(rest);
             return Some(out);
         }
     }
@@ -2247,6 +2331,36 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         assert_eq!(
             rtf,
             "{\\i The Lancet}, {\\b 395}{\\super 2} & \\{test\\} \\u8212? caf\\u233?"
+        );
+    }
+
+    #[test]
+    fn exporting_a_note_formats_its_citation_links_and_replaces_its_filled_list() {
+        let note = "[@jones2021] and [old](#zn-cite:v1:smith2020a).\n\n\
+                    <!-- ZINC_BIBLIOGRAPHY -->\n\nStale entry.\n\n<!-- /ZINC_BIBLIOGRAPHY 00000000 -->\n";
+        let options = ScanDocumentOptions {
+            style_id: "ieee".into(),
+            ..ScanDocumentOptions::default()
+        };
+        let res = CiteRuntime::new()
+            .scan_and_format_document(note, &sample_library(), Some(Path::new("n.md")), &options)
+            .expect("scan note");
+        assert_eq!(res.matched_clusters, 2);
+        assert!(
+            res.output
+                .starts_with("[1] and [\\[2\\]](#zn-cite:v1:smith2020a).\n"),
+            "{}",
+            res.output
+        );
+        assert!(res.output.contains("First study on hepatic resection"));
+        assert!(!res.output.contains("Stale") && !res.output.contains("ZINC_BIBLIOGRAPHY"));
+    }
+
+    #[test]
+    fn markdown_emphasis_marks_touch_the_words_they_enclose() {
+        assert_eq!(
+            html_to_markdown("<i><i>The Lancet</i> </i>395, <b> x </b><i> </i>end"),
+            "*The Lancet* 395,  **x**  end"
         );
     }
 

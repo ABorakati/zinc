@@ -218,7 +218,7 @@ impl UniversalCiteItem {
         }
     }
 
-    fn to_cite_cluster_item(&self) -> CiteClusterItem {
+    pub(crate) fn to_cite_cluster_item(&self) -> CiteClusterItem {
         let locator = non_empty_trimmed(self.locator.as_deref());
         let label = if locator.is_some() {
             non_empty_trimmed(self.label.as_deref()).or_else(|| Some("page".to_owned()))
