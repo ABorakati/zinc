@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{App, AppContext as _, Bounds, Focusable, WindowBounds, WindowOptions, px, size};
 use zn_base::traits::{SqlBackend, SqlValue};
-use zn_gpui_app::{Quit, ZincApp};
+use zn_gpui_app::{
+    Quit, ZincApp,
+    window_open::{self, Attempt},
+};
 use zn_ui_state::AppState;
 use zn_ui_theme::{ThemeMode, ZincAssets, bind_text_input_keys, register_bundled_fonts};
 
@@ -520,33 +523,38 @@ pub fn run_zinc_web() {
             }
 
             let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
-            let window = cx.open_window(
+            let state_view = app_state.clone();
+            let attempt = Attempt::new(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |_window, cx| cx.new(|cx| ZincApp::new(app_state.clone(), cx)),
+                move |_window, cx| cx.new(|cx| ZincApp::new(state_view, cx)),
             );
-            if let Ok(win) = window {
-                // Keep `ThemeMode::System` in sync with the browser's `prefers-color-scheme`,
-                // both at startup and whenever the user switches OS/browser appearance live.
-                let state = app_state.clone();
-                let _ = win.update(cx, |view, window, cx| {
-                    let appearance = window.appearance();
-                    state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
-                    let state_obs = state.clone();
-                    window
-                        .observe_window_appearance(move |window, cx| {
-                            let appearance = window.appearance();
-                            state_obs.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
-                        })
-                        .detach();
+            window_open::open_window(vec![attempt], cx, move |window, cx| {
+                if let Ok(win) = window {
+                    // Keep `ThemeMode::System` in sync with the browser's `prefers-color-scheme`,
+                    // both at startup and whenever the user switches OS/browser appearance live.
+                    let state = app_state;
+                    let _ = win.update(cx, |view, window, cx| {
+                        let appearance = window.appearance();
+                        state.update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                        let state_obs = state.clone();
+                        window
+                            .observe_window_appearance(move |window, cx| {
+                                let appearance = window.appearance();
+                                state_obs
+                                    .update(cx, |s, cx| s.set_system_appearance(appearance, cx));
+                            })
+                            .detach();
 
-                    let fh = view.focus_handle(cx);
-                    window.focus(&fh, cx);
-                });
-            }
-            cx.activate(true);
+                        let fh = view.focus_handle(cx);
+                        window.focus(&fh, cx);
+                    });
+                }
+                cx.activate(true);
+            })
+            .detach();
         });
 }
 

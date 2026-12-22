@@ -23,6 +23,7 @@ pub mod upgrade_window;
 pub mod win_native;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window_frame;
+pub mod window_open;
 
 pub use app::*;
 
