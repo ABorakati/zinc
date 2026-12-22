@@ -90,10 +90,10 @@ async-channel = { version = "2" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 byteorder = { version = "1" }
-cipher = { version = "0.4", default-features = false, features = ["zeroize"] }
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
-crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "oid"] }
 event-listener = { version = "5" }
@@ -174,10 +174,11 @@ async-channel = { version = "2" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 byteorder = { version = "1" }
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha"] }
 cipher = { version = "0.4", default-features = false, features = ["block-padding", "zeroize"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
-crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "oid"] }
 event-listener = { version = "5" }
@@ -278,10 +279,10 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 byteorder = { version = "1" }
-cipher = { version = "0.4", default-features = false, features = ["zeroize"] }
+chacha20 = { version = "0.10", default-features = false, features = ["rng", "xchacha"] }
 concurrent-queue = { version = "2" }
 cranelift-bitset = { version = "0.138", default-features = false, features = ["enable-serde"] }
-crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
+crypto-common = { version = "0.2", default-features = false, features = ["getrandom"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "oid"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }

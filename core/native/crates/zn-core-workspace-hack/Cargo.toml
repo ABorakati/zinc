@@ -18,6 +18,7 @@ workspace = true
 
 ### BEGIN HAKARI SECTION
 [dependencies]
+base64 = { version = "0.23" }
 bytemuck = { version = "1", default-features = false, features = ["derive", "extern_crate_alloc", "min_const_generics"] }
 crc32fast = { version = "1" }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
@@ -33,6 +34,7 @@ yoke = { version = "0.8", features = ["derive"] }
 zerofrom = { version = "0.1", default-features = false, features = ["alloc", "derive"] }
 
 [build-dependencies]
+base64 = { version = "0.23" }
 percent-encoding = { version = "2" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
