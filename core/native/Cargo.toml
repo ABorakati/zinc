@@ -48,7 +48,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 hayagriva = { version = "0.9", default-features = false }
 unicode-normalization = "0.1"
 thiserror = "2"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 crc32fast = "1"
 memchr = "2"
 encoding_rs = "0.8.44"

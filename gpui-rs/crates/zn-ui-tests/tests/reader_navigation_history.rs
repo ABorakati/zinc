@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use gpui::{Entity, TestAppContext};
 use zn_ui_reader::ReaderView;
-use zn_ui_tests::{EnvIsolationGuard, ZnTestHarness, find_repo_demo_pdf, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, find_repo_demo_pdf, seed_keys};
+use zn_ui_tests::ZnTestHarness;
 
 struct Rig {
     reader: Entity<ReaderView>,

@@ -54,9 +54,14 @@ use zn_search::{
 };
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
-    ConflictResolution, FullTextJobProgress, OAuthCallbackHandle, OAuthCallbackPayload,
-    ServiceEvent, ServicesManager, SyncConflict,
+    ConflictResolution,
+    OAuthCallbackHandle,
+    OAuthCallbackPayload,
+    ServiceEvent,
+    ServicesManager,
+    SyncConflict,
 };
+use zn_http_fetch::FullTextJobProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
 use zn_ui_theme::tokens::{
@@ -486,7 +491,7 @@ pub struct AppState {
     pub translator_sync_busy: bool,
     pub translator_sync_error: Option<String>,
     pub openurl_resolver: String,
-    pub fulltext_settings: zn_services::fulltext_sources::FullTextSettings,
+    pub fulltext_settings: zn_http_fetch::fulltext_sources::FullTextSettings,
     pub sync_status: SyncState,
     pub sync_conflicts: Vec<SyncConflict>,
     pub web_sync: WebSyncTracker,
@@ -498,13 +503,13 @@ pub struct AppState {
     pub plugins: PluginUiRegistry,
     pub service_status: ServiceStatus,
     /// Last probed Microsoft Word add-in & Browser connector installation status.
-    pub integrations_status: zn_services::IntegrationsStatus,
+    pub integrations_status: zn_engine_ctl::integrations::IntegrationsStatus,
     /// True once at least one background `integrations_status()` probe has finished.
     pub integrations_loaded: bool,
     /// In-flight connector install/uninstall target (`"word"` or `"chrome"`).
     pub integrations_busy: Option<String>,
     /// Active startup reminder banner when Word add-in and/or Browser connector is not installed.
-    pub connector_setup_notice: Option<zn_services::ConnectorSetupNotice>,
+    pub connector_setup_notice: Option<zn_engine_ctl::integrations::ConnectorSetupNotice>,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
     pub pending_window_activate: bool,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
@@ -530,7 +535,7 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fulltext_pdf_finder: Option<FullTextPdfFinder>,
-    proxy_config: zn_services::proxies::ProxyConfig,
+    proxy_config: zn_http_fetch::proxies::ProxyConfig,
     pub cite_preview_text: String,
     pub cite_preview_citation: String,
     pub cite_preview_comparison: Option<ThreeEnginePreview>,
@@ -1223,7 +1228,7 @@ impl AppState {
                     .and_then(Path::to_str)
                     .filter(|dir| !dir.is_empty())
                 {
-                    return zn_services::fulltext_sources::FullTextSettings::load_legacy(
+                    return zn_http_fetch::fulltext_sources::FullTextSettings::load_legacy(
                         &zn_db::files::storage::NativeFs,
                         dir,
                     );
@@ -1309,7 +1314,7 @@ impl AppState {
             } else {
                 platform_config_dir("zotero-next-gpui")
                     .as_deref()
-                    .map(zn_services::proxies::ProxyConfig::load)
+                    .map(zn_http_fetch::proxies::ProxyConfig::load)
                     .unwrap_or_default()
             };
             (extra_state, proxy_config)
@@ -1577,7 +1582,7 @@ impl AppState {
                 webdav_url: None,
             },
             pending_window_activate: false,
-            integrations_status: zn_services::IntegrationsStatus::default(),
+            integrations_status: zn_engine_ctl::integrations::IntegrationsStatus::default(),
             integrations_loaded: false,
             integrations_busy: None,
             connector_setup_notice: None,
@@ -4773,7 +4778,7 @@ impl AppState {
     }
 
     /// Current persisted/active Zotero port compatibility & background service settings.
-    pub fn zotero_compat_settings(&self) -> zn_services::ZoteroCompatSettings {
+    pub fn zotero_compat_settings(&self) -> zn_engine_ctl::zotero_compat::ZoteroCompatSettings {
         self.service_status.zotero_compat.clone()
     }
 
@@ -4784,7 +4789,11 @@ impl AppState {
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let synced = cx
                 .background_executor()
-                .spawn(async { zn_services::on_demand::sync_registration() })
+                .spawn(async {
+                    zn_engine_ctl::zotero_compat::on_demand::sync_registration(
+                        zn_services::on_demand::zotero_on_this_computer,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |st, cx| {
                 if let Err(err) = synced {
@@ -4805,11 +4814,11 @@ impl AppState {
     /// and sync OS start-at-login registration.
     pub fn set_zotero_compat_settings(
         &mut self,
-        settings: zn_services::ZoteroCompatSettings,
+        settings: zn_engine_ctl::zotero_compat::ZoteroCompatSettings,
         cx: &mut Context<Self>,
     ) {
         self.services.apply_zotero_compat_settings(settings.clone());
-        if let Err(err) = zn_services::save_zotero_compat_settings(&settings) {
+        if let Err(err) = zn_engine_ctl::zotero_compat::save_zotero_compat_settings(&settings) {
             self.toast(
                 "Could not save Zotero port settings",
                 Some(err.to_string()),
@@ -4867,7 +4876,7 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = check_startup_notice;
-            self.integrations_status = zn_services::integrations_status();
+            self.integrations_status = zn_engine_ctl::integrations::integrations_status();
             self.integrations_loaded = true;
             cx.notify();
             return;
@@ -4878,13 +4887,13 @@ impl AppState {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let probed = cx
                     .background_executor()
-                    .spawn(async move { zn_services::integrations_status() })
+                    .spawn(async move { zn_engine_ctl::integrations::integrations_status() })
                     .await;
                 let _ = this.update(cx, |st, cx| {
                     st.integrations_status = probed;
                     st.integrations_loaded = true;
                     let missing =
-                        zn_services::detect_missing_connectors_for_host(&st.integrations_status);
+                        zn_engine_ctl::integrations::detect_missing_connectors_for_host(&st.integrations_status);
                     if check_startup_notice {
                         if st.zotero_compat_settings().prompt_missing_connectors
                             && !matches!(st.open_dialog, Some(ActiveDialog::FirstRun))
@@ -4930,9 +4939,9 @@ impl AppState {
                     .background_executor()
                     .spawn(async move {
                         if install {
-                            zn_services::install_word_addin()
+                            zn_engine_ctl::integrations::install_word_addin()
                         } else {
-                            zn_services::uninstall_word_addin()
+                            zn_engine_ctl::integrations::uninstall_word_addin()
                         }
                     })
                     .await;
@@ -4944,7 +4953,7 @@ impl AppState {
                             st.integrations_loaded = true;
                             if st.connector_setup_notice.is_some() {
                                 st.connector_setup_notice =
-                                    zn_services::detect_missing_connectors_for_host(
+                                    zn_engine_ctl::integrations::detect_missing_connectors_for_host(
                                         &st.integrations_status,
                                     );
                             }
@@ -5005,9 +5014,9 @@ impl AppState {
                     .background_executor()
                     .spawn(async move {
                         if install {
-                            zn_services::install_browser_connector()
+                            zn_engine_ctl::integrations::install_browser_connector()
                         } else {
-                            zn_services::uninstall_browser_connector()
+                            zn_engine_ctl::integrations::uninstall_browser_connector()
                         }
                     })
                     .await;
@@ -5019,7 +5028,7 @@ impl AppState {
                             st.integrations_loaded = true;
                             if st.connector_setup_notice.is_some() {
                                 st.connector_setup_notice =
-                                    zn_services::detect_missing_connectors_for_host(
+                                    zn_engine_ctl::integrations::detect_missing_connectors_for_host(
                                         &st.integrations_status,
                                     );
                             }
@@ -5073,7 +5082,7 @@ impl AppState {
     /// (used by standalone `--focus-dialog` windows so answering routes back to that daemon).
     pub fn set_remote_integration_dialog(
         &mut self,
-        dlg: zn_services::PendingIntegrationDialog,
+        dlg: zn_engine_ctl::PendingIntegrationDialog,
         cx: &mut Context<Self>,
     ) {
         self.services_rt.remote_daemon_dialog_id = Some(dlg.id.clone());
@@ -5131,8 +5140,8 @@ impl AppState {
         }
         let answer_res = if self.services_rt.remote_daemon_dialog_id.as_deref() == Some(id) {
             self.services_rt.remote_daemon_dialog_id = None;
-            zn_services::answer_remote_daemon_dialog(
-                zn_services::configured_api_port(),
+            zn_engine_ctl::zotero_compat::answer_remote_daemon_dialog(
+                zn_engine_ctl::configured_api_port(),
                 id,
                 secret,
                 result,
@@ -5222,7 +5231,7 @@ impl AppState {
             return;
         }
 
-        let preferred_port = zn_services::configured_api_port();
+        let preferred_port = zn_engine_ctl::configured_api_port();
         let rebind_req = self.services.prepare_api_port_rebind();
         let in_flight = Arc::clone(&self.services_rt.remote_daemon_poll_in_flight);
 
@@ -5231,7 +5240,7 @@ impl AppState {
             let (remote_dlg, rebound) = cx
                 .background_executor()
                 .spawn(async move {
-                    let remote_dlg = zn_services::poll_remote_daemon_dialog(preferred_port);
+                    let remote_dlg = zn_engine_ctl::zotero_compat::poll_remote_daemon_dialog(preferred_port);
                     let rebound = if remote_dlg.is_none() {
                         rebind_req.and_then(zn_services::ApiRebindRequest::try_bind)
                     } else {
@@ -5347,7 +5356,7 @@ impl AppState {
 
         // 1. Drain HTTP Connector / MCP / Word reveal events. Connector saves pre-warm favicons
         // only while the card setting allows site icon fetches.
-        zn_services::favicon_cache::set_prewarm_enabled(self.card_fetch_site_icons);
+        zn_http_fetch::favicon_cache::set_prewarm_enabled(self.card_fetch_site_icons);
         let events = self.services.drain_events();
         for ev in events {
             match ev {
@@ -5476,7 +5485,10 @@ impl AppState {
         // library for it to serve.
         #[cfg(not(target_arch = "wasm32"))]
         if !self.is_demo && !matches!(self.open_dialog, Some(ActiveDialog::FirstRun)) {
-            zn_services::on_demand::sync_registration_once(|| self.watches_while_closed());
+            zn_engine_ctl::zotero_compat::on_demand::sync_registration_once(
+                || self.watches_while_closed(),
+                zn_services::on_demand::zotero_on_this_computer,
+            );
         }
         if self.services.take_open_cite_picker_requested() {
             self.open_universal_cite_picker(cx);
@@ -5543,7 +5555,7 @@ impl AppState {
             && cfg!(not(test))
             && std::env::var_os("ZN_AUTOMATION").is_none()
             && self.service_status.api_port != 0
-            && self.service_status.api_port != zn_services::configured_api_port()
+            && self.service_status.api_port != zn_engine_ctl::configured_api_port()
         {
             #[cfg(not(target_arch = "wasm32"))]
             self.poll_remote_daemon_and_rebind_async(cx);

@@ -12,7 +12,7 @@ use gpui::{
 use zn_gpui_app::{CloseRequest, ZincApp};
 use zn_ui_chrome::IntegrationDialogView;
 use zn_ui_state::{AppState, PersistedPrefs};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::window_chrome::resize_edges;
 use zn_ui_theme::{
     CloseWindow, MACOS_TRAFFIC_LIGHTS_INSET_PX, TopChromePlatform, WIN_CAPTION_BTN_W_PX,
@@ -538,6 +538,32 @@ fn settings_general_exposes_and_persists_themed_window_titlebar_toggle(cx: &mut 
         saved.custom_titlebar,
         "restored custom_titlebar = true should be persisted to prefs.json"
     );
+}
+
+#[gpui::test]
+fn a_main_window_counts_as_open_while_it_is_still_opening(cx: &mut TestAppContext) {
+    let r = open_app_rig(cx, "window-chrome-opening-window-counts");
+    r.cx.update(|_, cx| {
+        let theme = cx.global::<zn_ui_theme::ThemeTokens>().clone();
+        zn_gpui_app::open_secondary_main_window(
+            Some(":memory:".to_owned()),
+            true,
+            theme,
+            cx,
+            |opened, _| {
+                opened.expect("second window");
+            },
+        )
+        .expect("library for the second window")
+        .detach();
+        assert_eq!(cx.windows().len(), 1, "not there yet");
+        assert_eq!(zn_gpui_app::open_main_window_count(cx), 2);
+    });
+    r.cx.run_until_parked();
+    r.cx.update(|_, cx| {
+        assert_eq!(cx.windows().len(), 2);
+        assert_eq!(zn_gpui_app::open_main_window_count(cx), 2);
+    });
 }
 
 #[gpui::test]

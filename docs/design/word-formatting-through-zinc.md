@@ -75,7 +75,7 @@ Formatting needs Zinc's engine, not its window.
   - **Library.** The add-in passes `--db` with the file it reads itself. Its own "Database path" setting is unknown to Zinc, and the two search for an unsaved library in a different order, so without `--db` they could use different libraries. A missing file is not passed, because Zinc would create an empty library there.
   - **Older Zinc.** `--serve` with an unknown flag exits with code 2. The add-in then starts plain `--serve`, which runs until the app takes over.
   - **Open in Zinc** needs the window. `GET /api/internal/role` tells the app from the engine. The engine answers `/api/ui/reveal` with `ok` but cannot show anything, so the add-in starts the app (which takes over the ports from the engine), waits up to 30 s for the role `app`, and then posts the reveal. An app that is still loading its library keeps the request.
-  - **Updates.** While the Windows updater replaces Zinc's files, the add-in starts nothing. A program running from that folder would be stopped, or make the update fail. The app leaves the file `updating` in its settings folder before it starts the updater (`zn-services/src/update_marker.rs`). The add-in waits up to 30 s for it to go, then says that Zinc is being updated. A file older than 5 minutes is ignored.
+  - **Updates.** While the Windows updater replaces Zinc's files, the add-in starts nothing. A program running from that folder would be stopped, or make the update fail. The app leaves the file `updating` in its settings folder before it starts the updater (`zn-updater/src/update_marker.rs`). The add-in waits up to 30 s for it to go, then says that Zinc is being updated. A file older than 5 minutes is ignored.
   - **Tests.** `word/start-test` runs this against a stand-in for `zinc-gpui.exe`, without Word.
 - **Office.js add-in:** says Zinc cannot be reached.
 - **Website demo:** runs without an app, so `local-cite.ts` stands in for the API in the page. Only `demo-host.ts` and the tests import it. The bundles Word loads contain no citeproc.
@@ -117,10 +117,10 @@ _Superseded 2026-12-02: `DEFAULT_CITE_ENGINE` is now `undefined`, which means "t
 
 - **`word/sidebar`:** `bun check && bun test`. The suite formats through the in-page stand-in. With `ZN_CITE_API=<url>` it formats through a real Zinc, and `ZN_CITE_ENGINE=citeproc-rs` picks the engine for that run. Two servers can provide the URL:
   - the real `ServicesManager` on a throwaway library (citeproc-js on QuickJS):
-    `cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture`
+    `cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-services --test extension_sync_e2e -- --ignored word_integration_coverage::serve_for_word_sidebar_tests --nocapture`
   - `zinc-cite-api --port 0` from `zn-bench` (citeproc-js on V8, as in the app; use it for timings).
 - **`word/officejs`:** `bun test` covers `cite.document`'s shapes against its fake app.
-- **`gpui-rs` `zn-ui-tests`, `word_integration_coverage`:** covers the requests the sidebar sends, for both engines: CSL-JSON items, html output, uncited items, entry ids, the `style` action, and an unknown style answering 404.
+- **`gpui-rs` `zn-services`, `word_integration_coverage`:** covers the requests the sidebar sends, for both engines: CSL-JSON items, html output, uncited items, entry ids, the `style` action, and an unknown style answering 404.
 
 ## Needs a real-Word run
 

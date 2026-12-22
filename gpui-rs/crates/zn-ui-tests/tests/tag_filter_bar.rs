@@ -15,7 +15,7 @@ use zn_ui_list::{
     ItemsPaneView, TAG_FILTER_CHIP_MAX_W, fit_tag_filter_bar, tag_filter_bar_inner_width,
 };
 use zn_ui_state::{AppState, CardDensity, GroupBy, ViewMode};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn put_item(db: &dyn SqlBackend, key: &str, title: &str) {
     let mut map = json!({ "itemType": "journalArticle", "title": title })

@@ -15,6 +15,16 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+// This is `zn-services`' one in-process integration program; further suites join it as modules.
+#[path = "extension_sync_e2e/connectors_and_wasm.rs"]
+mod connectors_and_wasm;
+#[path = "extension_sync_e2e/fuzz_parity.rs"]
+mod fuzz_parity;
+#[path = "extension_sync_e2e/web_sync.rs"]
+mod web_sync;
+#[path = "extension_sync_e2e/word_integration_coverage.rs"]
+mod word_integration_coverage;
+
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
@@ -34,9 +44,13 @@ use zn_db::db::collections::{create_collection, list_collections, CreateCollecti
 use zn_db::db::items::{get_item_detail, list_items, ListOptions};
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_services::{
-    ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle, ServicesManager,
-    UreqHttpBackend, ZoteroSyncConfig,
+    ConnectorEvent,
+    ConnectorServerConfig,
+    ConnectorServerHandle,
+    ServicesManager,
+    ZoteroSyncConfig,
 };
+use zn_http_fetch::UreqHttpBackend;
 
 const API_KEY: &str = "e2e-zotero-sync-key";
 const USER_ID: i64 = 77;

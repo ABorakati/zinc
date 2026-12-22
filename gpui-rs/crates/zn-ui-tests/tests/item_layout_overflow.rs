@@ -16,7 +16,7 @@ use zn_ui_list::{
     tag_overflow_chip_width, tag_pill_width, tags_row_width, toolbar_mode_for_width,
 };
 use zn_ui_state::{AppState, CardDensity, GroupBy, ViewMode};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn close(a: f32, b: f32) -> bool {
     (a - b).abs() < 0.01

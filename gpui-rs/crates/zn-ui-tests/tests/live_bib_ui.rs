@@ -7,7 +7,7 @@ use gpui::{AppContext as _, TestAppContext};
 use serde_json::json;
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_ui_state::{AppState, LibraryView};
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 
 fn insert_article(fixture: &TempLibraryFixture, key: &str, last: &str, year: i64, title: &str) {
     let db = fixture.open_db().expect("open fixture");

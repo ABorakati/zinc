@@ -15,7 +15,7 @@ use zn_base::traits::SqlBackend;
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::{AppState, MenuAction, PopupMenuItem};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const KEY: &str = "ITEM0001";
 

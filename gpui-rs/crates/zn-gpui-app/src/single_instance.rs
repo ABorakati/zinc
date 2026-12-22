@@ -162,7 +162,7 @@ pub fn request_show_window(port: u16) -> bool {
     if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
         return false;
     }
-    let auth_header = zn_services::local_auth::load_token()
+    let auth_header = zn_engine_ctl::local_auth::load_token()
         .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
         .unwrap_or_default();
     let request = format!(

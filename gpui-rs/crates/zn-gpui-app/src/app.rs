@@ -6,6 +6,10 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::window_open::{self, Attempt};
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::Task;
 use gpui::{
     actions, div, prelude::*, px, relative, rgba, Action, AnyElement, App, ClickEvent, Context,
     CursorStyle, Entity, FocusHandle, Focusable, FontWeight, Hsla, IntoElement, KeyBinding,
@@ -446,7 +450,7 @@ pub struct ZincApp {
     force_tray: bool,
     /// Last observed `BackgroundServiceMode` so we can detect user changes in Settings.
     #[cfg(not(target_arch = "wasm32"))]
-    last_background_mode: Option<zn_services::BackgroundServiceMode>,
+    last_background_mode: Option<zn_engine_ctl::zotero_compat::BackgroundServiceMode>,
     /// Shared flag set when the user explicitly chooses Quit (keyboard shortcut, menu, or tray).
     #[cfg(not(target_arch = "wasm32"))]
     explicit_quit: Option<Arc<AtomicBool>>,
@@ -459,6 +463,9 @@ pub struct ZincApp {
     /// `Document Preferences`, `Edit Bibliography`) so the main library window stays hidden/behind.
     #[cfg(not(target_arch = "wasm32"))]
     integration_dialog_window: Option<gpui::WindowHandle<IntegrationDialogView>>,
+    /// Set while that window is opening; dropping it cancels the open.
+    #[cfg(not(target_arch = "wasm32"))]
+    integration_dialog_opening: Option<Task<()>>,
     /// Pending dialog ID last presented in `integration_dialog_window`.
     #[cfg(not(target_arch = "wasm32"))]
     integration_dialog_id: Option<String>,
@@ -475,9 +482,13 @@ pub struct ZincApp {
     /// Always-on right-edge handle window (`EdgeCiteHandleView`) for quick citation access.
     #[cfg(not(target_arch = "wasm32"))]
     edge_cite_handle_window: Option<gpui::WindowHandle<EdgeCiteHandleView>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    edge_cite_handle_opening: Option<Task<()>>,
     /// Docked right-edge citation sidebar window (`EdgeCiteSidebarView`).
     #[cfg(not(target_arch = "wasm32"))]
     edge_cite_sidebar_window: Option<gpui::WindowHandle<EdgeCiteSidebarView>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    edge_cite_sidebar_opening: Option<Task<()>>,
     /// Last synced width (logical px) for the docked right-edge citation sidebar window.
     #[cfg(not(target_arch = "wasm32"))]
     edge_cite_sidebar_last_width: Option<f32>,
@@ -669,13 +680,36 @@ pub fn build_window_decorations(custom_titlebar: bool) -> gpui::WindowDecoration
     build_window_decorations_for(std::env::consts::OS, custom_titlebar)
 }
 
-/// Number of currently open main library (`ZincApp`) windows.
+/// Main windows asked for that have not opened yet. Every change can be observed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct OpeningMainWindows(usize);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl gpui::Global for OpeningMainWindows {}
+
+/// [`window_open::open_window`] for a main window, which counts as open from now on. Keep or
+/// detach the task: a dropped one leaves the window counted.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "dropping the task cancels the window; keep it or detach it"]
+pub fn open_counted_main_window(
+    attempts: Vec<Attempt<ZincApp>>,
+    cx: &mut App,
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<ZincApp>>, &mut App) + 'static,
+) -> Task<()> {
+    cx.default_global::<OpeningMainWindows>().0 += 1;
+    window_open::open_window(attempts, cx, move |opened, cx| {
+        cx.global_mut::<OpeningMainWindows>().0 -= 1;
+        then(opened, cx);
+    })
+}
+
+/// Number of main library (`ZincApp`) windows that are open or still opening.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_main_window_count(cx: &App) -> usize {
-    cx.windows()
-        .into_iter()
-        .filter(|w| w.downcast::<ZincApp>().is_some())
-        .count()
+    let opening = cx.try_global::<OpeningMainWindows>().map_or(0, |o| o.0);
+    let open = cx.windows().into_iter();
+    opening + open.filter(|w| w.downcast::<ZincApp>().is_some()).count()
 }
 
 /// Open an additional independent main library window with its own `AppState`, tabs,
@@ -686,7 +720,8 @@ pub fn open_secondary_main_window(
     is_demo: bool,
     theme_tokens: ThemeTokens,
     cx: &mut App,
-) -> anyhow::Result<gpui::WindowHandle<ZincApp>> {
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<ZincApp>>, &mut App) + 'static,
+) -> anyhow::Result<Task<()>> {
     let use_sync_open = is_demo
         || db_path
             .as_deref()
@@ -754,7 +789,7 @@ pub fn open_secondary_main_window(
     ));
 
     let state_view = new_state.clone();
-    let handle = cx.open_window(
+    let attempt = Attempt::new(
         gpui::WindowOptions {
             window_bounds: Some(bounds),
             display_id,
@@ -770,8 +805,26 @@ pub fn open_secondary_main_window(
             ..Default::default()
         },
         move |_window, cx| cx.new(|cx| ZincApp::new(state_view, cx)),
-    )?;
+    );
+    Ok(open_counted_main_window(
+        vec![attempt],
+        cx,
+        move |opened, cx| {
+            if let Ok(handle) = &opened {
+                wire_secondary_main_window(handle, new_state, cx);
+            }
+            then(opened, cx);
+        },
+    ))
+}
 
+/// Appearance, closing and focus of a window [`open_secondary_main_window`] has opened.
+#[cfg(not(target_arch = "wasm32"))]
+fn wire_secondary_main_window(
+    handle: &gpui::WindowHandle<ZincApp>,
+    new_state: Entity<AppState>,
+    cx: &mut App,
+) {
     let state_obs_init = new_state.clone();
     let state_close = new_state;
     let _ = handle.update(cx, |view, window, cx| {
@@ -807,7 +860,6 @@ pub fn open_secondary_main_window(
     });
     crate::win_native::apply_window_icon();
     crate::sync_native_window_theme(cx.global::<ThemeTokens>());
-    Ok(handle)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -816,8 +868,9 @@ pub fn open_integration_dialog_window(
     kind: &str,
     quit_on_close: Option<Arc<AtomicBool>>,
     cx: &mut App,
-) -> anyhow::Result<gpui::WindowHandle<IntegrationDialogView>> {
-    open_integration_dialog_window_with_view(state, kind, quit_on_close, None, cx)
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<IntegrationDialogView>>, &mut App) + 'static,
+) -> Task<()> {
+    open_integration_dialog_window_with_view(state, kind, quit_on_close, None, cx, then)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -827,7 +880,8 @@ pub fn open_integration_dialog_window_with_view(
     quit_on_close: Option<Arc<AtomicBool>>,
     existing_view: Option<Entity<IntegrationDialogView>>,
     cx: &mut App,
-) -> anyhow::Result<gpui::WindowHandle<IntegrationDialogView>> {
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<IntegrationDialogView>>, &mut App) + 'static,
+) -> Task<()> {
     let ((editing_existing, is_note), pinned) = {
         let st = state.read(cx);
         let flags = match &st.open_dialog {
@@ -864,16 +918,14 @@ pub fn open_integration_dialog_window_with_view(
         show: true,
         ..Default::default()
     };
-    let open_with_kind = |window_kind: gpui::WindowKind,
-                          reuse: Option<Entity<IntegrationDialogView>>,
-                          cx: &mut App| {
+    let attempt = |window_kind: gpui::WindowKind, reuse: Option<Entity<IntegrationDialogView>>| {
         let state_view = state.clone();
-        cx.open_window(make_options(window_kind), move |_window, cx| {
+        Attempt::new(make_options(window_kind), move |_window, cx| {
             reuse.unwrap_or_else(|| cx.new(|cx| IntegrationDialogView::new(state_view, true, cx)))
         })
     };
 
-    let handle = if pinned {
+    let attempts = if pinned {
         #[cfg(target_os = "linux")]
         {
             if cx.compositor_name() == "Wayland" {
@@ -886,26 +938,53 @@ pub fn open_integration_dialog_window_with_view(
                         keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::OnDemand,
                         ..Default::default()
                     });
-                open_with_kind(layer_kind, existing_view.clone(), cx)
-                    .or_else(|_| open_with_kind(gpui::WindowKind::Floating, existing_view, cx))?
+                vec![
+                    attempt(layer_kind, existing_view.clone()),
+                    attempt(gpui::WindowKind::Floating, existing_view),
+                ]
             } else {
-                open_with_kind(gpui::WindowKind::Floating, existing_view, cx)?
+                vec![attempt(gpui::WindowKind::Floating, existing_view)]
             }
         }
         #[cfg(target_os = "macos")]
         {
-            open_with_kind(gpui::WindowKind::PopUp, existing_view, cx)?
+            vec![attempt(gpui::WindowKind::PopUp, existing_view)]
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            open_with_kind(gpui::WindowKind::Floating, existing_view, cx)?
+            vec![attempt(gpui::WindowKind::Floating, existing_view)]
         }
     } else {
-        open_with_kind(gpui::WindowKind::Normal, existing_view, cx)?
+        vec![attempt(gpui::WindowKind::Normal, existing_view)]
     };
 
     let state_close = state.clone();
     let is_standalone_picker_process = quit_on_close.is_some();
+    window_open::open_window(attempts, cx, move |opened, cx| {
+        if let Ok(handle) = &opened {
+            wire_integration_dialog_window(
+                handle,
+                state_close,
+                quit_on_close,
+                is_standalone_picker_process,
+                pinned,
+                cx,
+            );
+        }
+        then(opened, cx);
+    })
+}
+
+/// Focus and closing of a floating citation window that has just opened.
+#[cfg(not(target_arch = "wasm32"))]
+fn wire_integration_dialog_window(
+    handle: &gpui::WindowHandle<IntegrationDialogView>,
+    state_close: Entity<AppState>,
+    quit_on_close: Option<Arc<AtomicBool>>,
+    is_standalone_picker_process: bool,
+    pinned: bool,
+    cx: &mut App,
+) {
     let _ = handle.update(cx, |view, window, cx| {
         let fh = view.input_focus_handle(cx);
         window.focus(&fh, cx);
@@ -945,14 +1024,14 @@ pub fn open_integration_dialog_window_with_view(
     if pinned {
         crate::win_native::set_window_topmost_by_title("Zinc — ", true);
     }
-    Ok(handle)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_edge_cite_handle_window(
     state: Entity<AppState>,
     cx: &mut App,
-) -> anyhow::Result<gpui::WindowHandle<EdgeCiteHandleView>> {
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<EdgeCiteHandleView>>, &mut App) + 'static,
+) -> Task<()> {
     let (work, display_id) = primary_display_work_area(cx);
     let bounds = gpui::WindowBounds::Windowed(edge_cite_handle_bounds(work));
     let make_options = |window_kind: gpui::WindowKind| {
@@ -981,15 +1060,15 @@ pub fn open_edge_cite_handle_window(
             ..Default::default()
         }
     };
-    let open_with_kind = |window_kind: gpui::WindowKind, cx: &mut App| {
+    let attempt = |window_kind: gpui::WindowKind| {
         let state_view = state.clone();
-        cx.open_window(make_options(window_kind), move |_window, cx| {
+        Attempt::new(make_options(window_kind), move |_window, cx| {
             cx.new(|cx| EdgeCiteHandleView::new(state_view, cx))
         })
     };
 
     #[cfg(target_os = "linux")]
-    let handle = if cx.compositor_name() == "Wayland" {
+    let attempts = if cx.compositor_name() == "Wayland" {
         let layer_kind = gpui::WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
             namespace: "zinc-cite-handle".to_owned(),
             layer: gpui::layer_shell::Layer::Top,
@@ -997,23 +1076,28 @@ pub fn open_edge_cite_handle_window(
             keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::None,
             ..Default::default()
         });
-        open_with_kind(layer_kind, cx).or_else(|_| open_with_kind(gpui::WindowKind::PopUp, cx))?
+        vec![attempt(layer_kind), attempt(gpui::WindowKind::PopUp)]
     } else {
-        open_with_kind(gpui::WindowKind::PopUp, cx)?
+        vec![attempt(gpui::WindowKind::PopUp)]
     };
 
     #[cfg(not(target_os = "linux"))]
-    let handle = open_with_kind(gpui::WindowKind::PopUp, cx)?;
+    let attempts = vec![attempt(gpui::WindowKind::PopUp)];
 
-    crate::win_native::set_window_topmost_by_title(EDGE_CITE_HANDLE_TITLE, true);
-    Ok(handle)
+    window_open::open_window(attempts, cx, move |opened, cx| {
+        if opened.is_ok() {
+            crate::win_native::set_window_topmost_by_title(EDGE_CITE_HANDLE_TITLE, true);
+        }
+        then(opened, cx);
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_edge_cite_sidebar_window(
     state: Entity<AppState>,
     cx: &mut App,
-) -> anyhow::Result<gpui::WindowHandle<EdgeCiteSidebarView>> {
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<EdgeCiteSidebarView>>, &mut App) + 'static,
+) -> Task<()> {
     let (sidebar_w, focus_on_open) = {
         let st = state.read(cx);
         (
@@ -1022,7 +1106,7 @@ pub fn open_edge_cite_sidebar_window(
         )
     };
     let (work, display_id) = primary_display_work_area(cx);
-    let open_with_kind = |window_kind: gpui::WindowKind, cx: &mut App| {
+    let attempt = |window_kind: gpui::WindowKind| {
         #[cfg(target_os = "linux")]
         let layer = matches!(window_kind, gpui::WindowKind::LayerShell(_));
         #[cfg(not(target_os = "linux"))]
@@ -1060,7 +1144,7 @@ pub fn open_edge_cite_sidebar_window(
             ..Default::default()
         };
         let state_view = state.clone();
-        cx.open_window(options, move |_window, cx| {
+        Attempt::new(options, move |_window, cx| {
             cx.new(|cx| {
                 let view = EdgeCiteSidebarView::new(state_view, cx);
                 #[cfg(target_os = "linux")]
@@ -1073,7 +1157,7 @@ pub fn open_edge_cite_sidebar_window(
     };
 
     #[cfg(target_os = "linux")]
-    let handle = if cx.compositor_name() == "Wayland" {
+    let attempts = if cx.compositor_name() == "Wayland" {
         let layer_kind = gpui::WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
             namespace: "zinc-cite-sidebar".to_owned(),
             layer: gpui::layer_shell::Layer::Top,
@@ -1089,15 +1173,30 @@ pub fn open_edge_cite_sidebar_window(
             keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::OnDemand,
             ..Default::default()
         });
-        open_with_kind(layer_kind, cx)
-            .or_else(|_| open_with_kind(gpui::WindowKind::Floating, cx))?
+        vec![attempt(layer_kind), attempt(gpui::WindowKind::Floating)]
     } else {
-        open_with_kind(gpui::WindowKind::Floating, cx)?
+        vec![attempt(gpui::WindowKind::Floating)]
     };
 
     #[cfg(not(target_os = "linux"))]
-    let handle = open_with_kind(gpui::WindowKind::PopUp, cx)?;
+    let attempts = vec![attempt(gpui::WindowKind::PopUp)];
 
+    window_open::open_window(attempts, cx, move |opened, cx| {
+        if let Ok(handle) = &opened {
+            wire_edge_cite_sidebar_window(handle, state, focus_on_open, cx);
+        }
+        then(opened, cx);
+    })
+}
+
+/// Focus, width and closing of a docked citation sidebar that has just opened.
+#[cfg(not(target_arch = "wasm32"))]
+fn wire_edge_cite_sidebar_window(
+    handle: &gpui::WindowHandle<EdgeCiteSidebarView>,
+    state: Entity<AppState>,
+    focus_on_open: bool,
+    cx: &mut App,
+) {
     let state_close = state.clone();
     let state_bounds = state.clone();
     let _ = handle.update(cx, |view, window, cx| {
@@ -1136,7 +1235,6 @@ pub fn open_edge_cite_sidebar_window(
         });
     }
     crate::win_native::set_window_topmost_by_title(EDGE_CITE_SIDEBAR_TITLE, true);
-    Ok(handle)
 }
 
 impl ZincApp {
@@ -1204,7 +1302,7 @@ impl ZincApp {
                     .await;
                 let _ = std::thread::Builder::new()
                     .name("zinc-host-sync".into())
-                    .spawn(zn_services::integrations::sync_native_host_on_startup);
+                    .spawn(zn_engine_ctl::integrations::sync_native_host_on_startup);
             })
             .detach();
         }
@@ -1268,18 +1366,32 @@ impl ZincApp {
                         };
                         let state_err = state.clone();
                         cx.defer(move |cx| {
-                            if let Err(err) =
-                                open_secondary_main_window(db_path, is_demo, theme, cx)
-                            {
-                                let msg = format!("{err:#}");
-                                state_err.update(cx, |st, cx| {
-                                    st.toast(
-                                        "Could not open new window",
-                                        Some(msg),
-                                        ToastKind::Error,
-                                        cx,
-                                    );
-                                });
+                            let report =
+                                |state: Entity<AppState>, err: anyhow::Error, cx: &mut App| {
+                                    let msg = format!("{err:#}");
+                                    state.update(cx, |st, cx| {
+                                        st.toast(
+                                            "Could not open new window",
+                                            Some(msg),
+                                            ToastKind::Error,
+                                            cx,
+                                        );
+                                    });
+                                };
+                            let state_open = state_err.clone();
+                            match open_secondary_main_window(
+                                db_path,
+                                is_demo,
+                                theme,
+                                cx,
+                                move |opened, cx| {
+                                    if let Err(err) = opened {
+                                        report(state_open, err, cx);
+                                    }
+                                },
+                            ) {
+                                Ok(open) => open.detach(),
+                                Err(err) => report(state_err, err, cx),
                             }
                         });
                     }
@@ -1365,6 +1477,8 @@ impl ZincApp {
             #[cfg(not(target_arch = "wasm32"))]
             integration_dialog_window: None,
             #[cfg(not(target_arch = "wasm32"))]
+            integration_dialog_opening: None,
+            #[cfg(not(target_arch = "wasm32"))]
             integration_dialog_id: None,
             #[cfg(not(target_arch = "wasm32"))]
             integration_dialog_last_kind: None,
@@ -1375,7 +1489,11 @@ impl ZincApp {
             #[cfg(not(target_arch = "wasm32"))]
             edge_cite_handle_window: None,
             #[cfg(not(target_arch = "wasm32"))]
+            edge_cite_handle_opening: None,
+            #[cfg(not(target_arch = "wasm32"))]
             edge_cite_sidebar_window: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            edge_cite_sidebar_opening: None,
             #[cfg(not(target_arch = "wasm32"))]
             edge_cite_sidebar_last_width: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1387,13 +1505,13 @@ impl ZincApp {
         #[cfg(not(target_arch = "wasm32"))]
         state.update(cx, |st, _| {
             st.set_rich_clipboard_writer(std::sync::Arc::new(
-                crate::rich_clipboard::write_plain_and_html,
+                zn_clipboard::write_plain_and_html,
             ));
             st.set_rich_clipboard_reader(std::sync::Arc::new(
-                crate::rich_clipboard::read_plain_and_html,
+                zn_clipboard::read_plain_and_html,
             ));
             st.set_system_paste_fn(std::sync::Arc::new(
-                crate::rich_clipboard::paste_into_previous_window,
+                crate::paste_into_previous_window,
             ));
             st.set_foreground_app_fn(std::sync::Arc::new(crate::foreground_app::foreground_app));
         });
@@ -5146,6 +5264,7 @@ impl ZincApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn has_active_integration_dialog_window(&self, cx: &App) -> bool {
         self.integration_dialog_window.is_some()
+            || self.integration_dialog_opening.is_some()
             || matches!(
                 self.state.read(cx).open_dialog,
                 Some(ActiveDialog::IntegrationDialog(_))
@@ -5154,6 +5273,7 @@ impl ZincApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn close_integration_dialog_window(&mut self, cx: &mut Context<Self>) {
+        self.integration_dialog_opening = None;
         if let Some(handle) = self.integration_dialog_window.take() {
             let _ = handle.update(cx, |_view, win, cx| {
                 win.on_window_should_close(cx, |_, _| true);
@@ -5168,6 +5288,8 @@ impl ZincApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn close_edge_cite_windows(&mut self, cx: &mut Context<Self>) {
+        self.edge_cite_handle_opening = None;
+        self.edge_cite_sidebar_opening = None;
         if let Some(handle) = self.edge_cite_handle_window.take() {
             let _ = handle.update(cx, |_view, win, cx| {
                 win.on_window_should_close(cx, |_, _| true);
@@ -5206,6 +5328,7 @@ impl ZincApp {
         }
 
         if sidebar_open {
+            self.edge_cite_handle_opening = None;
             if let Some(handle) = self.edge_cite_handle_window.take() {
                 let _ = handle.update(cx, |_view, win, cx| {
                     win.on_window_should_close(cx, |_, _| true);
@@ -5228,17 +5351,33 @@ impl ZincApp {
                     .update(cx, |st, cx| st.set_edge_cite_sidebar_open(false, cx));
                 return;
             }
-            match open_edge_cite_sidebar_window(self.state.clone(), cx) {
-                Ok(handle) => {
-                    self.edge_cite_sidebar_window = Some(handle);
-                    self.edge_cite_sidebar_last_width =
-                        Some(clamp_edge_cite_sidebar_width(sidebar_width));
-                }
-                Err(err) => {
-                    log::warn!("zinc-gpui: failed to open docked edge citation sidebar: {err}");
-                }
+            if self.edge_cite_sidebar_opening.is_some() {
+                return;
             }
+            let app = cx.weak_entity();
+            self.edge_cite_sidebar_opening = Some(open_edge_cite_sidebar_window(
+                self.state.clone(),
+                cx,
+                move |opened, cx| {
+                    let _ = app.update(cx, |app, _| {
+                        app.edge_cite_sidebar_opening = None;
+                        match opened {
+                            Ok(handle) => {
+                                app.edge_cite_sidebar_window = Some(handle);
+                                app.edge_cite_sidebar_last_width =
+                                    Some(clamp_edge_cite_sidebar_width(sidebar_width));
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "zinc-gpui: failed to open docked edge citation sidebar: {err}"
+                                );
+                            }
+                        }
+                    });
+                },
+            ));
         } else {
+            self.edge_cite_sidebar_opening = None;
             if let Some(handle) = self.edge_cite_sidebar_window.take() {
                 let _ = handle.update(cx, |_view, win, cx| {
                     win.on_window_should_close(cx, |_, _| true);
@@ -5252,14 +5391,27 @@ impl ZincApp {
                 }
                 self.edge_cite_handle_window = None;
             }
-            match open_edge_cite_handle_window(self.state.clone(), cx) {
-                Ok(handle) => {
-                    self.edge_cite_handle_window = Some(handle);
-                }
-                Err(err) => {
-                    log::warn!("zinc-gpui: failed to open docked edge citation handle: {err}");
-                }
+            if self.edge_cite_handle_opening.is_some() {
+                return;
             }
+            let app = cx.weak_entity();
+            self.edge_cite_handle_opening = Some(open_edge_cite_handle_window(
+                self.state.clone(),
+                cx,
+                move |opened, cx| {
+                    let _ = app.update(cx, |app, _| {
+                        app.edge_cite_handle_opening = None;
+                        match opened {
+                            Ok(handle) => app.edge_cite_handle_window = Some(handle),
+                            Err(err) => {
+                                log::warn!(
+                                    "zinc-gpui: failed to open docked edge citation handle: {err}"
+                                );
+                            }
+                        }
+                    });
+                },
+            ));
         }
     }
 
@@ -5276,6 +5428,11 @@ impl ZincApp {
 
         if let Some(pending) = pending {
             self.integration_dialog_close_after = None;
+            // The dialog may have changed by the time the window exists; the next call, with
+            // the window there, brings it up to date.
+            if self.integration_dialog_opening.is_some() {
+                return;
+            }
             let want_pinned =
                 pending.kind == zn_ui_state::UNIVERSAL_CITE_DIALOG_KIND && picker_pinned;
             let same_id = self.integration_dialog_id.as_deref() == Some(pending.id.as_str());
@@ -5344,29 +5501,39 @@ impl ZincApp {
                 }
             }
 
-            match open_integration_dialog_window_with_view(
-                self.state.clone(),
-                &pending.kind,
+            let app = cx.weak_entity();
+            let state = self.state.clone();
+            self.integration_dialog_opening = Some(open_integration_dialog_window_with_view(
+                state,
+                &pending.kind.clone(),
                 None,
                 reused_view,
                 cx,
-            ) {
-                Ok(handle) => {
-                    self.integration_dialog_window = Some(handle);
-                    self.integration_dialog_id = Some(pending.id.clone());
-                    self.integration_dialog_last_kind = Some(pending.kind.clone());
-                    self.integration_dialog_pinned = want_pinned;
-                }
-                Err(err) => {
-                    log::warn!("zinc-gpui: failed to open floating citation window: {err}");
-                }
-            }
+                move |opened, cx| {
+                    let _ = app.update(cx, |app, _| {
+                        app.integration_dialog_opening = None;
+                        match opened {
+                            Ok(handle) => {
+                                app.integration_dialog_window = Some(handle);
+                                app.integration_dialog_id = Some(pending.id);
+                                app.integration_dialog_last_kind = Some(pending.kind);
+                                app.integration_dialog_pinned = want_pinned;
+                            }
+                            Err(err) => {
+                                log::warn!(
+                                    "zinc-gpui: failed to open floating citation window: {err}"
+                                );
+                            }
+                        }
+                    });
+                },
+            ));
             return;
         }
 
         // No pending dialog — close the floating window after a brief grace period so chained
         // `prefs` → `citation` dialogs reuse the same window without flickering.
-        if self.integration_dialog_window.is_some() {
+        if self.integration_dialog_window.is_some() || self.integration_dialog_opening.is_some() {
             let now = std::time::Instant::now();
             let grace_ms = if self.integration_dialog_last_kind.as_deref() == Some("prefs") {
                 650
@@ -5388,8 +5555,8 @@ impl ZincApp {
             (
                 st.is_demo,
                 st.zotero_compat_settings().background_mode,
-                st.service_status.zotero_port_state == zn_services::ZoteroPortState::Active,
-                st.service_status.word_processor_port_state == zn_services::ZoteroPortState::Active,
+                st.service_status.zotero_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
+                st.service_status.word_processor_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
             )
         };
 
@@ -5397,19 +5564,19 @@ impl ZincApp {
         let allow_tray = !is_demo && !is_automation;
 
         if self.last_background_mode != Some(bg_mode) {
-            if self.last_background_mode == Some(zn_services::BackgroundServiceMode::SystemTray)
-                && bg_mode != zn_services::BackgroundServiceMode::SystemTray
+            if self.last_background_mode == Some(zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray)
+                && bg_mode != zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray
             {
                 self.force_tray = false;
             }
-            if bg_mode != zn_services::BackgroundServiceMode::SystemTray {
+            if bg_mode != zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray {
                 self.tray_start_failed = false;
             }
             self.last_background_mode = Some(bg_mode);
         }
 
         let want_tray = allow_tray
-            && (self.force_tray || bg_mode == zn_services::BackgroundServiceMode::SystemTray);
+            && (self.force_tray || bg_mode == zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray);
 
         if want_tray && self.tray.is_none() && !self.tray_start_failed {
             let initial_status = crate::tray::TrayStatus {
@@ -5838,6 +6005,71 @@ mod tests {
         );
         assert!(tiny_sidebar.left_open && !tiny_sidebar.right_open);
         assert!((tiny_sidebar.sidebar_w - (440.0 * 0.36)).abs() < 0.01);
+    }
+
+    /// The main view with the citation picker asked for, and no window open yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn app_with_citation_picker(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<AppState>, Entity<ZincApp>) {
+        let db = zn_db::db::rusqlite_backend::RusqliteBackend::open_library(":memory:")
+            .expect("in-memory library");
+        let app_state =
+            AppState::open_with_backend(Box::new(db), ":memory:".to_owned(), true, false)
+                .expect("app state");
+        cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app_state));
+        let app = cx.update(|cx| cx.new(|cx| ZincApp::new(state.clone(), cx)));
+        state.update(cx, |st, cx| st.open_universal_cite_picker(cx));
+        (state, app)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn one_citation_picker_opens_however_often_it_is_asked_for_while_opening(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (state, app) = app_with_citation_picker(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.sync_integration_dialog_window(cx);
+                app.sync_integration_dialog_window(cx);
+                assert!(app.has_active_integration_dialog_window(cx));
+            });
+            assert!(cx.windows().is_empty(), "the window does not exist yet");
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, cx| app.sync_integration_dialog_window(cx));
+        cx.run_until_parked();
+        let first = cx.update(|cx| cx.windows());
+        assert_eq!(first.len(), 1);
+
+        // Pinning replaces the window (on Windows it keeps it), again only once.
+        state.update(cx, |st, _| st.universal_picker_pinned = true);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.sync_integration_dialog_window(cx);
+                app.sync_integration_dialog_window(cx);
+            });
+        });
+        cx.run_until_parked();
+        let pinned = cx.update(|cx| cx.windows());
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned == first, cfg!(target_os = "windows"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn a_citation_picker_closed_while_opening_never_appears(cx: &mut gpui::TestAppContext) {
+        let (_state, app) = app_with_citation_picker(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.sync_integration_dialog_window(cx);
+                app.close_integration_dialog_window(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

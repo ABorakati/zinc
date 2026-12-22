@@ -15,7 +15,7 @@ use zn_ui_state::{
     TOAST_PROGRESS_AUTO_HIDE_SECS, TOAST_UPDATE_AUTO_HIDE_SECS, ToastKind,
     UpdateNotificationPhase,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,

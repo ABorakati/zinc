@@ -12,7 +12,7 @@ use gpui::{
 };
 use zn_ui_list::ItemsPaneView;
 use zn_ui_state::{AppState, QuickSearchMode, FILTER_QUERY_DEBOUNCE};
-use zn_ui_tests::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
 
 /// Longer than a typist's gap between two characters, shorter than the pause.
 const KEY_GAP: Duration = Duration::from_millis(40);

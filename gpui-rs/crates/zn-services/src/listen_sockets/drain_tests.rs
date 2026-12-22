@@ -3,11 +3,11 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zn_connector::connector::session::SessionManager;
 
-use super::ListenSockets;
+use zn_engine_ctl::listen_sockets::ListenSockets;
 use crate::connector_server::{ConnectorServerConfig, ConnectorServerHandle, UiSelectionState};
 use crate::word_processor_server::{WordProcessorServerConfig, WordProcessorServerHandle};
 
@@ -67,6 +67,7 @@ fn a_client_that_connects_during_shutdown_is_served_by_the_next_engine() {
 
     let socket = first.begin_drain(true).expect("the port's socket");
     first.finish_drain();
+    socket.set_nonblocking(true).expect("do not wait");
     assert_eq!(
         socket.accept().expect_err("no stray connection").kind(),
         ErrorKind::WouldBlock,
@@ -113,6 +114,55 @@ fn a_request_in_progress_is_finished_before_the_server_ends() {
 }
 
 #[test]
+fn clients_that_connect_at_any_moment_and_ask_slowly_are_all_answered() {
+    let ui = Arc::new(UiSelectionState::new());
+    let port = offered_port();
+    let mut first = http_server(port, &ui);
+    let clients = std::thread::spawn(move || {
+        let ask = move || {
+            let mut client = connect(port);
+            let (start, rest) = PING.split_at(20);
+            std::thread::sleep(Duration::from_millis(300));
+            client.write_all(start).expect("send the start");
+            std::thread::sleep(Duration::from_millis(300));
+            client.write_all(rest).expect("send the rest");
+            answer(client)
+        };
+        let clients = Vec::from_iter((0..60).map(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            std::thread::spawn(ask)
+        }));
+        clients
+            .into_iter()
+            .map(|client| client.join().unwrap_or_else(|_| "no answer".to_owned()))
+            .filter(|answer| !answer.starts_with("HTTP/1.1 200"))
+            .collect::<Vec<_>>()
+    });
+
+    std::thread::sleep(Duration::from_millis(30));
+    let socket = first.begin_drain(true).expect("the port's socket");
+    first.finish_drain();
+    drop(first);
+    offer(socket);
+    let mut second = http_server(port, &ui);
+    let lost = clients.join().expect("clients");
+    assert!(lost.is_empty(), "{} clients lost: {lost:?}", lost.len());
+    second.stop();
+}
+
+#[test]
+fn a_client_that_never_asks_does_not_keep_the_server_running() {
+    let ui = Arc::new(UiSelectionState::new());
+    let mut server = http_server(offered_port(), &ui);
+    let client = connect(server.port());
+    let started = Instant::now();
+    server.begin_drain(false);
+    server.finish_drain();
+    assert!(started.elapsed() < Duration::from_secs(15));
+    drop(client);
+}
+
+#[test]
 fn an_open_word_processor_connection_is_served_to_its_end() {
     let ui = Arc::new(UiSelectionState::new());
     let port = offered_port();
@@ -130,7 +180,7 @@ fn an_open_word_processor_connection_is_served_to_its_end() {
     while ui.activity().idle_for() > Duration::ZERO {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let ending = std::thread::spawn(move || server.finish_drain());
+    let ending = std::thread::spawn(move || server.finish_drain(Duration::from_secs(20)));
     std::thread::sleep(Duration::from_millis(200));
 
     let command = br#"{"command":"refresh","templateVersion":1}"#;
@@ -146,4 +196,27 @@ fn an_open_word_processor_connection_is_served_to_its_end() {
     drop(client);
     let socket = ending.join().expect("server ended").expect("socket kept");
     assert_eq!(socket.local_addr().expect("address").port(), port);
+}
+
+#[test]
+fn a_word_processor_that_says_nothing_does_not_keep_the_server_running() {
+    let ui = Arc::new(UiSelectionState::new());
+    let mut server = WordProcessorServerHandle::start_with_shared(
+        WordProcessorServerConfig {
+            port: offered_port(),
+            fallback_ephemeral: false,
+            retry_preferred: false,
+            db_path: None,
+        },
+        Arc::clone(&ui),
+    )
+    .expect("server on the offered socket");
+    let client = connect(server.port());
+    while ui.activity().idle_for() > Duration::ZERO {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let started = Instant::now();
+    server.finish_drain(Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    drop(client);
 }

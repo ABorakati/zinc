@@ -10,6 +10,8 @@ pub mod ink_and_area;
 pub mod pdf_engine;
 pub mod pdf_virtualize_tiles;
 pub mod plugin_pages;
+#[cfg(test)]
+mod reader_controls;
 mod reader_view;
 pub mod reading_selection;
 pub mod reading_slice;

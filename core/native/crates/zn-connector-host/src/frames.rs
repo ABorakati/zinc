@@ -506,4 +506,23 @@ mod tests {
         assert!(!fw_err.write_bytes(b"def"));
         assert_eq!(fw_err.into_inner().writes, 0);
     }
+
+    /// Wire base64 vectors recorded with `base64 0.22.1` must encode and decode identically.
+    #[test]
+    fn base64_0_22_wire_fixture_matches() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+                "iVBORw0KGgoAAAANSUhEUg==",
+            ),
+        ];
+        for &(raw, expected) in cases {
+            assert_eq!(BASE64.encode(raw), expected);
+            assert_eq!(decode_base64(expected).unwrap(), raw);
+        }
+    }
 }

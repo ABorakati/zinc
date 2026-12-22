@@ -477,7 +477,7 @@ jobs:
               echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
               echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
             fi
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-test-fixtures/|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
               echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
             else
@@ -584,7 +584,7 @@ jobs:
           worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
           echo "path=$worker" >> "$GITHUB_OUTPUT"
 
-      - name: Check & test --no-default-features (zn-cite-runtime, zn-services, zn-ui-settings)
+      - name: Check & test --no-default-features (zn-cite-runtime, zn-services, zn-ui-settings, zn-updater)
         shell: bash
         env:
           ZN_CITE_JS_TIMEOUT_SECS: "120"
@@ -598,7 +598,7 @@ jobs:
         run: |
           source gpui-rs/scripts/ci-forge-store.sh
           forge check --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
-            -p zn-cite-runtime -p zn-services -p zn-ui-settings --tests --target-dir gpui-rs/target
+            -p zn-cite-runtime -p zn-services -p zn-ui-settings -p zn-updater --tests --target-dir gpui-rs/target
           forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml --locked --no-default-features \
             -p zn-cite-runtime --lib --target-dir gpui-rs/target
 
@@ -892,7 +892,7 @@ jobs:
               echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
               echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
             fi
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-test-fixtures/|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
               echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
             else

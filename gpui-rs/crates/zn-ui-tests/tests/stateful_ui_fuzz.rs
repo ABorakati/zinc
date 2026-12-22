@@ -33,7 +33,7 @@ use zn_ui_tests::prop_shrink::{
     PropRng, ShrinkConfig, Shrinkable, format_shrunk_failure, resolve_case, resolve_runs,
     resolve_seed, shrink_sequence,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 use zn_ui_theme::ThemeTokens;
 use zn_ui_theme::tokens::ThemeMode;
 

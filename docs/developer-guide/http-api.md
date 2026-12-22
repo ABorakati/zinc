@@ -2,7 +2,7 @@
 
 The core serves a local HTTP API for the app's UI, the Word sidebar and add-in, the browser connector, and MCP clients. This page is an overview. It lists the route groups so you can find the code; it does not repeat every request and response shape.
 
-The pure-Rust desktop app serves this API in-process via `zn-services::connector_server` (`tiny_http`) on `127.0.0.1:23120` (plus Zotero's ports `23119` and `23116`; see [Architecture](architecture.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md)). The legacy TypeScript/Bun server (`core/src/server.ts`, `core/src/api.ts`, `core/src/api-types.ts`) remains in the repository as a reference and test server:
+The pure-Rust desktop app serves this API in-process via `zn-services::connector_server` (on `http_server.rs`, which uses `ureq-proto`) on `127.0.0.1:23120` (plus Zotero's ports `23119` and `23116`; see [Architecture](architecture.md) and [Zotero port compatibility & background daemon](zotero-port-compat.md)). The legacy TypeScript/Bun server (`core/src/server.ts`, `core/src/api.ts`, `core/src/api-types.ts`) remains in the repository as a reference and test server:
 
 ```
 bun core/src/server.ts --db <library copy> [--port 23120] [--host 127.0.0.1] [--mount /prefix/=<dir> ...]
@@ -11,6 +11,8 @@ bun core/src/server.ts --db <library copy> [--port 23120] [--host 127.0.0.1] [--
 For each request `fetch` tries, in order: the MCP endpoint (`handleMcp`), the origin guard for `/api` (`apiRequestRejected`), the API router (`handleApi`), and finally static files from the mounts (GET and HEAD only; any other method gets 405). The idle timeout is 255 seconds because a PDF kept online-only by OneDrive can take a while to arrive.
 
 `handleApi(req, db)` returns `null` for paths outside `/api`, so it can also be called directly. The app does this in `ZN_CORE_DIRECT=1` mode, with no socket.
+
+The Rust server keeps at most 64 connections open. When all are taken, a waiting client gets the place of the one unused the longest. It ends an unused connection after 10 seconds, and answers 408 when a request's headers take longer than 30 seconds. Headers over 64 KB get 431, and requests that break the rules of HTTP/1.1 get 400. The limits are constants at the top of `http_server.rs`.
 
 ### Loopback guard and origin check
 

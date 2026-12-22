@@ -6,7 +6,7 @@ use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse, SqlBackend};
 use zn_db::db::collections::{CreateCollectionOptions, create_collection};
 use zn_db::db::libraries::{GroupInfo, USER_LIBRARY, upsert_group_library};
 use zn_ui_state::{AppState, ToastKind};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
 
 struct OfflineMetadata;
 

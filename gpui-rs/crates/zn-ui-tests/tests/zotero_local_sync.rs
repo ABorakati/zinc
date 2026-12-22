@@ -29,7 +29,7 @@ use zn_ui_state::{
     check_zotero_folder, locate_zotero_folders_under, AppState, MenuAction, SyncState,
     ZoteroFolderSource, ZoteroLocalJob, ZoteroLocalReport, ZoteroLocalState,
 };
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 
 const SCHEMA_JSON: &str = include_str!("../../../../core/native/crates/zn-base/schema/schema.json");
 

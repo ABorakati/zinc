@@ -49,7 +49,8 @@ use zn_ui_reader::{
 use zn_ui_state::{
     ActiveTab, AppState, CardDensity, LibraryView, MenuAction, QuickSearchMode, ViewMode,
 };
-use zn_ui_tests::{TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf};
+use zn_test_fixtures::{TempLibraryFixture, find_repo_demo_pdf};
+use zn_ui_tests::ZnTestHarness;
 use zn_wasm_runtime::PluginHostRuntime;
 
 /// Minimal valid WebAssembly core module exporting `(func (export "add") (param i32 i32) (result i32))`.

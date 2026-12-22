@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 # Route Settings > Updates through Velopack instead of Zinc's signed feed (trial; off by default).
-velopack = ["zn-services/velopack"]
+velopack = ["zn-updater/velopack"]
 
 [dependencies]
 gpui.workspace = true
@@ -16,9 +16,12 @@ zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-cite-format = { path = "../zn-cite-format" }
 zn-doc-cite = { path = "../zn-doc-cite" }
 zn-services = { path = "../zn-services" }
+zn-engine-ctl = { path = "../zn-engine-ctl" }
+zn-http-fetch = { path = "../zn-http-fetch" }
 zn-base.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
+zn-updater = { path = "../zn-updater" }
 zn-tts = { path = "../zn-tts" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 

@@ -1,4 +1,4 @@
-//! In-process local HTTP server (`tiny_http`) for Zotero Browser Connector,
+//! In-process local HTTP server for Zotero Browser Connector,
 //! Better BibTeX JSON-RPC, MCP (`/mcp`), library API (`/api/items`), and UI reveal triggers.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -22,7 +22,7 @@ use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Map, json};
 #[cfg(not(target_arch = "wasm32"))]
-use tiny_http::{Header, ListenAddr, Request, Response, Server, StatusCode};
+use zn_http_server::{HttpServer, Request, Response};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::error::{CoreError, CoreResult};
 #[cfg(not(target_arch = "wasm32"))]
@@ -87,31 +87,21 @@ use zn_doc_cite::doc_watch_service::{has_office_lock_file, scan_output_path, wri
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cite_items::{citable_item, ensure_item_citekey, load_citable_items, resolve_cite_item};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_client::{UreqHttpBackend, encode_base64, percent_encode};
+use zn_http_fetch::http_client::{UreqHttpBackend, percent_encode};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::updater::Sha256;
+use zn_base::util::base64::encode_base64;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::integrations::handle_integrations_api;
+use zn_base::util::sha256::Sha256;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::integrations::handle_integrations_api;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::PendingPrompt;
+use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen};
 
 #[cfg(target_arch = "wasm32")]
 use zn_cite_runtime as _;
 #[cfg(target_arch = "wasm32")]
 use zn_core as _;
-
-/// Standard Zotero / Zinc local connector port.
-pub const DEFAULT_CONNECTOR_PORT: u16 = 23119;
-
-/// Standard Zinc local API port (Word COM add-in, Office.js add-in, connector native host).
-pub const DEFAULT_API_PORT: u16 = 23120;
-
-/// Resolve the preferred API port from `ZN_PORT`, defaulting to [`DEFAULT_API_PORT`].
-pub fn configured_api_port() -> u16 {
-    std::env::var("ZN_PORT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .unwrap_or(DEFAULT_API_PORT)
-}
-
 
 /// Live UI selection & reveal snapshot shared across GPUI and both loopback listeners (`23119` & `23120`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1030,17 +1020,6 @@ pub struct TranslatorStatusSnapshot {
     pub prefer_site_translators: bool,
 }
 
-/// An in-app confirmation request emitted when a local API caller asks to open an executable or
-/// script attachment (`POST /api/attachments/:key/open-external`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingProgramOpen {
-    pub id: String,
-    pub attachment_key: String,
-    pub title: String,
-    pub path: String,
-}
-
 /// Outcome of asking the Zinc desktop UI to confirm opening a program or script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramOpenDecision {
@@ -1050,17 +1029,6 @@ pub enum ProgramOpenDecision {
     NoUiAttached,
     /// The engine asked recently and was not approved, so it does not ask again yet.
     CoolingDown,
-}
-
-/// An in-app one-time pairing prompt emitted when an extension or local client calls
-/// `POST /api/auth/pair`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingClientPairing {
-    pub id: String,
-    pub client_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
 }
 
 /// Outcome of asking the Zinc desktop UI to approve a one-time client pairing request.
@@ -1095,7 +1063,7 @@ pub struct UiSelectionState {
     zotero_local_api_enabled: AtomicBool,
     /// What the servers sharing this state are doing, for the on-demand engine's idle exit.
     #[cfg(not(target_arch = "wasm32"))]
-    activity: Arc<crate::engine_activity::EngineActivity>,
+    activity: Arc<zn_engine_ctl::engine_activity::EngineActivity>,
     /// Whether this server belongs to the headless background daemon (vs. interactive app).
     is_daemon: AtomicBool,
     /// Set by `POST /api/internal/handoff` when an interactive app asks the daemon to yield ports.
@@ -1144,7 +1112,7 @@ impl Default for UiSelectionState {
             translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
             ui_theme: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
-            access_token: Mutex::new(crate::local_auth::resolve_server_token()),
+            access_token: Mutex::new(zn_engine_ctl::local_auth::resolve_server_token()),
             #[cfg(not(target_arch = "wasm32"))]
             prompts: PromptGate::default(),
             zotero_local_api_enabled: AtomicBool::new(true),
@@ -1184,7 +1152,7 @@ impl UiSelectionState {
     /// Verifies a caller-supplied bearer token in constant time.
     pub fn verify_access_token(&self, candidate: &str) -> bool {
         let expected = self.access_token.lock().unwrap_or_else(|e| e.into_inner());
-        crate::local_auth::verify_token(&expected, candidate)
+        zn_engine_ctl::local_auth::verify_token(&expected, candidate)
     }
 
     /// Polls for a pending executable/script open confirmation prompt from the local API.
@@ -1518,7 +1486,7 @@ impl UiSelectionState {
 
     /// What the servers sharing this state are doing.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn activity(&self) -> &Arc<crate::engine_activity::EngineActivity> {
+    pub fn activity(&self) -> &Arc<zn_engine_ctl::engine_activity::EngineActivity> {
         &self.activity
     }
 
@@ -1694,67 +1662,47 @@ impl Default for ConnectorServerConfig {
 /// One listening socket and the HTTP server that accepts from it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Listening {
-    server: Arc<Server>,
+    server: Arc<HttpServer>,
     /// A second handle to the server's socket, taken when it stops accepting.
     socket: Mutex<Option<std::net::TcpListener>>,
-    accept_ended: AtomicBool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Listening {
     /// Listens on `127.0.0.1:<port>`, on the socket the supervisor passed for it if there is one.
     fn on(port: u16) -> Result<Self> {
-        let socket = crate::listen_sockets::listen_on(port)?;
+        let socket = zn_engine_ctl::listen_sockets::listen_on(port)?;
         let copy = socket.try_clone()?;
-        let server = Server::from_listener(socket, None)
-            .map_err(|e| anyhow::anyhow!("failed to start HTTP server: {e}"))?;
         Ok(Self {
-            server: Arc::new(server),
+            server: Arc::new(HttpServer::new(socket)?),
             socket: Mutex::new(Some(copy)),
-            accept_ended: AtomicBool::new(false),
         })
     }
 
     fn port(&self) -> u16 {
-        match self.server.server_addr() {
-            ListenAddr::IP(sock) => sock.port(),
-            #[cfg(unix)]
-            ListenAddr::Unix(_) => 0,
-        }
+        self.server.port()
     }
 
-    /// Ends `tiny_http`'s accept thread. Connections accepted before that are served. With
-    /// `keep`, returns the socket, still listening: later clients stay in its queue for whoever
-    /// accepts from it next. Otherwise the port closes as soon as the queue is empty. The
-    /// caller's serve loop must already be draining.
+    /// Stops accepting connections. Those made before are served. With `keep`, returns the
+    /// socket, still listening: later clients stay in its queue for whoever accepts from it next.
+    /// Otherwise the port closes as soon as the queue is empty.
     fn stop_accepting(&self, keep: bool) -> Option<std::net::TcpListener> {
         let socket = self
             .socket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()?;
-        // Dropping the server connects to its own port, which would leave a stray connection in
-        // a queue that systemd watches and so start a new engine.
-        std::mem::forget(Arc::clone(&self.server));
-        // The thread stops at the first accept that would wait...
-        if let Err(e) = socket.set_nonblocking(true) {
-            log::warn!("zn-services: could not stop accepting connections: {e}");
-        }
-        let addr = socket.local_addr();
-        // Without this handle the port closes the moment the thread ends, so hardly any client
-        // can get into a queue that nobody reads any more.
+        // Without this handle the port closes the moment the server's own is gone, so hardly any
+        // client can get into a queue that nobody reads any more.
         let kept = keep.then_some(socket);
-        // ...but it is usually waiting inside one already, and a connection ends that.
-        for _ in 0..5 {
-            if self.accept_ended.load(Ordering::Acquire) {
-                return kept;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        if let Ok(addr) = addr {
-            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
-        }
+        self.server.drain();
         kept
+    }
+
+    /// Closes the port and every connection that has no request being answered.
+    fn stop(&self) {
+        drop(self.socket.lock().unwrap_or_else(|e| e.into_inner()).take());
+        self.server.stop();
     }
 }
 
@@ -1827,8 +1775,6 @@ impl ConnectorServerHandle {
         let draining = Arc::new(AtomicBool::new(false));
 
         let worker_listening = Arc::clone(&listening);
-        let worker_stop = Arc::clone(&stop);
-        let worker_draining = Arc::clone(&draining);
         let worker_events = Arc::clone(&events);
         let worker_ui = Arc::clone(&ui_selection);
         let worker_sessions = Arc::clone(&sessions);
@@ -1839,8 +1785,6 @@ impl ConnectorServerHandle {
             .spawn(move || {
                 native_impl::run_server_loop(
                     worker_listening,
-                    worker_stop,
-                    worker_draining,
                     worker_events,
                     worker_ui,
                     worker_sessions,
@@ -2001,33 +1945,37 @@ impl ConnectorServerHandle {
 
     /// Waits until every accepted request is answered and the server threads have ended.
     pub(crate) fn finish_drain(&mut self) {
+        self.begin_drain(false);
+        self.join(native_impl::DRAIN_ENDS_WITHIN);
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn join(&mut self, limit: Duration) {
         for handle in [self.thread.take(), self.retry_thread.take()]
             .into_iter()
             .flatten()
         {
-            let _ = handle.join();
+            if zn_engine_ctl::listen_sockets::ends_within(&handle, limit) {
+                let _ = handle.join();
+            } else {
+                log::warn!("zn-services: leaving an HTTP server that does not end");
+            }
         }
-        self.stop.store(true, Ordering::SeqCst);
     }
 
     /// Signal the server thread to exit and wait for it to finish cleanly.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.listening.server.unblock();
+        self.listening.stop();
         if let Some(retry) = self
             .retry_listening
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            retry.server.unblock();
+            retry.stop();
         }
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.retry_thread.take() {
-            let _ = handle.join();
-        }
+        self.join(native_impl::STOP_ENDS_WITHIN);
     }
 }
 
@@ -2230,15 +2178,14 @@ impl crate::ServicesManager {
 #[cfg(not(target_arch = "wasm32"))]
 mod prompts;
 #[cfg(not(target_arch = "wasm32"))]
-pub use prompts::{PendingPrompt, PromptWake};
+pub use prompts::PromptWake;
 #[cfg(not(target_arch = "wasm32"))]
 use prompts::{PromptGate, PromptOutcome};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_impl {
     use super::*;
-    use crate::engine_activity::BusyHold;
-    use std::sync::mpsc::{self, TrySendError};
+    use std::sync::mpsc;
     pub(super) mod connector_security;
     mod reader_access;
     #[cfg(test)]
@@ -2274,18 +2221,16 @@ const READ_WORKERS: usize = 4;
 /// Requests queued per lane before the server answers `503 Retry-After` instead of waiting.
 const READ_QUEUE: usize = 64;
 const WRITE_QUEUE: usize = 32;
-/// `tiny_http` reads a body this small itself before it hands over the request (unless the
-/// client asked for `100 Continue`), so taking it never waits for the client.
-const BUFFERED_BODY_BYTES: usize = 1024;
+/// A body this small comes with its request, so receiving it takes no upload slot.
+const BUFFERED_BODY_BYTES: u64 = 1024;
 /// Larger bodies being received at once; further ones are answered `503`.
 const MAX_UPLOADS: usize = 16;
 /// How long a stopping server waits for its workers.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
-/// A draining server ends once nothing was asked or answered for this long: a client whose
-/// connection was just accepted has sent its request by then.
-const DRAIN_QUIET: Duration = Duration::from_millis(100);
-/// The longest a draining server waits for a request that does not finish.
-const DRAIN_LIMIT: Duration = Duration::from_secs(300);
+/// More than a draining server takes with all of its limits (`http_server.rs`) and its workers.
+pub(super) const DRAIN_ENDS_WITHIN: Duration = Duration::from_secs(320);
+/// The same for a server that stops at once.
+pub(super) const STOP_ENDS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Which worker pool and SQLite connection serves a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2346,7 +2291,7 @@ fn classify_lane(method: &str, raw_url: &str) -> Lane {
     Lane::Write
 }
 
-/// State shared by the accept loop and every worker of one listener.
+/// State shared by the connections and every worker of one listener.
 struct ServerShared {
     ui_selection: Arc<UiSelectionState>,
     sessions: Arc<SessionManager>,
@@ -2361,191 +2306,151 @@ struct ServerShared {
     reader_path: Option<String>,
 }
 
-/// A request on its way to a worker. `api` holds the request line and headers; its `body` is
-/// `Some` when there is one, and stays empty until [`take_body`] reads it.
+/// A request on its way to a worker, checked and with its body.
 struct Job {
-    request: Request,
     lane: Lane,
     api: ApiRequest,
     raw_query: Option<String>,
-    /// The guards passed and the body is in `api`.
-    admitted: bool,
-    /// Keeps an on-demand engine running until the answer is sent.
-    _busy: BusyHold,
+    /// To the connection, which waits.
+    answer: mpsc::SyncSender<Response>,
 }
 
-impl Job {
-    fn new(request: Request, busy: BusyHold) -> Self {
-        let method = request.method().as_str().to_ascii_uppercase();
-        let (path, raw_query) = match request.url().split_once('?') {
-            Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
-            None => (request.url().to_owned(), None),
-        };
-        let headers: BTreeMap<String, String> = request
-            .headers()
-            .iter()
-            .map(|h| (h.field.to_string().to_ascii_lowercase(), h.value.to_string()))
-            .collect();
-        let has_body = request.body_length().is_some_and(|len| len > 0)
-            || headers.contains_key("transfer-encoding");
-        Self {
-            lane: classify_lane(&method, &path),
-            api: ApiRequest {
-                query: parse_query_map(raw_query.as_deref()),
-                method,
-                path,
-                headers,
-                body: has_body.then(Vec::new),
-            },
-            raw_query,
-            admitted: false,
-            request,
-            _busy: busy,
-        }
-    }
-
-    /// Whether reading the body can wait on the client.
-    fn body_waits(&self) -> bool {
-        self.api.body.is_some()
-            && (self.api.headers.contains_key("expect")
-                || self
-                    .request
-                    .body_length()
-                    .is_none_or(|len| len > BUFFERED_BODY_BYTES))
-    }
-}
-
-/// The senders of the lanes' queues, dropped when the server stops so that the workers end.
+/// The senders of the lanes' queues. The workers end when the server has dropped them.
 struct Queues {
     read: mpsc::SyncSender<Job>,
     write: mpsc::SyncSender<Job>,
     dialog: mpsc::SyncSender<Job>,
 }
 
-/// Hands `job` to its lane, or answers `503` when the lane is full or the server is stopping.
-fn enqueue(queues: &Mutex<Option<Queues>>, job: Job) {
-    let refused = match lock_ignoring_poison(queues).as_ref() {
-        Some(queues) => {
-            let queue = match job.lane {
-                Lane::Write => &queues.write,
-                Lane::Dialog => &queues.dialog,
-                Lane::Read | Lane::Selection => &queues.read,
-            };
-            match queue.try_send(job) {
-                Ok(()) => None,
-                Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) => Some(job),
+/// What every connection of one listener uses. Its methods run on the connection's own thread, so
+/// a client that stops sending holds only itself.
+struct Front {
+    shared: Arc<ServerShared>,
+    queues: Queues,
+    uploads: AtomicUsize,
+}
+
+impl Front {
+    fn answer(&self, request: Request<'_>) -> Response {
+        let Request {
+            method,
+            path,
+            query: raw_query,
+            headers,
+            mut body,
+        } = request;
+        // Keeps an on-demand engine running until there is an answer.
+        let _busy = self.shared.ui_selection.activity().hold();
+        let has_body = !body.is_ended();
+        let length = body.len();
+        let mut api = ApiRequest {
+            query: parse_query_map(raw_query.as_deref()),
+            method,
+            path,
+            headers,
+            body: has_body.then(Vec::new),
+        };
+        let has_unknown_length = has_body && length.is_none();
+        if let Some(refused) = guard(&mut api, has_unknown_length, &self.shared.ui_selection) {
+            return refused;
+        }
+
+        if has_body {
+            let is_upload = api.headers.contains_key("expect")
+                || length.is_none_or(|length| length > BUFFERED_BODY_BYTES);
+            let slot = is_upload.then(|| UploadSlot::take(&self.uploads));
+            if slot.as_ref().is_some_and(Option::is_none) {
+                return busy();
+            }
+            // Before any database lock is taken.
+            let limit = connector_security::body_limit(&api.path);
+            match connector_security::read_body(&mut body, limit) {
+                Ok(body) => api.body = (!body.is_empty()).then_some(body),
+                Err(error) => return connector_security::body_error(error),
+            }
+            if has_unknown_length
+                && api.body.is_some()
+                && let Some(early) = connector_security::reject_request(&api)
+            {
+                return refusal(&api, early);
             }
         }
-        None => Some(job),
-    };
-    if let Some(job) = refused {
-        respond_busy(job.request);
+        self.enqueue(api, raw_query)
+    }
+
+    /// Hands the request to its lane and waits, or answers `503` when the lane is full.
+    fn enqueue(&self, api: ApiRequest, raw_query: Option<String>) -> Response {
+        let lane = classify_lane(&api.method, &api.path);
+        let queue = match lane {
+            Lane::Write => &self.queues.write,
+            Lane::Dialog => &self.queues.dialog,
+            Lane::Read | Lane::Selection => &self.queues.read,
+        };
+        let (answer, answered) = mpsc::sync_channel(1);
+        let job = Job {
+            lane,
+            api,
+            raw_query,
+            answer,
+        };
+        if queue.try_send(job).is_err() {
+            return busy();
+        }
+        // The worker drops the sender without an answer when the handler panicked.
+        answered
+            .recv()
+            .unwrap_or_else(|_| Response::new(500, Vec::new()))
+    }
+}
+
+/// One of the [`MAX_UPLOADS`].
+struct UploadSlot<'a>(&'a AtomicUsize);
+
+impl<'a> UploadSlot<'a> {
+    fn take(uploads: &'a AtomicUsize) -> Option<Self> {
+        let slot = Self(uploads);
+        (uploads.fetch_add(1, Ordering::SeqCst) < MAX_UPLOADS).then_some(slot)
+    }
+}
+
+impl Drop for UploadSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Runs the Host, origin, content-type and access-token guards on the request line and headers,
-/// before any of the body is read. `None` when the request was answered here.
-fn guard(mut job: Job, ui_selection: &UiSelectionState) -> Option<Job> {
-    // A chunked request with unknown length may be an empty POST/DELETE (e.g. ureq `body(())`),
-    // so defer the Content-Type check until `take_body` sees whether bytes actually arrive.
-    // Host, Origin, and access-token checks still run before reading any byte.
-    let deferred_chunked_body = job.api.body.is_some()
-        && job.request.body_length().is_none()
-        && job.api.headers.contains_key("transfer-encoding");
-    let saved_body = if deferred_chunked_body {
-        job.api.body.take()
-    } else {
-        None
-    };
-    if let Some(rejected) = connector_security::reject_request_with_auth(&job.api, ui_selection) {
-        // Attach task-pane CORS headers on 401/415 rejections from allowed task-pane origins so
-        // 0.8.0 Office.js clients can read the JSON `error` message (never on 403 Host/Origin
-        // rejections).
-        let response = if rejected.status == 403 {
-            raw_http_response(rejected)
-        } else {
-            http_response(&job.api, rejected)
-        };
-        if let Err(e) = connector_security::respond_unread(job.request, response) {
-            log::debug!("zn-services: failed sending HTTP response: {e}");
-        }
-        return None;
+/// before any of the body is read. The answer, if they refuse.
+fn guard(
+    api: &mut ApiRequest,
+    has_unknown_length: bool,
+    ui_selection: &UiSelectionState,
+) -> Option<Response> {
+    // A chunked request may be an empty POST/DELETE (e.g. ureq `body(())`), so the Content-Type
+    // check waits until its body was read. Host, Origin, and access-token checks still run
+    // before reading any byte.
+    let body = api.body.take_if(|_| has_unknown_length);
+    if let Some(rejected) = connector_security::reject_request_with_auth(api, ui_selection) {
+        return Some(refusal(api, rejected));
     }
-    if let Some(preflight) = handle_cors_preflight(&job.api) {
+    if let Some(preflight) = handle_cors_preflight(api) {
         // Preflight responses already carry the exact CORS headers (and omit
         // Access-Control-Allow-Origin on 403 method rejections).
-        let response = raw_http_response(preflight);
-        if let Err(e) = connector_security::respond_unread(job.request, response) {
-            log::debug!("zn-services: failed sending HTTP response: {e}");
-        }
-        return None;
+        return Some(raw_http_response(preflight));
     }
-    if saved_body.is_some() {
-        job.api.body = saved_body;
+    if body.is_some() {
+        api.body = body;
     }
-    Some(job)
+    None
 }
 
-/// Reads the body, within the route's limit, before any database lock is taken. `None` when the
-/// request was answered here.
-fn take_body(mut job: Job) -> Option<Job> {
-    let was_chunked = job.api.body.is_some()
-        && job.request.body_length().is_none()
-        && job.api.headers.contains_key("transfer-encoding");
-    if job.api.body.is_some() {
-        let limit = connector_security::body_limit(&job.api.path);
-        match connector_security::read_body(&mut job.request, limit) {
-            Ok(body) => job.api.body = (!body.is_empty()).then_some(body),
-            Err(error) => {
-                if let Err(e) = connector_security::respond_body_error(job.request, error) {
-                    log::debug!("zn-services: failed sending HTTP response: {e}");
-                }
-                return None;
-            }
-        }
-    }
-    if was_chunked && job.api.body.is_some() {
-        if let Some(early) = connector_security::reject_request(&job.api) {
-            let response = if early.status == 403 {
-                raw_http_response(early)
-            } else {
-                http_response(&job.api, early)
-            };
-            if let Err(e) = job.request.respond(response) {
-                log::debug!("zn-services: failed sending HTTP response: {e}");
-            }
-            return None;
-        }
-    }
-    job.admitted = true;
-    Some(job)
-}
-
-/// Receives a large body away from the accept loop and the workers. The socket has no read
-/// timeout, so a client that stops sending holds only its own thread.
-fn receive_upload(
-    job: Job,
-    queues: &Arc<Mutex<Option<Queues>>>,
-    uploads: &Arc<AtomicUsize>,
-    ui_selection: &Arc<UiSelectionState>,
-) {
-    let queues = Arc::clone(queues);
-    let uploads = Arc::clone(uploads);
-    let ui_selection = Arc::clone(ui_selection);
-    let spawned = thread::Builder::new()
-        .name("zn-connector-upload".to_owned())
-        .spawn(move || {
-            // Refused requests take no upload slot.
-            let Some(job) = guard(job, &ui_selection) else { return };
-            if uploads.fetch_add(1, Ordering::SeqCst) >= MAX_UPLOADS {
-                respond_busy(job.request);
-            } else if let Some(job) = take_body(job) {
-                enqueue(&queues, job);
-            }
-            uploads.fetch_sub(1, Ordering::SeqCst);
-        });
-    if let Err(e) = spawned {
-        log::error!("zn-services: failed to spawn HTTP upload thread: {e}");
+/// Attaches task-pane CORS headers on 401/415 rejections from allowed task-pane origins so 0.8.0
+/// Office.js clients can read the JSON `error` message (never on 403 Host/Origin rejections).
+fn refusal(api: &ApiRequest, rejected: ApiResponse) -> Response {
+    if rejected.status == 403 {
+        raw_http_response(rejected)
+    } else {
+        http_response(api, rejected)
     }
 }
 
@@ -2570,28 +2475,18 @@ fn open_reader(path: &str) -> Option<RusqliteBackend> {
     Some(db)
 }
 
-fn respond_busy(request: Request) {
-    let mut resp = Response::from_data(br#"{"error":"the Zinc server is busy"}"#.to_vec())
-        .with_status_code(StatusCode(503));
-    for (name, value) in [
-        ("Content-Type", "application/json"),
-        ("Retry-After", "1"),
-    ] {
-        if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
-            resp = resp.with_header(header);
-        }
-    }
-    if let Err(e) = connector_security::respond_unread(request, resp) {
-        log::debug!("zn-services: failed sending busy response: {e}");
-    }
+fn busy() -> Response {
+    Response::new(503, *br#"{"error":"the Zinc server is busy"}"#)
+        .with_header("Content-Type", "application/json")
+        .with_header("Retry-After", "1")
 }
 
 fn dispatch_on(
     shared: &ServerShared,
     db: &RusqliteBackend,
     http_backend: &UreqHttpBackend,
-    job: Job,
-) -> std::io::Result<()> {
+    job: &Job,
+) -> Response {
     let res = route_request(
         db,
         shared.db_path.as_deref(),
@@ -2602,15 +2497,14 @@ fn dispatch_on(
         &job.api,
         job.raw_query.as_deref(),
     );
-    let response = http_response(&job.api, res);
-    job.request.respond(response)
+    http_response(&job.api, res)
 }
 
 fn dispatch_on_writer(
     shared: &ServerShared,
     http_backend: &UreqHttpBackend,
-    job: Job,
-) -> std::io::Result<()> {
+    job: &Job,
+) -> Response {
     let db = lock_ignoring_poison(&shared.writer);
     dispatch_on(shared, &db, http_backend, job)
 }
@@ -2619,36 +2513,26 @@ fn serve_job(
     shared: &ServerShared,
     own: Option<&RusqliteBackend>,
     http_backend: &UreqHttpBackend,
-    job: Job,
+    job: &Job,
 ) {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let job = if job.admitted {
-            job
-        } else {
-            match guard(job, &shared.ui_selection).and_then(take_body) {
-                Some(job) => job,
-                None => return Ok(()),
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job.lane {
+        // Without a connection of its own (in-memory library) a worker uses the writer's.
+        Lane::Read | Lane::Dialog => match own {
+            Some(db) => dispatch_on(shared, db, http_backend, job),
+            None => dispatch_on_writer(shared, http_backend, job),
+        },
+        Lane::Selection => match shared.selection_reader.as_ref() {
+            Some(conn) => {
+                let db = lock_ignoring_poison(conn);
+                dispatch_on(shared, &db, http_backend, job)
             }
-        };
-        match job.lane {
-            // Without a connection of its own (in-memory library) a worker uses the writer's.
-            Lane::Read | Lane::Dialog => match own {
-                Some(db) => dispatch_on(shared, db, http_backend, job),
-                None => dispatch_on_writer(shared, http_backend, job),
-            },
-            Lane::Selection => match shared.selection_reader.as_ref() {
-                Some(conn) => {
-                    let db = lock_ignoring_poison(conn);
-                    dispatch_on(shared, &db, http_backend, job)
-                }
-                None => dispatch_on_writer(shared, http_backend, job),
-            },
-            Lane::Write => dispatch_on_writer(shared, http_backend, job),
-        }
+            None => dispatch_on_writer(shared, http_backend, job),
+        },
+        Lane::Write => dispatch_on_writer(shared, http_backend, job),
     }));
     match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => log::debug!("zn-services: failed sending HTTP response: {e}"),
+        // Nobody waits any more when the server gave up on the connection.
+        Ok(response) => drop(job.answer.send(response)),
         Err(_) => log::error!("zn-services: HTTP request handler panicked"),
     }
 }
@@ -2688,7 +2572,7 @@ fn worker_loop(
                 Err(_) => return,
             }
         };
-        serve_job(&shared, own.as_ref(), &http_backend, job);
+        serve_job(&shared, own.as_ref(), &http_backend, &job);
     }
 }
 
@@ -2730,7 +2614,7 @@ fn join_workers(workers: Vec<JoinHandle<()>>) {
     }
 }
 
-/// Accepts connections and hands each request to a small fixed worker pool.
+/// Runs the server and hands each request to a small fixed worker pool.
 ///
 /// Read-only endpoints run on [`READ_WORKERS`] threads with their own reader connections (the
 /// library is in WAL mode, so readers never wait on the writer); `respond` requests of the word
@@ -2740,8 +2624,6 @@ fn join_workers(workers: Vec<JoinHandle<()>>) {
 /// share it through the writer lock. Request bodies are read before that lock is taken.
 pub(super) fn run_server_loop(
     listening: Arc<Listening>,
-    stop: Arc<AtomicBool>,
-    draining: Arc<AtomicBool>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     sessions: Arc<SessionManager>,
@@ -2817,67 +2699,28 @@ pub(super) fn run_server_loop(
         join_workers(workers);
         return;
     }
-    let queues = Arc::new(Mutex::new(Some(Queues {
-        read: read_tx,
-        write: write_tx,
-        dialog: dialog_tx,
-    })));
-    let uploads = Arc::new(AtomicUsize::new(0));
-    let activity = Arc::clone(shared.ui_selection.activity());
-    let mut accept_ended: Option<std::time::Instant> = None;
-
-    while !stop.load(Ordering::Relaxed) {
-        let wait = match accept_ended {
-            Some(since) => {
-                let waited = since.elapsed();
-                if (waited >= DRAIN_QUIET && activity.idle_for() >= DRAIN_QUIET)
-                    || waited >= DRAIN_LIMIT
-                {
-                    break;
-                }
-                Duration::from_millis(20)
-            }
-            None => Duration::from_millis(150),
-        };
-        let request = match listening.server.recv_timeout(wait) {
-            Ok(Some(req)) => req,
-            Ok(None) => continue,
-            Err(_) if draining.load(Ordering::SeqCst) => {
-                listening.accept_ended.store(true, Ordering::Release);
-                accept_ended = Some(std::time::Instant::now());
-                continue;
-            }
-            Err(e) => {
-                if !stop.load(Ordering::Relaxed) {
-                    log::debug!("zn-services: HTTP recv loop ended: {e}");
-                }
-                break;
-            }
-        };
-
-        let job = Job::new(request, activity.hold());
-        if job.body_waits() {
-            receive_upload(job, &queues, &uploads, &shared.ui_selection);
-        } else {
-            enqueue(&queues, job);
-        }
-    }
-
-    drop(lock_ignoring_poison(&queues).take());
+    let front = Front {
+        shared,
+        queues: Queues {
+            read: read_tx,
+            write: write_tx,
+            dialog: dialog_tx,
+        },
+        uploads: AtomicUsize::new(0),
+    };
+    listening.server.serve(move |request| front.answer(request));
     join_workers(workers);
 }
 
-fn raw_http_response(res: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
-    let mut response = Response::from_data(res.body).with_status_code(StatusCode(res.status));
-    for (k, v) in res.headers {
-        if let Ok(header) = Header::from_bytes(k.as_bytes(), v.as_bytes()) {
-            response = response.with_header(header);
-        }
-    }
-    response
+fn raw_http_response(res: ApiResponse) -> Response {
+    res.headers
+        .iter()
+        .fold(Response::new(res.status, res.body), |response, (k, v)| {
+            response.with_header(k, v)
+        })
 }
 
-fn http_response(req: &ApiRequest, mut res: ApiResponse) -> Response<std::io::Cursor<Vec<u8>>> {
+fn http_response(req: &ApiRequest, mut res: ApiResponse) -> Response {
     attach_cors_headers(req, &mut res);
     raw_http_response(res)
 }
@@ -3973,7 +3816,7 @@ fn non_empty_str<'a>(value: Option<&'a Value>) -> Option<&'a str> {
 fn prewarm_saved_item_favicon(data: &Value, hints: &AddUrlHints) {
     let url = non_empty_str(data.get("url")).or(hints.url.as_deref());
     let doi = non_empty_str(data.get("DOI")).or(hints.doi.as_deref());
-    crate::favicon_cache::prewarm_favicon_for_url(url, doi, hints.fav_icon_url.as_deref());
+    zn_http_fetch::favicon_cache::prewarm_favicon_for_url(url, doi, hints.fav_icon_url.as_deref());
 }
 
 /// `POST /connector/saveItems`: one favicon pre-warm per saved item, using the item's own
@@ -3985,7 +3828,7 @@ fn prewarm_saved_items_favicons(payload: &Value, items: &[Value]) {
         let icon = non_empty_str(item.get("favIconUrl"))
             .or_else(|| non_empty_str(item.get("faviconUrl")))
             .or(shared_icon);
-        crate::favicon_cache::prewarm_favicon_for_url(
+        zn_http_fetch::favicon_cache::prewarm_favicon_for_url(
             non_empty_str(item.get("url")),
             non_empty_str(item.get("DOI")),
             icon,
@@ -7563,6 +7406,8 @@ mod reader_tests {
     /// Serve `/files/paper.pdf` (real PDF bytes), `/files/page.pdf` (HTML, not a PDF) and 404 for
     /// everything else on a loopback port. Returns the base URL; the thread ends after `requests` hits.
     fn spawn_pdf_fixture(requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        use tiny_http::{Header, Response, Server, StatusCode};
+
         let server = Server::http("127.0.0.1:0").expect("fixture server");
         let base = format!("http://{}", server.server_addr().to_ip().expect("ip"));
         let worker = std::thread::spawn(move || {
@@ -8177,6 +8022,167 @@ mod worker_pool_tests {
     }
 
     #[test]
+    fn requests_of_unclear_length_are_refused() {
+        use std::io::{Read as _, Write as _};
+
+        let server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: false,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+        let port = server.port();
+        // What follows the headers is a second request if the server gets the length wrong.
+        let answers = |headers: &str, body: &str| {
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            // In one piece: closing a connection with bytes still on their way resets it, and the
+            // client may then not see the answer.
+            let request = format!(
+                "GET /connector/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+                 {headers}\r\n{body}"
+            );
+            client.write_all(request.as_bytes()).expect("send");
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).expect("an answer");
+            answer
+        };
+        for headers in [
+            "Transfer-Encoding: identity\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+            "Content-Length: 5\r\nContent-Length: 6\r\n",
+            "Content-Length: +5\r\n",
+            "Content-Length: five\r\n",
+            "Content-Length:\r\n",
+            "X-Note: one\nTransfer-Encoding: chunked\r\n",
+        ] {
+            let answer = answers(headers, "0\r\n\r\nGET /connector/ping HTTP/1.1\r\n\r\n");
+            assert!(answer.starts_with("HTTP/1.1 400"), "{headers:?}: {answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{headers:?}: {answer}");
+        }
+        for (headers, body) in [
+            ("", ""),
+            ("Content-Length: 5\r\n", "hello"),
+            ("Content-Length: 5\r\nContent-Length: 5\r\n", "hello"),
+            ("Transfer-Encoding: Chunked\r\n", "5\r\nhello\r\n0\r\n\r\n"),
+        ] {
+            let answer = answers(headers, body);
+            assert!(answer.starts_with("HTTP/1.1 200"), "{headers:?}: {answer}");
+        }
+    }
+
+    #[test]
+    fn a_server_that_cannot_stop_accepting_still_ends() {
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: false,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+        let started = std::time::Instant::now();
+        // As if the first word to the accepting thread got lost.
+        server.draining.store(true, Ordering::SeqCst);
+        server.finish_drain();
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    /// Sends `count` requests at once and returns how many answers came.
+    fn pipelined(port: u16, path: &str, count: usize) -> usize {
+        use std::io::Read as _;
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        client
+            .write_all(request.repeat(count).as_bytes())
+            .expect("send");
+        let mut answers = Vec::new();
+        let mut part = [0; 16 * 1024];
+        let seen = |answers: &[u8]| String::from_utf8_lossy(answers).matches("HTTP/1.1 200").count();
+        while seen(&answers) < count {
+            match client.read(&mut part) {
+                Ok(read) if read > 0 => answers.extend(&part[..read]),
+                _ => break,
+            }
+        }
+        seen(&answers)
+    }
+
+    /// A worker must not keep the connection to the library while it waits for its answer's turn:
+    /// the answer before it may need that connection.
+    #[test]
+    fn pipelined_requests_do_not_wait_for_each_other() {
+        let db_path = temp_library("pipelined");
+        // An in-memory library has one connection for everything.
+        for (library, path) in [
+            (db_path.as_str(), "/api/ui/selection"),
+            (db_path.as_str(), "/api/items?limit=1"),
+            (":memory:", "/api/ui/selection"),
+            (":memory:", "/connector/ping"),
+        ] {
+            let mut server = start(library);
+            for round in 0..200 {
+                let answered = pipelined(server.port(), path, 8);
+                assert_eq!(answered, 8, "{library} {path}, round {round}");
+            }
+            server.stop();
+        }
+        remove_library(&db_path);
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_its_answer_keeps_nobody_from_writing() {
+        use std::io::Read as _;
+
+        let db_path = temp_library("unread");
+        let mut server = start(&db_path);
+        let base = server.base_url();
+        let save = |session: &str, note: &str| {
+            let item = json!({ "itemType": "book", "title": session, "abstractNote": note });
+            ureq::post(&format!("{base}/connector/saveItems"))
+                .config()
+                .http_status_as_error(false)
+                .timeout_global(Some(Duration::from_secs(20)))
+                .build()
+                .header("Content-Type", "application/json")
+                .send(
+                    json!({ "sessionID": session, "uri": "https://e.org", "items": [item] })
+                        .to_string(),
+                )
+                .map(|answer| answer.status().as_u16())
+        };
+        // More than the system keeps for a client that does not read.
+        const SIZE: usize = 8 * 1024 * 1024;
+        for n in 0..4 {
+            assert_eq!(save(&format!("large{n}"), &"a".repeat(SIZE)).expect("save"), 201);
+        }
+        let path = "/api/users/0/items";
+        assert_eq!(classify_lane("GET", path), Lane::Write);
+        let mut unread = TcpStream::connect(("127.0.0.1", server.port())).expect("connect");
+        write!(unread, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("send");
+        let mut start_of_answer = [0; 12];
+        unread.read_exact(&mut start_of_answer).expect("an answer");
+        assert_eq!(&start_of_answer, b"HTTP/1.1 200");
+
+        assert_eq!(save("other", "").expect("answered in time"), 201);
+
+        let mut rest = Vec::new();
+        unread.read_to_end(&mut rest).expect("the rest");
+        assert!(rest.len() > 4 * SIZE, "{}", rest.len());
+        server.stop();
+        remove_library(&db_path);
+    }
+
+    #[test]
     fn classify_lane_keeps_only_read_endpoints_off_the_writer() {
         for (method, url) in [
             ("GET", "/connector/ping"),
@@ -8382,7 +8388,7 @@ mod worker_pool_tests {
                     .unwrap()
                     .recv_timeout(Duration::from_secs(20))
                     .expect("window");
-                let prompt = crate::engine_prompt(port, &key).expect("question");
+                let prompt = zn_engine_ctl::zotero_compat::engine_prompt(port, &key).expect("question");
                 let PendingPrompt::ClientPairing(pairing) = &prompt else {
                     panic!("{prompt:?}");
                 };
@@ -8400,7 +8406,7 @@ mod worker_pool_tests {
                         .expect("answer without the key");
                     assert_eq!(refused.status().as_u16(), 403);
                 }
-                assert!(crate::engine_prompt(port, &token).is_none());
+                assert!(zn_engine_ctl::zotero_compat::engine_prompt(port, &token).is_none());
 
                 let approved = agent
                     .post(&format!("{base}/api/internal/prompt"))
@@ -8418,7 +8424,7 @@ mod worker_pool_tests {
             let body: Value =
                 serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap();
             assert_eq!(body["token"].as_str(), Some(token.as_str()));
-            assert!(crate::engine_prompt(port, &key).is_none(), "nothing is open");
+            assert!(zn_engine_ctl::zotero_compat::engine_prompt(port, &key).is_none(), "nothing is open");
         });
         assert!(keys.lock().unwrap().try_recv().is_err(), "one window for one question");
 

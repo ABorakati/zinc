@@ -763,4 +763,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Fixture sealed by `chacha20poly1305 0.10.1` (`plugin_secrets::save`) with a deterministic
+    /// 32-byte master key (`01..=20`). Must keep opening after AEAD crate upgrades so existing
+    /// users' saved plugin secrets are never lost.
+    #[test]
+    fn opens_secrets_fixture_sealed_by_chacha20poly1305_0_10() {
+        let dir = temp_dir("chacha-0-10-fixture");
+        let master: [u8; KEY_LEN] = std::array::from_fn(|i| (i as u8) + 1);
+        std::fs::write(dir.join("master.key"), master).unwrap();
+        let plugin = "compat.fixture@zinc.test";
+        let fixture_json = r#"{
+  "v": 2,
+  "protection": "key-file",
+  "items": {
+    "api.key": {
+      "nonce": "cb69e663d3958de7e249a472f0c95ad9784a042f93730424",
+      "ct": "c892f93749c8b86290dd0750131a551542e628c41b7a4d0e9be0a1429017550fcbb48182883a5b57"
+    },
+    "empty.val": {
+      "nonce": "90b5d42e643c4a77afc39898cfc9c66793d1c1d21b7f4e80",
+      "ct": "df7b41db09069a52e215e1769d14710a"
+    },
+    "unicode.token": {
+      "nonce": "488254cd8944bebe720031be59fed35dda2c021531bac874",
+      "ct": "dd63c76b97329f65bf77226faff48014603db9ddf302db501eda5f60c469e466b21e"
+    }
+  }
+}"#;
+        std::fs::write(file_for(&dir, plugin), fixture_json).unwrap();
+        let loaded = load(&dir, plugin);
+        assert_eq!(
+            loaded,
+            map_of(&[
+                ("api.key", "sk-live-0123456789abcdef"),
+                ("unicode.token", "héllo-世界-🔑"),
+                ("empty.val", ""),
+            ])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

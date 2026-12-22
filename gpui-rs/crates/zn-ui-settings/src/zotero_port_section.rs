@@ -9,10 +9,9 @@ use gpui::{
     ClipboardItem, Context, Div, Entity, FontWeight, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, div, px,
 };
-use zn_services::on_demand::EngineStart;
-use zn_services::{
-    BackgroundServiceMode, DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT, ZoteroPortState,
-};
+use zn_engine_ctl::zotero_compat::on_demand::EngineStart;
+use zn_engine_ctl::zotero_compat::{BackgroundServiceMode, ZoteroPortState};
+use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT};
 use zn_ui_state::{AppState, ServiceStatus, ToastKind};
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, divider, icon, toggle_switch};
 
@@ -627,8 +626,8 @@ pub(crate) fn render_zotero_port_row(
         );
 
         let watching = state.read(cx).watches_while_closed();
-        let engine_on = compat.engine_on_demand_enabled();
-        let engine_start = zn_services::on_demand::engine_start_when_on();
+        let engine_on = compat.engine_on_demand_enabled(zn_services::on_demand::zotero_on_this_computer);
+        let engine_start = zn_engine_ctl::zotero_compat::on_demand::engine_start_when_on();
         let st_engine = state.clone();
         let engine_toggle = toggle_switch("settings-zotero-engine-on-demand", engine_on, theme)
             .on_click(move |_ev, _window, cx| {

@@ -1,7 +1,9 @@
+pub mod base64;
 pub mod library_location;
 pub mod netguard;
 pub mod os_open;
 pub mod platform_dirs;
+pub mod sha256;
 pub mod taskpane_cors;
 pub mod venue;
 pub mod version;

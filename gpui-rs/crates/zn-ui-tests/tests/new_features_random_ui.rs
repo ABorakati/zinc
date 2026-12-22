@@ -26,10 +26,8 @@ use zn_ui_reader::controls::{
 use zn_ui_reader::reading_slice::BlockHeightIndex;
 use zn_ui_reader::{ReaderView, ReadingViewAction};
 use zn_ui_state::{ActiveTab, AppState, CardDensity, CardTileMode, GroupBy, ToastKind, ViewMode};
-use zn_ui_tests::{
-    EnvIsolationGuard, TempLibraryFixture, ZnTestHarness, find_repo_demo_pdf, seed_keys,
-    seed_large_library,
-};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
+use zn_ui_tests::{ZnTestHarness, seed_large_library};
 
 /// Deterministic xorshift64* PRNG, optionally seeded via `ZN_UI_RANDOM_SEED`.
 struct Xorshift64Star(u64);

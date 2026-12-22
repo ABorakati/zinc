@@ -18,9 +18,8 @@ use gpui::{App, AppContext as _, IntoElement as _, TestAppContext, point, px, si
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_state::{ActiveTab, AppState, GroupBy, ToastKind};
-use zn_ui_tests::{
-    EnvIsolationGuard, TempLibraryFixture, ZnTestHarness, seed_large_library,
-};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::{ZnTestHarness, seed_large_library};
 use zn_ui_webview::{
     ImageViewerView, WebTabKind, WebTabView, build_web_tab_url, is_image_tab_content_type,
     is_web_tab_content_type, web_tab_needs_local_server,

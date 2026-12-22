@@ -13,6 +13,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The right citation format for each app:** the Citation Manager starts with Pandoc in Obsidian and other Markdown editors, LaTeX in LaTeX editors, and rich text in word processors, mail and browsers, and it remembers a different choice for each app. On Linux with Wayland it starts with the format you used last.
 - **A citation shortcut that works with Zinc closed:** on Linux, **Settings > Cite** shows the command to bind to a key in your desktop's own settings.
 
+### Security
+- **Zinc's local server:** it refuses requests whose length is unclear and headers that contain line breaks (CVE-2026-66752 and CVE-2026-66753 in the `tiny_http` library).
+
 ### Changed
 - **Citing in Word with Zinc closed:** the Word add-in starts only Zinc's citation engine, in the background, instead of opening the whole app.
 - **Watched documents** can also be refreshed while the Zinc window is closed. For documents you already watch, turn it on one by one with **Also While Closed** in **Tools > Scan Document Citations**. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
@@ -34,6 +37,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **WordCraft:** the status bar no longer shows an error after a citation command that worked.
 - **LibreOffice:** switching a document between in-text and footnote styles sends the plugin the commands it knows, so the citations move.
 - **Markdown exports:** journal names in italics and the numbers of numbered reference lists are now written correctly.
+- **Zinc's local server:** a program that sends many requests at once, or does not read a large answer, can no longer stop Zinc from answering other programs.
 
 ## [0.8.1] - 2026-12-22
 

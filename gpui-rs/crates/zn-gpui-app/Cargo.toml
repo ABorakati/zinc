@@ -42,8 +42,11 @@ zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gpui_platform.workspace = true
+zn-clipboard = { path = "../zn-clipboard" }
 image.workspace = true
 zn-services = { path = "../zn-services" }
+zn-engine-ctl = { path = "../zn-engine-ctl" }
+zn-updater = { path = "../zn-updater" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-mcp.workspace = true
 zn-base.workspace = true
@@ -69,16 +72,12 @@ zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 x11rb = { version = "0.13", default-features = false }
-# Copies that outlive Zinc on Wayland (`clipboard_owner`). GPUI already builds these three.
-wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { workspace = true, features = ["font-kit"] }
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSObject", "NSString", "std"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWorkspace", "objc2-core-foundation", "std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWorkspace", "objc2-core-foundation", "std"] }
 
 # Cross-platform desktop packaging via cargo-packager (Windows NSIS, macOS .app/.dmg, Linux .deb/AppImage).
 # See gpui-rs/scripts/PACKAGING.md and gpui-rs/scripts/package.ps1 for build commands and the Windows installer.

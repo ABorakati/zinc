@@ -9,7 +9,7 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse, SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, ListOptions, create_item, list_items};
 use zn_ui_state::{AppState, MenuAction};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 struct OfflineMetadata;
 

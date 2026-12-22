@@ -15,7 +15,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_ui_chrome::OverlayHostView;
 use zn_ui_state::{ActiveDialog, AppState, MenuAction};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
 
 const PARENT: &str = "PARITY01";

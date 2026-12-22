@@ -20,16 +20,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context;
 
 use crate::connector_server::UiSelectionState;
-
-/// Default loopback TCP port for Zotero's Word Processor Integration socket server
-/// (LibreOffice Zotero extension and WordCraft).
-pub const DEFAULT_WORD_PROCESSOR_PORT: u16 = 23116;
+use zn_engine_ctl::DEFAULT_WORD_PROCESSOR_PORT;
 
 /// Maximum permitted binary frame payload size (32 MiB).
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -91,7 +90,7 @@ impl WordProcessorServerHandle {
         ui_selection: Arc<UiSelectionState>,
     ) -> Result<Self> {
         let preferred_port = cfg.port;
-        let listener = match crate::listen_sockets::listen_on(cfg.port) {
+        let listener = match zn_engine_ctl::listen_sockets::listen_on(cfg.port) {
             Ok(l) => l,
             Err(primary_err) => {
                 if cfg.fallback_ephemeral && cfg.port != 0 {
@@ -218,15 +217,24 @@ impl WordProcessorServerHandle {
         self.draining.store(true, Ordering::SeqCst);
     }
 
-    /// Waits for the open connection. Returns the socket of the preferred port, still open, so
-    /// that clients can wait in its queue; dropping it closes the port.
-    pub(crate) fn finish_drain(&mut self) -> Option<std::net::TcpListener> {
+    /// Waits up to `limit` for the open connection, then ends it. Returns the socket of the
+    /// preferred port, still open, so that clients can wait in its queue; dropping it closes the
+    /// port.
+    pub(crate) fn finish_drain(&mut self, limit: Duration) -> Option<std::net::TcpListener> {
         self.begin_drain();
         let mut kept = None;
         for handle in [self.thread.take(), self.retry_thread.take()]
             .into_iter()
             .flatten()
         {
+            if !zn_engine_ctl::listen_sockets::ends_within(&handle, limit) {
+                log::warn!("zn-services(wp): ending a connection that takes too long");
+                self.stop.store(true, Ordering::SeqCst);
+                crate::api_routes::integration::slot_for(&self.ui_selection).notify_all();
+                if !zn_engine_ctl::listen_sockets::ends_within(&handle, Duration::from_secs(35)) {
+                    continue;
+                }
+            }
             let socket = handle.join().ok().flatten();
             kept = kept.or(socket.filter(|socket| {
                 socket
@@ -1529,7 +1537,7 @@ mod native_impl {
         let steps = (PREFERRED_PORT_RETRY_MS / RETRY_SLEEP_STEP_MS).max(1);
         let ending = || stop.load(Ordering::Relaxed) || draining.load(Ordering::SeqCst);
         while !ending() {
-            if let Ok(listener) = crate::listen_sockets::listen_on(preferred_port)
+            if let Ok(listener) = zn_engine_ctl::listen_sockets::listen_on(preferred_port)
                 && listener.set_nonblocking(true).is_ok()
             {
                 live_port.store(preferred_port, Ordering::Release);

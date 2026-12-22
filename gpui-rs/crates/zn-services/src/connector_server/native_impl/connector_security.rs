@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Read;
-use tiny_http::{Request, Response, StatusCode};
+use zn_http_server::{Body, Response};
 use zn_base::http::api_request_rejected;
 use zn_base::types::{ApiRequest, ApiResponse};
 
@@ -37,48 +37,26 @@ pub(super) fn body_limit(path: &str) -> u64 {
     }
 }
 
-pub(super) fn read_body(req: &mut Request, limit: u64) -> Result<Vec<u8>, BodyReadError> {
-    if req.body_length().is_some_and(|len| len as u64 > limit) {
+pub(super) fn read_body(body: &mut Body<'_>, limit: u64) -> Result<Vec<u8>, BodyReadError> {
+    if body.len().is_some_and(|len| len > limit) {
         return Err(BodyReadError::TooLarge);
     }
-    let mut body = Vec::new();
-    req.as_reader()
-        .take(limit + 1)
-        .read_to_end(&mut body)
+    let mut bytes = Vec::new();
+    body.take(limit + 1)
+        .read_to_end(&mut bytes)
         .map_err(|_| BodyReadError::Invalid)?;
-    if body.len() as u64 > limit {
+    if bytes.len() as u64 > limit {
         return Err(BodyReadError::TooLarge);
     }
-    Ok(body)
+    Ok(bytes)
 }
 
-/// Answers a request whose body was not read. `tiny_http` allocates all that is left of a body in
-/// one piece when the request is dropped, so it is drained in small pieces first.
-pub(super) fn respond_unread<R: Read>(
-    mut req: Request,
-    response: Response<R>,
-) -> std::io::Result<()> {
-    if let Some(declared) = req.body_length() {
-        let drained = std::io::copy(req.as_reader(), &mut std::io::sink()).unwrap_or(0);
-        if (declared as u64).saturating_sub(drained) > MAX_REQUEST_BODY_BYTES {
-            // The client declared far more than it sent: dropping the request could end the
-            // process, so this one connection is leaked instead.
-            std::mem::forget(req);
-            return Ok(());
-        }
-    }
-    req.respond(response)
-}
-
-pub(super) fn respond_body_error(req: Request, error: BodyReadError) -> std::io::Result<()> {
+pub(super) fn body_error(error: BodyReadError) -> Response {
     let (status, body) = match error {
         BodyReadError::Invalid => (400, b"{\"error\":\"invalid request body\"}".as_slice()),
         BodyReadError::TooLarge => (413, b"{\"error\":\"request body too large\"}".as_slice()),
     };
-    respond_unread(
-        req,
-        Response::from_data(body.to_vec()).with_status_code(StatusCode(status)),
-    )
+    Response::new(status, body)
 }
 
 fn is_zotero_local_api_path(path: &str) -> bool {
@@ -136,11 +114,11 @@ pub(super) fn reject_request_with_auth(
     if let Some(rejected) = reject_request(req) {
         return Some(rejected);
     }
-    if crate::local_auth::requires_access_token(req) {
-        let valid = crate::local_auth::extract_request_token(req)
+    if zn_engine_ctl::local_auth::requires_access_token(req) {
+        let valid = zn_engine_ctl::local_auth::extract_request_token(req)
             .is_some_and(|candidate| ui_selection.verify_access_token(candidate));
         if !valid {
-            return Some(crate::local_auth::unauthorized_response_for(req));
+            return Some(zn_engine_ctl::local_auth::unauthorized_response_for(req));
         }
     }
     None
@@ -193,8 +171,6 @@ pub(crate) fn retry_connector_port(
                     log::info!("zn-services: acquired preferred port {preferred_port}");
                     super::run_server_loop(
                         listening,
-                        stop,
-                        draining,
                         events,
                         ui_selection,
                         sessions,

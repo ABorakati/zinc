@@ -7,15 +7,16 @@ pub mod item_sections;
 pub mod locate;
 pub mod menu_layout;
 pub mod read_aloud;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod saved_search_full;
 pub mod shortcuts;
 pub mod types;
 pub mod undo;
 pub mod window_frame;
 
-pub use zn_services::{
-    ConnectorSetupNotice, IntegrationsStatus, WatchedFileAction, WatchedFolderConfig,
-    WatchedFoldersSettings, ZoteroPortState,
-};
+pub use zn_engine_ctl::integrations::{ConnectorSetupNotice, IntegrationsStatus};
+pub use zn_services::{WatchedFileAction, WatchedFolderConfig, WatchedFoldersSettings};
+pub use zn_engine_ctl::zotero_compat::ZoteroPortState;
 #[cfg(target_arch = "wasm32")]
 pub use backend::register_web_add_by_identifier_hook;
 #[cfg(target_arch = "wasm32")]

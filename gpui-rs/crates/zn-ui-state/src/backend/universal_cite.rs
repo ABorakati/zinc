@@ -372,7 +372,7 @@ impl AppState {
             "latexCommand": self.universal_picker_latex_command,
             "items": [],
         });
-        let dlg = zn_services::PendingIntegrationDialog {
+        let dlg = zn_engine_ctl::PendingIntegrationDialog {
             id,
             secret: String::new(),
             kind: UNIVERSAL_CITE_DIALOG_KIND.to_owned(),
@@ -985,7 +985,7 @@ impl AppState {
         self.sync_cite_watch();
         // Nothing asks for a watched document, so the engine starts at login to look after it.
         #[cfg(not(target_arch = "wasm32"))]
-        if zn_services::on_demand::set_watching_documents(self.watches_while_closed()) {
+        if zn_engine_ctl::zotero_compat::on_demand::set_watching_documents(self.watches_while_closed()) {
             self.sync_registration(cx);
         }
         cx.notify();

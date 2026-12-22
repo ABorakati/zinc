@@ -1,6 +1,4 @@
 pub mod app;
-#[cfg(target_os = "linux")]
-pub mod clipboard_owner;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod foreground_app;
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,7 +10,6 @@ pub mod linux_desktop;
 pub mod mcp_cite;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod prompt_window;
-pub mod rich_clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod single_instance;
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,6 +20,7 @@ pub mod upgrade_window;
 pub mod win_native;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod window_frame;
+pub mod window_open;
 
 pub use app::*;
 
@@ -47,6 +45,12 @@ pub fn sync_native_window_theme(tokens: &zn_ui_theme::ThemeTokens) {
 
 #[cfg(target_arch = "wasm32")]
 pub fn sync_native_window_theme(_tokens: &zn_ui_theme::ThemeTokens) {}
+
+/// [`zn_clipboard::paste_into_previous_window`], with the portal token kept next to `prefs.json`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn paste_into_previous_window() -> bool {
+    zn_clipboard::paste_into_previous_window(zn_ui_state::backend::prefs_path().as_deref())
+}
 
 /// Embedded Zinc application icon PNG used for X11 `_NET_WM_ICON` and Linux desktop integration.
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,5 +77,21 @@ mod icon_tests {
     fn zinc_window_icon_decodes_embedded_png() {
         let icon = zinc_window_icon().expect("embedded icon.png should decode");
         assert!(icon.width() > 0 && icon.height() > 0);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod clipboard_tests {
+    #[test]
+    fn remote_desktop_token_path_follows_the_real_prefs_json() {
+        let prefs = zn_ui_state::backend::prefs_path();
+        assert_eq!(
+            zn_clipboard::remote_desktop_token_path(prefs.as_deref()),
+            prefs
+                .as_deref()
+                .and_then(|p| p.parent())
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join("remote-desktop-token"))
+        );
     }
 }

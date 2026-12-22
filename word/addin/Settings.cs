@@ -117,7 +117,7 @@ namespace ZoteroNext.Word
         /// <summary>The per-user local API access token written by Zinc: %APPDATA%\zotero-next-gpui\api-token. Tests may override.</summary>
         public static string SharedApiTokenFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "zotero-next-gpui", "api-token");
 
-        /// <summary>The file that is there while Zinc's updater replaces the program files (gpui-rs zn-services update_marker.rs).</summary>
+        /// <summary>The file that is there while Zinc's updater replaces the program files (gpui-rs zn-updater update_marker.rs).</summary>
         public static string UpdateMarkerFile()
         {
             var cfgDir = Environment.GetEnvironmentVariable("ZN_CONFIG_DIR");

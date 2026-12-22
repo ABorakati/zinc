@@ -215,7 +215,7 @@ impl AppState {
         } else {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                Some(Arc::new(zn_services::UreqHttpBackend::web()))
+                Some(Arc::new(zn_http_fetch::UreqHttpBackend::web()))
             }
             #[cfg(target_arch = "wasm32")]
             {

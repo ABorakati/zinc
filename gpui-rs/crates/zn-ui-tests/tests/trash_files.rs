@@ -14,7 +14,8 @@ use zn_db::db::collections::{
 };
 use zn_db::files::storage::{StoragePatch, set_storage};
 use zn_ui_state::{TrashConfirm, erase_items_with_storage, trash_counts_now};
-use zn_ui_tests::{TempLibraryFixture, ZnTestHarness};
+use zn_test_fixtures::TempLibraryFixture;
+use zn_ui_tests::ZnTestHarness;
 
 const PARENT: &str = "TRASHP01";
 

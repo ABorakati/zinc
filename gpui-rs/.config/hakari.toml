@@ -20,6 +20,8 @@ platforms = [
 # never leak into production or wasm32 binaries.
 [traversal-excludes]
 workspace-members = [
+    "zn-clipboard",
+    "zn-test-fixtures",
     "zn-ui-tests",
     "zn-bench",
 ]
@@ -27,9 +29,14 @@ workspace-members = [
 # Keep vendored GPUI crates out of workspace-hack output (while still traversing their
 # transitive crates above so shared deps like `bitflags` unify cleanly).
 [final-excludes]
+# Build without the workspace-hack, so their tests stay small; their dependencies still unify.
 workspace-members = [
     "zn-cite-format",
     "zn-doc-cite",
+    "zn-engine-ctl",
+    "zn-http-fetch",
+    "zn-http-server",
+    "zn-updater",
 ]
 third-party = [
     { name = "gpui-unofficial", path = "third_party/gpui" },

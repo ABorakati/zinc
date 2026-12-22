@@ -36,9 +36,8 @@ use zn_ui_state::{
     CollectionSortKey, CollectionStyleStore, GroupBy, LibraryView, QuickSearchMode,
     SavedSearchCondition, SavedSearchDef, SortDir, SortLevel, COLLECTION_ICONS, COLLECTION_PALETTE,
 };
-use zn_ui_tests::{
-    find_repo_demo_pdf, seed_keys, seed_large_library, TempLibraryFixture, ZnTestHarness,
-};
+use zn_test_fixtures::{find_repo_demo_pdf, seed_keys, TempLibraryFixture};
+use zn_ui_tests::{seed_large_library, ZnTestHarness};
 use zn_ui_theme::bidi::{
     base_dir, bidi_isolate, block_align, block_dir, field_direction, is_rtl, safe_truncate_chars,
     BlockAlign, Dir, FieldDir,

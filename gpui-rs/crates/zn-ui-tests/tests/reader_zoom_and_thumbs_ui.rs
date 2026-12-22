@@ -11,7 +11,7 @@ use gpui::{
 use zn_gpui_app::ZincApp;
 use zn_ui_reader::ReaderView;
 use zn_ui_state::{ActiveTab, AppState, ReaderTabInfo};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 /// Build a valid multi-page US Letter PDF (`612 x 792` pt) with `pages` blank pages.
 fn make_multi_page_pdf(pages: usize) -> Vec<u8> {

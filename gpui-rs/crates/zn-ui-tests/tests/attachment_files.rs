@@ -9,7 +9,7 @@ use zn_base::traits::SqlBackend as _;
 
 use zn_base::traits::SqlValue;
 use zn_ui_state::{AppState, AttachmentFilesJob, BaseDirMode, StoragePatch};
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 
 const PARENT: &str = "AAAAAAA1";
 

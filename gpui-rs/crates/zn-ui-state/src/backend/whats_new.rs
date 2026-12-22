@@ -250,8 +250,8 @@ pub fn current_installed_release_version() -> Option<String> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        zn_services::updater::installed_version().and_then(|raw| {
-            let normalized = normalize_release_version(&zn_services::updater::display_version(raw));
+        zn_updater::updater::installed_version().and_then(|raw| {
+            let normalized = normalize_release_version(&zn_updater::updater::display_version(raw));
             (!normalized.is_empty()).then_some(normalized)
         })
     }
@@ -315,7 +315,7 @@ pub fn should_show_whats_new_after_update(
         return false;
     }
     matches!(
-        zn_services::updater::compare_versions(&cur, &prev),
+        zn_updater::updater::compare_versions(&cur, &prev),
         Ok(Ordering::Greater)
     )
 }

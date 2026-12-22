@@ -9031,7 +9031,7 @@ mod tests {
         // A program asks for access while the person types: Enter must not say yes.
         state.update(vcx, |st, cx| {
             st.open_dialog = Some(ActiveDialog::ConfirmClientPairing(
-                zn_services::PendingClientPairing {
+                zn_engine_ctl::PendingClientPairing {
                     id: "prompt-1".to_owned(),
                     client_name: "Tool".to_owned(),
                     origin: None,

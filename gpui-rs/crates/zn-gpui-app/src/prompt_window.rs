@@ -7,12 +7,14 @@
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString,
+    App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString, Task,
     TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
     WindowOptions, div, prelude::*, px, size,
 };
-use zn_services::PendingPrompt;
+use zn_engine_ctl::PendingPrompt;
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, icon};
+
+use crate::window_open::{self, Attempt};
 
 const WIDTH: f32 = 460.0;
 const HEIGHT: f32 = 230.0;
@@ -188,16 +190,17 @@ impl Render for PromptView {
 }
 
 /// Opens the window. `on_answer` runs once: with `true` only for a press of the approving button,
-/// with `false` also when the window is closed.
+/// with `false` also when the window is closed. `then` gets the window, or why there is none.
 pub fn open_prompt_window(
     prompt: &PendingPrompt,
     on_answer: impl FnOnce(bool, &mut App) + 'static,
     cx: &mut App,
-) -> anyhow::Result<WindowHandle<PromptView>> {
+    then: impl FnOnce(anyhow::Result<WindowHandle<PromptView>>, &mut App) + 'static,
+) -> Task<()> {
     let title = wording(prompt).title;
     let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
     let prompt = prompt.clone();
-    let handle = cx.open_window(
+    let attempt = Attempt::new(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -216,7 +219,19 @@ pub fn open_prompt_window(
             ..Default::default()
         },
         move |_window, cx| cx.new(|cx| PromptView::new(&prompt, on_answer, cx)),
-    )?;
+    );
+    window_open::open_window(vec![attempt], cx, move |opened, cx| {
+        let opened = opened.and_then(|handle| wire_prompt_window(handle, title, cx));
+        then(opened, cx);
+    })
+}
+
+/// Focus, and closing as a refusal, of a question window that has just opened.
+fn wire_prompt_window(
+    handle: WindowHandle<PromptView>,
+    title: &str,
+    cx: &mut App,
+) -> anyhow::Result<WindowHandle<PromptView>> {
     handle.update(cx, |view, window, cx| {
         window.focus(&view.focus, cx);
         window.activate_window();
@@ -239,7 +254,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use zn_services::PendingClientPairing;
+    use zn_engine_ctl::PendingClientPairing;
 
     use super::*;
 
@@ -255,14 +270,19 @@ mod tests {
         cx.update(|cx| cx.set_global(ThemeTokens::default()));
         let answers = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&answers);
-        let handle = cx.update(|cx| {
+        let opened = Rc::new(RefCell::new(None));
+        cx.update(|cx| {
+            let opened = Rc::clone(&opened);
             open_prompt_window(
                 &pairing(None),
                 move |approved, _| log.borrow_mut().push(approved),
                 cx,
+                move |window, _| *opened.borrow_mut() = Some(window.expect("window")),
             )
-            .expect("window")
+            .detach();
         });
+        cx.run_until_parked();
+        let handle = opened.borrow_mut().take().expect("window opened");
         let vcx = VisualTestContext::from_window(handle.into(), cx);
         vcx.run_until_parked();
         (answers, vcx)

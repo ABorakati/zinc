@@ -15,6 +15,7 @@ serde_json.workspace = true
 zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
+zn-test-fixtures = { path = "../zn-test-fixtures" }
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 zn-ui-chrome = { path = "../zn-ui-chrome" }
@@ -34,9 +35,7 @@ zn-cite.workspace = true
 zn-notes.workspace = true
 zn-pdf-annot.workspace = true
 zn-sync.workspace = true
-zn-io.workspace = true
 zn-ops.workspace = true
-zn-zport.workspace = true
 zn-ui-webview = { path = "../zn-ui-webview" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-cite-format = { path = "../zn-cite-format" }
@@ -44,6 +43,9 @@ zn-doc-cite = { path = "../zn-doc-cite" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 zn-plugin-sup.workspace = true
 zn-services = { path = "../zn-services" }
+zn-engine-ctl = { path = "../zn-engine-ctl" }
+zn-http-fetch = { path = "../zn-http-fetch" }
+zn-updater = { path = "../zn-updater" }
 zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 zn-ui-richtext = { path = "../zn-ui-richtext" }
 zn-richtext.workspace = true

@@ -783,7 +783,7 @@ impl AppState {
                     "label": "page",
                 }],
             });
-            let dlg = zn_services::PendingIntegrationDialog {
+            let dlg = zn_engine_ctl::PendingIntegrationDialog {
                 id,
                 secret: String::new(),
                 kind: crate::UNIVERSAL_CITE_DIALOG_KIND.to_owned(),

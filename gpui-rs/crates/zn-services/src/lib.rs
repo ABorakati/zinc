@@ -19,36 +19,29 @@ pub mod connector_server;
 pub mod bbt_service;
 pub mod db_watcher;
 pub mod duplicates_service;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod engine_activity;
-pub mod favicon_cache;
-pub mod fulltext_finder;
-pub mod fulltext_sources;
-pub mod http_client;
-pub mod integrations;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod listen_sockets;
 pub mod live_bib_service;
-pub mod local_auth;
 pub mod oauth_and_mendeley;
-pub mod proxies;
+pub mod on_demand;
 pub mod sync_service;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod update_install;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod update_marker;
-pub mod updater;
-#[cfg(all(feature = "velopack", not(target_arch = "wasm32")))]
-pub mod velopack_update;
 pub mod watched_folder;
 pub mod word_processor_server;
-pub mod zotero_compat;
+// Tests of `zn-engine-ctl` that need the servers here.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod listen_sockets {
+    mod drain_tests;
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod zotero_compat {
+    mod server_tests;
+}
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -59,6 +52,20 @@ use zn_bbt::types::BbtExportFormat;
 use zn_connector::connector::session::SessionManager;
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::files::storage::resolve_stored_path_with_base;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::engine_activity::EngineActivity;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::listen_sockets::ListenSockets;
+use zn_engine_ctl::zotero_compat::{
+    ZoteroCompatSettings, ZoteroPortState, classify_port_state, load_zotero_compat_settings,
+};
+use zn_engine_ctl::{
+    DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT, PendingIntegrationDialog,
+    configured_api_port,
+};
+use zn_http_fetch::{FullTextJobProgress, fulltext_sources};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_http_fetch::{UreqHttpBackend, fulltext_finder};
 use zn_zport::bbt_rpc::export_better_format;
 
 pub use cite_watch::{
@@ -68,26 +75,13 @@ pub use cite_watch::{
 pub use cite_watch::{CiteWatchEngine, CiteWatchService};
 pub use connector_server::{
     ClientPairingDecision, ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle,
-    DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen,
     ProgramOpenDecision, RevealRequest, UiSelectionSnapshot, UiSelectionState,
-    configured_api_port,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use db_watcher::DbSelfWriteState;
 pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher, DbSelfWriteGuard};
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
-};
-pub use fulltext_finder::{
-    FullTextJobProgress, FullTextMatch, extract_pdf_from_html, find_open_access_pdf,
-    find_open_access_pdf_with, run_fulltext_batch_with,
-};
-pub use http_client::UreqHttpBackend;
-pub use integrations::{
-    CONNECTOR_EXTENSION_ID, ChromeIntegrationStatus, ConnectorSetupNotice, IntegrationsStatus,
-    WordIntegrationStatus, detect_missing_connectors, detect_missing_connectors_for_host,
-    handle_integrations_api, install_browser_connector, install_word_addin, integrations_status,
-    integrations_status_for_repo, uninstall_browser_connector, uninstall_word_addin,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use live_bib_service::open_standalone_bib;
@@ -106,21 +100,6 @@ pub use sync_service::{
     import_zotero_sqlite, resolve_conflict, run_full_zotero_sync, run_full_zotero_sync_with_http,
     sync_library_once,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub use update_install::{
-    INSTALLER_ARGS_ENV, InstallMethod, InstallPlan, InstallerArgsInput, InstallerRunner,
-    RELAUNCH_PARAM, default_installer_args, download_dir, install_plan, installer_args,
-    manual_install_reason, verify_download,
-};
-pub use updater::{
-    Ed25519Verifier, MAX_INSTALLER_BYTES, MAX_MANIFEST_BYTES, ParsedVersion, PreIdent, Sha256,
-    SignatureVerifier, UpdateCheckOutcome, UpdateError, UpdateManifest, assert_secure_url,
-    canonical_json_bytes, canonical_manifest_bytes, check_for_update, compare_versions,
-    configured_feed_url, configured_public_key, current_platform, decode_base64,
-    default_updates_dir, display_version, download_verified_update, feed_url_for_platform,
-    is_newer, manifest_platform, meets_min_version, parse_version, sha256_hex,
-    validate_manifest_shape, verify_manifest, verify_manifest_with,
-};
 pub use watched_folder::{
     DEFAULT_IMPORTED_SUBFOLDER, DEFAULT_SETTLE_DURATION, DEFAULT_WATCH_POLL_INTERVAL,
     ProcessedFileRecord, ProcessedStatus, WatchedFileAction, WatchedFolderCandidate,
@@ -128,28 +107,10 @@ pub use watched_folder::{
     default_watched_extensions, is_ignored_filename, is_supported_watched_file,
 };
 pub use word_processor_server::{
-    DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
+    WordProcessorServerConfig, WordProcessorServerHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use connector_server::{PendingPrompt, PromptWake};
-#[cfg(not(target_arch = "wasm32"))]
-pub use engine_activity::{BusyHold, EngineActivity};
-#[cfg(not(target_arch = "wasm32"))]
-pub use listen_sockets::ListenSockets;
-pub use zotero_compat::on_demand;
-#[cfg(not(target_arch = "wasm32"))]
-pub use zotero_compat::{
-    PROMPT_KEY_ENV, answer_engine_prompt, engine_prompt, open_child_windows, open_prompt_window,
-};
-pub use zotero_compat::{
-    BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
-    answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
-    classify_port_state, is_desktop_app_running, load_zotero_compat_settings,
-    load_zotero_compat_settings_in, poll_remote_daemon_dialog, request_daemon_handoff,
-    request_running_app_open_cite_picker, save_zotero_compat_settings,
-    save_zotero_compat_settings_in, settings_file_path, signal_daemon_handoff, spawn_cite_picker,
-    spawn_edge_sidebar, spawn_headless_daemon, wake_gui_for_dialog,
-};
+pub use connector_server::PromptWake;
 
 /// Unified service events drained by the GPUI event loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,17 +148,6 @@ impl From<ConnectorEvent> for ServiceEvent {
     }
 }
 
-/// An interactive dialog requested by a connected word processor (Word, LibreOffice, WordCraft).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingIntegrationDialog {
-    pub id: String,
-    pub secret: String,
-    /// `"citation"`, `"prefs"`, or `"bibliography"`.
-    pub kind: String,
-    pub payload: Value,
-}
-
 /// Snapshot of background service runtime status for settings/status bar UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -223,6 +173,11 @@ pub struct ServicesStatus {
     #[serde(default)]
     pub compat_settings: ZoteroCompatSettings,
 }
+
+/// The longest an idle engine waits for a citation that began at the last moment. Longer than any
+/// single step of one may take (15 minutes for a dialog).
+#[cfg(not(target_arch = "wasm32"))]
+const LAST_TRANSACTION_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// Top-level coordinator owning Zinc's optional background local HTTP servers
 /// (`23119` connector + `23120` API), Zotero Word Processor TCP server (`23116`),
@@ -775,7 +730,8 @@ impl ServicesManager {
             handle.begin_drain(false);
         }
         if let Some(mut handle) = word_processor {
-            drop(handle.finish_drain());
+            // Whoever stops the engine has waited for an open transaction before.
+            drop(handle.finish_drain(Duration::from_secs(30)));
         }
         for mut handle in servers.into_iter().flatten() {
             handle.finish_drain();
@@ -793,7 +749,7 @@ impl ServicesManager {
         if let Some(socket) = self
             .word_processor
             .take()
-            .and_then(|mut handle| handle.finish_drain())
+            .and_then(|mut handle| handle.finish_drain(LAST_TRANSACTION_LIMIT))
         {
             sockets.push(socket);
         }
@@ -951,7 +907,7 @@ impl ServicesManager {
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty() && *path != ":memory:");
-        let lock_path = settings_file_path().with_file_name("cite-watch.lock");
+        let lock_path = zn_engine_ctl::zotero_compat::settings_file_path().with_file_name("cite-watch.lock");
         let Some(library) = library.filter(|_| config.is_active()) else {
             self.cite_watch = None;
             if library.is_some() {
@@ -1394,6 +1350,8 @@ pub fn export_bibtex_bbt(
 mod tests {
     use super::*;
     use serde_json::json;
+    use zn_engine_ctl::DEFAULT_API_PORT;
+    use zn_engine_ctl::integrations::IntegrationsStatus;
     use zn_db::db::items::{CreateItemOptions, create_item};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
 
@@ -1630,20 +1588,6 @@ mod tests {
             "unexpected bib:\n{bib}"
         );
         assert!(bib.contains("10.1145/609784.609818"));
-    }
-
-    #[test]
-    fn fulltext_html_scraper_finds_citation_pdf_meta() {
-        let html = r#"<!doctype html><html><head>
-            <meta name="citation_title" content="Sample Paper">
-            <meta name="citation_pdf_url" content="/articles/sample-2026.pdf">
-        </head><body><a href="/articles/sample-2026.pdf">Download PDF</a></body></html>"#;
-        let matched = extract_pdf_from_html(html, "https://journal.example.org/articles/sample");
-        assert_eq!(
-            matched.pdf_url.as_deref(),
-            Some("https://journal.example.org/articles/sample-2026.pdf")
-        );
-        assert_eq!(matched.source, "citation_pdf_url");
     }
 
     #[test]
