@@ -306,12 +306,13 @@ impl TextSystem {
         self.platform_text_system.add_fonts(fonts)?;
         // Zinc: retain already-resolved `Direct` fonts and only bump `font_generation`
         // when at least one missing or fallback entry is removed, so lazy font loading
-        // does not flush shaped line caches across every window.
+        // does not flush shaped line caches across every window. With nothing cached here
+        // there is no record of what windows resolved, so bump then too.
         let invalidated_any = {
             let mut font_ids = self.font_ids_by_font.write();
             let before = font_ids.len();
             font_ids.retain(|_, entry| matches!(entry, CachedFont::Direct(_)));
-            font_ids.len() != before
+            before == 0 || font_ids.len() != before
         };
         self.missing_glyph_reporter.reset();
         if invalidated_any {

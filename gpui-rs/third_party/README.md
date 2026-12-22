@@ -7,6 +7,12 @@
 `examples/`, `tests/`, `benches/` and `Cargo.lock` are left out to keep the copy small; the
 manifests are unchanged.
 
+To run these crates' tests, add the folder to the workspace `members` for the run and pass
+`--features test-support`. The `gpui` tests also need upstream's `examples/` and the IBM Plex
+Sans and Lilex fonts under `gpui-rs/assets/fonts/`. One upstream test,
+`text_is_measured_again_when_fonts_are_added`, fails on purpose: it expects `add_fonts` to drop
+all layouts, which Zinc's `add_fonts` change does not do.
+
 Zinc's changes are marked `Zinc:` in comments or listed here. The right-to-left changes are
 ported from the GPUIX fork's Zed patches (`patches/zed/0008` and the Windows part of `0009`),
 which came from Quiet.md (https://github.com/s1dashu/quiet-md, MIT).
