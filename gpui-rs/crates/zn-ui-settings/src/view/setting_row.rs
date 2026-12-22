@@ -2747,11 +2747,11 @@ impl SettingsView {
                     UpdateUiState::Available(m) => {
                         format!(
                             "Update available: Zinc {}",
-                            zn_services::updater::display_version(&m.version)
+                            zn_updater::updater::display_version(&m.version)
                         )
                     }
                     UpdateUiState::Downloading { manifest: m, received, total } => download_label(
-                        &zn_services::updater::display_version(&m.version),
+                        &zn_updater::updater::display_version(&m.version),
                         *received,
                         *total,
                     ),
@@ -2841,7 +2841,7 @@ impl SettingsView {
             }
             "updates.check" => match &self.update_state {
                 UpdateUiState::Available(manifest) => {
-                    let display_ver = zn_services::updater::display_version(&manifest.version);
+                    let display_ver = zn_updater::updater::display_version(&manifest.version);
                     let notes_text = manifest.notes.trim().to_owned();
                     let manifest_for_dl = manifest.clone();
                     let mut panel = div().flex().flex_col().gap(px(10.)).w_full().child(
@@ -3007,7 +3007,7 @@ impl SettingsView {
                         ),
                         UpdateUiState::Downloading { manifest: m, received, total } => (
                             download_label(
-                                &zn_services::updater::display_version(&m.version),
+                                &zn_updater::updater::display_version(&m.version),
                                 *received,
                                 *total,
                             ),

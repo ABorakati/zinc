@@ -10865,6 +10865,7 @@ dependencies = [
  "zn-ui-state",
  "zn-ui-theme",
  "zn-ui-webview",
+ "zn-updater",
  "zn-wasm-runtime",
 ]
 
@@ -11197,8 +11198,6 @@ name = "zn-services"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ed25519-dalek",
- "libc",
  "log",
  "quick_cache",
  "serde",
@@ -11206,7 +11205,6 @@ dependencies = [
  "tiny_http",
  "ureq",
  "ureq-proto",
- "velopack",
  "zn-base",
  "zn-bbt",
  "zn-cite-runtime",
@@ -11283,6 +11281,7 @@ dependencies = [
  "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-updater",
  "zn-wasm-runtime",
 ]
 
@@ -11297,11 +11296,11 @@ dependencies = [
  "zn-gpui-workspace-hack",
  "zn-notes",
  "zn-richtext",
- "zn-services",
  "zn-ui-reader",
  "zn-ui-richtext",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-updater",
  "zn-wasm-runtime",
 ]
 
@@ -11317,10 +11316,10 @@ dependencies = [
  "smallvec",
  "ureq",
  "zn-gpui-workspace-hack",
- "zn-services",
  "zn-ui-reader",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-updater",
  "zn-wasm-runtime",
 ]
 
@@ -11359,6 +11358,7 @@ dependencies = [
  "zn-speech",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-updater",
  "zn-wasm-runtime",
 ]
 
@@ -11389,6 +11389,7 @@ dependencies = [
  "zn-tts",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-updater",
 ]
 
 [[package]]
@@ -11417,6 +11418,7 @@ dependencies = [
  "zn-sync",
  "zn-tts",
  "zn-ui-theme",
+ "zn-updater",
  "zn-wasm-runtime",
  "zn-zport",
 ]
@@ -11458,6 +11460,7 @@ dependencies = [
  "zn-ui-state",
  "zn-ui-theme",
  "zn-ui-webview",
+ "zn-updater",
  "zn-wasm-runtime",
  "zn-zport",
 ]
@@ -11488,10 +11491,25 @@ dependencies = [
  "raw-window-handle",
  "wry",
  "zn-gpui-workspace-hack",
- "zn-services",
  "zn-ui-state",
  "zn-ui-theme",
+ "zn-updater",
  "zn-wasm-runtime",
+]
+
+[[package]]
+name = "zn-updater"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "ureq",
+ "velopack",
+ "zn-base",
 ]
 
 [[package]]

@@ -24,10 +24,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 
 use crate::updater::{
-    Ed25519Verifier, NO_UPDATE_KEY_MESSAGE, Sha256, SignatureVerifier, UpdateCheckOutcome,
+    Ed25519Verifier, NO_UPDATE_KEY_MESSAGE, SignatureVerifier, UpdateCheckOutcome,
     UpdateError, UpdateManifest, compare_versions, configured_public_key, current_platform,
     decode_ed25519_key_and_sig, default_updates_dir, fetch_text, fetch_text_up_to, parse_version,
 };
+use zn_base::util::sha256::Sha256;
 
 /// Environment variable overriding the Velopack update source for this build:
 /// either a local releases directory or an `http(s)://` feed URL.

@@ -23,7 +23,7 @@ test-support = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
-zn-services = { path = "../zn-services", features = ["velopack"] }
+zn-updater = { path = "../zn-updater", features = ["velopack"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 
 [lints]

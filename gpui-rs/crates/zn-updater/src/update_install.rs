@@ -33,9 +33,8 @@ mod native {
     use serde_json::Value;
 
     use super::self_replace::{SelfReplace, detect_self_replace};
-    use crate::updater::{
-        Sha256, UpdateError, UpdateManifest, current_platform, default_updates_dir,
-    };
+    use crate::updater::{UpdateError, UpdateManifest, current_platform, default_updates_dir};
+    use zn_base::util::sha256::Sha256;
 
     /// Environment variable that overrides the Windows installer arguments (JSON string array).
     pub const INSTALLER_ARGS_ENV: &str = "ZN_INSTALLER_ARGS";
@@ -399,7 +398,8 @@ mod tests {
     use super::self_replace::{
         AppImageReplace, MacAppReplace, NativeReplaceOps, ReplaceOps, SelfReplace,
     };
-    use crate::updater::{UpdateError, UpdateManifest, sha256_hex};
+    use crate::updater::{UpdateError, UpdateManifest};
+    use zn_base::util::sha256::sha256_hex;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
