@@ -22,6 +22,9 @@ BUILD_STAMP="${VERSION}+${SHORT_SHA}-${BUILD_DATE}-fast-portable"
 export ZN_RELEASE="$VERSION"
 export ZN_BUILD_STAMP="$BUILD_STAMP"
 
+# This host has no fxc.exe: use the checked-in shaders compiled from the vendored shaders.hlsl.
+export GPUI_SHADERS_DIR="$GPUI_RS_ROOT/third_party/gpui_d3d11/prebuilt_shaders"
+
 echo "[fast-portable] Cross-compiling zinc-gpui.exe ($TARGET_TRIPLE, profile=$PROFILE) | $BUILD_STAMP"
 cargo xwin build \
   --manifest-path "$GPUI_RS_ROOT/Cargo.toml" \
