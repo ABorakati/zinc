@@ -111,7 +111,9 @@ No plugin is needed for any of them, but only WordCraft can cite live:
 | Add or edit a citation, add a bibliography, change style, refresh, unlink, insert a note | Yes, from its **Citations** tab | No | No |
 | Move citations between the text, footnotes and endnotes | Yes, in **Document Preferences** | No | No |
 | Paste a citation or reference list copied from Zinc | Yes | Text only | Text only |
-| Zinc can update the pasted citation later | Use the **Citations** tab instead of pasting | No | No |
+| Zinc can update the pasted citation later | Yes, when it scans the saved .docx or .odt file | No | No |
+
+In a saved .docx or .odt file, from WordCraft or any other word processor, Zinc finds rich citations by their link and updates only their text. A pasted reference list has no such mark, so Zinc leaves it as it is: paste it again when it changes. In LibreOffice, save as .odt. Its .docx files can lose part of a citation's link, and Zinc then reports the citation and keeps its text.
 
 DeckCraft and GridCraft 0.20 keep only the text of what you paste and drop the hidden link that Zinc needs to find a citation again. If you change style or edit a reference, paste the citation again.
 
