@@ -28,8 +28,9 @@ workspace-members = [
 # Keep vendored GPUI crates out of workspace-hack output (while still traversing their
 # transitive crates above so shared deps like `bitflags` unify cleanly).
 [final-excludes]
-# Builds without the workspace-hack, so its tests stay small; its dependencies still unify.
+# Build without the workspace-hack, so their tests stay small; their dependencies still unify.
 workspace-members = [
+    "zn-http-server",
     "zn-updater",
 ]
 third-party = [

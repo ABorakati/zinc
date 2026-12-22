@@ -11041,6 +11041,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-http-server"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "ureq",
+ "ureq-proto",
+]
+
+[[package]]
 name = "zn-io"
 version = "0.1.0"
 dependencies = [
@@ -11204,7 +11213,6 @@ dependencies = [
  "serde_json",
  "tiny_http",
  "ureq",
- "ureq-proto",
  "zn-base",
  "zn-bbt",
  "zn-cite-runtime",
@@ -11214,6 +11222,7 @@ dependencies = [
  "zn-db",
  "zn-epub",
  "zn-gpui-workspace-hack",
+ "zn-http-server",
  "zn-io",
  "zn-mcp",
  "zn-ops",

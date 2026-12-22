@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Map, Value, json};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_server::{HttpServer, Request, Response};
+use zn_http_server::{HttpServer, Request, Response};
 use zn_base::traits::SqlBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::traits::SqlValue;

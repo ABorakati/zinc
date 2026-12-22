@@ -22,7 +22,7 @@ use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Map, json};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_server::{HttpServer, Request, Response};
+use zn_http_server::{HttpServer, Request, Response};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::error::{CoreError, CoreResult};
 #[cfg(not(target_arch = "wasm32"))]

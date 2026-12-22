@@ -23,11 +23,11 @@ zn-mcp.workspace = true
 zn-epub.workspace = true
 zn-core.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-http-server = { path = "../zn-http-server" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ureq.workspace = true
-ureq-proto.workspace = true
 # The library API routes (items, collections, searches, maintenance, ...) of the browser host.
 zn-connector-host.workspace = true
 

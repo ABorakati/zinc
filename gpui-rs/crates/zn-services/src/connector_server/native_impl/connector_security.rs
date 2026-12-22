@@ -1,6 +1,6 @@
 use super::*;
 use std::io::Read;
-use crate::http_server::{Body, Response};
+use zn_http_server::{Body, Response};
 use zn_base::http::api_request_rejected;
 use zn_base::types::{ApiRequest, ApiResponse};
 
