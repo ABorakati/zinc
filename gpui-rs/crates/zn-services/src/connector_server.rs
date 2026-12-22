@@ -1696,9 +1696,10 @@ impl Default for ConnectorServerConfig {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Listening {
     server: Arc<Server>,
-    /// A second handle to the server's socket, taken when it stops accepting.
+    /// A second handle to the server's socket, taken when it stops accepting. Whether a socket
+    /// waits (`set_nonblocking`) belongs to the socket on Unix but to each handle on Windows, so
+    /// nothing may rely on setting it here for the server.
     socket: Mutex<Option<std::net::TcpListener>>,
-    accept_ended: AtomicBool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1712,7 +1713,6 @@ impl Listening {
         Ok(Self {
             server: Arc::new(server),
             socket: Mutex::new(Some(copy)),
-            accept_ended: AtomicBool::new(false),
         })
     }
 
@@ -1724,36 +1724,21 @@ impl Listening {
         }
     }
 
-    /// Ends `tiny_http`'s accept thread. Connections accepted before that are served. With
-    /// `keep`, returns the socket, still listening: later clients stay in its queue for whoever
-    /// accepts from it next. Otherwise the port closes as soon as the queue is empty. The
-    /// caller's serve loop must already be draining.
+    /// Stops accepting connections. Those made before are served. With `keep`, returns the
+    /// socket, still listening: later clients stay in its queue for whoever accepts from it next.
+    /// Otherwise the port closes as soon as the queue is empty. The caller's serve loop must
+    /// already be draining.
     fn stop_accepting(&self, keep: bool) -> Option<std::net::TcpListener> {
         let socket = self
             .socket
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()?;
-        // Dropping the server connects to its own port, which would leave a stray connection in
-        // a queue that systemd watches and so start a new engine.
-        std::mem::forget(Arc::clone(&self.server));
-        // The thread stops at the first accept that would wait...
-        if let Err(e) = socket.set_nonblocking(true) {
-            log::warn!("zn-services: could not stop accepting connections: {e}");
-        }
-        let addr = socket.local_addr();
-        // Without this handle the port closes the moment the thread ends, so hardly any client
-        // can get into a queue that nobody reads any more.
+        // Without this handle the port closes the moment the server's own is gone, so hardly any
+        // client can get into a queue that nobody reads any more.
         let kept = keep.then_some(socket);
-        // ...but it is usually waiting inside one already, and a connection ends that.
-        for _ in 0..5 {
-            if self.accept_ended.load(Ordering::Acquire) {
-                return kept;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        if let Ok(addr) = addr {
-            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+        if let Err(e) = self.server.stop_accepting() {
+            log::warn!("zn-services: could not stop accepting connections: {e}");
         }
         kept
     }
@@ -2006,7 +1991,11 @@ impl ConnectorServerHandle {
             .into_iter()
             .flatten()
         {
-            let _ = handle.join();
+            if crate::listen_sockets::ends_within(&handle, native_impl::DRAIN_ENDS_WITHIN) {
+                let _ = handle.join();
+            } else {
+                log::warn!("zn-services: leaving an HTTP server that does not end");
+            }
         }
         self.stop.store(true, Ordering::SeqCst);
     }
@@ -2282,11 +2271,18 @@ const BUFFERED_BODY_BYTES: usize = 1024;
 const MAX_UPLOADS: usize = 16;
 /// How long a stopping server waits for its workers.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
-/// A draining server ends once nothing was asked or answered for this long: a client whose
-/// connection was just accepted has sent its request by then.
+/// A draining server ends once nothing was asked or answered for this long.
 const DRAIN_QUIET: Duration = Duration::from_millis(100);
+/// How long a draining server waits for the first request of a client that has connected.
+/// Browsers also open connections they never use.
+const FIRST_REQUEST_LIMIT: Duration = Duration::from_secs(5);
 /// The longest a draining server waits for a request that does not finish.
 const DRAIN_LIMIT: Duration = Duration::from_secs(300);
+/// The longest a draining server waits until it accepts no more connections. That takes a moment;
+/// the limit is there so that nothing can keep the process from ending.
+const ACCEPT_LIMIT: Duration = Duration::from_secs(5);
+/// More than all of the limits above together.
+pub(super) const DRAIN_ENDS_WITHIN: Duration = Duration::from_secs(320);
 
 /// Which worker pool and SQLite connection serves a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2825,26 +2821,42 @@ pub(super) fn run_server_loop(
     })));
     let uploads = Arc::new(AtomicUsize::new(0));
     let activity = Arc::clone(shared.ui_selection.activity());
+    let mut draining_since: Option<std::time::Instant> = None;
     let mut accept_ended: Option<std::time::Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        if draining_since.is_none() && draining.load(Ordering::SeqCst) {
+            draining_since = Some(std::time::Instant::now());
+        }
+        if accept_ended.is_none()
+            && let Some(since) = draining_since
+            && since.elapsed() >= ACCEPT_LIMIT
+        {
+            log::warn!("zn-services: the HTTP server did not stop accepting connections");
+            accept_ended = Some(since);
+        }
+        let mut finished = false;
         let wait = match accept_ended {
             Some(since) => {
                 let waited = since.elapsed();
-                if (waited >= DRAIN_QUIET && activity.idle_for() >= DRAIN_QUIET)
-                    || waited >= DRAIN_LIMIT
-                {
+                if waited >= DRAIN_LIMIT {
                     break;
                 }
+                // Read before `recv_timeout`, which then has the request of a client that just
+                // stopped counting.
+                let all_asked = listening.server.connections_without_request() == 0
+                    || waited >= FIRST_REQUEST_LIMIT;
+                finished =
+                    all_asked && waited >= DRAIN_QUIET && activity.idle_for() >= DRAIN_QUIET;
                 Duration::from_millis(20)
             }
             None => Duration::from_millis(150),
         };
         let request = match listening.server.recv_timeout(wait) {
             Ok(Some(req)) => req,
+            Ok(None) if finished => break,
             Ok(None) => continue,
             Err(_) if draining.load(Ordering::SeqCst) => {
-                listening.accept_ended.store(true, Ordering::Release);
                 accept_ended = Some(std::time::Instant::now());
                 continue;
             }
@@ -8175,6 +8187,22 @@ mod worker_pool_tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_owned()
+    }
+
+    #[test]
+    fn a_server_that_cannot_stop_accepting_still_ends() {
+        let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: false,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+        let started = std::time::Instant::now();
+        // Without telling the accept thread, which then never reports that it is done.
+        server.draining.store(true, Ordering::SeqCst);
+        server.finish_drain();
+        assert!(started.elapsed() < 3 * ACCEPT_LIMIT);
     }
 
     #[test]

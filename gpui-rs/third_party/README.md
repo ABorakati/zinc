@@ -193,3 +193,23 @@ work-buffer sizing (`render_to_texture_sized`, `bump_usage`,
 intrinsic rewrites, targeting standard crates.io `wgpu = "30.0.0"` on desktop
 for hardware-accelerated PDF rendering (`zn-ui-reader::gpu_render`) with
 automatic seamless fallback to `vello_cpu`.
+
+---
+
+# Vendored tiny_http 0.12
+
+`tiny_http/` is the crates.io release `tiny_http` 0.12.0 (MIT OR Apache-2.0), patched through
+`[patch.crates-io]` in `gpui-rs/Cargo.toml`. Examples, tests and benches were left out. Zinc's
+changes are marked `Zinc:` in comments.
+
+- **`Server::stop_accepting` (`src/accept.rs`, `src/lib.rs`).** Upstream can only stop accepting
+  by dropping the server, which loses the clients it has accepted and leaves a stray connection in
+  the socket's queue. The citation engine hands its sockets to the next process and must do
+  neither. From outside, this only worked on Linux: making the socket non-blocking through a
+  second handle has no effect on Windows, and accepted connections inherit the flag on Windows and
+  macOS, so a request that arrived slowly was dropped.
+- **`Server::connections_without_request`.** Tells a server that is ending which clients still
+  have to send their request.
+- **`accept` errors.** A client that gives up before it is accepted no longer ends the server.
+- **`Drop`.** Does not connect to the port when nothing accepts from it any more, and does not wait
+  longer than one second.

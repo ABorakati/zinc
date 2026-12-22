@@ -8,6 +8,8 @@
 use std::io;
 use std::net::TcpListener;
 use std::sync::{Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Name of the socket entry in the macOS LaunchAgent.
 pub(crate) const LAUNCHD_SOCKETS: &str = "Listeners";
@@ -88,12 +90,25 @@ pub(crate) fn listen_on(port: u16) -> io::Result<TcpListener> {
     };
     match offered {
         Some(socket) => {
-            // The flag belongs to the socket, not to this process: an earlier engine set it.
+            // On Unix the flag belongs to the socket, not to this process: an earlier engine set
+            // it. On Windows it belongs to the handle, which is this one.
             socket.set_nonblocking(false)?;
             Ok(socket)
         }
         None => TcpListener::bind(("127.0.0.1", port)),
     }
+}
+
+/// Waits for `thread`, but not for ever: ending the process must not depend on it.
+pub(crate) fn ends_within<T>(thread: &JoinHandle<T>, limit: Duration) -> bool {
+    let started = Instant::now();
+    while !thread.is_finished() {
+        if started.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
 }
 
 /// Descriptors named by systemd's `LISTEN_PID` / `LISTEN_FDS`; none when they are meant for
@@ -226,9 +241,11 @@ mod tests {
         let (socket, port) = socket();
         let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         client
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         let keep_open = socket.try_clone().expect("the supervisor's copy");
+        // On Windows each handle has its own flag.
+        keep_open.set_nonblocking(true).expect("do not wait");
         ListenSockets(vec![socket]).refuse_waiting();
         assert_eq!(client.read(&mut [0u8; 1]).expect("closed cleanly"), 0);
         assert_eq!(

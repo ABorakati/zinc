@@ -49,6 +49,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -227,6 +229,11 @@ pub struct ServicesStatus {
     #[serde(default)]
     pub compat_settings: ZoteroCompatSettings,
 }
+
+/// The longest an idle engine waits for a citation that began at the last moment. Longer than any
+/// single step of one may take (15 minutes for a dialog).
+#[cfg(not(target_arch = "wasm32"))]
+const LAST_TRANSACTION_LIMIT: Duration = Duration::from_secs(20 * 60);
 
 /// Top-level coordinator owning Zinc's optional background local HTTP servers
 /// (`23119` connector + `23120` API), Zotero Word Processor TCP server (`23116`),
@@ -767,7 +774,8 @@ impl ServicesManager {
             handle.begin_drain(false);
         }
         if let Some(mut handle) = word_processor {
-            drop(handle.finish_drain());
+            // Whoever stops the engine has waited for an open transaction before.
+            drop(handle.finish_drain(Duration::from_secs(30)));
         }
         for mut handle in servers.into_iter().flatten() {
             handle.finish_drain();
@@ -785,7 +793,7 @@ impl ServicesManager {
         if let Some(socket) = self
             .word_processor
             .take()
-            .and_then(|mut handle| handle.finish_drain())
+            .and_then(|mut handle| handle.finish_drain(LAST_TRANSACTION_LIMIT))
         {
             sockets.push(socket);
         }

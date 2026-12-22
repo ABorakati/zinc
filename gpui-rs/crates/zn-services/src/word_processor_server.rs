@@ -20,6 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use anyhow::Result;
 #[cfg(not(target_arch = "wasm32"))]
@@ -218,15 +220,24 @@ impl WordProcessorServerHandle {
         self.draining.store(true, Ordering::SeqCst);
     }
 
-    /// Waits for the open connection. Returns the socket of the preferred port, still open, so
-    /// that clients can wait in its queue; dropping it closes the port.
-    pub(crate) fn finish_drain(&mut self) -> Option<std::net::TcpListener> {
+    /// Waits up to `limit` for the open connection, then ends it. Returns the socket of the
+    /// preferred port, still open, so that clients can wait in its queue; dropping it closes the
+    /// port.
+    pub(crate) fn finish_drain(&mut self, limit: Duration) -> Option<std::net::TcpListener> {
         self.begin_drain();
         let mut kept = None;
         for handle in [self.thread.take(), self.retry_thread.take()]
             .into_iter()
             .flatten()
         {
+            if !crate::listen_sockets::ends_within(&handle, limit) {
+                log::warn!("zn-services(wp): ending a connection that takes too long");
+                self.stop.store(true, Ordering::SeqCst);
+                crate::api_routes::integration::slot_for(&self.ui_selection).notify_all();
+                if !crate::listen_sockets::ends_within(&handle, Duration::from_secs(35)) {
+                    continue;
+                }
+            }
             let socket = handle.join().ok().flatten();
             kept = kept.or(socket.filter(|socket| {
                 socket
