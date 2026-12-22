@@ -657,6 +657,12 @@ fn attachment_open(
                         "this file type can run code; confirmation in Zinc timed out so it was not opened",
                     ));
                 }
+                ProgramOpenDecision::CoolingDown => {
+                    return Err(fail(
+                        409,
+                        "this file type can run code; Zinc asked a short while ago and it was not allowed. Open it from Zinc instead",
+                    ));
+                }
                 ProgramOpenDecision::NoUiAttached => {
                     return Err(fail(
                         409,

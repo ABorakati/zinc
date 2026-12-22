@@ -49,6 +49,8 @@ With **Start Zinc's citation engine when an app needs it** on, you do not have t
 - **On Linux** this needs systemd, which most distributions use. On other systems, and **on Windows**, nothing can start the engine on request. There it starts when you sign in and keeps running, and closing the Zinc window leaves it running. If you choose **Quit** from the menu, it starts again the next time you sign in or open and close Zinc.
 - **Before you delete Zinc**, turn the switch off so that your computer stops listening for it.
 
+**When a program asks for access.** A program that wants to use your library, or to open an attachment that can run code, needs your permission. If the Zinc window is closed, a small window asks you. Choose **Allow access** only if you started that program yourself just now. If you refuse or do not answer within a minute, no new window opens for a minute, and for longer each time it happens again. Open Zinc to be asked again at once.
+
 ## Keeping plugins working when the window is closed
 
 Under **Settings > Integrations > When Zinc closes**, you choose what happens to Zinc itself:

@@ -1378,16 +1378,9 @@ impl OverlayHostView {
                 });
                 true
             }
-            Some(ActiveDialog::ConfirmProgramOpen(pending)) => {
-                self.state.update(cx, |st, cx| {
-                    st.resolve_program_open(&pending.id, true, cx);
-                });
-                true
-            }
-            Some(ActiveDialog::ConfirmClientPairing(pending)) => {
-                self.state.update(cx, |st, cx| {
-                    st.resolve_client_pairing(&pending.id, true, cx);
-                });
+            // A program asked, so this can appear while the person is typing: only the button
+            // approves.
+            Some(ActiveDialog::ConfirmProgramOpen(_) | ActiveDialog::ConfirmClientPairing(_)) => {
                 true
             }
             Some(ActiveDialog::ConfirmDeleteTag { tag }) => {
@@ -9033,6 +9026,27 @@ mod tests {
         assert!(
             vcx.read(|cx| state.read(cx).open_dialog.is_none()),
             "Enter on a confirm dialog must confirm and close it"
+        );
+
+        // A program asks for access while the person types: Enter must not say yes.
+        state.update(vcx, |st, cx| {
+            st.open_dialog = Some(ActiveDialog::ConfirmClientPairing(
+                zn_services::PendingClientPairing {
+                    id: "prompt-1".to_owned(),
+                    client_name: "Tool".to_owned(),
+                    origin: None,
+                },
+            ));
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        draw(vcx);
+        vcx.update(|window, cx| window.focus(&dialog_fh, cx));
+        draw(vcx);
+        press_key(vcx, "enter");
+        assert!(
+            vcx.read(|cx| state.read(cx).open_dialog.is_some()),
+            "only the button may allow access"
         );
     }
 }

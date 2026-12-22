@@ -65,12 +65,55 @@ pub(crate) struct Shared {
 /// Opens a window that polls and shows the queued dialog. Runs with the dialog queue locked.
 pub type DialogWake = Box<dyn Fn() -> anyhow::Result<()> + Send>;
 
-struct DialogWindow {
+/// Opens windows for prompts and dialogs that nobody shows.
+pub(crate) struct DialogWindow {
     open: DialogWake,
     /// How long a window may take to show a dialog it was opened for.
     attach_ms: i64,
     /// When a window was last opened, and for which dialog.
     opened: Option<(i64, String)>,
+}
+
+impl DialogWindow {
+    pub(crate) fn new(open: DialogWake) -> Self {
+        Self {
+            open,
+            attach_ms: ATTACH_MS,
+            opened: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_within(mut self, ms: i64) -> Self {
+        self.attach_ms = ms;
+        self
+    }
+
+    /// Opens a window for the prompt `id`, asked at `created`, unless one shows it, is starting
+    /// or may still take it. `polled` is when a window last asked for something to show. `false`
+    /// when no window can be opened, or the one that was did not come.
+    pub(crate) fn ensure(&mut self, id: &str, created: i64, polled: i64, now: i64) -> bool {
+        let showing = polled > created && now - polled < GONE_MS;
+        let lingering =
+            polled <= created && created - polled < LINGER_MS && now - created < LINGER_WAIT_MS;
+        if showing || lingering {
+            return true;
+        }
+        let failed = match &self.opened {
+            Some((at, last)) if last == id && polled <= *at => now - at >= self.attach_ms,
+            Some((at, last)) if last != id && polled <= *at && now - at < STARTING_MS => false,
+            _ => {
+                self.opened = Some((now, id.to_owned()));
+                (self.open)()
+                    .inspect_err(|e| log::warn!("zn-services: no window for a dialog: {e:#}"))
+                    .is_err()
+            }
+        };
+        if failed {
+            self.opened = None;
+        }
+        !failed
+    }
 }
 
 /// How long a new window may take to show its dialog before the command ends with an alert.
@@ -89,11 +132,7 @@ pub(crate) fn set_dialog_wake(ui: &Arc<UiSelectionState>, wake: DialogWake) {
     let slot = slot_for(ui);
     let mut shared = slot.lock().unwrap_or_else(PoisonError::into_inner);
     shared.state.opens_dialog_window = true;
-    shared.window = Some(DialogWindow {
-        open: wake,
-        attach_ms: ATTACH_MS,
-        opened: None,
-    });
+    shared.window = Some(DialogWindow::new(wake));
 }
 
 /// Mutex + Condvar pair backing one app's integration slot so waiters (both HTTP `respond`
@@ -387,25 +426,7 @@ pub(crate) fn tick_dialog(
         return;
     };
     let polled = shared.state.last_poll_ms;
-    let created = dialog.created_at_ms;
-    let showing = polled > created && now - polled < GONE_MS;
-    let lingering =
-        polled <= created && created - polled < LINGER_MS && now - created < LINGER_WAIT_MS;
-    if showing || lingering {
-        return;
-    }
-    let failed = match &window.opened {
-        Some((at, id)) if *id == dialog.id && polled <= *at => now - at >= window.attach_ms,
-        Some((at, id)) if *id != dialog.id && polled <= *at && now - at < STARTING_MS => false,
-        _ => {
-            window.opened = Some((now, dialog.id.clone()));
-            (window.open)()
-                .inspect_err(|e| log::warn!("zn-services: no window for a dialog: {e:#}"))
-                .is_err()
-        }
-    };
-    if failed {
-        window.opened = None;
+    if !window.ensure(&dialog.id, dialog.created_at_ms, polled, now) {
         shared.parked = shared.state.dialog_not_shown(now);
     }
 }

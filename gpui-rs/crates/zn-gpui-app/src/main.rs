@@ -475,6 +475,82 @@ fn load_daemon_hotkey_pref() -> (bool, String) {
     load_daemon_hotkey_pref_from(path.as_deref())
 }
 
+/// Without a display a window process would run, and count as showing its dialog, unseen.
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_display() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        gpui::guess_compositor() != "headless" || zn_services::on_demand::finds_display(),
+        "no display to open a window on"
+    );
+    Ok(())
+}
+
+/// `zinc-gpui --confirm-prompt`: shows the question the engine has open, and sends the answer.
+/// Ends when it is answered, or when the engine no longer asks.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_prompt_window() {
+    let Ok(key) = std::env::var(zn_services::PROMPT_KEY_ENV) else {
+        eprintln!("zinc-gpui --confirm-prompt: only Zinc's citation engine starts this");
+        std::process::exit(2);
+    };
+    let api_port = zn_services::configured_api_port();
+    let Some(prompt) = zn_services::engine_prompt(api_port, &key) else {
+        return;
+    };
+    win_native::set_process_app_user_model_id(win_native::VELOPACK_AUMID);
+    gpui_platform::application()
+        .with_assets(ZincAssets::discover())
+        .run(move |cx: &mut App| {
+            let system_dark = matches!(
+                cx.window_appearance(),
+                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+            );
+            let (theme, font_choice, title_font) = load_initial_upgrade_theme(None, system_dark);
+            register_initial_bundled_fonts(cx, font_choice);
+            let ui_sans = gpui::SharedString::from(font_choice.family());
+            zn_ui_theme::ensure_font_family_loaded(cx, title_font.font_family(&ui_sans).as_ref());
+            cx.set_global(theme);
+
+            let id = prompt.id().to_owned();
+            let answer_key = key.clone();
+            let answer_id = id.clone();
+            let opened = zn_gpui_app::prompt_window::open_prompt_window(
+                &prompt,
+                move |approved, cx| {
+                    if let Err(err) = zn_services::answer_engine_prompt(
+                        api_port, &answer_key, &answer_id, approved,
+                    ) {
+                        eprintln!("zinc-gpui --confirm-prompt: {err:#}");
+                    }
+                    cx.quit();
+                },
+                cx,
+            );
+            if let Err(err) = opened {
+                eprintln!("zinc-gpui --confirm-prompt: could not open a window: {err:#}");
+                std::process::exit(1);
+            }
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let key = key.clone();
+                    let open = cx
+                        .background_executor()
+                        .spawn(async move { zn_services::engine_prompt(api_port, &key) })
+                        .await;
+                    if open.is_none_or(|open| open.id() != id) {
+                        cx.update(|cx| cx.quit());
+                        return;
+                    }
+                }
+            })
+            .detach();
+        });
+}
+
 /// Things besides open requests that keep an on-demand engine running.
 #[cfg(not(target_arch = "wasm32"))]
 fn engine_has_work(services: &zn_services::ServicesManager) -> bool {
@@ -528,14 +604,15 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
 
     let wake_db = db_path.clone();
     services.set_on_dialog_wake(Box::new(move || {
-        // Without a display the window process would run, and count as showing the dialog, unseen.
-        #[cfg(target_os = "linux")]
-        anyhow::ensure!(
-            gpui::guess_compositor() != "headless" || zn_services::on_demand::finds_display(),
-            "no display to open a window on"
-        );
+        ensure_display()?;
         zn_services::wake_gui_for_dialog(&std::env::current_exe()?, Some(&wake_db))
     }));
+    if let Err(err) = services.set_on_prompt_wake(Box::new(|key| {
+        ensure_display()?;
+        zn_services::open_prompt_window(&std::env::current_exe()?, key)
+    })) {
+        eprintln!("zinc-gpui --serve: programs cannot ask for access: {err}");
+    }
 
     if let Err(err) = services.start_with_compat(Some(db_path.clone()), compat.clone()) {
         eprintln!("zinc-gpui --serve: failed to start background services: {err}");
@@ -2633,6 +2710,11 @@ fn main() {
             std::process::exit(2);
         }
         Ok(None) => {}
+    }
+
+    // The engine's question window. It opens no library.
+    if std::env::args().nth(1).as_deref() == Some("--confirm-prompt") {
+        return run_prompt_window();
     }
 
     let launch = parse_args();

@@ -133,12 +133,16 @@ pub use word_processor_server::{
     DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
+pub use connector_server::{PendingPrompt, PromptWake};
+#[cfg(not(target_arch = "wasm32"))]
 pub use engine_activity::{BusyHold, EngineActivity};
 #[cfg(not(target_arch = "wasm32"))]
 pub use listen_sockets::ListenSockets;
 pub use zotero_compat::on_demand;
 #[cfg(not(target_arch = "wasm32"))]
-pub use zotero_compat::open_child_windows;
+pub use zotero_compat::{
+    PROMPT_KEY_ENV, answer_engine_prompt, engine_prompt, open_child_windows, open_prompt_window,
+};
 pub use zotero_compat::{
     BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
     answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
@@ -631,6 +635,13 @@ impl ServicesManager {
         api_routes::integration::set_dialog_wake(&self.ui_selection, wake);
     }
 
+    /// Opens a window for a question only the person may answer: a program asking for access, or
+    /// for opening a file that can run code (headless engine only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_on_prompt_wake(&self, wake: PromptWake) -> Result<()> {
+        self.ui_selection.open_prompt_windows_with(wake)
+    }
+
     /// Bound local Word Processor TCP port (`23116`), if running.
     pub fn word_processor_port(&self) -> Option<u16> {
         self.word_processor
@@ -742,6 +753,8 @@ impl ServicesManager {
     /// were already accepted.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn close_ports(&mut self) {
+        // Its window could not send an answer any more.
+        self.ui_selection.cancel_prompt();
         let word_processor = self.word_processor.take();
         if let Some(handle) = &word_processor {
             handle.begin_drain();

@@ -1012,8 +1012,18 @@ pub fn open_child_windows() -> usize {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_detached(exe: &Path, args: &[&str]) -> anyhow::Result<()> {
+    spawn_detached_with(exe, args, &[])
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_detached_with(
+    exe: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> anyhow::Result<()> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -1126,6 +1136,55 @@ pub fn wake_gui_for_dialog(exe: &Path, db_path: Option<&str>) -> anyhow::Result<
         let _ = (exe, db_path);
         Ok(())
     }
+}
+
+/// Holds the key with which the engine's question window asks and answers. In the environment,
+/// not on the command line, which every program can read.
+#[cfg(not(target_arch = "wasm32"))]
+pub const PROMPT_KEY_ENV: &str = "ZN_PROMPT_KEY";
+
+/// Opens the engine's question window (`<exe> --confirm-prompt`), which proves with `key` that
+/// the engine started it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_prompt_window(exe: &Path, key: &str) -> anyhow::Result<()> {
+    spawn_detached_with(exe, &["--confirm-prompt"], &[(PROMPT_KEY_ENV, key)])
+}
+
+/// The question the engine on `127.0.0.1:{api_port}` has open, if any.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn engine_prompt(api_port: u16, key: &str) -> Option<crate::PendingPrompt> {
+    let resp = local_daemon_agent(Duration::from_secs(2))
+        .get(format!("http://127.0.0.1:{api_port}/api/internal/prompt"))
+        .header("X-Zinc-Prompt-Key", key)
+        .call()
+        .ok()?;
+    let body = resp.into_body().read_to_string().ok()?;
+    let mut answer: serde_json::Value = serde_json::from_str(&body).ok()?;
+    serde_json::from_value(answer.get_mut("prompt")?.take()).ok()
+}
+
+/// Answers the engine's question `id`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn answer_engine_prompt(
+    api_port: u16,
+    key: &str,
+    id: &str,
+    approved: bool,
+) -> anyhow::Result<()> {
+    let mut req = local_daemon_agent(Duration::from_secs(5))
+        .post(format!("http://127.0.0.1:{api_port}/api/internal/prompt"))
+        .header("Content-Type", "application/json")
+        .header("X-Zinc-Prompt-Key", key);
+    if let Some(token) = crate::local_auth::load_token() {
+        req = req.header("Authorization", &format!("Bearer {token}"));
+    }
+    let resp = req.send(serde_json::json!({ "id": id, "approved": approved }).to_string())?;
+    anyhow::ensure!(
+        resp.status().is_success(),
+        "the engine did not take the answer (HTTP {})",
+        resp.status().as_u16()
+    );
+    Ok(())
 }
 
 /// Spawn a detached standalone floating citation picker (`<exe> --cite-picker [--db <path>]`),

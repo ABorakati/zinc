@@ -11,6 +11,7 @@ pub mod linux_desktop;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mcp_cite;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod prompt_window;
 pub mod rich_clipboard;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod single_instance;

@@ -1049,6 +1049,8 @@ pub enum ProgramOpenDecision {
     Denied,
     TimedOut,
     NoUiAttached,
+    /// The engine asked recently and was not approved, so it does not ask again yet.
+    CoolingDown,
 }
 
 /// An in-app one-time pairing prompt emitted when an extension or local client calls
@@ -1070,104 +1072,8 @@ pub enum ClientPairingDecision {
     TimedOut,
     NoUiAttached,
     Busy,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum PromptOutcome {
-    Approved,
-    Denied,
-    TimedOut,
-    NoUiAttached,
-    Busy,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct PromptQueue<T> {
-    last_poll: Option<std::time::Instant>,
-    active: Option<(String, T)>,
-    decisions: HashMap<String, bool>,
-    next_seq: u64,
-    ui_poll_ttl: Duration,
-    wait_timeout: Duration,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct InteractivePromptGate<T> {
-    inner: Mutex<PromptQueue<T>>,
-    cv: std::sync::Condvar,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Clone> InteractivePromptGate<T> {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(PromptQueue {
-                last_poll: None,
-                active: None,
-                decisions: HashMap::new(),
-                next_seq: 0,
-                ui_poll_ttl: Duration::from_secs(60),
-                wait_timeout: Duration::from_secs(60),
-            }),
-            cv: std::sync::Condvar::new(),
-        }
-    }
-
-    fn poll(&self) -> Option<T> {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        q.last_poll = Some(std::time::Instant::now());
-        q.active.as_ref().map(|(_, item)| item.clone())
-    }
-
-    fn resolve(&self, id: &str, approved: bool) -> bool {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let matches = q.active.as_ref().is_some_and(|(cur, _)| cur == id);
-        if !matches {
-            return false;
-        }
-        q.active = None;
-        q.decisions.insert(id.to_owned(), approved);
-        self.cv.notify_all();
-        true
-    }
-
-    fn request(&self, prefix: &str, build: impl FnOnce(String) -> T) -> PromptOutcome {
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let ui_alive = q
-            .last_poll
-            .is_some_and(|at| at.elapsed() <= q.ui_poll_ttl);
-        if !ui_alive {
-            return PromptOutcome::NoUiAttached;
-        }
-        if q.active.is_some() {
-            return PromptOutcome::Busy;
-        }
-        q.next_seq = q.next_seq.wrapping_add(1);
-        let id = format!("{prefix}-{}", q.next_seq);
-        q.active = Some((id.clone(), build(id.clone())));
-        let deadline = std::time::Instant::now() + q.wait_timeout;
-        loop {
-            if let Some(approved) = q.decisions.remove(&id) {
-                return if approved {
-                    PromptOutcome::Approved
-                } else {
-                    PromptOutcome::Denied
-                };
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                if q.active.as_ref().is_some_and(|(cur, _)| cur == &id) {
-                    q.active = None;
-                }
-                return PromptOutcome::TimedOut;
-            }
-            let (next_q, _) = self
-                .cv
-                .wait_timeout(q, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|e| e.into_inner());
-            q = next_q;
-        }
-    }
+    /// The engine asked recently and was not approved, so it does not ask again yet.
+    CoolingDown,
 }
 
 /// Thread-safe UI selection, reveal, plugin MCP bridge and citation engine state shared between
@@ -1183,12 +1089,9 @@ pub struct UiSelectionState {
     pub(crate) bbt_hints: Mutex<crate::bbt_service::BbtUiHints>,
     /// Per-user local API access token required on `/api` writes, `/mcp`, and `/api/browser/db`.
     access_token: Mutex<String>,
-    /// In-app confirmation gate before opening executable/script attachments.
+    /// The one open question to the person: opening a program, or `POST /api/auth/pair`.
     #[cfg(not(target_arch = "wasm32"))]
-    program_open_gate: InteractivePromptGate<PendingProgramOpen>,
-    /// In-app one-time pairing gate for `POST /api/auth/pair`.
-    #[cfg(not(target_arch = "wasm32"))]
-    pairing_gate: InteractivePromptGate<PendingClientPairing>,
+    prompts: PromptGate,
     /// Whether Zotero 10 Local API endpoints (`/api/users/...`, `/api/groups/...`) are enabled.
     zotero_local_api_enabled: AtomicBool,
     /// What the servers sharing this state are doing, for the on-demand engine's idle exit.
@@ -1244,9 +1147,7 @@ impl Default for UiSelectionState {
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
             access_token: Mutex::new(crate::local_auth::resolve_server_token()),
             #[cfg(not(target_arch = "wasm32"))]
-            program_open_gate: InteractivePromptGate::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            pairing_gate: InteractivePromptGate::new(),
+            prompts: PromptGate::default(),
             zotero_local_api_enabled: AtomicBool::new(true),
             #[cfg(not(target_arch = "wasm32"))]
             activity: Arc::default(),
@@ -1292,7 +1193,10 @@ impl UiSelectionState {
     pub fn poll_pending_program_open(&self) -> Option<PendingProgramOpen> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.program_open_gate.poll()
+            match self.prompts.poll() {
+                Some(PendingPrompt::ProgramOpen(prompt)) => Some(prompt),
+                _ => None,
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1304,7 +1208,7 @@ impl UiSelectionState {
     pub fn resolve_pending_program_open(&self, id: &str, approved: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.program_open_gate.resolve(id, approved)
+            self.prompts.resolve(id, approved)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1322,19 +1226,19 @@ impl UiSelectionState {
     ) -> ProgramOpenDecision {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.is_daemon() {
-                return ProgramOpenDecision::NoUiAttached;
-            }
-            match self.program_open_gate.request("open", |id| PendingProgramOpen {
-                id,
-                attachment_key: attachment_key.to_owned(),
-                title: title.to_owned(),
-                path: path.to_owned(),
+            match self.prompts.ask(|id| {
+                PendingPrompt::ProgramOpen(PendingProgramOpen {
+                    id,
+                    attachment_key: attachment_key.to_owned(),
+                    title: title.to_owned(),
+                    path: path.to_owned(),
+                })
             }) {
                 PromptOutcome::Approved => ProgramOpenDecision::Approved,
                 PromptOutcome::Denied => ProgramOpenDecision::Denied,
                 PromptOutcome::TimedOut | PromptOutcome::Busy => ProgramOpenDecision::TimedOut,
                 PromptOutcome::NoUiAttached => ProgramOpenDecision::NoUiAttached,
+                PromptOutcome::CoolingDown => ProgramOpenDecision::CoolingDown,
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -1348,7 +1252,10 @@ impl UiSelectionState {
     pub fn poll_pending_client_pairing(&self) -> Option<PendingClientPairing> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.pairing_gate.poll()
+            match self.prompts.poll() {
+                Some(PendingPrompt::ClientPairing(prompt)) => Some(prompt),
+                _ => None,
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1360,7 +1267,7 @@ impl UiSelectionState {
     pub fn resolve_pending_client_pairing(&self, id: &str, approved: bool) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.pairing_gate.resolve(id, approved)
+            self.prompts.resolve(id, approved)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -1377,19 +1284,19 @@ impl UiSelectionState {
     ) -> ClientPairingDecision {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if self.is_daemon() {
-                return ClientPairingDecision::NoUiAttached;
-            }
-            match self.pairing_gate.request("pair", |id| PendingClientPairing {
-                id,
-                client_name: client_name.to_owned(),
-                origin: origin.map(str::to_owned),
+            match self.prompts.ask(|id| {
+                PendingPrompt::ClientPairing(PendingClientPairing {
+                    id,
+                    client_name: client_name.to_owned(),
+                    origin: origin.map(str::to_owned),
+                })
             }) {
                 PromptOutcome::Approved => ClientPairingDecision::Approved(self.access_token()),
                 PromptOutcome::Denied => ClientPairingDecision::Denied,
                 PromptOutcome::TimedOut => ClientPairingDecision::TimedOut,
                 PromptOutcome::NoUiAttached => ClientPairingDecision::NoUiAttached,
                 PromptOutcome::Busy => ClientPairingDecision::Busy,
+                PromptOutcome::CoolingDown => ClientPairingDecision::CoolingDown,
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -1397,6 +1304,18 @@ impl UiSelectionState {
             let _ = (client_name, origin);
             ClientPairingDecision::NoUiAttached
         }
+    }
+
+    /// Lets the headless engine ask its questions in a window that `wake` opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_prompt_windows_with(&self, wake: PromptWake) -> Result<()> {
+        self.prompts.open_windows_with(wake)
+    }
+
+    /// Ends the open question without an approval, when the servers are about to stop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_prompt(&self) {
+        self.prompts.cancel();
     }
 
     /// Updates Desktop's live resolved theme JSON served by `GET /api/ui/theme`.
@@ -2310,6 +2229,13 @@ impl crate::ServicesManager {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+mod prompts;
+#[cfg(not(target_arch = "wasm32"))]
+pub use prompts::{PendingPrompt, PromptWake};
+#[cfg(not(target_arch = "wasm32"))]
+use prompts::{PromptGate, PromptOutcome};
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native_impl {
     use super::*;
     use crate::engine_activity::BusyHold;
@@ -3096,6 +3022,39 @@ fn route_request(
         return json_resp(405, &json!({ "error": "method not allowed" }));
     }
 
+    // The engine's question window reads the open question here and answers it. The access token
+    // is not enough: programs that have one must not approve their own requests.
+    if path == "/api/internal/prompt" {
+        let key = zn_base::http::header(req, "x-zinc-prompt-key").unwrap_or("");
+        if !ui_selection.prompts.is_window_key(key) {
+            return json_resp(403, &json!({ "error": "only Zinc's own window may do this" }));
+        }
+        return match method {
+            "GET" => json_resp(200, &json!({ "prompt": ui_selection.prompts.poll() })),
+            "POST" => {
+                let body: Value = req
+                    .body
+                    .as_deref()
+                    .and_then(|body| serde_json::from_slice(body).ok())
+                    .unwrap_or_default();
+                let answer = (
+                    body.get("id").and_then(Value::as_str),
+                    body.get("approved").and_then(Value::as_bool),
+                );
+                match answer {
+                    (Some(id), Some(approved)) if ui_selection.prompts.resolve(id, approved) => {
+                        json_resp(200, &json!({ "ok": true }))
+                    }
+                    (Some(_), Some(_)) => {
+                        json_resp(409, &json!({ "error": "this question is no longer open" }))
+                    }
+                    _ => json_resp(400, &json!({ "error": "id and approved are required" })),
+                }
+            }
+            _ => json_resp(405, &json!({ "error": "method not allowed" })),
+        };
+    }
+
     // 2a1. One-time in-app confirmed pairing (`POST /api/auth/pair`) for extensions and local clients.
     if path == "/api/auth/pair" {
         if method != "POST" {
@@ -3142,7 +3101,13 @@ fn route_request(
             ),
             ClientPairingDecision::Busy => json_resp(
                 429,
-                &json!({ "error": "another pairing request is already waiting for approval in Zinc" }),
+                &json!({ "error": "another request is already waiting for approval in Zinc" }),
+            ),
+            ClientPairingDecision::CoolingDown => json_resp(
+                429,
+                &json!({
+                    "error": "Zinc asked a short while ago and access was not allowed. Open Zinc and try again, or wait a few minutes"
+                }),
             ),
             ClientPairingDecision::TimedOut => json_resp(
                 408,
@@ -8376,6 +8341,87 @@ mod worker_pool_tests {
         assert_eq!(again.status().as_u16(), 304);
         assert_eq!(header(&again, "etag"), etag);
         assert!(again.body_mut().read_to_vec().expect("304 body").is_empty());
+
+        server.stop();
+        remove_library(&db_path);
+    }
+
+    #[test]
+    fn with_only_the_engine_a_window_with_the_key_answers_and_a_token_is_not_enough() {
+        let db_path = temp_library("auth-pair-engine");
+        let mut server = start(&db_path);
+        let port = server.port();
+        let base = server.base_url();
+        let token = server.access_token();
+        let ui = Arc::clone(server.ui_selection());
+        ui.set_is_daemon(true);
+        let (key_tx, keys) = mpsc::channel::<String>();
+        let keys = Mutex::new(keys);
+        ui.open_prompt_windows_with(Box::new(move |key| Ok(key_tx.send(key.to_owned())?)))
+            .expect("prompt windows");
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let pair = |origin: &str| {
+            agent
+                .post(&format!("{base}/api/auth/pair"))
+                .header("Content-Type", "application/json")
+                .header("Origin", origin)
+                .send(r#"{"client":"Zinc Browser Extension"}"#)
+                .expect("pair")
+        };
+
+        // A web page is refused before anything opens.
+        assert_eq!(pair("https://evil.example").status().as_u16(), 403);
+        assert!(keys.lock().unwrap().try_recv().is_err(), "no window opened");
+
+        std::thread::scope(|scope| {
+            let window = scope.spawn(|| {
+                let key = keys
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("window");
+                let prompt = crate::engine_prompt(port, &key).expect("question");
+                let PendingPrompt::ClientPairing(pairing) = &prompt else {
+                    panic!("{prompt:?}");
+                };
+                assert_eq!(pairing.origin.as_deref(), Some("chrome-extension://testext"));
+
+                // A program with the access token can neither read nor answer the question.
+                let answer = json!({ "id": prompt.id(), "approved": true }).to_string();
+                for guess in ["", token.as_str()] {
+                    let refused = agent
+                        .post(&format!("{base}/api/internal/prompt"))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", &format!("Bearer {token}"))
+                        .header("X-Zinc-Prompt-Key", guess)
+                        .send(&answer)
+                        .expect("answer without the key");
+                    assert_eq!(refused.status().as_u16(), 403);
+                }
+                assert!(crate::engine_prompt(port, &token).is_none());
+
+                let approved = agent
+                    .post(&format!("{base}/api/internal/prompt"))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", &format!("Bearer {token}"))
+                    .header("X-Zinc-Prompt-Key", &key)
+                    .send(&answer)
+                    .expect("answer");
+                assert_eq!(approved.status().as_u16(), 200);
+                key
+            });
+            let mut answer = pair("chrome-extension://testext");
+            let key = window.join().expect("window");
+            assert_eq!(answer.status().as_u16(), 200);
+            let body: Value =
+                serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap();
+            assert_eq!(body["token"].as_str(), Some(token.as_str()));
+            assert!(crate::engine_prompt(port, &key).is_none(), "nothing is open");
+        });
+        assert!(keys.lock().unwrap().try_recv().is_err(), "one window for one question");
 
         server.stop();
         remove_library(&db_path);
