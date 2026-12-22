@@ -527,13 +527,15 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     let _ = services.set_cite_runtime(cite_runtime);
 
     let wake_db = db_path.clone();
-    services.set_on_dialog_wake(Some(std::sync::Arc::new(move || {
-        if let Ok(exe) = std::env::current_exe()
-            && let Err(err) = zn_services::wake_gui_for_dialog(&exe, Some(&wake_db))
-        {
-            eprintln!("zinc-gpui --serve: failed to wake GUI for dialog: {err}");
-        }
-    })));
+    services.set_on_dialog_wake(Box::new(move || {
+        // Without a display the window process would run, and count as showing the dialog, unseen.
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(
+            gpui::guess_compositor() != "headless" || zn_services::on_demand::finds_display(),
+            "no display to open a window on"
+        );
+        zn_services::wake_gui_for_dialog(&std::env::current_exe()?, Some(&wake_db))
+    }));
 
     if let Err(err) = services.start_with_compat(Some(db_path.clone()), compat.clone()) {
         eprintln!("zinc-gpui --serve: failed to start background services: {err}");

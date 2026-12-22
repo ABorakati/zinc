@@ -231,7 +231,6 @@ pub struct ServicesManager {
     api_server: Option<ConnectorServerHandle>,
     word_processor: Option<WordProcessorServerHandle>,
     compat_settings: ZoteroCompatSettings,
-    on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     events: Arc<Mutex<Vec<ConnectorEvent>>>,
     ui_selection: Arc<UiSelectionState>,
     sessions: Arc<SessionManager>,
@@ -251,7 +250,6 @@ impl Default for ServicesManager {
             api_server: None,
             word_processor: None,
             compat_settings: ZoteroCompatSettings::default(),
-            on_dialog_wake: None,
             events: Arc::new(Mutex::new(Vec::new())),
             ui_selection: Arc::new(UiSelectionState::new()),
             sessions: Arc::new(SessionManager::new()),
@@ -421,7 +419,6 @@ impl ServicesManager {
                     fallback_ephemeral: true,
                     retry_preferred: true,
                     db_path,
-                    on_dialog_wake: self.on_dialog_wake.clone(),
                 },
                 Arc::clone(&self.ui_selection),
             ) {
@@ -482,7 +479,6 @@ impl ServicesManager {
                         fallback_ephemeral: true,
                         retry_preferred: true,
                         db_path: self.db_path.clone(),
-                        on_dialog_wake: self.on_dialog_wake.clone(),
                     },
                     Arc::clone(&self.ui_selection),
                 ) {
@@ -629,9 +625,10 @@ impl ServicesManager {
         }
     }
 
-    /// Optional callback invoked when a word processor requests an interactive dialog while headless.
-    pub fn set_on_dialog_wake(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
-        self.on_dialog_wake = cb;
+    /// Opens a window for a word processor's dialog when none is showing (headless engine only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_on_dialog_wake(&self, wake: api_routes::integration::DialogWake) {
+        api_routes::integration::set_dialog_wake(&self.ui_selection, wake);
     }
 
     /// Bound local Word Processor TCP port (`23116`), if running.

@@ -48,10 +48,6 @@ const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\R
 #[cfg(target_os = "windows")]
 const WINDOWS_RUN_VALUE: &str = "ZincBackgroundService";
 
-/// Minimum interval between debounced `--focus-dialog` wake launches.
-#[cfg(not(target_arch = "wasm32"))]
-const WAKE_DEBOUNCE_MS: u64 = 5_000;
-
 /// Minimum interval between debounced `--cite-picker` / `--edge-sidebar` launches.
 #[cfg(not(target_arch = "wasm32"))]
 const CITE_SPAWN_DEBOUNCE_MS: u64 = 1_500;
@@ -1087,11 +1083,6 @@ fn claim_debounce_slot(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn claim_wake_slot(now_ms: u64, last_token: &AtomicU64) -> Option<(u64, u64)> {
-    claim_debounce_slot(now_ms, WAKE_DEBOUNCE_MS, last_token)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn spawn_debounced_flag(
     exe: &Path,
     flag: &str,
@@ -1119,22 +1110,16 @@ fn spawn_debounced_flag(
     res
 }
 
-/// Wake the Zinc desktop GUI (`<exe> --focus-dialog [--db <path>]`), debounced to at most once
-/// every 5 seconds so rapid external citation/connector requests do not spawn multiple windows.
+/// Open a window for a word processor's dialog (`<exe> --focus-dialog [--db <path>]`). The dialog
+/// queue asks only when no window is showing or starting, so every call opens one.
 pub fn wake_gui_for_dialog(exe: &Path, db_path: Option<&str>) -> anyhow::Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        static LAST_WAKE_TOKEN: AtomicU64 = AtomicU64::new(0);
-
-        spawn_debounced_flag(
-            exe,
-            "--focus-dialog",
-            db_path,
-            WAKE_DEBOUNCE_MS,
-            &EPOCH,
-            &LAST_WAKE_TOKEN,
-        )
+        let mut args = vec!["--focus-dialog"];
+        if let Some(db) = db_path.map(str::trim).filter(|s| !s.is_empty()) {
+            args.extend(["--db", db]);
+        }
+        spawn_detached(exe, &args)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1482,17 +1467,6 @@ mod tests {
             assert!(Instant::now() < deadline, "the closed window still counts");
             std::thread::sleep(Duration::from_millis(20));
         }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn wake_debounce_allows_after_interval() {
-        let last = AtomicU64::new(0);
-        assert!(claim_wake_slot(0, &last).is_some());
-        assert!(claim_wake_slot(100, &last).is_none());
-        assert!(claim_wake_slot(4_999, &last).is_none());
-        assert!(claim_wake_slot(5_000, &last).is_some());
-        assert!(claim_wake_slot(6_000, &last).is_none());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

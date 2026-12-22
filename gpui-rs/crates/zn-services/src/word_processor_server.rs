@@ -35,7 +35,7 @@ pub const DEFAULT_WORD_PROCESSOR_PORT: u16 = 23116;
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Configuration for [`WordProcessorServerHandle::start_with_shared`].
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct WordProcessorServerConfig {
     /// Preferred loopback port (default: `23116`; pass `0` for an OS-assigned ephemeral port).
     pub port: u16,
@@ -47,21 +47,6 @@ pub struct WordProcessorServerConfig {
     pub retry_preferred: bool,
     /// Optional SQLite database path. When `None` or `":memory:"`, uses an in-memory Zinc DB.
     pub db_path: Option<String>,
-    /// Optional callback invoked once per pending dialog (e.g., to launch or focus the Zinc GUI
-    /// when running in headless background daemon mode).
-    pub on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl std::fmt::Debug for WordProcessorServerConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WordProcessorServerConfig")
-            .field("port", &self.port)
-            .field("fallback_ephemeral", &self.fallback_ephemeral)
-            .field("retry_preferred", &self.retry_preferred)
-            .field("db_path", &self.db_path)
-            .field("has_on_dialog_wake", &self.on_dialog_wake.is_some())
-            .finish()
-    }
 }
 
 impl Default for WordProcessorServerConfig {
@@ -71,7 +56,6 @@ impl Default for WordProcessorServerConfig {
             fallback_ephemeral: true,
             retry_preferred: true,
             db_path: None,
-            on_dialog_wake: None,
         }
     }
 }
@@ -145,7 +129,6 @@ impl WordProcessorServerHandle {
         let worker_draining = Arc::clone(&draining);
         let worker_ui = Arc::clone(&ui_selection);
         let worker_db_path = cfg.db_path.clone();
-        let worker_wake = cfg.on_dialog_wake.clone();
 
         let thread = thread::Builder::new()
             .name(format!("zn-wp-tcp-{bound_port}"))
@@ -156,7 +139,6 @@ impl WordProcessorServerHandle {
                     worker_draining,
                     worker_ui,
                     worker_db_path,
-                    worker_wake,
                 )
             })
             .context("failed to spawn zn-services word-processor TCP listener thread")?;
@@ -168,7 +150,6 @@ impl WordProcessorServerHandle {
             let retry_live_port = Arc::clone(&live_port);
             let retry_ui = Arc::clone(&ui_selection);
             let retry_db_path = cfg.db_path.clone();
-            let retry_wake = cfg.on_dialog_wake.clone();
             Some(
                 thread::Builder::new()
                     .name(format!("zn-wp-tcp-retry-{preferred_port}"))
@@ -180,7 +161,6 @@ impl WordProcessorServerHandle {
                             retry_draining,
                             retry_ui,
                             retry_db_path,
-                            retry_wake,
                         )
                     })
                     .context("failed to spawn zn-services word-processor port retry thread")?,
@@ -344,18 +324,17 @@ mod native_impl {
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
-    use zn_base::traits::SqlBackend;
     use zn_connector::connector::handlers::DisabledHttpBackend;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_zport::integration::{
-        ClientCommand, FIELD_PREFIX, GetFieldsTextMode, IntegrationFormatter, ParsedFieldCode, Run,
-        StepOutput, parse_field_code, runs_to_rtf,
+        ClientCommand, FIELD_PREFIX, GetFieldsTextMode, ParsedFieldCode, Run, StepOutput,
+        parse_field_code, runs_to_rtf,
     };
 
     use super::MAX_FRAME_BYTES;
     use crate::api_routes::RouteCtx;
     use crate::api_routes::integration::{
-        AppFormatter, SlotState, expire_dialog, now_ms, slot_for,
+        AppFormatter, Held, SlotState, expire_dialog, hold_for_dialog, now_ms, slot_for, tick_dialog,
     };
     use crate::connector_server::UiSelectionState;
 
@@ -363,8 +342,6 @@ mod native_impl {
     const PROTOCOL_VERSION: i64 = 4;
     /// Poll interval while waiting for the non-blocking accept loop.
     const ACCEPT_POLL_MS: u64 = 20;
-    /// Maximum Condvar wait slice while waiting for a dialog answer (checks `stop` / expiry).
-    const DIALOG_WAIT_SLICE_MS: u64 = 250;
     /// Interval between attempts to acquire the preferred port when busy.
     const PREFERRED_PORT_RETRY_MS: u64 = 500;
     /// Slice sleep inside the retry wait so `stop()` returns promptly.
@@ -781,33 +758,6 @@ mod native_impl {
                         Value::from(tab_stops_count),
                     ]
                 }
-                "Document.convert" => {
-                    let raw_ids = args
-                        .get(1)
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let mapped_ids: Vec<Value> = raw_ids
-                        .iter()
-                        .map(|id| self.field_id_value(Some(id)))
-                        .collect();
-                    let count = args
-                        .get(4)
-                        .and_then(Value::as_i64)
-                        .unwrap_or(mapped_ids.len() as i64);
-                    let to_field_type = wire_field_type(args.get(2));
-                    let to_note_type = args
-                        .get(3)
-                        .cloned()
-                        .unwrap_or_else(|| Value::Array(Vec::new()));
-                    vec![
-                        self.doc_id_value(args.first()),
-                        Value::Array(mapped_ids),
-                        Value::String(to_field_type),
-                        to_note_type,
-                        Value::from(count),
-                    ]
-                }
                 "Document.displayAlert" => {
                     let text = args
                         .get(1)
@@ -937,6 +887,42 @@ mod native_impl {
             (method, wire_args)
         }
 
+        /// The calls that carry out one state-machine command, in order.
+        ///
+        /// Zotero answers two of its own commands without the matching call, and the clients
+        /// know only what Zotero sends:
+        /// - `Document.cleanup` sends nothing (WordCraft reports it to the user as an error);
+        /// - `Document.convert` is one `Field_convert` per field (the LibreOffice extension has
+        ///   no `Document_convert`).
+        pub(super) fn wire_calls(&self, cmd: &ClientCommand) -> Vec<(String, Vec<Value>)> {
+            match cmd.command.as_str() {
+                "Document.cleanup" => Vec::new(),
+                "Document.convert" => {
+                    let args = &cmd.arguments;
+                    let notes = args.get(3).and_then(Value::as_array);
+                    args.get(1)
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(i, id)| {
+                            let note = notes.and_then(|n| n.get(i)).and_then(Value::as_i64);
+                            (
+                                "Field_convert".to_owned(),
+                                vec![
+                                    self.doc_id_value(args.first()),
+                                    self.field_id_value(Some(id)),
+                                    Value::String(wire_field_type(args.get(2))),
+                                    Value::from(note.unwrap_or(0)),
+                                ],
+                            )
+                        })
+                        .collect()
+                }
+                _ => vec![self.encode_command(cmd)],
+            }
+        }
+
         /// Query `Field_getText` on the client for a single field, falling back cleanly if the
         /// client does not support `Field_getText`.
         fn fetch_field_text(
@@ -951,20 +937,8 @@ mod native_impl {
             if !self.client_supports_get_text {
                 return Ok(fallback_text_from_code(normalized_code));
             }
-            let doc_id = self.doc_id_value(None);
-            let call = json!(["Field_getText", [doc_id, raw_field_id]]).to_string();
-            let txid = alloc_txid(next_txid);
-            write_frame(stream, txid, &call)?;
-            let deadline = Some(Instant::now() + rpc_timeout);
-            let Some((reply_txid, payload)) = read_frame(stream, stop, deadline)? else {
-                return Err(FrameError::TruncatedPayload);
-            };
-            if reply_txid != txid {
-                return Err(FrameError::Io(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Field_getText txid mismatch: expected {txid}, got {reply_txid}"),
-                )));
-            }
+            let args = [self.doc_id_value(None), raw_field_id.clone()];
+            let payload = call_client(stream, next_txid, "Field_getText", &args, stop, rpc_timeout)?;
             if payload.starts_with("ERR:") {
                 self.client_supports_get_text = false;
                 return Ok(fallback_text_from_code(normalized_code));
@@ -1227,6 +1201,30 @@ mod native_impl {
         }
     }
 
+    /// Make one call on the client and return its raw answer (`ERR:…` when it refused).
+    fn call_client(
+        stream: &mut TcpStream,
+        next_txid: &mut u32,
+        method: &str,
+        args: &[Value],
+        stop: &AtomicBool,
+        rpc_timeout: Duration,
+    ) -> Result<String, FrameError> {
+        let txid = alloc_txid(next_txid);
+        write_frame(stream, txid, &json!([method, args]).to_string())?;
+        let deadline = Some(Instant::now() + rpc_timeout);
+        let Some((reply_txid, payload)) = read_frame(stream, stop, deadline)? else {
+            return Err(FrameError::TruncatedPayload);
+        };
+        if reply_txid != txid {
+            return Err(FrameError::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("{method} txid mismatch: expected {txid}, got {reply_txid}"),
+            )));
+        }
+        Ok(payload)
+    }
+
     fn alloc_txid(counter: &mut u32) -> u32 {
         let txid = *counter;
         *counter = counter.checked_add(1).unwrap_or(1);
@@ -1276,51 +1274,6 @@ mod native_impl {
         slot.notify_all();
     }
 
-    /// Block on `slot`'s `Condvar` until the open dialog is answered (yielding the next
-    /// [`ClientCommand`] in `shared.parked`), cancelled/expired, or the server stops.
-    ///
-    /// Invokes `on_dialog_wake` once for each distinct pending dialog ID.
-    fn wait_for_dialog_answer(
-        slot: &SlotState,
-        db: &dyn SqlBackend,
-        fmt: &dyn IntegrationFormatter,
-        stop: &AtomicBool,
-        initial_dialog_id: &str,
-        on_dialog_wake: Option<&Arc<dyn Fn() + Send + Sync>>,
-    ) -> Option<ClientCommand> {
-        let mut last_woken_id = initial_dialog_id.to_owned();
-        if let Some(wake) = on_dialog_wake {
-            wake();
-        }
-        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                return None;
-            }
-            let now = now_ms();
-            expire_dialog(&mut guard, db, fmt, now);
-            guard.state.tick_timeouts(now);
-            if let Some(cmd) = guard.parked.take() {
-                return Some(cmd);
-            }
-            let newly_opened = match &guard.state.pending_dialog {
-                Some(dlg) if dlg.id != last_woken_id => Some(dlg.id.clone()),
-                Some(_) => None,
-                None => return None,
-            };
-            if let Some(new_id) = newly_opened {
-                last_woken_id = new_id;
-                drop(guard);
-                if let Some(wake) = on_dialog_wake {
-                    wake();
-                }
-                guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                continue;
-            }
-            guard = slot.wait_timeout(guard, Duration::from_millis(DIALOG_WAIT_SLICE_MS));
-        }
-    }
-
     /// Drive one client TCP connection from its initial `txid == 0` command through
     /// `Document_complete`.
     fn handle_connection(
@@ -1329,7 +1282,6 @@ mod native_impl {
         db_path: Option<&str>,
         ui_selection: &Arc<UiSelectionState>,
         stop: &AtomicBool,
-        on_dialog_wake: Option<&Arc<dyn Fn() + Send + Sync>>,
     ) {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
@@ -1403,17 +1355,14 @@ mod native_impl {
                 break;
             }
 
-            let is_complete = current_cmd.command == "Document.complete";
-            let (method, args) = wire.encode_command(&current_cmd);
-            let txid = alloc_txid(&mut next_txid);
-            let payload = json!([method, args]).to_string();
-
-            if let Err(e) = write_frame(&mut stream, txid, &payload) {
-                log::debug!("zn-services(wp): write_frame({method}) failed: {e}");
-                break;
-            }
-
-            if is_complete {
+            if current_cmd.command == "Document.complete" {
+                let (method, args) = wire.encode_command(&current_cmd);
+                let txid = alloc_txid(&mut next_txid);
+                let payload = json!([method, args]).to_string();
+                if let Err(e) = write_frame(&mut stream, txid, &payload) {
+                    log::debug!("zn-services(wp): write_frame({method}) failed: {e}");
+                    break;
+                }
                 // Wait briefly for the client's reply to Document_complete, tolerating immediate
                 // EOF if the client closes its socket right after receiving Document_complete.
                 let ack_deadline =
@@ -1423,35 +1372,31 @@ mod native_impl {
                 break;
             }
 
-            let deadline = Some(Instant::now() + rpc_timeout);
-            let (reply_txid, reply_payload) = match read_frame(&mut stream, stop, deadline) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => {
-                    log::debug!("zn-services(wp): client closed connection waiting for {method}");
+            // The answer to the command: its last call's, or the first error.
+            let mut reply_payload = "null".to_owned();
+            let mut lost = false;
+            for (method, args) in wire.wire_calls(&current_cmd) {
+                match call_client(&mut stream, &mut next_txid, &method, &args, stop, rpc_timeout) {
+                    Ok(reply) => reply_payload = reply,
+                    Err(e) => {
+                        log::debug!("zn-services(wp): {method} failed: {e}");
+                        lost = true;
+                        break;
+                    }
+                }
+                if reply_payload.starts_with("ERR:") {
                     break;
                 }
-                Err(e) => {
-                    log::debug!("zn-services(wp): read_frame({method}) failed: {e}");
-                    break;
-                }
-            };
-
-            if reply_txid != txid {
-                log::warn!(
-                    "zn-services(wp): txid mismatch for {method}: expected {txid}, got {reply_txid}"
-                );
+            }
+            if lost {
                 break;
             }
 
             let translated_answer = if let Some(err_msg) = reply_payload.strip_prefix("ERR:") {
                 let err_msg = err_msg.trim();
-                if matches!(
-                    current_cmd.command.as_str(),
-                    "Document.cleanup" | "Document.activate"
-                ) {
+                if current_cmd.command == "Document.activate" {
                     log::debug!(
-                        "zn-services(wp): ignoring non-fatal client error on {}: {err_msg}",
-                        current_cmd.command
+                        "zn-services(wp): ignoring non-fatal client error on Document.activate: {err_msg}"
                     );
                     Value::Null
                 } else {
@@ -1479,7 +1424,10 @@ mod native_impl {
                 ) {
                     Ok(v) => v,
                     Err(e) => {
-                        log::debug!("zn-services(wp): decode_reply({method}) failed: {e}");
+                        log::debug!(
+                            "zn-services(wp): decode_reply({}) failed: {e}",
+                            current_cmd.command
+                        );
                         break;
                     }
                 }
@@ -1498,17 +1446,13 @@ mod native_impl {
                 Ok(StepOutput::ClientCommand(next)) => {
                     current_cmd = next;
                 }
-                Ok(StepOutput::WaitingForDialog(dlg)) => {
-                    match wait_for_dialog_answer(
-                        &slot,
-                        db,
-                        &fmt,
-                        stop,
-                        &dlg.id,
-                        on_dialog_wake,
-                    ) {
-                        Some(next) => current_cmd = next,
-                        None => break,
+                Ok(StepOutput::WaitingForDialog(_)) => {
+                    let held = hold_for_dialog(&slot, u64::MAX, stop, |shared, now| {
+                        tick_dialog(shared, db, &fmt, now);
+                    });
+                    match held {
+                        Held::Command(next) => current_cmd = next,
+                        Held::Waiting(_) | Held::Gone => break,
                     }
                 }
                 Ok(StepOutput::Completed) => {
@@ -1536,7 +1480,6 @@ mod native_impl {
         draining: Arc<AtomicBool>,
         ui_selection: Arc<UiSelectionState>,
         db_path: Option<String>,
-        on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<TcpListener> {
         let Some(db) = open_server_db(db_path.as_deref()) else {
             log::error!(
@@ -1558,7 +1501,6 @@ mod native_impl {
                         db_path.as_deref(),
                         &ui_selection,
                         &stop,
-                        on_dialog_wake.as_ref(),
                     );
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1583,7 +1525,6 @@ mod native_impl {
         draining: Arc<AtomicBool>,
         ui_selection: Arc<UiSelectionState>,
         db_path: Option<String>,
-        on_dialog_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<TcpListener> {
         let steps = (PREFERRED_PORT_RETRY_MS / RETRY_SLEEP_STEP_MS).max(1);
         let ending = || stop.load(Ordering::Relaxed) || draining.load(Ordering::SeqCst);
@@ -1595,14 +1536,7 @@ mod native_impl {
                 log::info!(
                     "zn-services(wp): acquired preferred word-processor port {preferred_port}"
                 );
-                return run_accept_loop(
-                    listener,
-                    stop,
-                    draining,
-                    ui_selection,
-                    db_path,
-                    on_dialog_wake,
-                );
+                return run_accept_loop(listener, stop, draining, ui_selection, db_path);
             }
             for _ in 0..steps {
                 if ending() {
@@ -1624,6 +1558,7 @@ mod native_impl {
         use super::super::{
             DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
         };
+        use crate::api_routes::integration::set_dialog_wake;
         use zn_db::db::items::{CreateItemOptions, create_item};
         use zn_zport::integration::{
             DialogKind, build_prefs_xml, default_prefs, html_to_runs, runs_to_plain,
@@ -1891,21 +1826,23 @@ mod native_impl {
                 vec![json!(1), json!(42), json!("{\\rtf {\\i{}italic} plain}"), json!(true)]
             );
 
-            // Document.convert adds count as 5th argument and maps field IDs to integers
-            let (m, a) = wire.encode_command(&ClientCommand {
+            // The LibreOffice extension has no Document_convert: one Field_convert per field.
+            let calls = wire.wire_calls(&ClientCommand {
                 command: "Document.convert".to_owned(),
                 arguments: vec![
                     json!("1"),
                     json!(["42", "43"]),
                     json!("Field"),
-                    json!([1, 1]),
+                    json!([1, 2]),
                 ],
             });
-            assert_eq!(m, "Document_convert");
-            assert_eq!(
-                a,
-                vec![json!(1), json!([42, 43]), json!("ReferenceMark"), json!([1, 1]), json!(2)]
-            );
+            let field_convert = |id: i64, note: i64| {
+                (
+                    "Field_convert".to_owned(),
+                    vec![json!(1), json!(id), json!("ReferenceMark"), json!(note)],
+                )
+            };
+            assert_eq!(calls, vec![field_convert(42, 1), field_convert(43, 2)]);
 
             // Document.setBibliographyStyle preserves all 7 args
             let (m, a) = wire.encode_command(&ClientCommand {
@@ -1941,7 +1878,6 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: true,
                     db_path: None,
-                    on_dialog_wake: None,
                 },
                 ui_with_vancouver(),
             )
@@ -1996,7 +1932,7 @@ mod native_impl {
             set_text_calls: Vec<(i64, String, bool)>,
             completed: bool,
             support_get_text: bool,
-            support_cleanup: bool,
+            support_activate: bool,
         }
 
         impl MockWordProcessorClient {
@@ -2016,7 +1952,7 @@ mod native_impl {
                     set_text_calls: Vec::new(),
                     completed: false,
                     support_get_text: true,
-                    support_cleanup: true,
+                    support_activate: true,
                 }
             }
 
@@ -2187,8 +2123,8 @@ mod native_impl {
                         );
                         Ok(Value::from(self.alert_answer))
                     }
-                    "Document_cleanup" | "Document_activate" => {
-                        if !self.support_cleanup {
+                    "Document_activate" => {
+                        if !self.support_activate {
                             return Err(format!("unknown method {method}"));
                         }
                         Ok(Value::Null)
@@ -2279,7 +2215,6 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: false,
                     db_path: Some(lib.db_path.clone()),
-                    on_dialog_wake: None,
                 },
                 Arc::clone(&ui),
             )
@@ -2297,6 +2232,8 @@ mod native_impl {
             client.run(srv.port(), r#"{"command":"refresh","templateVersion":1}"#);
 
             assert!(client.completed, "expected Document_complete; log={:?}", client.rpc_log);
+            // Zotero never sends it; WordCraft shows its refusal instead of "done".
+            assert!(!client.rpc_log.iter().any(|m| m == "Document_cleanup"));
             assert!(
                 client.alerts.is_empty(),
                 "unexpected alerts: {:?}",
@@ -2332,7 +2269,6 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: false,
                     db_path: Some(lib.db_path.clone()),
-                    on_dialog_wake: None,
                 },
                 Arc::clone(&ui),
             )
@@ -2364,15 +2300,16 @@ mod native_impl {
         fn e2e_add_edit_citation_answers_dialog_and_inserts_field() {
             let lib = TempLibrary::new("add-cite");
             let ui = ui_with_vancouver();
+            // Only the engine runs: no window has ever polled for dialogs.
             let wake_count = Arc::new(AtomicUsize::new(0));
             let wake_counter = Arc::clone(&wake_count);
-
-            // Mark UI present so IntegrationState queues the interactive citation dialog.
-            {
-                let slot = slot_for(&ui);
-                let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = guard.state.poll_dialogs(now_ms());
-            }
+            set_dialog_wake(
+                &ui,
+                Box::new(move || {
+                    wake_counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            );
 
             let mut srv = WordProcessorServerHandle::start_with_shared(
                 WordProcessorServerConfig {
@@ -2380,16 +2317,14 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: false,
                     db_path: Some(lib.db_path.clone()),
-                    on_dialog_wake: Some(Arc::new(move || {
-                        wake_counter.fetch_add(1, Ordering::SeqCst);
-                    })),
                 },
                 Arc::clone(&ui),
             )
             .expect("start wp server");
 
-            // Background thread acting as the Zinc GUI answering the queued citation dialog.
+            // Background thread acting as the window the wake opens.
             let answer_ui = Arc::clone(&ui);
+            let answer_wakes = Arc::clone(&wake_count);
             let answer_db_path = lib.db_path.clone();
             let answerer = thread::spawn(move || {
                 let slot = slot_for(&answer_ui);
@@ -2399,7 +2334,9 @@ mod native_impl {
                         let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.state.pending_dialog.clone()
                     };
-                    if let Some(dlg) = pending {
+                    if let Some(dlg) = pending
+                        && answer_wakes.load(Ordering::SeqCst) > 0
+                    {
                         assert_eq!(dlg.kind, DialogKind::Citation);
                         let db = RusqliteBackend::open_library(&answer_db_path)
                             .expect("open temp db in answerer");
@@ -2444,7 +2381,7 @@ mod native_impl {
             assert_eq!(
                 wake_count.load(Ordering::SeqCst),
                 1,
-                "on_dialog_wake should fire once for the citation dialog"
+                "one window should be opened for the citation dialog"
             );
             assert!(
                 client.alerts.is_empty(),
@@ -2476,7 +2413,45 @@ mod native_impl {
         }
 
         #[test]
-        fn e2e_minimal_client_without_get_text_or_cleanup_completes_refresh() {
+        fn e2e_a_dialog_no_window_can_show_alerts_and_the_next_command_works() {
+            let lib = TempLibrary::new("no-window");
+            let ui = ui_with_vancouver();
+            set_dialog_wake(&ui, Box::new(|| Err(anyhow::anyhow!("no display"))));
+            let mut srv = WordProcessorServerHandle::start_with_shared(
+                WordProcessorServerConfig {
+                    port: 0,
+                    fallback_ephemeral: true,
+                    retry_preferred: false,
+                    db_path: Some(lib.db_path.clone()),
+                },
+                Arc::clone(&ui),
+            )
+            .expect("start wp server");
+
+            let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
+            client.run(srv.port(), "addEditCitation");
+            assert!(client.completed, "log={:?}", client.rpc_log);
+            assert_eq!(client.alerts.len(), 1, "{:?}", client.alerts);
+            assert!(client.alerts[0].contains("not showing its citation dialog"));
+            assert!(client.fields.is_empty(), "the empty field is removed again");
+
+            // Document preferences say so too, and leave the document as it was.
+            let before = client.doc_data.clone();
+            client.run(srv.port(), "setDocPrefs");
+            assert_eq!(client.alerts.len(), 2, "{:?}", client.alerts);
+            assert_eq!(client.doc_data, before);
+
+            client.fields.push(citation_field(501, "AAAAAAA1", "(stale)"));
+            client.completed = false;
+            client.run(srv.port(), "refresh");
+            assert!(client.completed, "log={:?}", client.rpc_log);
+            assert_ne!(client.fields[0].text, "(stale)");
+
+            srv.stop();
+        }
+
+        #[test]
+        fn e2e_minimal_client_without_get_text_or_activate_completes_refresh() {
             let lib = TempLibrary::new("minimal");
             let ui = ui_with_vancouver();
             let mut srv = WordProcessorServerHandle::start_with_shared(
@@ -2485,7 +2460,6 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: false,
                     db_path: Some(lib.db_path.clone()),
-                    on_dialog_wake: None,
                 },
                 Arc::clone(&ui),
             )
@@ -2493,7 +2467,7 @@ mod native_impl {
 
             let mut client = MockWordProcessorClient::new(vancouver_refmark_doc(false));
             client.support_get_text = false;
-            client.support_cleanup = false;
+            client.support_activate = false;
             client.fields.push(citation_field(301, "BBBBBBB2", "(old)"));
 
             client.run(srv.port(), "refresh");
@@ -2529,7 +2503,6 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: false,
                     db_path: Some(lib.db_path.clone()),
-                    on_dialog_wake: None,
                 },
                 Arc::clone(&ui),
             )
@@ -2659,7 +2632,6 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: false,
                     db_path: Some(lib.db_path.clone()),
-                    on_dialog_wake: None,
                 },
                 Arc::clone(&ui),
             )
@@ -2738,7 +2710,6 @@ mod native_impl {
                     fallback_ephemeral: true,
                     retry_preferred: false,
                     db_path: Some(lib.db_path.clone()),
-                    on_dialog_wake: None,
                 },
                 Arc::clone(&ui),
             )

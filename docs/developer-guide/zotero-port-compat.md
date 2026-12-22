@@ -132,7 +132,7 @@ Every frame in both directions has an 8-byte header followed by a UTF-8 payload:
 
 1. **Client initiates (`txid == 0`):** The word processor connects to `127.0.0.1:23116` and sends an initial command frame — either a JSON object (`{"command":"addEditCitation","templateVersion":1}`) or a plain JSON string (`"addEditCitation"`).
 2. **Supported commands:** `addEditCitation`, `addEditBibliography`, `addNote`, `refresh`, `removeCodes`, and `setDocPrefs` (with `setDocumentPreferences` normalized to `setDocPrefs`).
-3. **Server drives RPC (`txid = 1, 2, 3, ...`):** Zinc sends `["Method_name", [args...]]` frames to read and update document fields/bookmarks (such as `Document_getDocumentData`, `Document_setDocumentData`, `Document_getFields`, `Document_insertField`, `Field_setCode`, `Field_setText`, `Document_complete`) and reads each matching `txid` response (or `ERR:<message>` on client failure).
+3. **Server drives RPC (`txid = 1, 2, 3, ...`):** Zinc sends `["Method_name", [args...]]` frames to read and update document fields/bookmarks (such as `Document_getDocumentData`, `Document_setDocumentData`, `Document_getFields`, `Document_insertField`, `Field_setCode`, `Field_setText`, `Document_complete`) and reads each matching `txid` response (or `ERR:<message>` on client failure). It sends only calls Zotero sends: never `Document_cleanup`, and one `Field_convert` per field instead of `Document_convert`, because the clients do not know the others.
 4. **Shared formatting & dialogs:** The TCP handler shares the same `IntegrationState`, dialog queue, and `CiteRuntime` as Zinc's HTTP servers, so citations use the CSL engine chosen in **Settings > Cite** and trigger Zinc's native GPUI **Add Citation** and **Document Preferences** dialogs (`zn-ui-chrome/src/overlays/integration_dialog.rs`).
 
 ## Headless daemon, system tray & GUI handoff
@@ -157,7 +157,7 @@ Two loopback-only internal routes on port `23120` coordinate handoff between `--
 
 Before the daemon exits on handoff, it checks `has_active_integration_transaction()` and waits up to **5 minutes** for any in-flight word-processor transaction to finish so an active citation insert or refresh is never dropped mid-flight. It then stops accepting connections, closes the ports, and answers every request it had already accepted before it exits (`ServicesManager::close_ports`).
 
-When `--serve` is running and a word processor requests a citation picker or Document Preferences dialog, `on_dialog_wake` spawns `zinc-gpui --focus-dialog` (debounced to once per 5 seconds). The woken GUI polls the Zinc dialog queue on the daemon, displays the native dialog, and posts the user's response back to the daemon so the open TCP transaction on port `23116` completes seamlessly.
+When `--serve` is running and a word processor requests a citation picker or Document Preferences dialog, on port 23116 or over HTTP, `tick_dialog` (`api_routes/integration.rs`) spawns `zinc-gpui --focus-dialog` through `set_on_dialog_wake`. It opens a window only when none is showing the dialog, starting, or still lingering after an answer. When the spawn fails, or no window polls within 20 seconds, the command ends with an alert in the document and the next command can start. The woken GUI polls the Zinc dialog queue on the daemon, displays the native dialog, and posts the user's response back to the daemon so the open TCP transaction on port `23116` completes seamlessly.
 
 ### Starting the engine on request
 
@@ -172,6 +172,8 @@ When `--serve` is running and a word processor requests a citation picker or Doc
 While no Zinc process runs, the OS holds the listening sockets. A connection starts `--serve --on-demand`, which takes the sockets over (`listen_sockets.rs`), matching each to its server by port. The connection that started it waits in the socket's queue and is the first one served.
 
 **Idle exit.** Every HTTP request and every word-processor connection holds `EngineActivity` until it is answered. An open transaction or dialog, and a picker or dialog window the engine started, also count as activity. Another module keeps the engine running with `services.activity().hold()`. After 15 minutes without any of these, `ServicesManager::park_ports` stops accepting connections without closing the sockets, finishes what was already accepted, and the process exits. Clients that connect in the meantime stay in the queue, and the OS starts the next engine for them. If a transaction began in the last moment, the engine starts serving again on the same sockets.
+
+**Windows opened by the engine.** systemd starts the engine with what the desktop had told it by then, which can lack the display. The engine then asks `systemctl --user show-environment`, or looks for a Wayland or X11 socket, and passes what it finds to the window (`missing_desktop_env`).
 
 **Who has the ports.** Only one process can listen, so every change of owner has a fixed order:
 

@@ -2279,6 +2279,8 @@ pub enum StepOutput {
 pub struct IntegrationState {
     pub options: IntegrationOptions,
     pub last_poll_ms: i64,
+    /// The host can open a window for a dialog, so dialogs are queued even when none polls yet.
+    pub opens_dialog_window: bool,
     pub pending_dialog: Option<PendingDialogInfo>,
     tx: Option<ActiveTransaction>,
     // Holds `bf.wire.id` during bibliography editor flow
@@ -2298,6 +2300,7 @@ impl IntegrationState {
         Self {
             options: IntegrationOptions::default(),
             last_poll_ms: -1_000_000_000,
+            opens_dialog_window: false,
             pending_dialog: None,
             tx: None,
             bib_editor_field_id: String::new(),
@@ -2311,6 +2314,7 @@ impl IntegrationState {
 
     pub fn ui_available(&self, has_custom_ui: bool, now_ms: i64) -> bool {
         has_custom_ui
+            || self.opens_dialog_window
             || (self.last_poll_ms >= 0
                 && now_ms - self.last_poll_ms < self.options.ui_poll_window_ms)
     }
@@ -2453,6 +2457,25 @@ impl IntegrationState {
         self.pending_dialog = None;
         let out = self.resume_after_dialog(db, fmt, kind, result, now_ms);
         Ok(out)
+    }
+
+    /// No window came to show the open dialog: tell the user in the document and end the command.
+    /// Returns the next command for the word processor, or `None` when no dialog is open.
+    pub fn dialog_not_shown(&mut self, now_ms: i64) -> Option<ClientCommand> {
+        let kind = self.pending_dialog.take()?.kind;
+        self.tx.as_mut()?.wait_kind = WaitKind::Client;
+        let step = match kind {
+            DialogKind::Citation => self.citation_dialog_missing(now_ms),
+            DialogKind::Bibliography => self.bibliography_editor_missing(now_ms),
+            DialogKind::DocPrefs => self.trigger_alert_or_finish(
+                "Zinc is not showing its document preferences. Open Zinc and try again.".to_owned(),
+                now_ms,
+            ),
+        };
+        match step {
+            StepOutput::ClientCommand(cmd) => Some(cmd),
+            StepOutput::WaitingForDialog(_) | StepOutput::Completed => None,
+        }
     }
 
     pub fn respond(
@@ -3490,19 +3513,7 @@ impl IntegrationState {
                     self.tx.as_mut().unwrap().wait_kind = WaitKind::Dialog;
                     return StepOutput::WaitingForDialog(dlg);
                 }
-                // A cancelled command still writes the document data (see UserCancelled in the TypeScript core)
-                let tx = self.tx.as_mut().unwrap();
-                tx.pending_after = AfterAction::SaveAndFinish;
-                tx.last_command_sent_ms = now_ms;
-                StepOutput::ClientCommand(ClientCommand {
-                    command: "Document.displayAlert".to_owned(),
-                    arguments: vec![
-                        Value::String(doc_id),
-                        Value::String("Zinc is not showing its bibliography editor. Open Zinc and try again.".to_owned()),
-                        Value::from(ICON_STOP),
-                        Value::from(BTN_OK),
-                    ],
-                })
+                self.bibliography_editor_missing(now_ms)
             }
             AfterAction::BibEditorAfterUpdate { bf_id } => {
                 if bf_id.is_empty() {
@@ -3556,13 +3567,13 @@ impl IntegrationState {
         note: bool,
         now_ms: i64,
     ) -> StepOutput {
-        let (style_id, doc_id) = {
+        let style_id = {
             let tx = self.tx.as_mut().unwrap();
-            tx.cite_field = Some(field.clone());
+            tx.cite_field = Some(field);
             tx.cite_old = old.clone();
             tx.cite_is_new = is_new;
             tx.cite_note = note;
-            (tx.prefs.style_id.clone(), tx.info.document_id.clone())
+            tx.prefs.style_id.clone()
         };
 
         let lib = IntegrationLibrary::new(db);
@@ -3592,13 +3603,37 @@ impl IntegrationState {
             self.tx.as_mut().unwrap().wait_kind = WaitKind::Dialog;
             return StepOutput::WaitingForDialog(dlg);
         }
+        self.citation_dialog_missing(now_ms)
+    }
+
+    fn bibliography_editor_missing(&mut self, now_ms: i64) -> StepOutput {
+        // A cancelled command still writes the document data (see UserCancelled in the TypeScript core)
         let tx = self.tx.as_mut().unwrap();
+        let doc_id = tx.info.document_id.clone();
+        tx.pending_after = AfterAction::SaveAndFinish;
+        tx.last_command_sent_ms = now_ms;
+        StepOutput::ClientCommand(ClientCommand {
+            command: "Document.displayAlert".to_owned(),
+            arguments: vec![
+                Value::String(doc_id),
+                Value::String("Zinc is not showing its bibliography editor. Open Zinc and try again.".to_owned()),
+                Value::from(ICON_STOP),
+                Value::from(BTN_OK),
+            ],
+        })
+    }
+
+    fn citation_dialog_missing(&mut self, now_ms: i64) -> StepOutput {
+        let tx = self.tx.as_mut().unwrap();
+        let doc_id = tx.info.document_id.clone();
         // A cancelled command still writes the document data, like Zotero does
-        if is_new {
+        if tx.cite_is_new
+            && let Some(field) = tx.cite_field.as_ref()
+        {
             tx.queue.push((
                 ClientCommand {
                     command: "Field.delete".to_owned(),
-                    arguments: vec![Value::String(doc_id.clone()), Value::String(field.id)],
+                    arguments: vec![Value::String(doc_id.clone()), Value::String(field.id.clone())],
                 },
                 AfterAction::SaveAndFinish,
             ));

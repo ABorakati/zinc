@@ -122,7 +122,6 @@ fn an_open_word_processor_connection_is_served_to_its_end() {
             fallback_ephemeral: false,
             retry_preferred: false,
             db_path: None,
-            on_dialog_wake: None,
         },
         Arc::clone(&ui),
     )

@@ -11,6 +11,8 @@
 use serde::{Deserialize, Serialize};
 
 #[cfg(all(unix, not(target_os = "macos")))]
+pub use native::finds_display;
+#[cfg(all(unix, not(target_os = "macos")))]
 pub(super) use native::missing_desktop_env;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
@@ -447,6 +449,14 @@ done"#;
             .and_then(|dir| find_display(Path::new(&dir), Path::new("/tmp/.X11-unix")))
             .into_iter()
             .collect()
+    }
+
+    /// Whether a window started by this process gets a display it was itself not told about.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn finds_display() -> bool {
+        missing_desktop_env()
+            .iter()
+            .any(|(name, _)| DISPLAY_VARS.contains(&name.as_str()))
     }
 
     #[cfg(any(all(unix, not(target_os = "macos")), test))]
