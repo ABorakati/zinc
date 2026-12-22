@@ -114,7 +114,7 @@ mod bekko_model {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use zn_services::http_client::UreqHttpBackend;
+    use zn_http_fetch::http_client::UreqHttpBackend;
 
     pub const BEKKO_TOKENIZER_URL: &str =
         "https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/main/tokenizer.json";
@@ -315,7 +315,7 @@ mod remote {
     use zn_base::traits::{HttpBackend, HttpRequest};
     use zn_search::semantic::EMBED_DIM;
     use zn_search::semantic::simd::quantize_i8_256;
-    use zn_services::http_client::UreqHttpBackend;
+    use zn_http_fetch::http_client::UreqHttpBackend;
 
     use super::{resolve_embeddings_url, validate_endpoint_url};
 

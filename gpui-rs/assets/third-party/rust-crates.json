@@ -61,7 +61,7 @@
  },
  {
   "name": "aead",
-  "version": "0.5.2",
+  "version": "0.6.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/traits"
  },
@@ -349,12 +349,6 @@
  },
  {
   "name": "base64",
-  "version": "0.22.1",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/marshallpierce/rust-base64"
- },
- {
-  "name": "base64",
   "version": "0.23.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/marshallpierce/rust-base64"
@@ -606,16 +600,10 @@
   "repository": "https://github.com/RustCrypto/stream-ciphers"
  },
  {
-  "name": "chacha20",
-  "version": "0.9.1",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/stream-ciphers"
- },
- {
   "name": "chacha20poly1305",
-  "version": "0.10.1",
+  "version": "0.11.0",
   "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305"
+  "repository": "https://github.com/RustCrypto/AEADs"
  },
  {
   "name": "ciborium",
@@ -638,6 +626,12 @@
  {
   "name": "cipher",
   "version": "0.4.4",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/traits"
+ },
+ {
+  "name": "cipher",
+  "version": "0.5.3",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/traits"
  },
@@ -708,6 +702,12 @@
   "repository": "https://github.com/clap-rs/clap"
  },
  {
+  "name": "cmov",
+  "version": "0.5.4",
+  "license": "Apache-2.0 OR MIT",
+  "repository": "https://github.com/RustCrypto/utils"
+ },
+ {
   "name": "cobs",
   "version": "0.3.0",
   "license": "MIT OR Apache-2.0",
@@ -754,12 +754,6 @@
   "version": "0.10.3",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/RustCrypto/formats"
- },
- {
-  "name": "const-oid",
-  "version": "0.9.6",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats/tree/master/const-oid"
  },
  {
   "name": "const-random",
@@ -1050,8 +1044,14 @@
   "repository": "https://github.com/mmastrac/linktime"
  },
  {
+  "name": "ctutils",
+  "version": "0.4.9",
+  "license": "Apache-2.0 OR MIT",
+  "repository": "https://github.com/RustCrypto/utils"
+ },
+ {
   "name": "curve25519-dalek",
-  "version": "4.1.3",
+  "version": "5.1.0",
   "license": "BSD-3-Clause",
   "repository": "https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek"
  },
@@ -1072,12 +1072,6 @@
   "version": "0.3.2",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/servo/rust-url"
- },
- {
-  "name": "der",
-  "version": "0.7.10",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats/tree/master/der"
  },
  {
   "name": "der",
@@ -1207,13 +1201,13 @@
  },
  {
   "name": "ed25519",
-  "version": "2.2.3",
+  "version": "3.0.0",
   "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/signatures/tree/master/ed25519"
+  "repository": "https://github.com/RustCrypto/signatures"
  },
  {
   "name": "ed25519-dalek",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "license": "BSD-3-Clause",
   "repository": "https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek"
  },
@@ -1375,7 +1369,7 @@
  },
  {
   "name": "fiat-crypto",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "license": "MIT OR Apache-2.0 OR BSD-1-Clause",
   "repository": "https://github.com/mit-plv/fiat-crypto"
  },
@@ -2196,10 +2190,10 @@
   "repository": "https://github.com/RustCrypto/utils"
  },
  {
-  "name": "instant",
-  "version": "0.1.13",
-  "license": "BSD-3-Clause",
-  "repository": "https://github.com/sebcrozet/instant"
+  "name": "inout",
+  "version": "0.2.6",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/RustCrypto/utils"
  },
  {
   "name": "interpolate_name",
@@ -2976,12 +2970,6 @@
   "repository": "https://hg.sr.ht/~icefox/oorandom"
  },
  {
-  "name": "opaque-debug",
-  "version": "0.3.1",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/RustCrypto/utils"
- },
- {
   "name": "open",
   "version": "5.4.5",
   "license": "MIT",
@@ -3229,7 +3217,7 @@
  },
  {
   "name": "pin-project-lite",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/taiki-e/pin-project-lite"
  },
@@ -3238,12 +3226,6 @@
   "version": "0.2.5",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/smol-rs/piper"
- },
- {
-  "name": "pkcs8",
-  "version": "0.10.2",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats/tree/master/pkcs8"
  },
  {
   "name": "pkg-config",
@@ -3295,7 +3277,7 @@
  },
  {
   "name": "poly1305",
-  "version": "0.8.0",
+  "version": "0.9.1",
   "license": "Apache-2.0 OR MIT",
   "repository": "https://github.com/RustCrypto/universal-hashes"
  },
@@ -3394,6 +3376,12 @@
   "version": "0.6.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/proptest-rs/proptest"
+ },
+ {
+  "name": "pulldown-cmark",
+  "version": "0.13.6",
+  "license": "MIT",
+  "repository": "https://github.com/raphlinus/pulldown-cmark"
  },
  {
   "name": "pulley-interpreter",
@@ -4039,9 +4027,9 @@
  },
  {
   "name": "signature",
-  "version": "2.2.0",
+  "version": "3.0.0",
   "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/traits/tree/master/signature"
+  "repository": "https://github.com/RustCrypto/traits"
  },
  {
   "name": "simd_cesu8",
@@ -4168,12 +4156,6 @@
   "version": "0.4.0+sdk-1.4.341.0",
   "license": "Apache-2.0",
   "repository": "https://github.com/gfx-rs/rspirv"
- },
- {
-  "name": "spki",
-  "version": "0.7.3",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats/tree/master/spki"
  },
  {
   "name": "sqlite-wasm-rs",
@@ -4590,6 +4572,12 @@
   "repository": "https://github.com/zbraniecki/unic-locale"
  },
  {
+  "name": "unicase",
+  "version": "2.10.0",
+  "license": "MIT OR Apache-2.0",
+  "repository": "https://github.com/seanmonstar/unicase"
+ },
+ {
   "name": "unicode-bidi",
   "version": "0.3.18",
   "license": "MIT OR Apache-2.0",
@@ -4645,7 +4633,7 @@
  },
  {
   "name": "universal-hash",
-  "version": "0.5.1",
+  "version": "0.6.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/traits"
  },

@@ -19,7 +19,7 @@ use zn_richtext::html::{parse_note, serialize_note};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_richtext::{RichTextEditor, RichTextEvent};
 use zn_ui_state::AppState;
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::TextInputEvent;
 
 const FIXTURES: &str = concat!(

@@ -11,7 +11,8 @@ use gpui::TestAppContext;
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_state::ActiveTab;
-use zn_ui_tests::{TempLibraryFixture, ZnTestHarness};
+use zn_test_fixtures::TempLibraryFixture;
+use zn_ui_tests::ZnTestHarness;
 use zn_ui_webview::{WebTabKind, build_web_tab_url, is_web_tab_content_type};
 
 const PARENT_KEY: &str = "PARENT01";

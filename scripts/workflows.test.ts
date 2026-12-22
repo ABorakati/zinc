@@ -291,6 +291,18 @@ describe("workflows", () => {
 			),
 		).toBe(true);
 
+		// The on-demand fast Linux portable job keeps the same limits.
+		const pkgLinuxFast = wf.jobs["package-linux-portable"]!;
+		expect(pkgLinuxFast).toBeDefined();
+		expect(writes(pkgLinuxFast.permissions)).toBe(false);
+		expect(pkgLinuxFast.if).toContain("inputs.release_tag == ''");
+		expect(pkgLinuxFast.if).toContain("needs.gate.outputs.run_package_linux_portable == 'true'");
+		expect(
+			(pkgLinuxFast.steps ?? []).some(
+				(s) => s.uses?.startsWith("actions/upload-artifact@") && s.with?.name === "zinc-linux-fast-portable",
+			),
+		).toBe(true);
+
 		// Release job still requires both desktop packaging jobs (`package` and `macos`).
 		expect(needsOf(wf.jobs.release!)).toContain("package");
 		expect(needsOf(wf.jobs.release!)).toContain("macos");

@@ -28,10 +28,7 @@ use anyhow::Result;
 use anyhow::Context;
 
 use crate::connector_server::UiSelectionState;
-
-/// Default loopback TCP port for Zotero's Word Processor Integration socket server
-/// (LibreOffice Zotero extension and WordCraft).
-pub const DEFAULT_WORD_PROCESSOR_PORT: u16 = 23116;
+use zn_engine_ctl::DEFAULT_WORD_PROCESSOR_PORT;
 
 /// Maximum permitted binary frame payload size (32 MiB).
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
@@ -93,7 +90,7 @@ impl WordProcessorServerHandle {
         ui_selection: Arc<UiSelectionState>,
     ) -> Result<Self> {
         let preferred_port = cfg.port;
-        let listener = match crate::listen_sockets::listen_on(cfg.port) {
+        let listener = match zn_engine_ctl::listen_sockets::listen_on(cfg.port) {
             Ok(l) => l,
             Err(primary_err) => {
                 if cfg.fallback_ephemeral && cfg.port != 0 {
@@ -230,11 +227,11 @@ impl WordProcessorServerHandle {
             .into_iter()
             .flatten()
         {
-            if !crate::listen_sockets::ends_within(&handle, limit) {
+            if !zn_engine_ctl::listen_sockets::ends_within(&handle, limit) {
                 log::warn!("zn-services(wp): ending a connection that takes too long");
                 self.stop.store(true, Ordering::SeqCst);
                 crate::api_routes::integration::slot_for(&self.ui_selection).notify_all();
-                if !crate::listen_sockets::ends_within(&handle, Duration::from_secs(35)) {
+                if !zn_engine_ctl::listen_sockets::ends_within(&handle, Duration::from_secs(35)) {
                     continue;
                 }
             }
@@ -1540,7 +1537,7 @@ mod native_impl {
         let steps = (PREFERRED_PORT_RETRY_MS / RETRY_SLEEP_STEP_MS).max(1);
         let ending = || stop.load(Ordering::Relaxed) || draining.load(Ordering::SeqCst);
         while !ending() {
-            if let Ok(listener) = crate::listen_sockets::listen_on(preferred_port)
+            if let Ok(listener) = zn_engine_ctl::listen_sockets::listen_on(preferred_port)
                 && listener.set_nonblocking(true).is_ok()
             {
                 live_port.store(preferred_port, Ordering::Release);

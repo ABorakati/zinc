@@ -11,12 +11,10 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use serde_json::{Map, Value};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
-use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-    ScanDocumentKind, ScanDocumentOptions, StyleDownloadError, UniversalCiteFormat,
-    UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, encode_zn_cite_href,
-    normalize_latex_command, preview_document_bytes,
-    refresh_clipboard_citations, scan_document_bytes,
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, CiteSessionKey, StyleDownloadError};
+use zn_doc_cite::{
+    ScanDocumentKind, ScanDocumentOptions, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, encode_zn_cite_href, normalize_latex_command, preview_document_bytes, refresh_clipboard_citations, scan_document_bytes, format_universal_cluster,
 };
 use zn_mcp::mcp::tools::{
     BibliographyFormatter, BibliographyRequest, CiteClusterFormatted, CiteClusterRequest,
@@ -24,7 +22,7 @@ use zn_mcp::mcp::tools::{
     RefreshRichFormatted, RefreshRichRequest, ScanDocumentRequest, ScanDocumentToolResult,
 };
 use zn_services::cite_items::{ensure_item_citekey, load_citable_items, resolve_cite_item};
-use zn_services::{has_office_lock_file, scan_output_path, write_scan_output};
+use zn_doc_cite::{has_office_lock_file, scan_output_path, write_scan_output};
 use zn_ui_state::PersistedPrefs;
 use zn_ui_state::backend::runtime_engine;
 
@@ -460,8 +458,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
                 .map(normalize_latex_command)
                 .unwrap_or_else(|| "\\cite".to_owned()),
         };
-        let rendered = runtime
-            .format_universal_cluster(&items_json, &cluster_items, &opts)
+        let rendered = format_universal_cluster(runtime, &items_json, &cluster_items, &opts)
             .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
         let zn_cite_href =
             (format == UniversalCiteFormat::Formatted).then(|| encode_zn_cite_href(&cluster_items));
@@ -912,7 +909,7 @@ mod tests {
     use zn_db::db::items::create_item;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_mcp::mcp::stdio::serve_reader_writer;
-    use zn_services::default_live_cited_output_path;
+    use zn_doc_cite::default_live_cited_output_path;
     use zn_mcp::mcp::tools::{
         CiteClusterItemInput, DocumentCitationItem, DocumentCluster, McpOptions,
     };

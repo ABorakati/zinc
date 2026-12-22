@@ -9,9 +9,8 @@
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use zn_engine_ctl::PendingPrompt;
 
-use super::{PendingClientPairing, PendingProgramOpen};
 use crate::api_routes::integration::{DialogWindow, now_ms};
 
 /// How long a question waits for its answer.
@@ -24,23 +23,6 @@ const COOL_DOWN_MS: i64 = 60_000;
 const MAX_COOL_DOWN_MS: i64 = 60 * 60_000;
 /// How often a waiting question checks on its window.
 const CHECK_EVERY: Duration = Duration::from_millis(250);
-
-/// A question waiting for the person's answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum PendingPrompt {
-    ProgramOpen(PendingProgramOpen),
-    ClientPairing(PendingClientPairing),
-}
-
-impl PendingPrompt {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::ProgramOpen(prompt) => &prompt.id,
-            Self::ClientPairing(prompt) => &prompt.id,
-        }
-    }
-}
 
 /// Opens the engine's question window, which gets this key to ask and answer with.
 pub type PromptWake = Box<dyn Fn(&str) -> anyhow::Result<()> + Send>;
@@ -90,7 +72,7 @@ impl PromptGate {
 
     /// Lets the headless engine ask, in a window that `wake` opens.
     pub(super) fn open_windows_with(&self, wake: PromptWake) -> anyhow::Result<()> {
-        let key = crate::local_auth::generate_token()?;
+        let key = zn_engine_ctl::local_auth::generate_token()?;
         let window_key = key.clone();
         self.lock().window = Some(EngineWindow {
             window: DialogWindow::new(Box::new(move || wake(&window_key))),
@@ -124,7 +106,7 @@ impl PromptGate {
         self.lock()
             .window
             .as_ref()
-            .is_some_and(|window| crate::local_auth::verify_token(&window.key, key))
+            .is_some_and(|window| zn_engine_ctl::local_auth::verify_token(&window.key, key))
     }
 
     /// Ends the open question without an approval, when its server is about to go.
@@ -200,6 +182,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use zn_engine_ctl::{PendingClientPairing, PendingProgramOpen};
 
     fn pairing(id: String) -> PendingPrompt {
         PendingPrompt::ClientPairing(PendingClientPairing {

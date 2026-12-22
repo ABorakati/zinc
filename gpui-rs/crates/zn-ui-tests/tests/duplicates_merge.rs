@@ -19,7 +19,7 @@ use zn_services::detect_duplicate_sets;
 use zn_ui_chrome::DuplicatesMergePane;
 use zn_ui_list::item_context_menu;
 use zn_ui_state::{ActiveDialog, AppState, ExtraAction, MenuAction, PopupMenuItem, ToastKind};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const KEPT: &str = "AAAA0001";
 const OTHER: &str = "AAAA0002";

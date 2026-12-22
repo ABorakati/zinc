@@ -24,7 +24,8 @@ use serde_json::json;
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_db::db::libraries::USER_LIBRARY;
-use zn_services::{ConnectorServerConfig, ConnectorServerHandle, PendingIntegrationDialog};
+use zn_services::{ConnectorServerConfig, ConnectorServerHandle};
+use zn_engine_ctl::PendingIntegrationDialog;
 use zn_sync::websync::zip::{ZipWriteEntry, write_zip};
 use zn_ui_chrome::{
     IntegrationDialogView, OverlayHostView, TopBarView, integration_dialog_desired_size,
@@ -36,7 +37,7 @@ use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, AttachmentKind, CardDensity, CardTileMode, GroupBy,
     MenuAction, SyncState, ToastKind, ViewMode, classify_attachment,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
 use zn_ui_theme::{ThemeMode, ThemeTokens, bind_text_input_keys};
 use zn_ui_webview::host::CreateHook;
 use zn_ui_webview::{WebTabKind, WebTabView, build_web_tab_url, is_web_tab_content_type};

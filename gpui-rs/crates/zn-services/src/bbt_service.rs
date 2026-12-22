@@ -114,7 +114,7 @@ impl BbtHost for AppBbtHost<'_> {
         mode: &str,
         format: &str,
     ) -> CoreResult<String> {
-        use zn_cite_runtime::CiteOutputFormat;
+        use zn_cite_format::CiteOutputFormat;
         use zn_db::db::items::get_item_detail;
 
         let style = style

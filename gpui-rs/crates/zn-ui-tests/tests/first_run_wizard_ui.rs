@@ -10,7 +10,7 @@ use gpui::{
 };
 use zn_ui_chrome::{FirstRunStep, OverlayHostView};
 use zn_ui_state::{ActiveDialog, AppState, CiteEngine};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::bind_text_input_keys;
 
 fn open_first_run_state(

@@ -19,9 +19,8 @@ use serde_json::{Map, Value, json};
 #[cfg(target_arch = "wasm32")]
 use zn_base::traits::Clock;
 use zn_base::traits::SqlBackend;
-use zn_cite_runtime::{
-    CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, EnginePreviewOutput, ThreeEnginePreview,
-};
+use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, EnginePreviewOutput, ThreeEnginePreview};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::db::{
@@ -55,9 +54,14 @@ use zn_search::{
 };
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
-    ConflictResolution, FullTextJobProgress, OAuthCallbackHandle, OAuthCallbackPayload,
-    ServiceEvent, ServicesManager, SyncConflict,
+    ConflictResolution,
+    OAuthCallbackHandle,
+    OAuthCallbackPayload,
+    ServiceEvent,
+    ServicesManager,
+    SyncConflict,
 };
+use zn_http_fetch::FullTextJobProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
 use zn_ui_theme::tokens::{
@@ -91,7 +95,7 @@ pub use persistence::{
     load_read_keys_from, platform_config_dir, prefs_path, read_state_path, save_read_keys_atomic,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use persistence::default_user_db_path;
+pub use persistence::{default_user_db_path, saved_cite_watch_config, saved_prefs_watch_documents};
 #[cfg(not(target_arch = "wasm32"))]
 use persistence::bg_persist;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -210,7 +214,7 @@ impl Clock for SystemClock {
     }
 
     fn now_iso(&self) -> String {
-        zn_ops::maintenance::format_iso_utc(self.now_ms())
+        zn_base::util::format_iso_utc(self.now_ms())
     }
 }
 
@@ -431,11 +435,11 @@ pub struct AppState {
     /// Universal Floating Citation Picker ("SmartCite Anywhere") settings & state.
     pub universal_picker_hotkey_enabled: bool,
     pub universal_picker_hotkey: String,
-    pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
-    pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    pub universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
+    pub universal_picker_last_format: Option<zn_doc_cite::UniversalCiteFormat>,
     /// Formats the user picked in place of the usual one, by the app they were citing in.
     pub universal_picker_app_formats:
-        std::collections::BTreeMap<String, zn_cite_runtime::UniversalCiteFormat>,
+        std::collections::BTreeMap<String, zn_doc_cite::UniversalCiteFormat>,
     pub universal_picker_latex_command: String,
     pub universal_picker_pinned: bool,
     pub universal_picker_edge_tab_enabled: bool,
@@ -445,7 +449,15 @@ pub struct AppState {
     pub universal_hotkey_status: String,
     /// Internal citation preview, warm-up, and universal citation picker runtime state.
     cite_rt: CiteRuntimeState,
-    pub doc_watch: zn_services::DocWatchManager,
+    /// Documents whose citations are refreshed after each save.
+    pub watched_documents: Vec<zn_doc_cite::DocWatchConfig>,
+    /// Zinc runs on without a main window that anybody can see: closed on macOS, or in the tray.
+    pub(crate) main_window_closed: bool,
+    pub(crate) main_window_in_tray: bool,
+    /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
+    pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
+    /// How the watched documents and folders are doing.
+    pub cite_watch_status: zn_services::CiteWatchStatus,
     /// Internal background service, remote-daemon relay, OAuth, and pending reveal state.
     services_rt: ServicesRuntimeState,
     pub reader_default_zoom: String,
@@ -479,7 +491,7 @@ pub struct AppState {
     pub translator_sync_busy: bool,
     pub translator_sync_error: Option<String>,
     pub openurl_resolver: String,
-    pub fulltext_settings: zn_services::fulltext_sources::FullTextSettings,
+    pub fulltext_settings: zn_http_fetch::fulltext_sources::FullTextSettings,
     pub sync_status: SyncState,
     pub sync_conflicts: Vec<SyncConflict>,
     pub web_sync: WebSyncTracker,
@@ -491,13 +503,13 @@ pub struct AppState {
     pub plugins: PluginUiRegistry,
     pub service_status: ServiceStatus,
     /// Last probed Microsoft Word add-in & Browser connector installation status.
-    pub integrations_status: zn_services::IntegrationsStatus,
+    pub integrations_status: zn_engine_ctl::integrations::IntegrationsStatus,
     /// True once at least one background `integrations_status()` probe has finished.
     pub integrations_loaded: bool,
     /// In-flight connector install/uninstall target (`"word"` or `"chrome"`).
     pub integrations_busy: Option<String>,
     /// Active startup reminder banner when Word add-in and/or Browser connector is not installed.
-    pub connector_setup_notice: Option<zn_services::ConnectorSetupNotice>,
+    pub connector_setup_notice: Option<zn_engine_ctl::integrations::ConnectorSetupNotice>,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
     pub pending_window_activate: bool,
     pub duplicate_groups: Vec<DuplicateGroupUi>,
@@ -523,7 +535,7 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fulltext_pdf_finder: Option<FullTextPdfFinder>,
-    proxy_config: zn_services::proxies::ProxyConfig,
+    proxy_config: zn_http_fetch::proxies::ProxyConfig,
     pub cite_preview_text: String,
     pub cite_preview_citation: String,
     pub cite_preview_comparison: Option<ThreeEnginePreview>,
@@ -622,7 +634,7 @@ pub(super) struct CiteRuntimeState {
     pub(super) cite_preview_generation: u64,
     pub(super) cite_preview_request: Option<CitePreviewRequest>,
     pub(super) universal_picker_seq: u64,
-    /// App the open picker was called from (`zn_cite_runtime::normalize_app_id`).
+    /// App the open picker was called from (`zn_doc_cite::normalize_app_id`).
     pub(super) universal_picker_app: Option<String>,
     pub(super) foreground_app_fn: Option<ForegroundAppFn>,
     /// Pastes asked for with **Insert** that have not reached the writing app yet.
@@ -655,9 +667,8 @@ pub(super) struct ServicesRuntimeState {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) bg_services_rx: Option<mpsc::Receiver<BgServicesReady>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) doc_watch_last_poll: Option<std::time::Instant>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) doc_watch_in_flight: HashSet<PathBuf>,
+    /// The citation style and paper-address setting the document watcher was last given.
+    pub(super) cite_watch_settings: (String, bool),
     pub(super) oauth_listener: Option<OAuthCallbackHandle>,
     pub(super) connector_probe_started: bool,
     pub(super) remote_daemon_dialog_id: Option<String>,
@@ -679,9 +690,7 @@ impl Default for ServicesRuntimeState {
             #[cfg(not(target_arch = "wasm32"))]
             bg_services_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
-            doc_watch_last_poll: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            doc_watch_in_flight: HashSet::new(),
+            cite_watch_settings: (String::new(), false),
             oauth_listener: None,
             connector_probe_started: false,
             remote_daemon_dialog_id: None,
@@ -1219,7 +1228,7 @@ impl AppState {
                     .and_then(Path::to_str)
                     .filter(|dir| !dir.is_empty())
                 {
-                    return zn_services::fulltext_sources::FullTextSettings::load_legacy(
+                    return zn_http_fetch::fulltext_sources::FullTextSettings::load_legacy(
                         &zn_db::files::storage::NativeFs,
                         dir,
                     );
@@ -1305,7 +1314,7 @@ impl AppState {
             } else {
                 platform_config_dir("zotero-next-gpui")
                     .as_deref()
-                    .map(zn_services::proxies::ProxyConfig::load)
+                    .map(zn_http_fetch::proxies::ProxyConfig::load)
                     .unwrap_or_default()
             };
             (extra_state, proxy_config)
@@ -1517,11 +1526,11 @@ impl AppState {
                 "Disabled".to_owned()
             },
             cite_rt: CiteRuntimeState::default(),
-            doc_watch: {
-                let mut mgr = zn_services::DocWatchManager::new();
-                mgr.restore_configs(prefs.watched_documents);
-                mgr
-            },
+            watched_documents: prefs.watched_documents,
+            main_window_closed: false,
+            main_window_in_tray: false,
+            watched_note_folders: prefs.watched_note_folders,
+            cite_watch_status: zn_services::CiteWatchStatus::default(),
             services_rt: ServicesRuntimeState::default(),
             reader_default_zoom: prefs.reader_default_zoom,
             reader_appearance: prefs.reader_appearance,
@@ -1573,7 +1582,7 @@ impl AppState {
                 webdav_url: None,
             },
             pending_window_activate: false,
-            integrations_status: zn_services::IntegrationsStatus::default(),
+            integrations_status: zn_engine_ctl::integrations::IntegrationsStatus::default(),
             integrations_loaded: false,
             integrations_busy: None,
             connector_setup_notice: None,
@@ -1676,6 +1685,7 @@ impl AppState {
             state.sync_services_selection();
             state.sync_translator_status_bridge();
             state.sync_watched_folders_service();
+            state.sync_cite_watch();
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2452,6 +2462,7 @@ impl AppState {
                 self.sync_services_selection();
                 self.sync_translator_status_bridge();
                 self.sync_watched_folders_service();
+                self.sync_cite_watch();
                 if self.zotero_local.data_dir.is_empty() {
                     self.refresh_zotero_local_dir();
                 }
@@ -4767,32 +4778,22 @@ impl AppState {
     }
 
     /// Current persisted/active Zotero port compatibility & background service settings.
-    pub fn zotero_compat_settings(&self) -> zn_services::ZoteroCompatSettings {
+    pub fn zotero_compat_settings(&self) -> zn_engine_ctl::zotero_compat::ZoteroCompatSettings {
         self.service_status.zotero_compat.clone()
     }
 
-    /// Update Zotero port compatibility & background service settings live, persist them to disk,
-    /// and sync OS start-at-login registration.
-    pub fn set_zotero_compat_settings(
-        &mut self,
-        settings: zn_services::ZoteroCompatSettings,
-        cx: &mut Context<Self>,
-    ) {
-        self.services.apply_zotero_compat_settings(settings.clone());
-        if let Err(err) = zn_services::save_zotero_compat_settings(&settings) {
-            self.toast(
-                "Could not save Zotero port settings",
-                Some(err.to_string()),
-                ToastKind::Error,
-                cx,
-            );
-        }
+    /// Makes how the system starts Zinc in the background match the settings and what is watched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_registration(&self, cx: &mut Context<Self>) {
         // Telling the system can take a moment, so not on the UI thread.
-        #[cfg(not(target_arch = "wasm32"))]
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let synced = cx
                 .background_executor()
-                .spawn(async { zn_services::on_demand::sync_registration() })
+                .spawn(async {
+                    zn_engine_ctl::zotero_compat::on_demand::sync_registration(
+                        zn_services::on_demand::zotero_on_this_computer,
+                    )
+                })
                 .await;
             let _ = this.update(cx, |st, cx| {
                 if let Err(err) = synced {
@@ -4807,6 +4808,26 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    /// Update Zotero port compatibility & background service settings live, persist them to disk,
+    /// and sync OS start-at-login registration.
+    pub fn set_zotero_compat_settings(
+        &mut self,
+        settings: zn_engine_ctl::zotero_compat::ZoteroCompatSettings,
+        cx: &mut Context<Self>,
+    ) {
+        self.services.apply_zotero_compat_settings(settings.clone());
+        if let Err(err) = zn_engine_ctl::zotero_compat::save_zotero_compat_settings(&settings) {
+            self.toast(
+                "Could not save Zotero port settings",
+                Some(err.to_string()),
+                ToastKind::Error,
+                cx,
+            );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_registration(cx);
         let _ = self.refresh_service_status();
         if !settings.prompt_missing_connectors {
             self.connector_setup_notice = None;
@@ -4855,7 +4876,7 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = check_startup_notice;
-            self.integrations_status = zn_services::integrations_status();
+            self.integrations_status = zn_engine_ctl::integrations::integrations_status();
             self.integrations_loaded = true;
             cx.notify();
             return;
@@ -4866,13 +4887,13 @@ impl AppState {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let probed = cx
                     .background_executor()
-                    .spawn(async move { zn_services::integrations_status() })
+                    .spawn(async move { zn_engine_ctl::integrations::integrations_status() })
                     .await;
                 let _ = this.update(cx, |st, cx| {
                     st.integrations_status = probed;
                     st.integrations_loaded = true;
                     let missing =
-                        zn_services::detect_missing_connectors_for_host(&st.integrations_status);
+                        zn_engine_ctl::integrations::detect_missing_connectors_for_host(&st.integrations_status);
                     if check_startup_notice {
                         if st.zotero_compat_settings().prompt_missing_connectors
                             && !matches!(st.open_dialog, Some(ActiveDialog::FirstRun))
@@ -4918,9 +4939,9 @@ impl AppState {
                     .background_executor()
                     .spawn(async move {
                         if install {
-                            zn_services::install_word_addin()
+                            zn_engine_ctl::integrations::install_word_addin()
                         } else {
-                            zn_services::uninstall_word_addin()
+                            zn_engine_ctl::integrations::uninstall_word_addin()
                         }
                     })
                     .await;
@@ -4932,7 +4953,7 @@ impl AppState {
                             st.integrations_loaded = true;
                             if st.connector_setup_notice.is_some() {
                                 st.connector_setup_notice =
-                                    zn_services::detect_missing_connectors_for_host(
+                                    zn_engine_ctl::integrations::detect_missing_connectors_for_host(
                                         &st.integrations_status,
                                     );
                             }
@@ -4993,9 +5014,9 @@ impl AppState {
                     .background_executor()
                     .spawn(async move {
                         if install {
-                            zn_services::install_browser_connector()
+                            zn_engine_ctl::integrations::install_browser_connector()
                         } else {
-                            zn_services::uninstall_browser_connector()
+                            zn_engine_ctl::integrations::uninstall_browser_connector()
                         }
                     })
                     .await;
@@ -5007,7 +5028,7 @@ impl AppState {
                             st.integrations_loaded = true;
                             if st.connector_setup_notice.is_some() {
                                 st.connector_setup_notice =
-                                    zn_services::detect_missing_connectors_for_host(
+                                    zn_engine_ctl::integrations::detect_missing_connectors_for_host(
                                         &st.integrations_status,
                                     );
                             }
@@ -5061,7 +5082,7 @@ impl AppState {
     /// (used by standalone `--focus-dialog` windows so answering routes back to that daemon).
     pub fn set_remote_integration_dialog(
         &mut self,
-        dlg: zn_services::PendingIntegrationDialog,
+        dlg: zn_engine_ctl::PendingIntegrationDialog,
         cx: &mut Context<Self>,
     ) {
         self.services_rt.remote_daemon_dialog_id = Some(dlg.id.clone());
@@ -5119,8 +5140,8 @@ impl AppState {
         }
         let answer_res = if self.services_rt.remote_daemon_dialog_id.as_deref() == Some(id) {
             self.services_rt.remote_daemon_dialog_id = None;
-            zn_services::answer_remote_daemon_dialog(
-                zn_services::configured_api_port(),
+            zn_engine_ctl::zotero_compat::answer_remote_daemon_dialog(
+                zn_engine_ctl::configured_api_port(),
                 id,
                 secret,
                 result,
@@ -5149,6 +5170,8 @@ impl AppState {
     pub fn stop_services(&mut self) {
         self.services.stop_connector();
         self.services.stop_watched_folders();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.services.stop_cite_watch();
         let _ = self.refresh_service_status();
     }
 
@@ -5208,7 +5231,7 @@ impl AppState {
             return;
         }
 
-        let preferred_port = zn_services::configured_api_port();
+        let preferred_port = zn_engine_ctl::configured_api_port();
         let rebind_req = self.services.prepare_api_port_rebind();
         let in_flight = Arc::clone(&self.services_rt.remote_daemon_poll_in_flight);
 
@@ -5217,7 +5240,7 @@ impl AppState {
             let (remote_dlg, rebound) = cx
                 .background_executor()
                 .spawn(async move {
-                    let remote_dlg = zn_services::poll_remote_daemon_dialog(preferred_port);
+                    let remote_dlg = zn_engine_ctl::zotero_compat::poll_remote_daemon_dialog(preferred_port);
                     let rebound = if remote_dlg.is_none() {
                         rebind_req.and_then(zn_services::ApiRebindRequest::try_bind)
                     } else {
@@ -5333,7 +5356,7 @@ impl AppState {
 
         // 1. Drain HTTP Connector / MCP / Word reveal events. Connector saves pre-warm favicons
         // only while the card setting allows site icon fetches.
-        zn_services::favicon_cache::set_prewarm_enabled(self.card_fetch_site_icons);
+        zn_http_fetch::favicon_cache::set_prewarm_enabled(self.card_fetch_site_icons);
         let events = self.services.drain_events();
         for ev in events {
             match ev {
@@ -5462,7 +5485,10 @@ impl AppState {
         // library for it to serve.
         #[cfg(not(target_arch = "wasm32"))]
         if !self.is_demo && !matches!(self.open_dialog, Some(ActiveDialog::FirstRun)) {
-            zn_services::on_demand::sync_registration_once();
+            zn_engine_ctl::zotero_compat::on_demand::sync_registration_once(
+                || self.watches_while_closed(),
+                zn_services::on_demand::zotero_on_this_computer,
+            );
         }
         if self.services.take_open_cite_picker_requested() {
             self.open_universal_cite_picker(cx);
@@ -5529,7 +5555,7 @@ impl AppState {
             && cfg!(not(test))
             && std::env::var_os("ZN_AUTOMATION").is_none()
             && self.service_status.api_port != 0
-            && self.service_status.api_port != zn_services::configured_api_port()
+            && self.service_status.api_port != zn_engine_ctl::configured_api_port()
         {
             #[cfg(not(target_arch = "wasm32"))]
             self.poll_remote_daemon_and_rebind_async(cx);
@@ -5549,10 +5575,9 @@ impl AppState {
             should_notify = true;
         }
 
-        // 1b4. Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts auto-formatted on save
-        // (throttled to ~1 s; O(1) zero syscalls when no documents are watched).
+        // 1b4. Watched documents and note folders, which a background thread keeps current.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.poll_watched_documents_if_due(cx) {
+        if self.poll_cite_watch(cx) {
             should_notify = true;
         }
 
@@ -6636,7 +6661,7 @@ impl AppState {
                 false,
                 Some(format!(
                     "Clipboard import {}",
-                    &zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms())[..10]
+                    &zn_base::util::format_iso_utc(zn_ops::maintenance::now_ms())[..10]
                 )),
                 cx,
             );

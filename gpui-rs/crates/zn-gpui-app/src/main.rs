@@ -24,10 +24,10 @@ use zn_gpui_app::{
     ImportLibrary, OpenSettings, OpenShortcutHelp, OpenSyncStatus, Quit, StartupError, SyncNow,
     ToggleItemPane, ToggleLayoutEdit, ToggleMenubar, ToggleSidebar, WINDOW_MIN_SIZE, ZincApp,
     build_app_owns_titlebar_drag, build_titlebar_options, build_window_decorations,
-    open_main_window_count,
+    OpeningMainWindows, open_counted_main_window, open_main_window_count,
     single_instance::{self, Claim, Instance},
     sync_native_window_theme, win_native, window_frame,
-    window_open::{self, Attempt},
+    window_open::Attempt,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::{
@@ -476,12 +476,21 @@ fn load_daemon_hotkey_pref() -> (bool, String) {
     load_daemon_hotkey_pref_from(path.as_deref())
 }
 
+/// Keep the documents and note folders in the saved preferences current while no window is open.
+/// Preferences that cannot be read right now change nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_daemon_cite_watch(services: &mut zn_services::ServicesManager) {
+    if let Some(config) = zn_ui_state::backend::saved_cite_watch_config() {
+        services.configure_cite_watch(config);
+    }
+}
+
 /// Without a display a window process would run, and count as showing its dialog, unseen.
 #[cfg(not(target_arch = "wasm32"))]
 fn ensure_display() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     anyhow::ensure!(
-        gpui::guess_compositor() != "headless" || zn_services::on_demand::finds_display(),
+        gpui::guess_compositor() != "headless" || zn_engine_ctl::zotero_compat::on_demand::finds_display(),
         "no display to open a window on"
     );
     Ok(())
@@ -491,12 +500,12 @@ fn ensure_display() -> anyhow::Result<()> {
 /// Ends when it is answered, or when the engine no longer asks.
 #[cfg(not(target_arch = "wasm32"))]
 fn run_prompt_window() {
-    let Ok(key) = std::env::var(zn_services::PROMPT_KEY_ENV) else {
+    let Ok(key) = std::env::var(zn_engine_ctl::zotero_compat::PROMPT_KEY_ENV) else {
         eprintln!("zinc-gpui --confirm-prompt: only Zinc's citation engine starts this");
         std::process::exit(2);
     };
-    let api_port = zn_services::configured_api_port();
-    let Some(prompt) = zn_services::engine_prompt(api_port, &key) else {
+    let api_port = zn_engine_ctl::configured_api_port();
+    let Some(prompt) = zn_engine_ctl::zotero_compat::engine_prompt(api_port, &key) else {
         return;
     };
     win_native::set_process_app_user_model_id(win_native::VELOPACK_AUMID);
@@ -519,7 +528,7 @@ fn run_prompt_window() {
             zn_gpui_app::prompt_window::open_prompt_window(
                 &prompt,
                 move |approved, cx| {
-                    if let Err(err) = zn_services::answer_engine_prompt(
+                    if let Err(err) = zn_engine_ctl::zotero_compat::answer_engine_prompt(
                         api_port, &answer_key, &answer_id, approved,
                     ) {
                         eprintln!("zinc-gpui --confirm-prompt: {err:#}");
@@ -543,7 +552,7 @@ fn run_prompt_window() {
                     let key = key.clone();
                     let open = cx
                         .background_executor()
-                        .spawn(async move { zn_services::engine_prompt(api_port, &key) })
+                        .spawn(async move { zn_engine_ctl::zotero_compat::engine_prompt(api_port, &key) })
                         .await;
                     if open.is_none_or(|open| open.id() != id) {
                         cx.update(|cx| cx.quit());
@@ -558,7 +567,9 @@ fn run_prompt_window() {
 /// Things besides open requests that keep an on-demand engine running.
 #[cfg(not(target_arch = "wasm32"))]
 fn engine_has_work(services: &zn_services::ServicesManager) -> bool {
-    services.has_active_integration_transaction() || zn_services::open_child_windows() > 0
+    services.has_active_integration_transaction()
+        || services.is_watching_documents()
+        || zn_engine_ctl::zotero_compat::open_child_windows() > 0
 }
 
 /// Runs the engine without a window until the desktop app asks for its ports or, when started
@@ -574,9 +585,9 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
         std::process::exit(0);
     }
     let passed = if args.on_demand {
-        zn_services::ListenSockets::from_supervisor()
+        zn_engine_ctl::listen_sockets::ListenSockets::from_supervisor()
     } else {
-        zn_services::ListenSockets::default()
+        zn_engine_ctl::listen_sockets::ListenSockets::default()
     };
     // An app that asks for a library that is gone must not get an empty one.
     let db_path = resolve_default_db_path(args.db, false)
@@ -587,15 +598,19 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
         std::process::exit(2);
     };
 
-    let compat = zn_services::load_zotero_compat_settings();
+    let compat = zn_engine_ctl::zotero_compat::on_demand::engine_settings(
+        zn_engine_ctl::zotero_compat::load_zotero_compat_settings(),
+        zn_ui_state::backend::saved_prefs_watch_documents(),
+        zn_services::on_demand::zotero_on_this_computer,
+    );
     let started_by_os = !passed.is_empty();
     if started_by_os {
         passed.offer();
     } else {
-        match zn_services::on_demand::claim_engine_ports(&compat) {
-            zn_services::on_demand::EnginePorts::Taken => std::process::exit(0),
-            zn_services::on_demand::EnginePorts::Claimed(sockets) => {
-                let api_port = zn_services::configured_api_port();
+        match zn_engine_ctl::zotero_compat::on_demand::claim_engine_ports(&compat) {
+            zn_engine_ctl::zotero_compat::on_demand::EnginePorts::Taken => std::process::exit(0),
+            zn_engine_ctl::zotero_compat::on_demand::EnginePorts::Claimed(sockets) => {
+                let api_port = zn_engine_ctl::configured_api_port();
                 if args.on_demand && api_port != 0 && !sockets.has(api_port) {
                     eprintln!("zinc-gpui --serve: another program uses port {api_port}");
                     std::process::exit(1);
@@ -614,11 +629,11 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     let wake_db = db_path.clone();
     services.set_on_dialog_wake(Box::new(move || {
         ensure_display()?;
-        zn_services::wake_gui_for_dialog(&std::env::current_exe()?, Some(&wake_db))
+        zn_engine_ctl::zotero_compat::wake_gui_for_dialog(&std::env::current_exe()?, Some(&wake_db))
     }));
     if let Err(err) = services.set_on_prompt_wake(Box::new(|key| {
         ensure_display()?;
-        zn_services::open_prompt_window(&std::env::current_exe()?, key)
+        zn_engine_ctl::zotero_compat::open_prompt_window(&std::env::current_exe()?, key)
     })) {
         eprintln!("zinc-gpui --serve: programs cannot ask for access: {err}");
     }
@@ -629,6 +644,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     }
 
     let prefs_path = zn_ui_state::backend::prefs_path();
+    configure_daemon_cite_watch(&mut services);
     let mut last_prefs_mtime = prefs_path
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -644,12 +660,12 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     let mut pref_check_ticks: u8 = 0;
     let idle_limit = args
         .on_demand
-        .then(zn_services::on_demand::idle_limit);
+        .then(zn_engine_ctl::zotero_compat::on_demand::idle_limit);
 
     while !services.handoff_requested() {
         if hotkey.as_ref().is_some_and(|h| h.take_triggered())
             && let Ok(exe) = std::env::current_exe()
-            && let Err(err) = zn_services::spawn_cite_picker(&exe, Some(&db_path))
+            && let Err(err) = zn_engine_ctl::zotero_compat::spawn_cite_picker(&exe, Some(&db_path))
         {
             eprintln!("zinc-gpui --serve: failed to spawn citation picker: {err}");
         }
@@ -663,7 +679,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
                     // The OS has its own handle to sockets it passed: clients that connect from
                     // now on wait there for the next engine.
                     if started_by_os {
-                        zn_services::on_demand::listen_again_after_exit();
+                        zn_engine_ctl::zotero_compat::on_demand::listen_again_after_exit();
                     }
                     break;
                 }
@@ -690,6 +706,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
                 .and_then(|m| m.modified().ok());
             if current_mtime != last_prefs_mtime {
                 last_prefs_mtime = current_mtime;
+                configure_daemon_cite_watch(&mut services);
                 let (next_enabled, next_shortcut) = load_daemon_hotkey_pref();
                 if next_enabled != hotkey_enabled || next_shortcut != hotkey_shortcut {
                     hotkey_enabled = next_enabled;
@@ -707,6 +724,9 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
+    // The desktop app watches documents itself.
+    services.stop_cite_watch();
+
     // Release the OS global hotkey cleanly before the desktop app re-registers it.
     drop(hotkey);
 
@@ -720,7 +740,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     }
     if services.handoff_requested() {
         // The app that asked has the ports next, not the OS.
-        zn_services::on_demand::keep_ports_after_exit();
+        zn_engine_ctl::zotero_compat::on_demand::keep_ports_after_exit();
     }
 
     services.close_ports();
@@ -736,9 +756,9 @@ fn handoff_to_headless_daemon(state: &gpui::Entity<AppState>, db_path: &str, cx:
     }
     state.update(cx, |s, _| s.stop_services());
     // The engine started here has the ports next, not the OS.
-    zn_services::on_demand::keep_ports_after_exit();
+    zn_engine_ctl::zotero_compat::on_demand::keep_ports_after_exit();
     if let Ok(exe) = std::env::current_exe()
-        && let Err(err) = zn_services::spawn_headless_daemon(&exe, Some(trimmed))
+        && let Err(err) = zn_engine_ctl::zotero_compat::spawn_headless_daemon(&exe, Some(trimmed))
     {
         log::warn!("zinc-gpui: failed to spawn headless daemon on close: {err}");
     }
@@ -751,7 +771,7 @@ fn spawn_edge_sidebar_after_handoff(db_path: &str) {
         return;
     }
     if let Ok(exe) = std::env::current_exe()
-        && let Err(err) = zn_services::spawn_edge_sidebar(&exe, Some(trimmed))
+        && let Err(err) = zn_engine_ctl::zotero_compat::spawn_edge_sidebar(&exe, Some(trimmed))
     {
         log::warn!("zinc-gpui: failed to spawn standalone edge sidebar on close: {err}");
     }
@@ -1043,7 +1063,7 @@ fn launch_standalone_edge_sidebar(
     let state_poll = app_state;
     let windows_poll = windows;
     let quit_poll = explicit_quit;
-    let api_port = zn_services::configured_api_port();
+    let api_port = zn_engine_ctl::configured_api_port();
     cx.spawn(async move |cx| {
         let started_at = std::time::Instant::now();
         let mut last_desktop_probe = started_at;
@@ -1071,7 +1091,7 @@ fn launch_standalone_edge_sidebar(
                 last_desktop_probe = std::time::Instant::now();
                 let desktop_running = cx
                     .background_executor()
-                    .spawn(async move { zn_services::is_desktop_app_running(api_port) })
+                    .spawn(async move { zn_engine_ctl::zotero_compat::is_desktop_app_running(api_port) })
                     .await;
                 if desktop_running {
                     cx.update(|cx| {
@@ -1283,7 +1303,7 @@ fn open_main_window(
     let allow_background_handoff = setup.allow_background_handoff;
     let span = telemetry::TraceSpan::start("open_window_create", "")
         .with_slow_warn(std::time::Duration::from_millis(250));
-    window_open::open_window(vec![attempt], cx, move |opened, cx| {
+    open_counted_main_window(vec![attempt], cx, move |opened, cx| {
         drop(span);
         let window = opened
             .map_err(|err| log::warn!("zinc-gpui: failed to open the main window: {err:#}"))
@@ -1343,6 +1363,21 @@ fn wire_main_window(
             .detach();
     });
 
+    // While Zinc runs on with its window closed (macOS) or in the tray, only what the user allowed
+    // for that is refreshed.
+    let open = open_main_window_count(cx);
+    app_state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
+    let _ = window.update(cx, |_view, window, cx| {
+        let state = app_state.clone();
+        cx.observe_window_activation(window, move |_, window, cx| {
+            if window.is_window_active() {
+                let open = open_main_window_count(cx);
+                state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
+            }
+        })
+        .detach();
+    });
+
     // Closing the window saves a note edit still waiting for its save delay, saves the
     // window frame, and handles background-service handoff or minimize-to-tray (unless
     // the user explicitly triggered Quit).
@@ -1379,7 +1414,7 @@ fn wire_main_window(
                 let (bg_mode, db_path, keep_edge_tab) = {
                     let st = state_close.read(cx);
                     let mode = if st.has_pending_startup_work() {
-                        zn_services::load_zotero_compat_settings().background_mode
+                        zn_engine_ctl::zotero_compat::load_zotero_compat_settings().background_mode
                     } else {
                         st.zotero_compat_settings().background_mode
                     };
@@ -1393,9 +1428,18 @@ fn wire_main_window(
                 let tray_active = app_view
                     .upgrade()
                     .is_some_and(|v| v.read(cx).has_active_tray());
+                // Watched documents and note folders stay current after the window closes. On
+                // macOS the app itself keeps running then.
+                let watching = !cfg!(target_os = "macos")
+                    && state_close.read(cx).watches_while_closed();
+                let minimize_to_tray = |window: &mut Window, cx: &mut App| {
+                    window.minimize_window();
+                    let open = open_main_window_count(cx);
+                    state_close.update(cx, |st, _| st.set_main_windows(open, Some(true)));
+                };
 
                 match bg_mode {
-                    zn_services::BackgroundServiceMode::HeadlessDaemon => {
+                    zn_engine_ctl::zotero_compat::BackgroundServiceMode::HeadlessDaemon => {
                         close_auxiliary_windows(cx);
                         handoff_to_headless_daemon(&state_close, &db_path, cx);
                         if keep_edge_tab {
@@ -1404,9 +1448,9 @@ fn wire_main_window(
                         quit_after_background_handoff(cx);
                         true
                     }
-                    zn_services::BackgroundServiceMode::SystemTray => {
+                    zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray => {
                         if tray_active {
-                            window.minimize_window();
+                            minimize_to_tray(window, cx);
                             false
                         } else {
                             close_auxiliary_windows(cx);
@@ -1418,12 +1462,13 @@ fn wire_main_window(
                             true
                         }
                     }
-                    zn_services::BackgroundServiceMode::Off => {
+                    zn_engine_ctl::zotero_compat::BackgroundServiceMode::Off => {
                         if tray_active {
-                            window.minimize_window();
+                            minimize_to_tray(window, cx);
                             false
-                        } else if zn_services::on_demand::engine_start()
-                            == zn_services::on_demand::EngineStart::AtLogin
+                        } else if watching
+                            || zn_engine_ctl::zotero_compat::on_demand::engine_start()
+                                == zn_engine_ctl::zotero_compat::on_demand::EngineStart::AtLogin
                         {
                             // Apps may use the engine while Zinc is closed, and this computer
                             // cannot start it for them.
@@ -2164,7 +2209,7 @@ fn finish_startup_with_state(
                                             .then_some(trimmed);
                                         if let Ok(exe) = std::env::current_exe()
                                             && let Err(err) =
-                                                zn_services::spawn_edge_sidebar(&exe, db_opt)
+                                                zn_engine_ctl::zotero_compat::spawn_edge_sidebar(&exe, db_opt)
                                         {
                                             log::warn!(
                                                 "zinc-gpui --cite-picker: failed to spawn edge sidebar on dock: {err}"
@@ -2254,8 +2299,8 @@ fn finish_startup_with_state(
         app_state.update(cx, |st, _| st.suppress_startup_connector_prompt());
         let shortcuts = app_state.read(cx).shortcuts.clone();
         zn_gpui_app::apply_app_shortcuts(cx, &shortcuts);
-        let api_port = zn_services::configured_api_port();
-        let initial_remote = zn_services::poll_remote_daemon_dialog(api_port);
+        let api_port = zn_engine_ctl::configured_api_port();
+        let initial_remote = zn_engine_ctl::zotero_compat::poll_remote_daemon_dialog(api_port);
         let initial_kind = initial_remote
             .as_ref()
             .map(|d| d.kind.clone())
@@ -2489,6 +2534,19 @@ fn finish_startup_with_state(
             // after it was closed (`reopen_main_window`), and the poll loop below follows it.
             let main_window = std::rc::Rc::new(std::cell::Cell::new(window));
             if let Ok(view) = window.update(cx, |_view, _window, cx| cx.entity()) {
+                // Any main window counts, also further ones, in whichever order they open
+                // and close, and while they are still opening.
+                let state = app_state.downgrade();
+                let count_windows = move |cx: &mut App| {
+                    let open = open_main_window_count(cx);
+                    let _ = state.update(cx, |s, _| s.set_main_windows(open, None));
+                };
+                let count = count_windows.clone();
+                cx.on_window_closed(move |cx, _| count(cx)).detach();
+                let count = count_windows.clone();
+                cx.observe_global::<OpeningMainWindows>(count).detach();
+                cx.observe_new(move |_: &mut ZincApp, _, cx| cx.defer(count_windows.clone()))
+                    .detach();
                 cx.set_global(MainWindow {
                     setup: main_setup,
                     view,
@@ -2529,8 +2587,10 @@ fn finish_startup_with_state(
             if started_in_tray {
                 let _span = telemetry::TraceSpan::start("window_activate_lift", "tray")
                     .with_slow_warn(std::time::Duration::from_millis(100));
-                let _ = window.update(cx, |_view, window, _cx| {
+                let _ = window.update(cx, |_view, window, cx| {
                     window.minimize_window();
+                    let open = open_main_window_count(cx);
+                    app_state.update(cx, |st, _| st.set_main_windows(open, Some(true)));
                 });
                 win_native::apply_window_icon();
                 sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());
@@ -2916,16 +2976,16 @@ fn main() {
     }
 
     if launch.cite_picker && !launch.demo && !is_automation {
-        let api_port = zn_services::configured_api_port();
-        if zn_services::request_running_app_open_cite_picker(api_port) {
+        let api_port = zn_engine_ctl::configured_api_port();
+        if zn_engine_ctl::zotero_compat::request_running_app_open_cite_picker(api_port) {
             telemetry::trace_mark("cite_picker_ipc_wake", "ok");
             return;
         }
     }
 
     if launch.edge_sidebar && !launch.demo && !is_automation {
-        let api_port = zn_services::configured_api_port();
-        if zn_services::is_desktop_app_running(api_port) {
+        let api_port = zn_engine_ctl::configured_api_port();
+        if zn_engine_ctl::zotero_compat::is_desktop_app_running(api_port) {
             telemetry::trace_mark("edge_sidebar_desktop_active", "skip");
             return;
         }
@@ -2939,11 +2999,11 @@ fn main() {
         && !launch.edge_sidebar
     {
         zn_updater::update_marker::clear();
-        zn_services::on_demand::manage_registration();
+        zn_engine_ctl::zotero_compat::on_demand::manage_registration();
         // Without a library no server starts, and nobody would answer on the ports.
         if resolved_db_path.is_some() {
             let _span = telemetry::TraceSpan::start("take_over_ports", "");
-            zn_services::on_demand::take_over_ports(&zn_services::load_zotero_compat_settings());
+            zn_engine_ctl::zotero_compat::on_demand::take_over_ports(&zn_engine_ctl::zotero_compat::load_zotero_compat_settings());
         }
     }
 

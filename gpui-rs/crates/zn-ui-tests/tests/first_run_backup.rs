@@ -13,7 +13,7 @@ use zn_base::traits::SqlBackend;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_ui_state::backend::{first_run, library_backup};
 use zn_ui_state::{ActiveDialog, AppState};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 fn db_path(fixture: &TempLibraryFixture) -> String {
     fixture.db_path.to_string_lossy().into_owned()

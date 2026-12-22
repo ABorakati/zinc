@@ -2,9 +2,8 @@ use std::collections::HashMap;
 
 use gpui::{Pixels, Point};
 use serde::{Deserialize, Serialize};
-pub use zn_services::{
-    ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict,
-};
+pub use zn_services::{ConflictResolution, OAuthCallbackPayload, SyncConflict};
+pub use zn_http_fetch::FullTextJobProgress;
 use zn_ui_theme::tokens::{
     BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
     FontChoice, ItemHeaderStyle, JournalColorStyle, SectionHeaderStyle, ThemeMode, TitleFontChoice,
@@ -474,11 +473,11 @@ pub struct ServiceStatus {
     pub connector_running: bool,
     pub connector_port: u16,
     pub api_port: u16,
-    pub zotero_port_state: zn_services::ZoteroPortState,
+    pub zotero_port_state: zn_engine_ctl::zotero_compat::ZoteroPortState,
     pub word_processor_running: bool,
     pub word_processor_port: u16,
-    pub word_processor_port_state: zn_services::ZoteroPortState,
-    pub zotero_compat: zn_services::ZoteroCompatSettings,
+    pub word_processor_port_state: zn_engine_ctl::zotero_compat::ZoteroPortState,
+    pub zotero_compat: zn_engine_ctl::zotero_compat::ZoteroCompatSettings,
     pub mcp_enabled: bool,
     pub translator_count: usize,
     pub citeproc_ready: bool,
@@ -1073,9 +1072,9 @@ pub enum ActiveDialog {
         name: String,
     },
     /// In-app confirmation before a local API request opens an executable or script attachment.
-    ConfirmProgramOpen(zn_services::PendingProgramOpen),
+    ConfirmProgramOpen(zn_engine_ctl::PendingProgramOpen),
     /// In-app confirmation before pairing a local client or browser extension with the API token.
-    ConfirmClientPairing(zn_services::PendingClientPairing),
+    ConfirmClientPairing(zn_engine_ctl::PendingClientPairing),
     CustomizeCards,
     ImportFile,
     ExportLibrary {
@@ -1132,7 +1131,7 @@ pub enum ActiveDialog {
         keys: Vec<String>,
         action: BulkEdit,
     },
-    IntegrationDialog(zn_services::PendingIntegrationDialog),
+    IntegrationDialog(zn_engine_ctl::PendingIntegrationDialog),
     ReferenceUpdates,
     DocumentScanner,
     /// Cross-platform in-app modal to rename one attachment file in place.
@@ -1327,7 +1326,7 @@ pub struct PersistedPrefs {
     #[serde(default)]
     pub openurl_resolver: String,
     #[serde(default)]
-    pub fulltext_settings: Option<zn_services::fulltext_sources::FullTextSettings>,
+    pub fulltext_settings: Option<zn_http_fetch::fulltext_sources::FullTextSettings>,
     /// Order of the item right-click menu's entries (ids, top to bottom). Empty means the default
     /// order; older preference files have no such field.
     #[serde(default)]
@@ -1349,13 +1348,13 @@ pub struct PersistedPrefs {
     #[serde(default = "default_universal_picker_hotkey")]
     pub universal_picker_hotkey: String,
     #[serde(default)]
-    pub universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
+    pub universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub universal_picker_last_format: Option<zn_cite_runtime::UniversalCiteFormat>,
+    pub universal_picker_last_format: Option<zn_doc_cite::UniversalCiteFormat>,
     /// Formats the user picked in place of the usual one, by the app they were citing in.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub universal_picker_app_formats:
-        std::collections::BTreeMap<String, zn_cite_runtime::UniversalCiteFormat>,
+        std::collections::BTreeMap<String, zn_doc_cite::UniversalCiteFormat>,
     #[serde(default = "default_universal_picker_latex_command")]
     pub universal_picker_latex_command: String,
     #[serde(default)]
@@ -1366,7 +1365,10 @@ pub struct PersistedPrefs {
     pub edge_cite_sidebar_width: f32,
     /// Watched `.docx` / `.odt` / `.rtf` / `.md` manuscripts refreshed automatically on save.
     #[serde(default)]
-    pub watched_documents: Vec<zn_services::DocWatchConfig>,
+    pub watched_documents: Vec<zn_doc_cite::DocWatchConfig>,
+    /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
+    #[serde(default)]
+    pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
     /// Settings > Read Aloud. Older preference files have no such field.
     #[serde(default)]
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
@@ -1380,6 +1382,23 @@ pub struct PersistedPrefs {
     pub semantic_index_pdf_chunks: bool,
     #[serde(default)]
     pub semantic_endpoint_url: String,
+}
+
+impl PersistedPrefs {
+    /// What to watch, for the background engine that runs while Zinc is closed.
+    pub fn cite_watch_config(&self) -> zn_services::CiteWatchConfig {
+        zn_services::CiteWatchConfig {
+            documents: self
+                .watched_documents
+                .iter()
+                .filter(|doc| doc.while_closed)
+                .cloned()
+                .collect(),
+            folders: self.watched_note_folders.clone(),
+            default_style: self.cite_style.clone(),
+            include_paper_urls: self.cite_paper_article_urls,
+        }
+    }
 }
 
 impl Default for PersistedPrefs {
@@ -1462,7 +1481,7 @@ impl Default for PersistedPrefs {
             watched_folders: zn_services::WatchedFoldersSettings::default(),
             universal_picker_hotkey_enabled: true,
             universal_picker_hotkey: default_universal_picker_hotkey(),
-            universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat::PlainText,
+            universal_picker_default_format: zn_doc_cite::UniversalCiteFormat::PlainText,
             universal_picker_last_format: None,
             universal_picker_app_formats: Default::default(),
             universal_picker_latex_command: default_universal_picker_latex_command(),
@@ -1470,6 +1489,7 @@ impl Default for PersistedPrefs {
             universal_picker_edge_tab_enabled: false,
             edge_cite_sidebar_width: default_edge_cite_sidebar_width(),
             watched_documents: Vec::new(),
+            watched_note_folders: Vec::new(),
             read_aloud: crate::read_aloud::ReadAloudPrefs::default(),
             last_seen_version: None,
             semantic_search_enabled: true,

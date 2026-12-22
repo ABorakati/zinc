@@ -11,7 +11,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
     WindowOptions, div, prelude::*, px, size,
 };
-use zn_services::PendingPrompt;
+use zn_engine_ctl::PendingPrompt;
 use zn_ui_theme::{ButtonVariant, ThemeTokens, button, icon};
 
 use crate::window_open::{self, Attempt};
@@ -254,7 +254,7 @@ mod tests {
     use std::rc::Rc;
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use zn_services::PendingClientPairing;
+    use zn_engine_ctl::PendingClientPairing;
 
     use super::*;
 

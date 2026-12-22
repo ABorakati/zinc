@@ -14,8 +14,5 @@ unicode-normalization.workspace = true
 memchr.workspace = true
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 
-[dev-dependencies]
-zn-sync = { path = "../zn-sync" }
-
 [lints]
 workspace = true

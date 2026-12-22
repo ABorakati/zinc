@@ -22,7 +22,7 @@ use serde_json::Value;
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Map, json};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_server::{HttpServer, Request, Response};
+use zn_http_server::{HttpServer, Request, Response};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::error::{CoreError, CoreResult};
 #[cfg(not(target_arch = "wasm32"))]
@@ -32,12 +32,13 @@ use zn_base::types::{ApiRequest, ApiResponse};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::netguard::ParsedUrl;
 #[cfg(not(target_arch = "wasm32"))]
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
 use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine,
-    CiteSessionKey, ScanDocumentKind, ScanDocumentOptions, StyleDownloadError,
-    UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, csl_locale_xml,
-    encode_zn_cite_href, normalize_latex_command, preview_document_bytes,
-    refresh_clipboard_citations, resolve_style_xml, scan_document_bytes, search_styles,
+    CiteRuntime, CiteSessionKey, StyleDownloadError, csl_locale_xml, resolve_style_xml,
+    search_styles,
+};
+use zn_doc_cite::{
+    ScanDocumentKind, ScanDocumentOptions, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, encode_zn_cite_href, normalize_latex_command, preview_document_bytes, refresh_clipboard_citations, scan_document_bytes, format_universal_cluster,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_connector::connector::handlers::{
@@ -81,38 +82,26 @@ use zn_zport::bbt_rpc::{handle_bbt_request, handle_rpc, rpc_parse_error};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::bbt_service::{handle_bbt_api, fill_stored_citation_keys, AppBbtHost};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::doc_watch_service::{has_office_lock_file, scan_output_path, write_scan_output};
+use zn_doc_cite::doc_watch_service::{has_office_lock_file, scan_output_path, write_scan_output};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cite_items::{citable_item, ensure_item_citekey, load_citable_items, resolve_cite_item};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_client::{UreqHttpBackend, percent_encode};
+use zn_http_fetch::http_client::{UreqHttpBackend, percent_encode};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::base64::encode_base64;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::sha256::Sha256;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::integrations::handle_integrations_api;
+use zn_engine_ctl::integrations::handle_integrations_api;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::PendingPrompt;
+use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen};
 
 #[cfg(target_arch = "wasm32")]
 use zn_cite_runtime as _;
 #[cfg(target_arch = "wasm32")]
 use zn_core as _;
-
-/// Standard Zotero / Zinc local connector port.
-pub const DEFAULT_CONNECTOR_PORT: u16 = 23119;
-
-/// Standard Zinc local API port (Word COM add-in, Office.js add-in, connector native host).
-pub const DEFAULT_API_PORT: u16 = 23120;
-
-/// Resolve the preferred API port from `ZN_PORT`, defaulting to [`DEFAULT_API_PORT`].
-pub fn configured_api_port() -> u16 {
-    std::env::var("ZN_PORT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .unwrap_or(DEFAULT_API_PORT)
-}
-
 
 /// Live UI selection & reveal snapshot shared across GPUI and both loopback listeners (`23119` & `23120`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -806,9 +795,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
                 .map(normalize_latex_command)
                 .unwrap_or_else(|| "\\cite".to_owned()),
         };
-        let rendered = self
-            .runtime
-            .format_universal_cluster(&items_json, &cluster_items, &opts)
+        let rendered = format_universal_cluster(&*self.runtime, &items_json, &cluster_items, &opts)
             .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
         let zn_cite_href =
             (format == UniversalCiteFormat::Formatted).then(|| encode_zn_cite_href(&cluster_items));
@@ -926,7 +913,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             input_path.as_deref(),
             &bytes,
             &library_items,
-            &self.runtime,
+            &*self.runtime,
             &options,
         )
         .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
@@ -997,7 +984,7 @@ impl BibliographyFormatter for CiteBibliographyFormatter {
             include_bibliography: req.include_bibliography,
         };
         let refreshed =
-            refresh_clipboard_citations(plain_in, html_in, &library_items, &self.runtime, &options)
+            refresh_clipboard_citations(plain_in, html_in, &library_items, &*self.runtime, &options)
                 .map_err(|e| CoreError::InvalidInput(format!("{e:#}")))?;
 
         Ok(RefreshRichFormatted {
@@ -1033,17 +1020,6 @@ pub struct TranslatorStatusSnapshot {
     pub prefer_site_translators: bool,
 }
 
-/// An in-app confirmation request emitted when a local API caller asks to open an executable or
-/// script attachment (`POST /api/attachments/:key/open-external`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingProgramOpen {
-    pub id: String,
-    pub attachment_key: String,
-    pub title: String,
-    pub path: String,
-}
-
 /// Outcome of asking the Zinc desktop UI to confirm opening a program or script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramOpenDecision {
@@ -1053,17 +1029,6 @@ pub enum ProgramOpenDecision {
     NoUiAttached,
     /// The engine asked recently and was not approved, so it does not ask again yet.
     CoolingDown,
-}
-
-/// An in-app one-time pairing prompt emitted when an extension or local client calls
-/// `POST /api/auth/pair`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingClientPairing {
-    pub id: String,
-    pub client_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<String>,
 }
 
 /// Outcome of asking the Zinc desktop UI to approve a one-time client pairing request.
@@ -1098,7 +1063,7 @@ pub struct UiSelectionState {
     zotero_local_api_enabled: AtomicBool,
     /// What the servers sharing this state are doing, for the on-demand engine's idle exit.
     #[cfg(not(target_arch = "wasm32"))]
-    activity: Arc<crate::engine_activity::EngineActivity>,
+    activity: Arc<zn_engine_ctl::engine_activity::EngineActivity>,
     /// Whether this server belongs to the headless background daemon (vs. interactive app).
     is_daemon: AtomicBool,
     /// Set by `POST /api/internal/handoff` when an interactive app asks the daemon to yield ports.
@@ -1147,7 +1112,7 @@ impl Default for UiSelectionState {
             translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
             ui_theme: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
-            access_token: Mutex::new(crate::local_auth::resolve_server_token()),
+            access_token: Mutex::new(zn_engine_ctl::local_auth::resolve_server_token()),
             #[cfg(not(target_arch = "wasm32"))]
             prompts: PromptGate::default(),
             zotero_local_api_enabled: AtomicBool::new(true),
@@ -1187,7 +1152,7 @@ impl UiSelectionState {
     /// Verifies a caller-supplied bearer token in constant time.
     pub fn verify_access_token(&self, candidate: &str) -> bool {
         let expected = self.access_token.lock().unwrap_or_else(|e| e.into_inner());
-        crate::local_auth::verify_token(&expected, candidate)
+        zn_engine_ctl::local_auth::verify_token(&expected, candidate)
     }
 
     /// Polls for a pending executable/script open confirmation prompt from the local API.
@@ -1521,7 +1486,7 @@ impl UiSelectionState {
 
     /// What the servers sharing this state are doing.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn activity(&self) -> &Arc<crate::engine_activity::EngineActivity> {
+    pub fn activity(&self) -> &Arc<zn_engine_ctl::engine_activity::EngineActivity> {
         &self.activity
     }
 
@@ -1706,7 +1671,7 @@ pub(crate) struct Listening {
 impl Listening {
     /// Listens on `127.0.0.1:<port>`, on the socket the supervisor passed for it if there is one.
     fn on(port: u16) -> Result<Self> {
-        let socket = crate::listen_sockets::listen_on(port)?;
+        let socket = zn_engine_ctl::listen_sockets::listen_on(port)?;
         let copy = socket.try_clone()?;
         Ok(Self {
             server: Arc::new(HttpServer::new(socket)?),
@@ -1990,7 +1955,7 @@ impl ConnectorServerHandle {
             .into_iter()
             .flatten()
         {
-            if crate::listen_sockets::ends_within(&handle, limit) {
+            if zn_engine_ctl::listen_sockets::ends_within(&handle, limit) {
                 let _ = handle.join();
             } else {
                 log::warn!("zn-services: leaving an HTTP server that does not end");
@@ -2213,7 +2178,7 @@ impl crate::ServicesManager {
 #[cfg(not(target_arch = "wasm32"))]
 mod prompts;
 #[cfg(not(target_arch = "wasm32"))]
-pub use prompts::{PendingPrompt, PromptWake};
+pub use prompts::PromptWake;
 #[cfg(not(target_arch = "wasm32"))]
 use prompts::{PromptGate, PromptOutcome};
 
@@ -3851,7 +3816,7 @@ fn non_empty_str<'a>(value: Option<&'a Value>) -> Option<&'a str> {
 fn prewarm_saved_item_favicon(data: &Value, hints: &AddUrlHints) {
     let url = non_empty_str(data.get("url")).or(hints.url.as_deref());
     let doi = non_empty_str(data.get("DOI")).or(hints.doi.as_deref());
-    crate::favicon_cache::prewarm_favicon_for_url(url, doi, hints.fav_icon_url.as_deref());
+    zn_http_fetch::favicon_cache::prewarm_favicon_for_url(url, doi, hints.fav_icon_url.as_deref());
 }
 
 /// `POST /connector/saveItems`: one favicon pre-warm per saved item, using the item's own
@@ -3863,7 +3828,7 @@ fn prewarm_saved_items_favicons(payload: &Value, items: &[Value]) {
         let icon = non_empty_str(item.get("favIconUrl"))
             .or_else(|| non_empty_str(item.get("faviconUrl")))
             .or(shared_icon);
-        crate::favicon_cache::prewarm_favicon_for_url(
+        zn_http_fetch::favicon_cache::prewarm_favicon_for_url(
             non_empty_str(item.get("url")),
             non_empty_str(item.get("DOI")),
             icon,
@@ -8423,7 +8388,7 @@ mod worker_pool_tests {
                     .unwrap()
                     .recv_timeout(Duration::from_secs(20))
                     .expect("window");
-                let prompt = crate::engine_prompt(port, &key).expect("question");
+                let prompt = zn_engine_ctl::zotero_compat::engine_prompt(port, &key).expect("question");
                 let PendingPrompt::ClientPairing(pairing) = &prompt else {
                     panic!("{prompt:?}");
                 };
@@ -8441,7 +8406,7 @@ mod worker_pool_tests {
                         .expect("answer without the key");
                     assert_eq!(refused.status().as_u16(), 403);
                 }
-                assert!(crate::engine_prompt(port, &token).is_none());
+                assert!(zn_engine_ctl::zotero_compat::engine_prompt(port, &token).is_none());
 
                 let approved = agent
                     .post(&format!("{base}/api/internal/prompt"))
@@ -8459,7 +8424,7 @@ mod worker_pool_tests {
             let body: Value =
                 serde_json::from_str(&answer.body_mut().read_to_string().unwrap()).unwrap();
             assert_eq!(body["token"].as_str(), Some(token.as_str()));
-            assert!(crate::engine_prompt(port, &key).is_none(), "nothing is open");
+            assert!(zn_engine_ctl::zotero_compat::engine_prompt(port, &key).is_none(), "nothing is open");
         });
         assert!(keys.lock().unwrap().try_recv().is_err(), "one window for one question");
 

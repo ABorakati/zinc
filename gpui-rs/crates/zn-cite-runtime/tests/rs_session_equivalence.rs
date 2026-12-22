@@ -8,10 +8,10 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use zn_cite_runtime::{
-    BibliographyDetail, CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime,
-    CiteRuntimeEngine, CiteSessionErrorKind, CiteSessionKey, CiteSessionUpdate, ClusterRef,
-    session_error_kind,
+    BibliographyDetail, CiteRuntime, CiteSessionErrorKind, CiteSessionKey, CiteSessionUpdate,
+    ClusterRef, session_error_kind,
 };
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
 
 const APA: &str = include_str!("fixtures/apa.csl");
 const VANCOUVER: &str = include_str!("fixtures/vancouver.csl");

@@ -13,7 +13,8 @@ use gpui::{
 };
 use zn_ui_list::ItemsPaneView;
 use zn_ui_state::{AppState, GroupBy, MenuAction, PersistedPrefs, PopupMenuItem, ViewMode};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_large_library};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::seed_large_library;
 
 const ITEMS: usize = 120;
 

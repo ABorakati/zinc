@@ -22,6 +22,8 @@ zn-io.workspace = true
 zn-connector.workspace = true
 zn-plugin-sup.workspace = true
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-cite-format = { path = "../zn-cite-format" }
+zn-doc-cite = { path = "../zn-doc-cite" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -31,7 +33,7 @@ html5ever = "0.40"
 wasmtime.workspace = true
 ureq.workspace = true
 # Plugin secrets at rest: XChaCha20-Poly1305 over an HKDF-SHA256 per-plugin key.
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11"
 hkdf = "0.12"
 sha2 = "0.10"
 getrandom = "0.3"
@@ -43,6 +45,7 @@ wit-parser = { version = "0.263", optional = true }
 wasm-encoder = "0.263"
 wit-component = "0.263"
 wit-parser = "0.263"
+zn-test-fixtures = { path = "../zn-test-fixtures" }
 # Per-user master key in the operating system's credential store (Windows Credential Manager
 # and macOS Keychain; Linux falls back deterministically to the 0600 `master.key` file so it
 # never hits `keyring`'s ephemeral in-memory mock backend).

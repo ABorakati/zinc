@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use zn_connector::connector::session::SessionManager;
 
-use super::ListenSockets;
+use zn_engine_ctl::listen_sockets::ListenSockets;
 use crate::connector_server::{ConnectorServerConfig, ConnectorServerHandle, UiSelectionState};
 use crate::word_processor_server::{WordProcessorServerConfig, WordProcessorServerHandle};
 

@@ -17,7 +17,7 @@ use zn_db::db::collections::{CreateCollectionOptions, create_collection};
 use zn_db::db::items::get_item_detail;
 use zn_ui_list::ItemsPaneView;
 use zn_ui_state::{AppState, LibraryView, ToastKind};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const COL_KEY: &str = "COLIDENT";
 const ALPHA_DOI: &str = "10.1000/alpha-paper";

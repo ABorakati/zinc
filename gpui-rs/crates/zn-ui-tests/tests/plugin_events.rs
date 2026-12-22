@@ -12,7 +12,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use zn_ui_state::{
     AppState, EventOutcome, PluginEventReport, ToastKind, PLUGIN_EVENT_PUMP_IDLE_MS,
 };
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_wasm_runtime::{PluginEvent, TimerKind};
 
 struct Rig<'a> {

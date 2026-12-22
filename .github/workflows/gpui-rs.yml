@@ -40,9 +40,10 @@ on:
       targets:
         description: >-
           Optional comma-separated targets to run on demand: all (default), or any combination of
-          windows, windows-portable, macos, linux, wasm (e.g. "windows-portable", "windows", "macos", "wasm").
+          windows, windows-portable, macos, linux, linux-portable, wasm (e.g. "windows-portable", "windows", "wasm").
           "windows-portable" cross-compiles a fast non-LTO Windows portable ZIP via cargo-xwin on Ubuntu
           (skipping tests, Word add-in, and Velopack Setup.exe) for rapid UI testing.
+          "linux-portable" builds a fast non-LTO Linux x64 .tar.gz (skipping tests, AppImage, and Velopack).
           Explicitly including "wasm" builds and uploads the standalone WASM browser app artifact.
           Releases (release_tag) always require all desktop targets.
         required: false
@@ -86,6 +87,7 @@ jobs:
       macos_package: ${{ steps.check.outputs.macos_package }}
       run_package_wasm: ${{ steps.check.outputs.run_package_wasm }}
       run_package_win_portable: ${{ steps.check.outputs.run_package_win_portable }}
+      run_package_linux_portable: ${{ steps.check.outputs.run_package_linux_portable }}
       update_pubkey: ${{ steps.pubkey.outputs.update_pubkey }}
     steps:
       # The release job signs the update package list and checks out nothing, so it gets the committed public key from
@@ -125,6 +127,7 @@ jobs:
 
           want_windows=0
           want_win_portable=0
+          want_linux_portable=0
           want_macos=0
           want_linux=0
           want_wasm=0
@@ -147,6 +150,9 @@ jobs:
               windows-portable|win-portable|fast-portable)
                 want_win_portable=1
                 ;;
+              linux-portable)
+                want_linux_portable=1
+                ;;
               macos|mac|osx|macos-latest)
                 want_macos=1
                 ;;
@@ -157,7 +163,7 @@ jobs:
                 want_wasm=1; explicit_wasm=1
                 ;;
               *)
-                echo "::error::Unknown target '$tok' in inputs.targets. Allowed: all, windows, windows-portable, macos, linux, wasm."
+                echo "::error::Unknown target '$tok' in inputs.targets. Allowed: all, windows, windows-portable, macos, linux, linux-portable, wasm."
                 exit 1
                 ;;
             esac
@@ -255,6 +261,7 @@ jobs:
           run_macos="false"
           run_package_wasm="false"
           run_package_win_portable="false"
+          run_package_linux_portable="false"
 
           if [ -z "$verified_promote" ]; then
             if [ "$want_windows" -eq 1 ]; then
@@ -282,12 +289,15 @@ jobs:
             if [ "$want_win_portable" -eq 1 ] && [ "$event" = "workflow_dispatch" ] && [ -z "$RELEASE_TAG" ]; then
               run_package_win_portable="true"
             fi
+            if [ "$want_linux_portable" -eq 1 ] && [ "$event" = "workflow_dispatch" ] && [ -z "$RELEASE_TAG" ]; then
+              run_package_linux_portable="true"
+            fi
           fi
 
           test_matrix="$(printf '%s\n' "${test_oses[@]+"${test_oses[@]}"}" | jq -R 'select(length > 0)' | jq -sc '.')"
           package_matrix="$(printf '%s\n' "${pkg_oses[@]+"${pkg_oses[@]}"}" | jq -R 'select(length > 0)' | jq -sc '.')"
 
-          echo "Targets='$raw_targets' -> test_matrix=$test_matrix, package_matrix=$package_matrix, no_default_features=$run_nodf, wasm32=$run_wasm32, macos=(run=$run_macos test=$macos_test pkg=$macos_package), package_wasm=$run_package_wasm, package_win_portable=$run_package_win_portable"
+          echo "Targets='$raw_targets' -> test_matrix=$test_matrix, package_matrix=$package_matrix, no_default_features=$run_nodf, wasm32=$run_wasm32, macos=(run=$run_macos test=$macos_test pkg=$macos_package), package_wasm=$run_package_wasm, package_win_portable=$run_package_win_portable, package_linux_portable=$run_package_linux_portable"
           {
             echo "tests_already_passed=$tests_passed"
             echo "promote_run_id=$verified_promote"
@@ -300,6 +310,7 @@ jobs:
             echo "macos_package=$macos_package"
             echo "run_package_wasm=$run_package_wasm"
             echo "run_package_win_portable=$run_package_win_portable"
+            echo "run_package_linux_portable=$run_package_linux_portable"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -470,14 +481,14 @@ jobs:
           # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
           if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
             && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-(runtime|format)/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Citation/workspace files changed — running full zn-cite-runtime suite."
               echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
             else
               echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
               echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
             fi
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-test-fixtures/|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
               echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
             else
@@ -885,14 +896,14 @@ jobs:
           # and zn-ui-tests::fuzz_rust only when relevant paths changed; fail-open to true.
           if git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null \
             && CHANGED=$(git diff --name-only "$BASE_SHA" HEAD 2>/dev/null); then
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-runtime/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-cite-(runtime|format)/|core/native/crates/zn-cite/|gpui-rs/scripts/fetch-citeproc-worker\.sh$|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Citation/workspace files changed — running full zn-cite-runtime suite."
               echo "run_cite_runtime=true" >> "$GITHUB_OUTPUT"
             else
               echo "No citation/workspace files changed — skipping slow zn-cite-runtime parity/session suite."
               echo "run_cite_runtime=false" >> "$GITHUB_OUTPUT"
             fi
-            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(gpui-rs/crates/zn-ui-tests/tests/fuzz_rust\.rs$|gpui-rs/crates/zn-test-fixtures/|gpui-rs/crates/zn-ui-reader/|core/native/|gpui-rs/Cargo\.(toml|lock)$|core/native/Cargo\.(toml|lock)$|\.github/workflows/gpui-rs\.yml$)'; then
               echo "Core/reader/fuzz/workspace files changed — running zn-ui-tests::fuzz_rust."
               echo "run_fuzz_rust=true" >> "$GITHUB_OUTPUT"
             else
@@ -1126,6 +1137,55 @@ jobs:
             gpui-rs/dist/fast-portable/Zinc-win-Portable.zip
             gpui-rs/dist/fast-portable/Zinc-win-Portable.zip.sha256
             gpui-rs/dist/fast-portable/Zinc-win-Portable.zip.version
+          retention-days: 14
+          if-no-files-found: error
+
+  # Fast on-demand Linux x64 portable .tar.gz (`--profile fast-portable`, all default features; no tests, AppImage or
+  # Velopack) when `workflow_dispatch` explicitly requests `linux-portable` in `inputs.targets`.
+  package-linux-portable:
+    name: package (linux-portable)
+    needs: [gate]
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      && inputs.release_tag == ''
+      && needs.gate.outputs.promote_run_id == ''
+      && needs.gate.outputs.run_package_linux_portable == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux desktop packaging libraries and mold linker
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config clang mold libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb-xkb-dev libvulkan-dev libasound2-dev libfontconfig1-dev libssl-dev
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+      - name: Cache Rust build artifacts (linux-portable)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            gpui-rs
+            core/native
+          key: linux-portable
+          save-if: "true"
+
+      - name: Build and package the fast Linux portable archive
+        shell: bash
+        run: bash gpui-rs/scripts/package-fast-portable-linux.sh
+
+      - name: Upload fast Linux portable archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zinc-linux-fast-portable
+          path: gpui-rs/dist/fast-portable/Zinc-linux-x64-Portable.tar.gz*
           retention-days: 14
           if-no-files-found: error
 

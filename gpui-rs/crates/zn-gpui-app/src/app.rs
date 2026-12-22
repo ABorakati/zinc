@@ -450,7 +450,7 @@ pub struct ZincApp {
     force_tray: bool,
     /// Last observed `BackgroundServiceMode` so we can detect user changes in Settings.
     #[cfg(not(target_arch = "wasm32"))]
-    last_background_mode: Option<zn_services::BackgroundServiceMode>,
+    last_background_mode: Option<zn_engine_ctl::zotero_compat::BackgroundServiceMode>,
     /// Shared flag set when the user explicitly chooses Quit (keyboard shortcut, menu, or tray).
     #[cfg(not(target_arch = "wasm32"))]
     explicit_quit: Option<Arc<AtomicBool>>,
@@ -680,13 +680,36 @@ pub fn build_window_decorations(custom_titlebar: bool) -> gpui::WindowDecoration
     build_window_decorations_for(std::env::consts::OS, custom_titlebar)
 }
 
-/// Number of currently open main library (`ZincApp`) windows.
+/// Main windows asked for that have not opened yet. Every change can be observed.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct OpeningMainWindows(usize);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl gpui::Global for OpeningMainWindows {}
+
+/// [`window_open::open_window`] for a main window, which counts as open from now on. Keep or
+/// detach the task: a dropped one leaves the window counted.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use = "dropping the task cancels the window; keep it or detach it"]
+pub fn open_counted_main_window(
+    attempts: Vec<Attempt<ZincApp>>,
+    cx: &mut App,
+    then: impl FnOnce(anyhow::Result<gpui::WindowHandle<ZincApp>>, &mut App) + 'static,
+) -> Task<()> {
+    cx.default_global::<OpeningMainWindows>().0 += 1;
+    window_open::open_window(attempts, cx, move |opened, cx| {
+        cx.global_mut::<OpeningMainWindows>().0 -= 1;
+        then(opened, cx);
+    })
+}
+
+/// Number of main library (`ZincApp`) windows that are open or still opening.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_main_window_count(cx: &App) -> usize {
-    cx.windows()
-        .into_iter()
-        .filter(|w| w.downcast::<ZincApp>().is_some())
-        .count()
+    let opening = cx.try_global::<OpeningMainWindows>().map_or(0, |o| o.0);
+    let open = cx.windows().into_iter();
+    opening + open.filter(|w| w.downcast::<ZincApp>().is_some()).count()
 }
 
 /// Open an additional independent main library window with its own `AppState`, tabs,
@@ -783,7 +806,7 @@ pub fn open_secondary_main_window(
         },
         move |_window, cx| cx.new(|cx| ZincApp::new(state_view, cx)),
     );
-    Ok(window_open::open_window(
+    Ok(open_counted_main_window(
         vec![attempt],
         cx,
         move |opened, cx| {
@@ -1279,7 +1302,7 @@ impl ZincApp {
                     .await;
                 let _ = std::thread::Builder::new()
                     .name("zinc-host-sync".into())
-                    .spawn(zn_services::integrations::sync_native_host_on_startup);
+                    .spawn(zn_engine_ctl::integrations::sync_native_host_on_startup);
             })
             .detach();
         }
@@ -3478,6 +3501,29 @@ impl ZincApp {
             pill
         });
 
+        // Said here too, because the scan window is rarely open.
+        let watch_pill = self.state.read(cx).cite_watch_status.stopped.clone().map(|why| {
+            let why = gpui::SharedString::from(why);
+            div()
+                .id("status-citations-stopped")
+                .debug_selector(|| "status-citations-stopped".into())
+                .flex()
+                .h(px(18.))
+                .items_center()
+                .rounded_full()
+                .px(px(7.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(why.clone())).into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.state.update(cx, |s, cx| s.open_document_scanner(cx));
+                }))
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.destructive)
+                .whitespace_nowrap()
+                .child("Citations not updated")
+        });
+
         let mut layout_btn = div()
             .id("status-customize-layout")
             .flex()
@@ -3558,6 +3604,7 @@ impl ZincApp {
                     .gap(px(if tight { 4. } else { 6. }))
                     .child(conn_pill)
                     .when_some(sync_pill, |d, pill| d.child(pill))
+                    .children(watch_pill)
                     // Notification bell: unread count, opens the tray of past toasts
                     .child(
                         div()
@@ -5508,8 +5555,8 @@ impl ZincApp {
             (
                 st.is_demo,
                 st.zotero_compat_settings().background_mode,
-                st.service_status.zotero_port_state == zn_services::ZoteroPortState::Active,
-                st.service_status.word_processor_port_state == zn_services::ZoteroPortState::Active,
+                st.service_status.zotero_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
+                st.service_status.word_processor_port_state == zn_engine_ctl::zotero_compat::ZoteroPortState::Active,
             )
         };
 
@@ -5517,19 +5564,19 @@ impl ZincApp {
         let allow_tray = !is_demo && !is_automation;
 
         if self.last_background_mode != Some(bg_mode) {
-            if self.last_background_mode == Some(zn_services::BackgroundServiceMode::SystemTray)
-                && bg_mode != zn_services::BackgroundServiceMode::SystemTray
+            if self.last_background_mode == Some(zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray)
+                && bg_mode != zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray
             {
                 self.force_tray = false;
             }
-            if bg_mode != zn_services::BackgroundServiceMode::SystemTray {
+            if bg_mode != zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray {
                 self.tray_start_failed = false;
             }
             self.last_background_mode = Some(bg_mode);
         }
 
         let want_tray = allow_tray
-            && (self.force_tray || bg_mode == zn_services::BackgroundServiceMode::SystemTray);
+            && (self.force_tray || bg_mode == zn_engine_ctl::zotero_compat::BackgroundServiceMode::SystemTray);
 
         if want_tray && self.tray.is_none() && !self.tray_start_failed {
             let initial_status = crate::tray::TrayStatus {

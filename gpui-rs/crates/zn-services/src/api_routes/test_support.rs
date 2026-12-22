@@ -124,7 +124,7 @@ impl TestServer {
                 has_type = true;
             }
             if k.eq_ignore_ascii_case("authorization")
-                || k.eq_ignore_ascii_case(crate::local_auth::API_TOKEN_HEADER)
+                || k.eq_ignore_ascii_case(zn_engine_ctl::local_auth::API_TOKEN_HEADER)
             {
                 has_auth = true;
             }

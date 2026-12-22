@@ -19,7 +19,7 @@ use zn_db::db::tags::{add_tags, set_tag_colors};
 use zn_ui_itempane::schema_fields::{info_fields, item_type_options, FieldEditor};
 use zn_ui_itempane::ItemPaneView;
 use zn_ui_state::{AppState, LibraryView};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const KEY: &str = "ITEM0001";
 const OTHER: &str = "ITEM0002";

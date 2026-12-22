@@ -29,7 +29,7 @@ struct FileStamp {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct DbStamp {
+pub(crate) struct DbStamp {
     main: FileStamp,
     wal: FileStamp,
 }
@@ -51,14 +51,14 @@ fn read_file_stamp(path: &Path) -> FileStamp {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn wal_path_for(db_path: &Path) -> PathBuf {
+pub(crate) fn wal_path_for(db_path: &Path) -> PathBuf {
     let mut os = OsString::from(db_path.as_os_str());
     os.push("-wal");
     PathBuf::from(os)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn snapshot_db(db_path: &Path, wal_path: &Path) -> DbStamp {
+pub(crate) fn snapshot_db(db_path: &Path, wal_path: &Path) -> DbStamp {
     DbStamp {
         main: read_file_stamp(db_path),
         wal: read_file_stamp(wal_path),

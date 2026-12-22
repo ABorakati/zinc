@@ -5,7 +5,7 @@
 
 use gpui::{AppContext as _, TestAppContext, WindowAppearance};
 use zn_ui_state::AppState;
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 use zn_ui_theme::tokens::{ColorSchemeId, FontChoice, ThemeMode, ThemeTokens};
 
 fn open(fixture: &TempLibraryFixture) -> AppState {

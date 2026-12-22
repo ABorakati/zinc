@@ -14,30 +14,26 @@ mod api_routes;
 mod cite_document_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod cite_items;
+pub mod cite_watch;
 pub mod connector_server;
 pub mod bbt_service;
 pub mod db_watcher;
-pub mod doc_watch_service;
 pub mod duplicates_service;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod engine_activity;
-pub mod favicon_cache;
-pub mod fulltext_finder;
-pub mod fulltext_sources;
-pub mod http_client;
-#[cfg(not(target_arch = "wasm32"))]
-mod http_server;
-pub mod integrations;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod listen_sockets;
 pub mod live_bib_service;
-pub mod local_auth;
 pub mod oauth_and_mendeley;
-pub mod proxies;
+pub mod on_demand;
 pub mod sync_service;
 pub mod watched_folder;
 pub mod word_processor_server;
-pub mod zotero_compat;
+// Tests of `zn-engine-ctl` that need the servers here.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod listen_sockets {
+    mod drain_tests;
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod zotero_compat {
+    mod server_tests;
+}
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -56,39 +52,36 @@ use zn_bbt::types::BbtExportFormat;
 use zn_connector::connector::session::SessionManager;
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::files::storage::resolve_stored_path_with_base;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::engine_activity::EngineActivity;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_engine_ctl::listen_sockets::ListenSockets;
+use zn_engine_ctl::zotero_compat::{
+    ZoteroCompatSettings, ZoteroPortState, classify_port_state, load_zotero_compat_settings,
+};
+use zn_engine_ctl::{
+    DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT, PendingIntegrationDialog,
+    configured_api_port,
+};
+use zn_http_fetch::{FullTextJobProgress, fulltext_sources};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_http_fetch::{UreqHttpBackend, fulltext_finder};
 use zn_zport::bbt_rpc::export_better_format;
 
+pub use cite_watch::{
+    CiteDocumentUpdate, CiteFolderConfig, CiteFolderStatus, CiteWatchConfig, CiteWatchStatus,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use cite_watch::{CiteWatchEngine, CiteWatchService};
 pub use connector_server::{
     ClientPairingDecision, ConnectorEvent, ConnectorServerConfig, ConnectorServerHandle,
-    DEFAULT_API_PORT, DEFAULT_CONNECTOR_PORT, PendingClientPairing, PendingProgramOpen,
     ProgramOpenDecision, RevealRequest, UiSelectionSnapshot, UiSelectionState,
-    configured_api_port,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use db_watcher::DbSelfWriteState;
 pub use db_watcher::{DEFAULT_POLL_INTERVAL, DbChangeWatcher, DbSelfWriteGuard};
-#[cfg(not(target_arch = "wasm32"))]
-pub use doc_watch_service::{
-    atomic_write_bytes, has_office_lock_file, stat_and_hash_file, write_scan_output,
-};
-pub use doc_watch_service::{
-    DEFAULT_SETTLE_MS, DocFileMeta, DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode,
-    DocWatchPollEvent, default_live_cited_output_path, fnv1a_hash, is_watchable_document_path,
-    scan_output_path,
-};
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
-};
-pub use fulltext_finder::{
-    FullTextJobProgress, FullTextMatch, extract_pdf_from_html, find_open_access_pdf,
-    find_open_access_pdf_with, run_fulltext_batch_with,
-};
-pub use http_client::UreqHttpBackend;
-pub use integrations::{
-    CONNECTOR_EXTENSION_ID, ChromeIntegrationStatus, ConnectorSetupNotice, IntegrationsStatus,
-    WordIntegrationStatus, detect_missing_connectors, detect_missing_connectors_for_host,
-    handle_integrations_api, install_browser_connector, install_word_addin, integrations_status,
-    integrations_status_for_repo, uninstall_browser_connector, uninstall_word_addin,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use live_bib_service::open_standalone_bib;
@@ -114,28 +107,10 @@ pub use watched_folder::{
     default_watched_extensions, is_ignored_filename, is_supported_watched_file,
 };
 pub use word_processor_server::{
-    DEFAULT_WORD_PROCESSOR_PORT, WordProcessorServerConfig, WordProcessorServerHandle,
+    WordProcessorServerConfig, WordProcessorServerHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use connector_server::{PendingPrompt, PromptWake};
-#[cfg(not(target_arch = "wasm32"))]
-pub use engine_activity::{BusyHold, EngineActivity};
-#[cfg(not(target_arch = "wasm32"))]
-pub use listen_sockets::ListenSockets;
-pub use zotero_compat::on_demand;
-#[cfg(not(target_arch = "wasm32"))]
-pub use zotero_compat::{
-    PROMPT_KEY_ENV, answer_engine_prompt, engine_prompt, open_child_windows, open_prompt_window,
-};
-pub use zotero_compat::{
-    BackgroundServiceMode, ZOTERO_COMPAT_SETTINGS_FILE, ZoteroCompatSettings, ZoteroPortState,
-    answer_remote_daemon_dialog, apply_start_at_login, apply_start_at_login_for_exe,
-    classify_port_state, is_desktop_app_running, load_zotero_compat_settings,
-    load_zotero_compat_settings_in, poll_remote_daemon_dialog, request_daemon_handoff,
-    request_running_app_open_cite_picker, save_zotero_compat_settings,
-    save_zotero_compat_settings_in, settings_file_path, signal_daemon_handoff, spawn_cite_picker,
-    spawn_edge_sidebar, spawn_headless_daemon, wake_gui_for_dialog,
-};
+pub use connector_server::PromptWake;
 
 /// Unified service events drained by the GPUI event loop.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,17 +146,6 @@ impl From<ConnectorEvent> for ServiceEvent {
             ConnectorEvent::PdfThumbPrewarm { att_keys } => Self::PdfThumbPrewarm { att_keys },
         }
     }
-}
-
-/// An interactive dialog requested by a connected word processor (Word, LibreOffice, WordCraft).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingIntegrationDialog {
-    pub id: String,
-    pub secret: String,
-    /// `"citation"`, `"prefs"`, or `"bibliography"`.
-    pub kind: String,
-    pub payload: Value,
 }
 
 /// Snapshot of background service runtime status for settings/status bar UI.
@@ -234,6 +198,16 @@ pub struct ServicesManager {
     db_self_write_state: DbSelfWriteState,
     db_watcher: Option<DbChangeWatcher>,
     watched_folder: Option<WatchedFolderService>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cite_watch: Option<CiteWatchService>,
+}
+
+/// Where the text of notes from before Zinc changed them is kept: `zotero-next/note-originals` in
+/// the user's local data folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_originals_dir() -> PathBuf {
+    let data = zn_base::util::platform_dirs::local_data_dir(&Default::default());
+    PathBuf::from(data).join("zotero-next").join("note-originals")
 }
 
 impl Default for ServicesManager {
@@ -253,6 +227,8 @@ impl Default for ServicesManager {
             db_self_write_state: DbSelfWriteState::new(),
             db_watcher: None,
             watched_folder: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            cite_watch: None,
         }
     }
 }
@@ -922,6 +898,57 @@ impl ServicesManager {
         }
     }
 
+    /// Keep the citations of the documents and note folders in `config` current, in the library
+    /// this manager serves. Nothing runs while `config` has nothing to watch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn configure_cite_watch(&mut self, config: CiteWatchConfig) {
+        let library = self
+            .db_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty() && *path != ":memory:");
+        let lock_path = zn_engine_ctl::zotero_compat::settings_file_path().with_file_name("cite-watch.lock");
+        let Some(library) = library.filter(|_| config.is_active()) else {
+            self.cite_watch = None;
+            if library.is_some() {
+                cite_watch::tidy_originals(note_originals_dir(), lock_path);
+            }
+            return;
+        };
+        if let Some(watch) = &self.cite_watch {
+            watch.configure(config);
+            return;
+        }
+        match CiteWatchService::start(
+            PathBuf::from(library),
+            Arc::clone(self.ui_selection.cite_runtime()),
+            lock_path,
+            note_originals_dir(),
+            config,
+        ) {
+            Ok(watch) => self.cite_watch = Some(watch),
+            Err(err) => log::warn!("zn-services: cannot watch documents: {err}"),
+        }
+    }
+
+    /// Stop watching documents and note folders, and let another Zinc take over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stop_cite_watch(&mut self) {
+        self.cite_watch = None;
+    }
+
+    /// The document watcher, while something is watched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cite_watch(&self) -> Option<&CiteWatchService> {
+        self.cite_watch.as_ref()
+    }
+
+    /// Whether documents or note folders are being watched, so this process is not idle.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_watching_documents(&self) -> bool {
+        self.cite_watch.is_some()
+    }
+
     /// Returns `true` when the watched-folder background monitor is currently running.
     pub fn watched_folders_running(&self) -> bool {
         self.watched_folder
@@ -1323,6 +1350,8 @@ pub fn export_bibtex_bbt(
 mod tests {
     use super::*;
     use serde_json::json;
+    use zn_engine_ctl::DEFAULT_API_PORT;
+    use zn_engine_ctl::integrations::IntegrationsStatus;
     use zn_db::db::items::{CreateItemOptions, create_item};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
 
@@ -1559,20 +1588,6 @@ mod tests {
             "unexpected bib:\n{bib}"
         );
         assert!(bib.contains("10.1145/609784.609818"));
-    }
-
-    #[test]
-    fn fulltext_html_scraper_finds_citation_pdf_meta() {
-        let html = r#"<!doctype html><html><head>
-            <meta name="citation_title" content="Sample Paper">
-            <meta name="citation_pdf_url" content="/articles/sample-2026.pdf">
-        </head><body><a href="/articles/sample-2026.pdf">Download PDF</a></body></html>"#;
-        let matched = extract_pdf_from_html(html, "https://journal.example.org/articles/sample");
-        assert_eq!(
-            matched.pdf_url.as_deref(),
-            Some("https://journal.example.org/articles/sample-2026.pdf")
-        );
-        assert_eq!(matched.source, "citation_pdf_url");
     }
 
     #[test]

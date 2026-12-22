@@ -12,7 +12,7 @@ use gpui::{
 };
 use zn_ui_reader::{ReaderSession, ReaderView, RightPanelAction, RightPanelTab, SidebarTab};
 use zn_ui_state::AppState;
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const WINDOW_W: f32 = 1200.0;
 const WINDOW_H: f32 = 800.0;

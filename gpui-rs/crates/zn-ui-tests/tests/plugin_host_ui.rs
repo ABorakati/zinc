@@ -5,7 +5,7 @@ use gpui::{AppContext as _, TestAppContext};
 use serde_json::json;
 use zn_ui_state::backend::plugin_host_ui::dispatch_test_ui_import;
 use zn_ui_state::AppState;
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 #[gpui::test]
 fn plugin_toast_imports_show_update_and_close_in_app_state(cx: &mut TestAppContext) {

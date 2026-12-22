@@ -8,7 +8,7 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_db::db::tags::{add_tags, set_tag_colors};
 use zn_ui_state::{AppState, MenuAction};
-use zn_ui_tests::TempLibraryFixture;
+use zn_test_fixtures::TempLibraryFixture;
 
 fn put_item(db: &dyn SqlBackend, key: &str) {
     let mut map = json!({ "itemType": "journalArticle", "title": key })

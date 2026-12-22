@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use serde_json::{json, Value};
-use zn_cite_runtime::{user_styles_dir, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine};
+use zn_cite_runtime::{user_styles_dir, CiteRuntime};
+use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
 
 /// A throwaway app config folder (`ZN_CONFIG_DIR`), so the user styles folder is a fresh one.
 static SANDBOX: LazyLock<PathBuf> = LazyLock::new(|| {

@@ -18,15 +18,11 @@ zn-ui-theme = { path = "../zn-ui-theme" }
 zn-ui-state = { path = "../zn-ui-state" }
 # Pages of file types that installed extensions open (DjVu, ...): `plugin_pages`.
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
-zn-services = { path = "../zn-services" }
-zn-base.workspace = true
 zn-db.workspace = true
-zn-notes.workspace = true
 zn-connector.workspace = true
 zn-pdf-annot.workspace = true
 zn-pdf.workspace = true
 zn-ocr.workspace = true
-zn-search.workspace = true
 zn-speech.workspace = true
 ab_glyph_rasterizer = { version = "0.1.10", default-features = false, features = ["std"] }
 bytemuck = { version = "1", features = ["bytemuck_derive"] }
@@ -39,7 +35,16 @@ ureq.workspace = true
 memmap2.workspace = true
 hayro-syntax = { workspace = true, features = ["unsafe"] }
 vello = { path = "../../third_party/vello", default-features = false, features = ["wgpu"] }
-wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan"] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12", "vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

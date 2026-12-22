@@ -9,7 +9,6 @@ publish = false
 [dependencies]
 zn-base = { path = "../zn-base" }
 serde.workspace = true
-serde_json.workspace = true
 rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
 rten-tensor = "0.28"
 zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }

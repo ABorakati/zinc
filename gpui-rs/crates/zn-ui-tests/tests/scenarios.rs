@@ -14,10 +14,8 @@ use std::time::Instant;
 
 use gpui::TestAppContext;
 use serde_json::{json, Value};
-use zn_cite_runtime::{
-    parse_zotero_styles_index, search_repo_styles, search_styles, CiteOutputFormat, CiteRuntime,
-    CiteRuntimeEngine,
-};
+use zn_cite_runtime::{parse_zotero_styles_index, search_repo_styles, search_styles, CiteRuntime};
+use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
 use zn_db::db::items::{
     add_related, get_item_detail, list_item_groups, list_items, remove_related, ListOptions,
 };
@@ -38,9 +36,8 @@ use zn_ui_state::{
     CollectionSortKey, CollectionStyleStore, GroupBy, LibraryView, QuickSearchMode,
     SavedSearchCondition, SavedSearchDef, SortDir, SortLevel, COLLECTION_ICONS, COLLECTION_PALETTE,
 };
-use zn_ui_tests::{
-    find_repo_demo_pdf, seed_keys, seed_large_library, TempLibraryFixture, ZnTestHarness,
-};
+use zn_test_fixtures::{find_repo_demo_pdf, seed_keys, TempLibraryFixture};
+use zn_ui_tests::{seed_large_library, ZnTestHarness};
 use zn_ui_theme::bidi::{
     base_dir, bidi_isolate, block_align, block_dir, field_direction, is_rtl, safe_truncate_chars,
     BlockAlign, Dir, FieldDir,

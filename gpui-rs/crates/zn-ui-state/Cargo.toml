@@ -16,8 +16,12 @@ serde_json.workspace = true
 anyhow.workspace = true
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
+zn-cite-format = { path = "../zn-cite-format" }
+zn-doc-cite = { path = "../zn-doc-cite" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-services = { path = "../zn-services" }
+zn-engine-ctl = { path = "../zn-engine-ctl" }
+zn-http-fetch = { path = "../zn-http-fetch" }
 zn-updater = { path = "../zn-updater" }
 zn-base.workspace = true
 zn-db.workspace = true
@@ -50,6 +54,7 @@ zn-onnx = { workspace = true, optional = true }
 gpui = { workspace = true, features = ["test-support"] }
 zn-updater = { path = "../zn-updater", features = ["velopack"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
+zn-test-fixtures = { path = "../zn-test-fixtures" }
 
 [lints]
 workspace = true

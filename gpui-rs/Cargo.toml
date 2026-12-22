@@ -3,9 +3,14 @@ resolver = "3"
 members = [
     "crates/zn-gpui-workspace-hack",
     "crates/zn-ui-theme",
+    "crates/zn-cite-format",
     "crates/zn-cite-runtime",
     "crates/zn-clipboard",
+    "crates/zn-doc-cite",
     "crates/zn-wasm-runtime",
+    "crates/zn-engine-ctl",
+    "crates/zn-http-fetch",
+    "crates/zn-http-server",
     "crates/zn-services",
     "crates/zn-updater",
     "crates/zn-ui-state",
@@ -19,6 +24,7 @@ members = [
     "crates/zn-ui-settings",
     "crates/zn-gpui-app",
     "crates/zn-gpui-web",
+    "crates/zn-test-fixtures",
     "crates/zn-ui-tests",
     "crates/zn-bench",
     "crates/zn-vendor",
@@ -62,7 +68,7 @@ wasmtime = { version = "51.0.2", default-features = false, features = ["runtime"
 # Test servers only.
 tiny_http = "0.12"
 ureq = "3"
-# The HTTP server half of what `ureq` itself uses (`zn-services/src/http_server.rs`): keep to the
+# The HTTP server half of what `ureq` itself uses (`zn-http-server`): keep to the
 # version that `ureq` needs, so that there is one copy.
 ureq-proto = { version = "0.7.2", default-features = false, features = ["server"] }
 wry = "0.58"
@@ -114,11 +120,16 @@ opt-level = 0
 debug = 0
 
 # Citation, WASM plugin, and PDF engines
-[profile.dev.package.zn-cite-runtime]
+[profile.test.package.zn-cite-runtime]
 opt-level = 2
 debug = 0
 
-[profile.dev.package.zn-wasm-runtime]
+# Reading a note must stay quick: its linear-time tests hold it to that.
+[profile.test.package.zn-doc-cite]
+opt-level = 2
+debug = 0
+
+[profile.test.package.zn-wasm-runtime]
 opt-level = 2
 debug = 0
 
@@ -212,10 +223,6 @@ opt-level = 2
 debug = 0
 
 [profile.dev.package.resvg]
-opt-level = 2
-debug = 0
-
-[profile.dev.package.image]
 opt-level = 2
 debug = 0
 

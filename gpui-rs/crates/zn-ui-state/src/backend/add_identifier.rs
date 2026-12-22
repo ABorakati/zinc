@@ -20,11 +20,11 @@ use zn_connector::references::sources::{NetOptions, http_get_bytes};
 use zn_db::db::items::{CreateItemOptions, create_item};
 use zn_search::search::fts::index_item;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_services::UreqHttpBackend;
+use zn_http_fetch::UreqHttpBackend;
 use zn_wasm_runtime::is_safe_public_url;
 
 fn is_allowed_web_url(url: &str) -> bool {
-    is_safe_public_url(url) || zn_services::http_client::is_configured_address(url)
+    is_safe_public_url(url) || zn_http_fetch::http_client::is_configured_address(url)
 }
 #[cfg(not(target_arch = "wasm32"))]
 use zn_wasm_runtime::{
@@ -827,7 +827,7 @@ impl AppState {
                                     ) {
                                         Ok(key) => {
                                             if let Some((url, doi)) = &site {
-                                                zn_services::favicon_cache::prewarm_favicon_for_url(
+                                                zn_http_fetch::favicon_cache::prewarm_favicon_for_url(
                                                     url.as_deref(),
                                                     doi.as_deref(),
                                                     None,

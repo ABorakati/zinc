@@ -141,7 +141,7 @@ pub fn utc_stamp_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    stamp_from_iso(&zn_ops::maintenance::format_iso_utc(now_ms))
+    stamp_from_iso(&zn_base::util::format_iso_utc(now_ms))
 }
 
 /// `2024-12-03T12:00:00Z` -> `20241203-1200`.

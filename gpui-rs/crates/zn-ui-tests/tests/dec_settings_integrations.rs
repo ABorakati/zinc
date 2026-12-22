@@ -23,14 +23,18 @@ use gpui::{
 };
 use serde_json::{Value, json};
 use zn_gpui_app::ZincApp;
-use zn_services::{
-    ChromeIntegrationStatus, ConnectorSetupNotice, DEFAULT_CONNECTOR_PORT,
-    DEFAULT_WORD_PROCESSOR_PORT, IntegrationsStatus, WordIntegrationStatus,
-    ZoteroPortState, detect_missing_connectors, load_zotero_compat_settings,
+use zn_engine_ctl::integrations::{
+    ChromeIntegrationStatus,
+    ConnectorSetupNotice,
+    IntegrationsStatus,
+    WordIntegrationStatus,
+    detect_missing_connectors,
 };
+use zn_engine_ctl::{DEFAULT_CONNECTOR_PORT, DEFAULT_WORD_PROCESSOR_PORT};
+use zn_engine_ctl::zotero_compat::{ZoteroPortState, load_zotero_compat_settings};
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{ActiveTab, AppState, WebExtractorsStatus};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_theme::ThemeMode;
 use zn_updater::updater::{UpdateManifest, display_version, is_newer, validate_manifest_shape};
 

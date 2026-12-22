@@ -316,9 +316,12 @@ mod native {
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::now_iso_utc;
     use zn_services::{
-        DbSelfWriteGuard, FullSyncSummary, UreqHttpBackend, ZoteroSyncConfig,
+        DbSelfWriteGuard,
+        FullSyncSummary,
+        ZoteroSyncConfig,
         run_full_zotero_sync_with_http,
     };
+    use zn_http_fetch::UreqHttpBackend;
 
     use super::{
         Arc, AtomicBool, Ordering, WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase,

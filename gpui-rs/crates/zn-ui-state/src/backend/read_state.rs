@@ -117,7 +117,7 @@ pub fn render_read_state(file: &ReadStateFile) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_read_state(path: &Path) -> Option<ReadStateFile> {
     let raw = std::fs::read_to_string(path).ok()?;
-    parse_read_state(&raw, &zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms()))
+    parse_read_state(&raw, &zn_base::util::format_iso_utc(zn_ops::maintenance::now_ms()))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -227,7 +227,7 @@ pub fn parse_date_ms(text: &str) -> i64 {
 /// A first run in a normal library records "now" as the install time and writes the file at
 /// once, so the time survives a restart. A demo library treats every item as new.
 pub fn open_read_state(path: Option<&std::path::Path>, is_demo: bool) -> (HashSet<String>, ReadMeta) {
-    let now_iso = zn_ops::maintenance::format_iso_utc(zn_ops::maintenance::now_ms());
+    let now_iso = zn_base::util::format_iso_utc(zn_ops::maintenance::now_ms());
     let loaded = if is_demo {
         None
     } else {

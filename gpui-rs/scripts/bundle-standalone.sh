@@ -5,6 +5,7 @@
 set -euo pipefail
 
 RELEASE=0
+FAST=0
 OFFLINE=0
 SKIP_BUILD=0
 
@@ -16,6 +17,11 @@ while [ "$#" -gt 0 ]; do
     --debug)
       RELEASE=0
       ;;
+    --fast)
+      # The app with the quicker `fast-portable` profile, the small connector host as released.
+      RELEASE=1
+      FAST=1
+      ;;
     --offline)
       OFFLINE=1
       ;;
@@ -23,7 +29,7 @@ while [ "$#" -gt 0 ]; do
       SKIP_BUILD=1
       ;;
     -h|--help)
-      echo "Usage: $0 [--release|--debug] [--offline] [--skip-build]"
+      echo "Usage: $0 [--release|--fast|--debug] [--offline] [--skip-build]"
       exit 0
       ;;
     *)
@@ -48,6 +54,11 @@ else
   PROFILE_DIR="debug"
 fi
 
+HOST_PROFILE_DIR="$PROFILE_DIR"
+if [ "$FAST" -eq 1 ]; then
+  PROFILE_DIR="fast-portable"
+fi
+
 BUNDLE_DIR="$GPUI_RS_ROOT/dist/zinc"
 VENDOR_DIR="$BUNDLE_DIR/vendor"
 
@@ -70,7 +81,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     --target-dir "$HOST_TARGET_DIR"
   )
   if [ "$RELEASE" -eq 1 ]; then
-    CARGO_ARGS+=(--release)
+    CARGO_ARGS+=(--profile "$PROFILE_DIR")
     HOST_CARGO_ARGS+=(--release)
   fi
   if [ "$OFFLINE" -eq 1 ]; then
@@ -91,7 +102,7 @@ if [ ! -f "$BINARY_SRC" ]; then
   exit 1
 fi
 
-HOST_BINARY_SRC="$HOST_TARGET_DIR/$PROFILE_DIR/zinc-host"
+HOST_BINARY_SRC="$HOST_TARGET_DIR/$HOST_PROFILE_DIR/zinc-host"
 if [ ! -f "$HOST_BINARY_SRC" ]; then
   echo "Error: expected built connector host binary not found at: $HOST_BINARY_SRC" >&2
   exit 1

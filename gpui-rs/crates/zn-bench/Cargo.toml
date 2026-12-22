@@ -16,14 +16,13 @@ zn-base.workspace = true
 zn-db.workspace = true
 zn-search.workspace = true
 zn-ops.workspace = true
+zn-cite-format = { path = "../zn-cite-format" }
 zn-cite-runtime = { path = "../zn-cite-runtime" }
 zn-services = { path = "../zn-services" }
 zn-wasm-runtime = { path = "../zn-wasm-runtime" }
 zn-ui-reader = { path = "../zn-ui-reader" }
 zn-ui-state = { path = "../zn-ui-state" }
-zn-ui-theme = { path = "../zn-ui-theme" }
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
-ureq.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rusty_alloc-api.workspace = true

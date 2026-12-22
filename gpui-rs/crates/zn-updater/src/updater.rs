@@ -1466,6 +1466,92 @@ mod tests {
         assert!(matches!(verify_manifest(&changed, pk), Err(UpdateError::BadSignature(_))));
     }
 
+    /// The published v0.8.1 Velopack package list (`zinc-packages.json` + `.sig`), signed by
+    /// the release key, must verify with `Ed25519Verifier` (`verify_strict`), and any single-byte
+    /// modification to the payload or signature must be rejected.
+    #[test]
+    fn published_v0_8_1_packages_manifest_verifies_with_the_release_key() {
+        let packages_json = concat!(
+            "{\n",
+            "  \"packages\": [\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.1-linux-x64-full.nupkg\",\n",
+            "      \"version\": \"0.8.1\",\n",
+            "      \"size\": 86020316,\n",
+            "      \"sha256\": \"3a02d81efb3cc43118d5d95ebe22862c41853841727b469f14670d9f32f5d7d2\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.1-linux-x64-delta.nupkg\",\n",
+            "      \"version\": \"0.8.1\",\n",
+            "      \"size\": 71455635,\n",
+            "      \"sha256\": \"9287f0e45dbf67b375e18e82578fddcc5f9ad0b5cdd23b86ede66488cd5c2175\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.0-linux-x64-full.nupkg\",\n",
+            "      \"version\": \"0.8.0\",\n",
+            "      \"size\": 83304116,\n",
+            "      \"sha256\": \"03492ec84767b5630de0119b007b765439ba0a226d78ff10fd2d06116eaa8b36\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.1-osx-arm64-full.nupkg\",\n",
+            "      \"version\": \"0.8.1\",\n",
+            "      \"size\": 65435710,\n",
+            "      \"sha256\": \"a65d650e4dd630dd7d87d14dc23595080a16bd4a45dd953c0c92b04c6bfd23e5\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.1-osx-arm64-delta.nupkg\",\n",
+            "      \"version\": \"0.8.1\",\n",
+            "      \"size\": 40797345,\n",
+            "      \"sha256\": \"975021f17b69ccfcb9be5a4b9e95dae3655f2024146b0a9fca7d06f827e29112\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.0-osx-arm64-full.nupkg\",\n",
+            "      \"version\": \"0.8.0\",\n",
+            "      \"size\": 59753757,\n",
+            "      \"sha256\": \"0bb2630194cdf2da669f49703cd3c46e4a341a54bd84c906041d8ee82b8e4bea\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.1-full.nupkg\",\n",
+            "      \"version\": \"0.8.1\",\n",
+            "      \"size\": 80940428,\n",
+            "      \"sha256\": \"98631426f00754619369f5e4cbfdfdf546b6263738dcdb17707df9a7b21781c7\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.1-delta.nupkg\",\n",
+            "      \"version\": \"0.8.1\",\n",
+            "      \"size\": 47400359,\n",
+            "      \"sha256\": \"e8e9a167fec74773d9d6b48f98cf44a49536d4c242a01ae9752a92664b413ff8\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"file\": \"Zinc-0.8.0-full.nupkg\",\n",
+            "      \"version\": \"0.8.0\",\n",
+            "      \"size\": 89572288,\n",
+            "      \"sha256\": \"0854efb74d1b37453608ce6137a6cc4610759611ae38d96dfec58e9f92ea38cd\"\n",
+            "    }\n",
+            "  ]\n",
+            "}\n",
+        );
+        let sig_b64 = "9Aoga/7aU7odTexObDEWV5FC0Ab7e1hMuICS5KHvJy4Pv4Se+6AICp8gR6REBpLh5qXOk8SkRnVQOh48iapXBQ==";
+        let pk_b64 = RELEASE_PUBKEY.trim();
+        let (key, sig) = decode_ed25519_key_and_sig(pk_b64, sig_b64).expect("decode key/sig");
+        Ed25519Verifier
+            .verify(&key, packages_json.as_bytes(), &sig)
+            .expect("published v0.8.1 zinc-packages.json verifies");
+
+        let tampered = packages_json.replace("86020316", "86020317");
+        assert!(matches!(
+            Ed25519Verifier.verify(&key, tampered.as_bytes(), &sig),
+            Err(UpdateError::BadSignature(_))
+        ));
+
+        let mut flipped_sig = sig;
+        flipped_sig[0] ^= 0x01;
+        assert!(matches!(
+            Ed25519Verifier.verify(&key, packages_json.as_bytes(), &flipped_sig),
+            Err(UpdateError::BadSignature(_))
+        ));
+    }
+
     #[test]
     fn a_build_without_a_key_refuses_every_update() {
         let server = tiny_http::Server::http("127.0.0.1:0").expect("bind local test server");

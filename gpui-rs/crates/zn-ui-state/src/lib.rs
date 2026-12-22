@@ -7,15 +7,16 @@ pub mod item_sections;
 pub mod locate;
 pub mod menu_layout;
 pub mod read_aloud;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod saved_search_full;
 pub mod shortcuts;
 pub mod types;
 pub mod undo;
 pub mod window_frame;
 
-pub use zn_services::{
-    ConnectorSetupNotice, IntegrationsStatus, WatchedFileAction, WatchedFolderConfig,
-    WatchedFoldersSettings, ZoteroPortState,
-};
+pub use zn_engine_ctl::integrations::{ConnectorSetupNotice, IntegrationsStatus};
+pub use zn_services::{WatchedFileAction, WatchedFolderConfig, WatchedFoldersSettings};
+pub use zn_engine_ctl::zotero_compat::ZoteroPortState;
 #[cfg(target_arch = "wasm32")]
 pub use backend::register_web_add_by_identifier_hook;
 #[cfg(target_arch = "wasm32")]
@@ -70,17 +71,18 @@ pub use backend::universal_cite::{
     ForegroundAppFn, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
     UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
 };
-pub use zn_services::{
-    DocWatchConfig, DocWatchEntry, DocWatchManager, DocWatchMode, is_watchable_document_path,
-};
+pub use zn_services::{CiteFolderConfig, CiteFolderStatus, CiteWatchStatus};
+pub use zn_doc_cite::{DocWatchConfig, DocWatchEntry, DocWatchMode, is_watchable_document_path};
 pub use zn_cite_runtime::{
-    CiteprocJsSource, CiteprocJsStatus, ClipboardRefreshResult, LATEX_CITE_COMMANDS,
-    RepoStyleEntry, ScanDocumentKind, ScanDocumentResult, ScanPreviewResult, ScanPreviewRow,
-    StyleCatalogEntry, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
-    UnmatchedMarker, citeproc_js_download_available, default_scanned_output_path,
-    download_and_install_repo_style, fetch_or_load_repo_index, format_latex_cluster,
-    format_pandoc_cluster, format_scannable_cluster, normalize_latex_command, search_repo_styles,
-    search_styles, styles_index_cache_path,
+    CiteprocJsSource, CiteprocJsStatus, RepoStyleEntry, StyleCatalogEntry,
+    citeproc_js_download_available, download_and_install_repo_style, fetch_or_load_repo_index,
+    search_repo_styles, search_styles, styles_index_cache_path,
+};
+pub use zn_doc_cite::{
+    ClipboardRefreshResult, LATEX_CITE_COMMANDS, ScanDocumentKind, ScanDocumentResult,
+    ScanPreviewResult, ScanPreviewRow, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOutput,
+    UnmatchedMarker, default_scanned_output_path, format_latex_cluster, format_pandoc_cluster,
+    format_scannable_cluster, normalize_latex_command,
 };
 pub use backend::{
     AppState, CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample,

@@ -18,9 +18,8 @@ use zn_db::db::libraries::{upsert_group_library, GroupInfo};
 use zn_pdf_annot::{AnnotationPosition, PdfAnnotation};
 use zn_ui_reader::{PdfDocumentData, ReaderAnnotation, ReaderView};
 use zn_ui_state::AppState;
-use zn_ui_tests::{
-    find_repo_demo_pdf, seed_keys, EnvIsolationGuard, TempLibraryFixture, ZnTestHarness,
-};
+use zn_test_fixtures::{find_repo_demo_pdf, seed_keys, EnvIsolationGuard, TempLibraryFixture};
+use zn_ui_tests::ZnTestHarness;
 
 const GROUP_ATTACHMENT: &str = "GRPATT01";
 const GROUP_ANNOTATION: &str = "GRPANN01";

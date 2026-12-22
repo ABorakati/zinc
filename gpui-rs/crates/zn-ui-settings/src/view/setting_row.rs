@@ -1618,7 +1618,7 @@ impl SettingsView {
             "cite.universal.default_format" => {
                 let current_fmt = snap.universal_picker_default_format;
                 let mut pills = div().flex().flex_wrap().gap(px(6.));
-                for (idx, fmt) in zn_cite_runtime::UniversalCiteFormat::ALL
+                for (idx, fmt) in zn_doc_cite::UniversalCiteFormat::ALL
                     .iter()
                     .copied()
                     .enumerate()
@@ -1663,7 +1663,7 @@ impl SettingsView {
             "cite.universal.latex_command" => {
                 let current_cmd = snap.universal_picker_latex_command.clone();
                 let mut pills = div().flex().flex_wrap().gap(px(6.));
-                for (idx, cmd) in zn_cite_runtime::LATEX_CITE_COMMANDS.iter().enumerate() {
+                for (idx, cmd) in zn_doc_cite::LATEX_CITE_COMMANDS.iter().enumerate() {
                     let active = current_cmd == *cmd;
                     let cmd_owned = (*cmd).to_owned();
                     let st_c = state.clone();

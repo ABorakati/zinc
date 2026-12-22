@@ -15,12 +15,12 @@ use gpui::{
     PathPromptOptions, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, Subscription, WeakEntity, Window, anchored, deferred, div, px, relative, rgb,
 };
+use zn_cite_format::CiteRuntimeEngine;
 use zn_cite_runtime::{
-    CiteRuntimeEngine, CiteprocJsSource, CiteprocJsStatus, EnginePreviewOutput, RepoStyleEntry,
-    ThreeEnginePreview,
+    CiteprocJsSource, CiteprocJsStatus, EnginePreviewOutput, RepoStyleEntry, ThreeEnginePreview,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_services::proxies::{ProxyConfig, ProxyRule};
+use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardViewConfig, Chord,
     CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
@@ -716,7 +716,7 @@ pub(crate) struct SettingsSnapshot {
     universal_picker_hotkey_enabled: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_picker_hotkey: String,
-    universal_picker_default_format: zn_cite_runtime::UniversalCiteFormat,
+    universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
     universal_picker_latex_command: String,
     universal_picker_edge_tab_enabled: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -749,7 +749,7 @@ pub(crate) struct SettingsSnapshot {
     plugin_blocklist_hash: u64,
     blocked_plugins: Vec<Option<BlockedPluginNotice>>,
     service_status: ServiceStatus,
-    integrations_status: zn_services::IntegrationsStatus,
+    integrations_status: zn_engine_ctl::integrations::IntegrationsStatus,
     integrations_loaded: bool,
     integrations_busy: Option<String>,
     prompt_missing_connectors: bool,

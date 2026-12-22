@@ -35,9 +35,8 @@
 use std::fmt::Write as _;
 
 use serde_json::{Value, json};
-use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-};
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, CiteSessionKey};
 
 const APA_XML: &str = include_str!("fixtures/apa.csl");
 const VANCOUVER_XML: &str = include_str!("fixtures/vancouver.csl");

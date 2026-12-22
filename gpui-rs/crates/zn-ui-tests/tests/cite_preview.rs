@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use gpui::{AppContext as _, Entity, TestAppContext};
 use zn_ui_settings::SettingsView;
 use zn_ui_state::{AppState, CiteEngine, CitePreviewResult};
-use zn_ui_tests::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
 
 struct Rig {
     state: Entity<AppState>,
@@ -112,7 +112,7 @@ fn an_outdated_preview_never_replaces_a_newer_one(cx: &mut TestAppContext) {
     // A result for the first request arriving now is ignored.
     let stale = CitePreviewResult {
         active: zn_cite_runtime::EnginePreviewOutput {
-            engine: zn_cite_runtime::CiteRuntimeEngine::Hayagriva,
+            engine: zn_cite_format::CiteRuntimeEngine::Hayagriva,
             label: "Hayagriva".into(),
             citation: "(stale)".into(),
             bibliography: String::new(),
@@ -171,7 +171,7 @@ fn library_copies_are_formatted_and_plain_together(cx: &mut TestAppContext) {
         let html = html.expect("a citation is copied with its formatted text");
         assert_eq!(html.matches("<a ").count(), 1, "{engine:?}: {html}");
         let href = html.split('"').nth(1).unwrap_or_default();
-        let cited = zn_cite_runtime::decode_zn_cite_href(href).expect("a refreshable link");
+        let cited = zn_doc_cite::decode_zn_cite_href(href).expect("a refreshable link");
         assert_eq!(cited[0].id, seed_keys::ITEM_LANCET);
         assert_ne!(cited[0].citekey, seed_keys::ITEM_LANCET, "the link names the citation key");
 

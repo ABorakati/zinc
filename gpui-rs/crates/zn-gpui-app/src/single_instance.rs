@@ -148,7 +148,7 @@ fn library_id(library: &str) -> u64 {
     if cfg!(windows) {
         key = key.to_lowercase();
     }
-    zn_services::fnv1a_hash(key.as_bytes())
+    zn_doc_cite::fnv1a_hash(key.as_bytes())
 }
 
 /// Ask the Zinc listening on `127.0.0.1:{port}` to bring its window to the front. `true` only when
@@ -162,7 +162,7 @@ pub fn request_show_window(port: u16) -> bool {
     if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
         return false;
     }
-    let auth_header = zn_services::local_auth::load_token()
+    let auth_header = zn_engine_ctl::local_auth::load_token()
         .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
         .unwrap_or_default();
     let request = format!(

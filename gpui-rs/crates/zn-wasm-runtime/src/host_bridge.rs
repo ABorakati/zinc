@@ -28,10 +28,9 @@ use zn_base::util::netguard::{
     NetErrorCode, NetResolver, ParsedUrl, SystemResolver, normalize_host, resolve_addresses,
     resolve_public,
 };
-use zn_cite_runtime::{
-    CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
-    html_to_rtf, resolve_style_xml, search_styles,
-};
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{CiteRuntime, CiteSessionKey, resolve_style_xml, search_styles};
+use zn_doc_cite::html_to_rtf;
 use zn_connector::references::sources::parse_iso_ms;
 use zn_db::db::annotations::upsert_annotations;
 use zn_db::db::attachments::{

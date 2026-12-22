@@ -244,7 +244,7 @@ fn move_file_to_freedesktop_trash(src: &Path, trash_base: &Path) -> std::io::Res
     let info_path = info_dir.join(format!("{dest_name}.trashinfo"));
     let abs_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
     let encoded = percent_encode_trash_path(&abs_src.to_string_lossy());
-    let deletion_date = zn_ops::maintenance::format_iso_utc(now_ms() as i64)
+    let deletion_date = zn_base::util::format_iso_utc(now_ms() as i64)
         .trim_end_matches('Z')
         .to_owned();
     let info_body = format!("[Trash Info]\nPath={encoded}\nDeletionDate={deletion_date}\n");

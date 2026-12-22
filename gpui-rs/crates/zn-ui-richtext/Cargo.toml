@@ -8,7 +8,6 @@ description = "WYSIWYG note editor view for Zinc (GPUI view over zn-richtext; po
 [dependencies]
 gpui.workspace = true
 serde_json.workspace = true
-log.workspace = true
 web-time = "1"
 zn-ui-theme = { path = "../zn-ui-theme" }
 zn-richtext.workspace = true
