@@ -1,70 +1,81 @@
 # Vendored GPUI crates
 
-`gpui/`, `gpui_windows/` and `gpui_linux/` are the crates.io releases `gpui-unofficial` 1.32.0,
-`gpui-windows-gpui-unofficial` 1.32.0 and `gpui-linux-gpui-unofficial` 1.32.0, used through
+`gpui/`, `gpui_linux/`, `gpui_windows/` and `gpui_d3d11/` are the crates.io releases
+`gpui`, `gpui_platform_linux`, `gpui_platform_windows` and `gpui_renderer_d3d11` 0.3.0
+(GPUI 2.3, published by zed-industries/gpui from `v0.3.0`, commit `531fd5df`), used through
 `[patch.crates-io]` in `gpui-rs/Cargo.toml`. The first commit that adds them changes nothing.
-Examples, tests and benches were left out of `gpui/` to keep the copy small.
+`examples/`, `tests/`, `benches/` and `Cargo.lock` are left out to keep the copy small; the
+manifests are unchanged.
 
-Zinc's changes are marked `Zinc:` in comments. They fix right-to-left text
-(Arabic, Hebrew and other right-to-left scripts) and are ported from the GPUIX
-fork's Zed patches (`patches/zed/0005`, `0008` and the Windows part of `0009`),
+Zinc's changes are marked `Zinc:` in comments or listed here. The right-to-left changes are
+ported from the GPUIX fork's Zed patches (`patches/zed/0008` and the Windows part of `0009`),
 which came from Quiet.md (https://github.com/s1dashu/quiet-md, MIT).
 
-## `gpui_windows/src/direct_write.rs`
+## `gpui`
 
-- **Glyph order (GPUIX 0005).** DirectWrite lists a right-to-left run's glyphs
-  in reading order and advances them leftwards, so Arabic came out reversed with
-  broken joining forms and Hebrew came out reversed. Right-to-left runs are now
-  placed left to right and returned in visual order, as on macOS and Linux.
-- **Paragraph direction (GPUIX 0005 and 0009).** A line whose first strong
-  character is right to left reads right to left, so neutral characters and
-  embedded Latin words sit where macOS puts them. A U+200E or U+200F mark at
-  the start of a line forces its direction; the note editor uses this for
-  paragraphs with an explicit direction.
-- The upstream caret test no longer includes Hebrew strings, because their
-  carets do not advance in byte order. `right_to_left_runs_in_visual_order`
-  covers them instead. These tests run only on Windows.
+- **`InteractiveText::on_right_click` (`src/elements/text.rs`).** Right-clicks on clickable
+  ranges, and a repaint only when the hovered range or the cursor shape changes.
+- **Decorations (GPUIX 0008, `src/text_system/line.rs`).** `paint_line` and
+  `paint_line_background` look a glyph's style run up again from the start when its byte index
+  runs backwards. Right-to-left glyphs come in visual order, so the forward-only lookup painted
+  a coloured, underlined, struck-through or highlighted Arabic or Hebrew span with the previous
+  span's style.
+- **Off-screen lines (`src/text_system/line.rs`).** Lines wholly outside the content mask are
+  not painted.
+- **`add_fonts` (`src/text_system.rs`).** Keeps fonts that resolved directly, and bumps the font
+  generation only when a missing or fallback entry is dropped (or nothing was resolved yet).
+- **Deferred draws in `test_context` (`src/app/test_context.rs`, `src/window.rs`).**
+- **Accessibility throttle (`src/window.rs`, `src/window/a11y.rs`, `a11y/debug.rs`).** Non-focus
+  tree pushes are at least 80 ms apart, and release builds keep no debug copy of the tree.
 
-## `gpui/src/text_system/line.rs`
+## `gpui_windows`
 
-- **Decorations (GPUIX 0008).** `paint_line` and `paint_line_background` look a
-  glyph's style run up again from the start when its byte index runs backwards.
-  Right-to-left glyphs come in visual order, so the forward-only lookup painted
-  a coloured, underlined, struck-through or highlighted Arabic or Hebrew span
-  with the previous span's style. This affects every platform.
+- **Paragraph direction (GPUIX 0009, `src/direct_write.rs`).** A line whose first strong
+  character is right to left reads right to left, so neutral characters and embedded Latin words
+  sit where macOS puts them. A U+200E or U+200F mark at the start of a line forces its
+  direction; the note editor uses this for paragraphs with an explicit direction. One case of
+  upstream's `rtl_runs_are_laid_out_in_visual_order` expects this. These tests run only on
+  Windows. GPUIX 0005 (glyph order of right-to-left runs) is upstream since 0.3.0.
+- **Missing fonts (`src/direct_write.rs`).** Misses are cached, without rescanning the system
+  font collection.
+- **DirectManipulation polling (`src/direct_manipulation.rs`)**, including the lift report that
+  lets elastic overscroll spring back.
+- **Frame pacing and input (`src/platform.rs`, `window.rs`, `events.rs`).** The vsync thread
+  sleeps when no window wants a frame; `WM_CAPTURECHANGED` releases a held button;
+  `TME_NONCLIENT` tracking keeps hover across the custom titlebar; big and small window class
+  icons; the titlebar maximize button also restores.
 
-## `gpui_linux/src/linux/wayland/scroll.rs` & `client.rs`
+## `gpui_d3d11`
 
-- **1:1 touchpad deltas & `AxisSource` buffering.** Upstream `gpui_linux` multiplies Wayland
-  continuous touchpad deltas by `3.0` and drops `wl_pointer::Event::Axis` if `axis_source` is
-  still `Wheel` before `Frame`. Zinc buffers `Axis`, `AxisSource` and `AxisStop` until `Frame`
-  and uses `1.0` scale for logical surface pixels.
-- **`TouchPhase` lifecycle & kinetic momentum.** Wayland `libinput` leaves kinetic scrolling to
-  the client after `wl_pointer::Event::AxisStop`. Zinc tracks finger velocity, emits
-  `TouchPhase::Started`/`Moved`/`Ended` (matching macOS AppKit and Windows DirectManipulation
-  so `zn-ui-theme/src/overscroll.rs` rubber-bands cleanly), and drives a frame-rate-independent
-  `calloop` exponential-friction glide cancelled on finger touch-down, click, pointer leave,
-  or modifier changes.
+- **Atlas free pool (`src/directx_atlas.rs`).** Up to 8 emptied texture pages are reused.
+- **`prebuilt_shaders/`.** The `.cso` files for builds on hosts without `fxc.exe`
+  (`GPUI_SHADERS_DIR`, set by `scripts/package-fast-portable-win.sh`). They must be rebuilt on
+  Windows whenever `src/shaders.hlsl` changes: copy them from this crate's `OUT_DIR`.
 
-## `gpui_linux/src/linux/wayland/window.rs`
+## `gpui_linux`
 
-- **Window size after `resize`.** The new window geometry is sent with the first buffer of the
-  new size. Upstream sends it with the last buffer of the old size, and Sway then keeps showing
-  the window at its old size with the bottom cut off.
+- **1:1 touchpad deltas and momentum (`src/linux/wayland/scroll.rs`, `client.rs`).** Upstream
+  multiplies Wayland continuous deltas and drops `wl_pointer::Event::Axis` if the axis source is
+  still `Wheel` before `Frame`. Zinc buffers `Axis`, `AxisSource` and `AxisStop` until `Frame`,
+  uses a 1.0 scale, emits `TouchPhase::Started`/`Moved`/`Ended`, and drives a `calloop` glide
+  cancelled by touch-down, click, pointer leave or modifier changes. `SCROLL_LINES` is 5.
+- **Window size after `resize` (`src/linux/wayland/window.rs`).** The new window geometry is
+  sent with the first buffer of the new size; Sway otherwise keeps the old size.
+- **Layer-shell size requests (same file).** Stretched axes are left to the compositor, and a
+  configured size is not sent back as a new request.
 
 ## Not carried
 
-GPUIX 0006 (wrap right-to-left text in reading order), 0007 (right-align
-right-to-left paragraphs) and the GPUI part of 0009 (`TextStyle::text_direction`)
-are not carried. The note editor does these itself on stock GPUI
-(`zn-ui-richtext`: `bidi::row_starts`, right alignment for right-to-left
-blocks, and direction marks). 0003 and 0004 are not right-to-left fixes; the
-note editor works around them too.
+GPUIX 0006 (wrap right-to-left text in reading order), 0007 (right-align right-to-left
+paragraphs) and the GPUI part of 0009 (`TextStyle::text_direction`) are not carried. The note
+editor does these itself (`zn-ui-richtext`: `bidi::row_starts`, right alignment for
+right-to-left blocks, and direction marks). 0003 and 0004 are not right-to-left fixes; the note
+editor works around them too.
 
 ## Updating
 
-To move to a newer GPUI release, copy the new crates.io sources over these
-folders, then re-apply the `Zinc:` changes.
+To move to a newer GPUI release, copy the new crates.io sources over these folders in one
+commit, then re-apply the changes above, one commit each.
 
 ---
 

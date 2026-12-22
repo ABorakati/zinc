@@ -45,7 +45,7 @@ Keep desktop Zinc strictly **1 OS process** (`zinc-gpui`). For JS/TS legacy suit
 
 ## 3. WebAssembly (`wasm32-unknown-unknown`) Rules
 - `zn-gpui-web` and every shared crate in `core/native` + `gpui-rs` (`zn-ui-state` through `zn-gpui-app`) must continue compiling cleanly on **stable Rust** for `wasm32-unknown-unknown`.
-- Keep `gpui_web = { package = "gpui-web-gpui-unofficial", version = "1.30.2", default-features = false }` (single-threaded `WebPlatform::new(false)`) so no nightly `wasm_thread` or COOP/COEP `SharedArrayBuffer` headers are required.
+- Keep `gpui_web = { package = "gpui_platform_web", version = "0.3.0", default-features = false }` (single-threaded `WebPlatform::new(false)`) so no nightly `wasm_thread` or COOP/COEP `SharedArrayBuffer` headers are required.
 - Keep `wasm-bindgen`, `web-sys`, and `js-sys` pinned to match the installed `wasm-bindgen-cli` version (`=0.2.127` / `=0.3.104`).
 - Gate native-only dependencies (`rusqlite`, `wasmtime`, `tiny_http`, `ureq`, `wry`, `rquickjs`, OS filesystem/process hooks) behind `#[cfg(not(target_arch = "wasm32"))]`.
 - Embed all fonts and icons on `wasm32` in `zn-ui-theme/src/assets.rs` and avoid unbundled OS system font fallbacks.
