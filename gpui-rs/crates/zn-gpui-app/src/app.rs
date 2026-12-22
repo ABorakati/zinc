@@ -3383,6 +3383,29 @@ impl ZincApp {
             pill
         });
 
+        // Said here too, because the scan window is rarely open.
+        let watch_pill = self.state.read(cx).cite_watch_status.stopped.clone().map(|why| {
+            let why = gpui::SharedString::from(why);
+            div()
+                .id("status-citations-stopped")
+                .debug_selector(|| "status-citations-stopped".into())
+                .flex()
+                .h(px(18.))
+                .items_center()
+                .rounded_full()
+                .px(px(7.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(why.clone())).into())
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.state.update(cx, |s, cx| s.open_document_scanner(cx));
+                }))
+                .text_size(px(11. * theme.scale))
+                .text_color(theme.destructive)
+                .whitespace_nowrap()
+                .child("Citations not updated")
+        });
+
         let mut layout_btn = div()
             .id("status-customize-layout")
             .flex()
@@ -3463,6 +3486,7 @@ impl ZincApp {
                     .gap(px(if tight { 4. } else { 6. }))
                     .child(conn_pill)
                     .when_some(sync_pill, |d, pill| d.child(pill))
+                    .children(watch_pill)
                     // Notification bell: unread count, opens the tray of past toasts
                     .child(
                         div()

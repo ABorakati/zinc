@@ -530,7 +530,7 @@ impl DocumentScannerDialog {
                 .update(cx, |st, cx| st.choose_note_folder_to_watch(style, cx));
         }));
         // Text of the user's that Zinc could not put back into its note comes first.
-        let notices = status.notices.into_iter().map(|notice| {
+        let notices = status.stopped.into_iter().chain(status.notices).map(|notice| {
             div()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.destructive)
