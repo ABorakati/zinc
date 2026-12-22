@@ -12,6 +12,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The right citation format for each app:** the Citation Manager starts with Pandoc in Obsidian and other Markdown editors, LaTeX in LaTeX editors, and rich text in word processors, mail and browsers, and it remembers a different choice for each app. On Linux with Wayland it starts with the format you used last.
 - **A citation shortcut that works with Zinc closed:** on Linux, **Settings > Cite** shows the command to bind to a key in your desktop's own settings.
 
+### Security
+- **Zinc's local server:** it refuses requests whose length is unclear and headers that contain line breaks (CVE-2026-66752 and CVE-2026-66753 in the `tiny_http` library).
+
 ### Changed
 - **Citing in Word with Zinc closed:** the Word add-in starts only Zinc's citation engine, in the background, instead of opening the whole app.
 

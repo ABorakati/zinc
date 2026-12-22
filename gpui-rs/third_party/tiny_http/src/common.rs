@@ -168,6 +168,10 @@ impl Header {
         B1: Into<Vec<u8>> + AsRef<[u8]>,
         B2: Into<Vec<u8>> + AsRef<[u8]>,
     {
+        // Zinc: a line break would start another header or the body (CVE-2026-66753).
+        if has_line_break(header.as_ref()) || has_line_break(value.as_ref()) {
+            return Err(());
+        }
         let header = HeaderField::from_bytes(header).or(Err(()))?;
         let value = AsciiString::from_ascii(value).or(Err(()))?;
 
@@ -178,10 +182,18 @@ impl Header {
     }
 }
 
+fn has_line_break(bytes: &[u8]) -> bool {
+    bytes.iter().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
 impl FromStr for Header {
     type Err = ();
 
     fn from_str(input: &str) -> Result<Header, ()> {
+        // Zinc: see `from_bytes`.
+        if has_line_break(input.as_bytes()) {
+            return Err(());
+        }
         let mut elems = input.splitn(2, ':');
 
         let field = elems.next().and_then(|f| f.parse().ok()).ok_or(())?;

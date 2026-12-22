@@ -211,5 +211,9 @@ changes are marked `Zinc:` in comments.
 - **`Server::connections_without_request`.** Tells a server that is ending which clients still
   have to send their request.
 - **`accept` errors.** A client that gives up before it is accepted no longer ends the server.
+- **Security fixes that upstream does not have.** A request is answered `400` and the connection
+  closed when `Transfer-Encoding` is anything but one `chunked`, comes with a `Content-Length`, or
+  when `Content-Length` is not one plain number (CVE-2026-66752). Headers with a line break are
+  refused (CVE-2026-66753).
 - **`Drop`.** Does not connect to the port when nothing accepts from it any more, and does not wait
   longer than one second.

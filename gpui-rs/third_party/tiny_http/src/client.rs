@@ -7,7 +7,7 @@ use std::io::{BufReader, BufWriter, ErrorKind, Read};
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-use crate::common::{HTTPVersion, Method};
+use crate::common::{HTTPVersion, Header, Method};
 use crate::util::RefinedTcpStream;
 use crate::util::{SequentialReader, SequentialReaderBuilder, SequentialWriterBuilder};
 use crate::Request;
@@ -136,6 +136,11 @@ impl ClientConnection {
             (method, path, version, headers)
         };
 
+        // Zinc: refused before anything reads the body (CVE-2026-66752).
+        if !body_length_is_clear(&headers) {
+            return Err(ReadError::WrongHeader(version));
+        }
+
         // building the writer for the request
         let writer = self.sink.next().unwrap();
 
@@ -262,6 +267,32 @@ impl Iterator for ClientConnection {
             // returning the request
             return Some(rq);
         }
+    }
+}
+
+/// Zinc: whether the headers leave no doubt where the request ends: either `chunked` as the only
+/// transfer coding and no `Content-Length`, or `Content-Length` values that are one number.
+fn body_length_is_clear(headers: &[Header]) -> bool {
+    let values = |name| {
+        headers
+            .iter()
+            .filter(move |h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+    };
+    let mut codings = values("Transfer-Encoding");
+    let mut lengths = values("Content-Length");
+    let length = lengths.next();
+    match (codings.next(), length) {
+        (None, None) => true,
+        (Some(coding), None) => {
+            coding.eq_ignore_ascii_case("chunked") && codings.next().is_none()
+        }
+        (None, Some(length)) => {
+            length.bytes().all(|b| b.is_ascii_digit())
+                && length.parse::<usize>().is_ok()
+                && lengths.all(|other| other == length)
+        }
+        (Some(_), Some(_)) => false,
     }
 }
 

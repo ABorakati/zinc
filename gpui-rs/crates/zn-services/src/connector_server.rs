@@ -8190,6 +8190,71 @@ mod worker_pool_tests {
     }
 
     #[test]
+    fn requests_of_unclear_length_are_refused() {
+        use std::io::{Read as _, Write as _};
+
+        let server = ConnectorServerHandle::start(ConnectorServerConfig {
+            port: 0,
+            fallback_ephemeral: false,
+            retry_preferred: false,
+            db_path: None,
+        })
+        .expect("start connector server");
+        let port = server.port();
+        // What follows the headers is a second request if the server gets the length wrong.
+        let answers = |headers: &str, body: &str| {
+            let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            client
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            write!(
+                client,
+                "GET /connector/ping HTTP/1.1\r\nHost: 127.0.0.1\r\n{headers}\r\n{body}"
+            )
+            .expect("send");
+            client
+                .shutdown(std::net::Shutdown::Write)
+                .expect("end of requests");
+            let mut answer = String::new();
+            let _ = client.read_to_string(&mut answer);
+            answer
+        };
+        for headers in [
+            "Transfer-Encoding: identity\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
+            "Content-Length: 5\r\nContent-Length: 6\r\n",
+            "Content-Length: +5\r\n",
+            "Content-Length: five\r\n",
+            "Content-Length:\r\n",
+            "X-Note: one\nTransfer-Encoding: chunked\r\n",
+        ] {
+            let answer = answers(headers, "0\r\n\r\nGET /connector/ping HTTP/1.1\r\n\r\n");
+            assert!(answer.starts_with("HTTP/1.1 400"), "{headers:?}: {answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{headers:?}: {answer}");
+        }
+        for (headers, body) in [
+            ("", ""),
+            ("Content-Length: 5\r\n", "hello"),
+            ("Content-Length: 5\r\nContent-Length: 5\r\n", "hello"),
+            ("Transfer-Encoding: Chunked\r\n", "5\r\nhello\r\n0\r\n\r\n"),
+        ] {
+            let answer = answers(headers, body);
+            assert!(answer.starts_with("HTTP/1.1 200"), "{headers:?}: {answer}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_cannot_enter_a_response_header() {
+        for value in ["ok\r\nSet-Cookie: a=b", "ok\nX: y", "ok\r", "ok\0"] {
+            assert!(Header::from_bytes("X-Test", value).is_err(), "{value:?}");
+            assert!(Header::from_bytes(value, "x").is_err(), "{value:?}");
+        }
+        assert!(Header::from_bytes("X-Test", "a, b; c=\"d\"").is_ok());
+    }
+
+    #[test]
     fn a_server_that_cannot_stop_accepting_still_ends() {
         let mut server = ConnectorServerHandle::start(ConnectorServerConfig {
             port: 0,
