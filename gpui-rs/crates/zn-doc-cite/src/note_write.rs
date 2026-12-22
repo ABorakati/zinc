@@ -10,12 +10,17 @@
 //!
 //! Nothing is replaced while another program has it open for writing.
 //!
+//! A copy of a note is deleted only after the note was read back under its own name and holds what
+//! Zinc wrote, or a text made from that ([`NoteWriter::check_note`]). Else the text from before is
+//! kept as "unsaved", and the user is told.
+//!
 //! The text from before every change is also saved ([`Store`]): in Zinc's data folder or, so that a
 //! note never leaves the drive it is on, in a `.zinc` folder at the root of the watched folder.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Error, ErrorKind, Write as _};
+use std::io::{self, Error, ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -35,6 +40,10 @@ const PRUNE_EVERY_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The folder for notes that are on another drive than Zinc's data folder.
 const LOCAL_STORE: &str = ".zinc";
+
+/// Lists the [`LOCAL_STORE`] folders with copies in them, so that those are also cleaned up when
+/// their folder is not watched any more. In Zinc's data folder.
+const LOCAL_STORES_LIST: &str = ".zinc-folders";
 
 /// Replaced files are called `.zinc-old-<hash>-<hash>-<process>-<number>`, after what Zinc read and
 /// what it wrote, so one left behind by a crash can still be checked. A new text has that name too
@@ -81,7 +90,27 @@ struct Displaced {
     /// Hashes of the texts that need no care: what Zinc read, what it wrote and what is with the
     /// originals.
     known: Vec<u64>,
+    /// `None` once the note was read back.
+    unchecked: Option<Unchecked>,
     since_ms: u64,
+}
+
+/// What it takes to tell, after a change, whether the note still has its text.
+#[derive(Clone)]
+struct Unchecked {
+    /// The copy of the note from before.
+    original: PathBuf,
+    /// The file Zinc put under the note's name.
+    placed: Option<FileId>,
+    edits: Vec<TokenCount>,
+}
+
+/// A piece of text, by its hash, that is not as often in the new text of a note as in the old one.
+#[derive(Clone, Copy)]
+struct TokenCount {
+    token: u64,
+    old: u32,
+    new: u32,
 }
 
 impl Displaced {
@@ -91,6 +120,50 @@ impl Displaced {
 
     fn is_ripe(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.since_ms) >= KEEP_DISPLACED_MS
+    }
+
+    /// Remember, also for the next run, that the text from before the change needs no more care.
+    fn set_checked(&mut self) {
+        if self.unchecked.take().is_some()
+            && let Some(note) = &self.note
+            && let Err(err) = fs::write(note_name_file(&self.file), note_name_text(note, None))
+        {
+            log::debug!("cite watch: {}: {err}", self.file.display());
+        }
+    }
+
+    /// Whether the note, read under its own name, has the text Zinc wrote or one made from it.
+    fn has_its_text(&self) -> io::Result<bool> {
+        let (Some(note), Some(unchecked)) = (&self.note, &self.unchecked) else {
+            return Ok(false);
+        };
+        let (now, id) = read_with_id(note)?;
+        if self.known[..2].contains(&fnv1a_hash(&now)) {
+            return Ok(true);
+        }
+        let old = fs::read(&unchecked.original)
+            .or_else(|_| fs::read(&self.file))
+            .map_err(|err| Error::other(format!("the original is gone: {err}")))?;
+        let (Ok(now), Ok(old)) = (str::from_utf8(&now), str::from_utf8(&old)) else {
+            return Ok(false);
+        };
+        let now = tokens(now);
+        if contains_in_order(&now, tokens(old)) {
+            return Ok(true);
+        }
+        // Everything Zinc added is there, so this was made after Zinc's change.
+        let mut added = unchecked.edits.iter().filter(|edit| edit.new > edit.old).peekable();
+        let counts = token_counts(&now);
+        let has_edits = added.peek().is_some()
+            && added.all(|edit| counts.get(&edit.token).is_some_and(|&count| count >= edit.new));
+        if !has_edits || unchecked.placed == Some(id) {
+            return Ok(has_edits);
+        }
+        // But it is another file, maybe from another computer: is all the user's text in there?
+        let is_kept = |token: &u64| {
+            !unchecked.edits.iter().any(|edit| edit.token == *token && edit.new < edit.old)
+        };
+        Ok(contains_in_order(&now, tokens(old).into_iter().filter(is_kept)))
     }
 }
 
@@ -189,6 +262,7 @@ impl NoteWriter {
                 self.local_store(change.owner, &note)?
             }
         };
+        self.check_earlier_changes(&note);
         let replaced = match self.replace_in(at, change, &note, &permit) {
             // One drive, but its parts are kept apart.
             Err(err) if at == 0 && err.kind() == ErrorKind::CrossesDevices => {
@@ -199,6 +273,8 @@ impl NoteWriter {
         };
         match replaced {
             Err(err) if err.kind() == ErrorKind::ResourceBusy => Ok(Replaced::InUse),
+            // Another program made a file of that name while the note was on its way.
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(Replaced::Changed),
             replaced => replaced,
         }
     }
@@ -219,7 +295,27 @@ impl NoteWriter {
                 dir.display()
             )));
         }
-        Ok(self.store_at(dir))
+        let is_new = self.stores.iter().all(|store| store.dir != dir);
+        let at = self.store_at(dir);
+        if is_new {
+            self.remember_stores();
+        }
+        Ok(at)
+    }
+
+    /// Write down which other folders than Zinc's own have copies in them.
+    fn remember_stores(&self) {
+        let own = &self.stores[0].dir;
+        let list = own.join(LOCAL_STORES_LIST);
+        let dirs: Vec<&str> = self.stores[1..].iter().filter_map(|store| store.dir.to_str()).collect();
+        let text = dirs.join("\n");
+        if text == fs::read_to_string(&list).unwrap_or_default() {
+            return;
+        }
+        let written = if text.is_empty() { fs::remove_file(&list) } else { fs::write(&list, text) };
+        if let Err(err) = written {
+            log::warn!("cite watch: cannot write {}: {err}", list.display());
+        }
     }
 
     /// [`NoteWriter::replace`], keeping the old file in store `at`. Fails with
@@ -240,42 +336,46 @@ impl NoteWriter {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let replaced = prepare(&temp, change.new, note)
-            .and_then(|stamp| self.swap_in(change, note, &temp, known, stamp, permit));
-        if !matches!(replaced, Ok(Replaced::Done(_))) && note.exists() {
+        let replaced = prepare(&temp, change, note, &original).and_then(|(stamp, unchecked)| {
+            let displaced = Displaced {
+                owner: change.owner.to_path_buf(),
+                note: Some(note.to_path_buf()),
+                file: temp.clone(),
+                known,
+                unchecked: Some(unchecked),
+                since_ms: change.now_ms,
+            };
+            self.swap_in(change, note, displaced, stamp, permit)
+        });
+        if !matches!(replaced, Ok(Replaced::Done(_)))
+            && fs::read(note).is_ok_and(|text| text == change.expected)
+        {
             remove(&original);
         }
         replaced
     }
 
-    /// Swap `temp`, which holds the new text, with `note`.
+    /// Swap `displaced.file`, which holds the new text, with `note`.
     fn swap_in<P>(
         &mut self,
         change: &Change<'_>,
         note: &Path,
-        temp: &Path,
-        known: Vec<u64>,
+        mut displaced: Displaced,
         stamp: (u128, u64),
         permit: &impl Fn() -> Option<P>,
     ) -> io::Result<Replaced> {
+        let temp = displaced.file.clone();
         let Some(_permit) = permit() else {
-            discard(temp);
+            discard(&temp);
             return Ok(Replaced::NotAllowed);
         };
         if !fs::read(note).is_ok_and(|text| text == change.expected) {
-            discard(temp);
+            discard(&temp);
             return Ok(Replaced::Changed);
         }
-        let mut displaced = Displaced {
-            owner: change.owner.to_path_buf(),
-            note: Some(note.to_path_buf()),
-            file: temp.to_path_buf(),
-            known,
-            since_ms: change.now_ms,
-        };
         if let Err(err) = self.trade_places(&mut displaced, change.now_ms) {
             if note.exists() {
-                discard(temp);
+                discard(&temp);
             }
             return Err(err);
         }
@@ -304,17 +404,19 @@ impl NoteWriter {
         // Where a swap takes two steps, it can fail between them.
         let old = twin(&displaced.file);
         if old.exists() {
-            if note.exists() {
-                // Somebody saved a new file there in between.
+            if !note.exists() {
+                self.give_back(&note, &old);
+            }
+            if note.exists() && old.exists() {
+                // Somebody made a new file there in between. Zinc has not read it, so it stays.
                 self.displaced.push(Displaced {
                     owner: displaced.owner.clone(),
                     note: Some(note),
                     file: old,
                     known: displaced.known.clone(),
+                    unchecked: displaced.unchecked.clone(),
                     since_ms: now_ms,
                 });
-            } else {
-                self.give_back(&note, &old);
             }
         }
         Err(failed)
@@ -328,6 +430,8 @@ impl NoteWriter {
                 format!("{name}: Zinc was stopped while it updated this note, and put it back as it was"),
                 note.to_path_buf(),
             ),
+            // The caller follows both files.
+            Err(_) if note.exists() => {}
             Err(err) => self.report(
                 format!(
                     "{name}: Zinc was stopped while it updated this note and cannot put it back \
@@ -350,6 +454,8 @@ impl NoteWriter {
             if displaced.knows(&text) {
                 break;
             }
+            // The text from before was replaced by this one, which is what must not get lost now.
+            displaced.set_checked();
             let note = displaced.note.as_deref().filter(|_| may_change);
             let in_note = note.and_then(|note| fs::read(note).ok());
             let is_newer = match (note, &in_note) {
@@ -406,6 +512,75 @@ impl NoteWriter {
         self.displaced.push(displaced);
     }
 
+    /// Before a note is changed once more: what became of the changes before that?
+    fn check_earlier_changes(&mut self, note: &Path) {
+        let mut displaced = std::mem::take(&mut self.displaced);
+        for earlier in displaced.iter_mut().filter(|d| d.note.as_deref() == Some(note)) {
+            self.check_note(earlier);
+        }
+        displaced.append(&mut self.displaced);
+        self.displaced = displaced;
+    }
+
+    /// Read the note of `displaced` back. When it does not have its text any more, the text from
+    /// before the change is kept for good and the user is told. `false` when this has to be tried
+    /// again; until then nothing of the note may be deleted.
+    fn check_note(&mut self, displaced: &mut Displaced) -> bool {
+        if displaced.unchecked.is_none() && displaced.note.is_some() {
+            return true;
+        }
+        let what = match displaced.has_its_text() {
+            Ok(true) => {
+                displaced.set_checked();
+                return true;
+            }
+            Ok(false) => "another program put a different text there while Zinc updated it",
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                "it was gone right after Zinc updated it"
+            }
+            Err(_) => return false,
+        };
+        let note = displaced.note.as_deref().unwrap_or(Path::new("Unknown note"));
+        let name = file_name(note).into_owned();
+        let original = displaced.unchecked.as_ref().map(|unchecked| unchecked.original.as_path());
+        let kept = match original.filter(|original| original.exists()) {
+            Some(original) => {
+                let kept = with_unsaved_mark(original);
+                fs::rename(original, &kept).map(|()| kept)
+            }
+            // An earlier run was stopped right after it did that.
+            None if original.is_some_and(|original| with_unsaved_mark(original).exists()) => {
+                displaced.set_checked();
+                return true;
+            }
+            None => fs::read(&displaced.file).and_then(|text| {
+                let dir = displaced.file.parent().unwrap_or(Path::new(""));
+                write_copy(dir, note, &text, UNSAVED_MARK)
+            }),
+        };
+        match kept {
+            Ok(kept) => {
+                let store = self.stores.iter_mut().find(|store| kept.starts_with(&store.dir));
+                if let (Some(store), Ok(meta)) = (store, fs::metadata(&kept)) {
+                    store.unsaved += meta.len();
+                }
+                self.report(
+                    format!("{name}: {what}. The text from before is in {}", kept.display()),
+                    kept,
+                );
+                displaced.set_checked();
+                true
+            }
+            Err(err) => {
+                self.report(
+                    format!("{name}: {what}. The text from before is in {} ({err})", displaced.file.display()),
+                    displaced.file.clone(),
+                );
+                false
+            }
+        }
+    }
+
     fn report(&mut self, message: String, file: PathBuf) {
         if self.reports.iter().all(|report| report.message != message) {
             log::warn!("cite watch: {message}");
@@ -413,13 +588,15 @@ impl NoteWriter {
         }
     }
 
-    /// What the user has to know: where text is that is in no note, and why nothing is changed.
+    /// What the user has to know: where text is that is in no note.
     pub fn notices(&self) -> Vec<String> {
         let reports = self.reports.iter().filter(|report| report.file.exists());
-        let full = self.stores.iter().filter(|store| store.is_full());
-        full.map(Store::why_full)
-            .chain(reports.map(|report| report.message.clone()))
-            .collect()
+        reports.map(|report| report.message.clone()).collect()
+    }
+
+    /// Why nothing is updated for now.
+    pub fn why_stopped(&self) -> Option<String> {
+        self.stores.iter().find(|store| store.is_full()).map(Store::why_full)
     }
 
     /// Whether there is no room for more originals, so no note may be changed.
@@ -439,6 +616,19 @@ impl NoteWriter {
         for store in &mut self.stores {
             store.prune();
         }
+        // A folder that has nothing in it any more is forgotten, and one on a drive that is not
+        // there now is not. A folder that is still watched comes back with its next change.
+        let own = self.stores.remove(0);
+        self.stores.retain(|store| {
+            let has_files = fs::read_dir(&store.dir).is_ok_and(|mut files| files.next().is_some());
+            let is_away = !store.dir.is_dir() && !store.dir.parent().is_some_and(Path::is_dir);
+            if !has_files && !is_away {
+                let _ = fs::remove_dir(&store.dir);
+            }
+            has_files || is_away
+        });
+        self.stores.insert(0, own);
+        self.remember_stores();
     }
 
     fn save_original(&mut self, at: usize, note: &Path, text: &[u8]) -> io::Result<PathBuf> {
@@ -454,9 +644,17 @@ impl NoteWriter {
             .map_err(|err| Error::other(format!("the original cannot be kept: {err}")))
     }
 
-    /// Take care of what earlier runs left in Zinc's own folder.
+    /// Take care of what earlier runs left in Zinc's own folder and in the folders they wrote down.
     pub fn adopt_own(&mut self, now_ms: u64) {
-        self.adopt_store(self.stores[0].dir.clone(), now_ms);
+        let own = self.stores[0].dir.clone();
+        let list = fs::read_to_string(own.join(LOCAL_STORES_LIST)).unwrap_or_default();
+        self.adopt_store(own, now_ms);
+        for dir in list.lines().map(PathBuf::from).filter(|dir| dir.ends_with(LOCAL_STORE)) {
+            if self.stores.iter().all(|store| store.dir != dir) {
+                self.store_at(dir.clone());
+                self.adopt_store(dir, now_ms);
+            }
+        }
     }
 
     /// The same for a folder or document that is watched from now on, if it has a store of its own.
@@ -501,7 +699,7 @@ impl NoteWriter {
         if !file.exists() || self.displaced.iter().any(|d| d.file == file) {
             return;
         }
-        let note = fs::read_to_string(note_name_file(&file)).ok().map(PathBuf::from);
+        let (note, unchecked) = read_note_name(&file).unzip();
         let other = twin(&file);
         if let Some(note) = &note
             && other.exists()
@@ -509,18 +707,21 @@ impl NoteWriter {
         {
             // The new text has not taken the note's place: the note is the other one of the two.
             let is_new = |path: &Path| fs::read(path).is_ok_and(|text| fnv1a_hash(&text) == new);
-            let (taken, unused) = if is_new(&file) { (other, file) } else { (file, other) };
-            self.give_back(note, &taken);
-            if note.exists() && is_new(&unused) {
-                discard(&unused);
+            let (taken, unused) = if is_new(&file) { (&other, &file) } else { (&file, &other) };
+            self.give_back(note, taken);
+            if note.exists() && is_new(unused) {
+                discard(unused);
             }
-            return;
+            if !file.exists() || !note.exists() {
+                return;
+            }
         }
         self.displaced.push(Displaced {
             owner: PathBuf::new(),
             note,
             file,
             known: vec![old, new],
+            unchecked: unchecked.flatten(),
             since_ms: now_ms,
         });
     }
@@ -547,11 +748,22 @@ impl NoteWriter {
         let are_open = which_are_open(&ripe.iter().map(|d| d.file.as_path()).collect::<Vec<_>>());
         for (mut displaced, is_open) in ripe.into_iter().zip(are_open) {
             match fs::read(&displaced.file) {
-                Err(err) if err.kind() == ErrorKind::NotFound => discard(&displaced.file),
-                Ok(text) if displaced.knows(&text) && !is_open => discard(&displaced.file),
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // Without its folder, the drive is not there.
+                    if displaced.file.parent().is_some_and(Path::is_dir) {
+                        self.check_note(&mut displaced);
+                        discard(&displaced.file);
+                    }
+                }
                 Ok(text) if displaced.knows(&text) => {
-                    displaced.since_ms = now_ms;
-                    self.displaced.push(displaced);
+                    // Zinc's own text is no copy of anything.
+                    let is_own = fnv1a_hash(&text) == displaced.known[1];
+                    if !is_open && (is_own || self.check_note(&mut displaced)) {
+                        discard(&displaced.file);
+                    } else {
+                        displaced.since_ms = now_ms;
+                        self.displaced.push(displaced);
+                    }
                 }
                 _ => {
                     let permit = permit(&displaced.owner);
@@ -605,6 +817,115 @@ fn with_ending(path: &Path, ending: &str) -> PathBuf {
 fn twin(file: &Path) -> PathBuf {
     let name = file.to_str().and_then(|name| name.strip_suffix('b'));
     name.map_or_else(|| with_ending(file, "b"), PathBuf::from)
+}
+
+/// Which file it is, whatever it is called: the drive and a number on it.
+type FileId = (u64, u64);
+
+fn read_with_id(path: &Path) -> io::Result<(Vec<u8>, FileId)> {
+    let mut file = File::open(path)?;
+    let id = file_id(&file)?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    Ok((text, id))
+}
+
+/// The words and signs of a text, as hashes. White space does not count.
+fn tokens(text: &str) -> Vec<u64> {
+    let mut tokens = Vec::with_capacity(text.len() / 4);
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let word = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+        let (token, after) = rest.split_at(word.max(first.len_utf8()));
+        if !first.is_whitespace() {
+            tokens.push(fnv1a_hash(token.as_bytes()));
+        }
+        rest = after;
+    }
+    tokens
+}
+
+fn token_counts(tokens: &[u64]) -> HashMap<u64, u32> {
+    let mut counts = HashMap::with_capacity(tokens.len());
+    for token in tokens {
+        *counts.entry(*token).or_default() += 1;
+    }
+    counts
+}
+
+/// Whether `text` can be made from `now` by taking things out.
+fn contains_in_order(now: &[u64], text: impl IntoIterator<Item = u64>) -> bool {
+    let mut now = now.iter();
+    text.into_iter().all(|token| now.any(|&there| there == token))
+}
+
+fn token_edits(old: &[u8], new: &[u8]) -> Vec<TokenCount> {
+    let (Ok(old), Ok(new)) = (str::from_utf8(old), str::from_utf8(new)) else {
+        return Vec::new();
+    };
+    let (old, new) = (token_counts(&tokens(old)), token_counts(&tokens(new)));
+    let count = |counts: &HashMap<u64, u32>, token| counts.get(token).copied().unwrap_or(0);
+    let gone = old.keys().filter(|token| !new.contains_key(token));
+    new.keys()
+        .chain(gone)
+        .map(|token| TokenCount {
+            token: *token,
+            old: count(&old, token),
+            new: count(&new, token),
+        })
+        .filter(|edit| edit.old != edit.new)
+        .collect()
+}
+
+/// What stands in [`note_name_file`]: the original, the file Zinc made and its edits, one line
+/// each and empty once the note was read back, and then the note.
+fn note_name_text(note: &Path, unchecked: Option<&Unchecked>) -> Vec<u8> {
+    let mut text = String::new();
+    if let Some(Unchecked { original, placed, edits }) = unchecked {
+        text.push_str(&file_name(original));
+        text.push('\n');
+        if let Some((drive, number)) = placed {
+            text.push_str(&format!("{drive:x} {number:x}"));
+        }
+        text.push('\n');
+        for TokenCount { token, old, new } in edits {
+            text.push_str(&format!("{token:x} {old:x} {new:x} "));
+        }
+        text.push('\n');
+    } else {
+        text.push_str("\n\n\n");
+    }
+    // Without a name that can be written down, the next run keeps the text and says so.
+    text.push_str(note.to_str().unwrap_or_default());
+    text.into_bytes()
+}
+
+/// The note that the replaced file `file` belongs to, and what is to check there.
+fn read_note_name(file: &Path) -> Option<(PathBuf, Option<Unchecked>)> {
+    let text = fs::read_to_string(note_name_file(file)).ok()?;
+    let mut parts = text.splitn(4, '\n');
+    let (original, placed, edits, note) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if note.is_empty() {
+        return None;
+    }
+    let numbers = |text: &str| -> Option<Vec<u64>> {
+        text.split_whitespace().map(|number| u64::from_str_radix(number, 16).ok()).collect()
+    };
+    let unchecked = (!original.is_empty()).then(|| Unchecked {
+        original: file.with_file_name(original),
+        placed: numbers(placed).and_then(|id| Some((*id.first()?, *id.get(1)?))),
+        edits: numbers(edits)
+            .unwrap_or_default()
+            .chunks_exact(3)
+            .map(|edit| TokenCount {
+                token: edit[0],
+                old: edit[1] as u32,
+                new: edit[2] as u32,
+            })
+            .collect(),
+    });
+    Some((PathBuf::from(note), unchecked))
 }
 
 /// The file that says which note a replaced file belongs to.
@@ -681,8 +1002,9 @@ impl Store {
 
     fn why_full(&self) -> String {
         format!(
-            "Zinc changes no notes: texts that are in no note take more than {} MB. Look through \
-             the files with \"unsaved\" in their name in {} and delete what you do not need",
+            "Zinc updates no notes, documents or cited copies for now, because texts that are in no \
+             note take more than {} MB. Look through the files with \"unsaved\" in their name in {} and \
+             delete what you do not need",
             MAX_ORIGINALS_BYTES / (1024 * 1024),
             self.dir.display()
         )
@@ -695,6 +1017,19 @@ impl Store {
             let is_replaced = file_name(&file).starts_with(DISPLACED_PREFIX);
             if !is_replaced {
                 remove_if_old(&file);
+            }
+        }
+        // What a crash left of a file that says where another one belongs.
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = file_name(&path);
+            if let Some(file) = name.strip_suffix(".note")
+                && file.starts_with(DISPLACED_PREFIX)
+            {
+                let file = path.with_file_name(file);
+                if !file.exists() && !twin(&file).exists() {
+                    remove_if_old(&path);
+                }
             }
         }
     }
@@ -753,6 +1088,25 @@ fn write_copy(dir: &Path, note: &Path, text: &[u8], mark: &str) -> io::Result<Pa
     Ok(path)
 }
 
+/// `Paper (… 1a2b3c4d-7).md` as `Paper (… 1a2b3c4d-7 unsaved).md`.
+fn with_unsaved_mark(copy: &Path) -> PathBuf {
+    let stem = copy.file_stem().unwrap_or_default().to_string_lossy();
+    let mut name = format!("{}{UNSAVED_MARK})", stem.strip_suffix(')').unwrap_or(&stem));
+    if let Some(extension) = copy.extension() {
+        name.push('.');
+        name.push_str(&extension.to_string_lossy());
+    }
+    copy.with_file_name(name)
+}
+
+/// The originals in `dir` of notes that were not read back yet.
+fn needed_originals(dir: &Path) -> HashSet<PathBuf> {
+    left_behind_in(dir)
+        .iter()
+        .filter_map(|file| Some(read_note_name(file)?.1?.original))
+        .collect()
+}
+
 fn is_unsaved(copy: &Path) -> bool {
     let stem = copy.file_stem().unwrap_or_default().as_encoded_bytes();
     let stem = stem.strip_suffix(b")").unwrap_or_default();
@@ -778,9 +1132,11 @@ fn unsaved_bytes(dir: &Path) -> u64 {
 }
 
 /// Remove originals older than `max_age`, then the oldest ones until no more than `max_bytes` are
-/// left. Text that is in no note stays; returns how much that is.
+/// left. Text that is in no note stays, and so does the original of a note that was not read back
+/// since. Returns how much there is of the first.
 fn prune(dir: &Path, max_age: Duration, max_bytes: u64) -> u64 {
     let mut unsaved = 0;
+    let needed = needed_originals(dir);
     let mut copies: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for (path, meta) in copies_in(dir) {
         if is_unsaved(&path) {
@@ -795,7 +1151,7 @@ fn prune(dir: &Path, max_age: Duration, max_bytes: u64) -> u64 {
     for (modified, len, path) in copies {
         total += len;
         let age = now.duration_since(modified).unwrap_or_default();
-        if age > max_age || total > max_bytes {
+        if (age > max_age || total > max_bytes) && !needed.contains(&path) {
             remove(&path);
         }
     }
@@ -818,8 +1174,14 @@ fn create_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// Make `temp` the finished new version of `note`; returns its `(mtime_nanos, byte_len)`.
-fn prepare(temp: &Path, text: &[u8], note: &Path) -> io::Result<(u128, u64)> {
+/// Make `temp` the finished new version of `note`; returns its `(mtime_nanos, byte_len)` and what
+/// there is to check later.
+fn prepare(
+    temp: &Path,
+    change: &Change<'_>,
+    note: &Path,
+    original: &Path,
+) -> io::Result<((u128, u64), Unchecked)> {
     // Under another name until it is complete, so a crash does not leave half a text that looks
     // like somebody's save.
     let unfinished = temp.with_file_name(format!(
@@ -827,17 +1189,20 @@ fn prepare(temp: &Path, text: &[u8], note: &Path) -> io::Result<(u128, u64)> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let prepared = write_like(&unfinished, text, note).and_then(|stamp| {
-        if let Some(name) = note.to_str() {
-            let mut file = create_private(&note_name_file(temp))?;
-            file.write_all(name.as_bytes())?;
-            // Needed only where the note has no name for a moment ([`swap_in_two_steps`]).
-            if cfg!(windows) {
-                file.sync_all()?;
-            }
+    let prepared = write_like(&unfinished, change.new, note).and_then(|(stamp, id)| {
+        let unchecked = Unchecked {
+            original: original.to_path_buf(),
+            placed: Some(id),
+            edits: token_edits(change.expected, change.new),
+        };
+        let mut file = create_private(&note_name_file(temp))?;
+        file.write_all(&note_name_text(note, Some(&unchecked)))?;
+        // Needed only where the note has no name for a moment ([`swap_in_two_steps`]).
+        if cfg!(windows) {
+            file.sync_all()?;
         }
         fs::rename(&unfinished, temp)?;
-        Ok(stamp)
+        Ok((stamp, unchecked))
     });
     if prepared.is_err() {
         remove(&unfinished);
@@ -847,13 +1212,13 @@ fn prepare(temp: &Path, text: &[u8], note: &Path) -> io::Result<(u128, u64)> {
 }
 
 /// Write and sync a new file with the owner, permissions and attributes of `note`.
-fn write_like(path: &Path, text: &[u8], note: &Path) -> io::Result<(u128, u64)> {
+fn write_like(path: &Path, text: &[u8], note: &Path) -> io::Result<((u128, u64), FileId)> {
     let source = File::open(note)?;
     let mut file = create_private(path)?;
     file.write_all(text)?;
     copy_attributes(&source, note, &file, path)?;
     file.sync_all()?;
-    Ok(metadata_stamp(&file.metadata()?))
+    Ok((metadata_stamp(&file.metadata()?), file_id(&file)?))
 }
 
 /// Swap two files where the system cannot do that in one step: move the note away, then move the
@@ -1024,7 +1389,6 @@ fn which_are_open(files: &[&Path]) -> Vec<bool> {
 /// which takes some milliseconds. Programs of other users stay unseen.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn which_are_open(files: &[&Path]) -> Vec<bool> {
-    use std::collections::HashMap;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mut are_open = vec![false; files.len()];
     let named: HashMap<&OsStr, (usize, Metadata)> = files
@@ -1204,6 +1568,20 @@ fn copy_extended(source: &File, meta: &Metadata, target: &File) {
     {
         log::debug!("cite watch: creation time: {err}");
     }
+}
+
+#[cfg(unix)]
+fn file_id(file: &File) -> io::Result<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> io::Result<FileId> {
+    let info = file_information(file)?;
+    let number = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber.into(), number))
 }
 
 #[cfg(windows)]
@@ -1557,7 +1935,7 @@ mod tests {
             });
             assert!(matches!(replace(&mut writer, &dir.note()), Ok(Replaced::Changed)));
             assert_eq!(fs::read_to_string(dir.note()).unwrap(), "newer");
-            assert_eq!(dir.originals(), ["older"]);
+            assert_eq!(dir.originals(), ["as read", "older"]);
             assert_eq!(writer.settle(KEEP_DISPLACED_MS, |_| Some(())).len(), 1);
         }
     }
@@ -1796,7 +2174,7 @@ mod tests {
         let swap = std::mem::replace(&mut writer.swap, Box::new(swap_files));
         let data = dir.0.join("originals");
         writer.swap = Box::new(move |note, other| {
-            assert_eq!(fs::read_dir(&data).unwrap().count(), 0, "a copy on another drive");
+            assert!(is_without_texts(&data), "a copy on another drive");
             swap(note, other)
         });
         let change = Change { owner: vault, ..change(&note) };
@@ -1804,7 +2182,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&note).unwrap(), "new");
         let local = vault.join(LOCAL_STORE);
         assert_eq!(left_behind_in(&local).len(), 1);
-        assert!(fs::read_dir(data_dir(dir)).unwrap().next().is_none());
+        assert!(is_without_texts(&data_dir(dir)));
         writer.settle(KEEP_DISPLACED_MS, |_| Some(()));
         let kept: Vec<_> = copies_in(&local).map(|(path, _)| fs::read_to_string(path).unwrap()).collect();
         assert_eq!(kept, ["as read"]);
@@ -1816,11 +2194,64 @@ mod tests {
         next.adopt_local(vault, 0);
         assert_eq!(next.settle(KEEP_DISPLACED_MS, |_| Some(())).len(), 1);
         assert!(!late.exists());
-        assert!(fs::read_dir(data_dir(dir)).unwrap().next().is_none());
+        assert!(is_without_texts(&data_dir(dir)));
     }
 
     fn data_dir(dir: &Dir) -> PathBuf {
         dir.0.join("originals")
+    }
+
+    /// Whether a data folder has nothing but the names of folders.
+    fn is_without_texts(data: &Path) -> bool {
+        fs::read_dir(data).unwrap().all(|entry| entry.unwrap().file_name() == LOCAL_STORES_LIST)
+    }
+
+    #[test]
+    fn copies_beside_a_folder_that_is_not_watched_any_more_go_when_they_are_old() {
+        let dir = Dir::new();
+        let vault = dir.0.join("vault");
+        let local = vault.join(LOCAL_STORE);
+        fs::write(dir.note(), PLAN).unwrap();
+        let local_writer = || {
+            let mut writer = dir.writer();
+            writer.as_private = |_, _, dir| Ok(dir.ends_with(LOCAL_STORE));
+            writer
+        };
+        let mut writer = local_writer();
+        let note = dir.note();
+        let change = Change {
+            owner: &vault,
+            expected: PLAN.as_bytes(),
+            new: NEW_PLAN.as_bytes(),
+            ..change(&note)
+        };
+        assert!(matches!(writer.replace(&change, || Some(())), Ok(Replaced::Done(_))));
+        writer.settle(KEEP_DISPLACED_MS, |_| Some(()));
+        let unsaved = write_copy(&local, &dir.note(), b"only here", UNSAVED_MARK).unwrap();
+        let age = |days: u64| {
+            for (path, _) in copies_in(&local) {
+                let time = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+                File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+            }
+        };
+        // A crash left this.
+        let left = local.join(format!("{DISPLACED_PREFIX}1-1.note"));
+        File::create(&left).unwrap().set_modified(SystemTime::now() - 2 * OLD_TEMP).unwrap();
+        // Zinc starts again and again, and nobody mentions the folder.
+        let restart = |day: u64| {
+            let mut writer = local_writer();
+            writer.adopt_own(0);
+            writer.tidy(day);
+            copies_in(&local).count()
+        };
+        age(29);
+        assert_eq!(restart(1), 2);
+        age(31);
+        assert_eq!(restart(2), 1);
+        assert!(unsaved.exists());
+        fs::remove_file(unsaved).unwrap();
+        assert_eq!(restart(3), 0);
+        assert!(!local.exists() && !data_dir(&dir).join(LOCAL_STORES_LIST).exists());
     }
 
     #[test]
@@ -1898,6 +2329,300 @@ mod tests {
         }
     }
 
+    const PLAN: &str = "# Plan\n\nOld paragraph.\n\nToday's paragraph, see [x](#zn-cite:v1:smith).\n";
+    const NEW_PLAN: &str =
+        "# Plan\n\nOld paragraph.\n\nToday's paragraph, see [(Smith, 2020)](#zn-cite:427161:v1:smith).\n";
+
+    fn replace_plan(writer: &mut NoteWriter, note: &Path) -> io::Result<Replaced> {
+        let plan = Change {
+            expected: PLAN.as_bytes(),
+            new: NEW_PLAN.as_bytes(),
+            ..change(note)
+        };
+        writer.replace(&plan, || Some(()))
+    }
+
+    /// [`swap_in_two_steps`] with something done while the note has no name.
+    fn swap_with_gap(note: &Path, other: &Path, in_gap: impl FnOnce()) -> io::Result<PathBuf> {
+        let old = twin(other);
+        move_new(note, &old)?;
+        in_gap();
+        match move_new(other, note) {
+            Ok(()) => Ok(old),
+            Err(err) => {
+                let _ = move_new(&old, note);
+                Err(err)
+            }
+        }
+    }
+
+    fn append(note: &Path, line: &str) {
+        let mut file = OpenOptions::new().append(true).create(true).open(note).unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+    }
+
+    /// What is in the originals under a name that Zinc never deletes.
+    fn unsaved_texts(dir: &Dir) -> Vec<String> {
+        let data = data_dir(dir);
+        let unsaved = copies_in(&data).filter(|(path, _)| is_unsaved(path));
+        unsaved.map(|(path, _)| fs::read_to_string(path).unwrap()).collect()
+    }
+
+    const OTHER_TEXTS: [&str; 3] = [
+        // `echo - quick line >> Note.md`
+        "- quick line\n",
+        // A sync service puts yesterday's version there.
+        "# Plan\n\nOld paragraph.\n",
+        "Something else\n",
+    ];
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Stop {
+        No,
+        InTheGap,
+        AfterTheSwap,
+    }
+
+    #[test]
+    fn a_file_made_while_the_note_has_no_name_stays_and_so_does_the_text_from_before() {
+        for text in OTHER_TEXTS {
+            for stop in [Stop::No, Stop::InTheGap, Stop::AfterTheSwap] {
+                let dir = Dir::new();
+                fs::write(dir.note(), PLAN).unwrap();
+                let mut writer = dir.writer();
+                writer.swap = Box::new(move |note, other| {
+                    swap_with_gap(note, other, || {
+                        append(note, text);
+                        assert!(stop != Stop::InTheGap, "killed");
+                    })
+                });
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    replace_plan(&mut writer, &dir.note())
+                }));
+                if stop != Stop::InTheGap {
+                    assert!(matches!(result.unwrap(), Ok(Replaced::Changed)));
+                }
+                if stop != Stop::No {
+                    std::mem::forget(std::mem::replace(&mut writer, dir.writer()));
+                    writer.adopt_own(0);
+                }
+                let told = writer.settle(KEEP_DISPLACED_MS, |_| Some(()));
+                assert_eq!(fs::read_to_string(dir.note()).unwrap(), text, "{stop:?}");
+                assert_eq!(unsaved_texts(&dir), [PLAN], "{stop:?}: {text}");
+                let kept = copies_in(&data_dir(&dir)).next().unwrap().0;
+                assert!(
+                    told.len() == 1 && told[0].starts_with("Note.md: ") && told[0].contains(&*file_name(&kept)),
+                    "{stop:?}: {told:?}"
+                );
+                assert!(left_behind_in(&data_dir(&dir)).is_empty());
+                assert_eq!(fs::read_dir(data_dir(&dir)).unwrap().count(), 1, "{stop:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_put_in_the_place_of_the_new_version_costs_no_text() {
+        for (_, swap) in SWAPS {
+            for text in OTHER_TEXTS {
+                for stop in [Stop::No, Stop::AfterTheSwap] {
+                    let dir = Dir::new();
+                    fs::write(dir.note(), PLAN).unwrap();
+                    let mut writer = dir.writer();
+                    writer.swap = Box::new(swap);
+                    assert!(matches!(replace_plan(&mut writer, &dir.note()), Ok(Replaced::Done(_))));
+                    fs::write(dir.0.join("sync"), text).unwrap();
+                    fs::rename(dir.0.join("sync"), dir.note()).unwrap();
+                    if stop != Stop::No {
+                        std::mem::forget(std::mem::replace(&mut writer, dir.writer()));
+                        writer.adopt_own(0);
+                    }
+                    assert_eq!(writer.settle(KEEP_DISPLACED_MS, |_| Some(())).len(), 1, "{text}");
+                    assert_eq!(fs::read_to_string(dir.note()).unwrap(), text);
+                    assert_eq!(unsaved_texts(&dir), [PLAN]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_that_was_removed_or_changed_once_more_is_checked_too() {
+        let dir = Dir::new();
+        fs::write(dir.note(), PLAN).unwrap();
+        let mut writer = dir.writer();
+        replace_plan(&mut writer, &dir.note()).unwrap();
+        fs::remove_file(dir.note()).unwrap();
+        assert_eq!(writer.settle(KEEP_DISPLACED_MS, |_| Some(())).len(), 1);
+        assert_eq!(unsaved_texts(&dir), [PLAN]);
+
+        // Another program's file is itself changed by Zinc before the first check is due.
+        let dir = Dir::new();
+        fs::write(dir.note(), PLAN).unwrap();
+        let mut writer = dir.writer();
+        replace_plan(&mut writer, &dir.note()).unwrap();
+        fs::remove_file(dir.note()).unwrap();
+        fs::write(dir.note(), "as read").unwrap();
+        assert!(matches!(replace(&mut writer, &dir.note()), Ok(Replaced::Done(_))));
+        assert_eq!(writer.settle(KEEP_DISPLACED_MS, |_| Some(())).len(), 1);
+        assert_eq!(unsaved_texts(&dir), [PLAN]);
+    }
+
+    /// What people do with a note right after Zinc updated it is no reason for a message.
+    #[test]
+    fn ordinary_edits_after_an_update_are_not_reported() {
+        let typed = NEW_PLAN.replace("paragraph, see", "text, look at").replace("Old paragraph.\n\n", "");
+        let longer = NEW_PLAN.replace("smith).", "smith), and more.");
+        let undone = format!("{PLAN}More.\n");
+        for (text, by_renaming) in [
+            (NEW_PLAN, true),
+            (&typed, false),
+            (&longer, false),
+            (&longer, true),
+            (&undone, false),
+            (&undone, true),
+        ] {
+            for restart in [false, true] {
+                let dir = Dir::new();
+                fs::write(dir.note(), PLAN).unwrap();
+                let mut writer = dir.writer();
+                replace_plan(&mut writer, &dir.note()).unwrap();
+                if by_renaming {
+                    fs::write(dir.0.join("saved"), text).unwrap();
+                    fs::rename(dir.0.join("saved"), dir.note()).unwrap();
+                } else {
+                    fs::write(dir.note(), text).unwrap();
+                }
+                if restart {
+                    std::mem::forget(std::mem::replace(&mut writer, dir.writer()));
+                    writer.adopt_own(0);
+                }
+                assert_eq!(writer.settle(KEEP_DISPLACED_MS, |_| Some(())), [""; 0], "{text}");
+                assert_eq!(fs::read_to_string(dir.note()).unwrap(), text);
+                assert_eq!(dir.originals(), [PLAN]);
+                assert!(unsaved_texts(&dir).is_empty());
+            }
+        }
+    }
+
+    /// Zinc changes one note twice before it looks back at the first change.
+    #[test]
+    fn two_updates_in_a_row_are_not_reported() {
+        for restart in [false, true] {
+            let dir = Dir::new();
+            fs::write(dir.note(), PLAN).unwrap();
+            let mut writer = dir.writer();
+            replace_plan(&mut writer, &dir.note()).unwrap();
+            let next = NEW_PLAN.replace("(Smith, 2020)", "\\[1\\]").replace("427161", "202788");
+            let note = dir.note();
+            let again = Change {
+                expected: NEW_PLAN.as_bytes(),
+                new: next.as_bytes(),
+                ..change(&note)
+            };
+            assert!(matches!(writer.replace(&again, || Some(())), Ok(Replaced::Done(_))));
+            if restart {
+                std::mem::forget(std::mem::replace(&mut writer, dir.writer()));
+                writer.adopt_own(0);
+            }
+            assert_eq!(writer.settle(KEEP_DISPLACED_MS, |_| Some(())), [""; 0]);
+            assert!(unsaved_texts(&dir).is_empty());
+        }
+    }
+
+    #[test]
+    fn an_original_is_not_cleaned_up_before_its_note_was_read_back() {
+        let dir = Dir::new();
+        fs::write(dir.note(), PLAN).unwrap();
+        let mut writer = dir.writer();
+        replace_plan(&mut writer, &dir.note()).unwrap();
+        for (path, _) in copies_in(&data_dir(&dir)) {
+            let old = SystemTime::now() - 2 * KEEP_ORIGINALS;
+            File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+        }
+        prune(&data_dir(&dir), KEEP_ORIGINALS, 0);
+        writer.tidy(1);
+        assert_eq!(dir.originals(), [PLAN]);
+        writer.settle(KEEP_DISPLACED_MS, |_| Some(()));
+        writer.tidy(2);
+        assert!(dir.originals().is_empty());
+    }
+
+    /// Another program appends a line, making the file when it is not there, at another moment of
+    /// the swap in each round or, with `in_gap`, always while the note has no name.
+    fn append_at_the_swap(swap: fn(&Path, &Path) -> io::Result<PathBuf>, in_gap: bool, rounds: u64) {
+        let dir = Dir::new();
+        let note = dir.note();
+        let mut writer = dir.writer();
+        let mut new_files = 0;
+        for round in 0..rounds {
+            let _ = fs::remove_file(&note);
+            fs::write(&note, PLAN).unwrap();
+            let _ = fs::remove_dir_all(data_dir(&dir));
+            let line = format!("- quick line {round}\n");
+            let (send, appended) = std::sync::mpsc::channel();
+            let turn = std::sync::Mutex::new(Some((send, line.clone())));
+            writer.swap = Box::new(move |note, other| {
+                let Some((send, line)) = turn.lock().unwrap().take() else {
+                    return swap(note, other);
+                };
+                if in_gap {
+                    return swap_with_gap(note, other, || append(note, &line));
+                }
+                let path = note.to_path_buf();
+                let delay = Duration::from_nanos((round * 7919) % 120_000);
+                let thread = std::thread::spawn(move || {
+                    let started = std::time::Instant::now();
+                    while started.elapsed() < delay {}
+                    append(&path, &line);
+                });
+                send.send(thread).unwrap();
+                swap(note, other)
+            });
+            replace_plan(&mut writer, &note).unwrap();
+            for thread in appended.try_iter() {
+                thread.join().unwrap();
+            }
+            let mut told = Vec::new();
+            for n in 1.. {
+                told.extend(writer.settle(n * KEEP_DISPLACED_MS, |_| Some(())));
+                if writer.displaced.is_empty() {
+                    break;
+                }
+            }
+            let now = fs::read_to_string(&note).unwrap();
+            let kept = unsaved_texts(&dir);
+            for part in ["Old paragraph.", "Today's paragraph", line.trim_end()] {
+                if !now.contains(part) {
+                    assert!(kept.iter().any(|text| text.contains(part)), "round {round}: lost {part}");
+                    assert!(!told.is_empty(), "round {round}: the user was not told");
+                }
+            }
+            new_files += u64::from(now == line);
+            assert_eq!(dir.vault_files(), 1, "round {round}");
+        }
+        println!("APPEND in gap {in_gap}: nothing lost in {rounds} rounds, {new_files} times a new file");
+        assert!(!in_gap || new_files == rounds);
+    }
+
+    fn append_at_every_swap(rounds: u64) {
+        std::thread::scope(|scope| {
+            for part in 0..8 {
+                let (_, swap) = SWAPS[part % 2];
+                scope.spawn(move || append_at_the_swap(swap, part < 4, rounds / 4));
+            }
+        });
+    }
+
+    #[test]
+    fn no_appended_line_and_no_note_is_lost() {
+        append_at_every_swap(40);
+    }
+
+    #[test]
+    #[ignore = "takes minutes"]
+    fn no_appended_line_and_no_note_is_lost_in_four_thousand_rounds() {
+        append_at_every_swap(4_000);
+    }
+
     #[test]
     fn a_note_that_cannot_be_put_back_keeps_both_texts() {
         let dir = Dir::new();
@@ -1945,7 +2670,8 @@ mod tests {
             if stage == "half written" {
                 fs::write(data.join(format!("{UNFINISHED_PREFIX}1-1")), "ne").unwrap();
             } else {
-                prepare(&temp, b"new", &dir.note()).unwrap();
+                let note = dir.note();
+                prepare(&temp, &change(&note), &note, &data.join("Note.md")).unwrap();
             }
             let swaps = match stage {
                 "swapped" => 1,
@@ -2100,12 +2826,14 @@ mod tests {
         assert_eq!(writer.settle(0, |_| Some(())).len(), 1, "a restart tells the user again");
         writer.tidy(1);
         assert!(unsaved.exists() && writer.is_full());
-        assert!(writer.notices()[0].contains("changes no notes"), "{:?}", writer.notices());
+        let why = writer.why_stopped().expect("it says why");
+        assert!(why.contains("cited copies") && why.contains("originals"), "{why}");
+        assert_eq!(writer.notices().len(), 1);
         let err = replace(&mut writer, &dir.note()).err().expect("refused");
         assert_eq!(err.kind(), ErrorKind::StorageFull);
         assert_eq!(fs::read_to_string(dir.note()).unwrap(), "as read");
         fs::remove_file(&unsaved).unwrap();
-        assert!(!writer.is_full() && writer.notices().is_empty());
+        assert!(!writer.is_full() && writer.why_stopped().is_none() && writer.notices().is_empty());
         assert!(matches!(replace(&mut writer, &dir.note()), Ok(Replaced::Done(_))));
     }
 
@@ -2122,6 +2850,7 @@ mod tests {
         }
         writer.tidy(1);
         assert_eq!(dir.originals().len(), 1);
+        writer.settle(KEEP_DISPLACED_MS, |_| Some(()));
         writer.tidy(2);
         assert!(dir.originals().is_empty());
     }

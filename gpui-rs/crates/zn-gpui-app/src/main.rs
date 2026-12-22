@@ -1267,20 +1267,14 @@ fn open_main_window(
 
     // While Zinc runs on with its window closed (macOS) or in the tray, only what the user allowed
     // for that is refreshed.
-    app_state.update(cx, |s, _| s.set_main_window_closed(false));
+    let open = open_main_window_count(cx);
+    app_state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
     let _ = window.update(cx, |_view, window, cx| {
         let state = app_state.clone();
         cx.observe_window_activation(window, move |_, window, cx| {
             if window.is_window_active() {
-                state.update(cx, |s, _| s.set_main_window_closed(false));
-            }
-        })
-        .detach();
-        let state = app_state.downgrade();
-        let this = window.window_handle().window_id();
-        cx.on_window_closed(move |cx, closed| {
-            if closed == this && open_main_window_count(cx) == 0 {
-                let _ = state.update(cx, |s, _| s.set_main_window_closed(true));
+                let open = open_main_window_count(cx);
+                state.update(cx, |s, _| s.set_main_windows(open, Some(false)));
             }
         })
         .detach();
@@ -1343,7 +1337,8 @@ fn open_main_window(
                     && state_close.read(cx).watches_while_closed();
                 let minimize_to_tray = |window: &mut Window, cx: &mut App| {
                     window.minimize_window();
-                    state_close.update(cx, |st, _| st.set_main_window_closed(true));
+                    let open = open_main_window_count(cx);
+                    state_close.update(cx, |st, _| st.set_main_windows(open, Some(true)));
                 };
 
                 match bg_mode {
@@ -2419,6 +2414,15 @@ fn finish_startup_with_state(
     // after it was closed (`reopen_main_window`), and the poll loop below follows it.
     let main_window = std::rc::Rc::new(std::cell::Cell::new(window));
     if let Ok(view) = window.update(cx, |_view, _window, cx| cx.entity()) {
+        // Any main window counts, also further ones, in whichever order they open and close.
+        let state = app_state.downgrade();
+        let count_windows = move |cx: &mut App| {
+            let open = open_main_window_count(cx);
+            let _ = state.update(cx, |s, _| s.set_main_windows(open, None));
+        };
+        let count = count_windows.clone();
+        cx.on_window_closed(move |cx, _| count(cx)).detach();
+        cx.observe_new(move |_: &mut ZincApp, _, cx| cx.defer(count_windows.clone())).detach();
         cx.set_global(MainWindow {
             setup: main_setup,
             view,
@@ -2460,7 +2464,8 @@ fn finish_startup_with_state(
             .with_slow_warn(std::time::Duration::from_millis(100));
         let _ = window.update(cx, |_view, window, cx| {
             window.minimize_window();
-            app_state.update(cx, |st, _| st.set_main_window_closed(true));
+            let open = open_main_window_count(cx);
+            app_state.update(cx, |st, _| st.set_main_windows(open, Some(true)));
         });
         win_native::apply_window_icon();
         sync_native_window_theme(cx.global::<zn_ui_theme::ThemeTokens>());

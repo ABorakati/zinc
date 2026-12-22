@@ -1849,13 +1849,13 @@ fn only_documents_the_user_agreed_to_are_refreshed_with_the_window_closed(cx: &m
     assert_eq!(paths, [&new_note], "the new document is no yes for the old one");
 
     let is_fresh = |note: &std::path::Path| fs::read_to_string(note).unwrap().starts_with("[(Smith");
-    state.update(vcx, |s, _| s.set_main_window_closed(true));
+    state.update(vcx, |s, _| s.set_main_windows(0, None));
     fs::write(&old_note, link).unwrap();
     fs::write(&new_note, link).unwrap();
     wait_for_watch(&state, vcx, |_| is_fresh(&new_note));
     std::thread::sleep(Duration::from_secs(2));
     assert!(!is_fresh(&old_note), "refreshed with the window closed");
-    state.update(vcx, |s, _| s.set_main_window_closed(false));
+    state.update(vcx, |s, _| s.set_main_windows(1, None));
     wait_for_watch(&state, vcx, |_| is_fresh(&old_note));
 
     // Row 0 is the old document, row 1 the new one.
@@ -1872,7 +1872,7 @@ fn only_documents_the_user_agreed_to_are_refreshed_with_the_window_closed(cx: &m
     state.update(vcx, |s, _| {
         assert!(s.is_watching_documents());
         s.stop_services();
-        s.set_main_window_closed(true);
+        s.set_main_windows(0, None);
         assert!(!s.is_watching_documents(), "the closing window watches again");
     });
 }

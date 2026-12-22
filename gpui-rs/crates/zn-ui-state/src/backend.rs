@@ -448,6 +448,7 @@ pub struct AppState {
     pub watched_documents: Vec<zn_doc_cite::DocWatchConfig>,
     /// Zinc runs on without a main window that anybody can see: closed on macOS, or in the tray.
     pub(crate) main_window_closed: bool,
+    pub(crate) main_window_in_tray: bool,
     /// Folders of Markdown notes, such as an Obsidian vault, whose citations are kept current.
     pub watched_note_folders: Vec<zn_services::CiteFolderConfig>,
     /// How the watched documents and folders are doing.
@@ -1522,6 +1523,7 @@ impl AppState {
             cite_rt: CiteRuntimeState::default(),
             watched_documents: prefs.watched_documents,
             main_window_closed: false,
+            main_window_in_tray: false,
             watched_note_folders: prefs.watched_note_folders,
             cite_watch_status: zn_services::CiteWatchStatus::default(),
             services_rt: ServicesRuntimeState::default(),

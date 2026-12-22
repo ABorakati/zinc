@@ -88,6 +88,12 @@ fn cite_picker_command_for(exe: &Path) -> String {
     }
 }
 
+/// Whether nobody can see a main window: every one is closed, whichever was the first or the last,
+/// or the only one is in the tray.
+fn is_main_window_closed(open: usize, in_tray: bool) -> bool {
+    open <= usize::from(in_tray)
+}
+
 impl AppState {
     /// Register the desktop native rich-HTML clipboard writer (`CF_HTML` on Windows,
     /// `NSPasteboard` on macOS, X11/Wayland on Linux). On `wasm32` or headless tests this
@@ -849,9 +855,14 @@ impl AppState {
         );
     }
 
-    /// Tell whether Zinc now runs on without its main window. Documents the user did not allow to be
-    /// refreshed then have to wait.
-    pub fn set_main_window_closed(&mut self, closed: bool) {
+    /// Tell how many main windows are open now and, when that changed, whether the first one is in
+    /// the tray. Without one that anybody can see, documents the user did not allow to be refreshed
+    /// then have to wait.
+    pub fn set_main_windows(&mut self, open: usize, in_tray: Option<bool>) {
+        if let Some(in_tray) = in_tray {
+            self.main_window_in_tray = in_tray;
+        }
+        let closed = is_main_window_closed(open, self.main_window_in_tray);
         if self.main_window_closed == closed {
             return;
         }
@@ -1009,6 +1020,11 @@ impl AppState {
         }
         let changed = status.is_some();
         if let Some(status) = status {
+            if let Some(why) = &status.stopped
+                && self.cite_watch_status.stopped.is_none()
+            {
+                self.toast("Citations are not being updated", Some(why.clone()), ToastKind::Error, cx);
+            }
             self.cite_watch_status = status;
         }
         for update in updates {
@@ -1138,6 +1154,25 @@ mod tests {
             Some(UniversalCiteFormat::Latex)
         );
         assert_eq!(parsed.universal_picker_latex_command, "\\parencite");
+    }
+
+    #[test]
+    fn documents_wait_exactly_while_no_main_window_can_be_seen() {
+        use super::is_main_window_closed;
+        // (windows open now, the first one is in the tray, closed for the user)
+        for (what, open, in_tray, closed) in [
+            ("the only window is open", 1, false, false),
+            ("a second one is opened", 2, false, false),
+            ("the first is closed, the second stays", 1, false, false),
+            ("then the second is closed", 0, false, true),
+            ("the first comes back from the Dock", 1, false, false),
+            ("a second is opened and closed again", 1, false, false),
+            ("the only window goes to the tray", 1, true, true),
+            ("a second one opens meanwhile", 2, true, false),
+            ("and is closed again", 1, true, true),
+        ] {
+            assert_eq!(is_main_window_closed(open, in_tray), closed, "{what}");
+        }
     }
 }
 

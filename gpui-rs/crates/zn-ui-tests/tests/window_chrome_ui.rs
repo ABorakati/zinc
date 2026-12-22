@@ -541,6 +541,23 @@ fn settings_general_exposes_and_persists_themed_window_titlebar_toggle(cx: &mut 
 }
 
 #[gpui::test]
+fn status_bar_says_that_citations_are_not_updated_and_leads_to_the_reason(cx: &mut TestAppContext) {
+    let mut r = open_app_rig(cx, "window-chrome-status-bar-citations-stopped");
+    assert!(r.cx.debug_bounds("status-citations-stopped").is_none());
+    r.state.update(r.cx, |st, cx| {
+        st.cite_watch_status.stopped = Some("no room for more copies".into());
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    r.draw_frame();
+    let pill = r.cx.debug_bounds("status-citations-stopped").expect("shown in the main window");
+    r.cx.simulate_click(pill.center(), gpui::Modifiers::default());
+    r.cx.run_until_parked();
+    r.draw_frame();
+    assert!(r.cx.debug_bounds("doc-scanner-dialog").is_some());
+}
+
+#[gpui::test]
 fn status_bar_keeps_single_connected_indicator_and_hides_steady_sync_pill(cx: &mut TestAppContext) {
     let mut r = open_app_rig(cx, "window-chrome-status-bar-single-connected");
 

@@ -311,12 +311,14 @@ fn zinc_stops_and_says_why_when_it_may_not_delete_what_it_keeps() {
     bench.engine.configure(bench.config());
     bench.settle();
     assert_eq!(read(&note), LINK);
-    let notices = bench.engine.status().notices;
-    assert!(notices.len() == 2 && notices[0].contains("changes no notes"), "{notices:?}");
+    let status = bench.engine.status();
+    assert!(status.stopped.is_some_and(|why| why.contains("cited copies")));
+    assert_eq!((status.notices.len(), status.folders[0].problems.len()), (1, 0));
     fs::remove_file(&kept).unwrap();
     bench.settle();
     assert_eq!(read(&note), FRESH_LINK);
-    assert!(bench.engine.status().notices.is_empty());
+    let status = bench.engine.status();
+    assert!(status.notices.is_empty() && status.stopped.is_none());
 }
 
 #[test]

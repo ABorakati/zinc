@@ -182,9 +182,11 @@ Before Zinc changes a note, it saves the note as it was in its own data folder:
 
 A note never leaves the drive it is on. When your notes are on another drive than this folder, or in an encrypted folder, Zinc keeps the copies in a hidden folder named `.zinc` at the top of the note folder, or beside a single watched file. If Zinc cannot make that folder, it does not change the note. A sync service copies the `.zinc` folder along with your notes.
 
-Copies are removed after 30 days, or sooner when they take more than 200 MB together.
+Copies are removed after 30 days, or sooner when they take more than 200 MB together. This goes on after you stop watching a folder.
 
-Text that another program saves at the very moment Zinc updates a note goes back into the note. If the note has a newer text by then, Zinc keeps the older one with the copies, with "unsaved" in its name, and says so under **Note folders**. Zinc never deletes these files: that is up to you. If they take more than 200 MB, Zinc stops changing notes until you delete some.
+Some seconds after an update, Zinc reads the note back. If another program has put a different text there meanwhile, for example a sync service an older version, Zinc leaves that text alone. It keeps the text from before with the copies, with "unsaved" in its name, and says so under **Note folders**.
+
+Text that another program saves at the very moment Zinc updates a note goes back into the note. If the note has a newer text by then, Zinc keeps the older one with the copies, with "unsaved" in its name, and says so under **Note folders**. Zinc never deletes these files: that is up to you. If they take more than 200 MB, Zinc updates no notes, documents or cited copies until you delete some. The status bar of the main window then says **Citations not updated**.
 
 A single Markdown file can be watched too: choose it in the same window, click **Watch on Save** and switch **Safe Copy** to **In-Place**. It is then also refreshed while the Zinc window is closed. Files you watched before Zinc could do this are refreshed only while the window is open. Choose **Also While Closed** beside a file to change that.
 

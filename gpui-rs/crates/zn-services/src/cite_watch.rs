@@ -81,8 +81,10 @@ pub struct CiteWatchStatus {
     pub documents: Vec<DocWatchEntry>,
     pub folders: Vec<CiteFolderStatus>,
     /// Where text is that another program saved while Zinc updated a note, when it could not go
-    /// back into the note, and why Zinc changes nothing for now.
+    /// back into the note.
     pub notices: Vec<String>,
+    /// Why nothing at all is updated for now.
+    pub stopped: Option<String>,
 }
 
 /// A watched document was brought up to date.
@@ -93,6 +95,8 @@ pub struct CiteDocumentUpdate {
     pub total: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::tidy_originals;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{CiteWatchEngine, CiteWatchService, MAX_NOTE_BYTES};
 
@@ -721,6 +725,7 @@ mod native {
                 documents: self.documents.entries().to_vec(),
                 folders: self.folders.iter().map(Folder::status).collect(),
                 notices: self.writer.notices(),
+                stopped: self.writer.why_stopped(),
             }
         }
 
@@ -989,6 +994,8 @@ mod native {
                         note.changed_ms = Some(now_ms);
                         note.problem = Some(IN_USE.to_owned());
                     }
+                    // Said once for everything ([`CiteWatchStatus::stopped`]).
+                    Err(_) if self.writer.why_stopped().is_some() => note.changed_ms = Some(now_ms),
                     Err(err) => note.problem = Some(format!("cannot be updated: {err}")),
                 }
             }
@@ -1137,6 +1144,24 @@ mod native {
             Ok(()) => Ok(Some(file)),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(err)) => bail!(err),
+        }
+    }
+
+    /// Look after the copies of notes from before while nothing is watched: once, on a thread of its
+    /// own, unless another Zinc does the watching.
+    pub(crate) fn tidy_originals(originals: PathBuf, lock_path: PathBuf) {
+        if !originals.is_dir() {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("zn-cite-tidy".to_owned()).spawn(move || {
+            let Ok(Some(_lock)) = try_hold(&lock_path) else { return };
+            let mut writer = NoteWriter::new(originals);
+            writer.adopt_own(0);
+            writer.tidy(0);
+            writer.settle(u64::MAX, |_| None::<()>);
+        });
+        if let Err(err) = spawned {
+            log::warn!("cite watch: cannot clean up: {err}");
         }
     }
 

@@ -951,8 +951,12 @@ impl ServicesManager {
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty() && *path != ":memory:");
+        let lock_path = settings_file_path().with_file_name("cite-watch.lock");
         let Some(library) = library.filter(|_| config.is_active()) else {
             self.cite_watch = None;
+            if library.is_some() {
+                cite_watch::tidy_originals(note_originals_dir(), lock_path);
+            }
             return;
         };
         if let Some(watch) = &self.cite_watch {
@@ -962,7 +966,7 @@ impl ServicesManager {
         match CiteWatchService::start(
             PathBuf::from(library),
             Arc::clone(self.ui_selection.cite_runtime()),
-            settings_file_path().with_file_name("cite-watch.lock"),
+            lock_path,
             note_originals_dir(),
             config,
         ) {
