@@ -26,7 +26,9 @@ use zip::ZipArchive;
 use crate::doc_scanner_ooxml::{
     preview_docx_bytes, preview_odt_bytes, scan_docx_bytes, scan_odt_bytes,
 };
-use crate::note_refresh::{citation_links, note_markdown};
+use crate::note_refresh::{
+    AloneTexts, LinkEdit, NoteLink, NoteProblem, citation_links, link_edit, note_markdown,
+};
 use crate::{
     CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntime, CiteRuntimeEngine, CiteSessionKey,
     decode_html_entities,
@@ -994,27 +996,27 @@ pub fn parse_markdown_clusters(doc: &str) -> Vec<ScannedCluster> {
 }
 
 /// The clusters of a Markdown document that is exported as a formatted copy: the markers of
-/// [`parse_markdown_clusters`] and the citation links. A link's span is its visible text, so
-/// formatting it keeps the link.
-fn parse_markdown_document(doc: &str) -> Vec<ScannedCluster> {
+/// [`parse_markdown_clusters`] and the citation links, whose parts come by their cluster's start.
+fn parse_markdown_document(doc: &str) -> (Vec<ScannedCluster>, HashMap<usize, Option<NoteLink>>) {
     let links = citation_links(doc);
+    let mut link_parts = HashMap::with_capacity(links.len());
     let mut clusters = parse_markdown_clusters(doc);
     if links.is_empty() {
-        return clusters;
+        return (clusters, link_parts);
     }
     clusters.retain(|c| !links.iter().any(|(link, _)| link.span.contains(&c.start)));
-    clusters.extend(links.into_iter().filter_map(|(link, items)| {
-        let text = link.link_text?;
-        Some(ScannedCluster {
-            start: text.start,
-            end: text.end,
-            line: line_number_at(doc, link.span.start),
-            raw_marker: doc[link.span].to_owned(),
+    clusters.extend(links.into_iter().map(|(citation, items)| {
+        link_parts.insert(citation.span.start, citation.link);
+        ScannedCluster {
+            start: citation.span.start,
+            end: citation.span.end,
+            line: line_number_at(doc, citation.span.start),
+            raw_marker: doc[citation.span].to_owned(),
             items,
-        })
+        }
     }));
     clusters.sort_by_key(|c| c.start);
-    clusters
+    (clusters, link_parts)
 }
 
 fn find_closing_delim(slice: &str, open: u8, close: u8) -> Option<usize> {
@@ -1614,7 +1616,7 @@ fn preview_text_document(
     kind: ScanDocumentKind,
 ) -> ScanPreviewResult {
     let scanned = match kind {
-        ScanDocumentKind::Markdown => parse_markdown_document(content),
+        ScanDocumentKind::Markdown => parse_markdown_document(content).0,
         ScanDocumentKind::Rtf => parse_rtf_clusters(content),
         ScanDocumentKind::Docx | ScanDocumentKind::Odt => Vec::new(),
     };
@@ -1779,8 +1781,13 @@ impl CiteRuntime {
         let kind = opts
             .kind
             .unwrap_or_else(|| ScanDocumentKind::detect(path, content));
+        let mut links = HashMap::new();
         let scanned = match kind {
-            ScanDocumentKind::Markdown => parse_markdown_document(content),
+            ScanDocumentKind::Markdown => {
+                let (clusters, link_parts) = parse_markdown_document(content);
+                links = link_parts;
+                clusters
+            }
             ScanDocumentKind::Rtf => parse_rtf_clusters(content),
             ScanDocumentKind::Docx | ScanDocumentKind::Odt => {
                 return Err(anyhow!(
@@ -1791,10 +1798,8 @@ impl CiteRuntime {
         };
         let index = LibraryIndex::build(library_items);
 
-        let is_note_style = self
-            .style_summary(&opts.style_id, opts.locale.as_deref())
-            .map(|s| s.class == "note")
-            .unwrap_or(false);
+        let style = self.style_summary(&opts.style_id, opts.locale.as_deref());
+        let is_note_style = style.as_ref().is_ok_and(|s| s.class == "note");
 
         let mut cite_clusters: Vec<CiteCluster> = Vec::new();
         let mut cluster_to_span_idx: Vec<usize> = Vec::new();
@@ -1879,7 +1884,7 @@ impl CiteRuntime {
             });
         }
 
-        let matched_clusters = cite_clusters.len();
+        let mut matched_clusters = cite_clusters.len();
         if cite_clusters.is_empty() {
             return Ok(ScanDocumentResult {
                 kind,
@@ -1914,17 +1919,49 @@ impl CiteRuntime {
         // Build replacement spans (back-to-front so byte offsets remain valid).
         let mut replacements: Vec<(usize, usize, String)> =
             Vec::with_capacity(cluster_to_span_idx.len());
+        let mut alone = AloneTexts::with_limit(usize::MAX);
         for (cite_idx, &span_idx) in cluster_to_span_idx.iter().enumerate() {
             let span = &scanned[span_idx];
             let raw_html = formatted_citations
                 .get(cite_idx)
                 .map(String::as_str)
                 .unwrap_or("");
+            // A citation link follows the rules of a watched note: a text of the user's stays.
+            if let Some(link) = links.get(&span.start) {
+                let line = span.line;
+                let problem = match link {
+                    None => NoteProblem::UnusualLink { line },
+                    Some(link) => {
+                        let is_alone = || {
+                            let locale = opts.locale.as_deref();
+                            let items = &cite_clusters[cite_idx].items;
+                            self.is_shown_alone(link.shown(), &opts.style_id, locale, &referenced_values, items, &mut alone)
+                        };
+                        match link_edit(content, link, &note_markdown(raw_html), is_alone) {
+                            LinkEdit::UpToDate => continue,
+                            LinkEdit::Write(text) => {
+                                let range = link.range();
+                                replacements.push((range.start, range.end, text));
+                                continue;
+                            }
+                            LinkEdit::NotChecked => NoteProblem::NotCheckedYet { line },
+                            LinkEdit::Edited => NoteProblem::EditedLink { line },
+                            LinkEdit::Foreign => NoteProblem::ForeignLinkText {
+                                line,
+                                style: style.as_ref().map_or(&opts.style_id, |s| &s.title).clone(),
+                            },
+                        }
+                    }
+                };
+                matched_clusters -= 1;
+                unmatched_markers.push(UnmatchedMarker {
+                    line,
+                    raw_marker: span.raw_marker.clone(),
+                    query: problem.to_string(),
+                });
+                continue;
+            }
             let rendered = match kind {
-                // Only a citation link ends in `)`; its text needs its brackets escaped.
-                ScanDocumentKind::Markdown if span.raw_marker.ends_with(')') => {
-                    note_markdown(raw_html)
-                }
                 ScanDocumentKind::Markdown => html_to_markdown(raw_html),
                 ScanDocumentKind::Rtf => html_to_rtf(raw_html),
                 ScanDocumentKind::Docx | ScanDocumentKind::Odt => String::new(),
@@ -2336,7 +2373,8 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
 
     #[test]
     fn exporting_a_note_formats_its_citation_links_and_replaces_its_filled_list() {
-        let note = "[@jones2021] and [old](#zn-cite:v1:smith2020a).\n\n\
+        let note = "[@jones2021] and [\\[1\\]](#zn-cite:v1:smith2020a), \
+                    [mine](#zn-cite:000000:v1:jones2021).\n\n\
                     <!-- ZINC_BIBLIOGRAPHY -->\n\nStale entry.\n\n<!-- /ZINC_BIBLIOGRAPHY 00000000 -->\n";
         let options = ScanDocumentOptions {
             style_id: "ieee".into(),
@@ -2345,10 +2383,12 @@ First claim [@smith2020a]. Second claim {Smith, 2020 #smith2020b}. Fallback {Jon
         let res = CiteRuntime::new()
             .scan_and_format_document(note, &sample_library(), Some(Path::new("n.md")), &options)
             .expect("scan note");
-        assert_eq!(res.matched_clusters, 2);
+        assert_eq!((res.total_clusters, res.matched_clusters), (3, 2));
+        assert_eq!(res.unmatched_markers.len(), 1);
         assert!(
-            res.output
-                .starts_with("[1] and [\\[2\\]](#zn-cite:v1:smith2020a).\n"),
+            res.output.starts_with(
+                "[1] and [\\[2\\]](#zn-cite:761503:v1:smith2020a), [mine](#zn-cite:000000:v1:jones2021).\n"
+            ),
             "{}",
             res.output
         );

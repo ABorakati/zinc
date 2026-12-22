@@ -97,13 +97,21 @@ Zinc can keep the citations in a folder of Markdown notes, such as an Obsidian v
 
 1. Open **Tools > Scan Document Citations (RTF / Markdown)...**, choose the citation style and click **Add Folder...** under **Note folders**. Nothing is watched until you do this. Folders inside the one you choose are included.
 2. Cite as you write. Zinc understands two forms:
-   - A **rich citation** pasted from Zinc's citation picker. It arrives as a link, `[(Smith, 2024)](#zn-cite:v1:...)`. Zinc keeps the visible text correct, for example when you change the style, correct the item, or add a citation before it in a numbered style.
+   - A **rich citation** pasted from Zinc's citation picker. It arrives as a link, `[(Smith, 2024)](#zn-cite:v1:...)`. Zinc keeps the visible text correct, for example when you change the style, correct the item, or add a citation before it in a numbered style. Pick the same style in the picker as the note uses.
    - A **Pandoc citation**, `[@smith2024, p. 12]`. Zinc never changes it, but lists its source.
 3. Put `{{BIBLIOGRAPHY}}` on a line of its own where the reference list should go. Zinc replaces it with the list once the note has a citation.
 
 About five seconds after you stop typing, the note is up to date. This goes on after you close the Zinc window. It stops when you quit Zinc. After a restart of the computer it goes on once Zinc is open, or right away with **Settings > Integrations > Start background service at login**.
 
 The list stands between two comments, `<!-- ZINC_BIBLIOGRAPHY -->` and `<!-- /ZINC_BIBLIOGRAPHY ... -->`, which Obsidian does not show in reading view. Do not write between them: if you change the list by hand, Zinc leaves it alone from then on and says so under **Note folders**. To get a fresh list, delete it with both comments and type `{{BIBLIOGRAPHY}}` again. The placeholder also works inside a callout.
+
+Zinc changes only citation text that it wrote itself. To know its own text, it adds a six-digit number to the link, `#zn-cite:123456:v1:...`. What this means for you:
+
+- **You reword a citation:** your words stay from then on, and **Note folders** says so. The source stays in the reference list. To give the citation back to Zinc, delete it and cite again.
+- **You make a whole citation bold or italic:** it stays that way and is still kept up to date. Bold or italic on only a part of it is lost when the citation next changes.
+- **You paste a citation in another style than the note's:** Zinc leaves it alone and says so. Cite again with the note's style, or change the style of the note.
+- **You paste more than 200 different citations at once:** Zinc brings the first 200 up to date, and the others when the note changes again.
+- **You type exactly what Zinc would write:** Zinc cannot tell it from its own text and keeps it up to date. About one reworded citation in a million also passes as Zinc's by chance. The note as it was is then in the folder of originals below.
 
 To use another style in one note, name it in the note's properties:
 

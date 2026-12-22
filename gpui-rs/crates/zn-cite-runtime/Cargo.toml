@@ -12,6 +12,8 @@ quick_cache.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+# Compares the text of a citation in a note with what Zinc wrote.
+unicode-normalization = "0.1"
 zn-base.workspace = true
 zn-cite.workspace = true
 zn-bbt.workspace = true

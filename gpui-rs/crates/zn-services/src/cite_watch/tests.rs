@@ -14,8 +14,8 @@ use super::*;
 use crate::doc_watch_service::{DocWatchMode, NOTE_QUIET_MS};
 use crate::note_write::KEEP_DISPLACED_MS;
 
-const LINK: &str = "[x](https://x.org#zn-cite:v1:smith2020)";
-const FRESH_LINK: &str = "[(Smith, 2020)](https://x.org#zn-cite:v1:smith2020)";
+const LINK: &str = "[x](https://x.org#zn-cite:442695:v1:smith2020)";
+const FRESH_LINK: &str = "[(Smith, 2020)](https://x.org#zn-cite:427161:v1:smith2020)";
 
 /// A library and a vault in a temporary folder, and an engine with a clock of its own.
 struct Bench {
@@ -418,15 +418,15 @@ fn a_program_that_undoes_the_update_is_not_fought() {
 #[test]
 fn unknown_keys_are_reported_until_the_library_has_them() {
     let mut bench = Bench::new();
-    let note = bench.write("Note.md", &format!("{LINK} [old text](#zn-cite:v1:brown2022)\n"));
+    let note = bench.write("Note.md", &format!("{LINK} [old text](#zn-cite:548101:v1:brown2022)\n"));
     bench.engine.configure(bench.config());
     bench.settle();
-    assert_eq!(read(&note), format!("{FRESH_LINK} [old text](#zn-cite:v1:brown2022)\n"));
+    assert_eq!(read(&note), format!("{FRESH_LINK} [old text](#zn-cite:548101:v1:brown2022)\n"));
     assert_eq!(bench.problems(), ["Note.md: line 1: \"brown2022\" is not in your library"]);
 
     add_item(&bench.db, "brown2022", "Brown", "Later work", "2022");
     bench.settle();
-    assert_eq!(read(&note), format!("{FRESH_LINK} [(Brown, 2022)](#zn-cite:v1:brown2022)\n"));
+    assert_eq!(read(&note), format!("{FRESH_LINK} [(Brown, 2022)](#zn-cite:166564:v1:brown2022)\n"));
     assert!(bench.problems().is_empty());
 }
 

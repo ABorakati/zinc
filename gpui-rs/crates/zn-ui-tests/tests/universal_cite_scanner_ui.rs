@@ -1656,7 +1656,7 @@ fn note_folder_added_in_the_scanner_is_kept_current_paused_and_restored(cx: &mut
     let vault = fixture.dir.join("Vault");
     fs::create_dir_all(vault.join(".obsidian")).unwrap();
     let note = vault.join("Note.md");
-    let link = "[old](#zn-cite:v1:smith2026enhanced)";
+    let link = "[old](#zn-cite:751766:v1:smith2026enhanced)";
     fs::write(&note, format!("{link} [@sobo2025gpu]\n\n{{{{BIBLIOGRAPHY}}}}\n")).unwrap();
 
     let st = state.clone();
