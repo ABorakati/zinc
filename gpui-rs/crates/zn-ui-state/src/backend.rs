@@ -4941,18 +4941,33 @@ impl AppState {
                                         &st.integrations_status,
                                     );
                             }
-                            let (title, desc) = if install {
+                            let problem = st
+                                .integrations_status
+                                .chrome
+                                .problem
+                                .clone()
+                                .filter(|_| install);
+                            let (title, desc, kind) = if let Some(problem) = problem {
+                                (
+                                    "Browser Connector not installed for every browser",
+                                    problem,
+                                    ToastKind::Info,
+                                )
+                            } else if install {
                                 (
                                     "Browser Connector host installed",
-                                    "Registered native messaging host for Chrome and Edge.",
+                                    "Registered native messaging host with your browsers."
+                                        .to_owned(),
+                                    ToastKind::Success,
                                 )
                             } else {
                                 (
                                     "Browser Connector host uninstalled",
-                                    "Removed native messaging host registration.",
+                                    "Removed native messaging host registration.".to_owned(),
+                                    ToastKind::Success,
                                 )
                             };
-                            st.toast(title, Some(desc.to_owned()), ToastKind::Success, cx);
+                            st.toast(title, Some(desc), kind, cx);
                         }
                         Err(err) => {
                             let title = if install {
@@ -4961,6 +4976,8 @@ impl AppState {
                                 "Could not uninstall Browser Connector"
                             };
                             st.toast(title, Some(err), ToastKind::Error, cx);
+                            // Some browsers may have changed before the error.
+                            st.refresh_integrations_status(false, cx);
                         }
                     }
                     cx.notify();

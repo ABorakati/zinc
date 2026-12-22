@@ -11,6 +11,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
+- **Browser Connector setup:** if Zinc cannot write to one browser's folder, it still sets up the others and tells you which browser failed. Before, a blocked Chrome folder on a Mac also stopped setup for Edge and Firefox.
 
 ## [0.8.1] - 2026-12-22
 

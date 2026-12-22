@@ -853,22 +853,60 @@ fn merged_extension_ids(kind: NativeHostKind, existing_paths: &[PathBuf]) -> Vec
     ids
 }
 
-/// Write the `org.zinc.connector_host` manifests pointing at `host_exe` and delete every
-/// pre-rename `com.zotero_next.connector_host` manifest. With `detected_browsers_only`, skip
-/// browsers whose profile folder does not exist. Returns the manifests now in place.
+/// One browser whose manifest could not be written.
+#[derive(Debug)]
+pub(super) struct ManifestFailure {
+    pub(super) browser: &'static str,
+    /// The browser's profile folder exists, so the user most likely has this browser.
+    pub(super) detected: bool,
+    pub(super) error: String,
+}
+
+/// Outcome of writing the manifests; each browser succeeds or fails on its own.
+#[derive(Debug, Default)]
+pub(super) struct ManifestRefresh {
+    /// Manifests now in place.
+    pub(super) written: Vec<PathBuf>,
+    pub(super) failed: Vec<ManifestFailure>,
+}
+
+/// Write the `org.zinc.connector_host` manifests pointing at `host_exe` and delete the
+/// pre-rename `com.zotero_next.connector_host` manifests they replace. With
+/// `detected_browsers_only`, skip browsers whose profile folder does not exist.
+///
+/// A browser folder Zinc may not write to (macOS can deny access to another app's data) does not
+/// stop the other browsers. Fails only when no manifest could be written at all.
 pub(super) fn migrate_and_refresh_manifests(
     target_os: &str,
     base_dir: &Path,
     host_exe: &Path,
     detected_browsers_only: bool,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<ManifestRefresh, String> {
     let legacy_targets = legacy_native_host_targets_for_os(target_os, base_dir);
     let targets = native_host_targets_for_os(target_os, base_dir)
         .into_iter()
         .filter(|t| !detected_browsers_only || browser_root_exists(t));
-    let written = write_manifests(targets, &legacy_targets, host_exe)?;
-    remove_legacy_manifests(target_os, base_dir)?;
-    Ok(written)
+    let refresh = write_manifests(targets, &legacy_targets, host_exe);
+    for failure in &refresh.failed {
+        log::info!(
+            "browser connector not registered with {} (profile found: {}): {}",
+            failure.browser,
+            failure.detected,
+            failure.error
+        );
+    }
+    if refresh.written.is_empty() && !refresh.failed.is_empty() {
+        let errors: Vec<&str> = refresh.failed.iter().map(|f| f.error.as_str()).collect();
+        return Err(errors.join("; "));
+    }
+    // A browser that did not get its new manifest keeps the old one.
+    let replaced = legacy_targets
+        .into_iter()
+        .filter(|t| !refresh.failed.iter().any(|f| f.browser == t.browser));
+    if let Err(e) = remove_legacy_manifests(target_os, base_dir, replaced) {
+        log::info!("legacy connector host manifests left behind: {e}");
+    }
+    Ok(refresh)
 }
 
 /// Startup refresh for one OS layout under `base_dir` (`$HOME`, or `%LOCALAPPDATA%` on Windows).
@@ -895,7 +933,7 @@ pub(super) fn refresh_installed_host(
         return Ok(None);
     }
     let host = install_host_binary(target_os, bundled, base_dir)?;
-    migrate_and_refresh_manifests(target_os, base_dir, &host, true).map(Some)
+    migrate_and_refresh_manifests(target_os, base_dir, &host, true).map(|r| Some(r.written))
 }
 
 /// The host shipped with this build: `connector/zinc-host.exe` (Windows packages) or
@@ -979,54 +1017,70 @@ fn delete_legacy_windows_host_keys() {
     }
 }
 
-/// Write one manifest per distinct path; a file that already holds the same JSON is left alone.
-///
-/// Preserves any custom `allowed_origins` / `allowed_extensions` entries already present in either
-/// the target manifest or its corresponding legacy manifest.
+/// Write one manifest per distinct path, carrying on past browsers that fail.
 fn write_manifests(
     targets: impl IntoIterator<Item = NativeHostTarget>,
     legacy_targets: &[NativeHostTarget],
     host_exe: &Path,
-) -> Result<Vec<PathBuf>, String> {
-    let mut written = Vec::new();
+) -> ManifestRefresh {
+    let mut refresh = ManifestRefresh::default();
     for target in targets {
-        if written.iter().any(|p| p == &target.manifest_path) {
+        if refresh.written.iter().any(|p| p == &target.manifest_path) {
             continue;
         }
-        let sources = manifest_preservation_sources(&target, legacy_targets);
-        let ids = merged_extension_ids(target.kind, &sources);
-        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let manifest = match target.kind {
-            NativeHostKind::Chromium => build_chromium_native_host_manifest(host_exe, &id_refs),
-            NativeHostKind::Firefox => build_firefox_native_host_manifest(host_exe, &id_refs),
-        };
-        let body = serde_json::to_string_pretty(&manifest).map_err(|e| {
-            format!(
-                "failed to serialize native host manifest for {}: {e}",
-                target.browser
-            )
-        })?;
-        if std::fs::read(&target.manifest_path).is_ok_and(|old| old == body.as_bytes()) {
-            written.push(target.manifest_path);
-            continue;
+        // Checked first: a partly successful write may create the folder.
+        let detected = browser_root_exists(&target);
+        match write_manifest(&target, legacy_targets, host_exe) {
+            Ok(()) => refresh.written.push(target.manifest_path),
+            Err(error) => refresh.failed.push(ManifestFailure {
+                browser: target.browser,
+                detected,
+                error,
+            }),
         }
-        if let Some(parent) = target.manifest_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create native messaging directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
-        std::fs::write(&target.manifest_path, body.as_bytes()).map_err(|e| {
-            format!(
-                "failed to write native messaging manifest {}: {e}",
-                target.manifest_path.display()
-            )
-        })?;
-        written.push(target.manifest_path);
     }
-    Ok(written)
+    refresh
+}
+
+/// Write the manifest of one browser; a file that already holds the same JSON is left alone.
+///
+/// Preserves any custom `allowed_origins` / `allowed_extensions` entries already present in either
+/// the target manifest or its corresponding legacy manifest.
+fn write_manifest(
+    target: &NativeHostTarget,
+    legacy_targets: &[NativeHostTarget],
+    host_exe: &Path,
+) -> Result<(), String> {
+    let sources = manifest_preservation_sources(target, legacy_targets);
+    let ids = merged_extension_ids(target.kind, &sources);
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let manifest = match target.kind {
+        NativeHostKind::Chromium => build_chromium_native_host_manifest(host_exe, &id_refs),
+        NativeHostKind::Firefox => build_firefox_native_host_manifest(host_exe, &id_refs),
+    };
+    let body = serde_json::to_string_pretty(&manifest).map_err(|e| {
+        format!(
+            "failed to serialize native host manifest for {}: {e}",
+            target.browser
+        )
+    })?;
+    if std::fs::read(&target.manifest_path).is_ok_and(|old| old == body.as_bytes()) {
+        return Ok(());
+    }
+    if let Some(parent) = target.manifest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create native messaging directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(&target.manifest_path, body.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write native messaging manifest {}: {e}",
+            target.manifest_path.display()
+        )
+    })
 }
 
 /// Remove the current and the pre-rename manifests; returns the files deleted.
@@ -1034,25 +1088,39 @@ pub(super) fn remove_native_host_manifests_for_os(
     target_os: &str,
     base_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    let mut removed = remove_manifests(native_host_targets_for_os(target_os, base_dir))?;
-    removed.extend(remove_legacy_manifests(target_os, base_dir)?);
+    let current = remove_manifests(native_host_targets_for_os(target_os, base_dir));
+    let legacy = remove_legacy_manifests(
+        target_os,
+        base_dir,
+        legacy_native_host_targets_for_os(target_os, base_dir),
+    );
+    let mut removed = current?;
+    removed.extend(legacy?);
     Ok(removed)
 }
 
-/// Remove the pre-rename manifests and, on Windows, their now-empty
+/// Remove the pre-rename manifests in `targets` and, on Windows, their now-empty
 /// `%LOCALAPPDATA%\zotero-next-connector-host` folder.
-fn remove_legacy_manifests(target_os: &str, base_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let removed = remove_manifests(legacy_native_host_targets_for_os(target_os, base_dir))?;
+fn remove_legacy_manifests(
+    target_os: &str,
+    base_dir: &Path,
+    targets: impl IntoIterator<Item = NativeHostTarget>,
+) -> Result<Vec<PathBuf>, String> {
+    let removed = remove_manifests(targets)?;
     if target_os == "windows" {
         let _ = std::fs::remove_dir(base_dir.join(LEGACY_HOST.windows_dir));
     }
     Ok(removed)
 }
 
+/// Remove every manifest in `targets`, carrying on past failures; fails if any was left behind.
 fn remove_manifests(
     targets: impl IntoIterator<Item = NativeHostTarget>,
 ) -> Result<Vec<PathBuf>, String> {
+    use std::io::ErrorKind;
+
     let mut removed = Vec::new();
+    let mut errors = Vec::new();
     let mut seen = Vec::new();
     for target in targets {
         if seen.iter().any(|p| p == &target.manifest_path) {
@@ -1061,16 +1129,18 @@ fn remove_manifests(
         seen.push(target.manifest_path.clone());
         match std::fs::remove_file(&target.manifest_path) {
             Ok(()) => removed.push(target.manifest_path),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed to remove native messaging manifest {}: {e}",
-                    target.manifest_path.display()
-                ));
-            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(e) => errors.push(format!(
+                "failed to remove native messaging manifest {}: {e}",
+                target.manifest_path.display()
+            )),
         }
     }
-    Ok(removed)
+    if errors.is_empty() {
+        Ok(removed)
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2005,7 +2075,9 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
                 {
                     let _ = reg_set_default_value(reg_key, &ff.manifest_path);
                 }
-                if let Err(msg) = remove_legacy_manifests("windows", &local_app_data) {
+                if let Err(msg) =
+                    remove_legacy_manifests("windows", &local_app_data, win_legacy)
+                {
                     log::info!("legacy connector host manifests left behind: {msg}");
                 }
                 delete_legacy_windows_host_keys();
@@ -2080,17 +2152,29 @@ fn handle_chrome_action(action: &str, p: &IntegrationPaths) -> Option<ApiRespons
                 Err(msg) => return Some(json_resp(500, &json!({ "error": msg }))),
             };
             match migrate_and_refresh_manifests(HOST_OS, &home, &resolved_exe, false) {
-                Ok(written) => {
-                    let paths: Vec<String> = written
+                Ok(refresh) => {
+                    let paths: Vec<String> = refresh
+                        .written
                         .iter()
                         .map(|path| path.to_string_lossy().into_owned())
                         .collect();
+                    let mut status = integrations_status();
+                    // Browsers the user does not have are only logged.
+                    let problems: Vec<String> = refresh
+                        .failed
+                        .iter()
+                        .filter(|f| f.detected || !status.chrome.host_installed)
+                        .map(|f| format!("{}: {}", f.browser, f.error))
+                        .collect();
+                    if !problems.is_empty() {
+                        status.chrome.problem = Some(problems.join("; "));
+                    }
                     Some(json_resp(
                         200,
                         &json!({
                             "ok": true,
                             "installed": paths,
-                            "status": integrations_status()
+                            "status": status
                         }),
                     ))
                 }
@@ -2218,12 +2302,16 @@ fn run_chrome_action_direct(
     let Some(resp) = handle_chrome_action(action, p) else {
         return Err("Browser connector action returned no response.".to_owned());
     };
+    let mut body = serde_json::from_slice::<Value>(&resp.body).unwrap_or_default();
     if resp.status == 200 {
-        Ok(integrations_status())
+        // The response's status also names browsers the install could not register with.
+        serde_json::from_value(body["status"].take())
+            .map_err(|e| format!("Browser connector {action} returned an unreadable status: {e}"))
     } else {
-        let msg = serde_json::from_slice::<Value>(&resp.body)
-            .ok()
-            .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
             .unwrap_or_else(|| {
                 format!("Browser connector {action} failed (HTTP {}).", resp.status)
             });
@@ -2522,7 +2610,8 @@ mod tests {
             let base = root.join(target_os);
             let written =
                 native_impl::migrate_and_refresh_manifests(target_os, &base, &fake_host, false)
-                    .expect("write manifests");
+                    .expect("write manifests")
+                    .written;
             assert!(!written.is_empty());
 
             for target in native_host_targets_for_os(target_os, &base) {
@@ -2560,6 +2649,91 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Issue #33: macOS denied Chrome's folder, so Edge was never registered.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn one_blocked_browser_does_not_stop_the_others() {
+        let home = scratch_dir("host-blocked-browser");
+        let support = home.join("Library").join("Application Support");
+        let host = home.join("zinc-host");
+        let manifest = |dir: &str| {
+            support
+                .join(dir)
+                .join("NativeMessagingHosts")
+                .join("org.zinc.connector_host.json")
+        };
+
+        // `Google` is a file, so nothing below it can be created.
+        std::fs::create_dir_all(&support).unwrap();
+        std::fs::write(support.join("Google"), b"").unwrap();
+        // Edge still has its pre-rename manifest.
+        let edge_legacy = manifest("Microsoft Edge")
+            .with_file_name("com.zotero_next.connector_host.json");
+        std::fs::create_dir_all(edge_legacy.parent().unwrap()).unwrap();
+        std::fs::write(&edge_legacy, b"{}").unwrap();
+
+        let refresh = native_impl::migrate_and_refresh_manifests("macos", &home, &host, false)
+            .expect("the other browsers are registered");
+        assert_eq!(
+            refresh.written,
+            vec![
+                manifest("Chromium"),
+                manifest("Microsoft Edge"),
+                manifest("Mozilla")
+            ]
+        );
+        assert!(manifest("Microsoft Edge").is_file());
+        assert!(!edge_legacy.exists());
+        let failed: Vec<_> = refresh
+            .failed
+            .iter()
+            .map(|f| (f.browser, f.detected))
+            .collect();
+        assert_eq!(failed, vec![("chrome", false)]);
+        assert!(refresh.failed[0].error.contains("Chrome"));
+
+        // Uninstall: a manifest that cannot be deleted is reported after the rest are removed.
+        std::fs::remove_file(manifest("Chromium")).unwrap();
+        std::fs::create_dir(manifest("Chromium")).unwrap();
+        let err = native_impl::remove_native_host_manifests_for_os("macos", &home)
+            .expect_err("Chromium's manifest is left behind");
+        assert!(err.contains("Chromium"), "{err}");
+        assert!(!manifest("Microsoft Edge").exists());
+        assert!(!manifest("Mozilla").exists());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_browser_keeps_its_legacy_manifest_and_all_blocked_is_an_error() {
+        let home = scratch_dir("host-blocked-legacy");
+        let hosts = home
+            .join(".config")
+            .join("google-chrome")
+            .join("NativeMessagingHosts");
+        // A folder where the new manifest belongs makes only the write fail.
+        std::fs::create_dir_all(hosts.join("org.zinc.connector_host.json")).unwrap();
+        let legacy = hosts.join("com.zotero_next.connector_host.json");
+        std::fs::write(&legacy, b"{}").unwrap();
+        let host = home.join("zinc-host");
+
+        // Startup refresh: Chrome is the only browser with a profile folder.
+        let err = native_impl::migrate_and_refresh_manifests("linux", &home, &host, true)
+            .expect_err("nothing could be registered");
+        assert!(err.contains("google-chrome"), "{err}");
+        assert!(legacy.is_file());
+
+        let refresh = native_impl::migrate_and_refresh_manifests("linux", &home, &host, false)
+            .expect("the other browsers are registered");
+        assert_eq!(refresh.written.len(), 3);
+        assert_eq!(refresh.failed.len(), 1);
+        assert!(refresh.failed[0].detected);
+        assert!(legacy.is_file(), "Chrome still needs its old manifest");
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A fresh, empty temp folder unique to this test and process.
@@ -2625,7 +2799,8 @@ mod tests {
         let host = home.join(".local").join("bin").join("zinc-host");
 
         let written = native_impl::migrate_and_refresh_manifests("linux", &home, &host, true)
-            .expect("migrate manifests");
+            .expect("migrate manifests")
+            .written;
 
         let current = legacy_dir.join("org.zinc.connector_host.json");
         assert_eq!(written, vec![current.clone()]);
@@ -2742,7 +2917,8 @@ mod tests {
 
         let host_v1 = home.join(".local").join("bin").join("zinc-host");
         let written = native_impl::migrate_and_refresh_manifests("linux", &home, &host_v1, true)
-            .expect("migrate legacy manifests");
+            .expect("migrate legacy manifests")
+            .written;
         assert_eq!(written.len(), 2);
         assert!(!legacy_chrome.exists());
         assert!(!legacy_firefox.exists());
@@ -2767,7 +2943,8 @@ mod tests {
         //    preserves it across refreshes (including when the host binary path changes).
         let host_v2 = home.join(".local").join("bin").join("zinc-host-v2");
         let refreshed = native_impl::migrate_and_refresh_manifests("linux", &home, &host_v2, true)
-            .expect("refresh existing manifests");
+            .expect("refresh existing manifests")
+            .written;
         assert_eq!(refreshed.len(), 2);
 
         let parsed_chrome_v2: Value =
