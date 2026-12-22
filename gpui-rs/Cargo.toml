@@ -57,8 +57,12 @@ hayro-syntax = "0.10"
 memmap2 = "0.9"
 pic-scale = { version = "0.7.17", default-features = false, features = ["avx", "neon", "sse"] }
 wasmtime = { version = "51.0.2", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }
+# Test servers only.
 tiny_http = "0.12"
 ureq = "3"
+# The HTTP server half of what `ureq` itself uses (`zn-services/src/http_server.rs`): keep to the
+# version that `ureq` needs, so that there is one copy.
+ureq-proto = { version = "0.7.2", default-features = false, features = ["server"] }
 wry = "0.58"
 raw-window-handle = "0.6"
 # Velopack desktop installer & auto-updater (trial, behind the `velopack` feature).
@@ -275,7 +279,7 @@ lto = "off"
 codegen-units = 16
 strip = "symbols"
 
-# GPUI 1.32.0, Hayro 0.10 & tiny_http 0.12 with Zinc's patches (see third_party/README.md).
+# GPUI 1.32.0 & Hayro 0.10 with Zinc's patches (see third_party/README.md).
 [patch.crates-io]
 gpui = { package = "gpui-unofficial", path = "third_party/gpui" }
 gpui-windows-gpui-unofficial = { path = "third_party/gpui_windows" }
@@ -286,6 +290,5 @@ hayro-jbig2 = { path = "third_party/hayro_jbig2" }
 hayro-jpeg2000 = { path = "third_party/hayro_jpeg2000" }
 hayro-syntax = { path = "third_party/hayro_syntax" }
 hayro-interpret = { path = "third_party/hayro_interpret" }
-tiny_http = { path = "third_party/tiny_http" }
 vello = { path = "third_party/vello" }
 vello_shaders = { path = "third_party/vello_shaders" }

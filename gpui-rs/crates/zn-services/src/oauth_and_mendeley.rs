@@ -4,8 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
@@ -17,7 +15,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Map, Value, json};
 #[cfg(not(target_arch = "wasm32"))]
-use tiny_http::{Header, ListenAddr, Response, Server, StatusCode};
+use crate::http_server::{HttpServer, Request, Response};
 use zn_base::traits::SqlBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::traits::SqlValue;
@@ -116,8 +114,7 @@ pub fn build_zotero_authorize_url_with_config(
 pub struct OAuthCallbackHandle {
     port: u16,
     callback_url: String,
-    stop: Arc<AtomicBool>,
-    server: Arc<Server>,
+    server: Arc<HttpServer>,
     result: Arc<Mutex<Option<OAuthCallbackPayload>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -155,8 +152,7 @@ impl OAuthCallbackHandle {
 
     /// Stops the loopback listener and joins its worker thread.
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        self.server.unblock();
+        self.server.stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -220,80 +216,68 @@ const QUIET_PAPER_CALLBACK_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-/// Starts a lightweight `tiny_http` listener on `127.0.0.1:0` waiting for
+/// Starts a lightweight listener on `127.0.0.1:0` waiting for
 /// `GET /callback?oauth_token=...&oauth_verifier=...` and responding with a Quiet Paper HTML page.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn start_local_oauth_callback_listener() -> Result<OAuthCallbackHandle, String> {
-    let server = Server::http("127.0.0.1:0")
+    let server = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(HttpServer::new)
         .map_err(|e| format!("failed to bind local OAuth callback listener: {e}"))?;
-    let port = match server.server_addr() {
-        ListenAddr::IP(sock) => sock.port(),
-        #[cfg(unix)]
-        ListenAddr::Unix(_) => 0,
-    };
-    let callback_url = format!("http://127.0.0.1:{port}/callback");
     let server = Arc::new(server);
-    let stop = Arc::new(AtomicBool::new(false));
+    let port = server.port();
+    let callback_url = format!("http://127.0.0.1:{port}/callback");
     let result: Arc<Mutex<Option<OAuthCallbackPayload>>> = Arc::new(Mutex::new(None));
 
     let srv_bg = Arc::clone(&server);
-    let stop_bg = Arc::clone(&stop);
     let res_bg = Arc::clone(&result);
 
     let thread = thread::Builder::new()
         .name("zn-oauth-callback".to_owned())
         .spawn(move || {
-            while !stop_bg.load(Ordering::SeqCst) {
-                let req = match srv_bg.recv_timeout(Duration::from_millis(200)) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => continue,
-                    Err(_) => break,
-                };
-                let url = req.url().to_owned();
-                let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-                if path != "/callback" {
-                    let resp = Response::from_string("Not Found")
-                        .with_status_code(StatusCode(404));
-                    let _ = req.respond(resp);
-                    continue;
-                }
-                let params = parse_query_params(query);
-                let token = params.get("oauth_token").cloned().unwrap_or_default();
-                let verifier = params.get("oauth_verifier").cloned().unwrap_or_default();
-                if token.is_empty() || verifier.is_empty() {
-                    let html = "<!doctype html><html><body><p>Missing oauth_token or oauth_verifier.</p></body></html>";
-                    let mut resp = Response::from_string(html).with_status_code(StatusCode(400));
-                    if let Ok(h) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
-                        resp.add_header(h);
+            let srv = Arc::clone(&srv_bg);
+            srv_bg.serve(move |request| {
+                let (response, payload) = answer_oauth_callback(&request);
+                if payload.is_some() {
+                    if let Ok(mut guard) = res_bg.lock() {
+                        *guard = payload;
                     }
-                    let _ = req.respond(resp);
-                    continue;
+                    // This answer is still sent.
+                    srv.drain();
                 }
-                if let Ok(mut guard) = res_bg.lock() {
-                    *guard = Some(OAuthCallbackPayload {
-                        oauth_token: token,
-                        oauth_verifier: verifier,
-                    });
-                }
-                let mut resp = Response::from_string(QUIET_PAPER_CALLBACK_HTML)
-                    .with_status_code(StatusCode(200));
-                if let Ok(h) = Header::from_bytes("Content-Type", "text/html; charset=utf-8") {
-                    resp.add_header(h);
-                }
-                let _ = req.respond(resp);
-                break;
-            }
+                response
+            });
         })
         .map_err(|e| format!("failed to spawn OAuth callback listener thread: {e}"))?;
 
     Ok(OAuthCallbackHandle {
         port,
         callback_url,
-        stop,
         server,
         result,
         thread: Some(thread),
     })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn answer_oauth_callback(request: &Request<'_>) -> (Response, Option<OAuthCallbackPayload>) {
+    const PLAIN: &str = "text/plain; charset=UTF-8";
+    const HTML: &str = "text/html; charset=utf-8";
+    let page = |status, text: &str, kind| Response::new(status, text).with_header("Content-Type", kind);
+    if request.path != "/callback" {
+        return (page(404, "Not Found", PLAIN), None);
+    }
+    let params = parse_query_params(request.query.as_deref().unwrap_or_default());
+    let value = |name| params.get(name).cloned().unwrap_or_default();
+    let (oauth_token, oauth_verifier) = (value("oauth_token"), value("oauth_verifier"));
+    if oauth_token.is_empty() || oauth_verifier.is_empty() {
+        let html = "<!doctype html><html><body><p>Missing oauth_token or oauth_verifier.</p></body></html>";
+        return (page(400, html, HTML), None);
+    }
+    let payload = OAuthCallbackPayload {
+        oauth_token,
+        oauth_verifier,
+    };
+    (page(200, QUIET_PAPER_CALLBACK_HTML, HTML), Some(payload))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

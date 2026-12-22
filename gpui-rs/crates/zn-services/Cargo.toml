@@ -32,11 +32,14 @@ ed25519-dalek = "2.2"
 zn-gpui-workspace-hack = { version = "0.1", path = "../zn-gpui-workspace-hack" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tiny_http.workspace = true
 ureq.workspace = true
+ureq-proto.workspace = true
 # The library API routes (items, collections, searches, maintenance, ...) of the browser host.
 zn-connector-host.workspace = true
 velopack = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tiny_http.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Asks whether this user may replace Zinc.app before a silent Velopack update.
