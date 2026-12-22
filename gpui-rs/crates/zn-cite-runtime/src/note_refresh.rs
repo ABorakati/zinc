@@ -62,6 +62,7 @@ pub enum NoteProblem {
     PlaceholderPlace { line: usize },
     Unclosed { line: usize, mark: &'static str },
     UnusualLink { line: usize },
+    OldLineEndings,
     TooMuch,
     Unsafe,
 }
@@ -90,6 +91,10 @@ impl fmt::Display for NoteProblem {
             Self::UnusualLink { line } => write!(
                 f,
                 "line {line}: the text of this citation holds other text, so Zinc leaves it alone"
+            ),
+            Self::OldLineEndings => write!(
+                f,
+                "some lines end in a way that programs read differently (CR without LF)"
             ),
             Self::TooMuch => write!(
                 f,
@@ -786,6 +791,11 @@ impl Reader<'_> {
 
 fn scan_note(doc: &str) -> NoteScan {
     let mut scan = NoteScan::default();
+    // Obsidian starts a line there and the parser does not, so code could look like text.
+    if doc.split("\r\n").any(|part| part.contains('\r')) {
+        scan.problems.push(NoteProblem::OldLineEndings);
+        return scan;
+    }
     let mut body = if doc.starts_with('\u{feff}') { 3 } else { 0 };
     match front_matter(doc, body) {
         FrontMatter::None => {}
@@ -1255,6 +1265,12 @@ mod tests {
             let problems = refresh_in(note, "apa").problems;
             assert_eq!(problems, [NoteProblem::Unclosed { line: 1, mark }]);
         }
+    }
+
+    #[test]
+    fn a_note_with_old_mac_line_endings_is_left_alone() {
+        let result = refresh_in("```\r[x](#zn-cite:v1:smith2020)\r```\r", "apa");
+        assert_eq!((result.text, result.problems), (None, vec![NoteProblem::OldLineEndings]));
     }
 
     #[test]

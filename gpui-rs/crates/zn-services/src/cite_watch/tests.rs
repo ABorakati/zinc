@@ -234,8 +234,11 @@ fn a_save_while_zinc_formats_the_note_is_kept_and_formatted_later() {
 }
 
 fn original_texts(bench: &Bench) -> Vec<String> {
-    let copies = fs::read_dir(bench.dir.join("originals")).into_iter().flatten();
-    let mut texts: Vec<String> = copies.map(|copy| read(&copy.unwrap().path())).collect();
+    let copies = fs::read_dir(bench.dir.join("originals")).into_iter().flatten().flatten();
+    let mut texts: Vec<String> = copies
+        .filter(|copy| !copy.file_name().as_encoded_bytes().starts_with(b"."))
+        .map(|copy| read(&copy.path()))
+        .collect();
     texts.sort();
     texts
 }
@@ -253,20 +256,24 @@ fn the_text_from_before_each_change_is_kept_outside_the_vault() {
     assert_eq!(original_texts(&bench), [LINK.to_owned(), second]);
 }
 
+/// A program that appends to a note through a file it keeps open loses none of its lines.
 #[test]
-fn a_late_save_through_an_open_file_comes_back_and_is_formatted() {
+fn a_note_that_stays_open_in_another_program_waits_and_is_then_formatted() {
     use std::io::Write as _;
     let mut bench = Bench::new();
-    let note = bench.write("Note.md", LINK);
+    let note = bench.write("Log.md", "");
     let mut open = fs::OpenOptions::new().append(true).open(&note).unwrap();
+    writeln!(open, "{LINK} first line").unwrap();
     bench.engine.configure(bench.config());
-    while read(&note) == LINK {
-        bench.wait(500);
-    }
-    open.write_all(b" typed late").unwrap();
-    bench.wait(KEEP_DISPLACED_MS);
     bench.settle();
-    assert_eq!(read(&note), format!("{FRESH_LINK} typed late"));
+    writeln!(open, "second line").unwrap();
+    bench.settle();
+    assert_eq!(read(&note), format!("{LINK} first line\nsecond line\n"));
+    assert!(bench.problems()[0].contains("open"), "{:?}", bench.problems());
+    drop(open);
+    bench.settle();
+    assert_eq!(read(&note), format!("{FRESH_LINK} first line\nsecond line\n"));
+    assert!(bench.problems().is_empty());
 }
 
 #[test]
@@ -317,6 +324,37 @@ fn nothing_is_written_after_a_running_service_was_told_to_stop_watching() {
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(done(), at_removal);
     assert!(at_removal < notes.len(), "all notes were done before the folder was removed");
+}
+
+/// A drive that stops answering holds up the thread for as long as it likes, but not the window.
+#[test]
+fn removing_and_closing_do_not_wait_for_a_stuck_drive() {
+    let bench = Bench::new();
+    let note = bench.write("Note.md", LINK);
+    let old = std::time::SystemTime::now() - Duration::from_secs(60);
+    fs::File::options().write(true).open(&note).unwrap().set_modified(old).unwrap();
+    let mut engine = CiteWatchEngine::new(
+        bench.dir.join("library.sqlite"),
+        Arc::new(CiteRuntime::new()),
+        bench.dir.join("originals"),
+    );
+    let (stuck, is_stuck) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    engine.writer.swap = Box::new(move |_, _| {
+        stuck.send(()).ok();
+        answered.recv().ok();
+        Err(std::io::ErrorKind::TimedOut.into())
+    });
+    let lock = bench.dir.join("watch.lock");
+    let service = CiteWatchService::start_engine(engine, lock, bench.config()).unwrap();
+    is_stuck.recv_timeout(Duration::from_secs(10)).expect("the write is stuck");
+    let started = Instant::now();
+    service.configure(CiteWatchConfig::default());
+    assert!(started.elapsed() < Duration::from_secs(1), "remove: {:?}", started.elapsed());
+    let started = Instant::now();
+    drop(service);
+    assert!(started.elapsed() < Duration::from_secs(1), "close: {:?}", started.elapsed());
+    drop(answer);
 }
 
 /// Two computers with different libraries share one file through a sync service.

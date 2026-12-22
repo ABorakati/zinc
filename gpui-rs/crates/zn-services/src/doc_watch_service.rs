@@ -209,6 +209,7 @@ pub fn is_markdown_path(path: &Path) -> bool {
 
 /// Whether a document watched in `mode` is a note Zinc refreshes inside the file itself, leaving
 /// Pandoc citations as typed, instead of replacing its markers with formatted text.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_note_kept_in_place(path: &Path, mode: DocWatchMode) -> bool {
     mode == DocWatchMode::InPlaceWhenUnlocked
         && (is_markdown_path(path)
