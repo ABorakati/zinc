@@ -23,6 +23,7 @@ use windows::{
         Security::Credentials::*,
         System::{
             Com::*,
+            LibraryLoader::GetModuleHandleW,
             Ole::*,
             Power::*,
             SystemInformation::*,
@@ -1830,7 +1831,6 @@ fn file_save_dialog(
 }
 
 fn load_icon() -> Result<HICON> {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
     let handle = unsafe {
         LoadImageW(
