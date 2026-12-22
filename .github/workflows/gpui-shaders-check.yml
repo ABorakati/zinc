@@ -57,8 +57,12 @@ jobs:
           cargo clean --release --manifest-path gpui-rs/Cargo.toml -p gpui_renderer_d3d11
           cargo build --release --locked --manifest-path gpui-rs/Cargo.toml -p gpui_renderer_d3d11
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $output = Get-ChildItem gpui-rs/target/release/build/gpui_renderer_d3d11-*/output | Get-Content
-          if (-not ($output -match "prebuilt_shaders")) { throw "the checked-in shaders were not used" }
+          $output = Get-ChildItem gpui-rs/target/release/build -Recurse -Filter output | Where-Object { $_.FullName -match "gpui_renderer_d3d11" } | Get-Content
+          $output | Write-Host
+          if (-not ($output -match "prebuilt_shaders")) {
+            Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits", "$env:ProgramFiles\Windows Kits" -Recurse -Filter fxc.* -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName }
+            throw "the checked-in shaders were not used"
+          }
           Write-Host "FALLBACK: release build used the checked-in shaders"
 
       - name: Test the vendored Windows crates
