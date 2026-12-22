@@ -106,7 +106,9 @@ struct DirectWriteState {
     system_font_collection: IDWriteFontCollection1,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
-    font_to_font_id: FxHashMap<Font, FontId>,
+    // Zinc: cache negative font lookups (`None`) so missing families return in O(1)
+    // without reacquiring the write lock or calling DirectWrite again.
+    font_to_font_id: FxHashMap<Font, Option<FontId>>,
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
@@ -143,9 +145,18 @@ impl DirectWriteTextSystem {
 
         let system_font_collection = unsafe {
             let mut result = None;
-            components
+            // Zinc: pass `checkForUpdates = false` to map the cached Windows font collection
+            // immediately (~3 ms) instead of blocking on a synchronous Font Cache Service rescan
+            // (~100-380 ms on launch); only retry with `true` if the cached call fails.
+            let cached_res = components
                 .factory
-                .GetSystemFontCollection(false, &mut result, false)?;
+                .GetSystemFontCollection(false, &mut result, false);
+            if cached_res.is_err() || result.is_none() {
+                result = None;
+                components
+                    .factory
+                    .GetSystemFontCollection(false, &mut result, true)?;
+            }
             result.context("Failed to get system font collection")?
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
@@ -184,8 +195,9 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
         let lock = self.state.upgradable_read();
-        if let Some(font_id) = lock.font_to_font_id.get(font) {
-            Ok(*font_id)
+        // Zinc: hit both positive and cached negative (`None`) lookups on the read lock.
+        if let Some(&cached) = lock.font_to_font_id.get(font) {
+            cached.with_context(|| format!("Failed to select font: {:?}", font))
         } else {
             RwLockUpgradableReadGuard::upgrade(lock)
                 .select_and_cache_font(&self.components, font)
@@ -256,45 +268,30 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         font: &Font,
     ) -> Option<FontId> {
-        let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
-            let info = [&this.custom_font_collection, &this.system_font_collection]
-                .into_iter()
-                .find_map(|font_collection| unsafe {
-                    DirectWriteState::make_font_from_font_collection(
-                        font,
-                        font_collection,
-                        &components.factory,
-                        &this.system_font_collection,
-                        &components.system_ui_font_name,
-                    )
-                })?;
+        // Zinc: skip the synchronous `GetSystemFontCollection(..., checkForUpdates = true)`
+        // retry on miss (blocks the UI thread scanning Windows font collections) and cache
+        // misses as `None` until `add_fonts` clears negative entries.
+        let info = [&self.custom_font_collection, &self.system_font_collection]
+            .into_iter()
+            .find_map(|font_collection| unsafe {
+                DirectWriteState::make_font_from_font_collection(
+                    font,
+                    font_collection,
+                    &components.factory,
+                    &self.system_font_collection,
+                    &components.system_ui_font_name,
+                )
+            });
 
-            let font_id = FontId(this.fonts.len());
+        let font_id = info.map(|info| {
+            let font_id = FontId(self.fonts.len());
             let font_face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
-            this.fonts.push(info);
-            this.font_info_cache.insert(font_face_key, font_id);
-            Some(font_id)
-        };
-
-        let mut font_id = select_font(self, font);
-        if font_id.is_none() {
-            // try updating system fonts and reselect
-            let mut collection = None;
-            let font_collection_updated = unsafe {
-                components
-                    .factory
-                    .GetSystemFontCollection(false, &mut collection, true)
-            }
-            .log_err()
-            .is_some();
-            if font_collection_updated && let Some(collection) = collection {
-                self.system_font_collection = collection;
-            }
-            font_id = select_font(self, font);
-        };
-        let font_id = font_id?;
+            self.fonts.push(info);
+            self.font_info_cache.insert(font_face_key, font_id);
+            font_id
+        });
         self.font_to_font_id.insert(font.clone(), font_id);
-        Some(font_id)
+        font_id
     }
 
     fn add_fonts(
@@ -302,6 +299,12 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         fonts: Vec<Cow<'static, [u8]>>,
     ) -> Result<()> {
+        if fonts.is_empty() {
+            // Zinc: skip rebuilding the font set/collection when no fonts are supplied,
+            // while still clearing cached negative lookups.
+            self.font_to_font_id.retain(|_, font_id| font_id.is_some());
+            return Ok(());
+        }
         for font_data in fonts {
             match font_data {
                 Cow::Borrowed(data) => unsafe {
@@ -331,6 +334,8 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        // Zinc: clear cached negative font lookups so newly registered fonts can resolve.
+        self.font_to_font_id.retain(|_, font_id| font_id.is_some());
 
         Ok(())
     }
@@ -653,6 +658,19 @@ impl DirectWriteState {
                 text_layout.SetTypography(&font_info.features, text_range)?;
 
                 break_ligatures = !break_ligatures;
+            }
+
+            // Zinc: a line whose first strong character is right to left (a letter, or a
+            // direction mark put in front of the line to force its direction) reads right
+            // to left, so neutral characters and embedded left-to-right words take their
+            // places as on macOS (CoreText picks the paragraph direction from the text).
+            // A finite width keeps the run origins DirectWrite reports within the line.
+            if paragraph_is_rtl(text) {
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                text_layout.GetMetrics(&mut metrics)?;
+                text_layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                text_layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
+                text_layout.SetMaxWidth(metrics.widthIncludingTrailingWhitespace)?;
             }
 
             self.index_converter.reset(text);
@@ -1284,6 +1302,30 @@ struct RendererContext<'t, 'a, 'b> {
     width: f32,
 }
 
+/// Zinc: characters of right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, N'Ko
+/// and their presentation forms).
+fn is_rtl_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+    )
+}
+
+/// Zinc: whether the first character with a strong bidi class (a letter of any
+/// script, or the marks U+200E, U+200F and U+061C) is right to left. Digits and
+/// punctuation do not decide. A line's direction is forced by shaping it behind
+/// U+200E or U+200F.
+fn paragraph_is_rtl(text: &str) -> bool {
+    text.chars()
+        .find_map(|c| match c {
+            '\u{200E}' => Some(false),
+            '\u{200F}' | '\u{061C}' => Some(true),
+            c if c.is_alphabetic() => Some(is_rtl_char(c)),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
 impl RendererContext<'_, '_, '_> {
     fn push_run(&mut self, left: f32, run: ShapedRun) {
         let order = &mut self.text_system.run_order_scratch;
@@ -1412,12 +1454,12 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
                     let font = font_face_to_font(font_face, &self.locale)
                         .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
                     let font_id = match context.text_system.font_to_font_id.get(&font) {
-                        Some(&font_id) => font_id,
+                        Some(&cached) => cached,
                         None => context
                             .text_system
-                            .select_and_cache_font(context.components, &font)
-                            .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?,
-                    };
+                            .select_and_cache_font(context.components, &font),
+                    }
+                    .ok_or_else(|| Error::new(DWRITE_E_NOFONT, "Failed to create font"))?;
                     context
                         .text_system
                         .font_info_cache
@@ -1927,6 +1969,55 @@ mod tests {
     use std::sync::Arc;
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS};
 
+    /// Zinc: glyphs of right-to-left runs come back left to right in visual order,
+    /// as CoreText and cosmic-text return them, within the line's native width.
+    #[test]
+    fn right_to_left_runs_in_visual_order() -> Result<()> {
+        let platform_text_system = Arc::new(DirectWriteTextSystem::new()?);
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(platform_text_system.clone())));
+        let font = Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        };
+        for (text, expected) in [
+            // Hebrew line: reads right to left, so the last letter is leftmost.
+            ("אבג", vec![4, 2, 0]),
+            // Latin line with an embedded Hebrew word.
+            ("a אב b", vec![0, 1, 4, 2, 6, 7]),
+            // Hebrew line with an embedded Latin word, which keeps its own order.
+            ("אב cd גד", vec![10, 8, 7, 5, 6, 4, 2, 0]),
+            // A forced right-to-left line of Latin text.
+            ("\u{200F}ab", vec![3, 4]),
+        ] {
+            let runs = [TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            }];
+            let shaped = text_system.shape_line(text.into(), px(16.0), &runs, None);
+            let mut glyphs: Vec<(f32, usize)> = shaped
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .map(|glyph| (glyph.position.x.as_f32(), glyph.index))
+                .collect();
+            let positions: Vec<f32> = glyphs.iter().map(|g| g.0).collect();
+            glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert_eq!(
+                glyphs.iter().map(|g| g.0).collect::<Vec<_>>(),
+                positions,
+                "{text:?}: glyphs must come in visual order"
+            );
+            let indices: Vec<usize> = glyphs.iter().map(|g| g.1).collect();
+            // A zero-width mark may or may not get a glyph of its own.
+            let indices: Vec<usize> = indices.into_iter().filter(|&i| expected.contains(&i)).collect();
+            assert_eq!(indices, expected, "{text:?}");
+            assert!(positions.iter().all(|&x| x >= -0.5 && x <= shaped.width.as_f32() + 0.5), "{text:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn tab_intervals_are_cached_by_font_and_size() -> Result<()> {
         let fonts = DirectWriteTextSystem::new()?;
@@ -2400,7 +2491,8 @@ mod tests {
             ("abc", vec![0, 1, 2]),
             ("שלום", vec![3, 2, 1, 0]),
             ("ab שלום cd", vec![0, 1, 2, 6, 5, 4, 3, 7, 8, 9]),
-            ("שלום abc", vec![3, 2, 1, 0, 4, 5, 6, 7]),
+            // Zinc: a line that starts right to left reads right to left.
+            ("שלום abc", vec![5, 6, 7, 4, 3, 2, 1, 0]),
             ("aאבb", vec![0, 2, 1, 3]),
             ("a\tאב\tb", vec![0, 1, 3, 2, 4, 5]),
         ] {
@@ -2495,5 +2587,34 @@ mod tests {
         converter.reset("é");
         assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
         assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
+    }
+
+    #[test]
+    fn missing_font_lookup_is_cached_and_cleared_on_add_fonts() -> Result<()> {
+        let platform_text_system = DirectWriteTextSystem::new()?;
+        let present = Font {
+            family: "Segoe UI".into(),
+            ..Default::default()
+        };
+        let missing = Font {
+            family: "__ZincNonExistentFontFamily_Test__".into(),
+            ..Default::default()
+        };
+
+        let present_id = platform_text_system.font_id(&present)?;
+        assert!(platform_text_system.font_id(&missing).is_err());
+        assert_eq!(
+            platform_text_system.state.read().font_to_font_id.get(&missing),
+            Some(&None)
+        );
+        assert!(platform_text_system.font_id(&missing).is_err());
+
+        platform_text_system.add_fonts(Vec::new())?;
+        {
+            let state = platform_text_system.state.read();
+            assert!(!state.font_to_font_id.contains_key(&missing));
+            assert_eq!(state.font_to_font_id.get(&present), Some(&Some(present_id)));
+        }
+        Ok(())
     }
 }
