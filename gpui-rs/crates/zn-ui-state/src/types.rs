@@ -2,9 +2,8 @@ use std::collections::HashMap;
 
 use gpui::{Pixels, Point};
 use serde::{Deserialize, Serialize};
-pub use zn_services::{
-    ConflictResolution, FullTextJobProgress, OAuthCallbackPayload, SyncConflict,
-};
+pub use zn_services::{ConflictResolution, OAuthCallbackPayload, SyncConflict};
+pub use zn_http_fetch::FullTextJobProgress;
 use zn_ui_theme::tokens::{
     BasePalette, CardSurfaceStyle, ColorSchemeId, ContrastLevel, CornerStyle, CustomThemeOverrides,
     FontChoice, ItemHeaderStyle, JournalColorStyle, SectionHeaderStyle, ThemeMode, TitleFontChoice,
@@ -1327,7 +1326,7 @@ pub struct PersistedPrefs {
     #[serde(default)]
     pub openurl_resolver: String,
     #[serde(default)]
-    pub fulltext_settings: Option<zn_services::fulltext_sources::FullTextSettings>,
+    pub fulltext_settings: Option<zn_http_fetch::fulltext_sources::FullTextSettings>,
     /// Order of the item right-click menu's entries (ids, top to bottom). Empty means the default
     /// order; older preference files have no such field.
     #[serde(default)]

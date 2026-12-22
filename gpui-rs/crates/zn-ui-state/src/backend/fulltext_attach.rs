@@ -16,7 +16,7 @@ impl AppState {
 
     pub fn set_fulltext_institution(
         &mut self,
-        institution: Option<zn_services::fulltext_sources::InstitutionSettings>,
+        institution: Option<zn_http_fetch::fulltext_sources::InstitutionSettings>,
         cx: &mut Context<Self>,
     ) {
         self.fulltext_settings.institution = institution;
@@ -79,14 +79,14 @@ mod native {
     use zn_db::db::items::get_item_detail;
     use zn_db::db::libraries::get_library;
     use zn_db::files::storage::{FilesConfig, NativeFs, storage_view_with};
-    use zn_services::fulltext_finder::{
+    use zn_http_fetch::fulltext_finder::{
         InstitutionalPdf, download_open_access_pdf, find_institutional_pdf,
         institutional_access_landing_url, institutional_pdf_url, institutional_sign_in_warmup_url,
         resolve_doi_landing,
     };
-    use zn_services::fulltext_sources::{FullTextSettings, InstitutionSettings};
-    use zn_services::proxies::ProxyConfig;
-    use zn_services::{FullTextMatch, UreqHttpBackend};
+    use zn_http_fetch::fulltext_sources::{FullTextSettings, InstitutionSettings};
+    use zn_http_fetch::proxies::ProxyConfig;
+    use zn_http_fetch::{FullTextMatch, UreqHttpBackend};
 
     use crate::types::{ActiveTab, ReaderTabInfo, ToastKind};
 

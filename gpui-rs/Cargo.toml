@@ -6,6 +6,7 @@ members = [
     "crates/zn-cite-runtime",
     "crates/zn-clipboard",
     "crates/zn-wasm-runtime",
+    "crates/zn-http-fetch",
     "crates/zn-http-server",
     "crates/zn-services",
     "crates/zn-updater",

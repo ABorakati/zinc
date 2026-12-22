@@ -20,7 +20,7 @@ use zn_cite_runtime::{
     ThreeEnginePreview,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use zn_services::proxies::{ProxyConfig, ProxyRule};
+use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardViewConfig, Chord,
     CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,

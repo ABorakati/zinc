@@ -55,9 +55,14 @@ use zn_search::{
 };
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
-    ConflictResolution, FullTextJobProgress, OAuthCallbackHandle, OAuthCallbackPayload,
-    ServiceEvent, ServicesManager, SyncConflict,
+    ConflictResolution,
+    OAuthCallbackHandle,
+    OAuthCallbackPayload,
+    ServiceEvent,
+    ServicesManager,
+    SyncConflict,
 };
+use zn_http_fetch::FullTextJobProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
 use zn_ui_theme::tokens::{
@@ -479,7 +484,7 @@ pub struct AppState {
     pub translator_sync_busy: bool,
     pub translator_sync_error: Option<String>,
     pub openurl_resolver: String,
-    pub fulltext_settings: zn_services::fulltext_sources::FullTextSettings,
+    pub fulltext_settings: zn_http_fetch::fulltext_sources::FullTextSettings,
     pub sync_status: SyncState,
     pub sync_conflicts: Vec<SyncConflict>,
     pub web_sync: WebSyncTracker,
@@ -523,7 +528,7 @@ pub struct AppState {
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)]
     pub fulltext_pdf_finder: Option<FullTextPdfFinder>,
-    proxy_config: zn_services::proxies::ProxyConfig,
+    proxy_config: zn_http_fetch::proxies::ProxyConfig,
     pub cite_preview_text: String,
     pub cite_preview_citation: String,
     pub cite_preview_comparison: Option<ThreeEnginePreview>,
@@ -1219,7 +1224,7 @@ impl AppState {
                     .and_then(Path::to_str)
                     .filter(|dir| !dir.is_empty())
                 {
-                    return zn_services::fulltext_sources::FullTextSettings::load_legacy(
+                    return zn_http_fetch::fulltext_sources::FullTextSettings::load_legacy(
                         &zn_db::files::storage::NativeFs,
                         dir,
                     );
@@ -1305,7 +1310,7 @@ impl AppState {
             } else {
                 platform_config_dir("zotero-next-gpui")
                     .as_deref()
-                    .map(zn_services::proxies::ProxyConfig::load)
+                    .map(zn_http_fetch::proxies::ProxyConfig::load)
                     .unwrap_or_default()
             };
             (extra_state, proxy_config)
@@ -5333,7 +5338,7 @@ impl AppState {
 
         // 1. Drain HTTP Connector / MCP / Word reveal events. Connector saves pre-warm favicons
         // only while the card setting allows site icon fetches.
-        zn_services::favicon_cache::set_prewarm_enabled(self.card_fetch_site_icons);
+        zn_http_fetch::favicon_cache::set_prewarm_enabled(self.card_fetch_site_icons);
         let events = self.services.drain_events();
         for ev in events {
             match ev {

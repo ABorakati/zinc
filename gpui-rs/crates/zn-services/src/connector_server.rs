@@ -86,7 +86,7 @@ use crate::doc_watch_service::{has_office_lock_file, scan_output_path, write_sca
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cite_items::{citable_item, ensure_item_citekey, load_citable_items, resolve_cite_item};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::http_client::{UreqHttpBackend, percent_encode};
+use zn_http_fetch::http_client::{UreqHttpBackend, percent_encode};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_base::util::base64::encode_base64;
 #[cfg(not(target_arch = "wasm32"))]
@@ -3851,7 +3851,7 @@ fn non_empty_str<'a>(value: Option<&'a Value>) -> Option<&'a str> {
 fn prewarm_saved_item_favicon(data: &Value, hints: &AddUrlHints) {
     let url = non_empty_str(data.get("url")).or(hints.url.as_deref());
     let doi = non_empty_str(data.get("DOI")).or(hints.doi.as_deref());
-    crate::favicon_cache::prewarm_favicon_for_url(url, doi, hints.fav_icon_url.as_deref());
+    zn_http_fetch::favicon_cache::prewarm_favicon_for_url(url, doi, hints.fav_icon_url.as_deref());
 }
 
 /// `POST /connector/saveItems`: one favicon pre-warm per saved item, using the item's own
@@ -3863,7 +3863,7 @@ fn prewarm_saved_items_favicons(payload: &Value, items: &[Value]) {
         let icon = non_empty_str(item.get("favIconUrl"))
             .or_else(|| non_empty_str(item.get("faviconUrl")))
             .or(shared_icon);
-        crate::favicon_cache::prewarm_favicon_for_url(
+        zn_http_fetch::favicon_cache::prewarm_favicon_for_url(
             non_empty_str(item.get("url")),
             non_empty_str(item.get("DOI")),
             icon,

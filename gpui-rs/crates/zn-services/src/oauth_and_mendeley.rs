@@ -34,7 +34,7 @@ use zn_db::db::tags::add_tags;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::search::fts::rebuild_search_index;
 
-use crate::http_client::percent_encode;
+use zn_http_fetch::http_client::percent_encode;
 
 /// Configuration for building Zotero OAuth 1.0a authorization URLs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

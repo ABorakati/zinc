@@ -21,17 +21,12 @@ pub mod doc_watch_service;
 pub mod duplicates_service;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_activity;
-pub mod favicon_cache;
-pub mod fulltext_finder;
-pub mod fulltext_sources;
-pub mod http_client;
 pub mod integrations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod listen_sockets;
 pub mod live_bib_service;
 pub mod local_auth;
 pub mod oauth_and_mendeley;
-pub mod proxies;
 pub mod sync_service;
 pub mod watched_folder;
 pub mod word_processor_server;
@@ -54,6 +49,9 @@ use zn_bbt::types::BbtExportFormat;
 use zn_connector::connector::session::SessionManager;
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_db::files::storage::resolve_stored_path_with_base;
+use zn_http_fetch::{FullTextJobProgress, fulltext_sources};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_http_fetch::{UreqHttpBackend, fulltext_finder};
 use zn_zport::bbt_rpc::export_better_format;
 
 pub use connector_server::{
@@ -77,11 +75,6 @@ pub use doc_watch_service::{
 pub use duplicates_service::{
     DuplicateSetSummary, detect_duplicate_sets, mark_set_not_duplicates, merge_duplicate_set,
 };
-pub use fulltext_finder::{
-    FullTextJobProgress, FullTextMatch, extract_pdf_from_html, find_open_access_pdf,
-    find_open_access_pdf_with, run_fulltext_batch_with,
-};
-pub use http_client::UreqHttpBackend;
 pub use integrations::{
     CONNECTOR_EXTENSION_ID, ChromeIntegrationStatus, ConnectorSetupNotice, IntegrationsStatus,
     WordIntegrationStatus, detect_missing_connectors, detect_missing_connectors_for_host,
@@ -1557,20 +1550,6 @@ mod tests {
             "unexpected bib:\n{bib}"
         );
         assert!(bib.contains("10.1145/609784.609818"));
-    }
-
-    #[test]
-    fn fulltext_html_scraper_finds_citation_pdf_meta() {
-        let html = r#"<!doctype html><html><head>
-            <meta name="citation_title" content="Sample Paper">
-            <meta name="citation_pdf_url" content="/articles/sample-2026.pdf">
-        </head><body><a href="/articles/sample-2026.pdf">Download PDF</a></body></html>"#;
-        let matched = extract_pdf_from_html(html, "https://journal.example.org/articles/sample");
-        assert_eq!(
-            matched.pdf_url.as_deref(),
-            Some("https://journal.example.org/articles/sample-2026.pdf")
-        );
-        assert_eq!(matched.source, "citation_pdf_url");
     }
 
     #[test]

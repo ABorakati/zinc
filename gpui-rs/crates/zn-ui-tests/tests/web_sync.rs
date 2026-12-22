@@ -44,9 +44,8 @@ use zn_db::db::items::{
 use zn_db::db::libraries::library_by_group_id;
 use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::files::storage::NativeFs;
-use zn_services::{
-    ConflictResolution, FullSyncSummary, ServicesManager, UreqHttpBackend, ZoteroSyncConfig,
-};
+use zn_services::{ConflictResolution, FullSyncSummary, ServicesManager, ZoteroSyncConfig};
+use zn_http_fetch::UreqHttpBackend;
 use zn_sync::import::resolve_files::md5_bytes;
 use zn_sync::websync::keystore::MemoryKeyStore;
 use zn_sync::websync::service::{WebSyncOptions, WebSyncService};

@@ -11041,6 +11041,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "zn-http-fetch"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "quick_cache",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "ureq",
+ "zn-base",
+ "zn-connector",
+]
+
+[[package]]
 name = "zn-http-server"
 version = "0.1.0"
 dependencies = [
@@ -11208,7 +11223,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
- "quick_cache",
  "serde",
  "serde_json",
  "tiny_http",
@@ -11222,6 +11236,7 @@ dependencies = [
  "zn-db",
  "zn-epub",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
  "zn-http-server",
  "zn-io",
  "zn-mcp",
@@ -11394,6 +11409,7 @@ dependencies = [
  "zn-base",
  "zn-cite-runtime",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
  "zn-services",
  "zn-tts",
  "zn-ui-state",
@@ -11416,6 +11432,7 @@ dependencies = [
  "zn-connector",
  "zn-db",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
  "zn-io",
  "zn-notes",
  "zn-onnx",
@@ -11451,6 +11468,7 @@ dependencies = [
  "zn-db",
  "zn-gpui-app",
  "zn-gpui-workspace-hack",
+ "zn-http-fetch",
  "zn-io",
  "zn-notes",
  "zn-ops",

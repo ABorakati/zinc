@@ -819,7 +819,7 @@ impl AppState {
             let http: MetadataHttpHook = self
                 .metadata_http_hook
                 .clone()
-                .unwrap_or_else(|| Arc::new(zn_services::UreqHttpBackend::web()));
+                .unwrap_or_else(|| Arc::new(zn_http_fetch::UreqHttpBackend::web()));
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 for (parent_key, attachments) in jobs {
                     for attachment in attachments {
@@ -1053,7 +1053,7 @@ impl AppState {
         let http: Option<MetadataHttpHook> = self.metadata_http_hook.clone().or_else(|| {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                Some(Arc::new(zn_services::UreqHttpBackend::web()) as MetadataHttpHook)
+                Some(Arc::new(zn_http_fetch::UreqHttpBackend::web()) as MetadataHttpHook)
             }
             #[cfg(target_arch = "wasm32")]
             {

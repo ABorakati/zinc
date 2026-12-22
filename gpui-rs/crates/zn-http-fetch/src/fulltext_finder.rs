@@ -47,7 +47,7 @@ pub fn run_fulltext_batch_with(
     })
 }
 
-pub(crate) fn run_fulltext_batch(
+pub fn run_fulltext_batch(
     items: Vec<(String, String, Option<String>, Option<String>)>,
     progress: &std::sync::Mutex<FullTextJobProgress>,
     mut resolve: impl FnMut(Option<&str>, &str, Option<&str>) -> Result<FullTextMatch>,
@@ -275,7 +275,7 @@ pub fn download_open_access_pdf(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn download_open_access_pdf_with(
+pub fn download_open_access_pdf_with(
     http: &dyn HttpBackend,
     settings: &FullTextSettings,
     doi: Option<&str>,
@@ -1344,5 +1344,24 @@ mod institutional_tests {
             None
         );
         assert_eq!(institutional_sign_in_warmup_url(&empty, Some(&disabled)), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fulltext_html_scraper_finds_citation_pdf_meta() {
+        let html = r#"<!doctype html><html><head>
+            <meta name="citation_title" content="Sample Paper">
+            <meta name="citation_pdf_url" content="/articles/sample-2026.pdf">
+        </head><body><a href="/articles/sample-2026.pdf">Download PDF</a></body></html>"#;
+        let matched = extract_pdf_from_html(html, "https://journal.example.org/articles/sample");
+        assert_eq!(
+            matched.pdf_url.as_deref(),
+            Some("https://journal.example.org/articles/sample-2026.pdf")
+        );
+        assert_eq!(matched.source, "citation_pdf_url");
     }
 }

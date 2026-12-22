@@ -18,7 +18,7 @@ use zn_sync::websync::service::{WebSyncOptions, WebSyncService};
 use zn_sync::zotero_db::names::is_zotero_process_running;
 
 use super::RouteCtx;
-use crate::http_client::UreqHttpBackend;
+use zn_http_fetch::http_client::UreqHttpBackend;
 
 thread_local! {
     static LOCAL: RefCell<Option<(String, SyncService)>> = const { RefCell::new(None) };

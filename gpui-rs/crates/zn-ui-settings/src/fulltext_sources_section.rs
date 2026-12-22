@@ -2,7 +2,7 @@ use gpui::{
     AppContext, AsyncApp, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, Subscription, WeakEntity, div, px,
 };
-use zn_services::fulltext_sources::{
+use zn_http_fetch::fulltext_sources::{
     FullTextSettings, FullTextSource, InstitutionSearchHit, InstitutionSettings,
     search_institutions,
 };
