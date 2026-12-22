@@ -1416,9 +1416,11 @@ pub(crate) fn wrap_bidi(
         }
         let dx = out.width;
         out.runs.extend(runs.into_iter().map(|mut r| {
-            for g in &mut r.glyphs {
+            let mut glyphs = std::mem::take(&mut r.glyphs).into_vec();
+            for g in &mut glyphs {
                 g.position.x += dx;
             }
+            r.glyphs = ShapedGlyphs::from_vec(glyphs);
             r
         }));
         out.width += width;
@@ -1454,7 +1456,7 @@ fn logical_breaks(text: &str, visual: &LineLayout, atoms: &[(usize, Pixels)], wi
             g
         })
         .collect();
-    let layout = LineLayout { font_size: visual.font_size, width: x, ascent: visual.ascent, descent: visual.descent, runs: vec![ShapedRun { font_id, glyphs: logical }], len: visual.len };
+    let layout = LineLayout { font_size: visual.font_size, width: x, ascent: visual.ascent, descent: visual.descent, runs: vec![ShapedRun { font_id, glyphs: ShapedGlyphs::from_vec(logical) }], len: visual.len };
     let marks: Vec<(usize, bool)> = atoms.iter().map(|a| (a.0, false)).collect();
     wrap_spaced(text, &layout, width, &marks).iter().map(|b| layout.runs[0].glyphs[b.glyph_ix].index).collect()
 }
@@ -1487,7 +1489,7 @@ fn relay(layout: &LineLayout, base: usize, skip: usize, hang: usize, atoms: &[(u
             x += a;
         }
         if !glyphs.is_empty() {
-            runs.push(ShapedRun { font_id: r.font_id, glyphs });
+            runs.push(ShapedRun { font_id: r.font_id, glyphs: ShapedGlyphs::from_vec(glyphs) });
         }
     }
     (runs, x)
