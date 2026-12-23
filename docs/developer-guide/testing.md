@@ -176,7 +176,8 @@ The real-Word tests drive the real add-in in a private invisible Word (Windows o
 1. Build the harness: `pwsh word/build.ps1 -Harness`. Rebuild it when harness methods change.
 2. Build the test Zinc: `cargo build --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --features zn-cite-runtime/v8 --bin zinc-cite-api`.
 3. Build the library maker: `cargo build --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-test-library` (debug is enough). The suites that need a library file (`word-track`, `word-e2e-coverage`, `word-e2e-identical`, `word-e2e-timing`, `libreoffice-pane` and the default `library-search.test.ts`) make a small one with it, written through Zinc's own migrations and item code. It is found like `zinc-cite-api`, or at `ZN_TEST_LIBRARY_EXE`. `library-search.test.ts` skips, with a warning, until it is built.
-4. Run every suite: `cd word/sidebar && bun test/run-word-e2e.ts`. It takes about 4 minutes and starts one hidden Word for each suite.
+4. For the comparison with Zotero's formatter, point `ZN_CITEPROC_JS` at `citeproc_commonjs.js` from the npm package `citeproc` 2.4.63. Zinc does not ship that file, and the `word-e2e-identical` suite fails without it.
+5. Run every suite: `cd word/sidebar && bun test/run-word-e2e.ts`. It takes about 4 minutes and starts one hidden Word for each suite.
 
 The runner starts `zinc-cite-api` itself from `release/` under `$CARGO_TARGET_DIR` or `gpui-rs/target`, or uses the server at `ZN_CITE_API=<url>`. It runs one suite at a time (`ZN_WORD_PARALLEL=<n>` runs n at once, but suites on one machine slow each other down), keeps each suite's log in `ZN_WORD_LOG_DIR` (default a temp folder) and prints one summary. It stops while another Word is running unless `ZN_HARNESS_ALLOW_OTHER_WORD=1` is set, and each harness closes only the Word it started. The header of `run-word-e2e.ts` lists the options.
 

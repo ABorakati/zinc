@@ -214,6 +214,7 @@ Formatting mode, Quick Copy and citation style defaults. Changes save immediatel
 | Quick Copy format | Preselected in the Create Bibliography dialog. | **HTML**, Plain text, Rich Text (RTF) |
 | Include URLs of paper articles in references | Off, as in Zotero: journal, magazine and newspaper articles that have page numbers leave out their web address and access date. Turn on to print them. Applies to every formatter and to the MCP tools. See [Citations and bibliographies](citations.md). | **Off** |
 | Global Citation Manager shortcut | Opens the Citation Manager over any app while Zinc runs. Says so when your desktop does not allow it. On Linux it also shows the command to bind in your desktop's own settings, which works with Zinc closed. See [Cite from any app](citations.md#cite-from-any-app). | **On**, `Ctrl+Alt+K` (`Cmd+Shift+Y` on Mac) |
+| Right-edge Citation Manager tab | Keeps a small tab at the right edge of the screen that slides out the Citation Manager over any app. The sidebar closes when you click elsewhere, unless you pin it. See [Keep it at the side of the screen](citations.md#keep-it-at-the-side-of-the-screen). | **Off** |
 | Default output format | Format the Citation Manager starts with when Zinc does not know the app you are citing in and you have not used it yet. | **Plain Text**, Rich Citation, Bibliography, LaTeX, Pandoc, Scannable |
 
 ## Better BibTeX

@@ -12,7 +12,7 @@
   <a href="https://github.com/ABorakati/citeproc-rs">citeproc-rs</a>
 </p>
 
-**Zinc is a fast, modern, Zotero-compatible reference manager for Windows, Linux, macOS and the browser. It reads and writes your Zotero library.** Built as a pure-Rust application on Zed's GPUI, it opens in ~0.33 seconds, searches a 12,400-item library in milliseconds, uses a quarter of Zotero's working memory (193 MB vs 783 MB), and keeps saving references and inserting Word citations when the app is closed. It reads and syncs your Zotero data, runs Zotero's own translators, hosts sandboxed WebAssembly plugins, and includes a built-in MCP server for AI agents.
+**Zinc is a fast, modern, Zotero-compatible reference manager for Windows, Linux, macOS and the browser. It reads and writes your Zotero library.** Built as a pure-Rust application on Zed's GPUI, it opens in about a third of a second, searches a 12,400-item library in milliseconds, uses a third of Zotero's working memory (248 MB vs 783 MB), and keeps saving references and inserting Word citations when the app is closed. It reads and syncs your Zotero data, runs Zotero's own translators, hosts sandboxed WebAssembly plugins, and includes a built-in MCP server for AI agents.
 
 [![CI](https://github.com/ABorakati/zinc/actions/workflows/ci.yml/badge.svg)](https://github.com/ABorakati/zinc/actions/workflows/ci.yml)
 [![Website](https://img.shields.io/badge/website-aborakati.github.io%2Fzinc-084CCF)](https://aborakati.github.io/zinc/)
@@ -46,17 +46,17 @@ Zinc opens the same kind of library as Zotero and speaks the same connector prot
 
 | | Zotero 10.0.7 | Zinc |
 | --- | --- | --- |
-| Window on screen | 1.83 s | 0.33 s |
-| Library ready | 16.3 s | 0.53 s |
-| Search a 12.4k-item library | 1.9 to 2.0 s | 5 to 9 ms |
+| Window on screen | 1.83 s | 0.34 s |
+| Library ready | 16.3 s | 0.52 s |
+| Search a 12.4k-item library | 1.9 to 2.0 s | 8 to 13 ms |
 
-Start-up is **5.5× faster** to a window (0.33 s warm median, 0.29 to 0.37 s) and **31× faster** to a usable library (0.53 s vs 16.3 s). Searches answer roughly **200 to 390× faster** against the same library: 5.0 ms for a specific term, 8.2 ms for FTS5 full-text search across notes and PDFs, and 9.4 ms for a broad common word matching ~3,400 items. Citations are formatted in pure Rust by [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs) — **8× faster** than `citeproc-js` on a 200-citation APA refresh (**0.2 s** vs **1.6 s**), with warm single-citation edits in a 300-citation document taking **4.8 ms** (APA) and **1.8 ms** (Vancouver) (see [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)). In the pure-Rust PDF reader, pages use hardware-accelerated GPU rendering (`vello`, with automatic CPU SIMD fallback at 16.5 ms for a 2× HiDPI 1224×1584 page) and structured Reading View reflow takes 1.2 ms (down from 5 to 6 s with the old JS document worker).
+Start-up is **5.4× faster** to a window (0.34 s warm median, 0.32 to 0.37 s) and **31× faster** to a usable library (0.52 s vs 16.3 s). Searches answer roughly **140 to 260× faster** on a library of the same size: 7.6 ms for a specific term, 7.8 ms for a word found only in notes, and 13.2 ms for a common word matching ~3,700 items. Citations are formatted in pure Rust by [`citeproc-rs`](https://github.com/ABorakati/citeproc-rs) — a 200-citation APA document takes **31 ms** from scratch, against **6.0 s** with the optional `citeproc-js` in Zinc, and changing one item in it takes **4.3 ms** (**0.8 ms** in Vancouver) (see [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)). In the pure-Rust PDF reader, pages use hardware-accelerated GPU rendering (`vello`, with automatic CPU SIMD fallback at about 15 ms for a 2× HiDPI 1224×1584 page) and structured Reading View reflow takes 1.2 ms (down from 5 to 6 s with the old JS document worker).
 
 ### Light
 
-- **One native Rust process, zero Bun/Node runtime.** Zinc runs as a single native executable (`zinc-gpui.exe`, 121.7 MiB in v0.7.0 — down from 129.2 MiB in v0.6.5 after removing Brimstone; 148.1 MiB full installed folder with `zinc-host` and the Word add-in; 67.6 MiB portable `.zip` — vs 241 MB for Zotero 10.0.7), bundling `citeproc-rs`, 63 CSL locales, ICU4X Unicode collation, neural scanned-PDF OCR, GPU PDF shaders, `hayro 0.10`, and `wasmtime` in one executable where Zotero 10 ran three processes (with optional `citeproc-js` running in a standalone Static Hermes sidecar downloaded on demand — no embedded V8 or Brimstone engine). The library window is drawn directly on the GPU through Zed's GPUI instead of a web view.
-- **One-quarter of Zotero's working memory.** Working set is 193 MB (144 MB private RAM) against 783 MB for Zotero with a 12,454-item library open — and 5.5× lower private RAM than Zinc's earlier Bun AOT build (791 MB).
-- **Smaller program folder, larger index database.** The standalone program folder is 139 MB (156 MB full installed with `zinc-host` and the Word add-in) against 241 MB for Zotero. The real library SQLite file is larger (399 MB against 175 MB) because it maintains precomputed FTS5 full-text tables and a different schema layout.
+- **One native Rust process, zero Bun/Node runtime.** Zinc runs as a single native executable (`zinc-gpui.exe`, 161 MB in v0.9.0; 204 MB full installed folder with `zinc-host` and the Word add-in; 78 MB portable `.zip` — vs 241 MB for Zotero 10.0.7), bundling `citeproc-rs`, 63 CSL locales, neural scanned-PDF OCR, GPU PDF shaders, `hayro 0.10`, and `wasmtime` in one executable where Zotero 10 ran three processes (with optional `citeproc-js` running in a standalone Static Hermes sidecar downloaded on demand — no embedded V8 or Brimstone engine). The library window is drawn directly on the GPU through Zed's GPUI instead of a web view.
+- **One-third of Zotero's working memory.** Working set is 248 MB (160 MB private RAM) against 783 MB for Zotero with a 12,454-item library open — and 4.9× lower private RAM than Zinc's earlier Bun AOT build (791 MB).
+- **Smaller program folder, larger index database.** The full installed folder is 204 MB, with `zinc-host` and the Word add-in, against 241 MB for Zotero. The real library SQLite file is larger (399 MB against 175 MB) because it maintains precomputed FTS5 full-text tables and a different schema layout.
 
 ### Modern
 
@@ -198,6 +198,8 @@ Built in, no plugin to install:
 | Simplified Card-view New Tab (`+` / `Ctrl+T`) with full search options | Full-screen Note Editor & Reader tab (Edit / Read / Source) |
 | ![Settings General Semantic Search](docs/screenshots/settings-semantic-general-dark.png) | ![Floating Add Citation picker over WordCraft](docs/screenshots/citation-picker-expanded.png) |
 | Settings > General: Semantic & Hybrid Search (ON by default, GPU/NPU ONNX) | Standalone floating citation picker (LibreOffice / WordCraft) |
+| ![Citation Manager](docs/screenshots/citation-manager-light.png) | ![Citation Manager sidebar](docs/screenshots/citation-manager-sidebar-dark.png) |
+| Citation Manager: cite from any app, also with Zinc closed (`Ctrl+Alt+K`) | The same as a sidebar at the edge of the screen, dark theme |
 
 The sidebar in the first screenshot shows coloured collections with icons, a pinned group and user-made sections.
 
@@ -207,55 +209,55 @@ How long Zinc takes to open, search and show a PDF, and how much memory it uses,
 
 ### Zinc against Zotero 10
 
-Both apps opened a copy of a 12,454-item library in 82 collections (about 28,500–28,800 entries counting attachments and notes). Zotero is **Zotero 10.0.7** as installed on Windows (three runs, baseline); Zinc is the **v0.6.5** official ThinLTO release build (five runs: one cold first-unpack plus four warm launches). The table shows the **middle result (range)**.
+Both apps opened a library with 12,454 items: Zotero a copy of a real one (82 collections, about 28,500 entries counting attachments and notes), Zinc a made-up one. Zotero is **Zotero 10.0.7** as installed on Windows (three runs, baseline); Zinc is the official **v0.9.0** release package (six runs: one first start after unpacking plus five warm launches), measured on 23 December 2026. The table shows the **middle result (range)**, for Zinc of the five warm launches.
 
 | Measure | Zotero 10.0.7 | Zinc |
 | --- | --- | --- |
-| Window on screen | 1.83 s (1.81 to 1.89) | 0.33 s (0.29 to 0.37) |
-| Library ready (local data API answers) | 16.3 s (16.2 to 16.4) | 0.53 s (0.52 to 0.53) |
-| Memory, working set, whole process tree | 783 MB (757 to 887) | 193 MB (192 to 193) |
+| Window on screen | 1.83 s (1.81 to 1.89) | 0.34 s (0.32 to 0.37) |
+| Library ready (local data API answers) | 16.3 s (16.2 to 16.4) | 0.52 s (0.52 to 0.53) |
+| Memory, working set, whole process tree | 783 MB (757 to 887) | 248 MB (248 to 248) |
 | Processes | 3 | 1 |
-| Search through the local API, common word (3.4k to 5.1k hits) | 1872 ms (1823 to 1890) | 9.4 ms (7.2 to 29.1) |
-| Search through the local API, specific term (77 to 550 hits) | 1957 ms (1940 to 1967) | 5.0 ms (3.8 to 9.2) |
-| Search through the local API, full text of notes and PDFs (543 hits) | 2036 ms (1926 to 2043) | 8.2 ms (6.1 to 11.9) |
-| Program folder | 241 MB | 139 MB |
+| Search through the local API, common word (3.4k to 5.1k hits) | 1872 ms (1823 to 1890) | 13.2 ms (10.8 to 33.2) |
+| Search through the local API, specific term (77 to 550 hits) | 1957 ms (1940 to 1967) | 7.6 ms (5.5 to 41.9) |
+| Search through the local API, full text of notes and PDFs (543 to 744 hits) | 2036 ms (1926 to 2043) | 7.8 ms (6.6 to 11.4) |
+| Program folder | 241 MB | 204 MB |
 | Library database | 175 MB | 399 MB |
 
-*How measured* (Zotero baseline from `gpui-ui/scripts/bench-vs-zotero.ts` on the real 12,454-item library copy; Zinc **v0.6.5** measured directly on `zinc-gpui.exe` against a schema-authentic synthetic 12,454-item throwaway copy):
+*How measured* (Zotero baseline from `gpui-ui/scripts/bench-vs-zotero.ts` on the real 12,454-item library copy; Zinc **v0.9.0** measured directly on `zinc-gpui.exe` against a made-up library with 12,454 items and 7,466 notes, so it holds fewer entries than the real one Zotero opened). Zinc's figures from v0.6.5 used a different made-up library, so a difference from them is not a change in speed or memory: on this library, v0.8.1 and v0.9.0 gave the same results within the ranges shown.
 
-- **Window on screen**: time from starting the process until the first visible top-level window owned by it or its children appears. For Zotero that first window is its main window before the library is shown; the window titled with the library appeared at 4.6 s (4.5 to 4.7). For Zinc v0.6.5 (`zinc-gpui.exe`), the four warm launches took 0.29 to 0.37 s (median 0.33 s); the cold first-unpack run took 1.64 s (5-run median 0.37 s).
-- **Library ready**: time until the program's local data API answers a request for one top-level item (Zotero: `/api/users/0/items/top?limit=1`; Zinc: `/api/items?limit=1`). Zotero 10's API gave an error and then stopped answering when called before its start-up finished, so the first request is sent only after its main window shows the library. For Zinc v0.6.5, warm launches answered in 0.52 to 0.53 s (median 0.53 s; cold first-unpack 2.12 s).
-- **Memory**: working set (the memory the app holds in RAM) summed over the whole process tree after the library is open. Zinc runs its UI, SQLite database, HTTP/MCP services, PDF engine, OCR and Wasmtime host in one native Rust process (193 MB working set; 144 MB private bytes; peak 209 MB).
-- **Search**: repeated timed queries with full results read (`limit=25` for API requests; FTS5 full-text search across notes and extracted PDF text; 5 runs × 7 queries = 35 samples per query on Zinc v0.6.5). These compare end-to-end query latency on 12,454-item libraries; Zotero and Zinc index slightly different fields and hit counts, so compare them as "one search request", not identical SQL work.
-- **Sizes**: the program folder (`C:\Program Files\Zotero`; Zinc v0.6.5 standalone `zinc-gpui.exe` + `vendor/` fonts and 266 Lucide SVG icons is **139 MB**, or **156 MB** for the full installed folder including `connector/zinc-host.exe` and the Word add-in; downloadable `Zinc-win-Portable.zip` is **70 MB**) and the real library database file (`zotero.sqlite` at 175 MB vs Zinc's real 12,454-item SQLite library with FTS5 tables at 399 MB). The synthetic 12,454-item v0.6.5 benchmark DB copy is **124 MB** (shorter synthetic full-text bodies, so not directly comparable to the real 399 MB DB).
+- **Window on screen**: time from starting the process until the first visible top-level window owned by it or its children appears. For Zotero that first window is its main window before the library is shown; the window titled with the library appeared at 4.6 s (4.5 to 4.7). For Zinc v0.9.0 (`zinc-gpui.exe`), the five warm launches took 0.32 to 0.37 s (median 0.34 s); the first start after unpacking took 1.08 s.
+- **Library ready**: time until the program's local data API answers a request for one top-level item (Zotero: `/api/users/0/items/top?limit=1`; Zinc: `/api/items?limit=1`). Zotero 10's API gave an error and then stopped answering when called before its start-up finished, so the first request is sent only after its main window shows the library. For Zinc v0.9.0, warm launches answered in 0.52 to 0.53 s (median 0.52 s; first start after unpacking 1.14 s).
+- **Memory**: working set (the memory the app holds in RAM) summed over the whole process tree after the library is open. Zinc runs its UI, SQLite database, HTTP/MCP services, PDF engine, OCR and Wasmtime host in one native Rust process (248 MB working set; 160 MB private bytes; peak 264 MB).
+- **Search**: repeated timed queries with full results read (`limit=25` for API requests; Zinc's full-text word appears only in notes; 5 runs × 7 queries = 35 samples per query on Zinc v0.9.0). These compare end-to-end query latency on 12,454-item libraries; Zotero and Zinc index slightly different fields and hit counts, so compare them as "one search request", not identical SQL work.
+- **Sizes**: the program folder (`C:\Program Files\Zotero`; Zinc v0.9.0's full installed folder, including `connector/zinc-host.exe` and the Word add-in, is **204 MB**, or **170 MB** for `zinc-gpui.exe` + `vendor/` alone; downloadable `Zinc-win-Portable.zip` is **78 MB**) and the real library database file (`zotero.sqlite` at 175 MB vs Zinc's real 12,454-item SQLite library with FTS5 tables at 399 MB). The made-up benchmark library is **306 MB**.
 - **Isolation**: Zotero ran from a new profile (`-profile`, `-no-remote`) on a copy with sync, updates and background renaming off. Zinc ran with `ZN_AUTOMATION=1`, isolated `APPDATA`/`LOCALAPPDATA`, and a throwaway copy on port 23919 with sync off. Neither real library was modified.
 
 ### Zinc on its own
 
-Zinc's own benchmark tools (`zn-bench`, `zinc-cite-bench`, and `zinc-pixel-bench` built with `--profile fast-portable`), on the synthetic 12,454-item library copy, plus the v0.6.5 release binary and browser edition:
+Zinc's own benchmark tools (`zn-bench` and `zinc-cite-bench` built with `--profile fast-portable`), on the same made-up library, plus the v0.9.0 release program and browser extension:
 
 | Measure | Result |
 | --- | --- |
-| Program file (`zinc-gpui.exe`) | 129.2 MB (139 MB standalone folder with fonts and icons; 156 MB full installed folder) |
-| Window on screen (cold / warm median) | 1,643 ms first-unpack cold / 330 ms warm (warm 289 to 371 ms) |
-| Memory: Zinc's own / total in use (median) | 144 MB private (144 to 144 MB) / 193 MB working set (192 to 193 MB) |
-| Show the first 200 items | 3.5 ms |
-| Group by year (62 buckets) | 65.7 ms |
-| Format a short reference list (warm) | `citeproc-rs` 4.8 ms APA / 1.8 ms Vancouver (incremental single-citation edit, ThinLTO release); 300-cluster title+year mutation (`fast-portable`): 15.4 ms APA / 3.7 ms Vancouver; Hayagriva 4.0 ms APA (full table under [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)) |
-| Open a 3-page PDF and read out its words | 5.8 ms |
-| Draw one PDF page for a high-resolution screen (1224×1584) | 16.5 ms (CPU SIMD fallback; GPU `vello` in interactive reader) |
+| Program file (`zinc-gpui.exe`) | 161 MB (170 MB with fonts and icons; 204 MB full installed folder) |
+| Window on screen (first start / warm median) | 1,076 ms first start after unpacking / 336 ms warm (warm 325 to 367 ms) |
+| Memory: Zinc's own / total in use (median) | 160 MB private (160 to 160 MB) / 248 MB working set (248 to 248 MB) |
+| Show the first 200 items | 1.1 to 1.5 ms |
+| Group by year (31 buckets) | 102 to 167 ms |
+| Format one citation and its reference list (warm) | `citeproc-rs` 3.2 ms APA / 1.6 ms Vancouver; Hayagriva 4.6 to 4.9 ms APA (full table under [Citation speed and CSL compatibility](#citation-speed-and-csl-compatibility)) |
+| Open a 3-page PDF and read out its words | 6.1 to 6.2 ms |
+| Draw one PDF page for a high-resolution screen (1224×1584) | 13.7 to 15.7 ms (CPU SIMD fallback; GPU `vello` in interactive reader) |
 | Reflow a paper for the reading view | 1.2 ms (5 to 6 s in Zinc's earlier JavaScript build) |
-| Find a paper's references, figures and citations | 0.59 ms |
-| Full-document PDF search | 0.10 ms |
-| Browser edition download | 61.3 MB raw / 19.9 MB gzip (full Chrome extension: 62.5 MB raw / 20.3 MB gzip) |
+| Find a paper's references, figures and citations | 0.70 to 0.73 ms |
+| Full-document PDF search | 0.10 to 0.11 ms |
+| Chrome extension download | 21.3 MB (64.2 MB unpacked) |
 
-Zinc now needs **144 MB** of memory of its own, less than a fifth of the 791 MB its earlier JavaScript build used. The browser edition is one 19.9 MB download (61.3 MB unpacked) with the fonts (Arabic and Hebrew included), icons, PDF reader, citation engine, database and the whole desktop interface inside.
+Zinc needs **160 MB** of memory of its own, about a fifth of the 791 MB its earlier JavaScript build used. The Chrome extension is one 21.3 MB download (64.2 MB unpacked) with the fonts (Arabic and Hebrew included), icons, PDF reader, citation engine, database and the whole desktop interface inside.
 
-*How measured:* official v0.6.5 `zinc-gpui.exe` was measured for startup, RAM, HTTP API and sizes; in-process `zn-bench`, `zinc-cite-bench` and `zinc-pixel-bench` ran with `--profile fast-portable` against the isolated 12,454-item copy (`cargo run --profile fast-portable -p zn-bench -- --db <path-to-library-COPY.sqlite>` inside `gpui-rs/`). `zn-bench` does not prewarm the GPU renderer (so PDF rasterization measures the CPU SIMD fallback), and refuses to touch a live library database.
+*How measured:* the official v0.9.0 `zinc-gpui.exe` was measured for startup, RAM, HTTP API and sizes; in-process `zn-bench` ran twice (the ranges are the middle results of the two runs) and `zinc-cite-bench` once, with `--profile fast-portable` against the isolated 12,454-item copy (`cargo run --profile fast-portable -p zn-bench -- --db <path-to-library-COPY.sqlite>` inside `gpui-rs/`). `zn-bench` does not prewarm the GPU renderer (so PDF rasterization measures the CPU SIMD fallback), and refuses to touch a live library database.
 
 ### Citation speed and CSL compatibility
 
-Zinc formats citations and bibliographies by default with **[`ABorakati/citeproc-rs`](https://github.com/ABorakati/citeproc-rs)** — a pure-Rust CSL 1.0.2 and CSL-M processor with 63 bundled CSL locales, ICU4X Unicode collation/case mapping, HTML/Plain/RTF output, and zero-filesystem embedding across native desktop and `wasm32` browser builds. You can also switch to Zotero's `citeproc-js` or `hayagriva` at any time in **Settings > Citations**.
+Zinc formats citations and bibliographies by default with **[`ABorakati/citeproc-rs`](https://github.com/ABorakati/citeproc-rs)** — a pure-Rust CSL 1.0.2 and CSL-M processor with 63 bundled CSL locales, Unicode collation and case mapping, HTML/Plain/RTF output, and zero-filesystem embedding across native desktop and `wasm32` browser builds. You can also switch to Zotero's `citeproc-js` or `hayagriva` at any time in **Settings > Citations**.
 
 #### Compatibility with `citeproc-js` and the CSL specification
 
@@ -269,13 +271,15 @@ Zinc formats citations and bibliographies by default with **[`ABorakati/citeproc
 
 | Workload | `citeproc-rs` | `citeproc-js` | Notes |
 | --- | ---: | ---: | --- |
-| 300-citation APA warm single-citation edit | **4.8 ms** | — | Incremental Salsa session (down from ~23–32 ms before parallel/warm tuning) |
-| 300-citation Vancouver warm single-citation edit | **1.8 ms** | — | Incremental Salsa session (down from ~10–11 ms) |
-| 200-citation / 120-item APA open & refresh (formatter only) | **0.2 s** | 1.6 s | **8× faster** pure citation formatting |
-| Word end-to-end: APA open & refresh (200 citations) | **4.8 s** | 8.3 s | Includes Word COM field updates (most wall-clock time is Word itself) |
-| Word end-to-end: APA insert one citation at start | **2.7 s** | 7.4 s | |
-| Word end-to-end: Vancouver open & refresh (200 citations) | **4.7 s** | 6.2 s | |
-| Word end-to-end: Vancouver insert one citation at start | **9.0 s** | 12.8 s | Renumbers and rewrites all 200 Word fields |
+| Change one item in an open 200-citation APA document | **4.3 ms** | 4,247 ms | `zinc-cite-bench`; only what the change affects is formatted again |
+| Change one item in an open 200-citation Vancouver document | **0.8 ms** | 886 ms | |
+| Format a 200-citation APA document from scratch | **31 ms** | 5,958 ms | |
+| Bibliography of 1,000 items, APA | **0.25 s** | 22.9 s | |
+| 200-citation / 120-item APA open & refresh in Word (formatter only) | **0.06 s** | 5.6 s | Includes starting the `citeproc-js` worker's session |
+| Word end-to-end: APA open & refresh (200 citations) | **5.4 s** | 11.5 s | Includes Word COM field updates (most wall-clock time is Word itself) |
+| Word end-to-end: APA insert one citation at start | **7.0 s** | 14.2 s | |
+| Word end-to-end: Vancouver open & refresh (200 citations) | **5.4 s** | 7.1 s | |
+| Word end-to-end: Vancouver insert one citation at start | **10.0 s** | 19.9 s | Renumbers and rewrites all 200 Word fields |
 
 #### Optional `citeproc-js` sidecar: Static Hermes vs removed embedded JS engines
 
@@ -384,18 +388,18 @@ An add-in for Word on Windows puts your library in a side panel. Search for a pa
 
 **It uses the formatter chosen in Settings > Citations** (`citeproc-rs` by default; with Hayagriva chosen, Word uses `citeproc-rs`). In real Word, with both `citeproc-rs` and `citeproc-js`, all 84 of 84 checked citations and reference-list entries came out exactly as Zotero's own formatter makes them, in six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature). Across all 2,867 official styles, 97.8% of 5,728 test citations and reference lists match Zotero's formatter exactly. The rest are known mistakes in Zotero's formatter that `citeproc-rs` does not copy.
 
-**Speed.** Total time in Word on a 200-citation document with 120 items, measured on one Windows machine with a hidden copy of Word. "Before" is the add-in before its speed-up work (fewer calls into Word when it writes citations). Most of the time is Word itself: Zinc's own formatting of APA open and refresh took 0.2 s with `citeproc-rs` and 1.6 s with `citeproc-js`.
+**Speed.** Total time in Word on a 200-citation document with 120 items, measured with Zinc 0.9.0 on one Windows machine with a hidden copy of Word (version 16.0.20625). Both columns are Zinc, with its own formatter and with Zotero's; Zotero's Word plugin was not measured. Most of the time is Word itself: Zinc's own formatting of APA open and refresh took 0.06 s with `citeproc-rs` and 5.6 s with `citeproc-js`.
 
-| Action | `citeproc-rs`, before → after | `citeproc-js`, before → after |
+| Action | `citeproc-rs` | `citeproc-js` |
 | --- | --- | --- |
-| APA: open and refresh | 10.6 s → 4.8 s | 14.6 s → 8.3 s |
-| APA: change style to Vancouver and back | 40.5 s → 19.9 s | 55.9 s → 31.5 s |
-| APA: insert one citation at the start | 5.7 s → 2.7 s | 6.4 s → 7.4 s |
-| Vancouver: open and refresh | 8.0 s → 4.7 s | 10.5 s → 6.2 s |
-| Vancouver: change style to APA and back | 37.5 s → 24.3 s | 59.0 s → 31.4 s |
-| Vancouver: insert one citation at the start | 13.7 s → 9.0 s | 24.6 s → 12.8 s |
+| APA: open and refresh | 5.4 s | 11.5 s |
+| APA: change style to Vancouver and back | 24.6 s | 27.6 s |
+| APA: insert one citation at the start | 7.0 s | 14.2 s |
+| Vancouver: open and refresh | 5.4 s | 7.1 s |
+| Vancouver: change style to APA and back | 22.4 s | 32.4 s |
+| Vancouver: insert one citation at the start | 10.0 s | 19.9 s |
 
-These are single measurements on this machine, so treat them as a guide. In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a document get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
+Each figure is the middle of three runs. An insert is slower than in December's first measurements (2.7 s in APA): since 0.8.1 the add-in reads every citation once before it changes the document and once after. In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a document get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
 
 **It works with the app closed.** The add-in reads your library file directly, in read-only mode. The app is only started on demand, when you click **Open in Zinc** on a cited item.
 

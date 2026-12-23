@@ -32,9 +32,6 @@ function amount(cell: string): number {
 	const n = Number(m[1].replace(/,/g, ""));
 	return m[2] === "s" ? Math.round(n * 1000) : n;
 }
-/** The figure after the arrow: "10.6 s → 4.8 s" as 4800. */
-const after = (cell: string) => amount(cell.split("→").pop()!);
-
 const ready = vs("Library ready");
 const search = vs("Search through the local API, common word");
 const memory = vs("Memory, working set");
@@ -47,10 +44,10 @@ export const speedRaces: RaceData[] = [
 const insert = word("APA: insert one citation at the start");
 const open = word("APA: open and refresh");
 export const citeRaces: RaceData[] = [
-	// this pair is in the README's text, not its table: "Zinc's own formatting of APA open and refresh took 0.2 s ... and 1.6 s"
-	{ id: "refresh", label: "Refresh", icon: "refresh-cw", what: "Formatting 200 APA citations, before Word writes them.", kind: "time", zinc: 200, zotero: 1600 },
-	{ id: "insert", label: "Add one", icon: "plus", what: "Adding one APA citation at the start of a Word document that has 200.", kind: "time", zinc: after(insert[1]), zotero: after(insert[2]) },
-	{ id: "open", label: "Open in Word", icon: "file-text", what: "Opening and refreshing a Word document with 200 APA citations.", kind: "time", zinc: after(open[1]), zotero: after(open[2]) },
+	// this pair is in the README's text, not its table: "Zinc's own formatting of APA open and refresh took 0.06 s ... and 5.6 s"
+	{ id: "refresh", label: "Refresh", icon: "refresh-cw", what: "Formatting 200 APA citations, before Word writes them.", kind: "time", zinc: 56, zotero: 5600 },
+	{ id: "insert", label: "Add one", icon: "plus", what: "Adding one APA citation at the start of a Word document that has 200.", kind: "time", zinc: amount(insert[1]), zotero: amount(insert[2]) },
+	{ id: "open", label: "Open in Word", icon: "file-text", what: "Opening and refreshing a Word document with 200 APA citations.", kind: "time", zinc: amount(open[1]), zotero: amount(open[2]) },
 ];
 
 /** "1872 ms (1823 to 1890)" as "1,872 ms". */

@@ -73,6 +73,19 @@ The Citation Manager is a small search box that opens over the app you are writi
 
 If Zinc is running, press `Ctrl+Alt+K` (`Cmd+Shift+Y` on Mac). To open it with Zinc closed on Linux, see [A shortcut that works with Zinc closed](#a-shortcut-that-works-with-zinc-closed).
 
+![The Citation Manager with one item chosen: the six formats, page, prefix and suffix boxes, and the citation ready to paste](../screenshots/citation-manager-light.png)
+
+### Keep it at the side of the screen
+
+Press **Dock** in the Citation Manager, or turn on **Settings > Cite > Right-edge Citation Manager tab**. A small tab then stays at the right edge of the screen, over every app. Click it to slide out the sidebar, where each item has its own **Insert** and **Copy** buttons.
+
+![The Citation Manager sidebar: format and style menus, a search box, and a list of items with Insert and Copy buttons](../screenshots/citation-manager-sidebar-light.png)
+
+- **It closes by itself** when you click somewhere else, press `Esc`, or insert or copy a citation. The tab stays.
+- **To keep it open**, press the pin button at the top. Zinc remembers this. Press it again to unpin.
+- **To change its width**, drag its left edge or press the button with two arrows.
+- **To remove the tab**, press the **×** at the top of the sidebar.
+
 ### Formats
 
 | Format | What you get | Good for |
