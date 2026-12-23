@@ -311,5 +311,6 @@ jobs:
           TAG: ${{ needs.extension.outputs.tag }}
         run: |
           shopt -s nullglob
-          files=( ext-out/*.zip ext-out/*.xpi ext-out/firefox-updates.json )
+          # A pattern, not a plain name: without the AMO secrets there is no firefox-updates.json.
+          files=( ext-out/*.zip ext-out/*.xpi ext-out/firefox-updates*.json )
           gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"

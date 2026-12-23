@@ -20,7 +20,7 @@ Both check that the release tag points to the commit they build, before building
 | Name | Needed for |
 | --- | --- |
 | `ZN_UPDATE_KEY` | Signing the update package list. **A release fails without it**, because installed copies refuse an unsigned release |
-| `AMO_JWT_ISSUER`, `AMO_JWT_SECRET` | Signing the Firefox add-on. **A release fails without them**, because Firefox refuses unsigned add-ons |
+| `AMO_JWT_ISSUER`, `AMO_JWT_SECRET` | Signing the Firefox add-on. Without them a release has no Firefox package, because Firefox refuses unsigned add-ons; the Chrome/Edge package is still attached |
 | `KACHE_S3_BUCKET`, `KACHE_S3_ENDPOINT`, `KACHE_S3_ACCESS_KEY_ID`, `KACHE_S3_SECRET_ACCESS_KEY` | Optional build cache for test jobs |
 | `KACHE_S3_READONLY_ACCESS_KEY_ID`, `KACHE_S3_READONLY_SECRET_ACCESS_KEY` | The same cache for pull requests. Make this key read-only at the store. Without it, pull requests build without the cache |
 | Variable `ZN_UPDATE_PUBKEY` | Optional. The public key built into the packages. Unset or empty: the key committed in `gpui-rs/assets/update-pubkey.txt` |
