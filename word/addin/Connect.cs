@@ -157,7 +157,7 @@ namespace ZoteroNext.Word
             "<ribbon><tabs><tab id=\"znTab\" label=\"Zinc\">" +
             "<group id=\"znMain\" label=\"Citations\">" +
             "<button id=\"znPane\" label=\"Sidebar\" size=\"large\" imageMso=\"FootnoteInsert\" screentip=\"Show or hide the Zinc sidebar\" onAction=\"OnTogglePane\"/>" +
-            "<button id=\"znInsert\" label=\"Add/Edit Citation\" size=\"large\" imageMso=\"CitationInsertGallery\" screentip=\"Search your library and insert a citation at the cursor\" onAction=\"OnInsertCitation\"/>" +
+            "<button id=\"znInsert\" label=\"Add/Edit Citation\" size=\"large\" imageMso=\"CitationInsert\" screentip=\"Search your library and insert a citation at the cursor\" onAction=\"OnInsertCitation\"/>" +
             "<button id=\"znBib\" label=\"Bibliography\" size=\"large\" imageMso=\"BibliographyGallery\" screentip=\"Insert or update the bibliography\" onAction=\"OnInsertBibliography\"/>" +
             "<button id=\"znRefresh\" label=\"Refresh\" size=\"large\" imageMso=\"Refresh\" screentip=\"Re-format all citations and the bibliography\" onAction=\"OnRefresh\"/>" +
             "</group></tab></tabs></ribbon></customUI>";

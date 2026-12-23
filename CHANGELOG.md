@@ -29,6 +29,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Refresh Clipboard:** links and italics are kept, and citations with generated citation keys are found.
 - **Shortcut status on COSMIC:** Settings now says that the desktop does not allow the global citation shortcut.
 - **Citation Manager on Sway:** the window grows when you choose an item, so its buttons are visible.
+- **Add/Edit Citation in Word:** the button on the **Zinc** tab now has an icon. Before, the space above its name was empty.
 - **Open in Zinc from Word:** it now opens Zinc when only its background service is running. Before, nothing happened.
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Browser Connector setup:** if Zinc cannot write to one browser's folder, it still sets up the others and tells you which browser failed. Before, a blocked Chrome folder on a Mac also stopped setup for Edge and Firefox.
