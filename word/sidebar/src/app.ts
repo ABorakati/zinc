@@ -828,16 +828,19 @@ export class App {
 			});
 		}
 		const startedAt = this.now();
+		const expect = await this.host.call<object>("doc.signature").catch(() => undefined); // before the read: a change during it shows too
 		const fields = await this.readFields({ checkTracked: true });
 		// the app may have been closed or restarted since it last saw this document: found out now, not inside the edit
 		await f.ensureSession(this.sessionId(st));
 		// where the new citation comes among the others is known only once Word has it, so it is not in the plan
 		return this.editAfterFormatting("Insert citation", { fields, state: st, prefs }, async (ahead) => {
 			const where = await atPosition(opts.at);
-			await this.host.call("doc.insert", { kind: "item", code: buildItemCode(data), text: "…", placement, ...where });
+			const code = buildItemCode(data);
+			const put = await this.host.call<InsertedAt>("doc.insert", { kind: "item", code, text: "…", placement, expect, ...where });
 			return this.refreshAllInternal({
 				mode: "edit",
 				ahead,
+				fields: withInserted(fields, put, code, "…"), // undefined: read them again
 				state: st,
 				prefs,
 				prefsDirty,
@@ -1913,6 +1916,33 @@ function docCitationItem(ci: CitationItem, r: Resolved): DocCitationItem {
 		"suppress-author": ci["suppress-author"],
 		"author-only": ci["author-only"],
 	};
+}
+
+/** The answer to doc.insert. idx and note only from a host that found the document as it was at the `expect` signature. */
+interface InsertedAt {
+	story: DocField["story"];
+	idx?: number;
+	/** the number of the note made for the citation, 0 in the text */
+	note?: number;
+}
+
+/**
+ * The fields as Word holds them after a citation was inserted, worked out from the read before it: a second read costs
+ * Word seconds in a long document. Undefined when only a read can tell: the host did not say where the citation went, or
+ * citations sit both in the text and in notes, whose order depends on where the note marks are. Text positions
+ * (start, end) stay those of the read.
+ */
+function withInserted(fields: DocField[], put: InsertedAt, code: string, text: string): DocField[] | undefined {
+	const { story, idx, note = 0 } = put;
+	if (!idx || fields.some((f) => f.kind === "item" && f.story !== story)) return undefined;
+	const out = fields.map((f): DocField => {
+		if (f.story !== story || f.idx < idx) return f;
+		return { ...f, idx: f.idx + 1, ...(note && f.note ? { note: f.note + 1 } : {}) };
+	});
+	const next = out.findIndex((f) => f.story === story && f.idx > idx);
+	const field: DocField = { story, idx, kind: "item", code, text, start: 0, end: 0, note, parsed: parseFieldCode(code) };
+	out.splice(next < 0 ? out.length : next, 0, field);
+	return out;
 }
 
 export interface DocState {

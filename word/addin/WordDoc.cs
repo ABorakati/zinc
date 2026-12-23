@@ -494,15 +494,47 @@ namespace ZoteroNext.Word
         /// <summary>
         /// A cheap change check for a cached field read (the popup's citation labels): the document and its field count per
         /// story (Word counts without the per-field calls of a full read). Same signature and no write by the add-in since
-        /// (<see cref="Bridge.WriteCount"/>): the citations are as they were.
+        /// (<see cref="Bridge.WriteCount"/>): the citations are as they were. "length" (where each story ends) also tells
+        /// typing apart, for an insert that reuses the read made just before it (see <see cref="InsertField"/>).
         /// </summary>
         public Dictionary<string, object> Signature()
         {
             dynamic d = Doc;
-            int fn = 0, en = 0;
-            try { if ((int)d.Footnotes.Count > 0) fn = (int)d.StoryRanges.Item(wdFootnotesStory).Fields.Count; } catch { }
-            try { if ((int)d.Endnotes.Count > 0) en = (int)d.StoryRanges.Item(wdEndnotesStory).Fields.Count; } catch { }
-            return Json.Map("doc", (string)d.FullName, "fields", (int)d.Fields.Count + "|" + fn + "|" + en);
+            int fn = 0, en = 0, fnEnd = 0, enEnd = 0;
+            try { if ((int)d.Footnotes.Count > 0) { dynamic s = d.StoryRanges.Item(wdFootnotesStory); fn = (int)s.Fields.Count; fnEnd = (int)s.End; } } catch { }
+            try { if ((int)d.Endnotes.Count > 0) { dynamic s = d.StoryRanges.Item(wdEndnotesStory); en = (int)s.Fields.Count; enEnd = (int)s.End; } } catch { }
+            return Json.Map("doc", (string)d.FullName, "fields", (int)d.Fields.Count + "|" + fn + "|" + en,
+                "length", (int)d.Content.End + "|" + fnEnd + "|" + enEnd, "writes", Bridge.WriteCount);
+        }
+
+        /// <summary>The document is as it was when p.expect (a doc.signature) was taken. Never so while Track Changes is on: a
+        /// tracked deletion changes neither a count nor a length.</summary>
+        bool Unchanged(dynamic d, Dictionary<string, object> expect)
+        {
+            if (expect == null || (bool)d.TrackRevisions) return false;
+            var now = Signature();
+            return new[] { "doc", "fields", "length" }.All(k => (string)now[k] == Json.Str(expect, k)) && (int)now["writes"] == Json.Int(expect, "writes", -1);
+        }
+
+        /// <summary>The index of field f in its story, as doc.fields numbers them, or 0 when Word does not confirm it.</summary>
+        int IndexOf(object fObj, string story)
+        {
+            try
+            {
+                dynamic d = Doc, code = ((dynamic)fObj).Code;
+                int start = (int)code.Start;
+                dynamic before = story == "main" ? d.Content : d.StoryRanges.Item(story == "fn" ? wdFootnotesStory : wdEndnotesStory);
+                before.SetRange((int)before.Start, start - 1);
+                dynamic fields = StoryFields(story);
+                // a range that ends inside a table takes in the rest of its row, so the count can be past f: step back to it
+                for (int i = Math.Min((int)before.Fields.Count + 1, (int)fields.Count); i > 0; i--)
+                {
+                    int at = (int)fields.Item(i).Code.Start;
+                    if (at <= start) return at == start ? i : 0;
+                }
+            }
+            catch { }
+            return 0;
         }
 
         // ---------------------------------------------------------------- "fields checked for tracked damage" marker
@@ -970,6 +1002,8 @@ namespace ZoteroNext.Word
         /// Insert a citation (kind item) or bibliography (kind bibl). Default: at the cursor. p.placement = inline | footnote |
         /// endnote puts a citation into a new note. p.after = {story, idx} inserts the citation directly after that field
         /// instead (same story, nothing in between), which is how a citation is split into several.
+        /// p.expect = the doc.signature from before the caller read the fields: when the document still matches it, the answer
+        /// names the new citation's place (idx, and note for a new note), so the caller need not read every field again.
         /// </summary>
         public object InsertField(Dictionary<string, object> p)
         {
@@ -995,6 +1029,8 @@ namespace ZoteroNext.Word
                 return Json.Map("ok", true, "story", afterStory);
             }
             bool footnote = placement == "footnote", endnote = placement == "endnote";
+            bool unchanged = Unchanged(d, Json.Obj(Json.Get(p, "expect")));
+            int note = 0;
             var atObj = Json.Obj(Json.Get(p, "at"));
             dynamic sel = null;
             dynamic range;
@@ -1034,6 +1070,7 @@ namespace ZoteroNext.Word
                 if ((footnote || endnote) && storyType == wdMainTextStory)
                 {
                     dynamic nt = footnote ? d.Footnotes.Add(range) : d.Endnotes.Add(range);
+                    note = (int)nt.Index;
                     range = nt.Range;
                     range.Collapse(1);
                 }
@@ -1052,7 +1089,9 @@ namespace ZoteroNext.Word
             int st = storyType;
             string story = st == wdMainTextStory ? (footnote ? "fn" : (endnote ? "en" : "main")) : (st == wdFootnotesStory ? "fn" : "en");
             if (sel != null && st == wdMainTextStory && !footnote && !endnote) { try { sel.SetRange(endPos, endPos); } catch { } }
-            return Json.Map("ok", true, "story", story);
+            // in a note that was already there the note's number is not at hand: the caller reads the fields
+            int idx = unchanged && (story == "main" || note > 0) ? IndexOf((object)f, story) : 0;
+            return idx > 0 ? Json.Map("ok", true, "story", story, "idx", idx, "note", note) : Json.Map("ok", true, "story", story);
         }
 
         /// <summary>Create a Zotero field at a collapsed range: QUOTE field, its code replaced, the result set to the runs.</summary>

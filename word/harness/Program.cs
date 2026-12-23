@@ -209,6 +209,8 @@ internal static class Program
             case "h.para": _app.Selection.TypeParagraph(); return Json.Map("ok", true);
             case "h.cursorEnd": _app.Selection.EndKey(6); return Json.Map("ok", true);
             case "h.cursor": { int s = Json.Int(p, "start"); int e = p.ContainsKey("end") ? Json.Int(p, "end") : s; _app.Selection.SetRange(s, e); return Json.Map("ok", true); }
+            case "h.mainCursor": _app.ActiveDocument.Range(Json.Int(p, "start"), Json.Int(p, "start")).Select(); return Json.Map("ok", true);   // also from inside a note
+            case "h.plainField": _app.ActiveDocument.Fields.Add(_app.Selection.Range, -1, Json.Str(p, "code", "PAGE"), false); return Json.Map("ok", true);
             case "h.table":
                 {
                     dynamic doc = _app.ActiveDocument;

@@ -5,6 +5,7 @@
 //   - a document whose field codes are in the shape Zotero's Word plugin writes (MERGEFORMAT, schema, Zotero ids) is read and refreshed
 //   - author-year disambiguation (2021a/2021b) in real field results
 //   - citations inside a Word table: document-order discovery and numbering (body, cells, after table, bibliography), and Track Changes in a cell
+//   - an insert reads the document once when nothing else changed it (text, table cell, notes), and again when something did
 // Off by default (it starts WINWORD.EXE and shows nothing on screen, but needs Word installed). Run with:
 //   ZN_WORD_E2E=1 bun test test/word-e2e-coverage.test.ts          (from word/sidebar; build the harness first: pwsh word/build.ps1 -Harness)
 // With the user's own Word open, also set ZN_HARNESS_ALLOW_OTHER_WORD=1 (the harness then starts a second private Word).
@@ -242,6 +243,81 @@ d("coverage scenarios in an invisible Word", () => {
 		expect(bib.text.split("\r").filter((l) => l.trim().length > 0).length).toBe(5);
 		await h.call("h.close");
 	}, 120_000);
+
+	/** Insert picks[i] at the cursor (`during`: what else happens to the document meanwhile) and answer how often the fields were read. */
+	const readsOfInsert = async (i: number, during?: () => Promise<unknown>) => {
+		const real = h.call;
+		let reads = 0;
+		h.call = (async (method: string, params?: Record<string, unknown>) => {
+			if (method === "doc.fields") reads++;
+			if (method === "doc.begin" && during) {
+				const once = during;
+				during = undefined;
+				await once();
+			}
+			return real.call(h, method, params);
+		}) as typeof h.call;
+		try {
+			await app.insertCitation([picks[i]!]);
+		} finally {
+			h.call = real;
+		}
+		return reads;
+	};
+
+	test("an insert among other citations and fields reads the document once, and again when it changed meanwhile", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("vancouver", "en-US");
+		await h.call("h.type", { text: "Alpha " });
+		await h.call("h.plainField", { code: "PAGE" });
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " beta " });
+		expect(await readsOfInsert(0)).toBe(1);
+		await h.call("h.type", { text: " omega." });
+		await h.call("h.table", { rows: 1, cols: 2 });
+		await h.call("h.cell", { row: 1, col: 2 });
+		expect(await readsOfInsert(1)).toBe(1);
+		await h.call("h.cursorEnd");
+		await app.insertBibliography();
+		// before every other field, then in the first cell: the later citations are renumbered in place
+		await h.call("h.cursor", { start: 0 });
+		expect(await readsOfInsert(2)).toBe(1);
+		await h.call("h.cell", { row: 1, col: 1 });
+		expect(await readsOfInsert(3)).toBe(1);
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)", "(4)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+		// typing, and a tracked change, while Zinc formats: read again
+		await h.call("h.cursor", { start: 0 });
+		expect(await readsOfInsert(4, () => h.call("h.type", { text: "New words " }))).toBe(2);
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		await h.call("h.cursor", { start: 0 });
+		expect(await readsOfInsert(5)).toBe(2);
+		await h.call("h.track", { on: false });
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)", "(4)", "(5)", "(6)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 180_000);
+
+	test("an insert into a new note reads the document once; one into a note that is there, or beside citations in the text, reads again", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("ibidnote", "en-US");
+		await h.call("h.type", { text: "One two three " });
+		expect(await readsOfInsert(0)).toBe(1);
+		await h.call("h.mainCursor", { start: 4 });
+		await h.call("h.noteAdd", { story: "fn" }); // a note of the user's own, before the citation's
+		await h.call("h.noteSelect", { n: 1 });
+		await h.call("h.type", { text: "My own note. " });
+		await h.call("h.mainCursor", { start: 2 });
+		expect(await readsOfInsert(0)).toBe(1);
+		const notes = async () => (await app.readFields()).map((f) => [f.idx, f.note, f.text.toLowerCase().includes("ibid")]);
+		expect(await notes()).toEqual([[1, 1, false], [2, 3, false]]);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.noteSelect", { n: 2 });
+		expect(await readsOfInsert(1)).toBe(2);
+		expect((await app.readFields()).map((f) => f.note)).toEqual([1, 2, 3]);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 180_000);
 
 	test("table cell with Track Changes on: inserting a citation records an insertion only and a refresh adds no JSON to revisions", async () => {
 		await h.call("h.newDoc");

@@ -98,7 +98,7 @@ namespace ZoteroNext.Word
                 case "doc.target": return _doc.SetTarget(p);
                 case "doc.locate": return _doc.Locate(p);
                 case "doc.fields": return _doc.Fields(Json.Bool(p, "checkTracked"));
-                case "doc.signature": { var s = _doc.Signature(); s["writes"] = WriteCount; return s; }
+                case "doc.signature": return _doc.Signature();
                 case "doc.cursor": return _doc.Cursor();
                 case "doc.insert": return _doc.InsertField(p);
                 case "doc.set": return _doc.SetField(p);

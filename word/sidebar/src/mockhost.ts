@@ -248,6 +248,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 		"doc.signature": () => ({
 			doc: state.target ?? "Preview.docx",
 			fields: ["main", "fn", "en"].map((s) => fields.filter((f) => f.story === s).length).join("|"),
+			length: String(fields.reduce((n, f) => n + f.code.length + f.text.length, body.length)),
 			writes: state.calls.filter((c) => /^doc\.(insert|set|delete|unlink|convert|setPrefs|end)$/.test(c)).length,
 		}),
 		"doc.fields": (p) => {
@@ -286,6 +287,11 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 				: { hasDoc: true, doc: "Preview.docx", start: 0, end: 0, story: 1, inField: false };
 		},
 		"doc.insert": (p) => {
+			// as the add-in: the new citation's place is named only in a document still as p.expect describes it (this call
+			// is already among the writes here)
+			const now = methods["doc.signature"]!({}) as Record<string, unknown>;
+			const unchanged =
+				!state.trackChanges && !!p.expect && JSON.stringify({ ...now, writes: Number(now.writes) - 1 }) === JSON.stringify(p.expect);
 			const field: MockField = {
 				story: storyOf(p.placement),
 				idx: 0,
@@ -316,7 +322,9 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 				const c = methods["doc.cursor"]!({});
 				for (const cb of handlers.get("cursor") ?? []) cb(c);
 			}, 50);
-			return { ok: true, story: field.story };
+			if (!unchanged) return { ok: true, story: field.story };
+			layout();
+			return { ok: true, story: field.story, idx: field.idx, note: field.note ?? 0 };
 		},
 		"doc.set": (p) => {
 			const f = find(p.ref);

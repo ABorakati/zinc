@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Adding a citation in Word is faster:** Zinc reads the document's citations once instead of twice. In a test document with 200 APA citations, adding one took 3.4 seconds instead of 6.2.
+
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 

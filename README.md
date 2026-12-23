@@ -399,7 +399,7 @@ An add-in for Word on Windows puts your library in a side panel. Search for a pa
 | Vancouver: change style to APA and back | 22.4 s | 32.4 s |
 | Vancouver: insert one citation at the start | 10.0 s | 19.9 s |
 
-Each figure is the middle of three runs. An insert is slower than in December's first measurements (2.7 s in APA): since 0.8.1 the add-in reads every citation once before it changes the document and once after. In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a document get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
+Each figure is the middle of three runs. An insert is slower than in December's first measurements (2.7 s in APA): 0.8.1 and 0.9.0 read every citation once before they change the document and once after. Later versions read them once. In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a document get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
 
 **It works with the app closed.** The add-in reads your library file directly, in read-only mode. The app is only started on demand, when you click **Open in Zinc** on a cited item.
 
