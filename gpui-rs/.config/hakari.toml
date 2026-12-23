@@ -27,7 +27,9 @@ workspace-members = [
 ]
 
 # Keep vendored GPUI crates out of workspace-hack output (while still traversing their
-# transitive crates above so shared deps like `bitflags` unify cleanly).
+# transitive crates above so shared deps like `bitflags` unify cleanly). Graphics, plugin engine
+# and PDF crates stay out too: only a few crates here use them, and every other one would have to
+# wait for them.
 [final-excludes]
 # Build without the workspace-hack, so their tests stay small; their dependencies still unify.
 workspace-members = [
@@ -45,4 +47,16 @@ third-party = [
     { name = "gpui_platform_web" },
     { name = "gpui_util" },
     { name = "gpui_http_client" },
+    { name = "wgpu" },
+    { name = "wgpu-core" },
+    { name = "wgpu-core-deps-windows-linux-android" },
+    { name = "wgpu-hal" },
+    { name = "wgpu-types" },
+    { name = "naga" },
+    { name = "naga-types" },
+    { name = "cranelift-bitset" },
+    { name = "pulley-interpreter" },
+    { name = "wasmtime-internal-core" },
+    { name = "zvariant" },
+    { name = "zn-pdf", path = "../core/native/crates/zn-pdf" },
 ]
