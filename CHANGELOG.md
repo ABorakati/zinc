@@ -6,6 +6,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+- **Firefox add-on:** releases are now signed, so Firefox can install it.
+
+## [0.9.0] - 2026-12-23
+
 ### Added
 - **Homebrew:** on Apple Silicon Macs, install Zinc with `brew install --cask aborakati/tap/zinc`.
 - **Cite while Zinc is closed:** Word, LibreOffice, WordCraft and your browser can start Zinc's citation engine when they need it, and it stops after 15 minutes without use. This is on unless Zotero is on your computer; change it in **Settings > Integrations**.
@@ -31,7 +36,6 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Citation Manager on Sway:** the window grows when you choose an item, so its buttons are visible.
 - **Add/Edit Citation in Word:** the button on the **Zinc** tab now has an icon. Before, the space above its name was empty.
 - **Open in Zinc from Word:** it now opens Zinc when only its background service is running. Before, nothing happened.
-- **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Browser Connector setup:** if Zinc cannot write to one browser's folder, it still sets up the others and tells you which browser failed. Before, a blocked Chrome folder on a Mac also stopped setup for Edge and Firefox.
 - **Citing with the Zinc window closed:** when only Zinc's background service runs, Add Citation and Document Preferences in WordCraft, LibreOffice and connector-based documents now open Zinc's small citation window. Before, the document only said "Open Zinc and try again".
 - **Allowing access with the Zinc window closed:** when a program asks for access to your library and only Zinc's background service runs, Zinc opens a small window that asks you. Before, the request was refused. Pressing **Enter** no longer allows access, so typing at the wrong moment cannot say yes.
@@ -961,7 +965,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.8.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/ABorakati/zinc/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/ABorakati/zinc/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/ABorakati/zinc/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/ABorakati/zinc/compare/v0.6.5...v0.7.0
