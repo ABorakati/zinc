@@ -30,7 +30,7 @@ Key crates and files:
 
 | Component | Location | Responsibility |
 | --- | --- | --- |
-| Port settings, login autostart & handoff helpers | `gpui-rs/crates/zn-services/src/zotero_compat.rs` | `ZoteroCompatSettings`, `zotero-compat.json`, `ZoteroPortState`, OS login registration, daemon spawn/handoff and dialog wake/relay |
+| Port settings, login autostart & handoff helpers | `gpui-rs/crates/zn-engine-ctl/src/zotero_compat.rs` | `ZoteroCompatSettings`, `zotero-compat.json`, `ZoteroPortState`, OS login registration, daemon spawn/handoff and dialog wake/relay |
 | HTTP server (`23119` and `23120`) | `gpui-rs/crates/zn-services/src/connector_server.rs` | `ConnectorServerHandle`, Zotero connector routes, BBT routes, Local API dispatch, `/api/internal/{role,handoff}` |
 | Security gate & retry loop | `gpui-rs/crates/zn-services/src/connector_server/native_impl/connector_security.rs`, `core/native/crates/zn-zport/src/index.rs` | Loopback `Host` check, `Origin` / `Sec-Fetch-Site` gate, CORS headers, 250 ms preferred-port retry thread |
 | Zotero 10 Local Web API v3 | `gpui-rs/crates/zn-services/src/api_routes/zotero_local_api.rs` | Read-only `/api/users/:uid/*` and `/api/groups*` endpoints, envelopes, filtering, pagination and export formats |

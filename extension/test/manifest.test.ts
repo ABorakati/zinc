@@ -67,7 +67,7 @@ describe("manifest.json — MV3 validity, least-privilege permissions, and CSP",
 			.slice(0, 32)
 			.replace(/./g, (c) => "abcdefghijklmnop"[Number.parseInt(c, 16)]!);
 		const integrations = readFileSync(
-			resolve(EXT_ROOT, "..", "gpui-rs", "crates", "zn-services", "src", "integrations.rs"),
+			resolve(EXT_ROOT, "..", "gpui-rs", "crates", "zn-engine-ctl", "src", "integrations.rs"),
 			"utf8",
 		);
 		const allowed = integrations.match(/CONNECTOR_EXTENSION_ID: &str = "([a-p]{32})"/)?.[1];
