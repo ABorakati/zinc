@@ -37,6 +37,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **WordCraft:** the status bar no longer shows an error after a citation command that worked.
 - **LibreOffice:** switching a document between in-text and footnote styles sends the plugin the commands it knows, so the citations move.
 - **Markdown exports:** journal names in italics and the numbers of numbered reference lists are now written correctly.
+- **Plugins:** the time you take to answer a plugin's dialog never counts towards its time limit. On a busy computer, the plugin could be stopped right after you answered.
 - **Zinc's local server:** a program that sends many requests at once, or does not read a large answer, can no longer stop Zinc from answering other programs.
 
 ## [0.8.1] - 2026-12-22

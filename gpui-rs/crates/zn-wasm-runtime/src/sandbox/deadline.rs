@@ -10,55 +10,79 @@
 //! call returns.
 
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use wasmtime::Engine;
 
 use super::{kebab_case, short_iface_name, ComponentInstanceHandle, WireError, WireResult};
 
-/// Shared accounting for the deadline currently guarding this thread's guest call.
-#[derive(Clone)]
-struct ActiveBudget {
-    remaining_ms: Arc<AtomicU64>,
-    paused: Arc<AtomicBool>,
+/// Wall-clock budget of one guest call. Time spent paused is measured where the pause starts and
+/// ends, so a watchdog that looks late never charges it to the plugin.
+struct Budget {
+    limit: Duration,
+    started: Instant,
+    paused: Duration,
+    paused_since: Option<Instant>,
+}
+
+impl Budget {
+    fn new(limit: Duration, now: Instant) -> Self {
+        Self { limit, started: now, paused: Duration::ZERO, paused_since: None }
+    }
+
+    fn left(&self, now: Instant) -> Duration {
+        let ran = self.paused_since.unwrap_or(now).saturating_duration_since(self.started);
+        self.limit.saturating_sub(ran.saturating_sub(self.paused))
+    }
+
+    /// `false` when it was paused already; the outer pause then ends it.
+    fn pause(&mut self, now: Instant) -> bool {
+        let first = self.paused_since.is_none();
+        self.paused_since.get_or_insert(now);
+        first
+    }
+
+    fn resume(&mut self, now: Instant) {
+        if let Some(since) = self.paused_since.take() {
+            self.paused += now.saturating_duration_since(since);
+        }
+    }
+}
+
+type SharedBudget = Arc<Mutex<Budget>>;
+
+fn lock(budget: &SharedBudget) -> MutexGuard<'_, Budget> {
+    budget.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 thread_local! {
-    static ACTIVE_BUDGET: RefCell<Option<ActiveBudget>> = const { RefCell::new(None) };
+    /// Budget of the guest call that this thread is running.
+    static ACTIVE_BUDGET: RefCell<Option<SharedBudget>> = const { RefCell::new(None) };
 }
 
 /// Remaining wall-clock budget of the active plugin call on this thread, if any.
 /// Host I/O (such as `net.send` and `timers.sleep`) clamps its own timeout to this budget so a
 /// single slow host import cannot outlive the call's deadline.
 pub(crate) fn remaining_call_budget() -> Option<Duration> {
-    ACTIVE_BUDGET.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|b| Duration::from_millis(b.remaining_ms.load(Ordering::SeqCst)))
-    })
+    ACTIVE_BUDGET.with(|slot| slot.borrow().as_ref().map(|b| lock(b).left(Instant::now())))
 }
 
 /// Pauses the current thread's execution deadline while the host is blocked waiting for the user
 /// to answer a modal `ui.alert` / `ui.confirm` / `ui.prompt` / `ui.popup-menu`.
 pub(crate) fn while_waiting_for_user<R>(f: impl FnOnce() -> R) -> R {
-    struct Resume(Option<(Arc<AtomicBool>, bool)>);
+    struct Resume(Option<SharedBudget>);
     impl Drop for Resume {
         fn drop(&mut self) {
-            if let Some((flag, prev)) = self.0.take() {
-                flag.store(prev, Ordering::SeqCst);
+            if let Some(budget) = &self.0 {
+                lock(budget).resume(Instant::now());
             }
         }
     }
-    let state = ACTIVE_BUDGET.with(|slot| {
-        slot.borrow().as_ref().map(|b| {
-            let prev = b.paused.swap(true, Ordering::SeqCst);
-            (Arc::clone(&b.paused), prev)
-        })
-    });
-    let _resume = Resume(state);
+    let budget = ACTIVE_BUDGET.with(|slot| slot.borrow().clone());
+    let _resume = Resume(budget.filter(|b| lock(b).pause(Instant::now())));
     f()
 }
 
@@ -72,7 +96,7 @@ impl ComponentInstanceHandle {
         engine: &Engine,
         deadline_ms: u64,
     ) -> WireResult {
-        struct RestoreBudget(Option<ActiveBudget>);
+        struct RestoreBudget(Option<SharedBudget>);
         impl Drop for RestoreBudget {
             fn drop(&mut self) {
                 let prev = self.0.take();
@@ -82,39 +106,27 @@ impl ComponentInstanceHandle {
 
         let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
         let passed = Arc::clone(&self.store.data().deadline_passed);
-        let remaining_ms = Arc::new(AtomicU64::new(deadline_ms));
-        let paused = Arc::new(AtomicBool::new(false));
+        let limit = Duration::from_millis(deadline_ms);
+        let budget = Arc::new(Mutex::new(Budget::new(limit, Instant::now())));
         let watchdog_passed = Arc::clone(&passed);
-        let watchdog_remaining = Arc::clone(&remaining_ms);
-        let watchdog_paused = Arc::clone(&paused);
+        let watchdog_budget = Arc::clone(&budget);
         let watchdog_engine = engine.clone();
         let watchdog = std::thread::Builder::new()
             .name("zn-plugin-deadline".to_owned())
             .spawn(move || {
-                let mut left = deadline_ms;
-                let mut last = Instant::now();
+                let mut left = limit;
                 loop {
-                    let is_paused = watchdog_paused.load(Ordering::SeqCst);
-                    let step = if is_paused {
-                        Duration::from_millis(50)
-                    } else if left == 0 {
+                    let step = if left.is_zero() {
                         Duration::from_millis(50)
                     } else {
-                        Duration::from_millis(left.min(25))
+                        left.min(Duration::from_millis(25))
                     };
                     match cancel_rx.recv_timeout(step) {
                         Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
                         Err(RecvTimeoutError::Timeout) => {}
                     }
-                    let now = Instant::now();
-                    let elapsed = now.saturating_duration_since(last).as_millis() as u64;
-                    last = now;
-                    if watchdog_paused.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    left = left.saturating_sub(elapsed.max(1));
-                    watchdog_remaining.store(left, Ordering::SeqCst);
-                    if left == 0 {
+                    left = lock(&watchdog_budget).left(Instant::now());
+                    if left.is_zero() {
                         watchdog_passed.store(true, Ordering::SeqCst);
                         watchdog_engine.increment_epoch();
                     }
@@ -122,10 +134,7 @@ impl ComponentInstanceHandle {
             });
 
         let _restore = RestoreBudget(ACTIVE_BUDGET.with(|slot| {
-            slot.borrow_mut().replace(ActiveBudget {
-                remaining_ms: Arc::clone(&remaining_ms),
-                paused: Arc::clone(&paused),
-            })
+            slot.borrow_mut().replace(budget)
         }));
         let result = self.call_export(iface, func_name, args);
         drop(_restore);
@@ -320,6 +329,23 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_never_counts_the_time_it_was_paused() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut budget = super::Budget::new(Duration::from_millis(80), start);
+        assert_eq!(budget.left(at(30)), Duration::from_millis(50));
+
+        assert!(budget.pause(at(30)));
+        assert!(!budget.pause(at(100)), "a dialog inside a dialog");
+        assert_eq!(budget.left(at(5_000)), Duration::from_millis(50));
+        budget.resume(at(10_000));
+
+        // Nobody looked at the budget while it was paused.
+        assert_eq!(budget.left(at(10_010)), Duration::from_millis(40));
+        assert_eq!(budget.left(at(10_050)), Duration::ZERO);
+    }
+
+    #[test]
     fn waiting_for_user_pauses_the_execution_deadline() {
         let engine = WasmSandboxEngine::new().unwrap();
         let mut resolve = Resolve::new();
@@ -385,7 +411,7 @@ mod tests {
             ) -> Result<Value, ComponentImportError> {
                 assert!(super::super::remaining_call_budget().is_some());
                 super::super::while_waiting_for_user(|| {
-                    std::thread::sleep(Duration::from_millis(180));
+                    std::thread::sleep(Duration::from_millis(900));
                 });
                 Ok(Value::Null)
             }
@@ -394,7 +420,7 @@ mod tests {
         let mut handle = engine
             .instantiate_component("p", &comp, SandboxPolicy::default(), Arc::new(SlowPrompt))
             .unwrap();
-        let res = handle.call_export_within("test:wait/guest@0.1.0", "ask", &[], engine.engine(), 80);
+        let res = handle.call_export_within("test:wait/guest@0.1.0", "ask", &[], engine.engine(), 600);
         assert!(matches!(res, WireResult::Ok(_)), "user wait must not time out: {res:?}");
     }
 }
