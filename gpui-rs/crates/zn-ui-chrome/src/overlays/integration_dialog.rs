@@ -2237,7 +2237,11 @@ impl IntegrationDialogView {
                                 .text_size(px(10. * theme.scale))
                                 .text_color(theme.muted_foreground)
                                 .whitespace_nowrap()
-                                .child(SharedString::from(format!("⌥{}", fmt.shortcut_digit()))),
+                                .child(SharedString::from(format!(
+                                    "{}+{}",
+                                    alt_key_name(),
+                                    fmt.shortcut_digit()
+                                ))),
                         ),
                 );
             }
@@ -4346,12 +4350,22 @@ impl IntegrationDialogView {
     }
 }
 
+/// The name of the Alt key on this computer, as `Chord::display` writes it.
+pub(super) fn alt_key_name() -> &'static str {
+    if zn_ui_state::shortcuts::is_macos_platform() {
+        "Option"
+    } else {
+        "Alt"
+    }
+}
+
 /// Says which format the picker will copy, why it starts with that one, and how to change it.
 fn universal_format_line(format: UniversalCiteFormat, app: Option<&str>, style: &str) -> String {
     let format = format.label();
+    let alt = alt_key_name();
     match app {
-        Some(app) => format!("{format} for {app} · {style} style · Tab or Alt+1–6 to change"),
-        None => format!("{format}, as last time · {style} style · Tab or Alt+1–6 to change"),
+        Some(app) => format!("{format} for {app} · {style} style · Tab or {alt}+1–6 to change"),
+        None => format!("{format}, as last time · {style} style · Tab or {alt}+1–6 to change"),
     }
 }
 

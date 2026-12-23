@@ -1038,7 +1038,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         group: Some("Citation Manager"),
         label: "Right-edge Citation Manager tab",
         description: Some(
-            "Keep a slim always-on tab docked to the right edge of your screen to slide out the Zinc Citation Manager sidebar over any app.",
+            "Keep a slim always-on tab docked to the right edge of your screen to slide out the Zinc Citation Manager sidebar over any app. The sidebar closes when you click elsewhere, unless you pin it.",
         ),
         keywords: &[
             "edge", "sidebar", "tab", "dock", "pin", "floating", "citation", "citation manager",
@@ -1050,7 +1050,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Cite,
         group: Some("Citation Manager"),
         label: "Default output format",
-        description: Some("Format copied when pressing Enter in Zinc Citation Manager, when Zinc cannot tell which app you are citing in or does not know it. Alt+1–6 or Tab switches formats on the fly."),
+        description: Some("Format copied when pressing Enter in Zinc Citation Manager, when Zinc cannot tell which app you are citing in or does not know it. Alt+1–6 (Option+1–6 on Mac) or Tab switches formats on the fly."),
         keywords: &[
             "formatted", "bibliography", "latex", "pandoc", "markdown", "scannable", "rtf",
             "html", "rich text", "clipboard", "universal", "citation manager", "output", "format",

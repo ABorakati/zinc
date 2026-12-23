@@ -88,7 +88,7 @@ Rich Citation and Bibliography put formatted and plain text on the clipboard tog
 
 On Windows, macOS and Linux with X11, Zinc starts with the format that suits the app you came from: Pandoc for Markdown editors, LaTeX for LaTeX editors, and Rich Citation for word processors, mail and browsers. The line under the title says which one and why. If you change it, Zinc remembers your choice for that app.
 
-On Linux with Wayland, apps cannot see which app you came from, so Zinc starts with the format you used last. Change it with `Tab` or `Alt+1` to `Alt+6`.
+On Linux with Wayland, apps cannot see which app you came from, so Zinc starts with the format you used last. Change it with `Tab` or `Alt+1` to `Alt+6` (`Option+1` to `Option+6` on Mac).
 
 ### Refresh copied citations
 

@@ -1205,6 +1205,7 @@ fn wire_edge_cite_sidebar_window(
             window.focus(&fh, cx);
             window.activate_window();
         }
+        view.collapse_on_click_away(window, cx);
         // A layer configure describes the backing surface, not the user's panel width.
         if !view.is_layer_surface() {
             cx.observe_window_bounds(window, move |_, window, cx| {

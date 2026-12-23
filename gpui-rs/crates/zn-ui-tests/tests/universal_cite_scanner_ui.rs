@@ -1057,6 +1057,30 @@ fn edge_cite_handle_expands_sidebar_copies_and_respects_pin(cx: &mut TestAppCont
     assert!(!reopened_disabled.universal_picker_edge_tab_enabled);
 }
 
+#[gpui::test]
+fn edge_cite_sidebar_collapses_on_click_away_unless_pinned(cx: &mut TestAppContext) {
+    let (state, _fixture, _env) = open_seeded_state(cx, "edge-cite-click-away");
+    state.update(cx, |s, cx| s.set_edge_cite_sidebar_open(true, cx));
+    let st = state.clone();
+    let (_sidebar, vcx) = cx.add_window_view(move |window, cx| {
+        let mut view = EdgeCiteSidebarView::new(st, cx);
+        view.collapse_on_click_away(window, cx);
+        view
+    });
+    let is_open =
+        |vcx: &mut gpui::VisualTestContext| vcx.read(|cx| state.read(cx).edge_cite_sidebar_open);
+
+    for (pinned, stays_open) in [(true, true), (false, false)] {
+        state.update(vcx, |s, cx| s.set_universal_picker_pinned(pinned, cx));
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        assert!(is_open(vcx), "using the sidebar must not close it");
+        vcx.deactivate_window();
+        vcx.run_until_parked();
+        assert_eq!(is_open(vcx), stays_open, "pinned: {pinned}");
+    }
+}
+
 const VALID_DOS_DATE_1980: u16 = 0x0021;
 
 fn build_test_odt_bytes(content_xml: &str, styles_xml: &str, manifest_xml: &str) -> Vec<u8> {

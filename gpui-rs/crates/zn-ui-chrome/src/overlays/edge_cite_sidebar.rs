@@ -24,8 +24,8 @@ use zn_ui_theme::{
 };
 
 use super::integration_dialog::{
-    BUNDLED_STYLES, ClusterItem, filter_library_items, first_creator_short, item_citation_key,
-    normalize_style_id, truncate_chars,
+    BUNDLED_STYLES, ClusterItem, alt_key_name, filter_library_items, first_creator_short,
+    item_citation_key, normalize_style_id, truncate_chars,
 };
 
 /// Width (logical px) of the slim right-edge pull tab handle.
@@ -1875,6 +1875,23 @@ impl EdgeCiteSidebarView {
         self.layer_surface
     }
 
+    /// Collapse to the edge tab when the person clicks another window, unless pinned. A sidebar
+    /// that opened without taking focus stays until it has been used once.
+    pub fn collapse_on_click_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut was_active = window.is_window_active();
+        cx.observe_window_activation(window, move |this, window, cx| {
+            zn_ui_theme::hot_call(|| {
+                let active = window.is_window_active();
+                let left = std::mem::replace(&mut was_active, active) && !active;
+                if left && !this.state.read(cx).universal_picker_pinned {
+                    this.state
+                        .update(cx, |st, cx| st.set_edge_cite_sidebar_open(false, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
     fn panel_width(&self, window: &Window, cx: &App) -> f32 {
         let surface_w = f32::from(window.viewport_size().width);
         if surface_w <= 0.0 {
@@ -2554,9 +2571,9 @@ impl Render for EdgeCiteSidebarView {
                 });
 
             let pin_tooltip = if pinned {
-                "Pinned — click to unpin"
+                "Pinned: stays open. Click to unpin"
             } else {
-                "Pin sidebar open"
+                "Keep open when you click elsewhere"
             };
             let pin_btn = div()
                 .id("edge-cite-pin-btn")
@@ -2762,9 +2779,10 @@ impl Render for EdgeCiteSidebarView {
             let format_dropdown_btn = div()
                 .id("edge-cite-format-dropdown-btn")
                 .debug_selector(|| "edge-cite-format-dropdown-btn".into())
-                .tooltip(cite_settings_tooltip(
-                    "Output format (Alt+1–5 or Tab to cycle)",
-                ))
+                .tooltip(cite_settings_tooltip(format!(
+                    "Output format ({}+1–6 or Tab to cycle)",
+                    alt_key_name()
+                )))
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -2973,7 +2991,8 @@ impl Render for EdgeCiteSidebarView {
                                             .text_color(theme.muted_foreground)
                                             .whitespace_nowrap()
                                             .child(SharedString::from(format!(
-                                                "Alt+{}",
+                                                "{}+{}",
+                                                alt_key_name(),
                                                 fmt.shortcut_digit()
                                             ))),
                                     )

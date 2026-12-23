@@ -23,6 +23,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 - **Citing in Word with Zinc closed:** the Word add-in starts only Zinc's citation engine, in the background, instead of opening the whole app.
+- **Citation Manager sidebar:** it now closes to its tab at the screen edge when you click somewhere else. Press **Pin** to keep it open.
 - **Watched documents** can also be refreshed while the Zinc window is closed. For documents you already watch, turn it on one by one with **Also While Closed** in **Tools > Scan Document Citations**. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
 
 ### Fixed
@@ -34,6 +35,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Refresh Clipboard:** links and italics are kept, and citations with generated citation keys are found.
 - **Shortcut status on COSMIC:** Settings now says that the desktop does not allow the global citation shortcut.
 - **Citation Manager on Sway:** the window grows when you choose an item, so its buttons are visible.
+- **Citation Manager shortcuts:** on Windows and Linux the format buttons now show `Alt+1` to `Alt+6` instead of the Mac symbol for that key.
 - **Add/Edit Citation in Word:** the button on the **Zinc** tab now has an icon. Before, the space above its name was empty.
 - **Open in Zinc from Word:** it now opens Zinc when only its background service is running. Before, nothing happened.
 - **Browser Connector setup:** if Zinc cannot write to one browser's folder, it still sets up the others and tells you which browser failed. Before, a blocked Chrome folder on a Mac also stopped setup for Edge and Firefox.
