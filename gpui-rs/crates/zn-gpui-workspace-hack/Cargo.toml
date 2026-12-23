@@ -29,11 +29,11 @@ guillotiere = { version = "0.7", default-features = false, features = ["std"] }
 half = { version = "2", features = ["num-traits"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 http = { version = "1" }
-icu_collections = { version = "2", default-features = false, features = ["alloc"] }
-icu_normalizer = { version = "2", default-features = false, features = ["compiled_data", "utf16_iter", "utf8_iter"] }
-icu_properties = { version = "2" }
+icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
+icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
 indexmap = { version = "2", features = ["serde"] }
 kurbo = { version = "0.13" }
+litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 moxcms = { version = "0.8", features = ["in_place"] }
@@ -41,6 +41,7 @@ num-traits = { version = "0.2", features = ["libm"] }
 once_cell = { version = "1", default-features = false, features = ["std"] }
 peniko = { version = "0.6", features = ["bytemuck"] }
 percent-encoding = { version = "2" }
+potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 profiling = { version = "1" }
 raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
 read-fonts = { version = "0.47", default-features = false, features = ["std", "type1"] }
@@ -55,9 +56,11 @@ tinystr = { version = "0.8", features = ["zerovec"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 url = { version = "2", features = ["serde"] }
 vello_encoding = { version = "0.12", default-features = false, features = ["bump_estimate"] }
+writeable = { version = "0.6", default-features = false, features = ["alloc"] }
 yoke = { version = "0.8", features = ["derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1", features = ["derive"] }
+zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
@@ -101,12 +104,8 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 httparse = { version = "1" }
-icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
-icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
-litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
-potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -125,8 +124,6 @@ windows-core = { version = "0.62" }
 windows-numerics = { version = "0.3" }
 windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Environment", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming"] }
-writeable = { version = "0.6", default-features = false, features = ["alloc"] }
-zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
@@ -187,19 +184,15 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 httparse = { version = "1" }
-icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
-icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
 inout = { version = "0.1", default-features = false, features = ["block-padding"] }
 libc = { version = "0.2" }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "system", "xdp"] }
-litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 num-rational = { version = "0.4", features = ["num-bigint-std"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 once_cell = { version = "1" }
 phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
-potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
@@ -220,8 +213,6 @@ ureq-proto = { version = "0.7", default-features = false, features = ["client", 
 uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v4", "v5"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
-writeable = { version = "0.6", default-features = false, features = ["alloc"] }
-zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
@@ -283,10 +274,7 @@ getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-f
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", default-features = false, features = ["default-hasher", "inline-more"] }
 httparse = { version = "1" }
-icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
-icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
 libc = { version = "0.2", features = ["extra_traits"] }
-litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 objc2 = { version = "0.6", features = ["disable-encoding-assertions", "exception"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibilityProtocols", "NSAlert", "NSAnimation", "NSAppearance", "NSApplication", "NSAttributedString", "NSButton", "NSCell", "NSColor", "NSControl", "NSCursor", "NSDocumentController", "NSDragging", "NSDraggingItem", "NSEvent", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSOpenPanel", "NSPanel", "NSPasteboard", "NSPopover", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSSavePanel", "NSScreen", "NSScroller", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSTextFinder", "NSTextView", "NSTrackingArea", "NSUserInterfaceItemIdentification", "NSUserInterfaceValidation", "NSView", "NSVisualEffectView", "NSWindow", "NSWorkspace", "block2", "objc2-core-foundation", "objc2-quartz-core", "objc2-uniform-type-identifiers", "std"] }
@@ -299,7 +287,6 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["CA
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["UTCoreTypes", "UTType", "std"] }
 object = { version = "0.40", default-features = false, features = ["archive", "read_core", "unaligned", "write"] }
 once_cell = { version = "1" }
-potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "param", "pipe", "process", "time"] }
@@ -315,8 +302,6 @@ ureq-proto = { version = "0.7", default-features = false, features = ["client", 
 uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v4"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
-writeable = { version = "0.6", default-features = false, features = ["alloc"] }
-zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
 
 [target.aarch64-apple-darwin.build-dependencies]

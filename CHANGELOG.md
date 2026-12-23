@@ -21,6 +21,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Watched documents** can also be refreshed while the Zinc window is closed. For documents you already watch, turn it on one by one with **Also While Closed** in **Tools > Scan Document Citations**. A Markdown file watched **In-Place** now keeps its `[@key]` citations as you typed them.
 
 ### Fixed
+- **Citations closer to Zotero's:** page ranges typed inside another locator (`ch. 2, p. 10-12`), full stops in author names, the order of grouped citations and web links now come out as Zotero writes them.
+- **Citation styles that could stop formatting:** a style that repeats itself without end is refused, and deeply nested formatting in a title no longer causes a failure.
 - **Citing with Zinc closed:** the Citation Manager finds every item in your library instead of the first 60, and **Insert** pastes into your document. While it is open, Word and the browser can still reach Zinc's background service.
 - **Copied citations on Linux:** they stay on the clipboard after Zinc closes, and formatted and plain text are copied together without installing `wl-clipboard`.
 - **Copy Citation and Copy Bibliography:** they copy formatted text together with plain text, so italics survive in Word and other word processors, and Zinc can refresh a copied citation later.
