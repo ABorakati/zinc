@@ -1972,7 +1972,7 @@ mod tests {
             let reader = std::thread::spawn({
                 let (note, stop) = (dir.note(), stop.clone());
                 move || {
-                    let (mut opened, mut missing) = (0_u32, 0_u32);
+                    let (mut opened, mut missing, mut denied) = (0_u32, 0_u32, 0_u32);
                     let mut other = Vec::new();
                     let mut gone_since: Option<std::time::Instant> = None;
                     let mut gaps = Vec::new();
@@ -1986,11 +1986,17 @@ mod tests {
                                 missing += 1;
                                 gone_since.get_or_insert_with(std::time::Instant::now);
                             }
+                            // ERROR_ACCESS_DENIED: seen once in 85,000 opens during the swaps.
+                            // A file that Zinc keeps locked gives a sharing violation (32) instead.
+                            Err(err) if cfg!(windows) && err.raw_os_error() == Some(5) => {
+                                denied += 1;
+                                gone_since.get_or_insert_with(std::time::Instant::now);
+                            }
                             Err(err) => other.push(err.to_string()),
                         }
                     }
                     gaps.sort();
-                    (opened, missing, gaps, other)
+                    (opened, missing, denied, gaps, other)
                 }
             });
             let mut done = 0;
@@ -2000,10 +2006,10 @@ mod tests {
                 writer.settle(u64::MAX, |_| Some(()));
             }
             stop.store(true, Ordering::Relaxed);
-            let (opened, missing, gaps, other) = reader.join().unwrap();
+            let (opened, missing, denied, gaps, other) = reader.join().unwrap();
             println!(
-                "GAP {name}: {done} of 50 replaced; opened {opened}, not there {missing} times \
-                 in {} gaps (median {:?}, longest {:?}), refused {}: {:?}",
+                "GAP {name}: {done} of 50 replaced; opened {opened}, not there {missing} times, \
+                 denied {denied} times in {} gaps (median {:?}, longest {:?}), refused {}: {:?}",
                 gaps.len(),
                 gaps.get(gaps.len() / 2),
                 gaps.last(),
@@ -2011,6 +2017,9 @@ mod tests {
                 other.first()
             );
             assert!(other.is_empty(), "another program was refused: {:?}", other[0]);
+            assert!(denied <= opened / 1000, "denied {denied} times, opened {opened} times");
+            // Every gap ends: the note can be opened for writing again.
+            OpenOptions::new().read(true).write(true).open(dir.note()).unwrap();
 
             // How long the whole swap takes while nobody else looks at the note.
             let mut file = data_dir(&dir).join("other");
