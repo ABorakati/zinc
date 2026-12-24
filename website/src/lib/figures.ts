@@ -40,7 +40,7 @@ const references = vs("Reference list, 50 papers in Vancouver");
 export const speedRaces: RaceData[] = [
 	{ id: "ready", label: "Library ready", icon: "app-window", what: "From launch until the library answers.", kind: "time", zotero: amount(ready[1]), zinc: amount(ready[2]) },
 	{ id: "search", label: "Search", icon: "search", what: "One search for a common word.", kind: "time", zotero: amount(search[1]), zinc: amount(search[2]) },
-	{ id: "save", label: "Save", icon: "globe", what: "One paper sent by the browser button, until it is in the library.", kind: "time", zotero: amount(save[1]), zinc: amount(save[2]) },
+	{ id: "save", label: "Save", icon: "globe", what: "The app's own part: from the browser's request until the paper is in the library. The browser has to read the web page first, so from your click to the saved paper it was about 1.7 s in Zinc and 2.0 s in Zotero.", kind: "time", zotero: amount(save[1]), zinc: amount(save[2]) },
 	{ id: "cite", label: "Cite", icon: "quote", what: "References for 50 papers in Vancouver style.", kind: "time", zotero: amount(references[1]), zinc: amount(references[2]) },
 	{ id: "memory", label: "Memory", icon: "memory-stick", what: "Memory in use with the library open, counting every process.", kind: "memory", zotero: amount(memory[1]), zinc: amount(memory[2]) },
 ];
@@ -62,7 +62,7 @@ export const speedTable = (
 		["library", "Library ready", "Library ready", "faster"],
 		["search", "Search, common word", "Search through the local API, common word", "faster"],
 		["file-search", "Search, notes and PDF text", "Search through the local API, full text", "faster"],
-		["globe", "Save a paper from the browser", "Save a paper from the browser", "faster"],
+		["globe", "Save a paper, the app's part only", "Save a paper from the browser", "faster"],
 		["quote", "References for 50 papers", "Reference list, 50 papers in Vancouver", "faster"],
 		["memory-stick", "Memory in use", "Memory, working set", "less"],
 		["package", "Program folder", "Program folder", "smaller"],
