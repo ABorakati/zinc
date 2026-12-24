@@ -20,8 +20,10 @@
 //! plugins rely on that. A `respond` that reaches a dialog is therefore held on the listener's
 //! dialog thread, which has its own library connection, up to `HOLD_MS`, until the dialog is
 //! answered (on either port) and then returns the command that follows. After the hold it answers
-//! `202 {"waitingForDialog": id}`: the word processor repeats `respond` (any body) and is held
-//! again until the answer. There is no in-process answer function: the app window answers over HTTP.
+//! with a `Document.cleanup` command, which does nothing in the official Google Docs client: the
+//! client answers it like any other command, and that `respond` is held again until the answer.
+//! Every reply has to be a command, because the client reads `command` without checking. There is
+//! no in-process answer function: the app window answers over HTTP.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -302,7 +304,10 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
     });
     Some(match held {
         Held::Command(cmd) => command_json(&cmd),
-        Held::Waiting(id) => json_response(202, &json!({ "waitingForDialog": id })),
+        Held::Waiting(_) => command_json(&ClientCommand {
+            command: "Document.cleanup".to_owned(),
+            arguments: vec![Value::String(String::new())],
+        }),
         Held::Gone => text_response(
             409,
             "text/plain",
@@ -311,7 +316,8 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
     })
 }
 
-/// How long a `respond` that reaches a dialog is held for the answer before it answers `202`.
+/// How long a `respond` that reaches a dialog is held for the answer before it answers
+/// with a command that does nothing.
 #[cfg(not(test))]
 const HOLD_MS: u64 = 25_000;
 #[cfg(test)]
@@ -325,6 +331,7 @@ pub(crate) enum Held {
     /// The dialog was answered (or cancelled): the command that follows it.
     Command(ClientCommand),
     /// Still open after the hold: the id of the open dialog.
+    #[cfg_attr(not(test), allow(dead_code))] // only the tests read the id
     Waiting(String),
     /// No dialog and no command: the transaction is gone.
     Gone,
@@ -1057,11 +1064,21 @@ mod tests {
         }
     }
 
-    /// Answers each command with the fake document until `Document.complete`, or until a reply
-    /// that is not a command (a dialog wait, an error). Returns that last reply.
+    /// The id of the dialog that `reply` waits for: a `Document.cleanup` while one is open.
+    fn waiting_dialog(srv: &TestServer, reply: &Reply) -> Option<String> {
+        if reply.status != 200 || reply.json()["command"] != json!("Document.cleanup") {
+            return None;
+        }
+        srv.get("/zotero-next/integration/dialogs").json()["pending"][0]["id"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// Answers each command with the fake document until `Document.complete`, a dialog wait or an
+    /// error. Returns that last reply.
     fn pump(srv: &TestServer, word: &mut FakeWord, mut reply: Reply) -> Reply {
         for _ in 0..300 {
-            if reply.status != 200 {
+            if reply.status != 200 || waiting_dialog(srv, &reply).is_some() {
                 return reply;
             }
             let cmd = reply.json();
@@ -1183,15 +1200,16 @@ mod tests {
         assert_eq!(srv.get("/zotero-next/integration/dialogs").status, 200);
 
         // the dialog opens: `respond` is held for the hold time (this one-thread server cannot
-        // answer meanwhile), then answers 202
+        // answer meanwhile), then answers with a command that does nothing
         let started = Instant::now();
         let reply = pump(&srv, &mut word, exec(&srv, "addEditCitation"));
         assert!(started.elapsed() >= Duration::from_millis(150));
-        assert_eq!(reply.status, 202, "{} {:?}", reply.text(), word.log);
-        let waiting = reply.json()["waitingForDialog"]
-            .as_str()
-            .expect("dialog id")
-            .to_owned();
+        let waiting = waiting_dialog(&srv, &reply).expect("the dialog is open");
+        // the Google Docs client reads `command` and `arguments` of every reply without checking
+        assert_eq!(
+            reply.json(),
+            json!({ "command": "Document.cleanup", "arguments": [""] })
+        );
 
         let listing = srv.get("/zotero-next/integration/dialogs").json();
         assert_eq!(listing["inProgress"], json!(true));
@@ -1202,12 +1220,11 @@ mod tests {
         let secret = dialog["secret"].as_str().expect("secret").to_owned();
         assert!(secret.len() > 16);
 
-        // the word processor repeating `respond` is held again, then hears the dialog is still open
+        // the word processor answers that command and is held again, for as long as the dialog is open
         let started = Instant::now();
         let again = srv.post("/connector/document/respond", &Value::Null);
         assert!(started.elapsed() >= Duration::from_millis(150));
-        assert_eq!(again.status, 202);
-        assert_eq!(again.json(), json!({ "waitingForDialog": waiting }));
+        assert_eq!(waiting_dialog(&srv, &again), Some(waiting.clone()));
 
         // a missing or wrong secret leaves the dialog open
         let answer = json!({ "result": { "items": [{ "key": "BBBBBBB2" }] } });
@@ -1299,10 +1316,10 @@ mod tests {
         );
         let mut word = FakeWord::new(vancouver_doc());
         let reply = pump(&srv, &mut word, exec(&srv, "addEditCitation"));
-        assert_eq!(reply.status, 202, "{} {:?}", reply.text(), word.log);
-        // Word repeats `respond` while the window starts: no second window
+        assert!(waiting_dialog(&srv, &reply).is_some(), "{} {:?}", reply.text(), word.log);
+        // Word answers `respond` while the window starts: no second window
         let reply = srv.post("/connector/document/respond", &Value::Null);
-        assert_eq!(reply.status, 202);
+        assert!(waiting_dialog(&srv, &reply).is_some());
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
 
         let listing = srv.get("/zotero-next/integration/dialogs").json();
