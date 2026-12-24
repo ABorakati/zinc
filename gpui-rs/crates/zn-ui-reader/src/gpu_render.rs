@@ -667,6 +667,30 @@ mod native {
         }
     }
 
+    /// Take the pixels out of a mapped GPU buffer: rows of `row_bytes`, each starting at a multiple
+    /// of `padded_row`.
+    ///
+    /// Copy each whole row before looking at its pixels. The processor may not cache this memory
+    /// (on Intel graphics without a shared cache it does not), and then reading it byte by byte
+    /// takes over ten times as long.
+    pub(super) fn rgba_rows_to_premul_bgra(
+        mapped: &[u8],
+        padded_row: usize,
+        row_bytes: usize,
+    ) -> Vec<u8> {
+        let rows = mapped.len().div_ceil(padded_row);
+        let mut out = Vec::with_capacity(rows * row_bytes);
+        for row in mapped.chunks(padded_row) {
+            let start = out.len();
+            out.extend_from_slice(&row[..row_bytes]);
+            for px in out[start..].chunks_exact_mut(4) {
+                let bgra = rgba_to_premul_bgra([px[0], px[1], px[2], px[3]]);
+                px.copy_from_slice(&bgra);
+            }
+        }
+        out
+    }
+
     fn zero_bumps() -> BumpAllocators {
         BumpAllocators {
             lines: 0,
@@ -1192,7 +1216,6 @@ mod native {
                 return None;
             }
 
-            let mut out = Vec::with_capacity(unpadded_row * region_h as usize);
             let mapped = match staging.slice(..read_bytes).get_mapped_range() {
                 Ok(view) => view,
                 Err(err) => {
@@ -1201,13 +1224,7 @@ mod native {
                     return None;
                 }
             };
-            for row in 0..region_h as usize {
-                let start = row * padded_row;
-                let src_row = &mapped[start..start + unpadded_row];
-                for px in src_row.chunks_exact(4) {
-                    out.extend_from_slice(&rgba_to_premul_bgra([px[0], px[1], px[2], px[3]]));
-                }
-            }
+            let out = rgba_rows_to_premul_bgra(&mapped, padded_row, unpadded_row);
             drop(mapped);
             staging.unmap();
 
@@ -1481,6 +1498,19 @@ mod tests {
         {
             assert!(scene.fallback_reason().is_some());
         }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rows_leave_the_gpu_as_bgra_without_their_padding() {
+        // Two pixels a row and one of padding: opaque, half transparent and transparent.
+        let mapped = [
+            [10, 20, 30, 255, 200, 100, 50, 128, 9, 9, 9, 9],
+            [1, 2, 3, 0, 255, 0, 0, 255, 9, 9, 9, 9],
+        ]
+        .concat();
+        let bgra = native::rgba_rows_to_premul_bgra(&mapped, 12, 8);
+        assert_eq!(bgra, [30, 20, 10, 255, 25, 50, 100, 128, 0, 0, 0, 0, 0, 0, 255, 255]);
     }
 
     #[test]
