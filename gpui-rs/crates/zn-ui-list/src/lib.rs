@@ -153,6 +153,7 @@ struct ListObserveSnapshot {
     active_advanced_search: Option<ActiveAdvancedSearch>,
     active_advanced_search_tree: bool,
     active_saved_search_hash: u64,
+    search_collections_hash: u64,
     storage_quota_exceeded: Option<String>,
     search_pending: bool,
     duplicates_loading: bool,
@@ -338,6 +339,19 @@ impl ListObserveSnapshot {
             _ => 0,
         };
 
+        // The search bar above the list names the collections of a search.
+        let search_collections_hash = if active_saved_search_hash != 0
+            || st.active_advanced_search.is_some()
+        {
+            let mut h = DefaultHasher::new();
+            for c in &st.collections {
+                (&c.key, &c.name).hash(&mut h);
+            }
+            h.finish()
+        } else {
+            0
+        };
+
         Self {
             rows_key: RowCacheKey::from_state(st),
             groups_len: st.groups.len(),
@@ -356,6 +370,7 @@ impl ListObserveSnapshot {
             active_advanced_search: st.active_advanced_search.clone(),
             active_advanced_search_tree: st.active_advanced_search_tree.is_some(),
             active_saved_search_hash,
+            search_collections_hash,
             storage_quota_exceeded: st.storage_quota_exceeded.clone(),
             search_pending: st.search_pending,
             duplicates_loading: st.duplicates_loading,

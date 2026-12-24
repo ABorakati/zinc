@@ -25,6 +25,7 @@ impl AppState {
             self.toast("Could not save proxy settings", None, ToastKind::Error, cx);
         }
         self.proxy_config = cfg;
+        self.item_pane_changed();
         cx.notify();
     }
 

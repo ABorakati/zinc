@@ -2219,6 +2219,7 @@ fn render_header_favicon_badge(
     let img_px = (box_px - 6.0).max(12.0);
     let inner: AnyElement = match favicon_path {
         Some(path) => img(path)
+            .debug_selector(|| "ip-header-site-icon".into())
             .size(px(img_px))
             .object_fit(ObjectFit::Contain)
             .with_fallback(move || icon(fallback_icon, icon_px, fg).into_any_element())
