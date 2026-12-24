@@ -100,15 +100,9 @@ impl SidebarView {
         cx.observe(&state, move |_, st, cx| {
             let next =
                 SidebarObserveSnapshot::from_state(st.read(cx), cx.try_global::<ThemeTokens>());
-            let was_open = last_snapshot.left_open;
-            if !next.left_open && !was_open {
-                return;
-            }
-            if next == last_snapshot {
-                return;
-            }
-            last_snapshot = next;
-            if last_snapshot.left_open {
+            // Not only while `left_open` is set: a narrow window shows the sidebar without it.
+            if next != last_snapshot {
+                last_snapshot = next;
                 cx.notify();
             }
         })

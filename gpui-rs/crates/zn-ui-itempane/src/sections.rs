@@ -1763,6 +1763,10 @@ pub fn render_info_section(
                     .child(
                         div()
                             .id("ip-citekey-pin")
+                            .debug_selector(move || {
+                                let name = if is_citekey_pinned { "ip-citekey-pinned" } else { "ip-citekey-pin" };
+                                name.into()
+                            })
                             .flex_none()
                             .size(px(22.))
                             .flex()
@@ -2731,6 +2735,7 @@ pub fn render_attachments_section(
                         "Find PDF via library sign-in",
                         theme,
                     )
+                    .debug_selector(|| "ip-att-toolbar-library-pdf".into())
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state
                             .update(cx, |s, cx| s.find_pdf_via_library(&key, cx));

@@ -1592,6 +1592,7 @@ impl TopBarView {
                             false,
                             theme,
                         )
+                        .debug_selector(|| "topbar-right-toggle".into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !library_visible {
                                 return;

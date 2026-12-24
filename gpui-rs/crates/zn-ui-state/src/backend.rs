@@ -367,6 +367,8 @@ pub struct AppState {
     /// rows and row heights under [`AppState::list_rows_revision`], so selection, detail, toast
     /// and sync updates never rebuild them.
     pub items_revision: u64,
+    /// Raised by [`AppState::item_pane_changed`].
+    pub item_pane_revision: u64,
     pub total_items: i64,
     pub groups: Vec<ItemGroup>,
     pub fulltext_hits: Vec<SearchHit>,
@@ -1458,6 +1460,7 @@ impl AppState {
             pending_reader_jump: None,
             items: Vec::new(),
             items_revision: 1,
+            item_pane_revision: 1,
             total_items: 0,
             groups: Vec::new(),
             fulltext_hits: Vec::new(),
@@ -1892,6 +1895,12 @@ impl AppState {
         self.touchpad_scroll_scale = apply_touchpad_scroll_scale(scale);
         self.save_prefs_now();
         cx.notify();
+    }
+
+    /// Say that something changed which the item pane shows but cannot see in this state, such as
+    /// a citation key in the database. The pane is drawn again after the next `cx.notify()`.
+    pub(super) fn item_pane_changed(&mut self) {
+        self.item_pane_revision = self.item_pane_revision.wrapping_add(1);
     }
 
     /// Turn the glow under the pointer on or off, and save it.

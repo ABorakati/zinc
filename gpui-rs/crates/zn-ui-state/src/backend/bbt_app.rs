@@ -204,6 +204,7 @@ impl AppState {
                             self.bbt.backfill_done = true;
                             if self.bbt.backfill_made > 0 {
                                 self.services.acknowledge_db_self_write();
+                                self.item_pane_changed();
                                 if self.visible_columns.iter().any(|c| c == "citationKey")
                                     || self.show_card_citekey
                                 {
@@ -343,6 +344,7 @@ impl AppState {
                         st.bbt.cached_auto_pin_enabled = Some(auto_pin_enabled);
                         if keys_changed {
                             st.services.acknowledge_db_self_write();
+                            st.item_pane_changed();
                             if st.visible_columns.iter().any(|c| c == "citationKey")
                                 || st.show_card_citekey
                             {
@@ -390,6 +392,7 @@ impl AppState {
         }
         if keys_changed {
             self.services.acknowledge_db_self_write();
+            self.item_pane_changed();
             if self.visible_columns.iter().any(|c| c == "citationKey") || self.show_card_citekey {
                 self.reload_items_sync();
             }

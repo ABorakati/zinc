@@ -68,6 +68,11 @@ use crate::views::{
 
 const NOTE_CACHE_CAP: usize = 256;
 
+/// The pauses before each look for a site icon that is being fetched, in milliseconds. Slow sites
+/// ahead of it in the queue can hold it up for minutes.
+#[cfg(not(target_arch = "wasm32"))]
+const SITE_ICON_CHECKS: [u64; 8] = [900, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteViewMode {
     Rich,
@@ -144,7 +149,7 @@ pub struct ItemPaneView {
     pub(crate) header_preview_jump_pending: Rc<Cell<bool>>,
     pub(crate) header_preview_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     #[cfg(not(target_arch = "wasm32"))]
-    header_favicon_poll_host: Option<String>,
+    header_site_icon_wait: Option<(String, gpui::Task<()>)>,
     pub(crate) attach_form_mode: AttachFormMode,
     pub(crate) adding_related: bool,
     /// Library items found for what is typed in the "Add Related" picker.
@@ -367,7 +372,7 @@ impl ItemPaneView {
             header_preview_jump_pending: Rc::new(Cell::new(false)),
             header_preview_scrollbar_bounds: Rc::new(RefCell::new(None)),
             #[cfg(not(target_arch = "wasm32"))]
-            header_favicon_poll_host: None,
+            header_site_icon_wait: None,
             attach_form_mode: AttachFormMode::None,
             adding_related: false,
             related_results: Vec::new(),
@@ -483,7 +488,7 @@ impl ItemPaneView {
             *self.header_preview_scrollbar_bounds.borrow_mut() = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
-                self.header_favicon_poll_host = None;
+                self.header_site_icon_wait = None;
             }
             self.scroll_spy_last_y.set(None);
             self.scroll_spy_jump_pending.set(false);
@@ -564,7 +569,6 @@ impl ItemPaneView {
             self.pane_size
                 .set((cur_itempane_w, self.pane_size.get().1));
         }
-        let is_visible = self.only_section.is_some() || next_snapshot.right_open;
         let snapshot_changed = next_snapshot != self.last_observe_snapshot;
         let revision_changed = next_snapshot.items_revision != self.last_observe_snapshot.items_revision;
         self.last_observe_snapshot = next_snapshot;
@@ -587,13 +591,10 @@ impl ItemPaneView {
             }
         }
 
-        if !is_visible {
-            return;
+        // Not only while `right_open` is set: a narrow window shows the pane without it.
+        if should_notify || snapshot_changed {
+            cx.notify();
         }
-        if !should_notify && !snapshot_changed {
-            return;
-        }
-        cx.notify();
     }
 
     fn on_field_input_event(
@@ -2024,8 +2025,8 @@ impl ItemPaneView {
         });
     }
 
-    /// When an item without a PDF/image triggers a background site favicon pre-warm, schedule one
-    /// short repaint check so the freshly downloaded PNG shows up automatically in the top header.
+    /// When an item without a PDF/image triggers a background site favicon pre-warm, look for the
+    /// icon a few times and draw the pane again once it is there. Choosing another item stops this.
     fn schedule_header_favicon_refresh(
         &mut self,
         detail: &zn_ui_state::ItemDetail,
@@ -2053,28 +2054,37 @@ impl ItemPaneView {
                 let d = data_str(detail, "DOI").trim();
                 (!d.is_empty()).then_some(d)
             };
-            let (host_opt, cached) = self.state.read(cx).item_header_favicon(url, doi);
-            if cached.is_some() {
-                return;
-            }
-            let Some(host) = host_opt else {
+            let state = self.state.read(cx);
+            let (host_opt, cached) = state.item_header_favicon(url, doi);
+            let Some(host) = host_opt.filter(|_| cached.is_none() && state.card_fetch_site_icons)
+            else {
+                self.header_site_icon_wait = None;
                 return;
             };
-            if self.header_favicon_poll_host.as_deref() == Some(host.as_str()) {
+            if self.header_site_icon_wait.as_ref().is_some_and(|(waiting, _)| *waiting == host) {
                 return;
             }
-            self.header_favicon_poll_host = Some(host.clone());
-            cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(900))
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    if view.header_favicon_poll_host.as_deref() == Some(host.as_str()) {
-                        cx.notify();
+            let (url, doi) = (url.map(str::to_owned), doi.map(str::to_owned));
+            let task = cx.spawn(async move |this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let (url, doi) = (url.as_deref(), doi.as_deref());
+                for pause in SITE_ICON_CHECKS {
+                    cx.background_executor().timer(std::time::Duration::from_millis(pause)).await;
+                    let done = this.update(cx, |view, cx| {
+                        let state = view.state.read(cx);
+                        // Ask this first: the fetch saves the icon before it ends.
+                        let over = state.item_header_favicon_is_final(url, doi);
+                        let (_, icon) = state.item_header_favicon(url, doi);
+                        if icon.is_some() {
+                            cx.notify();
+                        }
+                        over || icon.is_some()
+                    });
+                    if !matches!(done, Ok(false)) {
+                        return;
                     }
-                });
-            })
-            .detach();
+                }
+            });
+            self.header_site_icon_wait = Some((host, task));
         }
     }
 
@@ -2728,6 +2738,7 @@ struct ItemPaneObserveSnapshot {
     selected_detail_present: bool,
     selected_detail_hash: u64,
     items_revision: u64,
+    item_pane_revision: u64,
     is_trash: bool,
     read_keys_len: usize,
     selected_unread_mask: u16,
@@ -2880,6 +2891,7 @@ impl ItemPaneObserveSnapshot {
                 .as_ref()
                 .map_or(0, hash_item_detail),
             items_revision: st.items_revision,
+            item_pane_revision: st.item_pane_revision,
             is_trash: st.view == LibraryView::Trash,
             read_keys_len: st.read_keys.len(),
             selected_unread_mask,
