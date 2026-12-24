@@ -50,6 +50,7 @@ mod notifications;
 mod plugin_host_ui;
 mod open_snapshot;
 mod overscroll;
+mod pane_drawing;
 mod panel_borders;
 mod panel_corners;
 mod parity_dialogs_ui;

@@ -101,6 +101,7 @@ use persistence::bg_persist;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use persistence::read_prefs_file;
 use persistence::{LoadedPrefs, PrefsProblem, load_prefs};
+use prefs_apply::set_theme;
 mod tabs;
 pub mod semantic_search;
 pub use semantic_search::SemanticRuntimeState;
@@ -1804,7 +1805,7 @@ impl AppState {
         let tokens = self.build_theme_tokens();
         zn_ui_theme::ensure_font_family_loaded(cx, tokens.font_title.as_ref());
         self.services.set_ui_theme(tokens.to_extension_theme_json());
-        cx.set_global(tokens);
+        set_theme(tokens, cx);
         self.save_prefs_now();
         cx.notify();
     }

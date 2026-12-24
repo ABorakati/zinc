@@ -1,9 +1,16 @@
 //! Applying saved preferences that depend on the operating system, such as the "System" theme.
 
-use gpui::{Context, WindowAppearance};
-use zn_ui_theme::ThemeMode;
+use gpui::{App, Context, WindowAppearance};
+use zn_ui_theme::{ThemeMode, ThemeTokens};
 
 use super::AppState;
+
+/// Makes `tokens` the theme and draws every window again: a view that keeps its last drawing would
+/// otherwise stay in the old colours.
+pub(super) fn set_theme(tokens: ThemeTokens, cx: &mut App) {
+    cx.set_global(tokens);
+    cx.refresh_windows();
+}
 
 impl AppState {
     /// Records whether the operating system is using a dark appearance. When the theme is set to
@@ -15,7 +22,7 @@ impl AppState {
         self.system_dark = dark;
         if matches!(self.theme_mode, ThemeMode::System) {
             let tokens = self.build_theme_tokens();
-            cx.set_global(tokens);
+            set_theme(tokens, cx);
             cx.notify();
         }
     }
