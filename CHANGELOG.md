@@ -10,6 +10,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
 - **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.
+- **Choosing a reference for Google Docs:** you can take as long as you need to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
 
 ## [0.9.1] - 2026-12-24
 
