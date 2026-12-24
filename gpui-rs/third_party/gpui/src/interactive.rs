@@ -895,6 +895,23 @@ impl PlatformInput {
     }
 }
 
+/// Zinc: the touchpad scroll scale until [`set_touchpad_scroll_scale`] changes it.
+pub const DEFAULT_TOUCHPAD_SCROLL_SCALE: f32 = 4.0;
+
+static TOUCHPAD_SCROLL_SCALE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(DEFAULT_TOUCHPAD_SCROLL_SCALE.to_bits());
+
+/// Zinc: logical pixels scrolled per unit of touchpad movement that a Wayland compositor reports.
+/// GTK 4 uses 2.5 and Firefox 4. The other platforms report pixels and do not use it.
+pub fn touchpad_scroll_scale() -> f32 {
+    f32::from_bits(TOUCHPAD_SCROLL_SCALE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Zinc: changes [`touchpad_scroll_scale`] for the whole app, from the next scroll event on.
+pub fn set_touchpad_scroll_scale(scale: f32) {
+    TOUCHPAD_SCROLL_SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod test {
 

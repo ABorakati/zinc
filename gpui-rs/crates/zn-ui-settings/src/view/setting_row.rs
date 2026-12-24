@@ -372,6 +372,28 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "appearance.touchpad_scroll_scale" => {
+                // A value typed into the settings file shows as the nearest choice.
+                let current = TOUCHPAD_SCROLL_OPTIONS
+                    .iter()
+                    .map(|(scale, _)| *scale)
+                    .min_by(|a, b| {
+                        let away = |scale: &f32| (scale - snap.touchpad_scroll_scale).abs();
+                        away(a).total_cmp(&away(b))
+                    })
+                    .unwrap_or(gpui::DEFAULT_TOUCHPAD_SCROLL_SCALE);
+                let ctrl = segmented(
+                    "settings-touchpad-scroll",
+                    current,
+                    TOUCHPAD_SCROLL_OPTIONS,
+                    theme,
+                    move |scale, _window, cx| {
+                        state.update(cx, |s, cx| s.set_touchpad_scroll_scale(scale, cx));
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "appearance.reset" => {
                 let ctrl = button(
                     "settings-appearance-reset",
