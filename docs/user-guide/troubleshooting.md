@@ -21,13 +21,20 @@ Zinc answers the official Zotero Connector, Better BibTeX tools and the Zotero 1
 
 The core API normally uses 23120. If another copy of Zinc already holds it, the new process takes another free port.
 
+## Zinc does not start on Linux
+
+Run it from a terminal and read the error.
+
+- **`GLIBC_2.39' not found`** (or another `GLIBC` or `GLIBCXX` number): the system is too old for Zinc. It needs Ubuntu 24.04, Debian 13, Fedora 40, or newer.
+- **`cannot open shared object file`**: a system library is missing. Install the packages listed under [Linux](install.md#linux).
+
 ## Web tabs or rich notes do not appear
 
 They use the system web view and the note editor build. When the note editor is not available, notes fall back to a plainer Markdown editor ([Notes and web tabs](notes-and-web-tabs.md)).
 
 - **Windows.** The web view is Microsoft Edge WebView2, preinstalled on Windows 11.
 - **macOS.** It is the system's WKWebView. There is nothing to install.
-- **Linux.** It needs GTK 4 and WebKitGTK 6 (Debian and Ubuntu package `libwebkitgtk-6.0-4`). Without them, snapshots and EPUBs open in the default app. `ZN_WAYLAND=1` keeps native Wayland but turns the web view off; leave it unset to run on X11 or XWayland.
+- **Linux.** It is WebKitGTK 4.1, which works inside the Zinc window only in an X11 session. On Wayland, use **Open in Browser** instead.
 
 ## Find Full Text, or add from URL, finds nothing
 

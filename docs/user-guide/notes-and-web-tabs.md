@@ -52,7 +52,7 @@ PDFs open in the native [reader](reader.md). Web page snapshots and EPUB files o
 
 - A web tab is a normal tab beside the library; close it with `Ctrl+W`.
 - Links in the document open in your browser. The popup on a citation can open the cited item in the library when it is already there.
-- The web view is Microsoft Edge WebView2 on Windows (preinstalled on Windows 11) and the system's WKWebView on macOS, so there is nothing to install on either. On Linux it is WebKitGTK 6 with GTK 4 (Debian and Ubuntu package `libwebkitgtk-6.0-4`). Without them, snapshots and EPUBs open in the default app instead. Zinc runs on X11, or on XWayland under a Wayland desktop; setting `ZN_WAYLAND=1` keeps native Wayland but turns the web view off.
+- The web view is Microsoft Edge WebView2 on Windows (preinstalled on Windows 11) and the system's WKWebView on macOS, so there is nothing to install on either. On Linux it is WebKitGTK 4.1 ([what to install](install.md#linux)), which works inside the Zinc window only in an X11 session. On Wayland, use **Open in Browser** instead.
 - The web view is created only when you open a web tab and released when the last web tab closes, because it uses noticeable memory while it exists.
 - The web view floats over the tab area, so it is hidden while a menu, dialog or popover is open and while another tab is active.
 

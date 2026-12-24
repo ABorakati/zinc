@@ -8,7 +8,7 @@ This page covers building, testing, benchmarking and packaging the pure-Rust **Z
 
 - **Rust toolchain** (`cargo`, Rust 2024 edition) — **no Bun, Node, or npm is required** to build, test, or run the desktop app.
 - Supported platforms: Windows 10/11 (x64), Linux (x64), and macOS 13+ (Apple Silicon or Intel).
-- **Linux system libraries** (for GPUI and optional web views): Vulkan / Mesa drivers, `libxkbcommon`, `libxcb` / Wayland client libraries, fontconfig, and (optional, for HTML snapshots/EPUBs) WebKitGTK.
+- **Linux system libraries** (for GPUI and web views): Vulkan / Mesa drivers, `libxkbcommon`, `libxcb` / Wayland client libraries, fontconfig, ALSA, OpenSSL 3, GTK 3 and WebKitGTK 4.1. The program links `libxkbcommon`, `libxcb`, ALSA, OpenSSL, GTK and WebKitGTK, so it does not start without them.
 - **macOS**: Xcode Command Line Tools (`cargo`, `codesign`, `sips`, `iconutil`, `hdiutil`).
 
 ### Optional targets

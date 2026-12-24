@@ -5,7 +5,7 @@ Zinc runs on Windows, Linux, macOS, and directly in your browser. Each release o
 | Platform | Recommended download | Also available | Needs |
 | --- | --- | --- | --- |
 | Windows 10 or 11, 64-bit | `Zinc-win-Setup.exe` | `Zinc-win-Portable.zip` | Nothing else. No administrator rights. |
-| Linux, 64-bit (x86-64) | `Zinc-linux-x64.AppImage` | `Zinc-<version>-linux-x64.tar.gz` | X11 or Wayland. Optional `libwebkit2gtk-4.1-0` for embedded web tabs. |
+| Linux, 64-bit (x86-64) | `Zinc-linux-x64.AppImage` | `Zinc-<version>-linux-x64.tar.gz` | Ubuntu 24.04, Debian 13, Fedora 40 or newer, and [a few system libraries](#linux). |
 | macOS 13+, Apple Silicon | `Zinc-osx-arm64-Setup.pkg` | `Zinc-osx-arm64-Portable.zip` | Nothing else. Intel Macs are not supported. |
 | Browser / Web (All OS) | `Zinc-Web-Chrome-<version>.zip` / `Zinc-Web-Firefox-<version>.xpi` | [Host the web app yourself](#host-the-web-app-yourself) | Chrome, Edge, Brave, Vivaldi, or Firefox. Zero local server required for the extension. |
 
@@ -27,13 +27,25 @@ Zinc checks for and applies updates automatically ([Updates](updates.md)). You c
 
 ## Linux
 
+Zinc needs a system with glibc 2.39 or later: Ubuntu 24.04, Debian 13, Fedora 40, or newer (`ldd --version` shows yours). Installing libraries does not help on an older system such as Ubuntu 22.04 or Debian 12, because glibc is part of the system itself. Upgrade it, or use [Zinc Web](#browser-extension-recommended-default) in your browser.
+
+Zinc also uses some libraries from your system and does not start without them, even if you never open a web tab. Many desktops already have them. To install any that are missing:
+
+| System | Command |
+| --- | --- |
+| Ubuntu 24.04, Debian 13 or newer | `sudo apt install libwebkit2gtk-4.1-0 libxkbcommon-x11-0 libasound2t64` |
+| Fedora | `sudo dnf install webkit2gtk4.1 libxkbcommon-x11 alsa-lib vulkan-loader` |
+| Arch | `sudo pacman -S --needed webkit2gtk-4.1 libxkbcommon-x11 alsa-lib openssl-3 vulkan-icd-loader` |
+
+These bring in the others Zinc needs, such as GTK 3. On another system, install its packages for WebKitGTK 4.1 (not 6.0), GTK 3, OpenSSL 3, ALSA, Vulkan, `libxcb` and `libxkbcommon` with X11 support. If Zinc still does not start, run it from a terminal: the error names the missing file.
+
 The AppImage is a single file that runs without root or administrator rights.
 
 1. Download `Zinc-linux-x64.AppImage`.
 2. Make it executable: `chmod +x Zinc-linux-x64.AppImage`, or enable *Allow executing file as program* in your file manager.
 3. Run it. If FUSE is unavailable, download `Zinc-<version>-linux-x64.tar.gz`, extract it, and run `./zinc-<version>-linux-x64/zinc-gpui`.
 
-To add Zinc to your applications menu, keep the AppImage in a permanent folder (such as `~/AppImages` or `~/Applications`) and use Gear Lever, AppImageLauncher, or a `.desktop` launcher. PDFs, citations, and imports are 100% built-in; embedded web tabs use WebKitGTK (`libwebkit2gtk-4.1-0`).
+To add Zinc to your applications menu, keep the AppImage in a permanent folder (such as `~/AppImages` or `~/Applications`) and use Gear Lever, AppImageLauncher, or a `.desktop` launcher.
 
 Zinc updates itself in place via Velopack ([Updates](updates.md)) when the AppImage lives in a writable folder. Settings and logs stay in the Zinc settings folder under `~/.config`. Libraries stay where you create them (by default in the Zinc data folder under `~/.local/share`).
 
@@ -122,7 +134,7 @@ The steps below are written for the agent.
      Test-Path "$env:LOCALAPPDATA\Zinc\current\zinc-gpui.exe"   # must be True; if not, report failure
      ```
 
-   - **Linux**: move `Zinc-linux-x64.AppImage` to a permanent folder the user agrees to (for example `~/AppImages/Zinc-linux-x64.AppImage` or `~/Applications/Zinc-linux-x64.AppImage`) and run `chmod +x` on it. Optionally check whether `libwebkit2gtk-4.1.so.0` is installed (`ldconfig -p | grep libwebkit2gtk-4.1`); if missing, mention it as optional for embedded web tabs — never install system packages without asking.
+   - **Linux**: move `Zinc-linux-x64.AppImage` to a permanent folder the user agrees to (for example `~/AppImages/Zinc-linux-x64.AppImage` or `~/Applications/Zinc-linux-x64.AppImage`) and run `chmod +x` on it. Zinc needs glibc 2.39 or later (`ldd --version`); on an older system, stop and say so. Then check that `ldconfig -p` lists `libwebkit2gtk-4.1.so.0`, `libxkbcommon-x11.so.0`, `libasound.so.2` and `libssl.so.3`. Zinc does not start without them: if one is missing, show the user the command for their system from the [Linux](#linux) section — never install system packages without asking.
    - **macOS**: if `brew` is installed, run `brew install --cask aborakati/tap/zinc` (no download needed). Otherwise install the `.pkg` with user confirmation or unzip `Zinc-osx-arm64-Portable.zip` into `/Applications/Zinc.app`:
 
      ```sh
@@ -177,4 +189,4 @@ gh attestation verify Zinc-Web-Chrome-0.8.0.zip -R ABorakati/zinc
 
 - **Windows:** web tabs and the rich note editor use Microsoft Edge WebView2 (preinstalled on Windows 11); the Word COM add-in uses .NET Framework 4.8.
 - **macOS:** web tabs use the system's WebKit; nothing extra to install.
-- **Linux:** PDFs, EPUBs, citations, and imports are pure Rust with no WebKit requirement; embedded web tabs use WebKitGTK (`libwebkit2gtk-4.1-0`).
+- **Linux:** web tabs use WebKitGTK 4.1, which Zinc also needs in order to start (see [Linux](#linux)).
