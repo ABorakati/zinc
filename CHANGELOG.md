@@ -6,12 +6,19 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
+
+### Changed
+- **Drawing on a PDF:** the pointer stays an arrow for ink and the eraser, and becomes a cross for areas. You can now start a stroke on a link or a citation.
+
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
 - **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.
 - **Choosing a reference for Google Docs:** you can take as long as you need to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
 - **Page appearance:** a change in **Settings** now also applies to documents that are already open.
+- **Areas in a PDF:** click an area to select it and write a comment, also while the area tool is on.
 
 ## [0.9.1] - 2026-12-24
 

@@ -22,7 +22,9 @@ use zn_ui_theme::{
 };
 
 use crate::annotation_store::AnnotationStore;
-use crate::annotation_popup::{AnnotationPopupAction, anchor_rect_for_annotation};
+use crate::annotation_popup::{
+    AnnotationPopupAction, anchor_rect_for_annotation, is_area_annotation,
+};
 use crate::citations_overlay::{
     ActiveReaderPopover, DocumentIntelligence, InternalLinkCard, LINK_CARD_MORE_ROW_HEIGHT,
     LINK_CARD_PAGE_GAP, LinkCardPage, PopoverAction, PopoverRefView,
@@ -1537,6 +1539,8 @@ pub struct ReaderView {
     // Live per-page ops (per-page rotations & deleted pages)
     page_order: Vec<usize>,
     page_rotations: HashMap<usize, u16>,
+    /// The list of annotation colors under the toolbar's color button.
+    color_menu_open: bool,
     page_ops_menu_open: bool,
     /// Page appearance in Settings, which documents without their own choice follow.
     default_appearance: PageAppearance,
@@ -2257,6 +2261,7 @@ impl ReaderView {
             jump_highlight_gen: 0,
             page_order: Vec::new(),
             page_rotations: HashMap::new(),
+            color_menu_open: false,
             page_ops_menu_open: false,
             default_appearance,
             appearance_chosen,
@@ -3888,6 +3893,10 @@ impl ReaderView {
                 self.pending_page_op = None;
                 cx.notify();
                 true
+            } else if self.color_menu_open {
+                self.color_menu_open = false;
+                cx.notify();
+                true
             } else if self.page_ops_menu_open {
                 self.page_ops_menu_open = false;
                 cx.notify();
@@ -4907,6 +4916,124 @@ impl ReaderView {
         cx.notify();
     }
 
+    /// The colors to choose from, under the toolbar's color button (opened with a right click).
+    fn render_color_menu(&self, theme: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let hover_bg = with_alpha(theme.foreground, 0.06);
+        let mut menu = div()
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(132.))
+            .p(px(4.))
+            .gap(px(1.))
+            .rounded(px(theme.radius_lg))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow(theme.raised_shadow())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.color_menu_open = false;
+                cx.notify();
+            }));
+        for (idx, (name, hex)) in ZOTERO_COLORS.iter().enumerate() {
+            let is_active = self.tool_color_idx == idx;
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("reader-tool-color-{name}")))
+                    .debug_selector(move || format!("reader-tool-color-{name}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(theme.radius_md))
+                    .cursor_pointer()
+                    .when(is_active, |d| d.bg(theme.primary_soft))
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.tool_color_idx = idx;
+                        this.color_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .rounded_full()
+                            .bg(parse_hex_color(hex).unwrap_or(theme.amber))
+                            .border_1()
+                            .border_color(with_alpha(theme.foreground, 0.25)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12. * theme.scale))
+                            .text_color(theme.foreground)
+                            .child(*name),
+                    ),
+            );
+        }
+        // The button around this menu must not take its presses.
+        div()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu)
+    }
+
+    /// Selects an annotation and opens its card; `None` closes the card. An area has no text to
+    /// show, so its card opens ready for a comment.
+    fn select_annotation(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.keep_popup_comment(cx);
+        self.close_popover(cx);
+        self.selection = None;
+        self.selection_comment_open = false;
+        self.popup_editing_comment = false;
+        let is_area = id.as_ref().is_some_and(|id| {
+            self.annotations
+                .iter()
+                .any(|a| a.id == *id && is_area_annotation(&a.annotation_type))
+        });
+        self.selected_annotation_id = id.clone();
+        if let Some(id) = id
+            && is_area
+            && self.annotations_lock.is_none()
+        {
+            self.handle_annotation_popup_action(AnnotationPopupAction::StartEditComment(id), cx);
+        }
+        cx.notify();
+    }
+
+    /// Saves the comment typed in the annotation card before a click elsewhere closes it.
+    fn keep_popup_comment(&mut self, cx: &mut Context<Self>) {
+        if !self.popup_editing_comment {
+            return;
+        }
+        let Some(id) = self.selected_annotation_id.clone() else {
+            return;
+        };
+        let typed = self.popup_comment_input.read(cx).text().trim().to_owned();
+        let changed = self
+            .annotations
+            .iter()
+            .any(|a| a.id == id && a.comment.trim() != typed);
+        if changed {
+            self.save_popup_annotation_comment(id, cx);
+        }
+    }
+
+    /// The topmost annotation at a point of a page.
+    fn annotation_at(&self, page_index: usize, (x, y): (f32, f32)) -> Option<String> {
+        self.annotations
+            .iter()
+            .rev()
+            .filter(|a| a.page_index == page_index)
+            .find(|a| {
+                overlay_rects_for_annotation(a)
+                    .iter()
+                    .any(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+            })
+            .map(|a| a.id.clone())
+    }
+
     fn parent_item_key(&self, cx: &Context<Self>) -> String {
         let st = self.state.read(cx);
         st.reader_tabs
@@ -4936,6 +5063,7 @@ impl ReaderView {
     ) {
         window.focus(&self.focus_handle, cx);
         self.page_ops_menu_open = false;
+        self.keep_popup_comment(cx);
         self.selected_annotation_id = None;
         self.popup_editing_comment = false;
         if self.active_popover.is_some() {
@@ -5120,6 +5248,10 @@ impl ReaderView {
                 self.record_annotation_undo("Create ink annotation", None, after, cx);
                 self.save_annotations(cx);
                 cx.notify();
+            } else if let Some(&at) = draft.points.first() {
+                // A click, not a stroke.
+                let hit = self.annotation_at(draft.page_index, at);
+                self.select_annotation(hit, cx);
             }
             return;
         }
@@ -5152,6 +5284,13 @@ impl ReaderView {
                     );
                 });
                 cx.notify();
+            } else {
+                // A click, not a drag: the tool stays on after an area is drawn, and the area
+                // can be opened without turning it off.
+                let hit = (rect.w < 0.01 && rect.h < 0.01)
+                    .then(|| self.annotation_at(draft.page_index, (draft.start_x, draft.start_y)))
+                    .flatten();
+                self.select_annotation(hit, cx);
             }
             return;
         }
@@ -5628,6 +5767,25 @@ impl ReaderView {
                 ),
             }
         });
+    }
+
+    /// Test hook: where a page is painted.
+    #[doc(hidden)]
+    pub fn page_bounds_for_test(&self, page_index: usize) -> Option<Bounds<Pixels>> {
+        self.page_bounds.borrow().get(&page_index).copied()
+    }
+
+    /// Test hook: name of the color new annotations get.
+    #[doc(hidden)]
+    pub fn tool_color_for_test(&self) -> &'static str {
+        ZOTERO_COLORS[self.tool_color_idx].0
+    }
+
+    /// Test hook: the annotation whose card is open, and whether its comment is being edited.
+    #[doc(hidden)]
+    pub fn annotation_card_for_test(&self) -> Option<(String, bool)> {
+        let id = self.selected_annotation_id.clone()?;
+        Some((id, self.popup_editing_comment))
     }
 
     pub fn annotations_for_test(&self) -> Vec<ReaderAnnotation> {
@@ -8099,6 +8257,7 @@ impl ReaderView {
                 self.active_tool == Some(AnnotationTool::Area),
                 theme,
             )
+            .debug_selector(|| "reader-tool-area".into())
             .tooltip(toolbar_tooltip("Select area"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Area, cx)))
             .into_any_element(),
@@ -8138,8 +8297,19 @@ impl ReaderView {
                 .rounded(px(theme.radius_md))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
-                .tooltip(toolbar_tooltip("Annotation color"))
+                .relative()
+                .when(!self.color_menu_open, |d| {
+                    d.tooltip(toolbar_tooltip("Annotation color (right-click for all colors)"))
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.cycle_tool_color(cx)))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.color_menu_open = true;
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .size(px(12.))
@@ -8148,6 +8318,19 @@ impl ReaderView {
                         .border_1()
                         .border_color(with_alpha(theme.foreground, 0.25)),
                 )
+                .when(self.color_menu_open, |d| {
+                    d.child(
+                        div().absolute().top(relative(1.)).left_0().child(
+                            gpui::deferred(
+                                gpui::anchored()
+                                    .offset(point(px(0.), px(6.)))
+                                    .snap_to_window_with_margin(px(8.))
+                                    .child(self.render_color_menu(theme, cx)),
+                            )
+                            .with_priority(1),
+                        ),
+                    )
+                })
                 .into_any_element(),
         ];
 
