@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -70,6 +71,8 @@ const MAX_PREVIEW_QUEUE: usize = 32;
 /// Coalescing interval for repainting the item pane after preview pages finish rasterizing.
 #[cfg(not(target_arch = "wasm32"))]
 const PREVIEW_NOTIFY_COALESCE_MS: u64 = 40;
+/// How far below or above the visible part of the pane a strip starts to load its pages.
+const STRIP_PRELOAD_DISTANCE: f32 = 300.0;
 /// Width of the preview area before it has been measured.
 const DEFAULT_AVAIL_W: f32 = 360.0;
 /// Pixel width used when rasterizing a PDF page for the top header preview stage.
@@ -423,6 +426,9 @@ pub(crate) struct AttachmentPreviews {
     /// Width of the preview area, as measured when the last draw painted it (f32 bits).
     avail_bits: Arc<AtomicU32>,
     layouts: RefCell<HashMap<String, LayoutNote>>,
+    /// The strips that the last draw put in or near the visible part of the pane, by attachment
+    /// key. Only their pages are made.
+    strips_in_view: Rc<RefCell<HashSet<String>>>,
     /// Measured width of the top header preview stage (f32 bits).
     pub(crate) header_avail_bits: Arc<AtomicU32>,
     /// Measured height of the top header preview stage (f32 bits).
@@ -443,6 +449,7 @@ impl Default for AttachmentPreviews {
             scrolls: HashMap::new(),
             avail_bits: Arc::new(AtomicU32::new(0)),
             layouts: RefCell::new(HashMap::new()),
+            strips_in_view: Rc::default(),
             header_avail_bits: Arc::new(AtomicU32::new(0)),
             header_avail_h_bits: Arc::new(AtomicU32::new(HEADER_PREVIEW_COLLAPSED_H.to_bits())),
             header_layout: RefCell::new(None),
@@ -969,6 +976,7 @@ impl AttachmentPreviews {
             self.entries.clear();
         }
         *self.header_layout.borrow_mut() = None;
+        self.strips_in_view.borrow_mut().clear();
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1173,9 +1181,10 @@ impl ItemPaneView {
         let _ = keys;
     }
 
-    /// Queue the PDF pages that are in or near the visible part of each preview's strip and pump
-    /// at most `MAX_PREVIEW_IN_FLIGHT` low-priority background workers. Called on every draw, so
-    /// scrolling brings new pages in without spawning an unbounded background task storm.
+    /// Queue the PDF pages that are in or near the visible part of each preview's strip, unless the
+    /// strip itself is out of view, and pump at most `MAX_PREVIEW_IN_FLIGHT` low-priority background
+    /// workers. Called on every draw, so scrolling brings new pages in without spawning an unbounded
+    /// background task storm.
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_pdf_pages(&mut self, keys: &[String], cx: &mut Context<Self>) {
         let avail = self.attachment_previews.avail();
@@ -1185,6 +1194,9 @@ impl ItemPaneView {
         let mut visible_to_enqueue: Vec<PageKey> = Vec::new();
 
         for key in keys {
+            if !self.attachment_previews.strips_in_view.borrow().contains(key) {
+                continue;
+            }
             let Some(PreviewState::Pdf { doc, .. }) = self.attachment_previews.entries.get(key)
             else {
                 continue;
@@ -1707,6 +1719,7 @@ fn render_pdf_card(
 
     let strip = div()
         .id(SharedString::from(format!("ip-att-preview-strip-{}", att.key)))
+        .debug_selector(|| format!("ip-att-preview-strip-{}", att.key))
         .w_full()
         .h(px(lay.strip_h))
         .rounded(px(theme.radius_md))
@@ -1716,14 +1729,26 @@ fn render_pdf_card(
         .child(column);
 
     // Measures the width the strip has; the pages are made as wide as that (when fitting).
+    // Also notes whether the strip is in view: its pages are made only then.
     let bits = Arc::clone(&previews.avail_bits);
+    let in_view = Rc::clone(&previews.strips_in_view);
+    let att_key = att.key.clone();
+    let body = if view.only_section.is_some() { &view.panel_scroll } else { &view.body_scroll }.clone();
     let weak = cx.entity().downgrade();
     let measure = canvas(
         move |bounds, _window, app| {
             let w = f32::from(bounds.size.width);
             let old = f32::from_bits(bits.load(Ordering::Relaxed));
-            if (w - old).abs() >= 1.0 {
+            let mut changed = (w - old).abs() >= 1.0;
+            if changed {
                 bits.store(w.to_bits(), Ordering::Relaxed);
+            }
+            if body.bounds().dilate(px(STRIP_PRELOAD_DISTANCE)).intersects(&bounds) {
+                changed |= in_view.borrow_mut().insert(att_key);
+            } else {
+                in_view.borrow_mut().remove(&att_key);
+            }
+            if changed {
                 app.defer(move |app| {
                     let _ = weak.update(app, |_, cx| cx.notify());
                 });
