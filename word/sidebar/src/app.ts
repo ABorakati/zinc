@@ -741,6 +741,11 @@ export class App {
 		return { data: cur.parsed.data, text: cur.text, fields };
 	}
 
+	/** What doc.insert compares the document with (`expect`), taken before the fields are read: a change during the read shows too. */
+	private beforeRead(): Promise<object | undefined> {
+		return this.host.call<object>("doc.signature").catch(() => undefined);
+	}
+
 	private async docFieldsSignature(): Promise<string | null> {
 		const s = await this.host.call<{ fields?: string }>("doc.signature").catch(() => null);
 		return typeof s?.fields === "string" ? s.fields : null;
@@ -828,7 +833,7 @@ export class App {
 			});
 		}
 		const startedAt = this.now();
-		const expect = await this.host.call<object>("doc.signature").catch(() => undefined); // before the read: a change during it shows too
+		const expect = await this.beforeRead();
 		const fields = await this.readFields({ checkTracked: true });
 		// the app may have been closed or restarted since it last saw this document: found out now, not inside the edit
 		await f.ensureSession(this.sessionId(st));
@@ -840,7 +845,7 @@ export class App {
 			return this.refreshAllInternal({
 				mode: "edit",
 				ahead,
-				fields: withInserted(fields, put, code, "…"), // undefined: read them again
+				fields: withInserted(fields, put, "item", code, "…"), // undefined: read them again
 				state: st,
 				prefs,
 				prefsDirty,
@@ -930,19 +935,20 @@ export class App {
 		let curData: CitationData;
 		let visibleText: string;
 		let startedAt: number | undefined;
-		let scan: { fields: DocField[]; at: number } | undefined;
+		let scan: { fields: DocField[]; at: number; expect?: object } | undefined;
 		if (prefs.delayCitationUpdates) {
 			const hit = await this.readSingleCitation(ref, citationID, { code: opts.code, text: opts.text, needText: !opts.allowProtected });
 			curData = hit.data;
 			visibleText = hit.text;
 		} else {
 			startedAt = this.now();
+			const expect = await this.beforeRead();
 			const fields = await this.readFields({ checkTracked: true });
 			const at = fields.findIndex((f) => f.story === ref.story && f.idx === ref.idx);
 			const cur = fields[at];
 			if (!cur || cur.parsed?.kind !== "item" || cur.parsed.data.citationID !== citationID)
 				throw new Error("The document changed under the sidebar. Refresh and try again.");
-			scan = { fields, at };
+			scan = { fields, at, expect };
 			curData = cur.parsed.data;
 			visibleText = cur.text;
 		}
@@ -970,16 +976,19 @@ export class App {
 		const write = async (ahead?: Ahead): Promise<RefreshReport> => {
 			// the new fields are inserted first and the original is rewritten last, so until the very end the original is intact
 			let inserted = 0;
+			let first: InsertedAt | undefined;
 			try {
 				if (prefs.delayCitationUpdates) await this.checkDelayedDirtyBeforeEdit(st);
 				// each new field goes straight after the original, last item first, so they end up in the original order
 				for (let i = parts.length - 1; i >= 1; i--) {
-					await this.host.call("doc.insert", {
+					const put = await this.host.call<InsertedAt>("doc.insert", {
 						kind: "item",
 						code: buildItemCode(parts[i]!),
 						...(delayedRuns ? { runs: delayedRuns[i]! } : { text: "…" }),
 						after: { story: ref.story, idx: ref.idx },
+						...(first ? {} : { expect: scan?.expect }), // the first insert is itself a change: the others cannot match
 					});
+					first ??= put;
 					inserted++;
 				}
 				await this.host.call("doc.set", {
@@ -1013,6 +1022,7 @@ export class App {
 			return this.refreshAllInternal({
 				mode: "edit",
 				ahead,
+				fields: scan && first && withSplit(scan.fields, scan.at, first, parts, "…"), // undefined: read them again
 				state: st,
 				prefs,
 				prefsDirty,
@@ -1160,6 +1170,7 @@ export class App {
 	/** Insert the bibliography at the cursor (or refresh it when the document already has one). */
 	async insertBibliography(opts: { at?: InsertOptions["at"] } = {}): Promise<RefreshReport> {
 		const startedAt = this.now();
+		const expect = await this.beforeRead();
 		const fields = await this.readFields({ checkTracked: true });
 		const st = await this.docState();
 		const prefs = st.prefs ? structuredClone(st.prefs) : this.newPrefs();
@@ -1171,11 +1182,12 @@ export class App {
 			const bibl: DocField = { story: "main", idx: 0, kind: "bibl", code, text: "", start: 0, end: 0, parsed: parseFieldCode(code) };
 			return this.editAfterFormatting("Insert bibliography", { fields: [...fields, bibl], state: st, prefs }, async (ahead) => {
 				const where = await atPosition(opts.at);
-				await this.host.call("doc.insert", { kind: "bibl", code, text: "…", ...where });
+				const put = await this.host.call<InsertedAt>("doc.insert", { kind: "bibl", code, text: "…", expect, ...where });
 				prefs.hasBibliography = true;
 				return this.refreshAllInternal({
 					mode,
 					ahead,
+					fields: withInserted(fields, put, "bibl", code, "…"), // undefined: read them again
 					state: st,
 					prefs,
 					prefsDirty: true,
@@ -1927,22 +1939,39 @@ interface InsertedAt {
 }
 
 /**
- * The fields as Word holds them after a citation was inserted, worked out from the read before it: a second read costs
- * Word seconds in a long document. Undefined when only a read can tell: the host did not say where the citation went, or
- * citations sit both in the text and in notes, whose order depends on where the note marks are. Text positions
- * (start, end) stay those of the read.
+ * The fields as Word holds them after one was inserted, worked out from the read before it: a second read costs Word
+ * seconds in a long document. Undefined when only a read can tell: the host did not say where the field went, or it is a
+ * citation and there are others both in the text and in notes, whose order depends on where the note marks are (a
+ * bibliography's place changes no citation). Text positions (start, end) stay those of the read.
  */
-function withInserted(fields: DocField[], put: InsertedAt, code: string, text: string): DocField[] | undefined {
+function withInserted(fields: DocField[], put: InsertedAt, kind: DocField["kind"], code: string, text: string): DocField[] | undefined {
 	const { story, idx, note = 0 } = put;
-	if (!idx || fields.some((f) => f.kind === "item" && f.story !== story)) return undefined;
+	if (!idx || (kind === "item" && fields.some((f) => f.kind === "item" && f.story !== story))) return undefined;
 	const out = fields.map((f): DocField => {
 		if (f.story !== story || f.idx < idx) return f;
 		return { ...f, idx: f.idx + 1, ...(note && f.note ? { note: f.note + 1 } : {}) };
 	});
 	const next = out.findIndex((f) => f.story === story && f.idx > idx);
-	const field: DocField = { story, idx, kind: "item", code, text, start: 0, end: 0, note, parsed: parseFieldCode(code) };
+	const field: DocField = { story, idx, kind, code, text, start: 0, end: 0, note, parsed: parseFieldCode(code) };
 	out.splice(next < 0 ? out.length : next, 0, field);
 	return out;
+}
+
+/**
+ * As withInserted, after the citation fields[at] became `parts`: its own field holds the first, and the others (shown as
+ * `text`) follow it directly, in the same note if it is in one. `first` answers the first doc.insert.
+ */
+function withSplit(fields: DocField[], at: number, first: InsertedAt, parts: CitationData[], text: string): DocField[] | undefined {
+	const cur = fields[at]!;
+	if (first.idx !== cur.idx + 1) return undefined;
+	return fields.flatMap((f): DocField[] => {
+		if (f === cur)
+			return parts.map((data, i) => {
+				const code = buildItemCode(data);
+				return { ...cur, idx: cur.idx + i, code, parsed: parseFieldCode(code), ...(i ? { text, tracked: false } : {}) };
+			});
+		return [f.story === cur.story && f.idx > cur.idx ? { ...f, idx: f.idx + parts.length - 1 } : f];
+	});
 }
 
 export interface DocState {

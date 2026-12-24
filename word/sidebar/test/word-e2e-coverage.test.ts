@@ -5,7 +5,7 @@
 //   - a document whose field codes are in the shape Zotero's Word plugin writes (MERGEFORMAT, schema, Zotero ids) is read and refreshed
 //   - author-year disambiguation (2021a/2021b) in real field results
 //   - citations inside a Word table: document-order discovery and numbering (body, cells, after table, bibliography), and Track Changes in a cell
-//   - an insert reads the document once when nothing else changed it (text, table cell, notes), and again when something did
+//   - an insert, a new bibliography and a split read the document once when nothing else changed it (text, table cell, notes), and again when something did
 // Off by default (it starts WINWORD.EXE and shows nothing on screen, but needs Word installed). Run with:
 //   ZN_WORD_E2E=1 bun test test/word-e2e-coverage.test.ts          (from word/sidebar; build the harness first: pwsh word/build.ps1 -Harness)
 // With the user's own Word open, also set ZN_HARNESS_ALLOW_OTHER_WORD=1 (the harness then starts a second private Word).
@@ -244,8 +244,8 @@ d("coverage scenarios in an invisible Word", () => {
 		await h.call("h.close");
 	}, 120_000);
 
-	/** Insert picks[i] at the cursor (`during`: what else happens to the document meanwhile) and answer how often the fields were read. */
-	const readsOfInsert = async (i: number, during?: () => Promise<unknown>) => {
+	/** Run an edit (`during`: what else happens to the document meanwhile) and answer how often the fields were read. */
+	const readsOf = async (edit: () => Promise<unknown>, during?: () => Promise<unknown>) => {
 		const real = h.call;
 		let reads = 0;
 		h.call = (async (method: string, params?: Record<string, unknown>) => {
@@ -258,12 +258,81 @@ d("coverage scenarios in an invisible Word", () => {
 			return real.call(h, method, params);
 		}) as typeof h.call;
 		try {
-			await app.insertCitation([picks[i]!]);
+			await edit();
 		} finally {
 			h.call = real;
 		}
 		return reads;
 	};
+	const readsOfInsert = (i: number, during?: () => Promise<unknown>) => readsOf(() => app.insertCitation([picks[i]!]), during);
+	/** Split the nth citation of the document, and answer how often the fields were read. */
+	const readsOfSplit = async (n: number, during?: () => Promise<unknown>) => {
+		const f = (await app.readFields()).filter((x) => x.kind === "item")[n]!;
+		const id = f.parsed!.kind === "item" ? f.parsed!.data.citationID : "";
+		return readsOf(() => app.splitCitation({ story: f.story, idx: f.idx }, id), during);
+	};
+
+	test("a new bibliography and a split read the document once: text, table cell, and a note with other citations", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("vancouver", "en-US");
+		await h.call("h.type", { text: "Alpha " });
+		await h.call("h.plainField", { code: "PAGE" });
+		await h.call("h.cursorEnd");
+		await app.insertCitation([picks[0]!, picks[1]!, picks[2]!]);
+		await h.call("h.type", { text: " omega." });
+		await h.call("h.table", { rows: 1, cols: 2 });
+		await h.call("h.cell", { row: 1, col: 1 });
+		await app.insertCitation([picks[3]!, picks[0]!]);
+		await h.call("h.cell", { row: 1, col: 2 });
+		await app.insertCitation([picks[4]!]);
+		await h.call("h.cursorEnd");
+		expect(await readsOf(() => app.insertBibliography())).toBe(1);
+		const bibl = (await app.readFields()).at(-1)!;
+		expect(bibl.kind).toBe("bibl");
+		expect(bibl.text.split("\r").filter((l) => l.trim()).length).toBe(5);
+		expect(await texts()).toEqual(["(1-3)", "(1,4)", "(5)"].map((t) => expect.stringMatching(t.replace(/[()]/g, "\\$&").replace("-", "[-–]"))));
+		expect(await readsOfSplit(1)).toBe(1); // in the first cell
+		expect(await readsOfSplit(0)).toBe(1);
+		const split = await texts();
+		expect(split.slice(0, 3)).toEqual(["(1)", "(2)", "(3)"]);
+		expect([...split.slice(3, 5)].sort()).toEqual(["(1)", "(4)"]);
+		expect(split[5]).toBe("(5)");
+		expect((await app.refreshAll()).updated).toBe(0);
+		// a tracked split, and one while the user types, are read again (inserted inside "Alpha", clear of the other citations)
+		await h.call("h.mainCursor", { start: 2 });
+		await app.insertCitation([picks[5]!, picks[1]!]);
+		expect(await readsOfSplit(0, () => h.call("h.type", { text: "New words " }))).toBe(2);
+		await h.call("h.mainCursor", { start: 1 });
+		await app.insertCitation([picks[2]!, picks[3]!]);
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		expect(await readsOfSplit(0)).toBe(2);
+		await h.call("h.track", { on: false });
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 180_000);
+
+	test("with citations in the text and in one note, a split and a new bibliography read the document once", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("vancouver", "en-US");
+		await h.call("h.type", { text: "One two three " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.mainCursor", { start: 4 });
+		await h.call("h.noteAdd", { story: "fn" });
+		await h.call("h.noteSelect", { n: 1 });
+		await app.insertCitation([picks[1]!, picks[2]!]);
+		await h.call("h.noteSelect", { n: 1 });
+		await h.call("h.type", { text: " and " });
+		await app.insertCitation([picks[3]!]);
+		const inNote = (await app.readFields()).findIndex((f) => f.parsed?.kind === "item" && f.parsed.data.citationItems.length === 2);
+		expect(await readsOfSplit(inNote)).toBe(1);
+		await h.call("h.mainCursor", { start: 0 });
+		expect(await readsOf(() => app.insertBibliography())).toBe(1);
+		const fields = await app.readFields();
+		expect(fields.map((f) => f.story + ":" + f.kind)).toEqual(["main:bibl", "fn:item", "fn:item", "fn:item", "main:item"]);
+		expect(fields.filter((f) => f.kind === "item").map((f) => f.text)).toEqual(["(1)", "(2)", "(3)", "(4)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 180_000);
 
 	test("an insert among other citations and fields reads the document once, and again when it changed meanwhile", async () => {
 		await h.call("h.newDoc");

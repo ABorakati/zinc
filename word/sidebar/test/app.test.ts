@@ -1049,6 +1049,37 @@ describe("minimal Word field writes (Zotero-parity filtering)", () => {
 		expect((await app.refreshAll()).updated).toBe(0);
 	});
 
+	test("a split reads the fields once and keeps the citations after it in place; a change made meanwhile is read again", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		await app.insertCitation([a!, b!, c!]);
+		await app.insertCitation([c!]);
+		await app.insertBibliography();
+		const reads = () => host.calls.filter((m: string) => m === "doc.fields").length;
+		const shown = () => host.fields.filter((f: any) => f.kind === "item").map((f: any) => f.text);
+		const id = (i: number) => citeData(host.fields[i].code).citationID;
+
+		host.calls.length = 0;
+		await app.splitCitation({ story: "main", idx: 1 }, id(0));
+		expect(reads()).toBe(1);
+		expect(shown()).toEqual(["(1)", "(2)", "(3)", "(3)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+
+		await app.insertCitation([c!, a!]);
+		// the user deletes the citation before it while Zinc formats
+		const real = host.call.bind(host);
+		let deleted = false;
+		host.call = (async (method: string, params: any = {}) => {
+			if (method === "doc.begin" && !deleted) deleted = !!host.fields.splice(3, 1).length;
+			return real(method, params);
+		}) as typeof host.call;
+		const last = host.fields.filter((f: any) => f.kind === "item").at(-1)!;
+		const before = shown().length;
+		await expect(app.splitCitation({ story: "main", idx: last.idx }, citeData(last.code).citationID)).rejects.toThrow();
+		expect(shown().length).toBe(before - 1); // the split refused: only the user's own deletion shows
+	});
+
 	test("no duplicate doc.state, doc.setPrefs, or doc.fields in insertBibliography, setStyle, and saveBibliography", async () => {
 		const { app, host } = setup();
 		await app.init();
@@ -1058,6 +1089,7 @@ describe("minimal Word field writes (Zotero-parity filtering)", () => {
 
 		host.calls.length = 0;
 		await app.insertBibliography();
+		expect(host.calls.filter((c: string) => c === "doc.fields").length).toBe(1);
 		expect(host.calls.filter((c: string) => c === "doc.state").length).toBe(1);
 		expect(host.calls.filter((c: string) => c === "doc.setPrefs").length).toBe(1);
 

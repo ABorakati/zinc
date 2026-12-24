@@ -1003,7 +1003,7 @@ namespace ZoteroNext.Word
         /// endnote puts a citation into a new note. p.after = {story, idx} inserts the citation directly after that field
         /// instead (same story, nothing in between), which is how a citation is split into several.
         /// p.expect = the doc.signature from before the caller read the fields: when the document still matches it, the answer
-        /// names the new citation's place (idx, and note for a new note), so the caller need not read every field again.
+        /// names the new field's place (idx, and note for a new note), so the caller need not read every field again.
         /// </summary>
         public object InsertField(Dictionary<string, object> p)
         {
@@ -1020,13 +1020,15 @@ namespace ZoteroNext.Word
             {
                 if (kind != "item") throw new ArgumentException("only citations can be inserted after another field");
                 string afterStory = Json.Str(after, "story", "main");
+                bool asRead = Unchanged(d, Json.Obj(Json.Get(p, "expect")));
                 dynamic prev = FieldByRef(after);
                 int pos = (int)prev.Result.End + 1;   // just past the closing field mark
                 // from the field's own range, so the position is in its story (a story range is only the first of linked stories)
                 dynamic at = prev.Result.Duplicate;
                 at.SetRange(pos, pos);
-                NewField((object)at, code, runs);
-                return Json.Map("ok", true, "story", afterStory);
+                dynamic added = NewField((object)at, code, runs);
+                int place = asRead ? IndexOf((object)added, afterStory) : 0;
+                return place > 0 ? Json.Map("ok", true, "story", afterStory, "idx", place) : Json.Map("ok", true, "story", afterStory);
             }
             bool footnote = placement == "footnote", endnote = placement == "endnote";
             bool unchanged = Unchanged(d, Json.Obj(Json.Get(p, "expect")));
