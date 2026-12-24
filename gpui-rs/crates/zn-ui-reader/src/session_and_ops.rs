@@ -32,7 +32,8 @@ pub struct ReaderSession {
     /// `"normal"` | `"dark"` | `"sepia"`
     pub appearance: String,
     /// The appearance was chosen for this document in the toolbar. Otherwise the document follows
-    /// the setting. Older sessions have no such mark: see [`Self::own_appearance`].
+    /// the setting. Older sessions have no such mark and follow the setting too: they saved every
+    /// document's appearance, chosen or not.
     pub appearance_chosen: bool,
     pub spread_two_up: bool,
     /// `"vertical"` | `"horizontal"` | `"wrapped"` (View menu; default in Settings › Reader)
@@ -66,11 +67,8 @@ pub struct ReaderSession {
 
 impl ReaderSession {
     /// The page appearance chosen for this document, or `None` when it follows the setting.
-    /// Older sessions saved every document's appearance, chosen or not; there, only one that
-    /// differs from the factory setting tells a choice.
     pub fn own_appearance(&self) -> Option<&str> {
-        (self.appearance_chosen || matches!(self.appearance.as_str(), "dark" | "sepia"))
-            .then_some(self.appearance.as_str())
+        self.appearance_chosen.then_some(self.appearance.as_str())
     }
 
     /// Resolve `(sidebar_open, sidebar_tab_id)` for the merged left sidebar.
@@ -984,9 +982,11 @@ mod tests {
             serde_json::from_str(r#"{"current_page": 3, "appearance": "dark"}"#)
                 .expect("partial deserialize");
         assert_eq!(partial.current_page, 3);
-        assert_eq!(partial.own_appearance(), Some("dark"));
-        let old: ReaderSession = serde_json::from_str(r#"{"appearance": "normal"}"#).expect("old");
-        assert_eq!(old.own_appearance(), None, "an old session follows the setting");
+        assert_eq!(partial.own_appearance(), None, "an old session follows the setting");
+        let chosen: ReaderSession =
+            serde_json::from_str(r#"{"appearance": "normal", "appearance_chosen": true}"#)
+                .expect("chosen");
+        assert_eq!(chosen.own_appearance(), Some("normal"));
         assert_eq!(partial.reading_font, "Literata");
         assert_eq!(partial.reading_font_size, 17.0);
         assert_eq!(partial.reading_measure, 720.0);

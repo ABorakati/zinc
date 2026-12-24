@@ -1838,6 +1838,7 @@ impl ReaderView {
             }
             view.persist_session();
             flush_reader_sessions_now();
+            view.keep_popup_comment(cx);
             view.annotation_store
                 .flush(&view.state, &view.attachment_key, cx);
             view.state.update(cx, |state, cx| {
@@ -4236,6 +4237,7 @@ impl ReaderView {
         popover: ActiveReaderPopover,
         cx: &mut Context<Self>,
     ) {
+        self.keep_popup_comment(cx);
         self.hover_guard.cancel_hover();
         self.popover_hide_gen = self.popover_hide_gen.wrapping_add(1);
         self.selected_annotation_id = None;
@@ -4850,6 +4852,7 @@ impl ReaderView {
     ) {
         match action {
             AnnotationPopupAction::Close => {
+                self.keep_popup_comment(cx);
                 self.selected_annotation_id = None;
                 self.popup_editing_comment = false;
                 cx.notify();
@@ -5002,8 +5005,9 @@ impl ReaderView {
         cx.notify();
     }
 
-    /// Saves the comment typed in the annotation card before a click elsewhere closes it.
-    fn keep_popup_comment(&mut self, cx: &mut Context<Self>) {
+    /// Saves the comment typed in the annotation card before the card closes. Only Escape and
+    /// Cancel drop it.
+    fn keep_popup_comment(&mut self, cx: &mut App) {
         if !self.popup_editing_comment {
             return;
         }
@@ -5016,8 +5020,11 @@ impl ReaderView {
             .iter()
             .any(|a| a.id == id && a.comment.trim() != typed);
         if changed {
-            self.save_popup_annotation_comment(id, cx);
+            self.edit_annotation(&id, "Edit annotation comment", cx, |annotation| {
+                annotation.comment = typed;
+            });
         }
+        self.popup_editing_comment = false;
     }
 
     /// The topmost annotation at a point of a page.
@@ -5509,7 +5516,9 @@ impl ReaderView {
     }
 
     pub(crate) fn persist_session(&self) {
-        if self.doc.as_ref().is_some_and(|d| d.is_demo) {
+        // Until the document has loaded (it may wait for a password), the page, scroll position,
+        // page order and rotations here are not the saved ones: writing them would lose those.
+        if self.doc.as_ref().is_none_or(|d| d.is_demo) {
             return;
         }
         let session = ReaderSession {
@@ -5522,7 +5531,6 @@ impl ReaderView {
             zoom_scale: self.zoom,
             rotation: self.rotation,
             appearance: match self.appearance {
-                _ if !self.appearance_chosen => "normal".into(),
                 PageAppearance::Normal => "normal".into(),
                 PageAppearance::Dark => "dark".into(),
                 PageAppearance::Sepia => "sepia".into(),
@@ -5609,7 +5617,7 @@ impl ReaderView {
         &mut self,
         id: &str,
         label: &str,
-        cx: &mut Context<Self>,
+        cx: &mut App,
         edit: impl FnOnce(&mut ReaderAnnotation),
     ) {
         if self.refuse_locked_annotations(cx) {
@@ -5626,7 +5634,7 @@ impl ReaderView {
     }
 
     /// Say why and return `true` when these annotations may not be changed.
-    fn refuse_locked_annotations(&mut self, cx: &mut Context<Self>) -> bool {
+    fn refuse_locked_annotations(&mut self, cx: &mut App) -> bool {
         let Some(reason) = self.annotations_lock.clone() else {
             return false;
         };
@@ -5660,7 +5668,7 @@ impl ReaderView {
         label: impl Into<String>,
         before: Option<serde_json::Value>,
         after: Option<serde_json::Value>,
-        cx: &mut Context<Self>,
+        cx: &mut App,
     ) {
         if self.doc.as_ref().is_none_or(|doc| doc.is_demo) || self.attachment_key.is_empty() {
             return;
@@ -5721,7 +5729,7 @@ impl ReaderView {
         true
     }
 
-    fn save_annotations(&mut self, cx: &mut Context<Self>) {
+    fn save_annotations(&mut self, cx: &mut App) {
         if self.saves_annotations() {
             self.annotation_store.save(
                 &self.state,

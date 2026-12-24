@@ -10,16 +10,18 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
 
 ### Changed
-- **Drawing on a PDF:** the pointer stays an arrow for ink and the eraser, and becomes a cross for areas. You can now start a stroke on a link or a citation.
-- **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
+- **Drawing on a PDF:** the pointer is now an arrow for ink and the eraser, and a cross for areas. You can now start a stroke on a link or a citation.
+- **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
 - **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.
-- **Choosing a reference for Google Docs:** you can take as long as you need to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
-- **Page appearance:** a change in **Settings** now also applies to documents that are already open.
+- **Choosing a reference for Google Docs:** you can now take up to 15 minutes to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
+- **Page appearance:** a change in **Settings** now also applies to PDFs that are open or that you opened before. A PDF keeps its own look only if you choose one with its toolbar button. If you did that in an earlier version, choose it again.
+- **Your place in a PDF:** closing a PDF before it had loaded, or while it asked for its password, no longer sends you back to the first page.
 - **Areas in a PDF:** click an area to select it and write a comment, also while the area tool is on.
+- **Comments in a PDF:** a comment you are typing on an annotation is saved when you click elsewhere or close the PDF. Press `Esc` to discard it.
 
 ## [0.9.1] - 2026-12-24
 

@@ -6,31 +6,36 @@ use gpui::{
     AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels,
     Point, TestAppContext, VisualTestContext, point, px, size,
 };
-use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 use zn_ui_reader::ReaderView;
 use zn_ui_state::AppState;
 
+const ATT: &str = seed_keys::ATT_LANCET_PDF;
+
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,
+    state: Entity<AppState>,
     reader: Entity<ReaderView>,
     _fixture: TempLibraryFixture,
     _env: EnvIsolationGuard,
 }
 
 fn open<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
-    let fixture = TempLibraryFixture::empty(label).expect("fixture");
+    let fixture = TempLibraryFixture::seeded(label).expect("fixture");
     let env = EnvIsolationGuard::enter(Some(&fixture));
     cx.executor().allow_parking();
     let app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
     cx.update(|cx| cx.set_global(app.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app));
     let pdf = find_repo_demo_pdf().map(|p| p.to_string_lossy().into_owned());
+    let st = state.clone();
     let (reader, vcx) = cx.add_window_view(move |_, cx| {
-        ReaderView::new("ATT-TOOLS".into(), "Sample Article".into(), pdf, state, cx)
+        ReaderView::new(ATT.into(), "Sample Article".into(), pdf, st, cx)
     });
     vcx.simulate_resize(size(px(1300.), px(900.)));
     let mut rig = Rig {
         cx: vcx,
+        state,
         reader,
         _fixture: fixture,
         _env: env,
@@ -184,4 +189,36 @@ fn a_drawn_area_opens_its_comment_on_click_with_the_tool_on_or_off(cx: &mut Test
     assert_eq!(rig.open_card(), Some((areas[0].id.clone(), true)));
     let all = rig.cx.read(|cx| rig.reader.read(cx).annotations_for_test());
     assert_eq!(all.len(), saved.len(), "clicking draws nothing");
+
+    // The card's own button and closing the document keep what was typed too.
+    let comment = |rig: &Rig| {
+        let rows = rig.cx.read(|cx| rig.state.read(cx).reader_annotations(ATT));
+        rows.expect("annotations")
+            .iter()
+            .find(|row| row["id"] == areas[0].id.as_str())
+            .map(|row| row["comment"].as_str().unwrap_or_default().to_owned())
+    };
+    rig.cx.simulate_input(" indeed");
+    let close = rig.bounds("ann-pop-close").center();
+    rig.click(close);
+    assert_eq!(rig.open_card(), None);
+    let by_button = comment(&rig).expect("area is saved");
+    assert!(by_button.contains("indeed"), "{by_button}");
+
+    let inside = rig.on_page(0.03, 0.12);
+    rig.click(inside);
+    assert_eq!(rig.open_card(), Some((areas[0].id.clone(), true)));
+    rig.cx.simulate_input(" at last");
+    let reader = rig.reader.downgrade();
+    rig.cx.update(|window, _| window.remove_window());
+    let Rig { cx, state, reader: open, _fixture, _env } = rig;
+    drop(open);
+    state.update(cx, |_, cx| cx.notify()); // closed views are released with the next update
+    cx.run_until_parked();
+    assert!(reader.upgrade().is_none(), "the document is closed");
+    let rows = cx.read(|cx| state.read(cx).reader_annotations(ATT)).expect("annotations");
+    assert!(
+        rows.iter().any(|row| row["comment"].as_str().is_some_and(|c| c.contains("at last"))),
+        "{rows:?}"
+    );
 }

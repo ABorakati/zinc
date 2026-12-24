@@ -192,12 +192,12 @@ pub fn render_annotation_popup(
                 .gap(px(4.))
                 .child(swatches)
                 .child(
-                    icon_button("ann-pop-close", "x", 22., 12., false, false, theme).on_click(
-                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    icon_button("ann-pop-close", "x", 22., 12., false, false, theme)
+                        .debug_selector(|| "ann-pop-close".into())
+                        .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                             cx.stop_propagation();
                             close_cb(AnnotationPopupAction::Close, window, cx);
-                        },
-                    ),
+                        }),
                 ),
         );
 

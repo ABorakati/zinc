@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, px, size};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf};
-use zn_ui_reader::{PageAppearance, ReaderView};
+use zn_ui_reader::session_and_ops::{load_reader_session, save_reader_session};
+use zn_ui_reader::{PageAppearance, ReaderSession, ReaderView};
 use zn_ui_state::AppState;
 
 fn draw(cx: &mut VisualTestContext) {
@@ -64,4 +65,45 @@ fn page_appearance_in_settings_changes_open_documents(cx: &mut TestAppContext) {
     assert_eq!(appearance(cx), PageAppearance::Sepia);
     set_default(cx, "normal");
     assert_eq!(appearance(cx), PageAppearance::Normal);
+}
+
+#[gpui::test]
+fn a_document_that_did_not_load_keeps_its_saved_place(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("reader-unloaded-place").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    cx.executor().allow_parking();
+    let app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let place = ReaderSession {
+        current_page: 79,
+        scroll_y: 1234.0,
+        page_rotations: vec![(2, 90)],
+        ..ReaderSession::default()
+    };
+    save_reader_session("ATT-UNLOADED", &place);
+    let missing = std::env::temp_dir().join("zinc-no-such-document.pdf");
+    let st = state.clone();
+    let (reader, cx) = cx.add_window_view(move |_, cx| {
+        let path = Some(missing.to_string_lossy().into_owned());
+        ReaderView::new("ATT-UNLOADED".into(), "Missing".into(), path, st, cx)
+    });
+    draw(cx);
+    state.update(cx, |st, cx| {
+        st.reader_appearance = "dark".to_owned();
+        cx.notify();
+    });
+    draw(cx);
+    let saved = || {
+        let s = load_reader_session("ATT-UNLOADED").expect("saved session");
+        (s.current_page, s.scroll_y, s.page_rotations)
+    };
+    assert_eq!(saved(), (79, 1234.0, vec![(2, 90)]), "after a change in Settings");
+    cx.update(|window, _| window.remove_window());
+    let closed = reader.downgrade();
+    drop(reader);
+    state.update(cx, |_, cx| cx.notify()); // closed views are released with the next update
+    cx.run_until_parked();
+    assert!(closed.upgrade().is_none(), "the document is closed");
+    assert_eq!(saved(), (79, 1234.0, vec![(2, 90)]), "after closing the tab");
 }
