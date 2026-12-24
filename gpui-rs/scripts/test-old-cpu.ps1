@@ -52,3 +52,5 @@ foreach ($chip in "snb", "nhm") {
     }
 }
 if ($failed) { throw "zinc-gpui.exe uses instructions these processors do not have: $($failed -join ', ')" }
+# Not Zinc's own 2 from the last run: GitHub Actions ends a step with the last program's exit code.
+exit 0
