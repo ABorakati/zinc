@@ -112,18 +112,20 @@ fi
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts"
 
-# 3. Copy standalone executables and any sibling ONNX/WebGPU runtime shared libraries
+# 3. Copy standalone executables; on Linux fetch the ONNX Runtime loaded on first AI use,
+#    and on macOS copy any linked ONNX Runtime dylib from the build directory.
 cp "$BINARY_SRC" "$BUNDLE_DIR/zinc-gpui"
 chmod +x "$BUNDLE_DIR/zinc-gpui"
-for rt_lib in \
-  "$TARGET_DIR/$PROFILE_DIR"/libwebgpu_dawn.so* \
-  "$TARGET_DIR/$PROFILE_DIR"/libonnxruntime*.so* \
-  "$TARGET_DIR/$PROFILE_DIR"/libonnxruntime*.dylib*; do
-  if [ -f "$rt_lib" ]; then
-    cp -L "$rt_lib" "$BUNDLE_DIR/"
-    echo "[bundle-standalone] Staged runtime library $(basename "$rt_lib")"
-  fi
-done
+if [ "$(uname -s)" = "Linux" ]; then
+  bash "$SCRIPT_DIR/fetch-onnxruntime.sh" "$BUNDLE_DIR"
+else
+  for rt_lib in "$TARGET_DIR/$PROFILE_DIR"/libonnxruntime*.dylib*; do
+    if [ -f "$rt_lib" ]; then
+      cp -L "$rt_lib" "$BUNDLE_DIR/"
+      echo "[bundle-standalone] Staged runtime library $(basename "$rt_lib")"
+    fi
+  done
+fi
 cp "$HOST_BINARY_SRC" "$BUNDLE_DIR/zinc-host"
 chmod +x "$BUNDLE_DIR/zinc-host"
 if [ ! -f "$BUNDLE_DIR/zinc-host" ]; then

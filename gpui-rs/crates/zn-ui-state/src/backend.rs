@@ -101,9 +101,12 @@ use persistence::bg_persist;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use persistence::read_prefs_file;
 use persistence::{LoadedPrefs, PrefsProblem, load_prefs};
+use prefs_apply::set_theme;
 mod tabs;
 pub mod semantic_search;
 pub use semantic_search::SemanticRuntimeState;
+pub mod text_recognition;
+pub use text_recognition::TextRecognition;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_full;
 #[cfg(not(target_arch = "wasm32"))]
@@ -288,6 +291,8 @@ pub struct AppState {
     pub show_auto_tags: bool,
     /// Rubber-band stretch past the ends of scrolling lists (Settings > Appearance).
     pub elastic_scrolling: bool,
+    /// Change it with [`Self::set_pointer_glow`].
+    pub pointer_glow: bool,
     /// Change it with [`Self::set_touchpad_scroll_scale`].
     pub touchpad_scroll_scale: f32,
 
@@ -364,6 +369,8 @@ pub struct AppState {
     /// rows and row heights under [`AppState::list_rows_revision`], so selection, detail, toast
     /// and sync updates never rebuild them.
     pub items_revision: u64,
+    /// Raised by [`AppState::item_pane_changed`].
+    pub item_pane_revision: u64,
     pub total_items: i64,
     pub groups: Vec<ItemGroup>,
     pub fulltext_hits: Vec<SearchHit>,
@@ -592,6 +599,8 @@ pub struct AppState {
     pub watched_folders: zn_services::WatchedFoldersSettings,
     /// In-memory watched-folder import queue and recent activity log.
     watched_folders_rt: watched_folders::WatchedFoldersRuntime,
+    /// What reads scanned pages, and the state of its optional download.
+    pub text_recognition: TextRecognition,
     /// Last installed Zinc release version seen by the user (for post-update What's New modal).
     pub last_seen_version: Option<String>,
     /// Whether an existing `prefs.json` was loaded when this `AppState` started.
@@ -1400,6 +1409,7 @@ impl AppState {
             tags_section_open: !fast_boot && prefs.tags_section_open,
             show_auto_tags: prefs.show_auto_tags,
             elastic_scrolling: prefs.elastic_scrolling,
+            pointer_glow: prefs.pointer_glow,
             touchpad_scroll_scale: apply_touchpad_scroll_scale(prefs.touchpad_scroll_scale),
             libraries: Vec::new(),
             library_id: USER_LIBRARY,
@@ -1454,6 +1464,7 @@ impl AppState {
             pending_reader_jump: None,
             items: Vec::new(),
             items_revision: 1,
+            item_pane_revision: 1,
             total_items: 0,
             groups: Vec::new(),
             fulltext_hits: Vec::new(),
@@ -1644,6 +1655,7 @@ impl AppState {
             zotero_sync,
             watched_folders: prefs.watched_folders,
             watched_folders_rt: Default::default(),
+            text_recognition: Default::default(),
             last_seen_version: prefs.last_seen_version,
             had_existing_prefs_on_load,
             pending_group_attachment_confirm: None,
@@ -1783,7 +1795,7 @@ impl AppState {
     }
 
     pub fn build_theme_tokens(&self) -> ThemeTokens {
-        ThemeTokens::build_with_appearance(
+        let mut tokens = ThemeTokens::build_with_appearance(
             self.theme_mode,
             self.system_dark,
             self.color_scheme,
@@ -1791,7 +1803,9 @@ impl AppState {
             self.font_choice,
             self.base_font_size,
             self.theme_appearance(),
-        )
+        );
+        tokens.glass.pointer_glow = self.pointer_glow;
+        tokens
     }
 
     pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
@@ -1799,7 +1813,7 @@ impl AppState {
         let tokens = self.build_theme_tokens();
         zn_ui_theme::ensure_font_family_loaded(cx, tokens.font_title.as_ref());
         self.services.set_ui_theme(tokens.to_extension_theme_json());
-        cx.set_global(tokens);
+        set_theme(tokens, cx);
         self.save_prefs_now();
         cx.notify();
     }
@@ -1886,6 +1900,18 @@ impl AppState {
         self.touchpad_scroll_scale = apply_touchpad_scroll_scale(scale);
         self.save_prefs_now();
         cx.notify();
+    }
+
+    /// Say that something changed which the item pane shows but cannot see in this state, such as
+    /// a citation key in the database. The pane is drawn again after the next `cx.notify()`.
+    pub(super) fn item_pane_changed(&mut self) {
+        self.item_pane_revision = self.item_pane_revision.wrapping_add(1);
+    }
+
+    /// Turn the glow under the pointer on or off, and save it.
+    pub fn set_pointer_glow(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.pointer_glow = on;
+        self.apply_theme(cx);
     }
 
     /// Resets appearance customization to defaults while keeping `theme_mode` unchanged.
@@ -5362,6 +5388,17 @@ impl AppState {
         }
     }
 
+    /// Show what something other than this window wrote to the library file.
+    fn reload_changed_library(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bbt.invalidate_caches();
+            self.live_bib.invalidate_bidirectional_cache();
+            self.queue_missing_file_index(cx);
+        }
+        self.reload_all_async(cx);
+    }
+
     pub fn poll_service_events(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         self.flush_settings_on_quit(cx);
@@ -5456,6 +5493,7 @@ impl AppState {
                         cx,
                     );
                 }
+                ServiceEvent::SavedItemsUpdated => self.reload_changed_library(cx),
                 ServiceEvent::PdfThumbPrewarm { att_keys } => {
                     for att_key in att_keys {
                         self.queue_pdf_thumb_prewarm(att_key);
@@ -5607,13 +5645,7 @@ impl AppState {
 
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.bbt.invalidate_caches();
-                self.live_bib.invalidate_bidirectional_cache();
-                self.queue_missing_file_index(cx);
-            }
-            self.reload_all_async(cx);
+            self.reload_changed_library(cx);
             self.toast("Library updated externally", None, ToastKind::Info, cx);
         }
 
@@ -10194,6 +10226,19 @@ mod tests {
         let encoded = serde_json::to_string(&custom).expect("serialize prefs");
         let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
         assert!(!decoded.custom_titlebar);
+    }
+
+    #[test]
+    fn pointer_glow_is_off_in_older_preferences_and_reaches_the_theme() {
+        let mut old = serde_json::to_value(PersistedPrefs::default()).expect("prefs");
+        old.as_object_mut().unwrap().remove("pointer_glow");
+        let old: PersistedPrefs = serde_json::from_value(old).expect("older prefs");
+        assert!(!old.pointer_glow);
+
+        let mut st = AppState::open(None, true).expect("demo state");
+        assert!(!st.build_theme_tokens().glass.pointer_glow);
+        st.pointer_glow = true;
+        assert!(st.build_theme_tokens().glass.pointer_glow);
     }
 
     #[test]

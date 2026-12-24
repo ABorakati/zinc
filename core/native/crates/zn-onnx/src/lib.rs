@@ -4,8 +4,7 @@
 //! Hardware Execution Providers (all with automatic CPU fallback):
 //! - Windows (`x86_64` / `aarch64`): DirectML (DirectX 12 GPU/NPU)
 //! - macOS (`aarch64`): CoreML (Apple Neural Engine / Metal)
-//! - Linux (`x86_64`): WebGPU (Vulkan)
-//! - Other targets / fallback: multi-threaded CPU (`GraphOptimizationLevel::Level3`)
+//! - Linux / other targets / fallback: multi-threaded CPU (`GraphOptimizationLevel::Level3`)
 
 pub mod crop;
 pub mod embed;
@@ -14,9 +13,15 @@ pub mod table_formula;
 pub mod vision;
 
 use std::collections::HashMap;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(any(
+    target_os = "windows",
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 use ort::ep;
 use ort::environment::Environment;
 use ort::session::Session;
@@ -41,7 +46,7 @@ impl AcceleratorMode {
     pub fn parse(s: Option<&str>) -> Self {
         match s.map(str::trim) {
             Some("cpu" | "CPU") => Self::Cpu,
-            Some("gpu" | "GPU" | "directml" | "coreml" | "webgpu") => Self::Gpu,
+            Some("gpu" | "GPU" | "directml" | "coreml") => Self::Gpu,
             _ => Self::Auto,
         }
     }
@@ -63,12 +68,9 @@ pub fn capabilities() -> OnnxCapabilities {
     let (hw_ep, hw_label, supports_gpu) = (Some("directml"), "DirectML (GPU / NPU)", true);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let (hw_ep, hw_label, supports_gpu) = (Some("coreml"), "CoreML (Apple Neural Engine / Metal)", true);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let (hw_ep, hw_label, supports_gpu) = (Some("webgpu"), "WebGPU (Vulkan GPU)", true);
     #[cfg(not(any(
         target_os = "windows",
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
+        all(target_os = "macos", target_arch = "aarch64")
     )))]
     let (hw_ep, hw_label, supports_gpu) = (None, "CPU", false);
 
@@ -111,9 +113,45 @@ fn ort_err(msg: String) -> CoreError {
     CoreError::http(500, msg)
 }
 
+#[cfg(target_os = "windows")]
+const ORT_LIB_NAME: &str = "onnxruntime.dll";
+#[cfg(target_os = "linux")]
+const ORT_LIB_NAME: &str = "libonnxruntime.so";
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn resolve_ort_dylib_path(exe: Option<&Path>, env_override: Option<&OsStr>) -> Option<PathBuf> {
+    exe.map(|exe| exe.with_file_name(ORT_LIB_NAME))
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            env_override
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+}
+
+/// Load Microsoft's ONNX Runtime library (`onnxruntime.dll` on Windows, `libonnxruntime.so` on
+/// Linux): the file beside the program, else the absolute path in `ORT_DYLIB_PATH` (tests and
+/// development). Never by name alone: Windows has an older `onnxruntime.dll` of its own in
+/// System32, and Linux must not pick up an unrelated system copy. On Linux inside an AppImage,
+/// `std::env::current_exe()` resolves to the mounted `usr/bin/zinc-gpui`, beside `libonnxruntime.so`.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn ort_builder() -> Result<ort::environment::EnvironmentBuilder, String> {
+    let exe = std::env::current_exe().ok();
+    let env_path = std::env::var_os("ORT_DYLIB_PATH");
+    let path = resolve_ort_dylib_path(exe.as_deref(), env_path.as_deref())
+        .ok_or_else(|| format!("{ORT_LIB_NAME} is missing beside the program"))?;
+    ort::init_from(&path).map_err(|e| format!("could not load {}: {e}", path.display()))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[allow(clippy::unnecessary_wraps, reason = "same signature as the dynamic loader")]
+fn ort_builder() -> Result<ort::environment::EnvironmentBuilder, String> {
+    Ok(ort::init())
+}
+
 fn ensure_ort_env() -> CoreResult<&'static Environment> {
     let res = ORT_ENV.get_or_init(|| {
-        ort::init()
+        ort_builder()?
             .with_name("zinc-onnx")
             .build()
             .map_err(|e| format!("ort::init failed: {e}"))
@@ -172,16 +210,6 @@ fn build_session_with_ep(env: &Environment, key: &Path, use_gpu: bool, threads: 
         {
             match builder.with_execution_providers([
                 ep::CoreML::default().build(),
-                ep::CPU::default().build(),
-            ]) {
-                Ok(b) => builder = b,
-                Err(_) => return build_session_with_ep(env, key, false, threads),
-            }
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            match builder.with_execution_providers([
-                ep::WebGPU::default().build(),
                 ep::CPU::default().build(),
             ]) {
                 Ok(b) => builder = b,
@@ -534,5 +562,50 @@ mod tests {
         assert!(cap.native_repair_mlp);
         #[cfg(target_os = "windows")]
         assert_eq!(cap.hardware_ep, Some("directml"));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(cap.hardware_ep, None);
+            assert_eq!(cap.hardware_label, "CPU");
+            assert!(!cap.supports_gpu);
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn resolve_ort_dylib_path_prefers_sibling_and_rejects_bare_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "zn-onnx-dylib-path-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let fake_exe = dir.join("zinc-gpui");
+        let sibling = dir.join(ORT_LIB_NAME);
+
+        // Missing sibling and no env override -> None (caller turns into Err, not a panic).
+        assert_eq!(resolve_ort_dylib_path(Some(&fake_exe), None), None);
+        // Bare or relative ORT_DYLIB_PATH is never accepted.
+        assert_eq!(
+            resolve_ort_dylib_path(Some(&fake_exe), Some(OsStr::new(ORT_LIB_NAME))),
+            None
+        );
+        assert_eq!(
+            resolve_ort_dylib_path(Some(&fake_exe), Some(OsStr::new("./libonnxruntime.so"))),
+            None
+        );
+        // Absolute ORT_DYLIB_PATH is used when sibling is absent.
+        let abs_override = dir.join("override").join(ORT_LIB_NAME);
+        assert_eq!(
+            resolve_ort_dylib_path(Some(&fake_exe), Some(abs_override.as_os_str())),
+            Some(abs_override.clone())
+        );
+        // Once the sibling file exists beside the executable, it wins over ORT_DYLIB_PATH.
+        std::fs::write(&sibling, b"").expect("create fake sibling");
+        assert_eq!(
+            resolve_ort_dylib_path(Some(&fake_exe), Some(abs_override.as_os_str())),
+            Some(sibling)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

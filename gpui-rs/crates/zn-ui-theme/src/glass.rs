@@ -15,7 +15,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::{
-    canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, size, App, Background,
+    canvas, div, linear_color_stop, linear_gradient, point, px, rgb, rgba, size, AnyElement, App, Background,
     Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, Div, ElementId, HitboxBehavior, Hsla,
     IntoElement, MouseMoveEvent, ParentElement, Pixels, Point,
     StatefulInteractiveElement, Styled, Window,
@@ -135,6 +135,8 @@ pub struct GlassTokens {
     pub glow: Hsla,
     /// Ring around the selected item card.
     pub row_selected_ring: Hsla,
+    /// Whether the spotlight is drawn at all (Settings > Appearance > Pointer glow).
+    pub pointer_glow: bool,
     /// Opacity the spotlight has at its centre when fully shown (0 to 1).
     pub glow_peak: f32,
     /// Quieter spotlight for sidebar rows.
@@ -202,6 +204,7 @@ impl GlassTokens {
                 menu_row_hover: rgba(0xFFFFFF14).into(),
                 glow: rgb(0xFFFFFF).into(),
                 row_selected_ring: rgba(0xFFFFFF4D).into(),
+                pointer_glow: false,
                 glow_peak: 0.05,
                 sidebar_glow_peak: 0.025,
                 glow_radius: 180.,
@@ -233,6 +236,7 @@ impl GlassTokens {
                 // faint warm shadow under the pointer instead.
                 glow: rgb(0x2A2824).into(),
                 row_selected_ring: rgba(0x2A282447).into(),
+                pointer_glow: false,
                 glow_peak: 0.06,
                 sidebar_glow_peak: 0.03,
                 glow_radius: 180.,
@@ -567,6 +571,9 @@ type SharedGlow = Rc<RefCell<GlowShared>>;
 /// over the element or the fade runs; nothing runs while idle. With GPUI's reduce-motion
 /// setting on, the spotlight is not drawn at all.
 ///
+/// Each of these redraws draws the whole pane, so the spotlight is off unless
+/// [`GlassTokens::pointer_glow`] is set. The hover fill of the row does not depend on it.
+///
 /// The parent MUST be a stateful element (it has an `.id(...)`), because the fade state lives
 /// under the parent's id.
 pub fn glow_layer(theme: &ThemeTokens) -> impl IntoElement {
@@ -583,8 +590,12 @@ pub fn sidebar_glow_layer(theme: &ThemeTokens, radius: f32) -> impl IntoElement 
     glow_layer_with_peak(theme, radius, theme.glass.sidebar_glow_peak)
 }
 
-fn glow_layer_with_peak(theme: &ThemeTokens, radius: f32, peak: f32) -> impl IntoElement {
+fn glow_layer_with_peak(theme: &ThemeTokens, radius: f32, peak: f32) -> AnyElement {
     let glass = theme.glass;
+    if !glass.pointer_glow {
+        // Out of the layout, as the canvas below is.
+        return div().absolute().into_any_element();
+    }
     canvas(
         move |bounds, window, _cx| {
             let shared: SharedGlow =
@@ -603,6 +614,7 @@ fn glow_layer_with_peak(theme: &ThemeTokens, radius: f32, peak: f32) -> impl Int
     )
     .absolute()
     .inset_0()
+    .into_any_element()
 }
 
 fn paint_glow(

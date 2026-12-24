@@ -2001,6 +2001,18 @@ impl ReaderView {
                     })
                     .child(status),
             )
+            .children((is_error && !ra.saw_words && self.can_offer_recognition()).then(|| {
+                zn_ui_theme::button(
+                    "reader-read-aloud-recognise",
+                    "Recognise text",
+                    None,
+                    zn_ui_theme::ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .debug_selector(|| "reader-read-aloud-recognise".into())
+                .on_click(cx.listener(|this, _, _, cx| this.offer_recognition(cx)))
+            }))
             .child(autoscroll)
             .child(
                 icon_button("reader-read-aloud-settings", "settings", 26., 13., false, false, theme)

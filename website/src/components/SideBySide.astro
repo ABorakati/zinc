@@ -1,0 +1,63 @@
+---
+// Films of Zotero and Zinc doing the same job in real time. A film plays when it scrolls into view, then the next one follows; with
+// reduced motion nothing starts by itself. The player's own controls would cover the clocks, so they are only there without JS.
+import Icon from "./Icon.astro";
+
+const base = import.meta.env.BASE_URL;
+const clips = [
+	{ id: "open", label: "Opening", icon: "app-window", text: "Opening a library of 12,000 papers. Zinc shows it after 1.1 s and Zotero after 5.7 s." },
+	{ id: "search", label: "Searching", icon: "search", text: "Typing \u201ctransplantation\u201d into the search box. Zinc shows the results 1.4 s after the first letter and Zotero after 2.1 s." },
+];
+---
+<div class="films" data-films>
+	<div class="films-top">
+		<div class="seg" role="group" aria-label="Film">
+			{clips.map((c, i) => <button type="button" aria-pressed={i === 0 ? "true" : "false"} data-film={c.id}><Icon name={c.icon} size={17} />{c.label}</button>)}
+		</div>
+		<button type="button" class="text-btn" data-toggle hidden>Play</button>
+	</div>
+	{clips.map((c, i) => (
+		<figure class="film" data-panel={c.id} hidden={i !== 0}>
+			<video muted playsinline controls preload="none" width="1918" height="736" poster={`${base}screenshots/film-${c.id}.webp`} aria-label={`${c.text} No sound.`}>
+				<source src={`${base}screenshots/film-${c.id}.mp4`} type="video/mp4" />
+			</video>
+			<figcaption>{c.text}</figcaption>
+		</figure>
+	))}
+</div>
+
+<script>
+	for (const films of document.querySelectorAll<HTMLElement>("[data-films]")) {
+		const buttons = [...films.querySelectorAll<HTMLButtonElement>("[data-film]")];
+		const panels = [...films.querySelectorAll<HTMLElement>("[data-panel]")];
+		const toggle = films.querySelector<HTMLButtonElement>("[data-toggle]")!;
+		const video = (i: number) => panels[i].querySelector("video")!;
+		let at = 0;
+		const label = () => (toggle.textContent = !video(at).paused ? "Pause" : video(at).ended ? "Play again" : "Play");
+		toggle.hidden = false;
+		toggle.addEventListener("click", () => (video(at).paused ? video(at).play().catch(() => {}) : video(at).pause()));
+		panels.forEach((_, i) => {
+			video(i).controls = false;
+			for (const e of ["play", "pause", "ended"]) video(i).addEventListener(e, label);
+		});
+		const show = (i: number, play: boolean) => {
+			video(at).pause();
+			at = i;
+			buttons.forEach((b, n) => b.setAttribute("aria-pressed", String(n === i)));
+			panels.forEach((p, n) => (p.hidden = n !== i));
+			label();
+			if (!play) return;
+			video(i).currentTime = 0;
+			video(i).play().catch(() => {}); // the browser may refuse; the controls are still there
+		};
+		buttons.forEach((b, i) => b.addEventListener("click", () => show(i, true)));
+		if (matchMedia("(prefers-reduced-motion: reduce)").matches || !("IntersectionObserver" in window)) continue;
+		panels.forEach((_, i) => i + 1 < panels.length && video(i).addEventListener("ended", () => show(i + 1, true)));
+		const seen = new IntersectionObserver((entries) => {
+			if (!entries.some((e) => e.isIntersecting)) return;
+			seen.disconnect();
+			show(at, true);
+		}, { threshold: 0.6 });
+		seen.observe(films);
+	}
+</script>

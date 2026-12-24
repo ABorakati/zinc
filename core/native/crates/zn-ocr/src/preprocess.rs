@@ -771,6 +771,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_skewed_page_is_read_line_by_line() {
+        // Two words on each of two lines, on an upright page that maps back to one turned by
+        // two degrees: there the end of the first line lies below the start of the second.
+        let (sin, cos) = 2.0_f64.to_radians().sin_cos();
+        let back = InverseTransform { a: cos, b: sin, c: -sin, d: cos, e: 0.0, f: 0.0 };
+        let word = |text: &str, x: f64, y: f64, line| crate::OcrWord {
+            text: text.to_owned(),
+            pixel_quad: [[x, y], [x + 60.0, y], [x + 60.0, y + 12.0], [x, y + 12.0]],
+            norm_rect: [0.0; 4],
+            confidence: 1.0,
+            line_index: line,
+        };
+        let mut words = vec![
+            word("one", 20.0, 40.0, 0),
+            word("two", 920.0, 40.0, 0),
+            word("three", 20.0, 58.0, 1),
+            word("four", 920.0, 58.0, 1),
+        ];
+        let text = crate::in_reading_order(&mut words, 0.45, (1000, 200), &back, (1000, 200));
+        assert_eq!(text, "one two\nthree four");
+        assert!(words[1].pixel_quad[0][1] > words[2].pixel_quad[0][1], "mapped back, skewed");
+    }
+
     fn sheared_lines(degrees: f64) -> OwnedRgba {
         let (w, h) = (320u32, 140u32);
         let mut img = solid(w, h, 255);

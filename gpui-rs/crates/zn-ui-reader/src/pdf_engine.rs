@@ -503,6 +503,7 @@ impl PdfDocumentData {
     /// come back empty; indexes past the end are left out. Slow for many pages: call it off
     /// the UI thread.
     pub fn words_of_pages(&self, pages: &[usize]) -> Vec<(usize, Vec<TextWord>)> {
+        // Words a page already has here count: recognised text may not be in the file.
         if pages.is_empty() || self.bytes.is_empty() {
             return Vec::new();
         }
@@ -524,12 +525,15 @@ impl PdfDocumentData {
             if !pages.contains(&idx) {
                 continue;
             }
-            let words = match catch_unwind(AssertUnwindSafe(|| extract_page_words(page, &cache))) {
-                Ok(w) => w,
-                Err(_) => {
-                    cache = InterpreterCache::new();
-                    Vec::new()
-                }
+            let words = match self.page_words.get(idx).filter(|words| !words.is_empty()) {
+                Some(known) => known.clone(),
+                None => match catch_unwind(AssertUnwindSafe(|| extract_page_words(page, &cache))) {
+                    Ok(w) => w,
+                    Err(_) => {
+                        cache = InterpreterCache::new();
+                        Vec::new()
+                    }
+                },
             };
             out.push((idx, words));
             if out.len() == pages.len() {
@@ -537,6 +541,48 @@ impl PdfDocumentData {
             }
         }
         out
+    }
+
+    /// Fill in the words of `pages` past [`OPEN_WORD_PAGES`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn load_words(&mut self, pages: &[usize]) {
+        for (page, words) in self.words_of_pages(pages) {
+            if let (Some(slot), Some(text)) = (self.page_words.get_mut(page), self.page_texts.get_mut(page)) {
+                *text = words_to_plain_text(&words);
+                *slot = words;
+            }
+        }
+    }
+
+    /// This document with `added` words after each page's own: recognised text that is not in
+    /// the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_words(&self, added: Vec<(usize, Vec<TextWord>)>) -> Self {
+        let pages: Vec<usize> = added.iter().map(|(page, _)| *page).collect();
+        let mut own: HashMap<usize, Vec<TextWord>> = self.words_of_pages(&pages).into_iter().collect();
+        let mut page_words = self.page_words.clone();
+        let mut page_texts = self.page_texts.clone();
+        for (page, mut words) in added {
+            let mut all = own.remove(&page).unwrap_or_default();
+            let after = all.iter().map(|word| word.line + 1).max().unwrap_or(0);
+            for word in &mut words {
+                word.line += after;
+            }
+            all.append(&mut words);
+            if let (Some(slot), Some(text)) = (page_words.get_mut(page), page_texts.get_mut(page)) {
+                *text = words_to_plain_text(&all);
+                *slot = all;
+            }
+        }
+        Self {
+            bytes: Arc::clone(&self.bytes),
+            is_demo: self.is_demo,
+            page_dims: self.page_dims.clone(),
+            page_words,
+            page_texts,
+            outline: self.outline.clone(),
+            annotations: self.annotations.clone(),
+        }
     }
 
     /// Load a PDF from the in-memory PDF registry or disk bytes, falling back cleanly to a
@@ -1765,81 +1811,14 @@ impl crate::tile_cache::TileBackend for PdfTileBackend {
     }
 }
 
-/// Run in-process OCR (`zn_ocr::recognize_page`) on one PDF page (rendered at ~200 DPI) and return
-/// `(reader_text_words, ocr_result, embeddable_type3_layer_spec)`.
-pub fn ocr_pdf_page(
-    bytes: &Arc<Vec<u8>>,
-    page_index: usize,
-    password: Option<&str>,
-) -> anyhow::Result<(
-    Vec<TextWord>,
-    zn_ocr::OcrPageResult,
-    zn_pdf_annot::OcrPageLayerSpec,
-)> {
-    let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
-    let pdf = parse_pdf(Arc::clone(bytes), resolved_pw.as_deref())
-        .map_err(|e| anyhow::anyhow!("cannot open PDF for OCR: {e}"))?;
-    let page = pdf
-        .pages()
-        .get(page_index)
-        .ok_or_else(|| anyhow::anyhow!("page index {page_index} out of bounds"))?;
-    let (pw, ph) = page.render_dimensions();
-    let dpi = 200.0_f32;
-    let scale = dpi / 72.0;
-    let (w, h, bgra) = rasterize_page_bgra_with_password(
-        bytes,
-        page_index,
-        scale,
-        0,
-        PageAppearance::Normal,
-        resolved_pw.as_deref(),
-    )
-    .ok_or_else(|| anyhow::anyhow!("failed to rasterize page {} for OCR", page_index + 1))?;
-
-    let mut opts = zn_ocr::OcrOptions::default();
-    opts.preprocess.deskew = true;
-    let ocr = zn_ocr::recognize_page(
-        zn_ocr::OcrImageRef {
-            data: &bgra,
-            width: w,
-            height: h,
-            format: zn_ocr::RasterPixelFormat::Bgra8,
-            dpi,
-        },
-        &opts,
-        None,
-    )
-    .map_err(|e| anyhow::anyhow!("OCR failed on page {}: {e}", page_index + 1))?;
-
-    let text_words: Vec<TextWord> = ocr
-        .words
-        .iter()
-        .map(|word| TextWord {
-            text: word.text.clone(),
-            x: word.norm_rect[0],
-            y: word.norm_rect[1],
-            w: word.norm_rect[2],
-            h: word.norm_rect[3],
-            line: word.line_index,
-            vertical: false,
-        })
-        .collect();
-
-    let t3 = zn_ocr::build_type3_ocr_layer(f64::from(pw), f64::from(ph), w, h, &ocr.words);
-    let layer_spec = zn_pdf_annot::OcrPageLayerSpec {
-        page_index,
-        fonts: t3
-            .fonts
-            .into_iter()
-            .map(|f| zn_pdf_annot::OcrFontSpec {
-                resource_name: f.resource_name,
-                glyph_count: f.glyph_count,
-                to_unicode_cmap: f.to_unicode_cmap,
-            })
-            .collect(),
-        content_stream: t3.content_stream,
-    };
-    Ok((text_words, ocr, layer_spec))
+/// The parsed document behind `bytes`, with the password it was unlocked with; `None` when it
+/// cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parsed_pdf(bytes: &Arc<Vec<u8>>) -> Option<Arc<Pdf>> {
+    let password = resolve_password(bytes, None).map(Cow::into_owned);
+    catch_unwind(AssertUnwindSafe(|| get_or_parse_pdf(bytes, password.as_deref())))
+        .ok()?
+        .ok()
 }
 
 /// Rasterize one PDF page at `scale` (device px / pt) with `rotation`, `appearance`, and an
@@ -4985,6 +4964,46 @@ mod tests {
             Err(PdfLoadError::Other(_))
         ));
         assert!(PdfDocumentData::from_bytes(b"not a valid pdf".to_vec()).is_err());
+    }
+
+    #[test]
+    fn recognised_text_goes_into_a_password_protected_pdf() {
+        let password = Some("zinc-secret");
+        let encrypted = Arc::new(build_rc4_encrypted_test_pdf("zinc-secret"));
+        let source = zn_ocr::page::open_for_recognition(&encrypted, password).unwrap();
+        // A recogniser that finds one word near the foot of the page, clear of its text.
+        let page = zn_ocr::page::recognise_page(
+            &source.pdf,
+            0,
+            100.0,
+            &zn_ocr::OcrOptions::default(),
+            |image, _| {
+                let (w, h) = (f64::from(image.width), f64::from(image.height));
+                let [left, top, right, bottom] = [0.2 * w, 0.8 * h, 0.5 * w, 0.83 * h];
+                Ok(zn_ocr::OcrPageResult {
+                    backend_used: "fake".to_owned(),
+                    width: image.width,
+                    height: image.height,
+                    text: "Zanzibar".to_owned(),
+                    words: vec![zn_ocr::OcrWord {
+                        text: "Zanzibar".to_owned(),
+                        pixel_quad: [[left, top], [right, top], [right, bottom], [left, bottom]],
+                        norm_rect: [0.2, 0.8, 0.3, 0.03],
+                        confidence: 1.0,
+                        line_index: 0,
+                    }],
+                    skew_degrees: 0.0,
+                })
+            },
+        )
+        .unwrap();
+        let layer = page.layer.expect("a layer for the word");
+        let updated =
+            zn_pdf_annot::embed_ocr_text_layers(&encrypted, &[layer], password).unwrap();
+        let doc = PdfDocumentData::from_bytes_with_password(updated, password)
+            .expect("the saved PDF still opens with its password");
+        assert!(doc.page_words[0].iter().any(|w| w.text == "Zanzibar"), "{:?}", doc.page_texts);
+        assert!(!doc.search_document("Confidential Research").is_empty());
     }
 
     #[test]

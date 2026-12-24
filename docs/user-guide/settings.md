@@ -41,6 +41,7 @@ Applied live, with an inline preview showing the item-pane header, a group heade
 | Corner style | Corner radius across panels, cards, buttons, and inputs. | **Rounded**, Subtle, Sharp |
 | Custom theme JSON | Expand to copy, paste, import (`.json`), export (`.json`), or clear full custom theme overrides with separate `light` and `dark` hex colour maps. | None |
 | Elastic scrolling | Rubber-band overscroll bounce on lists and panes. | **On** |
+| Pointer glow | A soft glow that follows the pointer over items, sidebar rows and menus. It uses more battery while you move the mouse. | **Off** |
 | Reset appearance (button: **Reset**) | Resets surface palette, colour scheme, fonts, text size, card/header surfaces, contrast, corners, and custom theme JSON to defaults (keeping Light/Dark/System mode). | |
 
 ### Sidebars
@@ -87,7 +88,7 @@ Shown at the top of **Settings > General**. Compatible with Zotero `#6012` (`bek
 | --- | --- | --- |
 | Enable semantic & hybrid search | Combine keyword matching with local vector similarity to find papers by meaning in the Library, New Tab page, and the Item Pane's **Similar** tab. Turning it off hides Semantic mode while preserving stored vectors on disk so re-enabling resumes immediately. | **On** |
 | Include PDF full-text chunks | Embed titles, abstracts, tags, and notes by default (~0.3 MB per 1,000 papers); turn on to also chunk and embed PDF full text. | Off |
-| Download ONNX Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` asynchronously in the background for local neural embeddings with automatic GPU/NPU acceleration (DirectML on Windows, CoreML on macOS Apple Silicon, WebGPU/Vulkan on Linux) and CPU fallback. | On demand (built-in fast local SIMD search works immediately before download) |
+| Download ONNX Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` asynchronously in the background for local neural embeddings, using hardware acceleration where available (DirectML on Windows, CoreML on macOS Apple Silicon) and the processor on Linux (and as a fallback elsewhere). | On demand (built-in fast local SIMD search works immediately before download) |
 | Rebuild Index (button) | Re-embeds new or changed items in the background without blocking the interface. | |
 
 ### Window
@@ -140,6 +141,7 @@ Defaults of the PDF reader, used when a document is opened for the first time. S
 | Side panel on open | Outline and thumbnails. | **As I left it**, Always open, Always closed |
 | Scroll mode | How the pages are laid out. Change it for one document in the reader's View menu. | **Vertical scrolling**, Horizontal scrolling, Wrapped scrolling |
 | Page spreads | Show two pages side by side, like an open book. | **No spreads**, Odd spreads (1-2, 3-4...), Even spreads (1 alone, then 2-3, 4-5...) |
+| Text recognition download | Reads the text of [scanned pages](reader.md#scanned-pages). Needed on Linux; Windows and macOS recognise text themselves. Reads Latin-script languages, Greek, Chinese and Japanese. Not in the web version. | **Not installed**; **Download** (about 31 MB) or **Remove** |
 | Restore reader defaults (button: **Restore defaults**) | Resets the reader options above. | |
 
 ### Reading view

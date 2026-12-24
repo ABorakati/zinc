@@ -24,7 +24,7 @@ pub const DERIVED_ID_PREFIX: &str = "zn-pdf-";
 pub use atomic::atomic_write_verified_pdf;
 pub use pages::{
     OcrFontSpec, OcrPageLayerSpec, crop_pages, delete_pages, embed_ocr_text_layers, extract_pages,
-    merge_pdfs, rotate_pages, split_pdf,
+    merge_pdfs, rotate_pages, split_pdf, without_ocr_layers,
 };
 
 use serde::{Deserialize, Deserializer, Serialize};
@@ -175,7 +175,35 @@ pub fn sync_pdf_annotations(
 
 /// Check whether a PDF contains any digital signature field (`/FT /Sig` or `/Perms /DocMDP`).
 pub fn has_digital_signature(pdf_bytes: &[u8]) -> bool {
-    read::has_digital_signature(pdf_bytes)
+    read::has_digital_signature(pdf_bytes, None)
+}
+
+/// Why a text layer must not be written into a PDF file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextLayerRefusal {
+    /// The file is digitally signed, or has a box waiting for a signature.
+    Signed,
+    /// The file is encrypted and does not allow changes, or cannot be opened for writing.
+    Protected,
+}
+
+/// Why the pages of `pdf_bytes` must be left as they are, `None` when a text layer may be added.
+pub fn text_layer_refusal(pdf_bytes: &[u8], password: Option<&str>) -> Option<TextLayerRefusal> {
+    // A signature's `/ByteRange` is always written out plainly, so this finds it in a file whose
+    // objects cannot be read.
+    if pdf_bytes.windows(10).any(|w| w == b"/ByteRange")
+        || read::has_digital_signature(pdf_bytes, password)
+    {
+        return Some(TextLayerRefusal::Signed);
+    }
+    let Ok(doc) = read::PdfDocument::parse_with_password(pdf_bytes, password) else {
+        return Some(TextLayerRefusal::Protected);
+    };
+    // Bit 4 of `/P` is permission to change the contents; the owner password overrides it.
+    let forbidden = doc.security.as_ref().is_some_and(|security| {
+        security.auth() != crypt::AuthRole::Owner && security.dict().p & 0x8 == 0
+    });
+    forbidden.then_some(TextLayerRefusal::Protected)
 }
 
 /// Coarse JSON entry point: read annotations and serialize [`ImportAnnotationsResult`].

@@ -51,6 +51,30 @@ fn reader_demo_paragraph_under_reporting_standards_is_one_paragraph() {
 }
 
 #[test]
+fn reader_demo_references_are_numbered_once_with_their_second_lines() {
+    let (_, blocks) = demo_pages_and_blocks();
+    let references: Vec<(usize, &str)> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ReflowBlock::ReferenceListItem { index, text, .. } => Some((*index, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    let numbers: Vec<usize> = references.iter().map(|r| r.0).collect();
+    assert_eq!(numbers, (1..=18).collect::<Vec<_>>(), "{references:?}");
+    assert_eq!(
+        references[12].1,
+        "Topol EJ. High-performance medicine: the convergence of human and artificial \
+         intelligence. Nat Med. 2019;25(1):44–56."
+    );
+    assert_eq!(
+        references[13].1,
+        "Schulz KF, Altman DG, Moher D. CONSORT 2010 statement: updated guidelines for reporting \
+         parallel group randomised trials. BMJ. 2010;340:c332."
+    );
+}
+
+#[test]
 fn reader_demo_headings_on_every_page_stay_headings() {
     let (page_count, blocks) = demo_pages_and_blocks();
     assert_eq!(page_count, 3, "the demo article has three pages");

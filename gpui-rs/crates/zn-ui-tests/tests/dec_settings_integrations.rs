@@ -812,6 +812,19 @@ fn about_embedded_rust_crates_metadata_lists_mit_and_apache_licenses() {
     assert!(has_apache, "expected Apache-2.0 entries");
 }
 
+#[gpui::test]
+fn the_pointer_glow_is_off_until_chosen_and_is_kept(cx: &mut TestAppContext) {
+    let rig = open_settings_rig(cx, "settings-pointer-glow", "appearance", |_| {});
+    let glow = |cx: &gpui::App| cx.global::<zn_ui_theme::ThemeTokens>().glass.pointer_glow;
+    assert!(!rig.cx.read(glow));
+    rig.state.update(rig.cx, |s, cx| s.set_pointer_glow(true, cx));
+    assert!(rig.cx.read(glow));
+
+    let reopened = AppState::open(Some(rig.fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen");
+    assert!(reopened.pointer_glow);
+}
+
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn the_touchpad_scrolling_speed_applies_at_once_and_is_kept(cx: &mut TestAppContext) {

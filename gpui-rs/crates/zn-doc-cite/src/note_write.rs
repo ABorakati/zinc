@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime};
 
 use zn_base::util::format_iso_utc;
 
-use crate::doc_watch_service::{fnv1a_hash, metadata_stamp};
+use crate::doc_watch_service::{atomic_write_bytes, fnv1a_hash, metadata_stamp};
 
 /// How long the replaced file is kept at least, to catch a program that still writes into it.
 pub const KEEP_DISPLACED_MS: u64 = 10_000;
@@ -126,7 +126,8 @@ impl Displaced {
     fn set_checked(&mut self) {
         if self.unchecked.take().is_some()
             && let Some(note) = &self.note
-            && let Err(err) = fs::write(note_name_file(&self.file), note_name_text(note, None))
+            && let Err(err) =
+                atomic_write_bytes(&note_name_file(&self.file), &note_name_text(note, None))
         {
             log::debug!("cite watch: {}: {err}", self.file.display());
         }
@@ -312,7 +313,11 @@ impl NoteWriter {
         if text == fs::read_to_string(&list).unwrap_or_default() {
             return;
         }
-        let written = if text.is_empty() { fs::remove_file(&list) } else { fs::write(&list, text) };
+        let written = if text.is_empty() {
+            fs::remove_file(&list)
+        } else {
+            make_private_dir(own).and_then(|()| atomic_write_bytes(&list, text.as_bytes()).map(drop))
+        };
         if let Err(err) = written {
             log::warn!("cite watch: cannot write {}: {err}", list.display());
         }
@@ -533,6 +538,9 @@ impl NoteWriter {
             Ok(true) => {
                 displaced.set_checked();
                 return true;
+            }
+            Ok(false) if displaced.note.is_none() => {
+                "Zinc was stopped while it updated a note, and cannot tell which one"
             }
             Ok(false) => "another program put a different text there while Zinc updated it",
             Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -2698,6 +2706,44 @@ mod tests {
             assert!(next.notices().is_empty() && dir.originals().is_empty(), "{stage}");
             assert_eq!(fs::read_to_string(dir.note()).unwrap(), before);
         }
+    }
+
+    /// Zinc can be killed at any moment, so a file it needs at the next start is never emptied first.
+    #[test]
+    fn what_the_next_run_reads_is_replaced_in_one_step() {
+        let dir = Dir::new();
+        fs::write(dir.note(), "as read").unwrap();
+        let mut writer = dir.writer();
+        assert!(matches!(replace(&mut writer, &dir.note()), Ok(Replaced::Done(_))));
+        let record = note_name_file(&left_behind_in(&data_dir(&dir))[0]);
+        let whole = fs::read_to_string(&record).unwrap();
+        // Still the file from before the second change, whatever has its name by then.
+        let mut before = File::open(&record).unwrap();
+        let note = dir.note();
+        let again = Change { expected: b"new", new: b"newer", ..change(&note) };
+        assert!(matches!(writer.replace(&again, || Some(())), Ok(Replaced::Done(_))));
+        assert_ne!(fs::read_to_string(&record).unwrap(), whole, "the check was not written down");
+        let mut seen = String::new();
+        before.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, whole);
+    }
+
+    #[test]
+    fn nobody_is_blamed_when_the_note_is_not_known() {
+        let dir = Dir::new();
+        fs::write(dir.note(), "as read").unwrap();
+        let mut writer = dir.writer();
+        assert!(matches!(replace(&mut writer, &dir.note()), Ok(Replaced::Done(_))));
+        fs::write(note_name_file(&left_behind_in(&data_dir(&dir))[0]), "").unwrap();
+        std::mem::forget(writer);
+        let mut next = dir.writer();
+        next.adopt_own(0);
+        let told = next.settle(KEEP_DISPLACED_MS, |_| Some(()));
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("cannot tell which one"), "{told:?}");
+        assert!(!told[0].contains("another program"), "{told:?}");
+        assert_eq!(dir.originals(), ["as read", "as read"]);
+        assert_eq!(fs::read_to_string(dir.note()).unwrap(), "new");
     }
 
     /// Runs only as the child of the next test.

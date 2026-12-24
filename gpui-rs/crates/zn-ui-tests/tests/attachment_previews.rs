@@ -9,7 +9,8 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext, point, px, size,
+    AppContext as _, Entity, IntoElement, ScrollDelta, ScrollWheelEvent, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
@@ -77,11 +78,17 @@ fn write_file(fixture: &TempLibraryFixture, name: &str, bytes: &[u8]) -> String 
 struct Rig<'a> {
     cx: &'a mut VisualTestContext,
     view: Entity<ItemPaneView>,
+    state: Entity<AppState>,
     _fixture: TempLibraryFixture,
     _env: EnvIsolationGuard,
 }
 
 fn rig<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
+    rig_with_collapsed(cx, None)
+}
+
+/// The item pane with the article selected; `collapsed` is a section that is closed from the start.
+fn rig_with_collapsed<'a>(cx: &'a mut TestAppContext, collapsed: Option<&str>) -> Rig<'a> {
     let fixture = TempLibraryFixture::seeded("attachment-previews").expect("fixture");
     let env = EnvIsolationGuard::enter(Some(&fixture));
 
@@ -102,16 +109,17 @@ fn rig<'a>(cx: &'a mut TestAppContext) -> Rig<'a> {
     let long = write_file(&fixture, "long.pdf", &make_pdf(6));
     seed_attachment(&fixture, LONG, "application/pdf", "long.pdf", &long);
 
-    let app_state =
+    let mut app_state =
         AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app_state.collapsed_itempane_sections.extend(collapsed.map(str::to_owned));
     cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
     let (view, vcx) = cx.add_window_view(move |_, cx| ItemPaneView::new(st, cx));
     // A narrow pane, narrower than the widest a fitted page gets.
     vcx.simulate_resize(size(px(520.), px(1200.)));
-    let mut r = Rig { cx: vcx, view, _fixture: fixture, _env: env };
-    r.state_select(&state);
+    let mut r = Rig { cx: vcx, view, state, _fixture: fixture, _env: env };
+    r.select_article();
     r
 }
 
@@ -127,8 +135,16 @@ impl Rig<'_> {
         self.redraw();
     }
 
-    fn state_select(&mut self, state: &Entity<AppState>) {
-        state.update(self.cx, |s, cx| {
+    /// Lets time pass without drawing: the pane has to ask for its own redraws.
+    fn settle_untouched(&mut self) {
+        for _ in 0..8 {
+            self.cx.executor().advance_clock(Duration::from_millis(50));
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn select_article(&mut self) {
+        self.state.update(self.cx, |s, cx| {
             let idx = s.items.iter().position(|it| it.key == PARENT).unwrap_or(0);
             s.select_item(PARENT.to_owned(), idx, false, false, cx);
         });
@@ -172,6 +188,15 @@ impl Rig<'_> {
     fn scroll_to(&mut self, y: f32) {
         self.cx.read(|cx| self.view.read(cx).test_scroll_pdf_preview(LONG, y));
         self.settle_n(6);
+    }
+
+    /// Scroll the pane down to the long PDF.
+    fn show_long_pdf(&mut self) {
+        let strip = self.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+        let body = self.cx.debug_bounds("ip-scroll-body").expect("the pane");
+        let down = f32::from(strip.top() - body.top());
+        self.cx.read(|cx| self.view.read(cx).test_scroll_body(down));
+        self.settle_n(8);
     }
 
     fn scrolled(&self) -> f32 {
@@ -264,13 +289,54 @@ fn a_file_that_comes_back_is_previewed_the_next_time_the_item_is_shown(cx: &mut 
         s.select_item(seed_keys::ITEM_NEJM.to_owned(), idx, false, false, cx);
     });
     r.settle();
-    r.state_select(&state);
+    r.select_article();
     assert_ne!(r.kind("ATTGONE1"), Some("missing"), "the file is there now");
+}
+
+#[gpui::test]
+fn the_pages_of_a_pdf_are_drawn_once_it_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    assert_eq!(r.kind(LONG), Some("pdf"));
+    r.settle_untouched();
+    assert!(r.cached().is_empty(), "drawn while out of view: {:?}", r.cached());
+
+    // Small turns of the mouse wheel until the strip is near enough to load (300 px below), then
+    // nothing. The draw that notices this is too late to load the page: the pane has to ask for
+    // another draw itself. A further turn would hide that it did not.
+    let body = r.cx.debug_bounds("ip-scroll-body").expect("the pane");
+    let mut turns = 0;
+    while r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip").top()
+        >= body.bottom() + px(300.)
+    {
+        turns += 1;
+        assert!(turns < 200, "the strip never came into view");
+        r.cx.simulate_event(ScrollWheelEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+    }
+    r.settle_untouched();
+    assert!(r.cached().contains(&0), "the first page is drawn: {:?}", r.cached());
+}
+
+#[gpui::test]
+fn a_collapsed_attachments_section_loads_its_files_when_it_is_opened(cx: &mut TestAppContext) {
+    let mut r = rig_with_collapsed(cx, Some("attachments"));
+    assert_eq!(r.kind(LONG), None, "loaded while collapsed");
+
+    r.state.update(r.cx, |s, cx| {
+        s.collapsed_itempane_sections.remove("attachments");
+        cx.notify();
+    });
+    r.settle_untouched();
+    assert_eq!(r.kind(LONG), Some("pdf"));
 }
 
 #[gpui::test]
 fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestAppContext) {
     let mut r = rig(cx);
+    r.show_long_pdf();
     r.fit(true);
     assert_eq!(r.kind(LONG), Some("pdf"));
     let (_, first, last, pages) = r.strip();
@@ -302,6 +368,7 @@ fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestA
 #[gpui::test]
 fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
     let mut r = rig(cx);
+    r.show_long_pdf();
     r.fit(true);
     let pane = r.pane_width();
     let (fitted, ..) = r.strip();

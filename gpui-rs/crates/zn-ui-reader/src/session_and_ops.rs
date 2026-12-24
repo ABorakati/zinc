@@ -63,6 +63,8 @@ pub struct ReaderSession {
     /// `(page, word)` where Read Aloud last was, to carry on from there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_aloud_at: Option<(usize, usize)>,
+    /// The bar that offers to recognise scanned pages was closed, or has done its work.
+    pub text_bar_dismissed: bool,
 }
 
 impl ReaderSession {
@@ -117,6 +119,7 @@ impl Default for ReaderSession {
             reading_font_size: 17.0,
             reading_measure: 720.0,
             read_aloud_at: None,
+            text_bar_dismissed: false,
         }
     }
 }
@@ -965,6 +968,7 @@ mod tests {
             reading_font_size: 19.0,
             reading_measure: 860.0,
             read_aloud_at: Some((3, 41)),
+            text_bar_dismissed: true,
         };
 
         let json = serde_json::to_string_pretty(&original).expect("serialize ReaderSession");

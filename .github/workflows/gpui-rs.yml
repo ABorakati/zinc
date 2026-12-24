@@ -509,6 +509,22 @@ jobs:
           worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
           echo "path=$worker" >> "$GITHUB_OUTPUT"
 
+      - name: Fetch ONNX Runtime (Windows loads it at run time)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "onnxruntime"
+          ./gpui-rs/scripts/fetch-onnxruntime.ps1 -Into $dir
+          "ORT_DYLIB_PATH=$dir\onnxruntime.dll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Fetch ONNX Runtime (Linux loads it at run time)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/onnxruntime"
+          bash gpui-rs/scripts/fetch-onnxruntime.sh "$dir"
+          echo "ORT_DYLIB_PATH=$dir/libonnxruntime.so" >> "$GITHUB_ENV"
+
       - name: Run gpui-rs workspace tests (including zn-ui-tests)
         id: workspace-tests
         shell: bash
@@ -796,6 +812,11 @@ jobs:
           if (-not (Test-Path gpui-rs/dist/release/Zinc-win-Setup.exe)) { throw 'no Velopack installer was built' }
           if (-not (Test-Path gpui-rs/dist/release/releases.win.json)) { throw 'no Velopack releases.win.json was built' }
 
+      - name: Check Zinc starts on a processor without AVX2
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: ./gpui-rs/scripts/test-old-cpu.ps1 -Dir gpui-rs/dist/velopack-stage
+
       - name: Package Linux Velopack AppImage & portable tar.gz
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
@@ -808,6 +829,11 @@ jobs:
             PACK_ARGS+=(--download-github "https://github.com/${{ github.repository }}")
           fi
           bash gpui-rs/scripts/package-velopack-unix.sh "${PACK_ARGS[@]}"
+
+      - name: Check Zinc starts on a processor without AVX2 (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: bash gpui-rs/scripts/test-old-cpu.sh gpui-rs/dist/velopack-stage
 
       - name: Verify no AGPL Zotero translators or citeproc-js worker were bundled by default
         if: env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'

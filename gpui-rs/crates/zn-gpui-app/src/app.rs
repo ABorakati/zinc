@@ -2783,7 +2783,7 @@ impl ZincApp {
             )
     }
 
-    fn render_pane_content(&self, slot: PaneSlot) -> impl IntoElement + use<> {
+    fn render_pane_content(&self, slot: PaneSlot, window: &Window) -> impl IntoElement + use<> {
         match slot {
             PaneSlot::Sidebar => div()
                 .flex()
@@ -2791,7 +2791,7 @@ impl ZincApp {
                 .min_h_0()
                 .min_w_0()
                 .size_full()
-                .child(self.sidebar.clone())
+                .child(pane_view(&self.sidebar, window))
                 .into_any_element(),
             PaneSlot::ItemList => div()
                 .flex()
@@ -2799,7 +2799,7 @@ impl ZincApp {
                 .min_h_0()
                 .min_w_0()
                 .size_full()
-                .child(self.items_pane.clone())
+                .child(pane_view(&self.items_pane, window))
                 .into_any_element(),
             PaneSlot::Inspector => div()
                 .flex()
@@ -2808,12 +2808,12 @@ impl ZincApp {
                 .min_w_0()
                 .size_full()
                 .track_focus(&self.inspector_focus_handle)
-                .child(self.item_pane.clone())
+                .child(pane_view(&self.item_pane, window))
                 .into_any_element(),
             PaneSlot::Section(section) => {
                 let panel = div().flex().flex_1().min_h_0().min_w_0().size_full();
                 match self.section_panes.get(&section) {
-                    Some(view) => panel.child(view.clone()).into_any_element(),
+                    Some(view) => panel.child(pane_view(view, window)).into_any_element(),
                     None => panel.into_any_element(),
                 }
             }
@@ -2893,6 +2893,7 @@ impl ZincApp {
         edit_mode: bool,
         dragging_pane: Option<PaneSlot>,
         theme: &ThemeTokens,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let show_edit_header = edit_mode;
@@ -3374,7 +3375,7 @@ impl ZincApp {
                     .min_w_0()
                     .w_full()
                     .when(is_framed, |d| d.overflow_hidden())
-                    .child(self.render_pane_content(active_slot))
+                    .child(self.render_pane_content(active_slot, window))
                     .when_some(drop_overlay, |d, ov| d.child(ov)),
             )
     }
@@ -4783,6 +4784,7 @@ impl ZincApp {
                         edit_mode,
                         dragging_pane,
                         &theme,
+                        window,
                         cx,
                     ));
                 }
@@ -5715,6 +5717,23 @@ impl ZincApp {
         window.activate_window();
         crate::win_native::force_show_and_lift(false);
     }
+}
+
+/// A library pane that keeps its last drawing until its own view is notified, so that a change in
+/// one pane does not draw the others again.
+///
+/// A pane therefore has to call `cx.notify()` for everything it shows: a field of `AppState` that
+/// it reads while rendering must be in its `*ObserveSnapshot`.
+///
+/// GPUI collects the accessibility tree anew for each frame, and a view that keeps its drawing
+/// adds nothing to it. While a screen reader is connected, every pane is drawn on every frame.
+fn pane_view<V: Render>(view: &Entity<V>, window: &Window) -> gpui::AnyElement {
+    if window.is_a11y_active() {
+        return view.clone().into_any_element();
+    }
+    view.clone()
+        .cached(gpui::StyleRefinement::default().size_full())
+        .into_any_element()
 }
 
 /// Hooks for the headless UI tests (`zn-ui-tests`). Not compiled into the app.

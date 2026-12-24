@@ -1,0 +1,270 @@
+//! The sidebar, the item list and the item pane keep their last drawing until they are notified,
+//! so a change in one does not draw the others again. These tests mount a whole `ZincApp` and
+//! check that a pane is still drawn again for everything it shows.
+
+use std::time::Duration;
+
+use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use zn_gpui_app::ZincApp;
+use zn_http_fetch::favicon_cache;
+use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, seed_keys};
+use zn_ui_state::{ActiveAdvancedSearch, AppState, LibraryView, SavedSearchCondition};
+
+struct Rig<'a> {
+    cx: &'a mut VisualTestContext,
+    app: Entity<ZincApp>,
+    state: Entity<AppState>,
+    _fixture: TempLibraryFixture,
+    _env: EnvIsolationGuard,
+}
+
+fn rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
+    let fixture = TempLibraryFixture::seeded(label).expect("fixture");
+    let env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app_state =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    app_state.suppress_startup_connector_prompt();
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (app, vcx) = cx.add_window_view(move |_, cx| ZincApp::new(st, cx));
+    vcx.simulate_resize(size(px(1400.), px(900.)));
+    vcx.run_until_parked();
+    Rig { cx: vcx, app, state, _fixture: fixture, _env: env }
+}
+
+impl Rig<'_> {
+    /// A new frame in which no pane was notified.
+    fn draw_the_app_again(&mut self) {
+        self.app.update(self.cx, |_, cx| cx.notify());
+        self.cx.run_until_parked();
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let bounds = self.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector}"));
+        self.cx.simulate_click(bounds.center(), Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    /// The abstract of the selected item, and the one the item pane shows.
+    fn selected_and_drawn_abstract(&mut self) -> (Option<String>, Option<String>) {
+        self.cx.read(|cx| {
+            let detail = self.state.read(cx).selected_detail.as_ref();
+            let selected = detail
+                .map(|d| d.data.get("abstractNote").and_then(|v| v.as_str()).unwrap_or("").to_owned());
+            (selected, self.app.read(cx).item_pane().read(cx).test_rendered_abstract())
+        })
+    }
+
+    fn banner_is_drawn(&mut self) -> bool {
+        self.cx.debug_bounds("storage-quota-banner").is_some()
+    }
+}
+
+#[gpui::test]
+fn a_pane_is_drawn_again_only_when_what_it_shows_changes(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-drawing");
+    assert!(!r.banner_is_drawn());
+
+    // Changed behind the list's back: another view's redraw leaves the list as it was.
+    r.state.update(r.cx, |st, _| st.storage_quota_exceeded = Some("Storage is full".into()));
+    r.draw_the_app_again();
+    assert!(!r.banner_is_drawn(), "the item list was drawn again without being notified");
+
+    // The state tells its observers, and the list notices the banner.
+    r.state.update(r.cx, |_, cx| cx.notify());
+    r.cx.run_until_parked();
+    assert!(r.banner_is_drawn(), "the item list did not notice the storage banner");
+}
+
+/// Below 760 px both side panes are closed, and their buttons in the top bar show one of them while
+/// `left_open` or `right_open` is false.
+#[gpui::test]
+fn an_item_pane_opened_in_a_narrow_window_follows_the_selection(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-narrow-item");
+    r.cx.simulate_resize(size(px(700.), px(900.)));
+    r.cx.run_until_parked();
+    r.click("topbar-right-toggle");
+    assert!(!r.cx.read(|cx| r.state.read(cx).right_open));
+
+    // Row 0 is the heading of the first year.
+    r.click("card-surface-1");
+    let (first, drawn) = r.selected_and_drawn_abstract();
+    assert!(first.is_some());
+    assert_eq!(drawn, first);
+
+    r.cx.simulate_keystrokes("down");
+    r.cx.run_until_parked();
+    let (second, drawn) = r.selected_and_drawn_abstract();
+    assert_ne!(second, first, "Down did not select another item");
+    assert_eq!(drawn, second, "the item pane still shows the first item");
+}
+
+#[gpui::test]
+fn a_sidebar_opened_in_a_narrow_window_shows_what_changes(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-narrow-sidebar");
+    r.cx.simulate_resize(size(px(700.), px(900.)));
+    r.cx.run_until_parked();
+    r.click("topbar-left-toggle");
+    assert!(!r.cx.read(|cx| r.state.read(cx).left_open));
+    assert!(r.cx.debug_bounds("sidebar-multi-select-bar").is_none());
+
+    r.state.update(r.cx, |st, cx| {
+        let library = st.library_id;
+        st.selected_views = vec![(library, LibraryView::MyLibrary), (library, LibraryView::Trash)];
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    assert!(r.cx.debug_bounds("sidebar-multi-select-bar").is_some());
+}
+
+#[gpui::test]
+fn the_search_bar_follows_a_renamed_collection(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-search-collection");
+    r.state.update(r.cx, |st, cx| {
+        st.active_advanced_search = Some(ActiveAdvancedSearch {
+            match_all: true,
+            conditions: vec![SavedSearchCondition {
+                field: "collection".into(),
+                operator: "is".into(),
+                value: seed_keys::COL_CLINICAL.into(),
+            }],
+            options: Default::default(),
+        });
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    let end_of_name = |r: &mut Rig| {
+        r.cx.debug_bounds("adv-filter-chip-remove-0").expect("the condition is shown").left()
+    };
+    let before = end_of_name(&mut r);
+
+    r.state.update(r.cx, |st, cx| {
+        let c = st.collections.iter_mut().find(|c| c.key == seed_keys::COL_CLINICAL).unwrap();
+        c.name = "AI".into();
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    assert!(end_of_name(&mut r) < before, "the search bar still has the old name");
+}
+
+/// Zinc pins the key of an item that has not changed for a while, and nothing else about the item
+/// changes then.
+#[gpui::test]
+fn a_citation_key_that_zinc_pins_is_marked_as_pinned(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-citekey");
+    r.click("card-surface-1");
+    r.state.update(r.cx, |st, cx| {
+        st.bbt_tick_at(0, cx);
+        st.bbt_tick_at(0, cx);
+        st.db()
+            .execute("UPDATE items SET date_modified = '2024-03-09T00:00:00Z'", &[])
+            .expect("the items get an old date");
+        st.bbt_set_number("autoPinDelay", 600., cx).expect("the setting is saved");
+    });
+    r.cx.run_until_parked();
+    assert!(r.cx.debug_bounds("ip-citekey-pin").is_some());
+    assert!(r.cx.debug_bounds("ip-citekey-pinned").is_none());
+
+    r.state.update(r.cx, |st, cx| st.bbt_tick_at(0, cx));
+    r.cx.run_until_parked();
+    assert!(r.cx.debug_bounds("ip-citekey-pinned").is_some());
+}
+
+#[gpui::test]
+fn the_library_sign_in_button_follows_the_library_proxy(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-sign-in");
+    let use_proxy_for = |r: &mut Rig, host: &str| {
+        let rule = ProxyRule {
+            scheme: "https://%h.proxy.example/%p".into(),
+            hosts: vec![host.to_owned()],
+            auto_associate: false,
+        };
+        let config = ProxyConfig { proxies: vec![rule], ..ProxyConfig::default() };
+        r.state.update(r.cx, |st, cx| st.set_proxy_config(config, cx));
+        r.cx.run_until_parked();
+    };
+    use_proxy_for(&mut r, "other.example");
+    r.state.update(r.cx, |st, cx| {
+        st.card_fetch_site_icons = false;
+        st.create_new_item("journalArticle", "A paper behind a sign-in", cx);
+        let key = st.primary_selected.clone().expect("the new item is selected");
+        st.patch_item_field(&key, "url", "https://publisher.example/paper".into(), cx);
+    });
+    r.cx.run_until_parked();
+    assert!(r.cx.debug_bounds("ip-att-toolbar-library-pdf").is_none());
+
+    use_proxy_for(&mut r, "publisher.example");
+    assert!(r.cx.debug_bounds("ip-att-toolbar-library-pdf").is_some());
+}
+
+/// Other slow sites are ahead of this one, so its icon comes long after the first look for it.
+#[gpui::test]
+fn a_site_icon_that_arrives_late_is_shown(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-site-icon");
+    let _cache = IconCache::enter(&r);
+    let icon = favicon_cache::cache_path_for_host("slow.example");
+    r.state.update(r.cx, |st, cx| {
+        st.create_new_item("journalArticle", "A paper from a slow site", cx);
+        let key = st.primary_selected.clone().expect("the new item is selected");
+        st.patch_item_field(&key, "url", "https://slow.example/paper".into(), cx);
+    });
+    r.cx.run_until_parked();
+    assert!(r.cx.debug_bounds("ip-header-favicon").is_some());
+
+    let wait = |r: &mut Rig, seconds: u64| {
+        for _ in 0..seconds {
+            r.cx.executor().advance_clock(Duration::from_secs(1));
+            r.cx.run_until_parked();
+        }
+    };
+    wait(&mut r, 20);
+    assert!(r.cx.debug_bounds("ip-header-site-icon").is_none());
+
+    std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+    std::fs::write(&icon, b"icon").unwrap();
+    wait(&mut r, 20);
+    assert!(r.cx.debug_bounds("ip-header-site-icon").is_some());
+}
+
+/// Keeps the icon cache in the fixture's folder and fetches nothing.
+struct IconCache(Option<std::ffi::OsString>);
+
+impl IconCache {
+    fn enter(r: &Rig) -> Self {
+        favicon_cache::set_prewarm_enabled(false);
+        let old = std::env::var_os("XDG_CACHE_HOME");
+        // SAFETY: the rig holds the lock under which tests change the environment.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", r._fixture.appdata_dir.join("cache")) };
+        Self(old)
+    }
+}
+
+impl Drop for IconCache {
+    fn drop(&mut self) {
+        // SAFETY: as in `enter`; the rig is dropped after this.
+        match self.0.take() {
+            Some(old) => unsafe { std::env::set_var("XDG_CACHE_HOME", old) },
+            None => unsafe { std::env::remove_var("XDG_CACHE_HOME") },
+        }
+        favicon_cache::set_prewarm_enabled(true);
+    }
+}
+
+/// GPUI builds the accessibility tree from what is drawn in a frame, so a pane that kept its
+/// drawing would vanish from screen readers.
+#[gpui::test]
+fn screen_readers_keep_every_pane(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-a11y");
+    r.cx.simulate_accessibility_activation();
+    r.cx.run_until_parked();
+    for frame in 0..3 {
+        r.draw_the_app_again();
+        let tree = r
+            .cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("the tree is recorded");
+        assert!(tree.contains("Item list"), "frame {frame}: the item list is missing");
+    }
+}

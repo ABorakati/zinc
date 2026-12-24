@@ -10,10 +10,10 @@ use std::process::Command;
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, AppContext, AsyncApp, Context, Div, ElementId, Entity, FontWeight,
-    Hsla, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    PathPromptOptions, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, anchored, deferred, div, px, relative, rgb,
+    Anchor, AnyElement, App, AppContext, AsyncApp, ClickTiming, Context, Div, ElementId, Entity,
+    FontWeight, Hsla, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
+    PathPromptOptions, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, WeakEntity, Window, anchored, deferred, div, px, relative, rgb,
 };
 use zn_cite_format::CiteRuntimeEngine;
 use zn_cite_runtime::{
@@ -692,6 +692,7 @@ pub(crate) struct SettingsSnapshot {
     tags_section_open: bool,
     show_auto_tags: bool,
     elastic_scrolling: bool,
+    pointer_glow: bool,
     touchpad_scroll_scale: f32,
 
     qmode: QuickSearchMode,
@@ -828,6 +829,7 @@ impl SettingsSnapshot {
             tags_section_open: s.tags_section_open,
             show_auto_tags: s.show_auto_tags,
             elastic_scrolling: s.elastic_scrolling,
+            pointer_glow: s.pointer_glow,
             touchpad_scroll_scale: s.touchpad_scroll_scale,
             qmode: s.qmode,
             view_mode: s.view_mode,
@@ -2935,6 +2937,12 @@ impl SettingsView {
                         .cursor_pointer()
                         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                         .focus_visible(move |s| s.shadow(nav_ring))
+                        // In a narrow window the list closes: the release must not reach what is behind.
+                        .click_timing(if self.mobile_nav_open {
+                            ClickTiming::Release
+                        } else {
+                            ClickTiming::Press
+                        })
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.select_section(section_id, cx);
                         }))

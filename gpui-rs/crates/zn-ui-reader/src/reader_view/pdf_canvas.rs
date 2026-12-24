@@ -1998,6 +1998,32 @@ impl ReaderView {
                                 .child("Extract Current Page"),
                         ),
                 )
+                .children(self.can_offer_recognition().then(|| {
+                    div()
+                        .id("reader-pop-recognise")
+                        .debug_selector(|| "reader-pop-recognise".into())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(theme.radius_md))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.page_ops_menu_open = false;
+                            this.offer_recognition(cx);
+                        }))
+                        .child(icon("file-text", 13., theme.foreground))
+                        .child(
+                            div()
+                                .text_size(px(12. * theme.scale))
+                                .text_color(theme.foreground)
+                                .child("Recognise Text"),
+                        )
+                }))
                 .child(
                     div()
                         .id("reader-pop-delete")

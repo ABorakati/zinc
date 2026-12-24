@@ -1510,6 +1510,21 @@ impl WindowGlyphCache {
     }
 }
 
+/// Zinc: see [`Window::offer_press_click`].
+#[derive(Default)]
+enum PressClick {
+    /// No element has taken the press yet.
+    #[default]
+    Open,
+    /// The innermost element clicks on release.
+    Taken,
+    Run {
+        event: crate::MouseDownEvent,
+        listeners: Vec<crate::ClickListener>,
+        clicked: Rc<Cell<bool>>,
+    },
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1604,6 +1619,8 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// Zinc: what the current left press clicks at once (see [`crate::ClickTiming`]).
+    press_click: PressClick,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2804,6 +2821,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            press_click: PressClick::default(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -5403,6 +5421,30 @@ impl Window {
             if shape_bounds.is_empty() {
                 continue;
             }
+            // Zinc: a sharp shadow that only spreads is a ring (a focus ring). As in CSS, it is not
+            // drawn under the element, where it would fill one without a background.
+            let zero = Pixels::ZERO;
+            if shadow.blur_radius == zero
+                && shadow.spread_radius > zero
+                && shadow.offset == Point::default()
+            {
+                let spread = shadow.spread_radius;
+                let grow = |radius: Pixels| if radius > zero { radius + spread } else { radius };
+                self.paint_quad(PaintQuad {
+                    bounds: bounds.dilate(spread),
+                    corner_radii: Corners {
+                        top_left: grow(corner_radii.top_left),
+                        top_right: grow(corner_radii.top_right),
+                        bottom_right: grow(corner_radii.bottom_right),
+                        bottom_left: grow(corner_radii.bottom_left),
+                    },
+                    background: crate::transparent_black().into(),
+                    border_widths: Edges::all(spread),
+                    border_color: shadow.color,
+                    border_style: BorderStyle::Solid,
+                });
+                continue;
+            }
             let blur_radius = shadow.blur_radius.scale(scale_factor);
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
@@ -6768,6 +6810,7 @@ impl Window {
 
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
+            self.run_press_click(cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
         } else if let Some(touch_event) = event.touch_event() {
@@ -6975,7 +7018,63 @@ impl Window {
         });
     }
 
+    /// Zinc: called for each clickable or draggable element under a left press, innermost first.
+    /// Only the first one can click on press, so that a button inside a row keeps the row still.
+    pub(crate) fn offer_press_click(
+        &mut self,
+        event: &crate::MouseDownEvent,
+        listeners: &[crate::ClickListener],
+        clicked: &Rc<Cell<bool>>,
+    ) {
+        if !matches!(self.press_click, PressClick::Open) {
+            return;
+        }
+        self.press_click = if listeners.is_empty()
+            || event.click_count > 1
+            || event.modifiers.modified()
+        {
+            PressClick::Taken
+        } else {
+            PressClick::Run {
+                event: event.clone(),
+                listeners: listeners.to_vec(),
+                clicked: clicked.clone(),
+            }
+        };
+    }
+
+    /// Zinc: runs once every listener has seen the press, so that focus has moved already. A tap
+    /// does not come here: its press and release arrive together.
+    fn run_press_click(&mut self, cx: &mut App) {
+        let PressClick::Run {
+            event,
+            listeners,
+            clicked,
+        } = std::mem::take(&mut self.press_click)
+        else {
+            return;
+        };
+        if cx.has_active_drag() {
+            return;
+        }
+        clicked.set(true);
+        let up = crate::MouseUpEvent {
+            button: event.button,
+            position: event.position,
+            modifiers: event.modifiers,
+            click_count: event.click_count,
+        };
+        let click = crate::ClickEvent::Mouse(crate::MouseClickEvent { down: event, up });
+        // The caller reports what the press itself did, not what the click did.
+        let propagate = cx.propagate_event;
+        for listener in &listeners {
+            listener(&click, self, cx);
+        }
+        cx.propagate_event = propagate;
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        self.press_click = PressClick::Open;
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -11396,6 +11495,30 @@ mod tests {
 
             window.paint_drop_shadows(bounds, Default::default(), &[shadow]);
             assert_eq!(window.next_frame.scene.len(), count + 1);
+        });
+    }
+
+    #[gpui::test]
+    fn test_a_sharp_spread_shadow_is_a_ring_around_the_element(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(20.), px(20.)));
+            let ring = crate::BoxShadow::new(px(0.), px(0.), crate::red()).spread_radius(px(2.));
+            window.next_frame.scene.clear();
+            window.paint_drop_shadows(bounds, Corners::all(px(4.)), std::slice::from_ref(&ring));
+            let scene = &window.next_frame.scene;
+            assert!(scene.shadows.is_empty(), "a shadow fills the element");
+            assert!(!scene.quads.is_empty());
+            for quad in &scene.quads {
+                assert!(quad.background.is_transparent());
+                assert_eq!(quad.border_color, crate::red());
+            }
+
+            // With an offset or a blur it is a real shadow.
+            window.next_frame.scene.clear();
+            let blurred = ring.clone().blur_radius(px(4.));
+            let moved = crate::BoxShadow::new(px(1.), px(1.), crate::red()).spread_radius(px(2.));
+            window.paint_drop_shadows(bounds, Default::default(), &[blurred, moved]);
+            assert_eq!(window.next_frame.scene.shadows.len(), 2);
         });
     }
 

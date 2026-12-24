@@ -5,7 +5,9 @@
 //! - `anomalyco/darkline` (`crates/ocr` and `crates/ops/src/edit/scan.rs`, Apache-2.0 / MIT)
 //! - `storytold/pdfcraft` (`crates/ocr/src/preprocess.rs`, Apache-2.0 / MIT)
 
+pub mod models;
 pub mod paddle;
+pub mod page;
 pub mod preprocess;
 pub mod text_layer;
 pub mod untangle;
@@ -18,7 +20,8 @@ mod win_ocr;
 use serde::{Deserialize, Serialize};
 use zn_base::error::{CoreError, CoreResult};
 
-pub use paddle::PaddleOcrModels;
+pub use paddle::{DetParams, PaddleOcrModels};
+pub use page::{PageRaster, RecognisedPage, recognise_page};
 pub use preprocess::{InverseTransform, Preprocessed, is_blank_page};
 pub use text_layer::{Type3FontDef, Type3TextLayer, build_type3_ocr_layer};
 pub use untangle::{format_reading_text, untangle_words};
@@ -268,6 +271,25 @@ fn validate_image(image: OcrImageRef<'_>) -> CoreResult<()> {
     Ok(())
 }
 
+/// Put words found on the preprocessed image into reading order, map them back to the input
+/// image, and return their text. The order is decided before mapping back: on a skewed page the
+/// end of a line lies lower or higher than its start by more than a line's height.
+pub(crate) fn in_reading_order(
+    words: &mut Vec<OcrWord>,
+    min_confidence: f32,
+    upright: (u32, u32),
+    back: &InverseTransform,
+    original: (u32, u32),
+) -> String {
+    untangle_words(words, min_confidence, upright.0, upright.1);
+    let text = format_reading_text(words, upright.1);
+    for word in words {
+        word.pixel_quad = back.map_quad(word.pixel_quad);
+        word.norm_rect = quad_to_norm_rect(word.pixel_quad, original.0, original.1);
+    }
+    text
+}
+
 /// Run OCR on a single rendered page bitmap, applying optional `preprocess` (`deskew`, `sauvola`,
 /// etc.), mapping all word quads through the exact `f64` `InverseTransform` back into original
 /// `image` coordinates, and running `untangle_words` to resolve horizontal overlaps & sort into
@@ -305,14 +327,13 @@ pub fn recognize_page(
         OcrBackendKind::Auto => run_auto(proc_ref, opts, paddle_models)?,
     };
 
-    // Map word quads back into the original input image coordinate frame via exact f64 inverse.
-    for word in &mut raw_words {
-        word.pixel_quad = prep.inverse_transform.map_quad(word.pixel_quad);
-        word.norm_rect = quad_to_norm_rect(word.pixel_quad, image.width, image.height);
-    }
-
-    untangle_words(&mut raw_words, opts.min_confidence, image.width, image.height);
-    let text = format_reading_text(&raw_words, image.height);
+    let text = in_reading_order(
+        &mut raw_words,
+        opts.min_confidence,
+        (prep.image.width, prep.image.height),
+        &prep.inverse_transform,
+        (image.width, image.height),
+    );
 
     Ok(OcrPageResult {
         backend_used,

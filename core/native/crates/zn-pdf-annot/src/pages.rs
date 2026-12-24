@@ -72,6 +72,62 @@ fn content_bytes(doc: &mut PdfDocument<'_>, item: &PdfObject) -> Option<Vec<u8>>
     }
 }
 
+/// The entries of a page's `/Contents`, whether it is one stream or an array of them.
+fn page_contents(doc: &mut PdfDocument<'_>, contents: Option<PdfObject>) -> Vec<PdfObject> {
+    match contents {
+        None | Some(PdfObject::Null) => Vec::new(),
+        Some(existing @ PdfObject::Ref(..)) => match doc.deref(&existing) {
+            Ok(PdfObject::Array(items)) => items,
+            _ => vec![existing],
+        },
+        Some(PdfObject::Array(items)) => items,
+        Some(other) => vec![other],
+    }
+}
+
+/// `pdf_bytes` without the text layers Zinc put on its pages, as an incremental update, or `None`
+/// when it has none.
+pub fn without_ocr_layers(pdf_bytes: &[u8], password: Option<&str>) -> CoreResult<Option<Vec<u8>>> {
+    let mut doc = PdfDocument::parse_with_password(pdf_bytes, password)?;
+    // A layer names its fonts `/ZnOcr…` in an uncompressed stream, so only encryption hides one.
+    if doc.security.is_none() && !pdf_bytes.windows(6).any(|w| w == b"/ZnOcr") {
+        return Ok(None);
+    }
+    let pages = doc.collect_pages()?;
+    let mut out = pdf_bytes.to_vec();
+    if !matches!(out.last(), Some(b'\n' | b'\r')) {
+        out.push(b'\n');
+    }
+    let next_obj_num = doc.max_object_num().saturating_add(1).max(1);
+    let mut updated_objs = Vec::new();
+    for page in &pages {
+        let mut contents = page_contents(&mut doc, page.dict_get("Contents").cloned());
+        let before = contents.len();
+        remove_ocr_layers(&mut doc, &mut contents);
+        if contents.len() == before || page.obj_num == 0 {
+            continue;
+        }
+        let mut dict = page.dict.clone();
+        dict_set(&mut dict, "Contents".to_owned(), PdfObject::Array(contents));
+        let mut page_obj = PdfObject::Dict(dict);
+        if let Some(security) = &doc.security {
+            security.encrypt_object_strings(page.obj_num, page.gen_num, &mut page_obj);
+        }
+        let offset = out.len();
+        write_indirect_object(&mut out, page.obj_num, page.gen_num, &page_obj);
+        updated_objs.push((page.obj_num, page.gen_num, offset));
+    }
+    if updated_objs.is_empty() {
+        return Ok(None);
+    }
+    if doc.is_xref_stream {
+        append_xref_stream_update(&mut out, &doc, next_obj_num, updated_objs)?;
+    } else {
+        append_classic_xref_update(&mut out, &doc, next_obj_num, updated_objs)?;
+    }
+    Ok(Some(out))
+}
+
 /// Takes earlier OCR layers out of a page's content streams, with the `q` / `Q` pair that was
 /// put around the rest for each, so that a new layer replaces them instead of adding to them.
 fn remove_ocr_layers(doc: &mut PdfDocument<'_>, contents: &mut Vec<PdfObject>) {
@@ -486,15 +542,7 @@ pub fn embed_ocr_text_layers(
             None => Vec::new(),
         };
 
-        let mut contents: Vec<PdfObject> = match page.dict_get("Contents").cloned() {
-            None | Some(PdfObject::Null) => Vec::new(),
-            Some(existing @ PdfObject::Ref(..)) => match doc.deref(&existing) {
-                Ok(PdfObject::Array(items)) => items,
-                _ => vec![existing],
-            },
-            Some(PdfObject::Array(items)) => items,
-            Some(other) => vec![other],
-        };
+        let mut contents = page_contents(&mut doc, page.dict_get("Contents").cloned());
         remove_ocr_layers(&mut doc, &mut contents);
 
         let mut content_stream = layer.content_stream.clone();

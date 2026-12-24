@@ -678,6 +678,12 @@ impl AppState {
         (host, cached)
     }
 
+    /// Whether [`Self::item_header_favicon`] will find no other icon for this item later.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn item_header_favicon_is_final(&self, url: Option<&str>, doi: Option<&str>) -> bool {
+        zn_http_fetch::favicon_cache::fetch_is_over(url, doi)
+    }
+
     pub fn locate_set_enabled(&mut self, index: usize, enabled: bool, cx: &mut Context<Self>) {
         if let Some(engine) = self.extra.locate_engines.get_mut(index) {
             engine.enabled = enabled;

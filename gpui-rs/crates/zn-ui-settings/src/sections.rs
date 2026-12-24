@@ -499,6 +499,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Lists and panels stretch a little when you scroll past the top or bottom, then spring back. Turn off for plain scrolling."),
         keywords: &["rubber band", "bounce", "overscroll", "spring", "animation", "reduce motion", "motion"],
     },
+    SettingMeta {
+        id: "appearance.pointer_glow",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Pointer glow",
+        description: Some("A soft glow follows the pointer over items, sidebar rows and menus. Uses more battery while you move the mouse."),
+        keywords: &["glow", "spotlight", "hover", "mouse", "animation", "battery", "performance", "motion"],
+    },
     #[cfg(target_os = "linux")]
     SettingMeta {
         id: "appearance.touchpad_scroll_scale",
@@ -815,6 +823,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Page spreads",
         description: Some("Show two pages side by side, like an open book."),
         keywords: &["spread", "none", "odd", "even", "two-page", "facing"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "reader.text_recognition",
+        section: SectionId::Reader,
+        group: Some("Scanned pages"),
+        label: "Text recognition download",
+        description: Some("Reads the text of scanned PDF pages. Windows and macOS do this themselves; the download is for computers that cannot, such as Linux. It reads Latin-script languages, Greek, Chinese and Japanese."),
+        keywords: &["ocr", "scan", "scanned", "recognise", "recognize", "text recognition", "model", "linux"],
     },
     SettingMeta {
         id: "reader.reading_view",

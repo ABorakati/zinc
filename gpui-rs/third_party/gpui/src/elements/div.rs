@@ -1641,6 +1641,16 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Zinc: choose whether a plain left click runs on press or, by default, on release.
+    /// See [`ClickTiming`].
+    fn click_timing(mut self, timing: ClickTiming) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().click_timing = timing;
+        self
+    }
+
     /// Bind the given callback to non-primary click events of this element.
     /// The fluent API equivalent to [`Interactivity::on_aux_click`].
     ///
@@ -1782,6 +1792,18 @@ pub(crate) type PinchListener =
 
 pub(crate) type BackGestureListener =
     Box<dyn Fn(&BackGestureEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
+
+/// Zinc: when a left click with the mouse runs the `on_click` listeners of an element.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ClickTiming {
+    /// When the button is released over the element.
+    #[default]
+    Release,
+    /// When the button goes down. For selecting and opening things only: moving the pointer away
+    /// no longer cancels the click, and dragging the element, or one around it, clicks it first. These still run on release: a double click, a click with a
+    /// modifier key, a tap, and a press on something inside that can itself be clicked or dragged.
+    Press,
+}
 
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -2269,6 +2291,7 @@ pub struct Interactivity {
     pub(crate) can_drop_predicate: Option<CanDropPredicate>,
     pub(crate) click_listeners: Vec<ClickListener>,
     pub(crate) aux_click_listeners: Vec<ClickListener>,
+    pub(crate) click_timing: ClickTiming,
     pub(crate) drag_listener: Option<DragListener>,
     pub(crate) hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
     pub(crate) hover_listener_mode: HoverListenerMode,
@@ -3074,16 +3097,33 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
+                // Zinc: whether the current press has already run the click listeners.
+                let clicked_on_press = element_state
+                    .clicked_on_press
+                    .get_or_insert_with(Default::default)
+                    .clone();
+
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
                     let has_aux_click_listeners = !aux_click_listeners.is_empty();
+                    let clicked_on_press = clicked_on_press.clone();
+                    let clicks = !click_listeners.is_empty();
+                    let press_listeners = match self.click_timing {
+                        ClickTiming::Press => click_listeners.clone(),
+                        ClickTiming::Release => Vec::new(),
+                    };
+                    let can_be_dragged = drag_listener.is_some();
                     move |event: &MouseDownEvent, phase, window, _cx| {
                         if phase == DispatchPhase::Bubble
                             && (event.button == MouseButton::Left || has_aux_click_listeners)
                             && hitbox.is_hovered(window)
                         {
                             *pending_mouse_down.borrow_mut() = Some(event.clone());
+                            clicked_on_press.set(false);
+                            if event.button == MouseButton::Left && (clicks || can_be_dragged) {
+                                window.offer_press_click(event, &press_listeners, &clicked_on_press);
+                            }
                             window.refresh();
                         }
                     }
@@ -3227,6 +3267,9 @@ impl Interactivity {
                         DispatchPhase::Bubble => {
                             if let Some(mouse_down) = captured_mouse_down.take() {
                                 let btn = mouse_down.button;
+                                if btn == MouseButton::Left && clicked_on_press.take() {
+                                    return;
+                                }
 
                                 let mouse_click = ClickEvent::Mouse(MouseClickEvent {
                                     down: mouse_down,
@@ -3736,6 +3779,8 @@ pub struct InteractiveElementState {
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
+    /// Zinc: the current press has already run the click listeners.
+    pub(crate) clicked_on_press: Option<Rc<Cell<bool>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
     /// when an Enter/Space keydown is received while this element is focused,
     /// recording that we are waiting for the matching keyup to fire a keyboard

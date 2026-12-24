@@ -59,6 +59,13 @@ pub fn cached_favicon_path(
     path.is_file().then_some(path)
 }
 
+/// Whether the fetch that [`prewarm_favicon_for_url`] started for `(page_url, doi)` has ended, with
+/// or without an icon. An item without a site has nothing to fetch.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn fetch_is_over(page_url: Option<&str>, doi: Option<&str>) -> bool {
+    resolve_host(page_url, doi).is_none_or(|host| native::fetch_is_over(&host))
+}
+
 /// The disk cache file `card_thumbs` reads for `host`: `{cache}/site-favicons-v1/{safe_host}.png`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn cache_path_for_host(host: &str) -> std::path::PathBuf {
@@ -295,6 +302,10 @@ mod native {
                 forget_attempt(&job.host);
             }
         }
+    }
+
+    pub(super) fn fetch_is_over(host: &str) -> bool {
+        !is_fetchable_host(host) || PREWARM_CACHE.contains_key(host)
     }
 
     /// Byte-bounded S3-FIFO cache of recently checked/warmed hosts (256 KiB budget) avoiding

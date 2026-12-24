@@ -129,6 +129,11 @@ chmod 755 "$APPDIR/usr/bin/zinc-gpui"
 for rt_lib in "$BUNDLE_DIR"/*.so*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$APPDIR/usr/bin/"
 done
+for license_file in "$BUNDLE_DIR"/onnxruntime-*.txt; do
+  if [ -f "$license_file" ]; then
+    cp "$license_file" "$APPDIR/usr/bin/"
+  fi
+done
 cp -R "$BUNDLE_DIR/vendor" "$APPDIR/usr/share/zinc/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$APPDIR/usr/share/zinc/version.txt"
 
@@ -196,6 +201,11 @@ cp "$BUNDLE_DIR/zinc-gpui" "$TAR_STAGE/zinc-gpui"
 chmod 755 "$TAR_STAGE/zinc-gpui"
 for rt_lib in "$BUNDLE_DIR"/*.so*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$TAR_STAGE/"
+done
+for license_file in "$BUNDLE_DIR"/onnxruntime-*.txt; do
+  if [ -f "$license_file" ]; then
+    cp "$license_file" "$TAR_STAGE/"
+  fi
 done
 cp -R "$BUNDLE_DIR/vendor" "$TAR_STAGE/vendor"
 printf '%s\n' "$BUILD_STAMP" > "$TAR_STAGE/version.txt"

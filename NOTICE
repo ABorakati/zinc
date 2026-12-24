@@ -53,6 +53,17 @@ subject to its own license terms:
   License: Microsoft Visual Studio License Terms (Distributable Code)
   Source: https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
 
+- ONNX Runtime (onnxruntime.dll on Windows, libonnxruntime.so on Linux;
+  unmodified, with onnxruntime-LICENSE.txt and
+  onnxruntime-ThirdPartyNotices.txt included beside the library)
+  License: MIT
+  Source: https://github.com/microsoft/onnxruntime
+
+- Microsoft DirectML (DirectML.dll; Windows packages only, unmodified, with
+  DirectML-LICENSE.txt included beside the library)
+  License: Microsoft Software License Terms (Microsoft.AI.DirectML)
+  Source: https://github.com/microsoft/DirectML
+
 - SQLite and @sqlite.org/sqlite-wasm
   License: Public Domain
   Source: https://sqlite.org
@@ -61,6 +72,17 @@ subject to its own license terms:
   Language styles repository)
   License: CC-BY-SA 3.0
   Source: https://github.com/citation-style-language/styles
+
+================================================================================
+Optional Downloads (Not Bundled)
+================================================================================
+
+Downloaded from Hugging Face when the user asks for text recognition:
+
+- PP-OCRv6 small text detection and recognition models, by PaddlePaddle
+  License: Apache-2.0
+  Source: https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx
+          https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
 
 ================================================================================
 Optional User-Supplied Components (Not Bundled)

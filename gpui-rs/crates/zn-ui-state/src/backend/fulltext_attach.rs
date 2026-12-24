@@ -20,6 +20,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.fulltext_settings.institution = institution;
+        self.item_pane_changed();
         self.save_prefs_now();
         cx.notify();
     }
@@ -557,6 +558,7 @@ mod native {
                                     if let Some(page) = landing {
                                         let _ = this.update(cx, |st, _| {
                                             st.institutional_pdf.publisher_pages.insert(key, page);
+                                            st.item_pane_changed();
                                         });
                                     }
                                     continue;

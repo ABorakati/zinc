@@ -761,6 +761,7 @@ impl ReaderView {
             read_aloud_highlight,
             read_aloud_word_highlight,
             active_find_highlight,
+            offer_recognition: self.can_offer_recognition(),
         }
     }
 

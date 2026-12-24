@@ -8,12 +8,22 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
+- **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB).
 
 ### Changed
+- **AI search on Linux:** local AI search now runs on the processor instead of the graphics card.
+- **Pointer glow:** the soft glow that follows the pointer over items and sidebar rows is now off, because it redrew the window for every movement of the mouse. Turn it on in **Settings > Appearance > Pointer glow**.
+- **Less work while you move the mouse, scroll and click:** the sidebar, the item list and the item pane are now drawn again only when they change, not whenever anything in the window does.
 - **Drawing on a PDF:** the pointer is now an arrow for ink and the eraser, and a cross for areas. You can now start a stroke on a link or a citation.
 - **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
+- **Faster selecting:** items, and most entries in the sidebars and in Settings react when you press the mouse button, not when you release it. Buttons, menus, tabs and collections still wait for the release.
+- **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
 
 ### Fixed
+- **Keyboard focus:** a button without a background, such as the tools button beside the search box, turned solid blue when you reached it with `Tab`, and the search box could do so after `Backspace`. Buttons now get an outline.
+- **Saving from the browser:** Zinc no longer also says "Library updated externally" when the browser adds the PDF or a snapshot to a paper it has just saved.
+- **Starting on older processors:** Zinc now starts on 64-bit Intel and AMD processors without AVX2, on Windows and Linux. AI search works there too, more slowly.
+- **Installing on slow Windows computers:** the Word add-in and browser connector are now set up in the background when Zinc first opens. Before, this could take longer than the installer waits, and it then said "Install Partially Succeeded".
 - **PDF pages on some laptops with Intel graphics:** with **Hardware-accelerated PDF rendering** on, a page could take half a second or more to appear. It now takes about a tenth of that.
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
@@ -25,7 +35,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Areas in a PDF:** click an area to select it and write a comment, also while the area tool is on.
 - **Comments in a PDF:** a comment you are typing on an annotation is saved when you click elsewhere or close the PDF. Press `Esc` to discard it.
 - **Reading view:** the first line of a paragraph was sometimes shown as a heading. This happened on a page where the references are in smaller type than the text above them. It is now one paragraph.
+- **Reading view:** references could be split in two or run together, and could get the wrong number, for example when a line began with a year. Each reference now keeps its own number and all of its lines, also across columns and pages. German and French reference list headings are now recognised too.
 - **Citation card:** the **Add to library** button showed two plus signs (`+ + Add to library`). It now shows one.
+- **Citations in notes:** when Zinc was stopped in the middle of updating a note, it could say at the next start that another program had changed the note. No text was lost. This no longer happens.
 - **Browser extension:** saving to the browser library, or opening it, no longer fails with "Could not establish connection" when two requests arrive at the same moment, for example the options page and a save. Before, the second one could reach the library before it was ready.
 - **Selecting text in a PDF:** all words between the start and the end are selected, also over two lines or into the next column.
 

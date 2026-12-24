@@ -909,7 +909,9 @@ impl Render for ZnTextInput {
             .overflow_hidden()
             .key_context("ZnTextInput")
             .track_focus(&self.focus_handle)
-            .focus_visible(move |s| s.shadow(ring))
+            // Without a background of its own it sits in a box that belongs to its parent: there
+            // the caret shows the focus, and a ring would cut through that box.
+            .when(!self.transparent_bg, |d| d.focus_visible(move |s| s.shadow(ring)))
             .cursor(CursorStyle::IBeam)
             .font_family(theme.font_sans.clone())
             .text_size(px(self.font_size * theme.scale))

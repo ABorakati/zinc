@@ -1628,6 +1628,7 @@ fn follow_library_claim(
 
 #[cfg(all(feature = "velopack", windows))]
 mod velopack_hooks {
+    use std::io::Write as _;
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
@@ -1638,52 +1639,117 @@ mod velopack_hooks {
     const LEGACY_UNINSTALL_KEY: &str =
         r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Zinc";
 
+    // Setup gives a hook 30 seconds and calls anything else a partial install, so the hooks do
+    // only what cannot wait. The Word add-in and browser connector are set up by the app's first
+    // start (`velopack_finish_setup`), where a slow or failing step costs nobody the install.
+
     pub(super) fn velopack_windows_after_install() {
+        setup_log("install hook: started");
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
         let Some(exe_dir) = exe.parent() else {
             return;
         };
-        // Migrate any legacy NSIS installation FIRST (synchronously) so its uninstaller does not
-        // remove the freshly registered `zinc:` protocol handler or integrations below.
+        // Migrate a legacy NSIS installation here: Setup overwrites its uninstall entry right
+        // after this hook, and its uninstaller removes the `zinc:` handler registered below.
         migrate_legacy_nsis_install(exe_dir);
         register_zinc_url_protocol(&exe);
-        run_installer_helper(exe_dir, "PostInstall");
         zn_gpui_app::win_native::notify_shell_icon_change();
+        setup_log("install hook: finished");
     }
 
     pub(super) fn velopack_windows_after_update() {
+        setup_log("update hook: started");
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        let Some(exe_dir) = exe.parent() else {
-            return;
-        };
         register_zinc_url_protocol(&exe);
-        run_installer_helper(exe_dir, "PostInstall");
         zn_gpui_app::win_native::notify_shell_icon_change();
         // The updated app itself can start much later.
         zn_updater::update_marker::clear();
+        setup_log("update hook: finished");
     }
 
     pub(super) fn velopack_windows_before_uninstall() {
+        setup_log("uninstall hook: started");
         delete_zinc_url_protocol();
         if let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
             run_installer_helper(exe_dir, "PreUninstall");
         }
+        setup_log("uninstall hook: finished");
+    }
+
+    /// Once per installed version, in the background: register the Word add-in and the browser
+    /// connector. Does nothing for a portable or development copy.
+    pub(super) fn velopack_finish_setup() {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(exe_dir) = exe.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let Some(root) = exe_dir.parent() else {
+            return;
+        };
+        if !root.join("Update.exe").is_file() || root.join(".portable").exists() {
+            return;
+        }
+        // An update replaces the whole folder, and this file with it.
+        let done = exe_dir.join("installer").join("setup-done");
+        if done.exists() {
+            return;
+        }
+        std::thread::spawn(move || {
+            // Written after any finished run: a step this computer cannot do (reported in the
+            // log) is not retried at every start. Settings > Integrations can retry it.
+            if run_installer_helper(&exe_dir, "PostInstall")
+                && let Err(err) = std::fs::write(&done, b"")
+            {
+                setup_log(&format!("could not write {}: {err}", done.display()));
+            }
+            zn_gpui_app::win_native::notify_shell_icon_change();
+        });
+    }
+
+    /// `%LOCALAPPDATA%\velopack\zinc-setup.log`, beside Setup's own log.
+    fn open_setup_log() -> Option<std::fs::File> {
+        let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("velopack");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("zinc-setup.log");
+        let full = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(!full)
+            .write(true)
+            .truncate(full)
+            .open(path)
+            .ok()
+    }
+
+    fn setup_log(line: &str) {
+        let Some(mut file) = open_setup_log() else {
+            return;
+        };
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = writeln!(file, "{seconds} [{}] {line}", env!("CARGO_PKG_VERSION"));
     }
 
     fn run_reg_quiet(args: &[&str]) {
-        let _ = Command::new("reg.exe")
+        let status = Command::new("reg.exe")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .args(args)
             .status();
+        if !status.as_ref().is_ok_and(|s| s.success()) {
+            setup_log(&format!("reg.exe {args:?} failed: {status:?}"));
+        }
     }
 
     fn register_zinc_url_protocol(exe: &Path) {
@@ -1738,18 +1804,21 @@ mod velopack_hooks {
         run_reg_quiet(&["delete", ZINC_PROTOCOL_KEY, "/f"]);
     }
 
-    fn run_installer_helper(exe_dir: &Path, action: &str) {
+    /// Whether the helper ran to its end. What it prints goes to the setup log.
+    fn run_installer_helper(exe_dir: &Path, action: &str) -> bool {
         let helper = exe_dir
             .join("installer")
             .join("zinc-installer-helper.ps1");
         if !helper.is_file() {
-            return;
+            return false;
         }
+        setup_log(&format!("{action}: started"));
+        let output = || open_setup_log().map_or_else(Stdio::null, Stdio::from);
         let mut cmd = Command::new("powershell.exe");
         cmd.creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(output())
+            .stderr(output())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1761,7 +1830,9 @@ mod velopack_hooks {
         cmd.args(["-Action", action, "-InstallDir"]);
         cmd.arg(exe_dir);
         cmd.arg("-Silent");
-        let _ = cmd.status();
+        let status = cmd.status();
+        setup_log(&format!("{action}: ended with {status:?}"));
+        status.is_ok()
     }
 
     fn query_reg_value(key: &str, value_name: &str) -> Option<String> {
@@ -1901,7 +1972,7 @@ mod velopack_hooks {
 
 #[cfg(all(feature = "velopack", windows))]
 use velopack_hooks::{
-    velopack_windows_after_install, velopack_windows_after_update,
+    velopack_finish_setup, velopack_windows_after_install, velopack_windows_after_update,
     velopack_windows_before_uninstall,
 };
 
@@ -2916,6 +2987,10 @@ fn main() {
         .then(zn_gpui_app::foreground_app::foreground_app)
         .flatten();
     let is_automation = std::env::var("ZN_AUTOMATION").is_ok();
+    #[cfg(all(feature = "velopack", windows))]
+    if !is_automation {
+        velopack_finish_setup();
+    }
     let initial_bib_path = launch.initial_bib_path.clone();
     let resolved_db_path = if initial_bib_path.is_some() {
         None

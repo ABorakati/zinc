@@ -3,6 +3,7 @@ import ClosedSlide from "../components/ClosedSlide.astro";
 import Icon from "../components/Icon.astro";
 import Race from "../components/Race.astro";
 import Show from "../components/Show.astro";
+import SideBySide from "../components/SideBySide.astro";
 import Site from "../layouts/Site.astro";
 import { citeRaces, speedRaces, times } from "../lib/figures";
 
@@ -38,11 +39,19 @@ const steps = [
 		<div class="wrap duo">
 			<div>
 				<h2 class="h2">Ready {times(speedRaces[0].zinc, speedRaces[0].zotero)} faster</h2>
-				<p>Unlike Zotero, which is built on Firefox, Zinc is one native program written in Rust. You notice it all day: when you open it, search, scroll, save a paper or add a citation.</p>
+				<p>Unlike Zotero, which is built on Firefox, Zinc is one native program written in Rust. You notice it most when you open it, search or add a citation.</p>
 			</div>
 			<div class="duo-wide" data-reveal>
 				<Race label="What to time" races={speedRaces} names={["Zinc", "Zotero 10"]}>Times play in real time, on one Windows 11 computer. For Save and Cite, both apps started with an empty library. For the rest, both held 12,454 items, and Zinc's library was made up. <a href={`${base}compare/`}>Results and method</a></Race>
 			</div>
+		</div>
+	</section>
+
+	<section class="part">
+		<div class="wrap">
+			<h2 class="h2">Watch them side by side</h2>
+			<p>The same 12,000 papers on one Windows 11 computer, in real time. The films show Zotero 10.0.11 and a test build of Zinc 0.9.2. Times vary from run to run.</p>
+			<SideBySide />
 		</div>
 	</section>
 

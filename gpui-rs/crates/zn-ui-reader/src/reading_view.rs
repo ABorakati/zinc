@@ -131,6 +131,8 @@ pub enum ReadingViewAction {
     /// Clicking a "Figure N" / "Table N" mention keeps the reader in Reading View and enlarges
     /// the figure (or shows its card when no picture is available).
     ClickFigureMention { label: String, page_index: usize },
+    /// "Recognise text", where the document has none.
+    RecogniseText,
     /// Explicit "Open in PDF" control: the only action that leaves Reading View.
     JumpToPdfPage(usize),
     /// Mouse is over an in-text citation; `x`/`y` are window coordinates of the pointer.
@@ -284,6 +286,8 @@ pub struct ReadingOverlay<'a> {
     /// Active Find match highlight `(span_slot, byte_range)` painted in bright orange over the
     /// yellow search highlights without busting Tier-B caches.
     pub active_find_highlight: Option<(usize, Range<usize>)>,
+    /// Scanned pages can be recognised: offered where the view says there is no text.
+    pub offer_recognition: bool,
 }
 
 const ARTICLE_PAD_TOP: f32 = 32.0;
@@ -3201,10 +3205,12 @@ fn is_references_heading(text: &str) -> bool {
         .unwrap_or(trimmed)
         .trim()
         .trim_end_matches(':')
-        .to_ascii_lowercase();
+        .to_lowercase();
     matches!(
         stripped.as_str(),
         "references" | "bibliography" | "works cited" | "literature cited" | "reference list"
+            | "supplementary references" | "supplemental references"
+            | "literatur" | "literaturverzeichnis" | "références" | "bibliographie"
     )
 }
 
@@ -3586,7 +3592,7 @@ fn parse_explicit_reference_prefix_with_offset(text: &str) -> Option<(usize, Str
             }
         }
     }
-    // `12. Author...`
+    // `12. Author...` or `12) Author...`
     let bytes = trimmed.as_bytes();
     let mut digits = 0usize;
     while digits < bytes.len() && bytes[digits].is_ascii_digit() {
@@ -3594,7 +3600,7 @@ fn parse_explicit_reference_prefix_with_offset(text: &str) -> Option<(usize, Str
     }
     if digits > 0
         && digits <= 4
-        && bytes.get(digits) == Some(&b'.')
+        && matches!(bytes.get(digits), Some(b'.' | b')'))
         && bytes.get(digits + 1) == Some(&b' ')
     {
         if let Ok(idx) = trimmed[..digits].parse::<usize>() {
@@ -3936,8 +3942,7 @@ fn push_classified_block(
     y_top: f32,
     y_bottom: f32,
     heading_level: Option<u8>,
-    in_references: &mut bool,
-    next_ref_index: &mut usize,
+    refs: &mut ReferenceState,
     out: &mut Vec<ProvenancedBlock>,
 ) {
     let lead_trim = text.len() - text.trim_start().len();
@@ -3950,7 +3955,8 @@ fn push_classified_block(
     if let Some(level) = heading_level {
         let shifted = shift_and_clip_runs(&runs, lead_trim, clean_end, clean);
         if is_references_heading(clean) {
-            *in_references = true;
+            refs.in_references = true;
+            refs.profile = None;
             out.push(ProvenancedBlock {
                 block: ReflowBlock::Heading {
                     page_index,
@@ -3963,8 +3969,8 @@ fn push_classified_block(
             });
             return;
         }
-        if *in_references && is_post_references_heading(clean) {
-            *in_references = false;
+        if refs.in_references && is_post_references_heading(clean) {
+            refs.in_references = false;
         }
         out.push(ProvenancedBlock {
             block: ReflowBlock::Heading {
@@ -3980,7 +3986,8 @@ fn push_classified_block(
     }
 
     if is_references_heading(clean) {
-        *in_references = true;
+        refs.in_references = true;
+        refs.profile = None;
         let shifted = shift_and_clip_runs(&runs, lead_trim, clean_end, clean);
         out.push(ProvenancedBlock {
             block: ReflowBlock::Heading {
@@ -4039,11 +4046,11 @@ fn push_classified_block(
         return;
     }
 
-    if *in_references {
+    if refs.in_references {
         if let Some((idx, body, body_rel_offset)) =
             parse_explicit_reference_prefix_with_offset(clean)
         {
-            *next_ref_index = idx + 1;
+            refs.next_index = idx + 1;
             let sub_start = lead_trim + body_rel_offset;
             let sub_end = (sub_start + body.len()).min(clean_end);
             let shifted = shift_and_clip_runs(&runs, sub_start, sub_end, &body);
@@ -4058,8 +4065,8 @@ fn push_classified_block(
                 y_bottom,
             });
         } else {
-            let idx = *next_ref_index;
-            *next_ref_index += 1;
+            let idx = refs.next_index;
+            refs.next_index += 1;
             let shifted = shift_and_clip_runs(&runs, lead_trim, clean_end, clean);
             out.push(ProvenancedBlock {
                 block: ReflowBlock::ReferenceListItem {
@@ -4089,13 +4096,442 @@ fn push_classified_block(
     });
 }
 
+/// Where the reading-view scan is with respect to a reference list.
+struct ReferenceState {
+    /// A "References" heading was passed and the list has not been closed by a later heading.
+    in_references: bool,
+    /// The number the next entry gets when the list does not number its entries itself.
+    next_index: usize,
+    /// The lines of the list so far. Entries are cut only once the whole list is known, because
+    /// how a list marks a new entry is a property of the list, not of one line.
+    lines: Vec<RefLine>,
+    /// What the list looked like, once it was split. A heading ends the list, but a numbered one
+    /// is taken up again by a line with its next number (a float or a heading of another column
+    /// can come between).
+    profile: Option<ListProfile>,
+}
+
+#[derive(Clone, Copy)]
+struct ListProfile {
+    style: Option<MarkerStyle>,
+    line_height: f32,
+}
+
+impl Default for ReferenceState {
+    fn default() -> Self {
+        Self {
+            in_references: false,
+            next_index: 1,
+            lines: Vec::new(),
+            profile: None,
+        }
+    }
+}
+
+struct RefLine {
+    page_index: usize,
+    text: String,
+    runs: Vec<WordByteRun>,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    h: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerStyle {
+    Bracket,
+    Paren,
+    Dot,
+    RightParen,
+    Bare,
+    /// Author-year keys such as `[ADG+16]`: they mark an entry but do not number it.
+    Key,
+}
+
+/// The mark a line begins with, if it could open an entry: its style and number (0 for a key).
+fn reference_marker(text: &str) -> Option<(MarkerStyle, usize)> {
+    let text = text.trim();
+    let number = |s: &str| -> Option<usize> {
+        let s = s.trim();
+        (!s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse().ok())
+            .flatten()
+            .filter(|n| *n >= 1)
+    };
+    if let Some(rest) = text.strip_prefix('[') {
+        let (inner, _) = rest.split_once(']')?;
+        if let Some(n) = number(inner) {
+            return Some((MarkerStyle::Bracket, n));
+        }
+        let key = inner.trim().trim_end_matches(|c: char| c.is_ascii_lowercase());
+        let is_key = inner.len() <= 16
+            && inner.starts_with(char::is_alphabetic)
+            && key.len() >= 3
+            && key.bytes().rev().take(2).all(|b| b.is_ascii_digit());
+        return is_key.then_some((MarkerStyle::Key, 0));
+    }
+    if let Some(rest) = text.strip_prefix('(') {
+        let (inner, _) = rest.split_once(')')?;
+        return number(inner).map(|n| (MarkerStyle::Paren, n));
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let n = number(&text[..digits])?;
+    let rest = &text[digits..];
+    let style = match rest.bytes().next() {
+        None => MarkerStyle::Bare,
+        Some(b' ') => MarkerStyle::Bare,
+        Some(b'.') if rest.len() == 1 || rest.starts_with(". ") => MarkerStyle::Dot,
+        Some(b')') if rest.len() == 1 || rest.starts_with(") ") => MarkerStyle::RightParen,
+        _ => return None,
+    };
+    Some((style, n))
+}
+
+/// One row of a reference list can reach us in two pieces that the page layout read apart: a
+/// number set in a column of its own (before or after the text), or a gap in a justified line that
+/// puts the right-hand piece first. Join each such pair. `None` when the page has none.
+fn join_split_rows(lines: &[FlowLine]) -> Option<Vec<FlowLine>> {
+    let is_lone_number = |l: &FlowLine| {
+        let t = l.text.as_str();
+        // A year that wraps onto a line of its own (`2003.`) is text.
+        t.len() <= 6
+            && !t.contains(' ')
+            && (t.len() <= 4 || t.starts_with(['[', '(']))
+            && !t.bytes().all(|b| b.is_ascii_digit())
+            && reference_marker(t).is_some_and(|(s, _)| s != MarkerStyle::Key)
+    };
+    let same_row = |a: &FlowLine, b: &FlowLine| (a.y - b.y).abs() < a.h * 0.6;
+    // (left piece, right piece)
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, mark) in lines.iter().enumerate().filter(|(_, l)| is_lone_number(l)) {
+        let text = lines.iter().position(|l| {
+            same_row(mark, l)
+                && l.x_start >= mark.x_end - 0.004
+                && l.x_start - mark.x_end < 0.06
+        });
+        if let Some(text) = text {
+            pairs.push((i, text));
+        }
+    }
+    for (i, pair) in lines.windows(2).enumerate() {
+        let (right, left) = (&pair[0], &pair[1]);
+        if same_row(left, right) && (-0.004..0.025).contains(&(right.x_start - left.x_end)) {
+            pairs.push((i + 1, i));
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut out = lines.to_vec();
+    let mut used = vec![false; lines.len()];
+    let mut taken = vec![false; lines.len()];
+    for (left, right) in pairs {
+        if used[left] || used[right] {
+            continue;
+        }
+        (used[left], used[right], taken[left]) = (true, true, true);
+        let mut text = lines[left].text.clone();
+        let mut runs = lines[left].word_runs.clone();
+        join_hyphenated_line_with_runs(&mut text, &mut runs, &lines[right].text, &lines[right].word_runs);
+        out[right].text = text;
+        out[right].word_runs = runs;
+        out[right].x_start = lines[left].x_start;
+    }
+    let mut taken = taken.into_iter();
+    out.retain(|_| taken.next() != Some(true));
+    Some(out)
+}
+
+/// One part of a split list: an entry with its number, or lines that are not part of any entry.
+struct RefPart {
+    index: Option<usize>,
+    lines: Vec<usize>,
+}
+
+/// The line starts where a sentence or a citation could: with a capital, a bracket or a name prefix.
+fn starts_like_entry(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with('[')
+        || t.chars().next().is_some_and(|c| c.is_alphabetic() && !c.is_lowercase())
+        || ["van ", "von ", "de ", "del ", "den ", "der ", "di ", "da ", "le ", "la "]
+            .iter()
+            .any(|p| t.starts_with(p))
+}
+
+fn ends_like_entry(text: &str) -> bool {
+    let t = text.trim_end();
+    t.ends_with(['.', ')', ']'])
+        || t.ends_with(|c: char| c.is_ascii_digit())
+        || t.rsplit(' ').next().is_some_and(|w| w.contains("://") || w.starts_with("doi"))
+}
+
+/// Cut a reference list into entries.
+///
+/// The list is read for how it marks a new entry, in this order: its own numbers or keys, then a
+/// hanging or first-line indent (whichever the first line of the list shows), then extra space
+/// between entries, and last a short closing line. Every other line continues the entry before it,
+/// also over a column or page break.
+fn split_reference_list(
+    lines: &[RefLine],
+    next_index: &mut usize,
+    profile: &mut Option<ListProfile>,
+) -> Vec<RefPart> {
+    let n = lines.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    // A column is a run of lines going down the page at about the same left edge.
+    let mut column = vec![0usize; n];
+    for i in 1..n {
+        let (p, l) = (&lines[i - 1], &lines[i]);
+        let new = l.page_index != p.page_index || l.y < p.y - p.h || (l.x_start - p.x_start).abs() > 0.2;
+        column[i] = column[i - 1] + usize::from(new);
+    }
+    let columns = column[n - 1] + 1;
+    let median_or = |mut v: Vec<f32>, or: f32| median_f32(&mut v).unwrap_or(or);
+    // The lines right under the heading are certainly entries, so they give the list's type size.
+    let list_h = match profile {
+        Some(p) => p.line_height,
+        None => median_or(lines.iter().take(6).map(|l| l.h).collect(), 0.012),
+    };
+    let mut steps: Vec<f32> = (1..n)
+        .filter(|&i| column[i] == column[i - 1])
+        .map(|i| lines[i].y - lines[i - 1].y)
+        .filter(|d| *d > list_h * 0.5)
+        .collect();
+    steps.sort_by(f32::total_cmp);
+    // Line pitch inside an entry: a low quantile, so that space between entries does not count.
+    let pitch = steps.get(steps.len() / 4).copied().unwrap_or(list_h * 1.3);
+    let wide_step = steps.get(steps.len() * 9 / 10).copied().unwrap_or(pitch);
+    let indents: Vec<f32> = (1..n)
+        .filter(|&i| column[i] == column[i - 1])
+        .map(|i| (lines[i].x_start - lines[i - 1].x_start).abs())
+        .filter(|d| (0.008..0.12).contains(d))
+        .collect();
+    let hang = (indents.len() >= 2).then(|| median_or(indents, 0.02));
+
+    // Left margin of every column. A column that shows one level only (say, the end of an entry
+    // alone on the last page) is compared with the columns that show both.
+    let mut low = vec![f32::MAX; columns];
+    let mut high = vec![0.0f32; columns];
+    for (i, l) in lines.iter().enumerate() {
+        low[column[i]] = low[column[i]].min(l.x_start);
+        high[column[i]] = high[column[i]].max(l.x_start);
+    }
+    let mut margin = low.clone();
+    if let Some(hang) = hang {
+        let full: Vec<f32> = (0..columns)
+            .filter(|&c| high[c] - low[c] > hang * 0.5)
+            .map(|c| low[c])
+            .collect();
+        for c in (0..columns).filter(|&c| high[c] - low[c] <= hang * 0.5) {
+            let x = low[c];
+            let off = |m: f32| (x - m).abs().min((x - m - hang).abs());
+            if let Some(&m) = full.iter().min_by(|a, b| off(**a).total_cmp(&off(**b))) {
+                if off(m) < 0.06 && (x - m - hang).abs() < (x - m).abs() {
+                    margin[c] = x - hang;
+                }
+            }
+        }
+    }
+    let indented = |i: usize| hang.is_some_and(|h| lines[i].x_start - margin[column[i]] > h * 0.5);
+
+    let marks: Vec<Option<(MarkerStyle, usize)>> =
+        lines.iter().map(|l| reference_marker(&l.text)).collect();
+    let counts_from_one = |style: MarkerStyle| {
+        let first = marks.iter().position(|m| *m == Some((style, 1)));
+        first.is_some_and(|at| marks[at..].contains(&Some((style, 2))))
+    };
+    let found_style = match marks[0] {
+        Some((MarkerStyle::Bare, first))
+            if marks[1..].contains(&Some((MarkerStyle::Bare, first + 1))) =>
+        {
+            Some(MarkerStyle::Bare)
+        }
+        Some((style, _)) if style != MarkerStyle::Bare => Some(style),
+        // The first line can be a running head: look for a list counting from one.
+        _ => [MarkerStyle::Bracket, MarkerStyle::Dot, MarkerStyle::Paren, MarkerStyle::RightParen]
+            .into_iter()
+            .find(|s| counts_from_one(*s)),
+    };
+    let style = profile.map_or(found_style, |p| p.style);
+    // The first line with another under it in its column: a running head stands alone.
+    let first_indented = indented((1..n).find(|&i| column[i] == column[i - 1]).map_or(0, |i| i - 1));
+    let spaced = steps.iter().filter(|d| **d > pitch * 1.3).count() >= 2;
+    let right_edge: Vec<f32> = (0..columns)
+        .map(|c| {
+            (0..n)
+                .filter(|&i| column[i] == c)
+                .fold(0.0f32, |r, i| r.max(lines[i].x_end))
+        })
+        .collect();
+
+    let mut parts: Vec<RefPart> = Vec::new();
+    // The entry that further lines continue.
+    let mut entry: Option<usize> = None;
+    let mut outside = false;
+    // A list taken up again after a heading only goes on with its next number.
+    let mut number: Option<usize> = profile.map(|_| *next_index - 1);
+    // Column and left edge of the last number, and of the last text under it.
+    let (mut mark_at, mut text_at) = ((usize::MAX, 0.0f32), (usize::MAX, 0.0f32));
+    for (i, line) in lines.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|p| &lines[p]);
+        let same_column = i > 0 && column[i] == column[i - 1];
+        let step = prev.filter(|_| same_column).map(|p| line.y - p.y);
+        let jump = !same_column || step.is_some_and(|d| d > pitch * 1.3);
+        let start = match style {
+            Some(MarkerStyle::Key) => marks[i].is_some_and(|(s, _)| s == MarkerStyle::Key),
+            Some(style) => marks[i].is_some_and(|(s, found)| {
+                if s != style {
+                    return false;
+                }
+                let Some(last) = number else {
+                    return true;
+                };
+                // "12. Springer" on an indented second line is text, not entry 12.
+                let under_text = text_at.0 == column[i] && line.x_start > text_at.1 - 0.004;
+                let in_margin = mark_at.0 != column[i] || line.x_start < mark_at.1 + 0.012;
+                // A later number at the margin of a new column: the page layout lost some rows.
+                let new_column = mark_at.0 != column[i] && !indented(i) && found > last;
+                !under_text
+                    && (found == last + 1
+                        || new_column
+                        || (in_margin && (found == 1 || (last + 2..=last + 3).contains(&found))))
+            }),
+            None if i == 0 => true,
+            None if hang.is_some() => indented(i) == first_indented,
+            None => prev.is_some_and(|p| {
+                if spaced && same_column {
+                    step.is_some_and(|d| d > pitch * 1.3)
+                } else {
+                    let short = spaced || p.x_end < right_edge[column[i - 1]] - 0.03;
+                    short && ends_like_entry(&p.text) && starts_like_entry(&line.text)
+                }
+            }),
+        };
+        // Text that cannot belong to an entry: a caption, a running head or foot, other type,
+        // or a note set apart after the list.
+        let numbered = style.is_some();
+        let apart = step.is_some_and(|d| d > (pitch * 3.0).max(wide_step * 1.6));
+        let other_type = (line.h / list_h - 1.0).abs() > 0.08;
+        let loose = |other: Option<&RefLine>| {
+            other.is_some_and(|o| o.page_index == line.page_index && (o.y - line.y).abs() > pitch * 1.8)
+        };
+        let furniture = (line.y < TOP_FURNITURE_MAX_Y && loose(lines.get(i + 1)))
+            || (line.y > BOTTOM_FURNITURE_MIN_Y && loose(prev));
+        let unindented = numbered && hang.is_some() && jump && line.x_start - margin[column[i]] < 0.006;
+        let foreign = parse_figure_callout(&line.text).is_some()
+            || furniture
+            || (other_type && (jump || outside))
+            || apart
+            || unindented;
+        if foreign && !(numbered && start) {
+            outside = true;
+        } else if start && (numbered || jump || !outside) {
+            outside = false;
+        } else if outside && jump && indented(i) && !other_type {
+            outside = false;
+        }
+
+        if outside {
+            match parts.last_mut() {
+                Some(RefPart { index: None, lines }) if !jump => lines.push(i),
+                _ => parts.push(RefPart { index: None, lines: vec![i] }),
+            }
+            continue;
+        }
+        if start {
+            let index = match marks[i] {
+                Some((s, found)) if Some(s) == style && s != MarkerStyle::Key => {
+                    number = Some(found);
+                    mark_at = (column[i], line.x_start);
+                    text_at = (usize::MAX, 0.0);
+                    found
+                }
+                _ => *next_index,
+            };
+            *next_index = index + 1;
+            entry = Some(parts.len());
+            parts.push(RefPart { index: Some(index), lines: vec![i] });
+        } else if let Some(at) = entry {
+            if mark_at.0 == column[i] && line.x_start > mark_at.1 + 0.008 {
+                text_at = (column[i], line.x_start);
+            }
+            parts[at].lines.push(i);
+        } else {
+            parts.push(RefPart { index: None, lines: vec![i] });
+        }
+    }
+    // A part with no entry says nothing about what the list looks like.
+    if profile.is_none() && entry.is_some() {
+        *profile = Some(ListProfile {
+            style,
+            line_height: list_h,
+        });
+    }
+    parts
+}
+
+/// Emit the collected reference list as entries and empty `refs.lines`.
+fn flush_reference_list(refs: &mut ReferenceState, out: &mut Vec<ProvenancedBlock>) {
+    if refs.lines.is_empty() {
+        return;
+    }
+    let lines = std::mem::take(&mut refs.lines);
+    let parts = split_reference_list(&lines, &mut refs.next_index, &mut refs.profile);
+    for part in parts {
+        let Some(first) = part.lines.first().map(|&i| &lines[i]) else {
+            continue;
+        };
+        let page_index = first.page_index;
+        let mut text = String::new();
+        let mut runs = Vec::new();
+        let (mut y_top, mut y_bottom) = (first.y, first.y + first.h);
+        for &i in &part.lines {
+            let line = &lines[i];
+            join_hyphenated_line_with_runs(&mut text, &mut runs, &line.text, &line.runs);
+            if line.page_index == page_index {
+                y_top = y_top.min(line.y);
+                y_bottom = y_bottom.max(line.y + line.h);
+            }
+        }
+        let Some(index) = part.index else {
+            let mut prose = ReferenceState::default();
+            push_classified_block(page_index, text, runs, y_top, y_bottom, None, &mut prose, out);
+            continue;
+        };
+        // The entry's number is shown by the list itself, so it is not repeated in its text.
+        let body = match reference_marker(&text) {
+            Some((MarkerStyle::Bare, found)) if found == index => text
+                .split_once(' ')
+                .map(|(_, body)| body.trim_start()),
+            _ => parse_explicit_reference_prefix_with_offset(&text)
+                .filter(|(found, _, _)| *found == index)
+                .map(|(_, _, at)| &text[at..]),
+        };
+        let start = body.map_or(0, |b| b.as_ptr() as usize - text.as_ptr() as usize);
+        let body = text[start..].trim_end();
+        let runs = shift_and_clip_runs(&runs, start, start + body.len(), body);
+        out.push(ProvenancedBlock {
+            block: ReflowBlock::ReferenceListItem {
+                page_index,
+                index,
+                text: body.to_owned(),
+            },
+            runs,
+            y_top,
+            y_bottom,
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_blocks_for_page_internal(
     doc: &PdfDocumentData,
     page_index: usize,
     cached_layout: Option<&AnalyzedPageLayout>,
-    in_references: &mut bool,
-    next_ref_index: &mut usize,
+    refs: &mut ReferenceState,
     repeated_top: &HashSet<String>,
     repeated_bottom: &HashSet<String>,
     out: &mut Vec<ProvenancedBlock>,
@@ -4117,7 +4553,8 @@ fn build_blocks_for_page_internal(
             if trimmed.is_empty() || looks_like_page_number_label(trimmed) {
                 continue;
             }
-            if *in_references {
+            if refs.in_references {
+                flush_reference_list(refs, out);
                 for line in trimmed.lines() {
                     let l = line.trim();
                     if !l.is_empty() && !looks_like_page_number_label(l) {
@@ -4128,8 +4565,7 @@ fn build_blocks_for_page_internal(
                             0.0,
                             1.0,
                             None,
-                            in_references,
-                            next_ref_index,
+                            refs,
                             out,
                         );
                     }
@@ -4137,7 +4573,7 @@ fn build_blocks_for_page_internal(
             } else {
                 let single_line = !trimmed.contains('\n');
                 let heading = if single_line {
-                    detect_heading_level(trimmed, 0.015, 0.015, page_index, *in_references)
+                    detect_heading_level(trimmed, 0.015, 0.015, page_index, refs.in_references)
                 } else {
                     None
                 };
@@ -4154,8 +4590,7 @@ fn build_blocks_for_page_internal(
                     0.0,
                     1.0,
                     heading,
-                    in_references,
-                    next_ref_index,
+                    refs,
                     out,
                 );
             }
@@ -4171,7 +4606,12 @@ fn build_blocks_for_page_internal(
             &owned_layout
         }
     };
-    let flow_lines = &layout.flow_lines;
+    let has_references = refs.in_references
+        || layout.flow_lines.iter().any(|l| is_references_heading(&l.text));
+    let joined = has_references
+        .then(|| join_split_rows(&layout.flow_lines))
+        .flatten();
+    let flow_lines = joined.as_deref().unwrap_or(&layout.flow_lines);
     if flow_lines.is_empty() {
         return;
     }
@@ -4185,9 +4625,9 @@ fn build_blocks_for_page_internal(
     let body_lines = match flow_lines
         .iter()
         .position(|l| is_references_heading(&l.text))
-        .filter(|_| !*in_references)
+        .filter(|_| !refs.in_references)
     {
-        Some(0) | None => flow_lines.as_slice(),
+        Some(0) | None => flow_lines,
         Some(refs_at) => &flow_lines[..refs_at],
     };
     let mut weighted_prose: Vec<(f32, usize)> = body_lines
@@ -4233,7 +4673,7 @@ fn build_blocks_for_page_internal(
         }
 
         // Case 1: A `Table N` caption immediately followed by aligned multi-column rows.
-        if !*in_references {
+        if !refs.in_references {
             if let Some((label, caption)) = parse_figure_callout(&line.text) {
                 if label.to_ascii_lowercase().starts_with("table") {
                     if let Some((next_idx, headers, rows)) = try_consume_table_rows(
@@ -4256,8 +4696,7 @@ fn build_blocks_for_page_internal(
                                 cur_y_top,
                                 cur_y_bottom,
                                 h_lvl,
-                                in_references,
-                                next_ref_index,
+                                refs,
                                 out,
                             );
                         }
@@ -4316,8 +4755,7 @@ fn build_blocks_for_page_internal(
                             cur_y_top,
                             cur_y_bottom,
                             h_lvl,
-                            in_references,
-                            next_ref_index,
+                            refs,
                             out,
                         );
                     }
@@ -4350,10 +4788,19 @@ fn build_blocks_for_page_internal(
             }
         }
 
-        let line_heading =
-            detect_heading_level(&line.text, line.h, body_h, page_index, *in_references);
+        // A numbered list that a heading ended is taken up again by its next number.
+        let resumes = !refs.in_references
+            && refs.profile.and_then(|p| p.style).is_some_and(|style| {
+                reference_marker(&line.text) == Some((style, refs.next_index))
+            });
+        let line_heading = detect_heading_level(
+            &line.text,
+            line.h,
+            body_h,
+            page_index,
+            refs.in_references || resumes,
+        );
         let starts_figure = parse_figure_callout(&line.text).is_some();
-        let starts_ref = *in_references && parse_explicit_reference_prefix(&line.text).is_some();
         let vertical_gap = if cur_text.is_empty() {
             0.0
         } else {
@@ -4371,7 +4818,7 @@ fn build_blocks_for_page_internal(
                 || is_y_jump_break
                 || is_indent_break
                 || starts_figure
-                || starts_ref
+                || resumes
                 || line_heading.is_some()
                 || (cur_heading_level.is_some() && line_heading != cur_heading_level));
 
@@ -4386,10 +4833,50 @@ fn build_blocks_for_page_internal(
                 cur_y_top,
                 cur_y_bottom,
                 h_lvl,
-                in_references,
-                next_ref_index,
+                refs,
                 out,
             );
+        }
+
+        refs.in_references |= resumes;
+
+        if refs.in_references && cur_text.is_empty() {
+            // A line of the list, unless it is a heading that ends it.
+            let repeated_header = is_references_heading(&line.text)
+                && !refs.lines.is_empty()
+                && line.y < 0.1;
+            if repeated_header {
+                i += 1;
+                continue;
+            }
+            let closes = is_references_heading(&line.text)
+                || (line_heading.is_some()
+                    && parse_explicit_reference_prefix(&line.text).is_none()
+                    && refs.lines.last().is_none_or(|last| {
+                        line.h >= last.h * 1.1
+                            || is_post_references_heading(&line.text)
+                            || (line.y - last.y).abs() > last.h * 2.5
+                    }));
+            if !closes {
+                // Digits alone beside a list are line numbers or page numbers.
+                if line.text.bytes().all(|b| b.is_ascii_digit()) {
+                    i += 1;
+                    continue;
+                }
+                refs.lines.push(RefLine {
+                    page_index,
+                    text: line.text.clone(),
+                    runs: line.word_runs.clone(),
+                    x_start: line.x_start,
+                    x_end: line.x_end,
+                    y: line.y,
+                    h: line.h,
+                });
+                i += 1;
+                continue;
+            }
+            flush_reference_list(refs, out);
+            refs.in_references = false;
         }
 
         if cur_text.is_empty() {
@@ -4415,8 +4902,7 @@ fn build_blocks_for_page_internal(
             cur_y_top,
             cur_y_bottom,
             cur_heading_level,
-            in_references,
-            next_ref_index,
+            refs,
             out,
         );
     }
@@ -4527,8 +5013,7 @@ fn build_provenanced_blocks_cached(
 
     let (repeated_top, repeated_bottom) = collect_repeated_margin_furniture(&layouts);
     let mut out = Vec::new();
-    let mut in_references = false;
-    let mut next_ref_index = 1usize;
+    let mut refs = ReferenceState::default();
 
     for page_index in 0..page_count {
         let layout_ref = layouts.get(page_index).and_then(|o| o.as_deref());
@@ -4536,13 +5021,13 @@ fn build_provenanced_blocks_cached(
             doc,
             page_index,
             layout_ref,
-            &mut in_references,
-            &mut next_ref_index,
+            &mut refs,
             &repeated_top,
             &repeated_bottom,
             &mut out,
         );
     }
+    flush_reference_list(&mut refs, &mut out);
     (stitch_cross_page_paragraphs(out), has_two_col)
 }
 
@@ -4567,19 +5052,18 @@ pub fn build_structured_blocks_for_page(
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut in_references = false;
-    let mut next_ref_index = 1usize;
+    let mut refs = ReferenceState::default();
     let empty = HashSet::new();
     build_blocks_for_page_internal(
         doc,
         page_index,
         None,
-        &mut in_references,
-        &mut next_ref_index,
+        &mut refs,
         &empty,
         &empty,
         &mut out,
     );
+    flush_reference_list(&mut refs, &mut out);
     out.into_iter().map(|pb| pb.block).collect()
 }
 
@@ -9797,6 +10281,347 @@ mod tests {
             outline: Vec::new(),
             annotations: Vec::new(),
         }
+    }
+
+    /// One line of text from `x0` to `x1`, in the list's type size. It is given as one word, so
+    /// that no gap between words can look like a column gap.
+    fn row(x0: f32, x1: f32, y: f32, text: &str) -> Vec<TextWord> {
+        vec![mk_word(text, x0, y, x1 - x0, 0.011, 0)]
+    }
+
+    fn heading(x: f32, y: f32, text: &str) -> Vec<TextWord> {
+        vec![mk_word(text, x, y, 0.012 * text.len() as f32, 0.016, 0)]
+    }
+
+    /// Rows one under the other from `y`, each `(left, right, text)`.
+    fn rows(y: f32, lines: &[(f32, f32, &str)]) -> Vec<TextWord> {
+        lines
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(x0, x1, text))| row(x0, x1, y + 0.015 * i as f32, text))
+            .collect()
+    }
+
+    fn list_page(lines: &[(f32, f32, &str)]) -> Vec<TextWord> {
+        let mut words = heading(0.10, 0.10, "References");
+        words.extend(rows(0.14, lines));
+        words
+    }
+
+    fn entries_of(pages: Vec<Vec<TextWord>>) -> Vec<(usize, String)> {
+        build_structured_blocks(&mk_doc(pages))
+            .into_iter()
+            .filter_map(|b| match b {
+                ReflowBlock::ReferenceListItem { index, text, .. } => Some((index, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn numbered(first: usize, texts: &[&str]) -> Vec<(usize, String)> {
+        texts.iter().enumerate().map(|(i, t)| (first + i, (*t).to_owned())).collect()
+    }
+
+    const L: f32 = 0.10;
+    const H: f32 = 0.13;
+    const R: f32 = 0.85;
+
+    #[test]
+    fn reference_numbers_in_any_style_keep_their_second_lines() {
+        // The last style is a bare (superscript) number.
+        for (open, close) in [("[", "]"), ("", "."), ("", ")"), ("(", ")"), ("", "")] {
+            let mark = |n: usize, text: &str| format!("{open}{n}{close} {text}");
+            let (a, b, c) = (
+                mark(9, "Topol EJ. High-performance medicine. Nat Med."),
+                mark(10, "Bishop CM. Pattern recognition and machine learning."),
+                mark(11, "Ronneberger O. U-Net. In: Medical Image Computing, p."),
+            );
+            // "12. Springer" is where entry 12 would be next, and reads like its number.
+            let page = list_page(&[
+                (L, 0.60, &a),
+                (H, 0.30, "2019;25(1):44-56."),
+                (L + 0.001, R, &b),
+                (H, 0.40, "12. Springer, New York."),
+                (L, R, &c),
+                (H, 0.25, "1097–105."),
+            ]);
+            assert_eq!(
+                entries_of(vec![page]),
+                numbered(
+                    9,
+                    &[
+                        "Topol EJ. High-performance medicine. Nat Med. 2019;25(1):44-56.",
+                        "Bishop CM. Pattern recognition and machine learning. 12. Springer, New York.",
+                        "Ronneberger O. U-Net. In: Medical Image Computing, p. 1097–105.",
+                    ]
+                ),
+                "style {open}n{close}"
+            );
+        }
+    }
+
+    #[test]
+    fn right_aligned_reference_numbers_may_shift_as_they_grow() {
+        let page = list_page(&[
+            (0.108, 0.60, "99. Vapnik V. The nature of learning theory."),
+            (H, 0.30, "1995."),
+            (0.101, R, "100. Werbos P. Beyond regression, new tools for prediction."),
+            (H, 0.40, "Harvard University; 1974."),
+            (0.101, R, "101. White H. Learning in neural networks."),
+        ]);
+        assert_eq!(
+            entries_of(vec![page]),
+            numbered(
+                99,
+                &[
+                    "Vapnik V. The nature of learning theory. 1995.",
+                    "Werbos P. Beyond regression, new tools for prediction. Harvard University; 1974.",
+                    "White H. Learning in neural networks.",
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn a_numbered_list_with_flush_second_lines_ignores_years_and_numbers_in_them() {
+        let page = list_page(&[
+            (L, 0.60, "1. Akbik A. Contextual string embeddings."),
+            (L, 0.55, "2018. Proceedings of COLING,"),
+            (L, 0.30, "1638–1649."),
+            (L, R, "2. Peters M, Neumann M. Deep contextualized word"),
+            (L, 0.55, "representations. NAACL; 2018."),
+        ]);
+        assert_eq!(
+            entries_of(vec![page]),
+            numbered(
+                1,
+                &[
+                    "Akbik A. Contextual string embeddings. 2018. Proceedings of COLING, 1638–1649.",
+                    "Peters M, Neumann M. Deep contextualized word representations. NAACL; 2018.",
+                ]
+            )
+        );
+    }
+
+    const AKBIK: &str = "Alan Akbik and Roland Vollgraf. 2018. Contextual string embeddings.";
+    const ANDO: &str = "Rie Ando and Tong Zhang. 2005. A framework. https://doi.org/10.1007/ s00103";
+    const CER: &str = "Daniel Cer and Mona Diab. 2017. Semeval task one.";
+
+    #[test]
+    fn a_list_without_numbers_is_cut_at_its_hanging_indent() {
+        // The first line of the first entry ends short, and years start lines.
+        let page = list_page(&[
+            (L, 0.50, "Alan Akbik and Roland Vollgraf."),
+            (H, 0.60, "2018. Contextual string embeddings."),
+            (L, 0.45, "Rie Ando and Tong Zhang."),
+            (H, 0.70, "2005. A framework. https://doi.org/10.1007/"),
+            (H, 0.20, "s00103"),
+            (L, R, "Daniel Cer and Mona Diab. 2017. Semeval task one."),
+        ]);
+        assert_eq!(entries_of(vec![page]), numbered(1, &[AKBIK, ANDO, CER]));
+    }
+
+    #[test]
+    fn a_list_with_indented_first_lines_is_cut_at_them() {
+        let page = list_page(&[
+            (H, R, "Alan Akbik and Roland Vollgraf."),
+            (L, 0.60, "2018. Contextual string embeddings."),
+            (H, R, "Rie Ando and Tong Zhang."),
+            (L, 0.70, "2005. A framework. https://doi.org/10.1007/"),
+            (L, 0.20, "s00103"),
+            (H, R, "Daniel Cer and Mona Diab. 2017. Semeval task one."),
+        ]);
+        assert_eq!(entries_of(vec![page]), numbered(1, &[AKBIK, ANDO, CER]));
+    }
+
+    #[test]
+    fn a_list_without_indent_is_cut_at_the_space_between_entries() {
+        let mut page = list_page(&[
+            (L, R, "Alan Akbik and Roland Vollgraf."),
+            (L, 0.60, "2018. Contextual string embeddings."),
+        ]);
+        page.extend(rows(
+            0.176,
+            &[
+                (L, R, "Rie Ando and Tong Zhang."),
+                (L, 0.70, "2005. A framework. https://doi.org/10.1007/"),
+                (L, 0.20, "s00103"),
+            ],
+        ));
+        page.extend(rows(0.227, &[(L, R, CER)]));
+        assert_eq!(entries_of(vec![page]), numbered(1, &[AKBIK, ANDO, CER]));
+    }
+
+    #[test]
+    fn a_list_with_no_other_mark_is_cut_after_short_closing_lines() {
+        let page = list_page(&[
+            (L, R, "Alan Akbik and Roland Vollgraf. 2018. Contextual string"),
+            (L, 0.40, "embeddings for tagging."),
+            (L, R, "Rie Ando and Tong Zhang. 2005. A framework for learning"),
+            (L, 0.45, "predictive structures."),
+            (L, 0.60, CER),
+        ]);
+        assert_eq!(entries_of(vec![page]).len(), 3);
+    }
+
+    #[test]
+    fn a_reference_continues_over_a_column_and_a_page_break() {
+        // Left column, then a right column that starts in the middle of entry 3.
+        let mut page = heading(0.08, 0.10, "References");
+        page.extend(rows(
+            0.14,
+            &[
+                (0.08, 0.45, "[1] Ando R. A framework for learning from"),
+                (0.11, 0.45, "many tasks and unlabeled data, 2005."),
+                (0.08, 0.45, "[2] Blitzer J. Domain adaptation with"),
+                (0.11, 0.45, "structural correspondence learning, 2006."),
+                (0.08, 0.45, "[3] Brown P. Class-based n-gram models"),
+            ],
+        ));
+        page.extend(rows(
+            0.14,
+            &[
+                (0.56, 0.93, "of natural language. Computational"),
+                (0.56, 0.93, "Linguistics, 18(4):467–479, 1992."),
+                (0.53, 0.93, "[4] Cer D. Semantic textual similarity in"),
+                (0.56, 0.93, "many languages, pages 1–14, 2017."),
+                (0.53, 0.93, "[5] Clark C. Simple and effective multi"),
+            ],
+        ));
+        // The next page holds only the end of entry 5.
+        let second = rows(0.10, &[(0.11, 0.45, "paragraph reading comprehension, 2018.")]);
+        let entries = entries_of(vec![page, second]);
+        assert_eq!(entries.iter().map(|e| e.0).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+        assert_eq!(
+            entries[2].1,
+            "Brown P. Class-based n-gram models of natural language. Computational Linguistics, 18(4):467–479, 1992."
+        );
+        assert_eq!(
+            entries[4].1,
+            "Clark C. Simple and effective multi paragraph reading comprehension, 2018."
+        );
+    }
+
+    #[test]
+    fn reference_numbers_set_in_their_own_column_are_put_back() {
+        let mut page = heading(0.362, 0.10, "References");
+        let texts = [
+            "Safiri S, Karamzad N, Singh K. Burden of ischemic heart disease and its risk",
+            "factors in 204 countries and territories. Eur J Prev Cardiol. 2022; 29: 420.",
+            "Ortiz-Prado E, Dunn JF, Vasconez J. Partial pressure of oxygen in the human",
+            "body: a general review. Am J Blood Res. 2019; 9: 1. PMID: 30899601 and more",
+            "Marzilli M, Merz CNB, Boden WE. Obstructive coronary atherosclerosis and the",
+            "heart disease: an elusive link. J Am Coll Cardiol. 2012; 60: 951. and so on",
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            page.extend(row(0.362, 0.93, 0.14 + 0.012 * i as f32, text));
+        }
+        for n in 0..3 {
+            page.extend(row(0.335, 0.346, 0.14 + 0.024 * n as f32, &format!("{}.", n + 1)));
+        }
+        let entries = entries_of(vec![page]);
+        assert_eq!(entries.iter().map(|e| e.0).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(entries[1].1.starts_with("Ortiz-Prado") && entries[1].1.ends_with("and more"));
+    }
+
+    #[test]
+    fn a_note_after_the_list_and_an_appendix_are_not_references() {
+        let first = list_page(&[
+            (L, R, "1. Efron B, Tibshirani R. An introduction to the"),
+            (H, 0.30, "bootstrap. 1994."),
+            (L, R, "2. Hastie T. The elements of statistical learning."),
+            (H, 0.30, "Springer; 2009."),
+        ]);
+        let mut second = row(L, 0.20, 0.03, "References");
+        second.extend(row(L, 0.56, 0.09, "This article was written for a demo."));
+        let mut third = row(L, 0.20, 0.03, "References");
+        third.extend(heading(L, 0.10, "Appendix"));
+        third.extend(rows(0.14, &[(L, R, "Proofs of the two statements follow here.")]));
+        let blocks = build_structured_blocks(&mk_doc(vec![first, second, third]));
+        let entries = blocks
+            .iter()
+            .filter(|b| matches!(b, ReflowBlock::ReferenceListItem { .. }))
+            .count();
+        assert_eq!(entries, 2, "{blocks:?}");
+        for prose in ["This article was written for a demo.", "Proofs of the two statements follow here."] {
+            assert!(
+                blocks.iter().any(|b| matches!(b, ReflowBlock::Paragraph { text, .. } if text == prose)),
+                "{prose:?} must be a paragraph: {blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_after_the_list_in_other_type_is_not_part_of_the_last_entry() {
+        let first = list_page(&[
+            (L, R, "Alan Akbik and Roland Vollgraf. 2018."),
+            (H, 0.60, "Contextual string embeddings."),
+            (L, R, "Rie Ando and Tong Zhang. 2005."),
+            (H, 0.60, "A framework."),
+        ]);
+        let mut second = Vec::new();
+        for (i, text) in ["Models Epochs Rate", "ViT-B 7 0.1"].iter().enumerate() {
+            let mut words = row(H, 0.50, 0.10 + 0.015 * i as f32, text);
+            words.iter_mut().for_each(|w| w.h = 0.0095);
+            second.extend(words);
+        }
+        let entries = entries_of(vec![first, second]);
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[1].1, "Rie Ando and Tong Zhang. 2005. A framework.");
+    }
+
+    #[test]
+    fn reference_numbering_that_starts_again_is_kept() {
+        let mut page = list_page(&[
+            (L, R, "44. Vapnik V. The nature of statistical learning"),
+            (H, 0.30, "theory. 1995."),
+            (L, R, "45. Werbos P. Beyond regression."),
+            (L, R, "1. White H. Learning in neural networks, a first"),
+            (H, 0.30, "look. 1989."),
+            (L, R, "2. Widrow B. Adaptive switching circuits."),
+        ]);
+        page.extend(heading(L, 0.30, "Supplementary References"));
+        page.extend(rows(0.34, &[(L, R, "1. Zeiler M. An adaptive rate method.")]));
+        let numbers: Vec<usize> = entries_of(vec![page]).iter().map(|e| e.0).collect();
+        assert_eq!(numbers, [44, 45, 1, 2, 1]);
+    }
+
+    #[test]
+    fn a_numbered_list_goes_on_after_another_column_s_heading() {
+        let mut page = list_page(&[
+            (L, R, "[1] Ando R. A framework for learning."),
+            (L, R, "[2] Blitzer J. Domain adaptation."),
+        ]);
+        page.extend(heading(L, 0.22, "Ethics statement"));
+        page.extend(rows(0.25, &[(L, R, "No approval was needed for this work.")]));
+        page.extend(rows(0.30, &[(L, R, "[3] Brown P. Class-based models.")]));
+        let entries = entries_of(vec![page]);
+        assert_eq!(
+            entries,
+            numbered(
+                1,
+                &["Ando R. A framework for learning.", "Blitzer J. Domain adaptation.", "Brown P. Class-based models."]
+            )
+        );
+    }
+
+    #[test]
+    fn author_year_keys_mark_entries_and_stay_in_their_text() {
+        let page = list_page(&[
+            (0.12, R, "[ADG+16] Marcin Andrychowicz and Misha Denil. Learning to"),
+            (0.21, 0.60, "learn by gradient descent. 2016."),
+            (0.16, 0.55, "[AI19] WeChat AI. Tr-mt, December 2019."),
+        ]);
+        assert_eq!(
+            entries_of(vec![page]),
+            numbered(
+                1,
+                &[
+                    "[ADG+16] Marcin Andrychowicz and Misha Denil. Learning to learn by gradient descent. 2016.",
+                    "[AI19] WeChat AI. Tr-mt, December 2019.",
+                ]
+            )
+        );
     }
 
     #[test]

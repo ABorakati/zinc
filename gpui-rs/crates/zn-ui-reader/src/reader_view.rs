@@ -52,7 +52,8 @@ use crate::reading_view::{
     render_reading_view_cached, request_reading_child_jump, request_reading_child_jump_at,
 };
 use crate::references_engine::{
-    CitedByEntry, ExtractedReference, ReaderDocumentAnalysis, demo_cited_by_for_title,
+    CitedByEntry, ExtractedFigure, ExtractedReference, ReaderDocumentAnalysis,
+    demo_cited_by_for_title,
     extract_figures_from_pdf, extract_references_from_pdf, fetch_online_references,
     fetch_openalex_cited_by, match_cited_by_to_library, match_references_to_library,
     reference_to_bibtex,
@@ -72,6 +73,8 @@ mod find_results;
 mod pdf_canvas;
 mod read_aloud;
 mod reading_hover;
+#[cfg_attr(target_arch = "wasm32", path = "reader_view/recognise_text_web.rs")]
+mod recognise_text;
 pub(crate) use find_results::match_snippet_text;
 pub use read_aloud::ReadAloudProbe;
 pub use reading_hover::ReadingViewProbe;
@@ -1560,11 +1563,66 @@ pub struct ReaderView {
     read_aloud: Option<read_aloud::ReadAloud>,
     /// Where Read Aloud last was in this document (saved with the session).
     read_aloud_resume: Option<zn_speech::WordRef>,
+    /// Text recognition for scanned pages.
+    recognition: recognise_text::Recognition,
 
     _subscriptions: Vec<Subscription>,
 }
 
 const MAX_READING_FIGURE_PX: u32 = 1400;
+
+/// What the reader works out from a document's words.
+struct AnalysedDocument {
+    refs: Vec<ExtractedReference>,
+    figures: Vec<ExtractedFigure>,
+    cited_by: Vec<CitedByEntry>,
+    intel: DocumentIntelligence,
+    fig_thumbs: HashMap<String, Arc<RenderImage>>,
+}
+
+/// References, figures and in-text links of `doc`. Slow: run it in the background.
+fn analyse_document(
+    doc: &PdfDocumentData,
+    title: &str,
+    match_hints: &[LibraryMatchHint],
+) -> AnalysedDocument {
+    let mut refs = extract_references_from_pdf(doc);
+    let figures = extract_figures_from_pdf(doc);
+    let mut cited_by = if doc.is_demo {
+        demo_cited_by_for_title(title)
+    } else {
+        Vec::new()
+    };
+    match_references_with_hints(&mut refs, match_hints);
+    match_cited_by_with_hints(&mut cited_by, match_hints);
+    let author_year_idx: Vec<(usize, String, Option<String>)> = refs
+        .iter()
+        .filter_map(|r| {
+            let surname = r.authors.first()?.split([',', ' ']).next()?.trim().to_lowercase();
+            if surname.len() >= 2 {
+                Some((r.index, surname, r.year.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let intel = DocumentIntelligence::analyze(doc, &author_year_idx);
+    let fig_targets: Vec<(String, usize, NormalizedRect)> = figures
+        .iter()
+        .map(|f| (f.id.clone(), f.page_index, f.rect))
+        .collect();
+    let fig_thumbs = crop_figure_thumbnails_batch(&doc.bytes, &fig_targets, 2.0)
+        .into_iter()
+        .map(|(k, img)| (k, downscale_figure_render_image(img)))
+        .collect();
+    AnalysedDocument {
+        refs,
+        figures,
+        cited_by,
+        intel,
+        fig_thumbs,
+    }
+}
 
 /// Downscale oversized figure crops on the background thread before GPU texture upload.
 fn downscale_figure_render_image(img: Arc<RenderImage>) -> Arc<RenderImage> {
@@ -1772,6 +1830,7 @@ impl ReaderView {
         crate::gpu_render::set_pdf_gpu_enabled(initial_gpu_pref);
 
         let saved_session = load_reader_session(&attachment_key);
+        let text_bar_dismissed = saved_session.as_ref().is_some_and(|s| s.text_bar_dismissed);
         let saved_read_aloud_at = saved_session
             .as_ref()
             .and_then(|s| s.read_aloud_at)
@@ -2077,6 +2136,7 @@ impl ReaderView {
             }
             this.apply_pending_reader_jump(cx);
             this.apply_pending_sidebar_tab(cx);
+            this.recognition_state_changed(cx);
             cx.notify();
         }));
 
@@ -2248,6 +2308,7 @@ impl ReaderView {
             thumbs_followed_page: None,
             redraw_after_render: false,
             last_synced_page_label: None,
+            recognition: recognise_text::Recognition::default(),
             read_aloud: None,
             read_aloud_resume: saved_read_aloud_at,
             _subscriptions: vec![
@@ -2263,6 +2324,7 @@ impl ReaderView {
                 sub_read_aloud_release,
             ],
         };
+        view.recognition.dismissed = text_bar_dismissed;
         view.start_load(None, cx);
         view
     }
@@ -2302,6 +2364,84 @@ impl ReaderView {
             match_cited_by_with_hints(&mut self.doc_analysis.cited_by, &hints);
             self.last_matched_items_sig = Some(sig);
         }
+    }
+
+    /// Put `analysis`, made while the library's items were `items_sig`, in place of the current
+    /// one. Returns how many references and figures it has.
+    fn install_analysis(
+        &mut self,
+        analysis: AnalysedDocument,
+        items_sig: (usize, usize),
+        cx: &mut Context<Self>,
+    ) -> (usize, usize) {
+        let AnalysedDocument {
+            mut refs,
+            figures,
+            mut cited_by,
+            intel,
+            fig_thumbs,
+        } = analysis;
+        let old_fig_thumbs: Vec<Arc<RenderImage>> =
+            self.figure_thumbs.drain().map(|(_, img)| img).collect();
+        let old_reading_figs: Vec<Arc<RenderImage>> = self
+            .reading_figures_cache
+            .drain(..)
+            .filter_map(|f| f.image)
+            .collect();
+        self.reading_figures_key = (0, 0, 0);
+        self.figure_thumbs = fig_thumbs;
+        for img in old_fig_thumbs.into_iter().chain(old_reading_figs) {
+            self.enqueue_gpu_drop(img);
+        }
+
+        let cur_sig = {
+            let st = self.state.read(cx);
+            (st.items.as_ptr() as usize, st.items.len())
+        };
+        if cur_sig != items_sig {
+            let fresh_hints = self.snapshot_library_match_hints(cx);
+            match_references_with_hints(&mut refs, &fresh_hints);
+            match_cited_by_with_hints(&mut cited_by, &fresh_hints);
+        }
+        let counts = (refs.len(), figures.len());
+        self.last_matched_items_sig = Some(cur_sig);
+        self.doc_analysis = ReaderDocumentAnalysis {
+            references: refs,
+            cited_by,
+            figures,
+        };
+        self.doc_intel = intel;
+        counts
+    }
+
+    /// Find references and figures again after the document's words changed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reanalyse_document(&mut self, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else {
+            return;
+        };
+        let title = self.title.clone();
+        let hints = self.snapshot_library_match_hints(cx);
+        let items_sig = {
+            let st = self.state.read(cx);
+            (st.items.as_ptr() as usize, st.items.len())
+        };
+        let generation = self.doc_generation;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let analysis = cx
+                .background_executor()
+                .spawn(async move { analyse_document(&doc, &title, &hints) })
+                .await;
+            // Nothing to update when the reader has closed meanwhile.
+            this.update(cx, |view, cx| {
+                if view.doc_generation == generation {
+                    view.install_analysis(analysis, items_sig, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start_load(&mut self, password: Option<String>, cx: &mut Context<Self>) {
@@ -2465,51 +2605,14 @@ impl ReaderView {
                                             );
                                             (Arc::new(doc), rows)
                                         };
-                                    let mut refs = extract_references_from_pdf(&enriched_doc);
-                                    let figures = extract_figures_from_pdf(&enriched_doc);
-                                    let mut cited_by = if enriched_doc.is_demo {
-                                        demo_cited_by_for_title(&title_for_p2)
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    match_references_with_hints(&mut refs, &match_hints);
-                                    match_cited_by_with_hints(&mut cited_by, &match_hints);
-                                    let author_year_idx: Vec<(usize, String, Option<String>)> =
-                                        refs.iter()
-                                            .filter_map(|r| {
-                                                let surname = r
-                                                    .authors
-                                                    .first()?
-                                                    .split([',', ' '])
-                                                    .next()?
-                                                    .trim()
-                                                    .to_lowercase();
-                                                if surname.len() >= 2 {
-                                                    Some((r.index, surname, r.year.clone()))
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .collect();
-                                    let intel = DocumentIntelligence::analyze(
+                                    let analysis = analyse_document(
                                         &enriched_doc,
-                                        &author_year_idx,
+                                        &title_for_p2,
+                                        &match_hints,
                                     );
-                                    let fig_targets: Vec<(String, usize, NormalizedRect)> = figures
-                                        .iter()
-                                        .map(|f| (f.id.clone(), f.page_index, f.rect))
-                                        .collect();
-                                    let fig_thumbs: HashMap<String, Arc<RenderImage>> =
-                                        crop_figure_thumbnails_batch(
-                                            &enriched_doc.bytes,
-                                            &fig_targets,
-                                            2.0,
-                                        )
-                                        .into_iter()
-                                        .map(|(k, img)| (k, downscale_figure_render_image(img)))
-                                        .collect();
                                     let prebuilt_reading = if build_reading {
-                                        let reading_figures: Vec<ReadingFigureAsset> = figures
+                                        let reading_figures: Vec<ReadingFigureAsset> = analysis
+                                            .figures
                                             .iter()
                                             .map(|f| ReadingFigureAsset {
                                                 label: f.id.clone(),
@@ -2517,29 +2620,20 @@ impl ReaderView {
                                                 number: f.number,
                                                 page_index: f.page_index,
                                                 caption: f.caption.clone(),
-                                                image: fig_thumbs.get(&f.id).cloned(),
+                                                image: analysis.fig_thumbs.get(&f.id).cloned(),
                                             })
                                             .collect();
                                         Some(build_reading_doc_model_off_thread(
                                             title_for_p2,
                                             Arc::clone(&enriched_doc),
                                             reading_figures,
-                                            intel.links_by_page.clone(),
+                                            analysis.intel.links_by_page.clone(),
                                             layout_cache_p2,
                                         ))
                                     } else {
                                         None
                                     };
-                                    (
-                                        enriched_doc,
-                                        embedded_rows,
-                                        refs,
-                                        figures,
-                                        cited_by,
-                                        intel,
-                                        fig_thumbs,
-                                        prebuilt_reading,
-                                    )
+                                    (enriched_doc, embedded_rows, analysis, prebuilt_reading)
                                 })
                                 .await;
 
@@ -2547,47 +2641,10 @@ impl ReaderView {
                                 if view.doc_generation != load_gen {
                                     return;
                                 }
-                                let (
-                                    enriched_doc,
-                                    embedded_rows,
-                                    mut refs,
-                                    figures,
-                                    mut cited_by,
-                                    intel,
-                                    fig_thumbs,
-                                    prebuilt_reading,
-                                ) = phase2;
-                                let old_fig_thumbs: Vec<Arc<RenderImage>> =
-                                    view.figure_thumbs.drain().map(|(_, img)| img).collect();
-                                let old_reading_figs: Vec<Arc<RenderImage>> = view
-                                    .reading_figures_cache
-                                    .drain(..)
-                                    .filter_map(|f| f.image)
-                                    .collect();
-                                view.reading_figures_key = (0, 0, 0);
-                                view.figure_thumbs = fig_thumbs;
-                                for img in old_fig_thumbs.into_iter().chain(old_reading_figs) {
-                                    view.enqueue_gpu_drop(img);
-                                }
-
-                                let cur_sig = {
-                                    let st = view.state.read(cx);
-                                    (st.items.as_ptr() as usize, st.items.len())
-                                };
-                                if cur_sig != items_sig {
-                                    let fresh_hints = view.snapshot_library_match_hints(cx);
-                                    match_references_with_hints(&mut refs, &fresh_hints);
-                                    match_cited_by_with_hints(&mut cited_by, &fresh_hints);
-                                }
-                                let refs_len = refs.len();
-                                let figs_len = figures.len();
-                                view.last_matched_items_sig = Some(cur_sig);
-                                view.doc_analysis = ReaderDocumentAnalysis {
-                                    references: refs,
-                                    cited_by,
-                                    figures,
-                                };
-                                view.doc_intel = intel;
+                                let (enriched_doc, embedded_rows, analysis, prebuilt_reading) =
+                                    phase2;
+                                let (refs_len, figs_len) =
+                                    view.install_analysis(analysis, items_sig, cx);
 
                                 if let Some(rows) = embedded_rows {
                                     let state = view.state.read(cx);
@@ -2654,6 +2711,7 @@ impl ReaderView {
                                     }
                                 }
                                 view.analysis_ready = true;
+                                view.look_for_scanned_pages(cx);
                                 zn_ui_theme::telemetry::trace_mark(
                                     "pdf_analysis_ready",
                                     &format!(
@@ -4492,6 +4550,13 @@ impl ReaderView {
         if self.refuse_while_writing(cx) {
             return;
         }
+        if self.recognising() {
+            // The pages being read would move under the run.
+            self.state.update(cx, |state, cx| {
+                state.toast("Text is still being recognised", None, ToastKind::Info, cx);
+            });
+            return;
+        }
         if self.file_path.is_none() || self.doc.as_ref().is_none_or(|d| d.is_demo) {
             self.state.update(cx, |state, cx| {
                 state.toast(
@@ -4616,6 +4681,7 @@ impl ReaderView {
                             }
                             view.pending_scroll_target = Some((view.current_page, 0.0));
                             view.persist_session();
+                            view.look_for_scanned_pages(cx);
                             view.state.update(cx, |state, cx| {
                                 state.toast("Updated the PDF file", None, ToastKind::Success, cx);
                             });
@@ -5476,6 +5542,7 @@ impl ReaderView {
             reading_font_size: self.reading_options.font_size,
             reading_measure: self.reading_options.max_width,
             read_aloud_at: self.read_aloud_resume.map(|w| (w.page, w.word)),
+            text_bar_dismissed: self.recognition.dismissed,
         };
         save_reader_session(&self.attachment_key, &session);
     }
@@ -7104,6 +7171,7 @@ impl ReaderView {
             ReadingViewAction::JumpToPdfPage(page) => {
                 self.jump_to_pdf_page(page, cx);
             }
+            ReadingViewAction::RecogniseText => self.offer_recognition(cx),
         }
     }
 
@@ -8689,6 +8757,9 @@ impl ReaderView {
             .child(primary_row);
 
         if let Some(bar) = self.render_read_aloud_bar(theme, eff_w < 640.0, cx) {
+            wrapper = wrapper.child(bar);
+        }
+        if let Some(bar) = self.render_recognition_bar(theme, cx) {
             wrapper = wrapper.child(bar);
         }
 

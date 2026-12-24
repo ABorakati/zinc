@@ -7,10 +7,10 @@ use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::ExternalPaths;
 use gpui::{
-    App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, point, px, relative,
+    App, AppContext, ClickEvent, ClickTiming, Context, Entity, FocusHandle, Focusable, FontWeight,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, point, px, relative,
 };
 use zn_ui_state::{
     build_collection_rows, palette_hex, ActiveDialog, AppState, Collection,
@@ -100,15 +100,9 @@ impl SidebarView {
         cx.observe(&state, move |_, st, cx| {
             let next =
                 SidebarObserveSnapshot::from_state(st.read(cx), cx.try_global::<ThemeTokens>());
-            let was_open = last_snapshot.left_open;
-            if !next.left_open && !was_open {
-                return;
-            }
-            if next == last_snapshot {
-                return;
-            }
-            last_snapshot = next;
-            if last_snapshot.left_open {
+            // Not only while `left_open` is set: a narrow window shows the sidebar without it.
+            if next != last_snapshot {
+                last_snapshot = next;
                 cx.notify();
             }
         })
@@ -1058,6 +1052,7 @@ impl SidebarView {
 
         let mut row = div()
             .id(id)
+            .debug_selector(move || id.into())
             .role(Role::TreeItem)
             .aria_label(label)
             .aria_selected(selected)
@@ -1082,6 +1077,7 @@ impl SidebarView {
                 d.border_color(Hsla::transparent_black())
                     .hover(move |s| s.bg(hover_bg))
             })
+            .click_timing(ClickTiming::Press)
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 let mods = ev.modifiers();
                 let ctrl = mods.control || mods.platform;
@@ -1267,6 +1263,7 @@ impl SidebarView {
                             d.border_color(Hsla::transparent_black())
                                 .hover(move |s| s.bg(hover_bg))
                         })
+                        .click_timing(ClickTiming::Press)
                         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                             let mods = ev.modifiers();
                             let ctrl = mods.control || mods.platform;
@@ -1820,6 +1817,7 @@ impl SidebarView {
 
         let mut body = div()
             .id(("col-row", idx))
+            .debug_selector(move || format!("col-row-{idx}"))
             .flex()
             .flex_1()
             .min_w_0()
@@ -1827,6 +1825,7 @@ impl SidebarView {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
+            // On release: dragging a collection to move it must not open it.
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 let mods = ev.modifiers();
                 let ctrl = mods.control || mods.platform;
@@ -2203,6 +2202,7 @@ impl SidebarView {
                         d.border_color(Hsla::transparent_black())
                             .hover(move |s| s.bg(hover_bg))
                     })
+                    .click_timing(ClickTiming::Press)
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         let mods = ev.modifiers();
                         let ctrl = mods.control || mods.platform;

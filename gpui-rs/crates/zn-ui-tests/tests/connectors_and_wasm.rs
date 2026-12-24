@@ -5,16 +5,97 @@
 //! 100% offline; never touches `data/library.sqlite`.
 
 use std::fs;
+use std::time::Duration;
 
 use gpui::TestAppContext;
 use serde_json::{json, Value};
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{create_item, CreateItemOptions};
 use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
-use zn_test_fixtures::{seed_keys, TempLibraryFixture};
+use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
 use zn_ui_state::ActiveTab;
 use zn_ui_tests::ZnTestHarness;
 use zn_ui_webview::percent_encode_query_value;
+
+/// The browser saves a paper and then, in later requests, its PDF. Both are Zinc's own writes: the
+/// list shows them, and nothing says that another program changed the library.
+#[gpui::test]
+fn a_pdf_added_by_the_browser_is_not_an_outside_change(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("connector-pdf").expect("seed fixture");
+    let _guard = EnvIsolationGuard::enter(Some(&fixture));
+    cx.executor().allow_parking();
+    cx.set_global(zn_ui_theme::ThemeTokens::default());
+    let h = cx.update(|cx| ZnTestHarness::from_fixture(&fixture, cx).expect("mount ZnTestHarness"));
+    let port = h.state.read_with(cx, |st, _| st.service_status.connector_port);
+    let base = format!("http://127.0.0.1:{port}/connector");
+    let agent = http_agent();
+    let poll = |cx: &mut TestAppContext| {
+        h.state.update(cx, |st, cx| st.poll_service_events(cx));
+        cx.run_until_parked();
+    };
+    // Longer than the pause between two looks at the library file, asking as often as the app does.
+    let look_for_changes = |cx: &mut TestAppContext| {
+        let started = std::time::Instant::now();
+        while started.elapsed() < zn_services::DEFAULT_POLL_INTERVAL + Duration::from_millis(700) {
+            std::thread::sleep(Duration::from_millis(100));
+            poll(cx);
+        }
+    };
+    let toasts = |cx: &TestAppContext| -> Vec<String> {
+        h.state.read_with(cx, |st, _| st.toasts.iter().map(|t| t.title.to_string()).collect())
+    };
+
+    let item = json!({ "id": "one", "itemType": "journalArticle", "title": "Saved with its PDF" });
+    let saved = agent
+        .post(&format!("{base}/saveItems"))
+        .header("Content-Type", "application/json")
+        .send(json!({ "sessionID": "pdf-1", "items": [item] }).to_string())
+        .expect("saveItems");
+    assert_eq!(saved.status().as_u16(), 201);
+    poll(cx);
+    assert_eq!(toasts(cx), ["Saved from Browser Connector"]);
+
+    let metadata = json!({
+        "sessionID": "pdf-1", "parentItemID": "one", "title": "Full Text PDF",
+        "url": "https://example.org/one.pdf", "contentType": "application/pdf",
+    });
+    let attached = agent
+        .post(&format!("{base}/saveAttachment"))
+        .header("Content-Type", "application/pdf")
+        .header("X-Metadata", metadata.to_string())
+        .send(&b"%PDF-1.4\n%%EOF\n"[..])
+        .expect("saveAttachment");
+    assert_eq!(attached.status().as_u16(), 201);
+    look_for_changes(cx);
+    assert_eq!(toasts(cx), ["Saved from Browser Connector"]);
+    let attachments = h.state.read_with(cx, |st, _| {
+        let item = st.items.iter().find(|it| it.title == "Saved with its PDF");
+        item.map(|it| it.attachment_count)
+    });
+    assert_eq!(attachments, Some(1), "the list was not brought up to date");
+
+    // A saved web page is a new item, so it gets the usual message.
+    let page = agent
+        .post(&format!("{base}/saveSnapshot"))
+        .header("Content-Type", "application/json")
+        .send(json!({ "sessionID": "page-1", "url": "https://example.org/", "title": "A page" }).to_string())
+        .expect("saveSnapshot");
+    assert_eq!(page.status().as_u16(), 201);
+    look_for_changes(cx);
+    assert_eq!(toasts(cx), ["Saved from Browser Connector", "Saved from Browser Connector"]);
+
+    // Another program's change is still noticed when the browser only asks something.
+    let other = fixture.open_db().expect("second connection");
+    other.execute("UPDATE items SET year = year", &[]).expect("outside change");
+    let asked = agent
+        .post(&format!("{base}/getSelectedCollection"))
+        .header("Content-Type", "application/json")
+        .send("{}")
+        .expect("getSelectedCollection");
+    assert_eq!(asked.status().as_u16(), 200);
+    look_for_changes(cx);
+    assert_eq!(toasts(cx).last().map(String::as_str), Some("Library updated externally"));
+}
 
 fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()

@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, AppContext as _, Bounds, Context, Div, Element, ElementId, Entity, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
-    MouseButton, ObjectFit, ParentElement, Pixels, Render, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement, Style, Styled, StyledImage, Window, div, img, px, relative,
+    AnyView, App, AppContext as _, Bounds, ClickTiming, Context, Div, Element, ElementId, Entity,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
+    LayoutId, MouseButton, ObjectFit, ParentElement, Pixels, Render, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Style, Styled, StyledImage, Window, div, img, px,
+    relative,
 };
 use zn_ui_theme::{
     ThemeTokens, WhenExt, ZnTextInput, icon, parse_hex_color, v_divider, with_alpha,
@@ -480,6 +481,7 @@ fn render_tab_button(
         })
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
         .tooltip(sidebar_tab_tooltip(tab.label()))
+        .click_timing(ClickTiming::Press)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.sidebar_tab = tab;
             if tab == SidebarTab::FindResults {
@@ -900,6 +902,7 @@ fn render_thumbnails_body(
                 .cursor_pointer()
                 .when(is_current, |d| d.bg(theme.primary_soft))
                 .when(!is_current, |d| d.hover(move |s| s.bg(hover_bg)))
+                .click_timing(ClickTiming::Press)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.go_to_page(page_idx, cx);
                 }))
@@ -1015,6 +1018,7 @@ fn render_outline_body(
                 .cursor_pointer()
                 .when(is_current, |d| d.bg(theme.primary_soft))
                 .when(!is_current, |d| d.hover(move |s| s.bg(hover_bg)))
+                .click_timing(ClickTiming::Press)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.jump_to_outline_entry(&clicked_entry, cx);
                 }))

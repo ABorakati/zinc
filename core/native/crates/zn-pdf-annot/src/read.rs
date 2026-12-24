@@ -1530,11 +1530,11 @@ fn to_alpha(n: u32) -> String {
 /// Performs both a fast byte scan (catches signatures even when a PDF is encrypted
 /// with an unknown password) and a structured object scan (catches signatures stored
 /// inside compressed `/ObjStm` streams).
-pub(crate) fn has_digital_signature(pdf_bytes: &[u8]) -> bool {
+pub(crate) fn has_digital_signature(pdf_bytes: &[u8], password: Option<&str>) -> bool {
     if contains_sig_marker(pdf_bytes) {
         return true;
     }
-    let Ok(mut doc) = PdfDocument::parse_with_password(pdf_bytes, None) else {
+    let Ok(mut doc) = PdfDocument::parse_with_password(pdf_bytes, password) else {
         return false;
     };
     let Some(root_ref) = dict_get(&doc.trailer, "Root").cloned() else {

@@ -151,7 +151,10 @@ struct ListObserveSnapshot {
     qmode: QuickSearchMode,
     filter_query: String,
     active_advanced_search: Option<ActiveAdvancedSearch>,
+    active_advanced_search_tree: bool,
     active_saved_search_hash: u64,
+    search_collections_hash: u64,
+    storage_quota_exceeded: Option<String>,
     search_pending: bool,
     duplicates_loading: bool,
     duplicate_count: i64,
@@ -184,6 +187,7 @@ struct ListObserveSnapshot {
     semantic_enabled: bool,
     semantic_indexing: bool,
     semantic_indexed_items: usize,
+    semantic_total_items: usize,
     theme_sig: u64,
     db_path: String,
 }
@@ -335,6 +339,19 @@ impl ListObserveSnapshot {
             _ => 0,
         };
 
+        // The search bar above the list names the collections of a search.
+        let search_collections_hash = if active_saved_search_hash != 0
+            || st.active_advanced_search.is_some()
+        {
+            let mut h = DefaultHasher::new();
+            for c in &st.collections {
+                (&c.key, &c.name).hash(&mut h);
+            }
+            h.finish()
+        } else {
+            0
+        };
+
         Self {
             rows_key: RowCacheKey::from_state(st),
             groups_len: st.groups.len(),
@@ -351,7 +368,10 @@ impl ListObserveSnapshot {
             qmode: st.qmode,
             filter_query: st.filter_query.clone(),
             active_advanced_search: st.active_advanced_search.clone(),
+            active_advanced_search_tree: st.active_advanced_search_tree.is_some(),
             active_saved_search_hash,
+            search_collections_hash,
+            storage_quota_exceeded: st.storage_quota_exceeded.clone(),
             search_pending: st.search_pending,
             duplicates_loading: st.duplicates_loading,
             duplicate_count: st.duplicate_count,
@@ -384,6 +404,7 @@ impl ListObserveSnapshot {
             semantic_enabled: st.semantic.enabled,
             semantic_indexing: st.semantic.indexing,
             semantic_indexed_items: st.semantic.indexed_items,
+            semantic_total_items: st.semantic.total_items,
             theme_sig,
             db_path: st.db_path.clone(),
         }

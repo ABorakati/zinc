@@ -94,7 +94,19 @@ The View menu also holds the page commands and **Print…**. The defaults for PD
 
 The View menu and the right-click menu of a thumbnail offer **Rotate Page Left**, **Rotate Page Right** and **Delete Page…** (with the page count when several thumbnails are selected). They act on the selected thumbnails, or on the current page when none is selected. These commands change the PDF file itself, as Zotero does, and deleting pages also removes any annotations on them and cannot be undone. A PDF always keeps at least one page.
 
-For **extracting pages**, **splitting**, **merging**, **cropping**, or **OCR on scanned PDFs** (using native OS text recognition on Windows and macOS, plus offline pure-Rust recognition with deskewing and searchable embedded text layers indexed into full-text search), use the `pdf_edit` tool through [MCP for AI agents](mcp.md).
+For **extracting pages**, **splitting**, **merging** or **cropping**, use the `pdf_edit` tool through [MCP for AI agents](mcp.md).
+
+### Scanned pages
+
+A scanned page is a picture of a page, so it has no text to select or search. When a PDF has such pages, a bar under the toolbar says how many and offers **Recognise text**. A download stamp or a page number on a scan does not hide the bar. Close the bar with **×**; the command stays in the toolbar's page menu, and Reading view and Read Aloud also offer it where they find no text.
+
+Before it starts, Zinc says what it will do: it adds the text to the PDF file as an invisible layer, and the pages look the same. The work runs in the background and shows the page it is on. **Cancel**, or a failure, leaves the file exactly as it was. Afterwards you can select, search, highlight and read aloud the text, and library search finds it.
+
+Zinc does not change a file that is signed, read-only, or locked against changes, or a file in a read-only library. It then keeps the text for search and for as long as the PDF stays open.
+
+Windows and macOS recognise text themselves. Linux has no recogniser of its own, so the first run downloads one (PP-OCR, about 31 MB) and then carries on. You can also download or remove it in **Settings > Reader**. It reads Latin-script languages, Greek, Chinese and Japanese. It does not read Cyrillic, Arabic, Hebrew, Korean or Indian scripts.
+
+Old blackletter print, such as German Fraktur, comes out with many mistakes. Windows reads only the languages whose language packs are installed, so add the Chinese or Japanese pack in Windows Settings before you recognise such pages.
 
 ### Print
 
@@ -145,7 +157,7 @@ In the Reading view you can:
 - switch freely between **PDF** and **Reading view** — including during Read Aloud — without losing your reading position;
 - click **Aa** to change the **Font** (Source Serif 4, Literata, Georgia, Palatino Linotype, Cambria, Inter, System or Verdana, each button shown in its own font; **Custom…** takes any font installed on your computer: type its name or pick it from the matching fonts listed), **Text size**, **Line spacing**, **Text width** and **Theme** (Light, Sepia, Dark, each button painted in that theme's colours). **Reset** restores the defaults.
 
-The same options, and **Open PDFs in the reading view by default**, are in **Settings > Reader** under "Reading view". If no readable text is found (a scanned PDF without OCR, for example) the view says so.
+The same options, and **Open PDFs in the reading view by default**, are in **Settings > Reader** under "Reading view". If no readable text is found (a scanned PDF, for example) the view says so and offers **Recognise text**.
 
 ![Reader settings](../screenshots/settings-reader-dark.png)
 

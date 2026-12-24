@@ -163,6 +163,31 @@
 .top-side .small {
 	margin-top: 0.6rem;
 }
+/* films of both apps, one at a time */
+.films {
+	margin-top: 1.8rem;
+}
+.films-top {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.75rem;
+}
+.film {
+	margin: 1rem 0 0;
+}
+.film video {
+	display: block;
+	width: 100%;
+	height: auto;
+	border-radius: 0.75rem;
+}
+.film figcaption {
+	margin-top: 0.9rem;
+	font: 400 0.92rem/1.45 var(--f-text);
+	color: var(--ink-3);
+}
 /* text beside a wide panel; stacks when either gets too narrow */
 .duo,
 .aside {

@@ -20,6 +20,7 @@ struct ReadingItemContext<'a> {
     theme: &'a ThemeTokens,
     dispatch: &'a Rc<dyn Fn(ReadingViewAction, &mut Window, &mut App)>,
     select: &'a SelectionPaint<'a>,
+    offer_recognition: bool,
 }
 
 /// Cached, viewport-virtualized renderer for the Quiet Paper scholarly Reading View.
@@ -172,6 +173,7 @@ pub(crate) fn render_reading_view_cached(
         theme,
         dispatch: &dispatch,
         select: &select,
+        offer_recognition: overlay.offer_recognition,
     };
 
     for (rel_idx, vec_idx) in (slice.start..slice.end).enumerate() {
@@ -270,6 +272,7 @@ pub(crate) fn render_reading_view_cached(
         read_aloud_highlight: _,
         read_aloud_word_highlight: _,
         active_find_highlight: _,
+        offer_recognition: _,
     } = overlay;
 
     root = append_reading_overlay_popovers(
@@ -495,7 +498,24 @@ fn render_reading_item(
             .text_size(px(font_size))
             .line_height(px(line_height))
             .text_color(p.muted_ink)
-            .child("No extractable text was found in this document. Switch back to PDF view to inspect scanned pages or vector graphics."),
+            .child("No extractable text was found in this document. Switch back to PDF view to inspect scanned pages or vector graphics.")
+            .children(ctx.offer_recognition.then(|| {
+                let dispatch = Rc::clone(ctx.dispatch);
+                div().flex().mt(px(12.)).child(
+                    zn_ui_theme::button(
+                        "reading-view-recognise",
+                        "Recognise text",
+                        None,
+                        zn_ui_theme::ButtonVariant::Outline,
+                        28.,
+                        ctx.theme,
+                    )
+                    .debug_selector(|| "reading-view-recognise".into())
+                    .on_click(move |_, window, cx| {
+                        dispatch(ReadingViewAction::RecogniseText, window, cx);
+                    }),
+                )
+            })),
         CachedReadingItem::Heading {
             level,
             display_text,
