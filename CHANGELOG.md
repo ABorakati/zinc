@@ -27,6 +27,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Comments in a PDF:** a comment you are typing on an annotation is saved when you click elsewhere or close the PDF. Press `Esc` to discard it.
 - **Reading view:** the first line of a paragraph was sometimes shown as a heading. This happened on a page where the references are in smaller type than the text above them. It is now one paragraph.
 - **Citation card:** the **Add to library** button showed two plus signs (`+ + Add to library`). It now shows one.
+- **Citations in notes:** when Zinc was stopped in the middle of updating a note, it could say at the next start that another program had changed the note. No text was lost. This no longer happens.
 - **Browser extension:** saving to the browser library, or opening it, no longer fails with "Could not establish connection" when two requests arrive at the same moment, for example the options page and a save. Before, the second one could reach the library before it was ready.
 - **Selecting text in a PDF:** all words between the start and the end are selected, also over two lines or into the next column.
 
