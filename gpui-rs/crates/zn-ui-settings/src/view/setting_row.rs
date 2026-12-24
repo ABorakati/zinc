@@ -372,6 +372,14 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "appearance.pointer_glow" => {
+                let ctrl = toggle_switch("settings-pointer-glow", snap.pointer_glow, theme)
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| s.set_pointer_glow(!s.pointer_glow, cx));
+                    })
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "appearance.touchpad_scroll_scale" => {
                 // A value typed into the settings file shows as the nearest choice.
                 let current = TOUCHPAD_SCROLL_OPTIONS

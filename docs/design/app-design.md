@@ -161,7 +161,7 @@ Corner rounding is controlled globally by **Settings → Appearance → Corner s
 
 ### Visual States
 
-- **Hover**: Neutral translucent wash (`with_alpha(theme.foreground, 0.05..0.06)` for ghost controls, `theme.muted` for outline buttons, `theme.glass.row_hover` for rows). List and sidebar rows also layer `glow_layer` / `sidebar_glow_layer` for subtle pointer-following feedback (automatically suppressed during active scrolling via `SCROLL_ACTIVITY_SUPPRESS_MS`).
+- **Hover**: Neutral translucent wash (`with_alpha(theme.foreground, 0.05..0.06)` for ghost controls, `theme.muted` for outline buttons, `theme.glass.row_hover` for rows). List and sidebar rows also layer `glow_layer` / `sidebar_glow_layer` for subtle pointer-following feedback when **Settings > Appearance > Pointer glow** is on (off by default, because each pointer movement redraws the pane; automatically suppressed during active scrolling via `SCROLL_ACTIVITY_SUPPRESS_MS`).
 - **Pressed / Active**: Use `zn_ui_theme::pressable(el, theme, hover_bg, has_fill)` on buttons so hover glow, pressed darkening (`pressed_shade`), and inset shadow (`pressed_inset`) stay uniform (`PRESS_OFFSET = 0.0` keeps toolbars flush).
 - **Selected**: Library cards use `theme.card_surface_border(true)` (`glass.row_selected_ring`) plus `glass.row_selected` / `primary_soft`; sidebar rows use `pill_shadow()`. Always reserve a transparent 1 px resting border where a selected border appears so selection never shifts layout by 1 px.
 - **Keyboard Focus (`:focus-visible`)**: Every interactive control uses `focus_ring_shadows(theme)` — a crisp 2 px `theme.ring` spread shadow with zero blur, shown only on keyboard focus via `.focus_visible(move |s| s.shadow(ring))`.

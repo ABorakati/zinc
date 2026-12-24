@@ -499,6 +499,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Lists and panels stretch a little when you scroll past the top or bottom, then spring back. Turn off for plain scrolling."),
         keywords: &["rubber band", "bounce", "overscroll", "spring", "animation", "reduce motion", "motion"],
     },
+    SettingMeta {
+        id: "appearance.pointer_glow",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Pointer glow",
+        description: Some("A soft glow follows the pointer over items, sidebar rows and menus. Uses more battery while you move the mouse."),
+        keywords: &["glow", "spotlight", "hover", "mouse", "animation", "battery", "performance", "motion"],
+    },
     #[cfg(target_os = "linux")]
     SettingMeta {
         id: "appearance.touchpad_scroll_scale",

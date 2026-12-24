@@ -41,6 +41,7 @@ Applied live, with an inline preview showing the item-pane header, a group heade
 | Corner style | Corner radius across panels, cards, buttons, and inputs. | **Rounded**, Subtle, Sharp |
 | Custom theme JSON | Expand to copy, paste, import (`.json`), export (`.json`), or clear full custom theme overrides with separate `light` and `dark` hex colour maps. | None |
 | Elastic scrolling | Rubber-band overscroll bounce on lists and panes. | **On** |
+| Pointer glow | A soft glow that follows the pointer over items, sidebar rows and menus. It uses more battery while you move the mouse. | **Off** |
 | Reset appearance (button: **Reset**) | Resets surface palette, colour scheme, fonts, text size, card/header surfaces, contrast, corners, and custom theme JSON to defaults (keeping Light/Dark/System mode). | |
 
 ### Sidebars

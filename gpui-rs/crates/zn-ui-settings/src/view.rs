@@ -692,6 +692,7 @@ pub(crate) struct SettingsSnapshot {
     tags_section_open: bool,
     show_auto_tags: bool,
     elastic_scrolling: bool,
+    pointer_glow: bool,
     touchpad_scroll_scale: f32,
 
     qmode: QuickSearchMode,
@@ -828,6 +829,7 @@ impl SettingsSnapshot {
             tags_section_open: s.tags_section_open,
             show_auto_tags: s.show_auto_tags,
             elastic_scrolling: s.elastic_scrolling,
+            pointer_glow: s.pointer_glow,
             touchpad_scroll_scale: s.touchpad_scroll_scale,
             qmode: s.qmode,
             view_mode: s.view_mode,

@@ -254,6 +254,7 @@ impl AppState {
                 tags_section_open: self.tags_section_open,
                 show_auto_tags: self.show_auto_tags,
                 elastic_scrolling: self.elastic_scrolling,
+                pointer_glow: self.pointer_glow,
                 touchpad_scroll_scale: self.touchpad_scroll_scale,
                 reader_default_zoom: self.reader_default_zoom.clone(),
                 reader_appearance: self.reader_appearance.clone(),

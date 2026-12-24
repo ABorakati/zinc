@@ -1293,6 +1293,10 @@ pub struct PersistedPrefs {
     /// Settings > Appearance). Older preference files have no such field.
     #[serde(default = "default_true")]
     pub elastic_scrolling: bool,
+    /// A soft glow under the pointer on rows and cards ("Pointer glow" in Settings > Appearance).
+    /// Off by default: every movement of the pointer draws the pane again.
+    #[serde(default)]
+    pub pointer_glow: bool,
     /// Pixels scrolled per unit of touchpad movement on Linux with Wayland ("Touchpad scrolling
     /// speed" in Settings > Appearance).
     #[serde(default = "default_touchpad_scroll_scale")]
@@ -1467,6 +1471,7 @@ impl Default for PersistedPrefs {
             tags_section_open: true,
             show_auto_tags: true,
             elastic_scrolling: true,
+            pointer_glow: false,
             touchpad_scroll_scale: default_touchpad_scroll_scale(),
             reader_default_zoom: default_reader_zoom(),
             reader_appearance: default_reader_appearance(),

@@ -288,6 +288,8 @@ pub struct AppState {
     pub show_auto_tags: bool,
     /// Rubber-band stretch past the ends of scrolling lists (Settings > Appearance).
     pub elastic_scrolling: bool,
+    /// Change it with [`Self::set_pointer_glow`].
+    pub pointer_glow: bool,
     /// Change it with [`Self::set_touchpad_scroll_scale`].
     pub touchpad_scroll_scale: f32,
 
@@ -1400,6 +1402,7 @@ impl AppState {
             tags_section_open: !fast_boot && prefs.tags_section_open,
             show_auto_tags: prefs.show_auto_tags,
             elastic_scrolling: prefs.elastic_scrolling,
+            pointer_glow: prefs.pointer_glow,
             touchpad_scroll_scale: apply_touchpad_scroll_scale(prefs.touchpad_scroll_scale),
             libraries: Vec::new(),
             library_id: USER_LIBRARY,
@@ -1783,7 +1786,7 @@ impl AppState {
     }
 
     pub fn build_theme_tokens(&self) -> ThemeTokens {
-        ThemeTokens::build_with_appearance(
+        let mut tokens = ThemeTokens::build_with_appearance(
             self.theme_mode,
             self.system_dark,
             self.color_scheme,
@@ -1791,7 +1794,9 @@ impl AppState {
             self.font_choice,
             self.base_font_size,
             self.theme_appearance(),
-        )
+        );
+        tokens.glass.pointer_glow = self.pointer_glow;
+        tokens
     }
 
     pub fn apply_theme(&mut self, cx: &mut Context<Self>) {
@@ -1886,6 +1891,12 @@ impl AppState {
         self.touchpad_scroll_scale = apply_touchpad_scroll_scale(scale);
         self.save_prefs_now();
         cx.notify();
+    }
+
+    /// Turn the glow under the pointer on or off, and save it.
+    pub fn set_pointer_glow(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.pointer_glow = on;
+        self.apply_theme(cx);
     }
 
     /// Resets appearance customization to defaults while keeping `theme_mode` unchanged.
@@ -10194,6 +10205,19 @@ mod tests {
         let encoded = serde_json::to_string(&custom).expect("serialize prefs");
         let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
         assert!(!decoded.custom_titlebar);
+    }
+
+    #[test]
+    fn pointer_glow_is_off_in_older_preferences_and_reaches_the_theme() {
+        let mut old = serde_json::to_value(PersistedPrefs::default()).expect("prefs");
+        old.as_object_mut().unwrap().remove("pointer_glow");
+        let old: PersistedPrefs = serde_json::from_value(old).expect("older prefs");
+        assert!(!old.pointer_glow);
+
+        let mut st = AppState::open(None, true).expect("demo state");
+        assert!(!st.build_theme_tokens().glass.pointer_glow);
+        st.pointer_glow = true;
+        assert!(st.build_theme_tokens().glass.pointer_glow);
     }
 
     #[test]
