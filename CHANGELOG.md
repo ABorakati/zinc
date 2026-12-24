@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
+- **Page appearance:** a change in **Settings** now also applies to documents that are already open.
 
 ## [0.9.1] - 2026-12-24
 

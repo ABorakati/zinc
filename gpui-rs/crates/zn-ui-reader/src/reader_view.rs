@@ -1538,6 +1538,10 @@ pub struct ReaderView {
     page_order: Vec<usize>,
     page_rotations: HashMap<usize, u16>,
     page_ops_menu_open: bool,
+    /// Page appearance in Settings, which documents without their own choice follow.
+    default_appearance: PageAppearance,
+    /// The appearance was chosen for this document in the toolbar.
+    appearance_chosen: bool,
 
     // Ink drawing, area crop & Reading View typography options
     ink_draft: Option<InkDraft>,
@@ -1847,12 +1851,16 @@ impl ReaderView {
             .and_then(|s| s.read_aloud_at)
             .map(|(page, word)| zn_speech::WordRef { page, word });
         let sub_read_aloud_release = Self::release_read_aloud_on_close(cx);
+        let default_appearance = PageAppearance::from_pref(&state.read(cx).reader_appearance);
+        let appearance_chosen = saved_session
+            .as_ref()
+            .is_some_and(|s| s.own_appearance().is_some());
         let (appearance, spread_mode, scroll_mode, zoom_mode, reading_view) = {
             let st = state.read(cx);
             let app = saved_session
                 .as_ref()
-                .map(|s| PageAppearance::from_pref(&s.appearance))
-                .unwrap_or_else(|| PageAppearance::from_pref(&st.reader_appearance));
+                .and_then(|s| s.own_appearance())
+                .map_or(default_appearance, PageAppearance::from_pref);
             let spread = saved_session
                 .as_ref()
                 .map(|s| {
@@ -2115,6 +2123,17 @@ impl ReaderView {
                 this.tile_cache.clear();
                 this.clear_all_caches_for_document_reload();
             }
+            // A new page appearance in Settings applies to the open documents at once.
+            let default_appearance = PageAppearance::from_pref(&st.read(cx).reader_appearance);
+            if default_appearance != this.default_appearance {
+                this.default_appearance = default_appearance;
+                this.appearance_chosen = false;
+                if this.appearance != default_appearance {
+                    this.appearance = default_appearance;
+                    this.on_appearance_changed();
+                }
+                this.persist_session();
+            }
             if this.needs_live_ref_matching() {
                 this.ensure_refs_matched_to_library(cx);
             }
@@ -2239,6 +2258,8 @@ impl ReaderView {
             page_order: Vec::new(),
             page_rotations: HashMap::new(),
             page_ops_menu_open: false,
+            default_appearance,
+            appearance_chosen,
             ink_draft: None,
             area_draft: None,
             reading_options: initial_reading_options,
@@ -3612,6 +3633,7 @@ impl ReaderView {
 
     fn cycle_appearance(&mut self, cx: &mut Context<Self>) {
         self.appearance = self.appearance.cycle();
+        self.appearance_chosen = true;
         self.on_appearance_changed();
         self.persist_session();
         cx.notify();
@@ -5361,10 +5383,12 @@ impl ReaderView {
             zoom_scale: self.zoom,
             rotation: self.rotation,
             appearance: match self.appearance {
+                _ if !self.appearance_chosen => "normal".into(),
                 PageAppearance::Normal => "normal".into(),
                 PageAppearance::Dark => "dark".into(),
                 PageAppearance::Sepia => "sepia".into(),
             },
+            appearance_chosen: self.appearance_chosen,
             spread_two_up: self.spread_mode.is_two_up(),
             scroll_mode: self.scroll_mode.as_str().to_owned(),
             spread_mode: self.spread_mode.as_str().to_owned(),
@@ -5608,6 +5632,12 @@ impl ReaderView {
 
     pub fn annotations_for_test(&self) -> Vec<ReaderAnnotation> {
         self.annotations.clone()
+    }
+
+    /// Test hook: the page appearance.
+    #[doc(hidden)]
+    pub fn appearance_for_test(&self) -> PageAppearance {
+        self.appearance
     }
 
     pub fn add_annotation_for_test(
