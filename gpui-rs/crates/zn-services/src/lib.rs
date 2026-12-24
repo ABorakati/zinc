@@ -123,6 +123,8 @@ pub enum ServiceEvent {
     },
     /// The browser connector reported a library proxy on a successful save.
     ProxyDetected { scheme: String, host: String },
+    /// The browser added to items it had saved: a PDF, a snapshot, tags or a collection.
+    SavedItemsUpdated,
     /// An external client (Word, Obsidian, browser) asked GPUI to reveal/open an item.
     Reveal(RevealRequest),
     /// PDF attachments a local API add just stored; the card view renders their page-1 thumbnails.
@@ -142,6 +144,7 @@ impl From<ConnectorEvent> for ServiceEvent {
                 raw_items,
             },
             ConnectorEvent::ProxyDetected { scheme, host } => Self::ProxyDetected { scheme, host },
+            ConnectorEvent::SavedItemsUpdated => Self::SavedItemsUpdated,
             ConnectorEvent::Reveal(req) => Self::Reveal(req),
             ConnectorEvent::PdfThumbPrewarm { att_keys } => Self::PdfThumbPrewarm { att_keys },
         }
@@ -795,6 +798,8 @@ impl ServicesManager {
                 DEFAULT_POLL_INTERVAL,
                 &self.db_self_write_state,
             ));
+            self.ui_selection
+                .set_self_writes(self.db_self_write_state.clone());
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -855,6 +860,8 @@ impl ServicesManager {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_db_self_write_state(&mut self, state: DbSelfWriteState) {
         self.db_self_write_state = state;
+        self.ui_selection
+            .set_self_writes(self.db_self_write_state.clone());
         if let Some(ref watcher) = self.db_watcher {
             self.db_self_write_state
                 .bind_watcher(Some(watcher.shared_handle()));

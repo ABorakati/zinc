@@ -20,6 +20,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
 
 ### Fixed
+- **Keyboard focus:** a button without a background, such as the tools button beside the search box, turned solid blue when you reached it with `Tab`, and the search box could do so after `Backspace`. Buttons now get an outline.
+- **Saving from the browser:** Zinc no longer also says "Library updated externally" when the browser adds the PDF or a snapshot to a paper it has just saved.
 - **Starting on older processors:** Zinc now starts on 64-bit Intel and AMD processors without AVX2, on Windows and Linux. AI search works there too, more slowly.
 - **Installing on slow Windows computers:** the Word add-in and browser connector are now set up in the background when Zinc first opens. Before, this could take longer than the installer waits, and it then said "Install Partially Succeeded".
 - **Firefox add-on:** releases are now signed, so Firefox can install it.

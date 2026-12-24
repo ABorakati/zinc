@@ -5421,6 +5421,30 @@ impl Window {
             if shape_bounds.is_empty() {
                 continue;
             }
+            // Zinc: a sharp shadow that only spreads is a ring (a focus ring). As in CSS, it is not
+            // drawn under the element, where it would fill one without a background.
+            let zero = Pixels::ZERO;
+            if shadow.blur_radius == zero
+                && shadow.spread_radius > zero
+                && shadow.offset == Point::default()
+            {
+                let spread = shadow.spread_radius;
+                let grow = |radius: Pixels| if radius > zero { radius + spread } else { radius };
+                self.paint_quad(PaintQuad {
+                    bounds: bounds.dilate(spread),
+                    corner_radii: Corners {
+                        top_left: grow(corner_radii.top_left),
+                        top_right: grow(corner_radii.top_right),
+                        bottom_right: grow(corner_radii.bottom_right),
+                        bottom_left: grow(corner_radii.bottom_left),
+                    },
+                    background: crate::transparent_black().into(),
+                    border_widths: Edges::all(spread),
+                    border_color: shadow.color,
+                    border_style: BorderStyle::Solid,
+                });
+                continue;
+            }
             let blur_radius = shadow.blur_radius.scale(scale_factor);
             self.next_frame.scene.insert_primitive(Shadow {
                 order: 0,
@@ -11471,6 +11495,30 @@ mod tests {
 
             window.paint_drop_shadows(bounds, Default::default(), &[shadow]);
             assert_eq!(window.next_frame.scene.len(), count + 1);
+        });
+    }
+
+    #[gpui::test]
+    fn test_a_sharp_spread_shadow_is_a_ring_around_the_element(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let bounds = Bounds::new(point(px(30.), px(40.)), size(px(20.), px(20.)));
+            let ring = crate::BoxShadow::new(px(0.), px(0.), crate::red()).spread_radius(px(2.));
+            window.next_frame.scene.clear();
+            window.paint_drop_shadows(bounds, Corners::all(px(4.)), std::slice::from_ref(&ring));
+            let scene = &window.next_frame.scene;
+            assert!(scene.shadows.is_empty(), "a shadow fills the element");
+            assert!(!scene.quads.is_empty());
+            for quad in &scene.quads {
+                assert!(quad.background.is_transparent());
+                assert_eq!(quad.border_color, crate::red());
+            }
+
+            // With an offset or a blur it is a real shadow.
+            window.next_frame.scene.clear();
+            let blurred = ring.clone().blur_radius(px(4.));
+            let moved = crate::BoxShadow::new(px(1.), px(1.), crate::red()).spread_radius(px(2.));
+            window.paint_drop_shadows(bounds, Default::default(), &[blurred, moved]);
+            assert_eq!(window.next_frame.scene.shadows.len(), 2);
         });
     }
 

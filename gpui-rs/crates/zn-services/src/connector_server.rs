@@ -1081,6 +1081,9 @@ pub struct UiSelectionState {
     /// [`Self::set_cite_runtime`]), so a single citeproc worker is started and kept warm.
     #[cfg(not(target_arch = "wasm32"))]
     cite_runtime: std::sync::OnceLock<Arc<CiteRuntime>>,
+    /// See [`Self::set_self_writes`].
+    #[cfg(not(target_arch = "wasm32"))]
+    self_writes: Mutex<Option<crate::DbSelfWriteState>>,
 }
 
 impl std::fmt::Debug for UiSelectionState {
@@ -1126,6 +1129,8 @@ impl Default for UiSelectionState {
             sparse_webpage_saved: AtomicBool::new(false),
             #[cfg(not(target_arch = "wasm32"))]
             cite_runtime: std::sync::OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            self_writes: Mutex::default(),
         }
     }
 }
@@ -1455,6 +1460,19 @@ impl UiSelectionState {
         (rev, req.seq)
     }
 
+    /// The app's own-write leases, so that a browser save does not look like another program's
+    /// change to its file watcher.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_self_writes(&self, state: crate::DbSelfWriteState) {
+        *self.self_writes.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_self_write(&self) -> Option<crate::DbSelfWriteGuard> {
+        let state = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().map(crate::DbSelfWriteState::begin)
+    }
+
     /// Bump the shared revision counter (e.g. after `/connector/saveItems`).
     pub fn bump_rev(&self) -> u64 {
         let rev = self.connector_state.bump_rev();
@@ -1627,6 +1645,9 @@ pub enum ConnectorEvent {
     },
     /// A successful browser save reported a library proxy and its publisher host.
     ProxyDetected { scheme: String, host: String },
+    /// A later request of a browser save changed the saved items: a PDF or snapshot was attached,
+    /// or tags or the collection were set.
+    SavedItemsUpdated,
     /// An external tool requested revealing/opening an item via `POST /api/ui/reveal`.
     Reveal(RevealRequest),
     /// `POST /api/add/url` or `POST /api/add/file` stored these PDF attachments; the desktop
@@ -2801,6 +2822,14 @@ fn route_request(
         }
     }
 
+    // Held until the event for the window is queued: the window reloads because of the event.
+    // Only for requests that save: letting go also forgets a change another program just made.
+    let _self_write = (method == "POST"
+        && (path.starts_with("/connector/save")
+            || path == "/connector/updateSession"
+            || path == "/connector/import"))
+        .then(|| ui_selection.begin_self_write());
+
     // 2. Connector Save Items -> delegate to zn-connector's save_items so a Connector
     // session is created and registered for follow-up /connector/saveSingleFile and
     // /connector/saveAttachment requests, while preserving ConnectorEvent::ItemsSaved,
@@ -3096,7 +3125,15 @@ fn route_request(
             find_full_text: None,
             recognize: None,
         };
+        let rev = ui_selection.connector_state().get_rev();
+        let last_row = last_item_row(db);
         if let Some(res) = route_connector_api(&ctx, req) {
+            // Every connector route that changes the library bumps the revision.
+            if ui_selection.connector_state().get_rev() != rev
+                && let Ok(mut queue) = events.lock()
+            {
+                queue.push(saved_after(db, last_row));
+            }
             return zn_zport::index::with_cors(
                 res,
                 zn_zport::index::allowed_cors_origin(req, path).as_deref(),
@@ -3580,6 +3617,37 @@ fn handle_cite_search(db: &dyn SqlBackend, req: &ApiRequest) -> ApiResponse {
             )
         }
         Err(e) => json_resp(400, &json!({ "error": e.to_string() })),
+    }
+}
+
+fn last_item_row(db: &dyn SqlBackend) -> i64 {
+    db.query_rows("SELECT MAX(rowid) AS last FROM items", &[])
+        .ok()
+        .and_then(|rows| rows.first().and_then(|row| row.get_i64("last")))
+        .unwrap_or(0)
+}
+
+/// What a connector request changed: new items (a saved web page or PDF), or only items that an
+/// earlier request saved.
+fn saved_after(db: &dyn SqlBackend, last_row: i64) -> ConnectorEvent {
+    let new = db
+        .query_rows(
+            "SELECT key, title FROM items WHERE rowid > ? AND parent_key IS NULL AND deleted = 0",
+            &[SqlValue::Integer(last_row)],
+        )
+        .unwrap_or_default();
+    if new.is_empty() {
+        return ConnectorEvent::SavedItemsUpdated;
+    }
+    let column = |name: &str| {
+        new.iter()
+            .map(|row| row.get_str(name).unwrap_or("").to_owned())
+            .collect()
+    };
+    ConnectorEvent::ItemsSaved {
+        keys: column("key"),
+        titles: column("title"),
+        raw_items: Vec::new(),
     }
 }
 

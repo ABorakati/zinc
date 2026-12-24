@@ -5388,6 +5388,17 @@ impl AppState {
         }
     }
 
+    /// Show what something other than this window wrote to the library file.
+    fn reload_changed_library(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.bbt.invalidate_caches();
+            self.live_bib.invalidate_bidirectional_cache();
+            self.queue_missing_file_index(cx);
+        }
+        self.reload_all_async(cx);
+    }
+
     pub fn poll_service_events(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         self.flush_settings_on_quit(cx);
@@ -5482,6 +5493,7 @@ impl AppState {
                         cx,
                     );
                 }
+                ServiceEvent::SavedItemsUpdated => self.reload_changed_library(cx),
                 ServiceEvent::PdfThumbPrewarm { att_keys } => {
                     for att_key in att_keys {
                         self.queue_pdf_thumb_prewarm(att_key);
@@ -5633,13 +5645,7 @@ impl AppState {
 
         // 2. Check outside-DB-change file watcher.
         if !self.is_standalone_bib() && self.services.external_db_changed() {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.bbt.invalidate_caches();
-                self.live_bib.invalidate_bidirectional_cache();
-                self.queue_missing_file_index(cx);
-            }
-            self.reload_all_async(cx);
+            self.reload_changed_library(cx);
             self.toast("Library updated externally", None, ToastKind::Info, cx);
         }
 
