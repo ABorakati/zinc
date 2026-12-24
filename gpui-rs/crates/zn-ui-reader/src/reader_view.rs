@@ -61,6 +61,7 @@ use crate::right_panel::RightPanelAction;
 use crate::session_and_ops::{
     ReaderSession, flush_reader_sessions_now, load_reader_session, save_reader_session,
 };
+use crate::word_selection::{CLICK_DISTANCE, compute_word_selection};
 use crate::sidebar::{SidebarAnnotationsControls, SidebarTab, render_sidebar_with_controls};
 
 #[path = "reader_view/hover_guard.rs"]
@@ -848,7 +849,7 @@ fn overlay_rects_for_annotation(ann: &ReaderAnnotation) -> Vec<NormalizedRect> {
         .collect()
 }
 
-fn merge_words_to_rects(words: &[&TextWord]) -> Vec<NormalizedRect> {
+pub(crate) fn merge_words_to_rects(words: &[&TextWord]) -> Vec<NormalizedRect> {
     let mut rects: Vec<NormalizedRect> = Vec::new();
     let mut cur_line: Option<(u32, NormalizedRect)> = None;
     for w in words {
@@ -882,86 +883,6 @@ fn merge_words_to_rects(words: &[&TextWord]) -> Vec<NormalizedRect> {
         rects.push(finished);
     }
     rects
-}
-
-fn compute_word_selection(
-    words: &[TextWord],
-    anchor: (f32, f32),
-    focus: (f32, f32),
-) -> (Vec<NormalizedRect>, String) {
-    let x0 = anchor.0.min(focus.0);
-    let x1 = anchor.0.max(focus.0);
-    let y0 = anchor.1.min(focus.1);
-    let y1 = anchor.1.max(focus.1);
-
-    if words.is_empty() {
-        if (x1 - x0) > 0.015 && (y1 - y0) > 0.008 {
-            return (
-                vec![NormalizedRect {
-                    x: x0,
-                    y: y0,
-                    w: x1 - x0,
-                    h: y1 - y0,
-                }],
-                "Selected region".to_owned(),
-            );
-        }
-        return (Vec::new(), String::new());
-    }
-
-    let y_pad = 0.004;
-    let mut picked_indices: Vec<usize> = words
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| {
-            w.x + w.w >= x0 && w.x <= x1 && w.y + w.h >= (y0 - y_pad) && w.y <= (y1 + y_pad)
-        })
-        .map(|(i, _)| i)
-        .collect();
-
-    // For multi-line drags, expand to full reading-order span between first and last matched line.
-    if picked_indices.len() >= 2 && (y1 - y0) > 0.018 {
-        let first_idx = *picked_indices.first().unwrap();
-        let last_idx = *picked_indices.last().unwrap();
-        let first_line = words[first_idx].line;
-        let last_line = words[last_idx].line;
-        if first_line != last_line {
-            let (top_pt, bot_pt) = if anchor.1 <= focus.1 {
-                (anchor, focus)
-            } else {
-                (focus, anchor)
-            };
-            picked_indices = words
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| {
-                    if w.line > first_line && w.line < last_line {
-                        true
-                    } else if w.line == first_line {
-                        w.x + w.w >= top_pt.0
-                    } else if w.line == last_line {
-                        w.x <= bot_pt.0
-                    } else {
-                        false
-                    }
-                })
-                .map(|(i, _)| i)
-                .collect();
-        }
-    }
-
-    if picked_indices.is_empty() {
-        return (Vec::new(), String::new());
-    }
-
-    let selected_words: Vec<&TextWord> = picked_indices.iter().map(|&i| &words[i]).collect();
-    let rects = merge_words_to_rects(&selected_words);
-    let text = selected_words
-        .iter()
-        .map(|w| w.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
-    (rects, text)
 }
 
 #[derive(Debug, Clone)]
@@ -5338,7 +5259,7 @@ impl ReaderView {
 
         // Single-click with Highlight or Underline tool selects the clicked line cleanly.
         if rects.is_empty()
-            && dist < 0.01
+            && dist < CLICK_DISTANCE
             && matches!(
                 self.active_tool,
                 Some(AnnotationTool::Highlight | AnnotationTool::Underline)

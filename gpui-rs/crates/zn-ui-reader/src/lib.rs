@@ -22,6 +22,7 @@ mod scrollbar;
 pub mod session_and_ops;
 mod sidebar;
 pub mod tile_cache;
+mod word_selection;
 
 pub use annotation_popup::AnnotationPopupAction;
 pub use citations_overlay::{
