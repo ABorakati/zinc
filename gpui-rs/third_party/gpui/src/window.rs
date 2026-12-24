@@ -1510,6 +1510,21 @@ impl WindowGlyphCache {
     }
 }
 
+/// Zinc: see [`Window::offer_press_click`].
+#[derive(Default)]
+enum PressClick {
+    /// No element has taken the press yet.
+    #[default]
+    Open,
+    /// The innermost element clicks on release.
+    Taken,
+    Run {
+        event: crate::MouseDownEvent,
+        listeners: Vec<crate::ClickListener>,
+        clicked: Rc<Cell<bool>>,
+    },
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1604,6 +1619,8 @@ pub struct Window {
     /// The hitbox that has captured the pointer, if any.
     /// While captured, mouse events route to this hitbox regardless of hit testing.
     captured_hitbox: Option<HitboxId>,
+    /// Zinc: what the current left press clicks at once (see [`crate::ClickTiming`]).
+    press_click: PressClick,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
@@ -2804,6 +2821,7 @@ impl Window {
             client_inset: None,
             image_cache_stack: Vec::new(),
             captured_hitbox: None,
+            press_click: PressClick::default(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
             #[cfg(feature = "profiler")]
@@ -6768,6 +6786,7 @@ impl Window {
 
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
+            self.run_press_click(cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
         } else if let Some(touch_event) = event.touch_event() {
@@ -6975,7 +6994,63 @@ impl Window {
         });
     }
 
+    /// Zinc: called for each clickable or draggable element under a left press, innermost first.
+    /// Only the first one can click on press, so that a button inside a row keeps the row still.
+    pub(crate) fn offer_press_click(
+        &mut self,
+        event: &crate::MouseDownEvent,
+        listeners: &[crate::ClickListener],
+        clicked: &Rc<Cell<bool>>,
+    ) {
+        if !matches!(self.press_click, PressClick::Open) {
+            return;
+        }
+        self.press_click = if listeners.is_empty()
+            || event.click_count > 1
+            || event.modifiers.modified()
+        {
+            PressClick::Taken
+        } else {
+            PressClick::Run {
+                event: event.clone(),
+                listeners: listeners.to_vec(),
+                clicked: clicked.clone(),
+            }
+        };
+    }
+
+    /// Zinc: runs once every listener has seen the press, so that focus has moved already. A tap
+    /// does not come here: its press and release arrive together.
+    fn run_press_click(&mut self, cx: &mut App) {
+        let PressClick::Run {
+            event,
+            listeners,
+            clicked,
+        } = std::mem::take(&mut self.press_click)
+        else {
+            return;
+        };
+        if cx.has_active_drag() {
+            return;
+        }
+        clicked.set(true);
+        let up = crate::MouseUpEvent {
+            button: event.button,
+            position: event.position,
+            modifiers: event.modifiers,
+            click_count: event.click_count,
+        };
+        let click = crate::ClickEvent::Mouse(crate::MouseClickEvent { down: event, up });
+        // The caller reports what the press itself did, not what the click did.
+        let propagate = cx.propagate_event;
+        for listener in &listeners {
+            listener(&click, self, cx);
+        }
+        cx.propagate_event = propagate;
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        self.press_click = PressClick::Open;
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(any(feature = "inspector", debug_assertions))]

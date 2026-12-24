@@ -61,6 +61,7 @@ mod reader_find_ui;
 mod reader_link_preview;
 mod reader_navigation_history;
 mod reader_outline_jump;
+mod press_clicks;
 mod reader_annotations;
 mod reader_sidebar_merged;
 mod reader_appearance_ui;
