@@ -105,6 +105,8 @@ use prefs_apply::set_theme;
 mod tabs;
 pub mod semantic_search;
 pub use semantic_search::SemanticRuntimeState;
+pub mod text_recognition;
+pub use text_recognition::TextRecognition;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_full;
 #[cfg(not(target_arch = "wasm32"))]
@@ -597,6 +599,8 @@ pub struct AppState {
     pub watched_folders: zn_services::WatchedFoldersSettings,
     /// In-memory watched-folder import queue and recent activity log.
     watched_folders_rt: watched_folders::WatchedFoldersRuntime,
+    /// What reads scanned pages, and the state of its optional download.
+    pub text_recognition: TextRecognition,
     /// Last installed Zinc release version seen by the user (for post-update What's New modal).
     pub last_seen_version: Option<String>,
     /// Whether an existing `prefs.json` was loaded when this `AppState` started.
@@ -1651,6 +1655,7 @@ impl AppState {
             zotero_sync,
             watched_folders: prefs.watched_folders,
             watched_folders_rt: Default::default(),
+            text_recognition: Default::default(),
             last_seen_version: prefs.last_seen_version,
             had_existing_prefs_on_load,
             pending_group_attachment_confirm: None,

@@ -1256,6 +1256,55 @@ impl SettingsView {
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            "reader.text_recognition" => {
+                let recognition = &state.read(cx).text_recognition;
+                let (installed, downloading) = (recognition.installed(), recognition.downloading);
+                let status = if downloading {
+                    status_badge("Downloading\u{2026}", BadgeTone::Muted, theme)
+                } else if installed {
+                    status_badge("Installed", BadgeTone::Success, theme)
+                } else {
+                    status_badge("Not installed", BadgeTone::Muted, theme)
+                };
+                let size = recognition.download_size();
+                let action = if installed {
+                    button(
+                        "settings-recognition-remove",
+                        "Remove",
+                        None,
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-recognition-remove".into())
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| s.remove_text_recognition(cx));
+                    })
+                } else {
+                    button(
+                        "settings-recognition-download",
+                        format!("Download ({size})"),
+                        Some("download"),
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-recognition-download".into())
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| s.download_text_recognition(cx));
+                    })
+                };
+                let ctrl = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(status)
+                    .when(!downloading, |d| d.child(action))
+                    .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
             "reader.reset" => {
                 let ctrl = button(
                     "settings-reader-reset",

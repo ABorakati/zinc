@@ -11114,6 +11114,7 @@ dependencies = [
 name = "zn-ocr"
 version = "0.1.0"
 dependencies = [
+ "hayro",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -11125,6 +11126,8 @@ dependencies = [
  "windows 0.62.2",
  "zn-base",
  "zn-core-workspace-hack",
+ "zn-pdf",
+ "zn-pdf-annot",
 ]
 
 [[package]]
@@ -11458,6 +11461,7 @@ dependencies = [
  "zn-http-fetch",
  "zn-io",
  "zn-notes",
+ "zn-ocr",
  "zn-onnx",
  "zn-ops",
  "zn-plugin-sup",

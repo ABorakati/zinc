@@ -141,6 +141,7 @@ Defaults of the PDF reader, used when a document is opened for the first time. S
 | Side panel on open | Outline and thumbnails. | **As I left it**, Always open, Always closed |
 | Scroll mode | How the pages are laid out. Change it for one document in the reader's View menu. | **Vertical scrolling**, Horizontal scrolling, Wrapped scrolling |
 | Page spreads | Show two pages side by side, like an open book. | **No spreads**, Odd spreads (1-2, 3-4...), Even spreads (1 alone, then 2-3, 4-5...) |
+| Text recognition download | Reads the text of [scanned pages](reader.md#scanned-pages). Needed on Linux; Windows and macOS recognise text themselves. Reads Latin-script languages, Greek, Chinese and Japanese. Not in the web version. | **Not installed**; **Download** (about 31 MB) or **Remove** |
 | Restore reader defaults (button: **Restore defaults**) | Resets the reader options above. | |
 
 ### Reading view

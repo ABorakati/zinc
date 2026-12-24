@@ -80,7 +80,7 @@ Write (PDF annotation & editing):
 | Tool | Purpose |
 | --- | --- |
 | `pdf_annotate` | Create, update, delete, write back, or import embedded PDF annotations (`op`: `create`, `update`, `delete`, `writeback`, `import_embedded`). Writes standard embedded appearance streams and smooth ink strokes back to the PDF on disk by default (when the file exists) |
-| `pdf_edit` | Structurally edit PDFs or run OCR (`op`: `extract_pages`, `split`, `merge`, `rotate`, `crop`, `delete_pages`, `ocr`). `ocr` renders scanned pages, recognizes text (OS-native on Windows/macOS or offline pure-Rust recognition with optional deskewing), embeds searchable text layers, and updates full-text search |
+| `pdf_edit` | Structurally edit PDFs or run OCR (`op`: `extract_pages`, `split`, `merge`, `rotate`, `crop`, `delete_pages`, `ocr`). `ocr` renders scanned pages, recognizes text with optional deskewing, embeds searchable text layers, and updates full-text search. With no `pages`, it takes the pages that are pictures without their text. It uses the Windows or macOS recogniser, and the downloaded models (**Settings > Reader > Text recognition download**) when they are installed; Linux needs that download. A signed, locked or read-only file is left unchanged and only search is updated |
 
 Item keys are 8-character strings. Results are paged with `limit` and `offset`. Full parameters are documented in the tool schemas themselves, which the agent reads from the server.
 

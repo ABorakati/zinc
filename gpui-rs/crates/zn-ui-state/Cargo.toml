@@ -28,6 +28,7 @@ zn-db.workspace = true
 zn-search.workspace = true
 zn-ops.workspace = true
 zn-notes.workspace = true
+zn-ocr.workspace = true
 zn-bbt.workspace = true
 zn-connector.workspace = true
 zn-plugin-sup.workspace = true

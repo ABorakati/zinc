@@ -74,6 +74,17 @@ subject to its own license terms:
   Source: https://github.com/citation-style-language/styles
 
 ================================================================================
+Optional Downloads (Not Bundled)
+================================================================================
+
+Downloaded from Hugging Face when the user asks for text recognition:
+
+- PP-OCRv6 small text detection and recognition models, by PaddlePaddle
+  License: Apache-2.0
+  Source: https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx
+          https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx
+
+================================================================================
 Optional User-Supplied Components (Not Bundled)
 ================================================================================
 

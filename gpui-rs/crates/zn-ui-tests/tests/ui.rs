@@ -58,6 +58,7 @@ mod pdf_citation_jump;
 mod plugin_events;
 mod quick_search_typing;
 mod read_aloud_ui;
+mod recognise_text_ui;
 mod reader_find_ui;
 mod reader_link_preview;
 mod reader_navigation_history;

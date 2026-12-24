@@ -220,7 +220,7 @@ pub(crate) fn sync_annotations(
     }
 
     // Never compact signed PDFs (ISO 32000-2 incremental signature invariant) or encrypted PDFs.
-    if opts.compact_if_unsigned && doc.security.is_none() && !has_digital_signature(pdf_bytes) {
+    if opts.compact_if_unsigned && doc.security.is_none() && !has_digital_signature(pdf_bytes, None) {
         return crate::pages::compact_unsigned_pdf(&out);
     }
 

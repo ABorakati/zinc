@@ -228,22 +228,99 @@ fn classify_pdf_error(err: CoreError) -> ExtractError {
     }
 }
 
+/// Whether what text recognition stored for a page still stands beside what the file itself
+/// says there: the page has next to no text of its own, or the stored text is that text (a
+/// download stamp, say) and more besides.
+fn recognised_still_applies(native: &str, stored: &str) -> bool {
+    let visible = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    if native
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .nth(SCANNED_CHARS_PER_PAGE - 1)
+        .is_none()
+    {
+        return true;
+    }
+    let (native, stored) = (visible(native), visible(stored));
+    stored.len() > native.len() && stored.contains(&native)
+}
+
+/// The indexed text of a PDF after text recognition, pages separated by form feeds as text
+/// extraction stores them. `pages` is the file's own text; `recognised` the text just read from
+/// some of them, which holds only what the page did not have. A page not read this time keeps
+/// what an earlier run stored for it (that run may not have written a text layer into the file).
+fn merge_recognised_pages(
+    mut pages: Vec<String>,
+    previous: Option<&str>,
+    recognised: Vec<(usize, String)>,
+) -> String {
+    if let Some(previous) = previous {
+        for (page, earlier) in pages.iter_mut().zip(previous.split('\u{000C}')) {
+            if !earlier.trim().is_empty() && recognised_still_applies(page, earlier) {
+                earlier.clone_into(page);
+            }
+        }
+    }
+    for (index, text) in recognised {
+        if let Some(page) = pages.get_mut(index) {
+            let own = page.trim();
+            *page = if own.is_empty() || text.contains(own) {
+                text
+            } else {
+                format!("{text}\n{own}")
+            };
+        }
+    }
+    for page in &mut pages {
+        if page.contains('\u{000C}') {
+            *page = page.replace('\u{000C}', " ");
+        }
+    }
+    pages.join("\u{000C}")
+}
+
+/// Store the text of a PDF attachment after text recognition and bring search up to date. See
+/// [`merge_recognised_pages`] for the arguments.
+pub fn store_recognised_text(
+    db: &dyn SqlBackend,
+    attachment_key: &str,
+    pages: Vec<String>,
+    recognised: Vec<(usize, String)>,
+) -> Result<(), CoreError> {
+    let previous = db.query_rows(
+        "SELECT content FROM fulltext WHERE attachment_key = ?1 AND source = 'ocr'",
+        &[SqlValue::Text(attachment_key.to_owned())],
+    )?;
+    let text = merge_recognised_pages(
+        pages,
+        previous.first().and_then(|row| row.get_str("content")),
+        recognised,
+    );
+    let now = zn_db::db::keys::resolve_now_iso(db, None);
+    db.execute(
+        "INSERT INTO fulltext(attachment_key, content, source, indexed_at)
+         VALUES(?1, ?2, 'ocr', ?3)
+         ON CONFLICT(attachment_key) DO UPDATE SET
+           content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
+        &[
+            SqlValue::Text(attachment_key.to_owned()),
+            SqlValue::Text(text),
+            SqlValue::Text(now),
+        ],
+    )?;
+    crate::search::fts::index_item(db, attachment_key)
+}
+
 /// Extraction reads only the text a PDF carries, so pages without any take what OCR stored for
 /// them. Both texts separate pages with form feeds; `total_pages` is the file's page count, which
 /// can exceed the pages in `native` under a page limit. `None` when OCR adds nothing.
 fn keep_ocr_pages(native: &str, ocr: &str, total_pages: usize) -> Option<String> {
-    let scanned = |page: &str| {
-        page.chars()
-            .filter(|c| !c.is_whitespace())
-            .nth(SCANNED_CHARS_PER_PAGE - 1)
-            .is_none()
-    };
     let mut pages: Vec<&str> = native.split('\u{000C}').collect();
     let mut used = false;
     if total_pages > 1 && !ocr.contains('\u{000C}') {
         // Stored before OCR text had one part per page: which pages it came from is unknown.
         if !ocr.trim().is_empty()
-            && let Some(page) = pages.iter_mut().find(|page| scanned(page))
+            && let Some(page) = pages.iter_mut().find(|page| recognised_still_applies(page, ocr))
         {
             *page = ocr;
             used = true;
@@ -256,7 +333,7 @@ fn keep_ocr_pages(native: &str, ocr: &str, total_pages: usize) -> Option<String>
             if index >= pages.len() {
                 pages.resize(index + 1, "");
             }
-            if scanned(pages[index]) {
+            if recognised_still_applies(pages[index], earlier) {
                 pages[index] = earlier;
                 used = true;
             }

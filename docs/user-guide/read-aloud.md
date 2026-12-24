@@ -95,6 +95,6 @@ All in **Settings › Read Aloud**:
 
 ## Limits
 
-- Scanned PDFs without a text layer have nothing to read.
+- Scanned PDFs without a text layer have nothing to read until you [recognise their text](reader.md#scanned-pages).
 - macOS system voices, browser voices in Zinc Web, and Speechify report exact word positions. Windows and Linux system voices highlight by sentence, while other desktop providers estimate timing from audio pauses and mark the line being read.
 - PDFs keep the letters of a subscript or power but not always whether they were raised or lowered, so "pᵏ" can come out as "p k".

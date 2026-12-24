@@ -1,8 +1,11 @@
-//! Reading-order sort (recursive XY-cut) and horizontal word-box overlap trimming.
+//! Reading-order sort (recursive XY-cut over the recogniser's lines) and horizontal word-box
+//! overlap trimming.
 //!
 //! Adapted from:
 //! - `anomalyco/darkline` (`crates/ocr/src/layout.rs`, Apache-2.0 / MIT)
 //! - `anomalyco/darkline` (`crates/ops/src/edit/scan.rs`, Apache-2.0 / MIT)
+
+use std::collections::HashMap;
 
 use crate::{OcrWord, is_cjk, quad_to_norm_rect};
 
@@ -105,52 +108,23 @@ pub fn untangle_words(
         .unwrap_or(10.0)
         .max(1.0);
 
-    // Step 1: cluster words into visual lines without crossing wide column gutters.
-    let mut word_order: Vec<usize> = (0..words.len()).collect();
-    word_order.sort_by(|&a, &b| rects[a].cy().total_cmp(&rects[b].cy()).then_with(|| rects[a].x0.total_cmp(&rects[b].x0)));
-
+    // Step 1: the recogniser's own lines. They are better than anything worked out again from
+    // the words' ink boxes, where a dash or an "on" is far lower than its line.
+    let mut line_of: HashMap<u32, usize> = HashMap::new();
     let mut lines: Vec<LineGroup> = Vec::new();
-    for wi in word_order {
-        let r = rects[wi];
-        let mut best: Option<(usize, f64)> = None;
-        for (li, line) in lines.iter().enumerate() {
-            let lr = line.rect;
-            let min_h = r.height().min(lr.height()).max(1.0);
-            let max_h = r.height().max(lr.height()).max(1.0);
-            if max_h / min_h > 2.2 {
-                continue;
-            }
-            if (r.cy() - lr.cy()).abs() > 0.5 * min_h {
-                continue;
-            }
-            let h_gap = if r.x0 >= lr.x1 {
-                r.x0 - lr.x1
-            } else if lr.x0 >= r.x1 {
-                lr.x0 - r.x1
-            } else {
-                0.0
-            };
-            // Keep separate columns apart when the gap exceeds 1.5× line height.
-            if h_gap > 1.5 * max_h {
-                continue;
-            }
-            if best.is_none_or(|(_, g)| h_gap < g) {
-                best = Some((li, h_gap));
-            }
-        }
-        match best {
-            Some((li, _)) => {
-                lines[li].rect = lines[li].rect.union(r);
-                lines[li].word_indices.push(wi);
-            }
-            None => lines.push(LineGroup {
-                rect: r,
-                word_indices: vec![wi],
-            }),
-        }
+    for (wi, word) in words.iter().enumerate() {
+        let li = *line_of.entry(word.line_index).or_insert_with(|| {
+            lines.push(LineGroup {
+                rect: rects[wi],
+                word_indices: Vec::new(),
+            });
+            lines.len() - 1
+        });
+        lines[li].rect = lines[li].rect.union(rects[wi]);
+        lines[li].word_indices.push(wi);
     }
 
-    // Sort words within each visual line left-to-right.
+    // Sort words within each line left-to-right.
     for line in &mut lines {
         line.word_indices.sort_by(|&a, &b| rects[a].x0.total_cmp(&rects[b].x0));
     }
@@ -456,6 +430,22 @@ mod tests {
     }
 
     #[test]
+    fn columns_a_narrow_gap_apart_are_not_read_across() {
+        // The gap between the columns is less than a line is high.
+        let mut words = Vec::new();
+        for (row, y) in [20.0, 42.0, 64.0].into_iter().enumerate() {
+            for (column, x) in [20.0, 108.0].into_iter().enumerate() {
+                let mut word = mk_word(&format!("{column}{row}"), x, y, x + 80.0, y + 14.0, 0.95);
+                word.line_index = (row * 2 + column) as u32;
+                words.push(word);
+            }
+        }
+        untangle_words(&mut words, 0.45, 400, 200);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["00", "01", "02", "10", "11", "12"]);
+    }
+
+    #[test]
     fn two_column_layout_sorts_column_by_column() {
         let mut words = vec![
             mk_word("Left1", 20.0, 20.0, 100.0, 34.0, 0.95),
@@ -465,6 +455,9 @@ mod tests {
             mk_word("Left3", 20.0, 64.0, 100.0, 78.0, 0.95),
             mk_word("Right3", 220.0, 64.0, 300.0, 78.0, 0.95),
         ];
+        for (line, word) in words.iter_mut().enumerate() {
+            word.line_index = line as u32;
+        }
         untangle_words(&mut words, 0.45, 400, 200);
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(

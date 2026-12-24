@@ -9,14 +9,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use hayro::hayro_interpret::InterpreterSettings;
+use hayro::hayro_interpret::{InterpreterCache, RenderContent};
 use hayro::hayro_syntax::Pdf;
 use hayro::hayro_syntax::object::{
     Array, Dict, Name, Object, ObjectIdentifier, String as PdfString,
 };
 use hayro::hayro_syntax::page::Rotation;
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -27,22 +25,23 @@ use zn_db::db::annotations::{
 };
 use zn_db::db::keys::{generate_key, resolve_now_iso};
 use zn_db::db::libraries::assert_item_writable;
-use zn_ocr::{
-    OcrBackendKind, OcrImageRef, OcrOptions, PreprocessOptions, RasterPixelFormat,
-    build_type3_ocr_layer, recognize_page,
+use zn_ocr::page::{
+    open_for_recognition, own_page_texts, recognise_page, render_page, scanned_pages,
 };
+use zn_ocr::{OcrBackendKind, OcrOptions, PreprocessOptions, has_native_os_ocr, recognize_page};
 use zn_pdf::pdf_hayro::{PdfExtractOptions, extract_structured_pages, extract_text_with_options};
+use zn_pdf::scan::page_layout;
 use zn_pdf::search::{PdfSearchOptions, search_pdf_bytes};
 use zn_pdf::tables::{TableFormat, extract_tables_from_pdf};
 use zn_pdf_annot::{
-    OcrFontSpec, OcrPageLayerSpec, PdfAnnotation, WriteAnnotationsOptions, crop_pages,
-    delete_pages, embed_ocr_text_layers, extract_pages, has_digital_signature, merge_pdfs,
+    PdfAnnotation, TextLayerRefusal, WriteAnnotationsOptions, crop_pages, delete_pages,
+    embed_ocr_text_layers, extract_pages, has_digital_signature, merge_pdfs,
     read_pdf_annotations_with_password, rotate_pages, split_pdf, sync_pdf_annotations,
+    text_layer_refusal,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_pdf_annot::atomic_write_verified_pdf;
-use zn_search::extract::service::SCANNED_CHARS_PER_PAGE;
-use zn_search::search::fts::index_item;
+use zn_search::extract::service::{SCANNED_CHARS_PER_PAGE, store_recognised_text};
 
 use crate::mcp::tools::{
     AttachmentInfo, McpOptions, ToolContent, ToolDef, ToolResult, best_of, json_pretty_1, opt_bool,
@@ -58,7 +57,6 @@ const MAX_INFO_PAGES: usize = 50;
 const MAX_OUTLINE_ITEMS: usize = 2_000;
 const MAX_OUTLINE_DEPTH: u32 = 16;
 const MAX_NAME_TREE_DEPTH: u32 = 16;
-const MAX_RENDER_PX: u32 = 4_096;
 const INFO_TEXT_SAMPLE_PAGES: u32 = 20;
 
 const ALLOWED_ANNOTATION_TYPES: &[&str] = &[
@@ -373,7 +371,9 @@ pub fn pdf_tool_defs() -> Vec<ToolDef> {
             description: concat!(
                 "Structurally edit PDF files or run OCR: extract_pages, split, merge, rotate, crop, delete_pages, or ocr. ",
                 "Page-modifying operations write compact verified PDFs atomically. ",
-                "ocr renders scanned pages, recognizes text, optionally embeds invisible Type 3 searchable layers, and updates Zinc full-text search."
+                "ocr renders scanned pages (pictures without text), recognizes text, optionally embeds invisible searchable text layers, and updates Zinc full-text search. ",
+                "A signed, read-only or protected PDF is left unchanged. ",
+                "On a computer without its own text recognition (Linux) the models must first be downloaded in Zinc under Settings > Reader."
             )
             .into(),
             input_schema: json!({
@@ -525,6 +525,18 @@ fn read_pdf_bytes(path: &str, opts: &McpOptions<'_>) -> CoreResult<Vec<u8>> {
         Err(CoreError::InvalidInput(
             "PDF file access is unavailable on wasm32 without an FsBackend".into(),
         ))
+    }
+}
+
+fn pdf_file_is_read_only(path: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        false
     }
 }
 
@@ -907,102 +919,6 @@ fn extract_pdf_outline(pdf: &Pdf) -> Vec<OutlineEntry> {
 
 // ---------------------------------------------------------------- rendering & PNG helpers
 
-struct RenderedPage {
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
-    effective_dpi: f32,
-    page_width_pt: f32,
-    page_height_pt: f32,
-}
-
-fn render_page_rgba(
-    pdf: &Pdf,
-    page_index: usize,
-    dpi: u32,
-    max_width: Option<u32>,
-) -> CoreResult<RenderedPage> {
-    let pages = pdf.pages();
-    let Some(page) = pages.get(page_index) else {
-        return Err(CoreError::InvalidInput(format!(
-            "page {} out of range (1..={})",
-            page_index + 1,
-            pages.len()
-        )));
-    };
-    let (w_pt, h_pt) = page.render_dimensions();
-    let safe_w = w_pt.max(1.0);
-    let safe_h = h_pt.max(1.0);
-    let mut scale = dpi as f32 / 72.0;
-    if let Some(mw) = max_width
-        && safe_w * scale > mw as f32
-    {
-        scale = (mw as f32 / safe_w).max(0.05);
-    }
-    let max_dim = MAX_RENDER_PX as f32;
-    if safe_w * scale > max_dim {
-        scale = (max_dim / safe_w).max(0.05);
-    }
-    if safe_h * scale > max_dim {
-        scale = (max_dim / safe_h).max(0.05);
-    }
-
-    let pixmap = catch_unwind(AssertUnwindSafe(|| {
-        let cache = RenderCache::new();
-        let interpreter_settings = InterpreterSettings::default();
-        let render_settings = RenderSettings::default();
-        let pixmap_settings = PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: WHITE,
-        };
-        render(
-            page,
-            &cache,
-            &interpreter_settings,
-            &render_settings,
-            &pixmap_settings,
-        )
-    }))
-    .map_err(|_| CoreError::InvalidInput("PDF renderer panicked".into()))?;
-
-    let width = u32::from(pixmap.width());
-    let height = u32::from(pixmap.height());
-    if width == 0 || height == 0 {
-        return Err(CoreError::InvalidInput("rendered page is empty".into()));
-    }
-    let src = pixmap.data_as_u8_slice();
-    // vello_cpu stores premultiplied RGBA8; unpremultiply only if any pixel is translucent.
-    let mut rgba = Vec::with_capacity(src.len());
-    let translucent = src.chunks_exact(4).any(|px| px[3] != 255 && px[3] != 0);
-    if translucent {
-        for px in src.chunks_exact(4) {
-            let a = u32::from(px[3]);
-            if a == 0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-            } else if a == 255 {
-                rgba.extend_from_slice(px);
-            } else {
-                let r = ((u32::from(px[0]) * 255 + a / 2) / a).min(255) as u8;
-                let g = ((u32::from(px[1]) * 255 + a / 2) / a).min(255) as u8;
-                let b = ((u32::from(px[2]) * 255 + a / 2) / a).min(255) as u8;
-                rgba.extend_from_slice(&[r, g, b, px[3]]);
-            }
-        }
-    } else {
-        rgba.extend_from_slice(src);
-    }
-
-    Ok(RenderedPage {
-        width,
-        height,
-        rgba,
-        effective_dpi: scale * 72.0,
-        page_width_pt: safe_w,
-        page_height_pt: safe_h,
-    })
-}
-
 fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> CoreResult<Vec<u8>> {
     let mut png_bytes = Vec::new();
     {
@@ -1087,8 +1003,20 @@ fn dispatch_pdf_inspect(
             } else {
                 0
             };
-            let likely_scanned =
-                page_count > 0 && extracted_chars < sample_pages.saturating_mul(SCANNED_CHARS_PER_PAGE);
+            // Few characters, or mostly pictures of pages under a download stamp or footer.
+            let cache = InterpreterCache::new();
+            let pictured = pdf
+                .pages()
+                .iter()
+                .take(sample_pages)
+                .filter(|page| {
+                    catch_unwind(AssertUnwindSafe(|| page_layout(page, &cache).is_scan()))
+                        .unwrap_or(false)
+                })
+                .count();
+            let likely_scanned = page_count > 0
+                && (extracted_chars < sample_pages.saturating_mul(SCANNED_CHARS_PER_PAGE)
+                    || pictured * 2 > sample_pages);
 
             Ok(ToolResult::json_value(&json!({
                 "key": key,
@@ -1274,7 +1202,10 @@ fn dispatch_pdf_render_page(
             "page {page_1based} out of range (1..={total_pages})"
         )));
     }
-    let rendered = render_page_rgba(&pdf, page_1based - 1, dpi, Some(max_width))?;
+    let Some(page) = pdf.pages().get(page_1based - 1) else {
+        return Err(CoreError::InvalidInput(format!("page {page_1based} cannot be read")));
+    };
+    let rendered = render_page(page, dpi as f32, Some(max_width), RenderContent::all())?;
     let png_bytes = encode_rgba_png(&rendered.rgba, rendered.width, rendered.height)?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
 
@@ -1286,7 +1217,7 @@ fn dispatch_pdf_render_page(
         "widthPx": rendered.width,
         "heightPx": rendered.height,
         "dpi": dpi,
-        "effectiveDpi": rendered.effective_dpi.round(),
+        "effectiveDpi": rendered.dpi.round(),
         "sizeBytes": png_bytes.len(),
     });
     Ok(ToolResult {
@@ -1694,68 +1625,6 @@ fn parse_crop_box(obj: &Map<String, Value>) -> CoreResult<[f64; 4]> {
     Ok(box_vals)
 }
 
-/// The indexed text of a PDF after OCR, pages separated by form feeds as text extraction
-/// stores them: the OCR text for the pages just recognised, the file's own text for the rest.
-/// A page without text of its own keeps what an earlier OCR run stored for it (that run may
-/// not have written a text layer into the file).
-fn merge_ocr_pages(
-    mut pages: Vec<String>,
-    previous_ocr: Option<&str>,
-    ocr: Vec<(usize, String)>,
-) -> String {
-    if let Some(previous) = previous_ocr {
-        for (page, earlier) in pages.iter_mut().zip(previous.split('\u{000C}')) {
-            if page.chars().filter(|c| !c.is_whitespace()).count() < SCANNED_CHARS_PER_PAGE
-                && !earlier.trim().is_empty()
-            {
-                earlier.clone_into(page);
-            }
-        }
-    }
-    for (index, text) in ocr {
-        if let Some(page) = pages.get_mut(index) {
-            *page = text;
-        }
-    }
-    for page in &mut pages {
-        if page.contains('\u{000C}') {
-            *page = page.replace('\u{000C}', " ");
-        }
-    }
-    pages.join("\u{000C}")
-}
-
-fn store_ocr_fulltext(
-    db: &dyn SqlBackend,
-    attachment_key: &str,
-    pages: Vec<String>,
-    ocr: Vec<(usize, String)>,
-) -> CoreResult<()> {
-    let previous = db.query_rows(
-        "SELECT content FROM fulltext WHERE attachment_key = ?1 AND source = 'ocr'",
-        &[SqlValue::Text(attachment_key.to_owned())],
-    )?;
-    let text = merge_ocr_pages(
-        pages,
-        previous.first().and_then(|row| row.get_str("content")),
-        ocr,
-    );
-    let now = resolve_now_iso(db, None);
-    db.execute(
-        "INSERT INTO fulltext(attachment_key, content, source, indexed_at)
-         VALUES(?1, ?2, 'ocr', ?3)
-         ON CONFLICT(attachment_key) DO UPDATE SET
-           content = excluded.content, source = excluded.source, indexed_at = excluded.indexed_at",
-        &[
-            SqlValue::Text(attachment_key.to_owned()),
-            SqlValue::Text(text),
-            SqlValue::Text(now),
-        ],
-    )?;
-    index_item(db, attachment_key)?;
-    Ok(())
-}
-
 fn dispatch_pdf_edit(
     db: &dyn SqlBackend,
     obj: &Map<String, Value>,
@@ -1976,37 +1845,26 @@ fn dispatch_pdf_ocr(
         }
     };
 
+    let bytes = Arc::new(bytes);
     let pdf = open_hayro_pdf(&bytes, password.as_deref())?;
     let total_pages = pdf.pages().len();
     let page_spec = opt_str(obj, "pages")?.filter(|spec| !spec.trim().is_empty());
-    // The file's own text picks the scanned pages and stays searchable beside the OCR text.
-    let native_pages: Vec<String> = if page_spec.is_none() || index_fulltext {
-        extract_structured_pages(
-            &bytes,
-            &PdfExtractOptions {
-                password: password.clone(),
-                page_range: None,
-                dehyphenate: true,
-                skip_artifacts: false,
-            },
-        )?
-        .into_iter()
-        .map(|page| page.text)
-        .collect()
-    } else {
-        Vec::new()
-    };
     let target_indices: Vec<usize> = match page_spec {
         Some(spec) => parse_page_indices_0based(spec, total_pages)?,
-        None => native_pages
-            .iter()
-            .enumerate()
-            .filter(|(_, text)| {
-                text.chars().filter(|c| !c.is_whitespace()).count() < SCANNED_CHARS_PER_PAGE
-            })
-            .map(|(index, _)| index)
-            .collect(),
+        None => scanned_pages(&pdf),
     };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let models = zn_ocr::models::load_installed();
+    #[cfg(target_arch = "wasm32")]
+    let models: Option<zn_ocr::PaddleOcrModels> = None;
+    if models.is_none() && !target_indices.is_empty() && !has_native_os_ocr() {
+        return Err(CoreError::InvalidInput(
+            "This computer has no text recognition of its own. In Zinc, open Settings > Reader, \
+             download the recognition models under Text recognition, then try again."
+                .into(),
+        ));
+    }
 
     let ocr_opts = OcrOptions {
         backend: OcrBackendKind::Auto,
@@ -2026,67 +1884,61 @@ fn dispatch_pdf_ocr(
     let mut page_reports = Vec::new();
     let mut ocr_texts = Vec::new();
 
-    for page_index in &target_indices {
-        let rendered = render_page_rgba(&pdf, *page_index, dpi, None)?;
-        let ocr = recognize_page(
-            OcrImageRef {
-                data: &rendered.rgba,
-                width: rendered.width,
-                height: rendered.height,
-                format: RasterPixelFormat::Rgba8,
-                dpi: rendered.effective_dpi,
-            },
+    let source = open_for_recognition(&bytes, password.as_deref())?;
+    for &page_index in &target_indices {
+        let page = recognise_page(
+            &source.pdf,
+            page_index,
+            dpi as f32,
             &ocr_opts,
-            None,
+            |image, options| recognize_page(image, options, models.as_ref()),
         )?;
-        if embed_in_pdf && !ocr.words.is_empty() {
-            let layer = build_type3_ocr_layer(
-                f64::from(rendered.page_width_pt),
-                f64::from(rendered.page_height_pt),
-                rendered.width,
-                rendered.height,
-                &ocr.words,
-            );
-            layer_specs.push(OcrPageLayerSpec {
-                page_index: *page_index,
-                fonts: layer
-                    .fonts
-                    .into_iter()
-                    .map(|font| OcrFontSpec {
-                        resource_name: font.resource_name,
-                        glyph_count: font.glyph_count,
-                        to_unicode_cmap: font.to_unicode_cmap,
-                    })
-                    .collect(),
-                content_stream: layer.content_stream,
-            });
-        }
-        if index_fulltext && !ocr.text.trim().is_empty() {
-            ocr_texts.push((*page_index, ocr.text.clone()));
-        }
         page_reports.push(json!({
             "page": page_index + 1,
-            "wordCount": ocr.words.len(),
-            "backendUsed": ocr.backend_used,
-            "skewDegrees": ocr.skew_degrees,
-            "text": ocr.text,
+            "wordCount": page.words.len(),
+            "backendUsed": page.backend_used,
+            "skewDegrees": page.skew_degrees,
+            "text": page.text,
         }));
+        if embed_in_pdf && let Some(layer) = page.layer {
+            layer_specs.push(layer);
+        }
+        if index_fulltext && !page.text.trim().is_empty() {
+            ocr_texts.push((page_index, page.text));
+        }
     }
 
     let mut wrote_pdf = false;
-    if embed_in_pdf
-        && !layer_specs.is_empty()
-        && let Some(ref path) = target_path
+    let mut left_unchanged = None;
+    if !layer_specs.is_empty()
+        && let Some(path) = &target_path
     {
-        let updated = embed_ocr_text_layers(&bytes, &layer_specs, password.as_deref())?;
-        write_verified_pdf(path, &updated, opts)?;
-        wrote_pdf = true;
+        let in_the_file = *path == src_path;
+        left_unchanged = match text_layer_refusal(&bytes, password.as_deref()) {
+            // A copy is fine: the signed file stays as it was.
+            Some(TextLayerRefusal::Signed) if in_the_file => {
+                Some("The PDF is digitally signed, so it was not changed.")
+            }
+            Some(TextLayerRefusal::Protected) => {
+                Some("The PDF does not allow changes, so no text was added to it.")
+            }
+            _ if in_the_file && pdf_file_is_read_only(path) => {
+                Some("The PDF file is read-only, so it was not changed.")
+            }
+            _ => None,
+        };
+        if left_unchanged.is_none() {
+            let updated = embed_ocr_text_layers(&bytes, &layer_specs, password.as_deref())?;
+            write_verified_pdf(path, &updated, opts)?;
+            wrote_pdf = true;
+        }
     }
 
     let mut indexed = false;
     if !ocr_texts.is_empty() {
         assert_item_writable(db, &att.key)?;
-        store_ocr_fulltext(db, &att.key, native_pages, ocr_texts)?;
+        let own = own_page_texts(&bytes, &source.bytes, password.as_deref(), &target_indices)?;
+        store_recognised_text(db, &att.key, own, ocr_texts)?;
         indexed = true;
     }
 
@@ -2095,6 +1947,7 @@ fn dispatch_pdf_ocr(
         "attachment": att.key,
         "pagesProcessed": target_indices.len(),
         "embeddedInPdf": wrote_pdf,
+        "note": left_unchanged,
         "outputPath": target_path,
         "indexedFulltext": indexed,
         "pages": page_reports,
@@ -2546,13 +2399,13 @@ mod tests {
                     String::new(),
                 ]
             };
-            store_ocr_fulltext(&db, "PDFATT01", native(), vec![(1, "scanned two".into())]).unwrap();
+            store_recognised_text(&db, "PDFATT01", native(), vec![(1, "scanned two".into())]).unwrap();
             assert_eq!(
                 content(),
                 "Typed first page with plenty of native words\u{c}scanned two\u{c}"
             );
             // a later run on another page keeps the earlier OCR text
-            store_ocr_fulltext(&db, "PDFATT01", native(), vec![(2, "scanned three".into())]).unwrap();
+            store_recognised_text(&db, "PDFATT01", native(), vec![(2, "scanned three".into())]).unwrap();
             assert_eq!(
                 content(),
                 "Typed first page with plenty of native words\u{c}scanned two\u{c}scanned three"

@@ -17,12 +17,28 @@ use zn_base::error::{CoreError, CoreResult};
 
 use crate::{OcrImageRef, OcrOptions, OcrWord, Quad2D, is_cjk, quad_to_norm_rect};
 
-/// Default DBNet++ probability map threshold.
-const DB_THRESH: f32 = 0.3;
-/// Default DBNet++ mean-score filter per candidate box.
-const DB_BOX_THRESH: f32 = 0.6;
-/// Default DBNet++ polygon unclip expansion ratio.
-const DB_UNCLIP_RATIO: f32 = 1.5;
+/// How the line finder's probability map becomes boxes (`PostProcess` in its `inference.yml`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetParams {
+    /// Probability above which a pixel is text.
+    pub threshold: f32,
+    /// Lowest mean probability of a box that is kept.
+    pub box_threshold: f32,
+    /// How far a box is grown around the pixels it came from.
+    pub unclip_ratio: f32,
+}
+
+impl Default for DetParams {
+    /// PP-OCRv5.
+    fn default() -> Self {
+        Self {
+            threshold: 0.3,
+            box_threshold: 0.6,
+            unclip_ratio: 1.5,
+        }
+    }
+}
+
 /// Fixed input height for PP-OCR recognition and orientation classification crops.
 const REC_H: usize = 48;
 /// Fixed input width for the optional 0°/180° orientation classifier.
@@ -39,6 +55,7 @@ struct PaddleOcrModelsInner {
     cls_model: Option<Model>,
     /// Index `0` is CTC blank `""`; `1..=dict.len()` are dictionary tokens; final index is `" "`.
     chars: Vec<String>,
+    detection: DetParams,
 }
 
 /// Pure-Rust PP-OCR v5/v6 (`rten` `.onnx` / `.rten` format) model bundle.
@@ -87,8 +104,16 @@ impl PaddleOcrModels {
                 rec_model,
                 cls_model,
                 chars,
+                detection: DetParams::default(),
             }),
         })
+    }
+
+    /// Use the box settings of another detector than the default. Call before cloning.
+    pub fn set_detection(&mut self, detection: DetParams) {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.detection = detection;
+        }
     }
 
     /// Load from a directory containing `det.onnx` (or `det.rten`), `rec.onnx` (or `rec.rten`),
@@ -132,7 +157,7 @@ pub(crate) fn recognize(
     opts: &OcrOptions,
 ) -> CoreResult<Vec<OcrWord>> {
     let max_side = opts.detect_max_side.max(64);
-    let mut boxes = detect_lines(&models.inner.det_model, image, max_side)?;
+    let mut boxes = detect_lines(&models.inner.det_model, models.inner.detection, image, max_side)?;
     if boxes.is_empty() {
         return Ok(Vec::new());
     }
@@ -220,7 +245,12 @@ fn sample_rgb_bilinear(image: OcrImageRef<'_>, x: f64, y: f64) -> [f32; 3] {
     out
 }
 
-fn detect_lines(model: &Model, image: OcrImageRef<'_>, max_side: u32) -> CoreResult<Vec<Quad2D>> {
+fn detect_lines(
+    model: &Model,
+    params: DetParams,
+    image: OcrImageRef<'_>,
+    max_side: u32,
+) -> CoreResult<Vec<Quad2D>> {
     let (wf, hf) = (image.width as f32, image.height as f32);
     let long = wf.max(hf).max(1.0);
     let mut scale = (max_side as f32 / long).min(2.0);
@@ -263,7 +293,14 @@ fn detect_lines(model: &Model, image: OcrImageRef<'_>, max_side: u32) -> CoreRes
 
     let sx = f64::from(image.width) / nw as f64;
     let sy = f64::from(image.height) / nh as f64;
-    let boxes = db_postprocess(&prob[..plane], nw, nh, DB_THRESH, DB_BOX_THRESH, DB_UNCLIP_RATIO);
+    let boxes = db_postprocess(
+        &prob[..plane],
+        nw,
+        nh,
+        params.threshold,
+        params.box_threshold,
+        params.unclip_ratio,
+    );
     Ok(boxes
         .into_iter()
         .map(|q| q.map(|[px, py]| [px * sx, py * sy]))

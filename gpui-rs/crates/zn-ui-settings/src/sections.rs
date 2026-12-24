@@ -824,6 +824,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Show two pages side by side, like an open book."),
         keywords: &["spread", "none", "odd", "even", "two-page", "facing"],
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "reader.text_recognition",
+        section: SectionId::Reader,
+        group: Some("Scanned pages"),
+        label: "Text recognition download",
+        description: Some("Reads the text of scanned PDF pages. Windows and macOS do this themselves; the download is for computers that cannot, such as Linux. It reads Latin-script languages, Greek, Chinese and Japanese."),
+        keywords: &["ocr", "scan", "scanned", "recognise", "recognize", "text recognition", "model", "linux"],
+    },
     SettingMeta {
         id: "reader.reading_view",
         section: SectionId::Reader,

@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
+- **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB).
 
 ### Changed
 - **AI search on Linux:** local AI search now runs on the processor instead of the graphics card.

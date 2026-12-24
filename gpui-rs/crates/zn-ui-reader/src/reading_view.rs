@@ -131,6 +131,8 @@ pub enum ReadingViewAction {
     /// Clicking a "Figure N" / "Table N" mention keeps the reader in Reading View and enlarges
     /// the figure (or shows its card when no picture is available).
     ClickFigureMention { label: String, page_index: usize },
+    /// "Recognise text", where the document has none.
+    RecogniseText,
     /// Explicit "Open in PDF" control: the only action that leaves Reading View.
     JumpToPdfPage(usize),
     /// Mouse is over an in-text citation; `x`/`y` are window coordinates of the pointer.
@@ -284,6 +286,8 @@ pub struct ReadingOverlay<'a> {
     /// Active Find match highlight `(span_slot, byte_range)` painted in bright orange over the
     /// yellow search highlights without busting Tier-B caches.
     pub active_find_highlight: Option<(usize, Range<usize>)>,
+    /// Scanned pages can be recognised: offered where the view says there is no text.
+    pub offer_recognition: bool,
 }
 
 const ARTICLE_PAD_TOP: f32 = 32.0;
