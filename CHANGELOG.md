@@ -29,6 +29,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Areas in a PDF:** click an area to select it and write a comment, also while the area tool is on.
 - **Comments in a PDF:** a comment you are typing on an annotation is saved when you click elsewhere or close the PDF. Press `Esc` to discard it.
 - **Reading view:** the first line of a paragraph was sometimes shown as a heading. This happened on a page where the references are in smaller type than the text above them. It is now one paragraph.
+- **Reading view:** references could be split in two or run together, and could get the wrong number, for example when a line began with a year. Each reference now keeps its own number and all of its lines, also across columns and pages. German and French reference list headings are now recognised too.
 - **Citation card:** the **Add to library** button showed two plus signs (`+ + Add to library`). It now shows one.
 - **Citations in notes:** when Zinc was stopped in the middle of updating a note, it could say at the next start that another program had changed the note. No text was lost. This no longer happens.
 - **Browser extension:** saving to the browser library, or opening it, no longer fails with "Could not establish connection" when two requests arrive at the same moment, for example the options page and a save. Before, the second one could reach the library before it was ready.
