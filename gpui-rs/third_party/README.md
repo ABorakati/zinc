@@ -45,11 +45,12 @@ under [Other changes](#other-changes); several of those have no `Zinc:` comment.
 
 ## `gpui_linux/src/linux/wayland/scroll.rs` & `client.rs`
 
-- **1:1 touchpad deltas & `AxisSource` buffering.** Upstream `gpui_linux` multiplies Wayland
+- **Touchpad scroll scale & `AxisSource` buffering.** Upstream `gpui_linux` multiplies Wayland
   continuous touchpad deltas by `3.0` and drops `wl_pointer::Event::Axis` if `axis_source` is
   still `Wheel` before `Frame`. Zinc buffers `Axis`, `AxisSource` and `AxisStop` until `Frame`
   and scales them by `gpui::touchpad_scroll_scale()` (`src/interactive.rs`): 4 as in Firefox,
-  and the user can change it.
+  and the user can change it. The glide after a flick starts at the page's speed, so it grows with
+  the scale: a slower start would brake the page as the fingers lift.
 - **`TouchPhase` lifecycle & kinetic momentum.** Wayland `libinput` leaves kinetic scrolling to
   the client after `wl_pointer::Event::AxisStop`. Zinc tracks finger velocity, emits
   `TouchPhase::Started`/`Moved`/`Ended` (matching macOS AppKit and Windows DirectManipulation

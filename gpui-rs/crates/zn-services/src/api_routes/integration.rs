@@ -331,7 +331,7 @@ pub(crate) enum Held {
     /// The dialog was answered (or cancelled): the command that follows it.
     Command(ClientCommand),
     /// Still open after the hold: the id of the open dialog.
-    #[cfg_attr(not(test), allow(dead_code))] // only the tests read the id
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the tests read the id"))]
     Waiting(String),
     /// No dialog and no command: the transaction is gone.
     Gone,
