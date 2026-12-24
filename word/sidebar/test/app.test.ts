@@ -1080,6 +1080,36 @@ describe("minimal Word field writes (Zotero-parity filtering)", () => {
 		expect(shown().length).toBe(before - 1); // the split refused: only the user's own deletion shows
 	});
 
+	test("a delete reads the fields once and renumbers the citations after it; a change made meanwhile is read again", async () => {
+		const { app, host } = setup();
+		await app.init();
+		const [a, b, c] = await pickAll(app, "AAAA1111", "BBBB2222", "CCCC3333");
+		for (const p of [a!, b!, c!, b!]) await app.insertCitation([p]);
+		await app.insertBibliography();
+		const reads = () => host.calls.filter((m: string) => m === "doc.fields").length;
+		const shown = () => host.fields.filter((f: any) => f.kind === "item").map((f: any) => f.text);
+		expect(shown()).toEqual(["(1)", "(2)", "(3)", "(2)"]);
+
+		host.calls.length = 0;
+		await app.deleteCitation({ story: "main", idx: 1 }, citeData(host.fields[0].code).citationID);
+		expect(reads()).toBe(1);
+		expect(shown()).toEqual(["(1)", "(2)", "(1)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+
+		// the user deletes the last citation while Zinc formats
+		const real = host.call.bind(host);
+		let deleted = false;
+		host.call = (async (method: string, params: any = {}) => {
+			if (method === "doc.begin" && !deleted) deleted = !!host.fields.splice(2, 1).length;
+			return real(method, params);
+		}) as typeof host.call;
+		host.calls.length = 0;
+		await app.deleteCitation({ story: "main", idx: 1 }, citeData(host.fields[0].code).citationID);
+		expect(reads()).toBe(2);
+		expect(shown()).toEqual(["(1)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+	});
+
 	test("no duplicate doc.state, doc.setPrefs, or doc.fields in insertBibliography, setStyle, and saveBibliography", async () => {
 		const { app, host } = setup();
 		await app.init();

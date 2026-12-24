@@ -1366,12 +1366,20 @@ namespace ZoteroNext.Word
             else if (writeCode) codeRange.Text = wrapped;
         }
 
+        /// <summary>
+        /// Delete the field p.ref names. p.expect: as in <see cref="InsertField"/>; when the document still matches it, the
+        /// answer says how many fields went (a field inside the citation's text goes with it).
+        /// </summary>
         public object DeleteField(Dictionary<string, object> p)
         {
             EnsureTrackingUnlocked();
-            dynamic f = FieldByRef(Json.Obj(Json.Get(p, "ref")));
+            var r = Json.Obj(Json.Get(p, "ref"));
+            string story = Json.Str(r, "story", "main");
+            bool asRead = Unchanged(Doc, Json.Obj(Json.Get(p, "expect")));
+            dynamic f = FieldByRef(r);
+            int before = asRead ? (int)StoryFields(story).Count : 0;
             f.Delete();   // removes the field and its result
-            return Json.Map("ok", true);
+            return asRead ? Json.Map("ok", true, "removed", before - (int)StoryFields(story).Count) : Json.Map("ok", true);
         }
 
         public object RemoveFieldCode(Dictionary<string, object> p)

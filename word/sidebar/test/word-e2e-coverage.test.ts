@@ -5,7 +5,7 @@
 //   - a document whose field codes are in the shape Zotero's Word plugin writes (MERGEFORMAT, schema, Zotero ids) is read and refreshed
 //   - author-year disambiguation (2021a/2021b) in real field results
 //   - citations inside a Word table: document-order discovery and numbering (body, cells, after table, bibliography), and Track Changes in a cell
-//   - an insert, a new bibliography and a split read the document once when nothing else changed it (text, table cell, notes), and again when something did
+//   - an insert, a new bibliography, a split and a delete read the document once when nothing else changed it (text, table cell, notes), and again when something did
 // Off by default (it starts WINWORD.EXE and shows nothing on screen, but needs Word installed). Run with:
 //   ZN_WORD_E2E=1 bun test test/word-e2e-coverage.test.ts          (from word/sidebar; build the harness first: pwsh word/build.ps1 -Harness)
 // With the user's own Word open, also set ZN_HARNESS_ALLOW_OTHER_WORD=1 (the harness then starts a second private Word).
@@ -265,12 +265,63 @@ d("coverage scenarios in an invisible Word", () => {
 		return reads;
 	};
 	const readsOfInsert = (i: number, during?: () => Promise<unknown>) => readsOf(() => app.insertCitation([picks[i]!]), during);
-	/** Split the nth citation of the document, and answer how often the fields were read. */
-	const readsOfSplit = async (n: number, during?: () => Promise<unknown>) => {
+	/** Split or delete the nth citation of the document, and answer how often the fields were read. */
+	const readsOfEdit = async (edit: "splitCitation" | "deleteCitation", n: number, during?: () => Promise<unknown>) => {
 		const f = (await app.readFields()).filter((x) => x.kind === "item")[n]!;
 		const id = f.parsed!.kind === "item" ? f.parsed!.data.citationID : "";
-		return readsOf(() => app.splitCitation({ story: f.story, idx: f.idx }, id), during);
+		return readsOf(() => app[edit]({ story: f.story, idx: f.idx }, id), during);
 	};
+	const readsOfSplit = (n: number, during?: () => Promise<unknown>) => readsOfEdit("splitCitation", n, during);
+	const readsOfDelete = (n: number, during?: () => Promise<unknown>) => readsOfEdit("deleteCitation", n, during);
+
+	test("a delete reads the document once: text, table cell and note; again after typing, with Track Changes, or with a field inside the citation", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("vancouver", "en-US");
+		await h.call("h.type", { text: "Alpha " });
+		await h.call("h.plainField", { code: "PAGE" });
+		await h.call("h.cursorEnd");
+		for (const i of [0, 1, 2]) {
+			await h.call("h.type", { text: " claim " });
+			await app.insertCitation([picks[i]!]);
+		}
+		await h.call("h.type", { text: " omega." });
+		await h.call("h.table", { rows: 1, cols: 2 });
+		for (const [col, i] of [[1, 3], [2, 4]] as const) {
+			await h.call("h.cell", { row: 1, col });
+			await app.insertCitation([picks[i]!]);
+		}
+		await h.call("h.cursorEnd");
+		await app.insertBibliography();
+		await h.call("h.mainCursor", { start: 2 });
+		await h.call("h.noteAdd", { story: "fn" });
+		await h.call("h.noteSelect", { n: 1 });
+		await app.insertCitation([picks[5]!]);
+		await h.call("h.noteSelect", { n: 1 });
+		await h.call("h.type", { text: " and " });
+		await app.insertCitation([picks[6]!]);
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)", "(4)", "(5)", "(6)", "(7)"]);
+
+		expect(await readsOfDelete(0)).toBe(1); // in the note, before another citation
+		expect(await readsOfDelete(1)).toBe(1); // in the text, before the others and after a PAGE field
+		expect(await readsOfDelete(3)).toBe(1); // in the first cell
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)", "(4)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+
+		expect(await readsOfDelete(1, () => h.call("h.type", { text: "typed" }))).toBe(2);
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)"]);
+		// a field of the user's own inside the citation's text goes with it: two fields less
+		const mid = (await app.readFields()).filter((f) => f.kind === "item")[1]!;
+		await h.call("h.mainCursor", { start: mid.end - 2 });
+		await h.call("h.plainField", { code: "PAGE" });
+		expect(await readsOfDelete(1)).toBe(2);
+		expect(await texts()).toEqual(["(1)", "(2)"]);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		expect(await readsOfDelete(1)).toBe(2);
+		await h.call("h.track", { on: false });
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 240_000);
 
 	test("a new bibliography and a split read the document once: text, table cell, and a note with other citations", async () => {
 		await h.call("h.newDoc");

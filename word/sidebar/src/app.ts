@@ -741,7 +741,7 @@ export class App {
 		return { data: cur.parsed.data, text: cur.text, fields };
 	}
 
-	/** What doc.insert compares the document with (`expect`), taken before the fields are read: a change during the read shows too. */
+	/** What doc.insert and doc.delete compare the document with (`expect`), taken before the fields are read: a change during the read shows too. */
 	private beforeRead(): Promise<object | undefined> {
 		return this.host.call<object>("doc.signature").catch(() => undefined);
 	}
@@ -1160,10 +1160,14 @@ export class App {
 			});
 		}
 		const startedAt = this.now();
+		const expect = await this.beforeRead();
 		const planned = (await this.readFields({ checkTracked: true })).filter((f) => f.story !== ref.story || f.idx !== ref.idx);
 		return this.editAfterFormatting("Delete citation", { fields: planned, state: st, prefs }, async (ahead) => {
-			await this.host.call("doc.delete", { ref: { ...ref, kind: "item", cid: citationID } });
-			return this.refreshAllInternal({ mode: "edit", ahead, state: st, prefs, startedAt });
+			const gone = await this.host.call<{ removed?: number }>("doc.delete", { ref: { ...ref, kind: "item", cid: citationID }, expect });
+			// one field less: the later ones of its story moved up. Anything else (or a host that does not say): read them again
+			const fields =
+				gone.removed === 1 ? planned.map((f) => (f.story === ref.story && f.idx > ref.idx ? { ...f, idx: f.idx - 1 } : f)) : undefined;
+			return this.refreshAllInternal({ mode: "edit", ahead, fields, state: st, prefs, startedAt });
 		});
 	}
 

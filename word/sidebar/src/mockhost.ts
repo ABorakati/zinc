@@ -165,6 +165,11 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 		itemType: d.itemType,
 		doi: String((d as any).DOI ?? ""),
 	});
+	/** The document is still as `expect` (a doc.signature) describes it; the write that asks is already among the writes. */
+	const asExpected = (expect: unknown): boolean => {
+		const now = methods["doc.signature"]!({}) as Record<string, unknown>;
+		return !state.trackChanges && !!expect && JSON.stringify({ ...now, writes: Number(now.writes) - 1 }) === JSON.stringify(expect);
+	};
 	const methods: Record<string, (p: any) => any> = {
 		"host.info": () => ({
 			version: "mock",
@@ -287,11 +292,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 				: { hasDoc: true, doc: "Preview.docx", start: 0, end: 0, story: 1, inField: false };
 		},
 		"doc.insert": (p) => {
-			// as the add-in: the new citation's place is named only in a document still as p.expect describes it (this call
-			// is already among the writes here)
-			const now = methods["doc.signature"]!({}) as Record<string, unknown>;
-			const unchanged =
-				!state.trackChanges && !!p.expect && JSON.stringify({ ...now, writes: Number(now.writes) - 1 }) === JSON.stringify(p.expect);
+			const unchanged = asExpected(p.expect); // as the add-in: only then is the new field's place named
 			const field: MockField = {
 				story: storyOf(p.placement),
 				idx: 0,
@@ -346,6 +347,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 			return { ok: true, count: items.length };
 		},
 		"doc.delete": (p) => {
+			const unchanged = asExpected(p.expect);
 			const f = find(p.ref);
 			if (state.trackChanges) {
 				f.deleted = true;
@@ -354,7 +356,7 @@ export function createMockHost(opts: MockOptions = {}): Host & {
 				reindex();
 			}
 			state.cursor = -1;
-			return { ok: true };
+			return unchanged ? { ok: true, removed: 1 } : { ok: true };
 		},
 		"doc.unlink": (p) => {
 			const f = find(p.ref);
