@@ -94,10 +94,14 @@ impl Area {
         self.x_distance(x).hypot(self.y_distance(y))
     }
 
+    fn shares_column(&self, other: &Area) -> bool {
+        self.x0 < other.x1 && self.x1 > other.x0
+    }
+
     /// Whether `line` lies in this area: beside or between the lines that span it.
     fn covers_line(&self, line: &Area) -> bool {
         let middle = (line.y0 + line.y1) / 2.0;
-        line.x0 < self.x1 && line.x1 > self.x0 && self.y0 < middle && middle < self.y1
+        self.shares_column(line) && self.y0 < middle && middle < self.y1
     }
 }
 
@@ -112,6 +116,8 @@ struct Line {
 struct Block {
     lines: Range<usize>,
     area: Area,
+    /// The area as wide as the column: blank space beside a short heading belongs to the heading.
+    zone: Area,
 }
 
 /// The upright words of a page, or its sideways ones, in reading order.
@@ -163,7 +169,9 @@ impl<'a> PageText<'a> {
         }
     }
 
-    fn caret_at(&self, at: (f32, f32)) -> Option<Caret> {
+    /// The block a point belongs to. `from` is the block the drag started in: a drag that ends
+    /// just outside its column, in the gap to the next one, stays in that column.
+    fn block_at(&self, at: (f32, f32), from: Option<&Block>) -> Option<&Block> {
         let at = self.turn.point(at);
         // Blank space belongs to the column around it. Where columns overlap, the line decides.
         let nearest_line = |b: &Block| {
@@ -172,10 +180,24 @@ impl<'a> PageText<'a> {
                 .map(|l| l.area.distance(at))
                 .fold(f32::INFINITY, f32::min)
         };
-        let block = self.blocks.iter().min_by(|a, b| {
-            (a.area.distance(at).total_cmp(&b.area.distance(at)))
+        let distance = |b: &Block| {
+            let distance = b.zone.distance(at);
+            match from {
+                Some(from) if distance > 0.0 && b.zone.shares_column(&from.zone) => {
+                    let height = self.lines[from.lines.start].area.height();
+                    (distance - height * 2.0).max(f32::EPSILON)
+                }
+                _ => distance,
+            }
+        };
+        self.blocks.iter().min_by(|a, b| {
+            (distance(a).total_cmp(&distance(b)))
                 .then_with(|| nearest_line(a).total_cmp(&nearest_line(b)))
-        })?;
+        })
+    }
+
+    fn caret_in(&self, block: &Block, at: (f32, f32)) -> Option<Caret> {
+        let at = self.turn.point(at);
         let line = self.lines[block.lines.clone()].iter().min_by(|a, b| {
             (a.area.y_distance(at.1).total_cmp(&b.area.y_distance(at.1)))
                 .then_with(|| a.area.x_distance(at.0).total_cmp(&b.area.x_distance(at.0)))
@@ -237,8 +259,7 @@ fn blocks(lines: &[Line]) -> Vec<Block> {
             let (prev, area) = (&lines[i - 1].area, &line.area);
             let height = prev.height().max(area.height());
             let below = area.y0 > prev.y0 && area.y0 - prev.y1 < height * 1.5;
-            let same_column = area.x0 < block.area.x1 && area.x1 > block.area.x0;
-            if below && same_column {
+            if below && block.area.shares_column(area) {
                 let joined = block.area.union(*area);
                 // A heading over two columns stays out of the first one: together they would
                 // cover the second.
@@ -255,7 +276,28 @@ fn blocks(lines: &[Line]) -> Vec<Block> {
         out.push(Block {
             lines: i..i + 1,
             area: line.area,
+            zone: line.area,
         });
+    }
+    for i in 0..out.len() {
+        let mut zone = out[i].area;
+        for near in [i.checked_sub(1), Some(i + 1)] {
+            let Some(near) = near.and_then(|n| out.get(n)).map(|b| b.area) else {
+                continue;
+            };
+            let wide = Area {
+                x0: zone.x0.min(near.x0),
+                x1: zone.x1.max(near.x1),
+                ..zone
+            };
+            // Not over the other column: a title is as wide as both.
+            let covers_other = (lines.iter().enumerate())
+                .any(|(j, l)| !out[i].lines.contains(&j) && wide.covers_line(&l.area));
+            if zone.shares_column(&near) && !covers_other {
+                zone = wide;
+            }
+        }
+        out[i].zone = zone;
     }
     out
 }
@@ -290,7 +332,12 @@ fn words_between(
     // A margin stamp takes no part in selecting the text beside it, unless the drag starts on it.
     let sideways = pressed.map_or_else(|| words.iter().all(|w| w.vertical), |w| w.vertical);
     let text = PageText::new(words, sideways);
-    let (Some(a), Some(b)) = (text.caret_at(anchor), text.caret_at(focus)) else {
+    let from = text.block_at(anchor, None);
+    let to = text.block_at(focus, from);
+    let (Some(a), Some(b)) = (
+        from.and_then(|block| text.caret_in(block, anchor)),
+        to.and_then(|block| text.caret_in(block, focus)),
+    ) else {
         return Vec::new();
     };
     let (first, last) = if (a.from, a.to) <= (b.from, b.to) {
@@ -464,6 +511,51 @@ mod tests {
         // The heading itself still leads into the text, and the text into the last line.
         assert_eq!(select(at("above"), at("a12")), "above a11 a12");
         assert_eq!(select(at("b33"), at("below")), "b33 b34 below");
+    }
+
+    #[test]
+    fn a_drag_past_the_end_of_a_short_heading_stays_on_its_line() {
+        // "2 Methods" with a gap under it, above each column in turn.
+        for (col, x) in [("a", 0.10), ("b", 0.55)] {
+            let mut words = page();
+            let heading = vec![
+                word("2", (x, 0.270, 0.01, 0.011), 80),
+                word("Methods", (x + 0.02, 0.270, 0.08, 0.011), 80),
+            ];
+            let first = words.iter().position(|w| w.text.starts_with(col)).unwrap();
+            words.splice(first..first, heading);
+            let start = center(&words, "2");
+            for past in [0.12, 0.2, 0.3] {
+                let end = (x + past, start.1);
+                let text = compute_word_selection(&words, start, end).1;
+                assert_eq!(text, "2 Methods", "column {col}, {past} from its start");
+            }
+            // On the text below, the drag goes on into it.
+            let below = center(&words, &format!("{col}12"));
+            let text = compute_word_selection(&words, start, below).1;
+            assert_eq!(text, format!("2 Methods {col}11 {col}12"));
+        }
+    }
+
+    #[test]
+    fn a_drag_into_the_gap_between_columns_stays_in_its_column() {
+        // The columns of `page` end at 0.45 and start at 0.55; bring them 0.03 apart.
+        let mut words = page();
+        for w in words.iter_mut().filter(|w| w.text.starts_with('b')) {
+            w.x -= 0.07;
+        }
+        let row = |text| center(&words, text).1;
+        for gap in [0.455, 0.465, 0.475] {
+            let to_the_left = (gap, row("b11"));
+            let text = compute_word_selection(&words, center(&words, "b22"), to_the_left).1;
+            assert_eq!(text, "b11 b12 b13 b14 b21 b22", "from the right column to {gap}");
+            let to_the_right = (gap, row("a21"));
+            let text = compute_word_selection(&words, center(&words, "a12"), to_the_right).1;
+            assert_eq!(text, "a12 a13 a14 a21 a22 a23 a24", "from the left column to {gap}");
+        }
+        // Over the other column itself, the drag goes there.
+        let text = compute_word_selection(&words, center(&words, "a31"), center(&words, "b12")).1;
+        assert_eq!(text, "a31 b11 b12");
     }
 
     #[test]
