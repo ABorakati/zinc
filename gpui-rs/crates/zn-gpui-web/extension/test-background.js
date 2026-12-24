@@ -1,8 +1,9 @@
 // Reference implementation of the service-worker half of the browser library contract (CONTRACT.md in this folder). The Zinc
 // Connector's own background does this for the real extension; this file is what a test extension (one that only loads the library
 // page) needs. It does two things:
-// - {zincEnsureDb: true}: create the offscreen document when something asks for the database, and answer ok. The library tab
-//   (library.html?mode=browser, extension-bridge.js) asks, or the connector's own code.
+// - {zincEnsureDb: true}: create the offscreen document when something asks for the database, and answer ok once offscreen.js
+//   listens for ports (it answers {zincDbPing: true} then). The library tab (library.html?mode=browser, extension-bridge.js)
+//   asks, or the connector's own code.
 // - {zincStorage: {op, name, value}}: an offscreen document has only chrome.runtime, so a database worker reads the zotero.org key
 //   through here. Only the two names sync uses, only from this extension's library offscreen page, and only the API key is
 //   writable. (Nothing in this build sends it yet: browser zotero.org sync is not ported, see CONTRACT.md "Not ported".)
@@ -11,16 +12,32 @@
 const OFFSCREEN = self.ZINC_TEST_OFFSCREEN ?? "library/offscreen.html";
 let creating = null;
 async function ensureOffscreen() {
-	if (await chrome.offscreen.hasDocument?.()) return;
-	creating ??= chrome.offscreen
-		.createDocument({ url: OFFSCREEN, reasons: ["WORKERS"], justification: "Zinc library database" })
-		.catch((e) => {
-			if (!/single offscreen|already exists/i.test(String(e?.message ?? e))) throw e;
-		})
-		.finally(() => {
-			creating = null;
-		});
-	await creating;
+	if (!(await chrome.offscreen.hasDocument?.())) {
+		creating ??= chrome.offscreen
+			.createDocument({ url: OFFSCREEN, reasons: ["WORKERS"], justification: "Zinc library database" })
+			.catch((e) => {
+				if (!/single offscreen|already exists/i.test(String(e?.message ?? e))) throw e;
+			})
+			.finally(() => {
+				creating = null;
+			});
+		await creating;
+	}
+	await waitForListener();
+}
+
+// hasDocument() is true as soon as Chrome starts creating the document, before its page has run any script, and a connect
+// then fails with "Receiving end does not exist". The page answers the ping only once its onConnect listener is registered.
+async function waitForListener() {
+	for (let i = 0; i < 400; i++) {
+		try {
+			if ((await chrome.runtime.sendMessage({ zincDbPing: true }))?.ok === true) return;
+		} catch {
+			// the page has not started yet
+		}
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	throw new Error("the offscreen page did not start");
 }
 
 const NAMES = ["zincZoteroApiKey", "zincTestZoteroApiBase"];

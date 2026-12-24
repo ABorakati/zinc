@@ -122,8 +122,14 @@ Whoever needs the database (the library tab with `?mode=browser`, the connector'
 - if there is no offscreen document, it creates one: `chrome.offscreen.createDocument({url: "library/offscreen.html", reasons:
   ["WORKERS"], justification: "Zinc library database"})`. An "already exists" / "only a single offscreen document" error means it is
   there: not a failure. Concurrent messages share one `createDocument` call.
-- it replies `{ok: true}` once the document exists (the database inside may still be opening: requests sent on the port wait for it),
-  or `{ok: false, error}`.
+- it replies `{ok: true}` once the document is listening for `zinc-db` ports (the database inside may still be opening: requests
+  sent on the port wait for it), or `{ok: false, error}`. "Listening" is not "exists": `hasDocument()` turns true as soon as
+  `createDocument` starts, about 20 ms before the page runs any script, so a second message, or a service worker that restarted
+  during creation, must not answer from `hasDocument()` alone. The service worker sends `{zincDbPing: true}` to the
+  extension's pages until one answers `{ok: true}` (a rejection, or no answer, means the page is not there yet), and gives up with
+  `{ok: false, error}` after 10 s.
+- `offscreen.js` answers `{zincDbPing: true}` with `{ok: true}`, and registers that listener after its `chrome.runtime.onConnect`
+  listener, so a ping reply means a connect works.
 
 Then connect `chrome.runtime.connect({name: "zinc-db"})`. If the port disconnects (the browser closed the offscreen document), send
 `{zincEnsureDb: true}` again and reconnect. `test-background.js` is a reference implementation.

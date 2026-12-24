@@ -17,6 +17,7 @@ import {
 	type ChromeMessageSender,
 	type ChromeTab,
 	type BatchSaveResponse,
+	type DbPingMessage,
 	type ExtensionSettings,
 	type GetSearchResultsResponse,
 	type MatchedTranslatorSummary,
@@ -29,6 +30,9 @@ import {
 } from "./types.ts";
 
 const OFFSCREEN_PATH = "library/offscreen.html";
+/** How long `{ zincEnsureDb }` waits for the offscreen page to start listening before it fails. */
+const OFFSCREEN_LISTEN_TIMEOUT_MS = 10_000;
+const OFFSCREEN_LISTEN_POLL_MS = 25;
 const DB_WORKER_PATH = "library/db-worker.js";
 const LIBRARY_PAGE_PATH = "library/library.html";
 
@@ -205,33 +209,36 @@ export function connectBrowserDbPort(): PortLike {
  * Ensure the browser library database host is running.
  * Implements the `{ zincEnsureDb: true }` contract in `CONTRACT.md`:
  *
- * 1. Chromium MV3: creates the `library/offscreen.html` offscreen document.
+ * 1. Chromium MV3: creates the `library/offscreen.html` offscreen document, and returns only once its
+ *    page answers `{ zincDbPing: true }`, so that `runtime.connect({ name: "zinc-db" })` works right after.
  * 2. Firefox MV3 (no `chrome.offscreen`, `Worker` available in background page):
  *    hosts `library/db-worker.js` directly via `directBrowserDbHost`.
  * 3. Neither available: fails gracefully with a clear, actionable error.
  */
-export async function ensureOffscreenDocument(): Promise<void> {
+export async function ensureOffscreenDocument(
+	listenTimeoutMs = OFFSCREEN_LISTEN_TIMEOUT_MS,
+): Promise<void> {
 	if (hasOffscreenApi()) {
 		const offscreen = globalThis.chrome!.offscreen!;
-		if (typeof offscreen.hasDocument === "function" && (await offscreen.hasDocument())) {
-			return;
+		if (!(typeof offscreen.hasDocument === "function" && (await offscreen.hasDocument()))) {
+			creatingOffscreen ??= offscreen
+				.createDocument({
+					url: OFFSCREEN_PATH,
+					reasons: ["WORKERS"],
+					justification: "Zinc library database",
+				})
+				.catch((err) => {
+					const msg = String(err instanceof Error ? err.message : err);
+					if (!/single offscreen|already exists/i.test(msg)) {
+						throw err;
+					}
+				})
+				.finally(() => {
+					creatingOffscreen = null;
+				});
+			await creatingOffscreen;
 		}
-		creatingOffscreen ??= offscreen
-			.createDocument({
-				url: OFFSCREEN_PATH,
-				reasons: ["WORKERS"],
-				justification: "Zinc library database",
-			})
-			.catch((err) => {
-				const msg = String(err instanceof Error ? err.message : err);
-				if (!/single offscreen|already exists/i.test(msg)) {
-					throw err;
-				}
-			})
-			.finally(() => {
-				creatingOffscreen = null;
-			});
-		await creatingOffscreen;
+		await waitForOffscreenListener(listenTimeoutMs);
 		return;
 	}
 
@@ -244,6 +251,34 @@ export async function ensureOffscreenDocument(): Promise<void> {
 	throw new Error(
 		"Offscreen API is not available in this browser (for example Firefox). Connect to Zinc Desktop or open the Zinc Library tab instead.",
 	);
+}
+
+/**
+ * Wait until the offscreen page answers `{ zincDbPing: true }`. `offscreen.js` does that only after it has registered its
+ * `zinc-db` `onConnect` listener.
+ *
+ * `hasDocument()` cannot stand in for this: Chromium reports the document as soon as it starts creating it, about 20 ms
+ * before the page runs any script. A second caller, or a service worker that restarted during creation, would answer ok
+ * to a connect that then fails with "Receiving end does not exist". While the page is not there yet the ping rejects,
+ * or resolves with nothing when another extension page is open and has a message listener.
+ */
+async function waitForOffscreenListener(timeoutMs: number): Promise<void> {
+	const runtime = globalThis.chrome!.runtime;
+	const deadline = Date.now() + timeoutMs;
+	let lastError = "no answer";
+	for (;;) {
+		try {
+			const ping: DbPingMessage = { zincDbPing: true };
+			const reply = await runtime.sendMessage<{ ok?: boolean } | undefined>(ping);
+			if (reply?.ok === true) return;
+		} catch (err) {
+			lastError = err instanceof Error ? err.message : String(err);
+		}
+		if (Date.now() >= deadline) {
+			throw new Error(`The browser library did not start (${lastError}). Restart the browser and try again.`);
+		}
+		await new Promise<void>((resolve) => setTimeout(resolve, OFFSCREEN_LISTEN_POLL_MS));
+	}
 }
 
 /** Local mirrors of the library-lookup shapes shared with `types.ts` / `transport.ts`. */

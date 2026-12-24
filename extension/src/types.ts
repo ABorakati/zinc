@@ -381,6 +381,11 @@ export interface EnsureDbMessage {
 	zincEnsureDb: true;
 }
 
+/** Sent by the service worker to the offscreen page; the page answers `{ ok: true }` once it listens for `zinc-db` ports. */
+export interface DbPingMessage {
+	zincDbPing: true;
+}
+
 export interface StorageProxyMessage {
 	zincStorage: {
 		op: "get" | "set" | "remove";

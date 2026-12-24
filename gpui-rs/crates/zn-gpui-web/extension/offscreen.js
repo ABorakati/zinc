@@ -5,6 +5,9 @@
 //
 // It does not assume it is a top-level offscreen document: Chrome allows one per extension, so the connector's own offscreen page
 // may load this one as a hidden iframe. Both work the same.
+//
+// The service worker answers {zincEnsureDb: true} only after this page has answered {zincDbPing: true} (CONTRACT.md): Chrome reports
+// the document as existing before the page has run any script, and a connect in that gap fails with "Receiving end does not exist".
 
 const ports = new Map();
 let nextPort = 1;
@@ -38,6 +41,11 @@ chrome.runtime.onConnect.addListener((port) => {
 		ports.delete(id);
 		worker.postMessage({ p: id, gone: true });
 	});
+});
+
+// Keep this after the onConnect listener: a ping reply tells the service worker that connecting a "zinc-db" port works now.
+chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+	if (msg?.zincDbPing === true) reply({ ok: true });
 });
 
 // for automated checks (the offscreen document's own page)
