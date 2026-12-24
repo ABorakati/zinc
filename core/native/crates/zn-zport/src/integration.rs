@@ -2053,12 +2053,17 @@ pub struct WireField {
     pub id: String,
     pub code: String,
     pub text: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "flexible_note_index")]
     pub note_index: Option<usize>,
     #[serde(default)]
     pub note_type: Option<i64>,
     #[serde(default)]
     pub adjacent: Option<Value>,
+}
+
+/// The Google Docs client sends `"noteIndex": ""` for a field that is not in a footnote.
+fn flexible_note_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    Ok(value_as_flexible_usize(&Value::deserialize(d)?))
 }
 
 impl WireField {
@@ -5248,6 +5253,18 @@ mod tests {
     use super::*;
     use zn_db::db::items::{create_item, CreateItemOptions};
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+    #[test]
+    fn wire_fields_from_google_docs_have_an_empty_note_index_outside_footnotes() {
+        let note_index = |v: Value| {
+            let f = json!([{ "id": "abc123", "text": "{Updating}", "code": "TEMP", "noteIndex": v, "adjacent": false }]);
+            serde_json::from_value::<Vec<WireField>>(f).expect("fields are read")[0].note_index
+        };
+        assert_eq!(note_index(json!("")), None);
+        assert_eq!(note_index(Value::Null), None);
+        assert_eq!(note_index(json!(0)), Some(0));
+        assert_eq!(note_index(json!(3)), Some(3));
+    }
 
     #[test]
     fn field_codes_with_words_trailing_mergeformat_switch_are_read() {
