@@ -48,7 +48,7 @@ Outputs go to `gpui-rs/dist/release/`, with the names the update feed, the relea
 | File | What |
 | --- | --- |
 | `Zinc-<version>-win-x64-setup.exe` (+ `.sha256`, `.version`) | per-user installer |
-| `Zinc-<version>-win-x64.zip` (+ `.sha256`, `.version`) | portable copy (`zinc-gpui.exe`, `vendor/`, `version.txt`) |
+| `Zinc-<version>-win-x64.zip` (+ `.sha256`, `.version`) | portable copy (`zinc-gpui.exe`, the DLLs it loads, `vendor/`, `version.txt`) |
 
 Useful flags:
 - `-SkipWord` / `-SkipConnector`: leave the Word add-in or the browser connector out of the installer (quick local tests).

@@ -9,6 +9,8 @@
       Write-ArtifactMetadata  <file>.sha256 and <file>.version sidecars
       Build-ZincWordAddin     builds the Word COM add-in with word/build.ps1 and signs its DLL
       Build-ZincConnector     builds zinc-host.exe and stages it with its scripts, how-to and extension
+      Add-VisualCppRuntime    copies the Visual C++ runtime DLLs the programs of a folder load into it
+      Assert-VisualCppRuntime fails when a staged program needs a Visual C++ runtime DLL that is not beside it
     Every function takes the repository paths it needs as parameters; none reads script-level variables.
 #>
 
@@ -115,6 +117,104 @@ function Write-ArtifactMetadata {
     Write-Host "[$Tag] SHA-256 ($leaf): $hash"
 }
 
+# The names of the DLLs a program or DLL loads at start or on first use (its import and delay-import tables); none for a
+# file that is not a Windows binary.
+function Get-PeImports {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        $u16 = { param($at) $stream.Position = $at; $reader.ReadUInt16() }
+        $u32 = { param($at) $stream.Position = $at; $reader.ReadUInt32() }
+        if ($stream.Length -lt 0x40 -or (& $u16 0) -ne 0x5A4D) { return }
+        $pe = & $u32 0x3C
+        if ($pe + 24 -gt $stream.Length -or (& $u32 $pe) -ne 0x4550) { return }
+        $optional = $pe + 24
+        $directories = $optional + $(if ((& $u16 $optional) -eq 0x20B) { 112 } else { 96 })
+        $sections = $optional + (& $u16 ($pe + 20))
+        $sectionCount = & $u16 ($pe + 6)
+        $toOffset = {
+            param($rva)
+            for ($i = 0; $i -lt $sectionCount; $i++) {
+                $s = $sections + 40 * $i
+                $start = & $u32 ($s + 12)
+                if ($rva -ge $start -and $rva -lt $start + (& $u32 ($s + 16))) { return $rva - $start + (& $u32 ($s + 20)) }
+            }
+            throw "$Path has an import table outside its sections"
+        }
+        # directory index, size of one entry, where the entry holds the DLL's name
+        foreach ($table in @(@(1, 20, 12), @(13, 32, 4))) {
+            $rva = & $u32 ($directories + 8 * $table[0])
+            if ($rva -eq 0) { continue }
+            for ($entry = & $toOffset $rva; ($name = & $u32 ($entry + $table[2])) -ne 0; $entry += $table[1]) {
+                $stream.Position = & $toOffset $name
+                $text = [Text.StringBuilder]::new()
+                while (($c = $reader.ReadByte()) -ne 0) { [void]$text.Append([char]$c) }
+                $text.ToString()
+            }
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# The Visual C++ runtime DLLs that the .exe and .dll files directly in $Dir load and that are not in $Dir.
+function Get-MissingVisualCppRuntime {
+    param([Parameter(Mandatory = $true)][string]$Dir)
+    Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Extension -in ".exe", ".dll" } |
+        ForEach-Object { Get-PeImports -Path $_.FullName } |
+        Where-Object { $_ -match '^(msvcp|vcruntime|concrt|vccorlib|vcomp|vcamp|mfc|atl)\d' } |
+        ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique |
+        Where-Object { -not (Test-Path -LiteralPath (Join-Path $Dir $_) -PathType Leaf) }
+}
+
+# Copies the Visual C++ runtime DLLs that the programs in $Dir load into $Dir, from the newest Visual Studio on this
+# machine. Windows does not come with them: on a PC where no other program installed them Zinc cannot start, and the
+# installer, which runs Zinc once, reports "Install Partially Succeeded".
+function Add-VisualCppRuntime {
+    param(
+        [Parameter(Mandatory = $true)][string]$Dir,
+        [string]$Tag = "package"
+    )
+    $missing = @(Get-MissingVisualCppRuntime -Dir $Dir)
+    if ($missing.Count -eq 0) { return }
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+        throw "Visual Studio (or its Build Tools) is needed for the Visual C++ runtime DLLs: $($missing -join ', ')"
+    }
+    # never older than the compiler of any linked library: the runtime only works with code built by the same or an earlier one
+    $newest = & $vswhere -all -products '*' -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' |
+        Sort-Object { [version](Get-Item -LiteralPath $_).VersionInfo.FileVersionRaw } | Select-Object -Last 1
+    if (-not $newest) { throw "No Visual C++ runtime DLLs for x64 found in Visual Studio" }
+    $source = Split-Path -Parent $newest
+    # a copied DLL can need another one
+    while ($missing.Count -gt 0) {
+        foreach ($name in $missing) {
+            Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path $Dir $name) -ErrorAction Stop
+            Write-Host "[$Tag] Staged Visual C++ runtime $name from $source"
+        }
+        $missing = @(Get-MissingVisualCppRuntime -Dir $Dir)
+    }
+}
+
+# Throws when a program or DLL anywhere under $Root needs a Visual C++ runtime DLL that is not in its own folder.
+function Assert-VisualCppRuntime {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [string]$Tag = "package"
+    )
+    $problems = @(
+        foreach ($dir in @(Get-Item -LiteralPath $Root) + @(Get-ChildItem -LiteralPath $Root -Directory -Recurse)) {
+            $missing = @(Get-MissingVisualCppRuntime -Dir $dir.FullName)
+            if ($missing.Count -gt 0) { "$($dir.FullName): $($missing -join ', ')" }
+        }
+    )
+    if ($problems.Count -gt 0) {
+        throw "Zinc would not start on a PC without the Visual C++ runtime. Missing: $($problems -join '; ')"
+    }
+    Write-Host "[$Tag] Verified: every program under $Root has the Visual C++ runtime it needs" -ForegroundColor Green
+}
+
 # Builds the Word COM add-in into $StageDir (addin\ZoteroNextWord.dll, addin\sidebar\index.html) with word/build.ps1,
 # unless -SkipBuild is set and a complete earlier build is there. Signs the add-in DLL when ZN_SIGN_CERT is set.
 function Build-ZincWordAddin {
@@ -177,7 +277,16 @@ function Build-ZincConnector {
         )
         if ($Offline) { $hostCargoArgs += "--offline" }
         Write-Host "[$Tag] Building pure-Rust connector host: cargo $($hostCargoArgs -join ' ')" -ForegroundColor Cyan
-        & cargo @hostCargoArgs | Out-Host
+        # The Visual C++ runtime is linked in: a DLL beside the host would be in use, and so block an installer, for as long
+        # as a browser runs it.
+        $flagsVar = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+        $flagsBefore = [Environment]::GetEnvironmentVariable($flagsVar)
+        [Environment]::SetEnvironmentVariable($flagsVar, "$flagsBefore -C target-feature=+crt-static".Trim())
+        try {
+            & cargo @hostCargoArgs | Out-Host
+        } finally {
+            [Environment]::SetEnvironmentVariable($flagsVar, $flagsBefore)
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build zn-connector-host failed with exit code $LASTEXITCODE"
         }

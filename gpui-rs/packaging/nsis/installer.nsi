@@ -500,6 +500,9 @@ Section "Uninstall"
 
   ; Program files only: nothing outside these folders is touched
   Delete "$INSTDIR\${EXENAME}"
+  Delete "$INSTDIR\DirectML.dll"
+  Delete "$INSTDIR\msvcp140*.dll"
+  Delete "$INSTDIR\vcruntime140*.dll"
   Delete "$INSTDIR\version.txt"
   Delete "$INSTDIR\zotero-next-gpui.exe"
   Delete "$INSTDIR\zhw.exe"

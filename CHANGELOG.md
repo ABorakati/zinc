@@ -15,6 +15,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Citing in Word is faster:** when you add, split or delete a citation or add a bibliography, Zinc reads the document's citations once instead of twice. In a test document with 200 APA citations, adding one took 3.4 seconds instead of 6.2, adding the bibliography 3.7 instead of 6.6, splitting a citation 3.6 instead of 5.6, and deleting one 3.6 instead of 5.7.
 - **Renumbering in Word is about twice as fast:** in a numbered style such as Vancouver, adding or deleting a citation near the start changes every number after it. Rewriting 181 citations now takes 2.7 seconds instead of 6.4. Changing the citation style is faster too.
 
+### Fixed
+- **Installing on Windows:** Zinc now comes with the Microsoft Visual C++ files it needs to start. Before, on a PC without them, Zinc did not open and its installer said "Install Partially Succeeded".
+
 ## [0.9.0] - 2026-12-23
 
 ### Added

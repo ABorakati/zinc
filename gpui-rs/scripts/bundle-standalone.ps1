@@ -20,6 +20,7 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $GpuiRsRoot = Split-Path -Parent $ScriptDir
 $RepoRoot = Split-Path -Parent $GpuiRsRoot
+. (Join-Path $ScriptDir "windows-packaging-common.ps1")
 $ManifestPath = Join-Path $GpuiRsRoot "Cargo.toml"
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $GpuiRsRoot "target" }
 $ProfileDir = if ($Release) { "release" } else { "debug" }
@@ -68,6 +69,8 @@ foreach ($pattern in $RuntimeDllPatterns) {
         Write-Host "[bundle-standalone] Staged runtime DLL $($dll.Name)"
     }
 }
+
+Add-VisualCppRuntime -Dir $BundleDir -Tag "bundle-standalone"
 
 # 4. Copy Lucide SVG icons once at package time (no node_modules in dist)
 $IconsDst = Join-Path $VendorDir "icons"

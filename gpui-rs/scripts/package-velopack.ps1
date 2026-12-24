@@ -133,6 +133,8 @@ if (-not $SkipConnector) {
     Write-Host "[package-velopack] -SkipConnector: leaving the browser connector out" -ForegroundColor Yellow
 }
 
+Assert-VisualCppRuntime -Root $StageDir -Tag "package-velopack"
+
 # 5. Sign main executable (staged Word DLL and connector host are signed by their helpers)
 $StagedExe = Join-Path $StageDir "zinc-gpui.exe"
 Invoke-OptionalCodeSign -TargetFile $StagedExe

@@ -48,6 +48,11 @@ subject to its own license terms:
   License: ISC
   Source: https://lucide.dev
 
+- Microsoft Visual C++ Runtime (msvcp140*.dll, vcruntime140*.dll; Windows
+  packages only, unmodified, as Visual Studio's redistribution terms allow)
+  License: Microsoft Visual Studio License Terms (Distributable Code)
+  Source: https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
+
 - SQLite and @sqlite.org/sqlite-wasm
   License: Public Domain
   Source: https://sqlite.org
