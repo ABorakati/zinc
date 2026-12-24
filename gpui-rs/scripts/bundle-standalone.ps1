@@ -60,15 +60,9 @@ if (Test-Path -LiteralPath $BundleDir) {
 }
 New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
 
-# 3. Copy standalone executable and any sibling ONNX/DirectML runtime DLLs
+# 3. Copy standalone executable; put the ONNX Runtime it loads on first AI use beside it
 Copy-Item -LiteralPath $BinarySrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
-$RuntimeDllPatterns = @("DirectML.dll", "onnxruntime*.dll", "webgpu_dawn.dll")
-foreach ($pattern in $RuntimeDllPatterns) {
-    foreach ($dll in @(Get-ChildItem -LiteralPath (Join-Path $TargetDir $ProfileDir) -Filter $pattern -File -ErrorAction SilentlyContinue)) {
-        Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $BundleDir $dll.Name) -Force
-        Write-Host "[bundle-standalone] Staged runtime DLL $($dll.Name)"
-    }
-}
+& (Join-Path $ScriptDir "fetch-onnxruntime.ps1") -Into $BundleDir
 
 Add-VisualCppRuntime -Dir $BundleDir -Tag "bundle-standalone"
 

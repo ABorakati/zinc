@@ -7,8 +7,7 @@ use std::path::Path;
 
 #[cfg(any(
     target_os = "windows",
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "linux", target_arch = "x86_64")
+    all(target_os = "macos", target_arch = "aarch64")
 ))]
 use ort::ep;
 use ort::environment::Environment;
@@ -29,7 +28,7 @@ pub struct OnnxEmbedderConfig {
     pub model_path: String,
     /// Target output embedding dimensionality (typically [`BEKKO_EMBED_DIM`] = `256`).
     pub dims: usize,
-    /// Whether to attempt a platform hardware Execution Provider (DirectML / CoreML / WebGPU)
+    /// Whether to attempt a platform hardware Execution Provider (DirectML / CoreML)
     /// with automatic CPU fallback.
     pub use_gpu: bool,
 }
@@ -287,6 +286,10 @@ fn build_embed_session(
         .with_inter_threads(1)
         .map_err(|e| ort_err(format!("ort inter_threads failed: {e}")))?;
 
+    #[cfg_attr(
+        not(any(target_os = "windows", all(target_os = "macos", target_arch = "aarch64"))),
+        expect(unused_mut, reason = "mutated only on targets with a GPU execution provider")
+    )]
     let mut provider: &'static str = "CPU";
     if use_gpu {
         let cap_label = capabilities().hardware_label;
@@ -320,23 +323,9 @@ fn build_embed_session(
                 Err(_) => return build_embed_session(env, key, false, threads),
             }
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            match builder.with_execution_providers([
-                ep::WebGPU::default().build(),
-                ep::CPU::default().build(),
-            ]) {
-                Ok(b) => {
-                    builder = b;
-                    provider = cap_label;
-                }
-                Err(_) => return build_embed_session(env, key, false, threads),
-            }
-        }
         #[cfg(not(any(
             target_os = "windows",
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
+            all(target_os = "macos", target_arch = "aarch64")
         )))]
         {
             let _ = cap_label;

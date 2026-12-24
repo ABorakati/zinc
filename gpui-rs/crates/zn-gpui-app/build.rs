@@ -11,10 +11,6 @@ fn main() {
         )
         .manifest_optional()
         .unwrap();
-    } else if target_os == "linux" {
-        // Resolve sibling shared libraries (e.g. `libwebgpu_dawn.so` for ONNX Runtime WebGPU)
-        // directly from the executable's directory inside AppImages, tarballs, and dev builds.
-        println!("cargo:rustc-link-arg-bin=zinc-gpui=-Wl,-rpath,$ORIGIN");
     } else if target_os == "macos" {
         // Static Objective-C++ objects in `ort-sys` (CoreML) emit `@available(...)` ->
         // `___isPlatformVersionAtLeast`, which lives in Apple Clang's `libclang_rt.osx.a`.

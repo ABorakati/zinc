@@ -88,7 +88,7 @@ Shown at the top of **Settings > General**. Compatible with Zotero `#6012` (`bek
 | --- | --- | --- |
 | Enable semantic & hybrid search | Combine keyword matching with local vector similarity to find papers by meaning in the Library, New Tab page, and the Item Pane's **Similar** tab. Turning it off hides Semantic mode while preserving stored vectors on disk so re-enabling resumes immediately. | **On** |
 | Include PDF full-text chunks | Embed titles, abstracts, tags, and notes by default (~0.3 MB per 1,000 papers); turn on to also chunk and embed PDF full text. | Off |
-| Download ONNX Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` asynchronously in the background for local neural embeddings with automatic GPU/NPU acceleration (DirectML on Windows, CoreML on macOS Apple Silicon, WebGPU/Vulkan on Linux) and CPU fallback. | On demand (built-in fast local SIMD search works immediately before download) |
+| Download ONNX Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` asynchronously in the background for local neural embeddings, using hardware acceleration where available (DirectML on Windows, CoreML on macOS Apple Silicon) and the processor on Linux (and as a fallback elsewhere). | On demand (built-in fast local SIMD search works immediately before download) |
 | Rebuild Index (button) | Re-embeds new or changed items in the background without blocking the interface. | |
 
 ### Window

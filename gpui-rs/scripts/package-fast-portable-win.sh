@@ -48,6 +48,7 @@ rm -rf "$STAGE_ROOT" "$OUT_DIR"
 mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts" "$OUT_DIR"
 
 cp "$BIN_SRC" "$APP_DIR/zinc-gpui.exe"
+pwsh -NoProfile -File "$SCRIPT_DIR/fetch-onnxruntime.ps1" -Into "$APP_DIR"
 printf '%s' "$BUILD_STAMP" > "$APP_DIR/version.txt"
 
 # Prune final linked executable outputs before CI target-dir caching so only .rlib/.rmeta/build/.fingerprint

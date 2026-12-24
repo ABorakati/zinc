@@ -53,6 +53,17 @@ subject to its own license terms:
   License: Microsoft Visual Studio License Terms (Distributable Code)
   Source: https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files
 
+- ONNX Runtime (onnxruntime.dll on Windows, libonnxruntime.so on Linux;
+  unmodified, with onnxruntime-LICENSE.txt and
+  onnxruntime-ThirdPartyNotices.txt included beside the library)
+  License: MIT
+  Source: https://github.com/microsoft/onnxruntime
+
+- Microsoft DirectML (DirectML.dll; Windows packages only, unmodified, with
+  DirectML-LICENSE.txt included beside the library)
+  License: Microsoft Software License Terms (Microsoft.AI.DirectML)
+  Source: https://github.com/microsoft/DirectML
+
 - SQLite and @sqlite.org/sqlite-wasm
   License: Public Domain
   Source: https://sqlite.org
