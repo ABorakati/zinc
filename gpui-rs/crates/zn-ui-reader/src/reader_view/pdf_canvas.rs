@@ -794,10 +794,14 @@ impl ReaderView {
             .cached_page(page_idx, p.render_scale)
             .or_else(|| self.cached_thumbnail_for_raw_page(page_idx));
 
-        let sheet_cursor = if p.active_tool == Some(AnnotationTool::Note) {
-            CursorStyle::PointingHand
-        } else {
-            CursorStyle::IBeam
+        // The text cursor only where a drag marks text.
+        let sheet_cursor = match p.active_tool {
+            Some(AnnotationTool::Note) => CursorStyle::PointingHand,
+            Some(AnnotationTool::Ink | AnnotationTool::Eraser) => CursorStyle::Arrow,
+            Some(AnnotationTool::Area) => CursorStyle::Crosshair,
+            Some(AnnotationTool::Highlight | AnnotationTool::Underline) | None => {
+                CursorStyle::IBeam
+            }
         };
 
         let mut sheet = div()
@@ -1102,19 +1106,9 @@ impl ReaderView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.close_popover(cx);
-                            this.selection = None;
-                            this.selection_comment_open = false;
-                            if this.selected_annotation_id.as_deref()
-                                == Some(click_ann_id.as_str())
-                            {
-                                this.selected_annotation_id = None;
-                                this.popup_editing_comment = false;
-                            } else {
-                                this.selected_annotation_id = Some(click_ann_id.clone());
-                                this.popup_editing_comment = false;
-                            }
-                            cx.notify();
+                            let is_open = this.selected_annotation_id.as_deref()
+                                == Some(click_ann_id.as_str());
+                            this.select_annotation((!is_open).then(|| click_ann_id.clone()), cx);
                         }));
                 }
 
@@ -1167,6 +1161,10 @@ impl ReaderView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        // Links and citations would take the strokes that start on them.
+        if p.drawing_tool_active {
+            return sheet;
+        }
         let page_idx = p.page_idx;
         let rot = p.rot;
         let disp_w = p.disp_w;

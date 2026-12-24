@@ -6,8 +6,15 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
+
+### Changed
+- **Drawing on a PDF:** the pointer stays an arrow for ink and the eraser, and becomes a cross for areas. You can now start a stroke on a link or a citation.
+
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
+- **Areas in a PDF:** click an area to select it and write a comment, also while the area tool is on.
 
 ## [0.9.1] - 2026-12-24
 
