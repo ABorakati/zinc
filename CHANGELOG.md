@@ -9,6 +9,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
+- **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.
 
 ## [0.9.1] - 2026-12-24
 
