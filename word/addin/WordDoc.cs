@@ -656,11 +656,12 @@ namespace ZoteroNext.Word
             public byte Flags;
         }
 
-        /// <summary>Set the visible result of a field; runs = [{t, i, b, sup, sub, sc, uld}], text may contain \r for paragraphs.</summary>
-        void SetResult(object fObj, object[] runs, bool isBibl = false)
+        /// <summary>The text of runs = [{t, i, b, sup, sub, sc, uld}], with one span per run; it may contain \r for paragraphs.
+        /// styled: the runs with any effect. oneStyle: every character has the same effects, flags.</summary>
+        static string ParseRuns(object[] runs, out List<RunSpan> spans, out int styled, out bool oneStyle, out byte flags0)
         {
             var sb = new StringBuilder();
-            var spans = new List<RunSpan>(runs.Length);
+            spans = new List<RunSpan>(runs.Length);
             int styledCount = 0;
             int nonEmptyCount = 0;
             byte uniformFlags = 0;
@@ -688,7 +689,15 @@ namespace ZoteroNext.Word
                 sb.Append(t);
                 off += t.Length;
             }
-            string text = sb.ToString();
+            styled = styledCount; oneStyle = styledCount == 0 || uniform; flags0 = uniformFlags;
+            return sb.ToString();
+        }
+
+        /// <summary>Set the visible result of a field (runs: see <see cref="ParseRuns"/>).</summary>
+        void SetResult(object fObj, object[] runs, bool isBibl = false)
+        {
+            List<RunSpan> spans; int styledCount; bool oneStyle; byte uniformFlags;
+            string text = ParseRuns(runs, out spans, out styledCount, out oneStyle, out uniformFlags);
 
             // Fetch f.Result once: setting res.Text resizes res in place to the new text.
             dynamic f = fObj;
@@ -696,7 +705,7 @@ namespace ZoteroNext.Word
 
             // Plain text or one uniform style covering the whole result (e.g. Nature/AMA superscript, or delayed dashed underline):
             // apply directly to res.Font with no res.Start, res.Duplicate or SetRange calls.
-            if (styledCount == 0 || uniform)
+            if (oneStyle)
             {
                 res.Text = text;
                 ApplyUniformFont((object)res.Font, uniformFlags);
@@ -727,6 +736,16 @@ namespace ZoteroNext.Word
             }
 
             SetResultRuns((object)res, text, spans);
+        }
+
+        /// <summary>The whole range already has exactly the effects in flags (Word answers wdUndefined for a mixed one).</summary>
+        static bool FontIs(object fontObj, byte flags)
+        {
+            dynamic font = fontObj;
+            Func<int, byte, bool> same = (v, flag) => (flags & flag) != 0 ? v == -1 || v == 1 : v == 0;
+            return same((int)font.Italic, FlagItalic) && same((int)font.Bold, FlagBold) && same((int)font.Superscript, FlagSup)
+                && same((int)font.Subscript, FlagSub) && same((int)font.SmallCaps, FlagSmallCaps)
+                && (int)font.Underline == ((flags & FlagUnderlineDash) != 0 ? wdUnderlineDash : wdUnderlineNone);
         }
 
         /// <summary>
@@ -1272,6 +1291,31 @@ namespace ZoteroNext.Word
             public string Kind;
             public bool StoryHasRevs;
             public Dictionary<string, object> Item;
+            /// <summary>The field's result range, when only its text has to change (set by <see cref="PrepareText"/>).</summary>
+            public object Result;
+            public string Text;
+        }
+
+        /// <summary>
+        /// Looks up, before any field of the batch is written, what a citation's new text needs: when the text there already
+        /// has the look of the new one (a renumbering, nearly always), writing it is then a single call. After a write Word
+        /// works out its fields and ranges anew for the next lookup, so lookups between the writes made a refresh about
+        /// twice as slow as all of them first.
+        /// </summary>
+        static void PrepareText(FieldWrite w)
+        {
+            var runs = Json.Arr(Json.Get(w.Item, "runs"));
+            string code = Json.Str(w.Item, "code");
+            if (runs.Length == 0 || (code != null ? KindOf(code) : w.Kind) == "bibl") return;
+            List<RunSpan> spans; int styled; bool oneStyle; byte flags;
+            string text = ParseRuns(runs, out spans, out styled, out oneStyle, out flags);
+            if (!oneStyle) return;
+            try
+            {
+                dynamic res = ((dynamic)w.Field).Result;
+                if (FontIs((object)res.Font, flags)) { w.Text = text; w.Result = (object)res; }
+            }
+            catch { } // written the usual way, which reports what is wrong
         }
 
         /// <summary>
@@ -1279,7 +1323,7 @@ namespace ZoteroNext.Word
         /// finds every field named, where a doc.set each did Fields.Item(idx) (Word walks from the first field every time:
         /// quadratic over a refresh) plus a bridge round trip. Every field is checked before any is written, and Track
         /// Changes is switched off once around all the writes. Rewriting a code or result never adds or removes a field, so
-        /// the indexes stay valid throughout.
+        /// the indexes stay valid throughout. All lookups come before the first write (see <see cref="PrepareText"/>).
         /// </summary>
         public object SetFields(Dictionary<string, object> p)
         {
@@ -1328,8 +1372,27 @@ namespace ZoteroNext.Word
                 storyHasRevs.TryGetValue(story, out hasRevs);
                 todo.Add(new FieldWrite { Field = checkedField, CodeRange = codeRange, ExistingCode = existingCode, Kind = kind, StoryHasRevs = hasRevs, Item = it });
             }
-            Untracked((object)d, () => { foreach (var t in todo) WriteField((object)d, t.Field, t.Item, t.Kind, t.CodeRange, t.ExistingCode, t.StoryHasRevs); });
+            foreach (var t in todo) PrepareText(t);
+            Untracked((object)d, () =>
+            {
+                foreach (var t in todo)
+                {
+                    if (t.Result == null) { WriteField((object)d, t.Field, t.Item, t.Kind, t.CodeRange, t.ExistingCode, t.StoryHasRevs); continue; }
+                    string wrapped = CodeToWrite(t.Item, t.ExistingCode, t.StoryHasRevs);
+                    if (wrapped != null) ((dynamic)t.CodeRange).Text = wrapped;
+                    ((dynamic)t.Result).Text = t.Text;
+                }
+            });
             return Json.Map("ok", true, "count", todo.Count);
+        }
+
+        /// <summary>The field code to write for p.code, or null when there is none or the field has it already. In a story with
+        /// tracked changes an identical code is written too: only that clears a hidden tracked deletion inside it.</summary>
+        static string CodeToWrite(Dictionary<string, object> p, string existingCode, bool storyHasRevs)
+        {
+            string code = Json.Str(p, "code");
+            string wrapped = code != null ? Wrap(code) : null;
+            return wrapped != null && (storyHasRevs || !string.Equals(existingCode, wrapped, StringComparison.Ordinal)) ? wrapped : null;
         }
 
         /// <summary>Write p.code and/or p.runs (+ p.format for a bibliography) into field f. Called inside Untracked.</summary>
@@ -1338,10 +1401,8 @@ namespace ZoteroNext.Word
             dynamic f = fObj;
             dynamic codeRange = codeRangeObj;
             string code = Json.Str(p, "code");
-            string wrapped = code != null ? Wrap(code) : null;
-            // Skip rewriting an identical code when the story has no tracked changes (with tracked changes present, an
-            // untracked rewrite is still needed to clear a hidden tracked deletion inside the code).
-            bool writeCode = wrapped != null && (storyHasRevs || !string.Equals(existingCode, wrapped, StringComparison.Ordinal));
+            string wrapped = CodeToWrite(p, existingCode, storyHasRevs);
+            bool writeCode = wrapped != null;
             var runs = Json.Arr(Json.Get(p, "runs"));
             if (runs.Length > 0)
             {

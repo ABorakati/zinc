@@ -323,6 +323,34 @@ d("coverage scenarios in an invisible Word", () => {
 		await h.call("h.close");
 	}, 240_000);
 
+	test("renumbering writes the style's look over citations made bold or italic by hand, whole or in part, and leaves the text around them", async () => {
+		await h.call("h.newDoc");
+		await app.setStyle("vancouver", "en-US");
+		for (const i of [0, 1, 2, 3]) {
+			await h.call("h.type", { text: " claim " });
+			await app.insertCitation([picks[i]!]);
+		}
+		await h.call("h.type", { text: " omega." });
+		const cites = async () => (await app.readFields()).filter((f) => f.kind === "item");
+		const [, bold, part] = await cites();
+		// a field's result ends one position before the field does: "(2)" bold, and only the digit of "(3)" italic
+		await h.call("h.setFont", { start: bold!.end - 4, end: bold!.end - 1, bold: 1, italic: 0 });
+		await h.call("h.setFont", { start: part!.end - 3, end: part!.end - 2, bold: 0, italic: 1 });
+		await h.call("h.setFont", { start: 1, end: 6, bold: 1, italic: 0 }); // the user's own word
+		const look = async (f: { end: number }) => {
+			const p = await h.call<{ italic: number; bold: number; sup: number; text: string }>("h.fontOf", { start: f.end - 4, end: f.end - 1 });
+			return [p.text, p.bold, p.italic, p.sup];
+		};
+		expect((await look(bold!))[1]).not.toBe(0);
+		expect((await look(part!))[2]).not.toBe(0);
+		expect(await readsOfDelete(0)).toBe(1);
+		const after = await cites();
+		expect(await Promise.all(after.map(look))).toEqual([["(1)", 0, 0, 0], ["(2)", 0, 0, 0], ["(3)", 0, 0, 0]]);
+		expect((await h.call<{ bold: number; text: string }>("h.fontOf", { start: 1, end: 6 }))).toMatchObject({ text: "claim", bold: -1 });
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 120_000);
+
 	test("a new bibliography and a split read the document once: text, table cell, and a note with other citations", async () => {
 		await h.call("h.newDoc");
 		await app.setStyle("vancouver", "en-US");

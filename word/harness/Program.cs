@@ -300,6 +300,7 @@ internal static class Program
                     dynamic r = _app.ActiveDocument.Range(Json.Int(p, "start"), Json.Int(p, "end"));
                     return Json.Map("italic", (int)r.Font.Italic, "sup", (int)r.Font.Superscript, "bold", (int)r.Font.Bold, "text", (string)r.Text);
                 }
+            case "h.setFont": { dynamic r = _app.ActiveDocument.Range(Json.Int(p, "start"), Json.Int(p, "end")); r.Font.Bold = Json.Int(p, "bold"); r.Font.Italic = Json.Int(p, "italic"); return Json.Map("ok", true); }
             case "h.undo": return Json.Map("ok", (bool)_app.ActiveDocument.Undo(Json.Int(p, "times", 1)));
             case "h.fieldCount": return Json.Map("count", (int)_app.ActiveDocument.Fields.Count);
             // ---- Track Changes probes
