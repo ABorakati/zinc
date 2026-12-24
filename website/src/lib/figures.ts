@@ -35,17 +35,21 @@ function amount(cell: string): number {
 const ready = vs("Library ready");
 const search = vs("Search through the local API, common word");
 const memory = vs("Memory, working set");
+const save = vs("Save a paper from the browser");
+const references = vs("Reference list, 50 papers in Vancouver");
 export const speedRaces: RaceData[] = [
 	{ id: "ready", label: "Library ready", icon: "app-window", what: "From launch until the library answers.", kind: "time", zotero: amount(ready[1]), zinc: amount(ready[2]) },
 	{ id: "search", label: "Search", icon: "search", what: "One search for a common word.", kind: "time", zotero: amount(search[1]), zinc: amount(search[2]) },
+	{ id: "save", label: "Save", icon: "globe", what: "One paper sent by the browser button, until it is in the library.", kind: "time", zotero: amount(save[1]), zinc: amount(save[2]) },
+	{ id: "cite", label: "Cite", icon: "quote", what: "References for 50 papers in Vancouver style.", kind: "time", zotero: amount(references[1]), zinc: amount(references[2]) },
 	{ id: "memory", label: "Memory", icon: "memory-stick", what: "Memory in use with the library open, counting every process.", kind: "memory", zotero: amount(memory[1]), zinc: amount(memory[2]) },
 ];
 
 const insert = word("APA: insert one citation at the start");
 const open = word("APA: open and refresh");
 export const citeRaces: RaceData[] = [
-	// this pair is in the README's text, not its table: "Zinc's own formatting of APA open and refresh took 0.06 s ... and 5.6 s"
-	{ id: "refresh", label: "Refresh", icon: "refresh-cw", what: "Formatting 200 APA citations, before Word writes them.", kind: "time", zinc: 56, zotero: 5600 },
+	// this pair is in the README's text, not its table: "Zinc's own formatting of APA open and refresh took 0.06 s ... and 5.9 s"
+	{ id: "refresh", label: "Refresh", icon: "refresh-cw", what: "Formatting 200 APA citations, before Word writes them.", kind: "time", zinc: 59, zotero: 5900 },
 	{ id: "insert", label: "Add one", icon: "plus", what: "Adding one APA citation at the start of a Word document that has 200.", kind: "time", zinc: amount(insert[1]), zotero: amount(insert[2]) },
 	{ id: "open", label: "Open in Word", icon: "file-text", what: "Opening and refreshing a Word document with 200 APA citations.", kind: "time", zinc: amount(open[1]), zotero: amount(open[2]) },
 ];
@@ -58,6 +62,8 @@ export const speedTable = (
 		["library", "Library ready", "Library ready", "faster"],
 		["search", "Search, common word", "Search through the local API, common word", "faster"],
 		["file-search", "Search, notes and PDF text", "Search through the local API, full text", "faster"],
+		["globe", "Save a paper from the browser", "Save a paper from the browser", "faster"],
+		["quote", "References for 50 papers", "Reference list, 50 papers in Vancouver", "faster"],
 		["memory-stick", "Memory in use", "Memory, working set", "less"],
 		["package", "Program folder", "Program folder", "smaller"],
 		["database", "Library file on disk", "Library database", "smaller"],

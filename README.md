@@ -220,6 +220,9 @@ Both apps opened a library with 12,454 items: Zotero a copy of a real one (82 co
 | Search through the local API, common word (3.4k to 5.1k hits) | 1872 ms (1823 to 1890) | 13.2 ms (10.8 to 33.2) |
 | Search through the local API, specific term (77 to 550 hits) | 1957 ms (1940 to 1967) | 7.6 ms (5.5 to 41.9) |
 | Search through the local API, full text of notes and PDFs (543 to 744 hits) | 2036 ms (1926 to 2043) | 7.8 ms (6.6 to 11.4) |
+| Save a paper from the browser (from the browser button's request until the paper is in the library) | 165 ms (123 to 266) | 11.2 ms (9.6 to 28.6) |
+| Reference list, 50 papers in Vancouver | 118 ms (79.9 to 398) | 15.6 ms (13.7 to 24.4) |
+| Reference list, 50 papers in APA | 233 ms (138 to 4527) | 42.9 ms (40.3 to 50.4) |
 | Program folder | 241 MB | 204 MB |
 | Library database | 175 MB | 399 MB |
 
@@ -229,6 +232,7 @@ Both apps opened a library with 12,454 items: Zotero a copy of a real one (82 co
 - **Library ready**: time until the program's local data API answers a request for one top-level item (Zotero: `/api/users/0/items/top?limit=1`; Zinc: `/api/items?limit=1`). Zotero 10's API gave an error and then stopped answering when called before its start-up finished, so the first request is sent only after its main window shows the library. For Zinc v0.9.0, warm launches answered in 0.52 to 0.53 s (median 0.52 s; first start after unpacking 1.14 s).
 - **Memory**: working set (the memory the app holds in RAM) summed over the whole process tree after the library is open. Zinc runs its UI, SQLite database, HTTP/MCP services, PDF engine, OCR and Wasmtime host in one native Rust process (248 MB working set; 160 MB private bytes; peak 264 MB).
 - **Search**: repeated timed queries with full results read (`limit=25` for API requests; Zinc's full-text word appears only in notes; 5 runs × 7 queries = 35 samples per query on Zinc v0.9.0). These compare end-to-end query latency on 12,454-item libraries; Zotero and Zinc index slightly different fields and hit counts, so compare them as "one search request", not identical SQL work.
+- **Saving and reference lists**: measured on 24 December 2026 with Zinc v0.9.1 against **Zotero 10.0.11**, with `scripts/bench-connector-vs-zotero.ts`. Both programs started five times with a new, empty library and got identical HTTP requests. Saving one paper sends what the browser button sends, without the web page or a PDF. The reference lists come from the same local API in both programs, and all 200 references per style came out the same. Zinc was 7.5 times faster in IEEE and 5.2 times in Nature too. Saving 25 papers in one request varied too much to give one figure (180 to 705 ms in Zotero, 26 to 348 ms in Zinc).
 - **Sizes**: the program folder (`C:\Program Files\Zotero`; Zinc v0.9.0's full installed folder, including `connector/zinc-host.exe` and the Word add-in, is **204 MB**, or **170 MB** for `zinc-gpui.exe` + `vendor/` alone; downloadable `Zinc-win-Portable.zip` is **78 MB**) and the real library database file (`zotero.sqlite` at 175 MB vs Zinc's real 12,454-item SQLite library with FTS5 tables at 399 MB). The made-up benchmark library is **306 MB**.
 - **Isolation**: Zotero ran from a new profile (`-profile`, `-no-remote`) on a copy with sync, updates and background renaming off. Zinc ran with `ZN_AUTOMATION=1`, isolated `APPDATA`/`LOCALAPPDATA`, and a throwaway copy on port 23919 with sync off. Neither real library was modified.
 
@@ -275,11 +279,11 @@ Zinc formats citations and bibliographies by default with **[`ABorakati/citeproc
 | Change one item in an open 200-citation Vancouver document | **0.8 ms** | 886 ms | |
 | Format a 200-citation APA document from scratch | **31 ms** | 5,958 ms | |
 | Bibliography of 1,000 items, APA | **0.25 s** | 22.9 s | |
-| 200-citation / 120-item APA open & refresh in Word (formatter only) | **0.06 s** | 5.6 s | Includes starting the `citeproc-js` worker's session |
-| Word end-to-end: APA open & refresh (200 citations) | **5.4 s** | 11.5 s | Includes Word COM field updates (most wall-clock time is Word itself) |
-| Word end-to-end: APA insert one citation at start | **7.0 s** | 14.2 s | |
-| Word end-to-end: Vancouver open & refresh (200 citations) | **5.4 s** | 7.1 s | |
-| Word end-to-end: Vancouver insert one citation at start | **10.0 s** | 19.9 s | Renumbers and rewrites all 200 Word fields |
+| 200-citation / 120-item APA open & refresh in Word (formatter only) | **0.06 s** | 5.9 s | Includes starting the `citeproc-js` worker's session |
+| Word end-to-end: APA open & refresh (200 citations) | **5.7 s** | 11.7 s | Includes Word COM field updates (most wall-clock time is Word itself) |
+| Word end-to-end: APA insert one citation at start | **3.8 s** | 13.4 s | |
+| Word end-to-end: Vancouver open & refresh (200 citations) | **5.5 s** | 7.3 s | |
+| Word end-to-end: Vancouver insert one citation at start | **8.0 s** | 13.6 s | Renumbers and rewrites all 200 Word fields |
 
 #### Optional `citeproc-js` sidecar: Static Hermes vs removed embedded JS engines
 
@@ -388,18 +392,18 @@ An add-in for Word on Windows puts your library in a side panel. Search for a pa
 
 **It uses the formatter chosen in Settings > Citations** (`citeproc-rs` by default; with Hayagriva chosen, Word uses `citeproc-rs`). In real Word, with both `citeproc-rs` and `citeproc-js`, all 84 of 84 checked citations and reference-list entries came out exactly as Zotero's own formatter makes them, in six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature). Across all 2,867 official styles, 97.8% of 5,728 test citations and reference lists match Zotero's formatter exactly. The rest are known mistakes in Zotero's formatter that `citeproc-rs` does not copy.
 
-**Speed.** Total time in Word on a 200-citation document with 120 items, measured with Zinc 0.9.0 on one Windows machine with a hidden copy of Word (version 16.0.20625). Both columns are Zinc, with its own formatter and with Zotero's; Zotero's Word plugin was not measured. Most of the time is Word itself: Zinc's own formatting of APA open and refresh took 0.06 s with `citeproc-rs` and 5.6 s with `citeproc-js`.
+**Speed.** Total time in Word on a 200-citation document with 120 items, measured with the Zinc 0.9.1 add-in on one Windows machine with a hidden copy of Word (version 16.0.20625). Both columns are Zinc, with its own formatter and with Zotero's; Zotero's Word plugin was not measured. Most of the time is Word itself: Zinc's own formatting of APA open and refresh took 0.06 s with `citeproc-rs` and 5.9 s with `citeproc-js`.
 
 | Action | `citeproc-rs` | `citeproc-js` |
 | --- | --- | --- |
-| APA: open and refresh | 5.4 s | 11.5 s |
-| APA: change style to Vancouver and back | 24.6 s | 27.6 s |
-| APA: insert one citation at the start | 7.0 s | 14.2 s |
-| Vancouver: open and refresh | 5.4 s | 7.1 s |
-| Vancouver: change style to APA and back | 22.4 s | 32.4 s |
-| Vancouver: insert one citation at the start | 10.0 s | 19.9 s |
+| APA: open and refresh | 5.7 s | 11.7 s |
+| APA: change style to Vancouver and back | 19.1 s | 26.5 s |
+| APA: insert one citation at the start | 3.8 s | 13.4 s |
+| Vancouver: open and refresh | 5.5 s | 7.3 s |
+| Vancouver: change style to APA and back | 21.3 s | 28.8 s |
+| Vancouver: insert one citation at the start | 8.0 s | 13.6 s |
 
-Each figure is the middle of three runs. An insert is slower than in December's first measurements (2.7 s in APA): 0.8.1 and 0.9.0 read every citation once before they change the document and once after. Later versions read them once. In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a document get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
+Each figure is the middle of three runs. With 0.9.0 an insert took 7.0 s in APA and 10.0 s in Vancouver, because it read every citation twice; 0.9.1 reads them once. In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a document get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
 
 **It works with the app closed.** The add-in reads your library file directly, in read-only mode. The app is only started on demand, when you click **Open in Zinc** on a cited item.
 

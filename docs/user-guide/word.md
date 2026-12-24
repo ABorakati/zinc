@@ -125,18 +125,18 @@ To make Word use one formatter whatever the app is set to, put `"citeEngine": "c
 
 ## Speed
 
-These times are the total time from the click to a finished document, measured with Zinc 0.9.0 on one computer with a hidden Word window, a document of 200 citations and 120 library items. Each is the middle of three runs. They include Word's own time, which is most of the total. Both columns are Zinc, with its own formatter and with Zotero's. Zotero's Word plug-in was not measured. Your times will differ with your computer and document.
+These times are the total time from the click to a finished document, measured with the Zinc 0.9.1 add-in on one computer with a hidden Word window, a document of 200 citations and 120 library items. Each is the middle of three runs. They include Word's own time, which is most of the total. Both columns are Zinc, with its own formatter and with Zotero's. Zotero's Word plug-in was not measured. Your times will differ with your computer and document.
 
 | Style | Action | citeproc-rs | citeproc-js |
 | --- | --- | --- | --- |
-| APA | Open the document and refresh | 5.4 s | 11.5 s |
-| APA | Change the style to Vancouver and back | 24.6 s | 27.6 s |
-| APA | Insert one citation at the start | 7.0 s | 14.2 s |
-| Vancouver | Open the document and refresh | 5.4 s | 7.1 s |
-| Vancouver | Change the style to APA and back | 22.4 s | 32.4 s |
-| Vancouver | Insert one citation at the start | 10.0 s | 19.9 s |
+| APA | Open the document and refresh | 5.7 s | 11.7 s |
+| APA | Change the style to Vancouver and back | 19.1 s | 26.5 s |
+| APA | Insert one citation at the start | 3.8 s | 13.4 s |
+| Vancouver | Open the document and refresh | 5.5 s | 7.3 s |
+| Vancouver | Change the style to APA and back | 21.3 s | 28.8 s |
+| Vancouver | Insert one citation at the start | 8.0 s | 13.6 s |
 
-With citeproc-rs, Zinc's own formatting is a small part of this: 0.06 seconds of the APA open and refresh, against 5.6 seconds with citeproc-js. Word spent the rest. When you insert a citation, most of the time goes into reading the citations that are already in the document, so long documents take longer. If that gets in your way, turn off [automatic updates](#delayed-updates) while you write. A numbered style such as Vancouver is slowest when you insert a citation at the start, because every later citation is renumbered and Word rewrites each one.
+With citeproc-rs, Zinc's own formatting is a small part of this: 0.06 seconds of the APA open and refresh, against 5.9 seconds with citeproc-js. Word spent the rest. When you insert a citation, most of the time goes into reading the citations that are already in the document, so long documents take longer. If that gets in your way, turn off [automatic updates](#delayed-updates) while you write. A numbered style such as Vancouver is slowest when you insert a citation at the start, because every later citation is renumbered and Word rewrites each one.
 
 ## Delayed updates
 
