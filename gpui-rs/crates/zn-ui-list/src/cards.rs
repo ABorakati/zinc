@@ -4,10 +4,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use gpui::{
-    div, list, px, AnyElement, AnyView, App, AppContext, ClickEvent, Context, Div, Entity,
-    FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Render, Role, SharedString, StatefulInteractiveElement, Styled,
-    Window,
+    div, list, px, AnyElement, AnyView, App, AppContext, ClickEvent, ClickTiming, Context, Div,
+    Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Render, Role, SharedString,
+    StatefulInteractiveElement, Styled, Window,
 };
 use serde_json::Value;
 use zn_ui_state::{
@@ -2805,7 +2805,8 @@ fn render_card_row(
     let key_ctx = key.clone();
     let focus_ctx = focus_handle.clone();
 
-    let multi_selected = selected && st.selected_keys.len() > 1;
+    let several_selected = st.selected_keys.len() > 1;
+    let multi_selected = selected && several_selected;
     let drag_payload = build_row_drag_payload(st, &item.key, selected, drag_arm);
     let state_drag = state.clone();
     let key_drag = key.clone();
@@ -2879,6 +2880,12 @@ fn render_card_row(
                 cx.new(|_| ghost)
             },
         )
+        // With several items selected, a drag must neither split them up nor deselect them.
+        .click_timing(if several_selected {
+            ClickTiming::Release
+        } else {
+            ClickTiming::Press
+        })
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             drag_arm_click.clear_pressed();
             *sel_child_click.borrow_mut() = None;
@@ -3407,6 +3414,7 @@ fn render_mark_row(
         row = row.child(
             div()
                 .id(("card-star", row_idx))
+                .debug_selector(move || format!("card-star-{row_idx}"))
                 .flex()
                 .flex_none()
                 .size(px(m.mark_h))

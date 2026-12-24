@@ -5,7 +5,7 @@
 
 use gpui::{
     AppContext as _, Entity, Focusable, Keystroke, Modifiers, MouseButton, TestAppContext,
-    VisualTestContext, px, size,
+    VisualTestContext, point, px, size,
 };
 use serde_json::{Map, json};
 use zn_db::db::items::{CreateItemOptions, create_item};
@@ -414,6 +414,54 @@ fn new_tab_button_and_shortcut_open_launcher_and_create_fullscreen_note(cx: &mut
         assert_eq!(st.active_tab, ActiveTab::Library);
     });
     r.draw_frame();
+}
+
+#[gpui::test]
+fn dragging_an_inactive_tab_splits_the_view_and_does_not_open_it(cx: &mut TestAppContext) {
+    let mut r = open_tabs_rig(cx, "tabs-drag-to-split");
+    let none = Modifiers::default();
+    r.state
+        .update(r.cx, |st, cx| st.select_tab(ActiveTab::Settings, cx));
+    r.draw_frame();
+    let active = |r: &mut TabsRig| r.state.read_with(r.cx, |st, _| st.active_tab.clone());
+    let split = |r: &mut TabsRig| r.state.read_with(r.cx, |st, _| st.tab_split.clone());
+    let center = |r: &mut TabsRig, id: &'static str| r.cx.debug_bounds(id).expect(id).center();
+
+    let library = center(&mut r, "topbar-tab-library");
+    r.cx.simulate_mouse_down(library, MouseButton::Left, none);
+    r.cx.simulate_mouse_move(library + point(px(0.), px(60.)), MouseButton::Left, none);
+    r.draw_frame();
+    assert_eq!(active(&mut r), ActiveTab::Settings, "the drag opened the tab");
+    let right = center(&mut r, "split-drop-right");
+    r.cx.simulate_mouse_move(right, MouseButton::Left, none);
+    r.cx.simulate_mouse_up(right, MouseButton::Left, none);
+    r.draw_frame();
+    let both = split(&mut r).expect("dropping on Split Right splits the view");
+    assert_eq!(both.orientation, SplitTabOrientation::Vertical);
+    assert_eq!(both.primary, ActiveTab::Settings);
+    assert_eq!(both.secondary, ActiveTab::Library);
+
+    // With the view split, dragging a third tab changes no pane before it is dropped.
+    r.state.update(r.cx, |st, cx| st.close_tab_split(cx));
+    r.draw_frame();
+    r.state.update(r.cx, |st, cx| {
+        st.open_new_tab(cx);
+        st.toggle_or_set_split(SplitTabOrientation::Vertical, Some(ActiveTab::Settings), cx);
+    });
+    r.draw_frame();
+    let before = split(&mut r).expect("split");
+    assert!(before.primary != ActiveTab::Library && before.secondary != ActiveTab::Library);
+    let third = center(&mut r, "topbar-tab-library");
+    r.cx.simulate_mouse_down(third, MouseButton::Left, none);
+    r.cx.simulate_mouse_move(third + point(px(0.), px(60.)), MouseButton::Left, none);
+    r.draw_frame();
+    let during = split(&mut r).expect("split");
+    assert_eq!((&during.primary, &during.secondary), (&before.primary, &before.secondary));
+    let target = center(&mut r, "split-drop-secondary");
+    r.cx.simulate_mouse_move(target, MouseButton::Left, none);
+    r.cx.simulate_mouse_up(target, MouseButton::Left, none);
+    r.draw_frame();
+    assert_eq!(split(&mut r).expect("split").secondary, ActiveTab::Library);
 }
 
 #[gpui::test]

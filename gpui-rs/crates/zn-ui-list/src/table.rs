@@ -4,12 +4,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, CursorStyle, DispatchPhase, Entity,
-    FocusHandle, Font, FontFeatures, FontStyle, FontWeight, HitboxBehavior, Hsla,
-    InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle, Window,
-    canvas, div, point, px, relative, size, uniform_list,
+    AnyElement, App, AppContext, Bounds, ClickEvent, ClickTiming, Context, CursorStyle,
+    DispatchPhase, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, HitboxBehavior,
+    Hsla, InteractiveElement, IntoElement, ListHorizontalSizingBehavior, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Role,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TextRun, UniformListScrollHandle,
+    Window, canvas, div, point, px, relative, size, uniform_list,
 };
 use zn_ui_state::{
     AppState, ChildSummary, DragItemsPayload, GroupBy, ItemSummary, LibraryView, MenuAction,
@@ -2035,7 +2035,8 @@ fn render_table_row(
     let key_ctx = key.clone();
     let focus_ctx = focus_handle.clone();
 
-    let multi_selected = selected && st.selected_keys.len() > 1;
+    let several_selected = st.selected_keys.len() > 1;
+    let multi_selected = selected && several_selected;
     let drag_payload = build_row_drag_payload(st, &item.key, selected, drag_arm);
     let state_drag = state.clone();
     let key_drag = key.clone();
@@ -2045,6 +2046,7 @@ fn render_table_row(
         .id(("table-row", row_idx))
         .role(Role::Row)
         .aria_label(title_str.clone())
+        .debug_selector(move || format!("table-row-{item_index}"))
         .aria_selected(selected)
         .when(has_children, |d| d.aria_expanded(expanded))
         .when(is_primary_active, |d| d.aria_active_descendant())
@@ -2106,6 +2108,12 @@ fn render_table_row(
                 cx.new(|_| ghost)
             },
         )
+        // With several items selected, a drag must neither split them up nor deselect them.
+        .click_timing(if several_selected {
+            ClickTiming::Release
+        } else {
+            ClickTiming::Press
+        })
         .on_click(move |ev: &ClickEvent, window: &mut Window, cx: &mut App| {
             drag_arm_click.clear_pressed();
             *sel_child_click.borrow_mut() = None;

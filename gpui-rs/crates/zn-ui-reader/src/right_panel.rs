@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    App, Div, Entity, FontWeight, HighlightStyle, Hsla, InteractiveElement, ObjectFit,
+    App, ClickTiming, Div, Entity, FontWeight, HighlightStyle, Hsla, InteractiveElement, ObjectFit,
     ParentElement, RenderImage, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement,
     Styled, StyledImage, StyledText, Window, div, img, px,
 };
@@ -191,6 +191,7 @@ fn render_tab_bar(
                     .border_color(theme.primary_line)
             })
             .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+            .click_timing(ClickTiming::Press)
             .on_click(move |_ev, window, cx| {
                 cb(RightPanelAction::SwitchTab(tab), window, cx);
             })
