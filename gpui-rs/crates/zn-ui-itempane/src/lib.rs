@@ -2297,7 +2297,9 @@ impl ItemPaneView {
             }
             ItemSection::Notes => render_notes_section(self, detail, theme, cx).into_any_element(),
             ItemSection::Attachments => {
-                self.ensure_attachment_previews(detail, cx);
+                if !self.state.read(cx).collapsed_itempane_sections.contains(section.id()) {
+                    self.ensure_attachment_previews(detail, cx);
+                }
                 render_attachments_section(self, detail, theme, cx).into_any_element()
             }
             ItemSection::Collections => {

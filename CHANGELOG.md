@@ -14,6 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Drawing on a PDF:** the pointer is now an arrow for ink and the eraser, and a cross for areas. You can now start a stroke on a link or a citation.
 - **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
 - **Faster selecting:** items, and most entries in the sidebars and in Settings react when you press the mouse button, not when you release it. Buttons, menus, tabs and collections still wait for the release.
+- **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.

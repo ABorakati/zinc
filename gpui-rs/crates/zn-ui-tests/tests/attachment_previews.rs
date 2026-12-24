@@ -174,6 +174,15 @@ impl Rig<'_> {
         self.settle_n(6);
     }
 
+    /// Scroll the pane down to the long PDF.
+    fn show_long_pdf(&mut self) {
+        let strip = self.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+        let body = self.cx.debug_bounds("ip-scroll-body").expect("the pane");
+        let down = f32::from(strip.top() - body.top());
+        self.cx.read(|cx| self.view.read(cx).test_scroll_body(down));
+        self.settle_n(8);
+    }
+
     fn scrolled(&self) -> f32 {
         self.cx.read(|cx| self.view.read(cx).test_pdf_preview_scroll(LONG))
     }
@@ -269,8 +278,19 @@ fn a_file_that_comes_back_is_previewed_the_next_time_the_item_is_shown(cx: &mut 
 }
 
 #[gpui::test]
+fn the_pages_of_a_pdf_are_drawn_once_it_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    assert_eq!(r.kind(LONG), Some("pdf"));
+    assert!(r.cached().is_empty(), "drawn while out of view: {:?}", r.cached());
+
+    r.show_long_pdf();
+    assert!(r.cached().contains(&0), "the first page is drawn: {:?}", r.cached());
+}
+
+#[gpui::test]
 fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestAppContext) {
     let mut r = rig(cx);
+    r.show_long_pdf();
     r.fit(true);
     assert_eq!(r.kind(LONG), Some("pdf"));
     let (_, first, last, pages) = r.strip();
@@ -302,6 +322,7 @@ fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestA
 #[gpui::test]
 fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
     let mut r = rig(cx);
+    r.show_long_pdf();
     r.fit(true);
     let pane = r.pane_width();
     let (fitted, ..) = r.strip();
