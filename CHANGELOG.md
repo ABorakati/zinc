@@ -14,6 +14,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
 
 ### Fixed
+- **PDF pages on some laptops with Intel graphics:** with **Hardware-accelerated PDF rendering** on, a page could take half a second or more to appear. It now takes about a tenth of that.
 - **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
 - **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.

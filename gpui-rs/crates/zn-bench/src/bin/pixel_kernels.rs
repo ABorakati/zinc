@@ -1,14 +1,20 @@
 //! Standalone microbenchmark comparing baseline scalar implementations vs the current
-//! optimized/SIMD `recolor_rgba_to_bgra` and `crop_figure_from_bgra` kernels.
+//! optimized/SIMD `recolor_rgba_to_bgra` and `crop_figure_from_bgra` kernels. It also draws the
+//! demo article on the processor and on the graphics card.
 //!
 //! Run with:
 //!   `cargo run --offline --manifest-path gpui-rs/Cargo.toml -p zn-bench --bin zinc-pixel-bench`
 
 use std::hint::black_box;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use zn_ui_reader::gpu_render::{
+    gpu_adapter_summary, is_pdf_gpu_ready, prewarm_pdf_gpu_renderer, set_pdf_gpu_enabled,
+};
 use zn_ui_reader::pdf_engine::{
-    NormalizedRect, PageAppearance, crop_figure_from_bgra, recolor_rgba_to_bgra,
+    NormalizedRect, PageAppearance, crop_figure_from_bgra, rasterize_page_bgra,
+    recolor_rgba_to_bgra,
 };
 
 fn baseline_recolor_rgba_to_bgra(buf: &mut [u8], appearance: PageAppearance) {
@@ -158,6 +164,54 @@ fn make_page_buffer(w: u32, h: u32) -> Vec<u8> {
     buf
 }
 
+/// Draw all pages of the demo article on the processor and on the graphics card, and print the time
+/// per page: the median of `runs`, and the range.
+fn bench_demo_article(runs: usize) {
+    let bytes = Arc::new(include_bytes!("../../../../assets/demo-article.pdf").to_vec());
+    prewarm_pdf_gpu_renderer();
+    let started = Instant::now();
+    while !is_pdf_gpu_ready() && started.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let gpu = gpu_adapter_summary();
+    println!("demo article, time per page; graphics card: {}", gpu.as_deref().unwrap_or("none"));
+    for scale in [0.85, 2.0] {
+        for on_gpu in [false, true] {
+            if on_gpu && gpu.is_none() {
+                continue;
+            }
+            set_pdf_gpu_enabled(on_gpu);
+            let mut size = (0, 0);
+            let mut times: Vec<f64> = (0..=runs)
+                .map(|_| {
+                    let mut pages = 0;
+                    let t0 = Instant::now();
+                    while let Some((w, h, bgra)) =
+                        rasterize_page_bgra(&bytes, pages, scale, 0, PageAppearance::Normal)
+                    {
+                        size = (w, h);
+                        black_box(bgra.len());
+                        pages += 1;
+                    }
+                    t0.elapsed().as_secs_f64() * 1000.0 / pages as f64
+                })
+                .skip(1) // warmup
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "  {:>4}x{:<4} on the {}: {:7.1} ms ({:.1} to {:.1})",
+                size.0,
+                size.1,
+                if on_gpu { "graphics card" } else { "processor    " },
+                times[runs / 2],
+                times[0],
+                times[runs - 1],
+            );
+        }
+    }
+    set_pdf_gpu_enabled(true);
+}
+
 fn main() {
     let iters = 15usize;
     let (w, h) = (1224u32, 1584u32); // 2x HiDPI US Letter (~1.94 Mpx, 7.75 MiB)
@@ -210,4 +264,5 @@ fn main() {
         "  crop_figure_from_bgra        : before={crop_before:7.3} ms  after={crop_after:7.3} ms  speedup={:.2}x",
         crop_before / crop_after.max(1e-6)
     );
+    bench_demo_article(5);
 }
