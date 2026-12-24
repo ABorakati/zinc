@@ -64,6 +64,7 @@ mod reader_outline_jump;
 mod reader_annotations;
 mod reader_sidebar_merged;
 mod reader_appearance_ui;
+mod reader_demo_blocks;
 mod reader_zoom_and_thumbs_ui;
 mod reader_tools_ui;
 mod reading_view_interactions;

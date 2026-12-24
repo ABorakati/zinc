@@ -2431,7 +2431,7 @@ fn render_ref_entry(
         let ref_index = r.index;
         actions = actions.child(popover_primary_btn(
             SharedString::from(format!("reader-popover-add-{row_idx}")),
-            "+ Add to library",
+            "Add to library",
             "plus",
             theme,
             move |window, cx| {

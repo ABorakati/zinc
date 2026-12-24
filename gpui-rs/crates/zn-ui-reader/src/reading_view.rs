@@ -4178,7 +4178,19 @@ fn build_blocks_for_page_internal(
 
     // Character-weighted median over prose lines prevents small-font sidebars, footnotes, or
     // short labels from pulling `body_h` down and causing normal body lines to look like headings.
-    let mut weighted_prose: Vec<(f32, usize)> = flow_lines
+    // A reference list is set smaller than the text above it, so the lines from a "References"
+    // heading on are left out; otherwise they would outweigh a short body and every body line
+    // would look taller than body text. A page that continues a list has only references, so it
+    // is measured against itself.
+    let body_lines = match flow_lines
+        .iter()
+        .position(|l| is_references_heading(&l.text))
+        .filter(|_| !*in_references)
+    {
+        Some(0) | None => flow_lines.as_slice(),
+        Some(refs_at) => &flow_lines[..refs_at],
+    };
+    let mut weighted_prose: Vec<(f32, usize)> = body_lines
         .iter()
         .filter(|l| {
             !is_running_furniture(l, repeated_top, repeated_bottom)
@@ -4187,7 +4199,7 @@ fn build_blocks_for_page_internal(
         .map(|l| (l.h, l.text.chars().count().max(1)))
         .collect();
     if weighted_prose.is_empty() {
-        weighted_prose = flow_lines
+        weighted_prose = body_lines
             .iter()
             .filter(|l| !is_running_furniture(l, repeated_top, repeated_bottom))
             .map(|l| (l.h, l.text.chars().count().max(1)))
