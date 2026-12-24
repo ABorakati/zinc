@@ -6,12 +6,14 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+- **Firefox add-on:** releases are now signed, so Firefox can install it.
+
+## [0.9.1] - 2026-12-24
+
 ### Changed
 - **Citing in Word is faster:** when you add, split or delete a citation or add a bibliography, Zinc reads the document's citations once instead of twice. In a test document with 200 APA citations, adding one took 3.4 seconds instead of 6.2, adding the bibliography 3.7 instead of 6.6, splitting a citation 3.6 instead of 5.6, and deleting one 3.6 instead of 5.7.
 - **Renumbering in Word is about twice as fast:** in a numbered style such as Vancouver, adding or deleting a citation near the start changes every number after it. Rewriting 181 citations now takes 2.7 seconds instead of 6.4. Changing the citation style is faster too.
-
-### Fixed
-- **Firefox add-on:** releases are now signed, so Firefox can install it.
 
 ## [0.9.0] - 2026-12-23
 
@@ -971,7 +973,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.0...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/ABorakati/zinc/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/ABorakati/zinc/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/ABorakati/zinc/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/ABorakati/zinc/compare/v0.7.0...v0.8.0
