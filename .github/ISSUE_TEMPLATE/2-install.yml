@@ -1,0 +1,56 @@
+name: Zinc does not install, update or start
+description: The installer or an update fails, or Zinc closes straight away.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Which version are you installing?
+      description: Add the version you had before, if any.
+      placeholder: "0.9.1, before that 0.8.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: file
+    attributes:
+      label: Which file did you use?
+      options:
+        - Windows installer (Zinc-win-Setup.exe)
+        - Windows portable (.zip)
+        - macOS package (.pkg)
+        - macOS portable (.zip)
+        - Homebrew
+        - Linux AppImage
+        - Linux .tar.gz
+        - Update inside Zinc
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System version
+      placeholder: "Windows 11 23H2, macOS 15.2 or Ubuntu 24.04"
+    validations:
+      required: true
+  - type: input
+    id: processor
+    attributes:
+      label: Processor
+      description: "Windows: Settings > System > About. macOS: Apple menu > About This Mac. Linux: run lscpu."
+      placeholder: "Intel Core i5-8250U"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens?
+      description: The exact message, or a picture of it. Say whether Zinc opens from the Start menu or by double-clicking it.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        Windows: attach `%LOCALAPPDATA%\velopack\velopack.log`. If Zinc closes straight away, open Event Viewer > Windows Logs > Application and copy the newest error that names `zinc-gpui.exe`.
+        macOS and Linux: start Zinc from a terminal and copy what it prints.

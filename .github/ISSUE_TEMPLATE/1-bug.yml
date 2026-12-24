@@ -1,0 +1,63 @@
+name: Something is wrong
+description: Zinc does something wrong, looks wrong, is slow or stops working.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for telling us. Please try the [latest version](https://github.com/ABorakati/zinc/releases/latest) first.
+        This page is public: leave out private paper titles, notes, passwords and keys.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what did you expect?
+      description: If it is slow, say about how long it takes and how many papers are in your library.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Zinc version
+      description: In Settings > About.
+      placeholder: "0.9.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - macOS
+        - Linux (Wayland)
+        - Linux (X11)
+        - Browser edition or extension
+    validations:
+      required: true
+  - type: input
+    id: details
+    attributes:
+      label: System version
+      description: Also Word, LibreOffice or your browser and its version, if the problem is there.
+      placeholder: "Windows 11 24H2, Word 365"
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: In Zinc, choose Tools > Report a problem, then Copy, and paste it here. Read it before you send it.
+      render: text
+  - type: textarea
+    id: pictures
+    attributes:
+      label: Pictures or a short recording
+      description: Drag them in here. For anything you can see, a picture helps a lot.

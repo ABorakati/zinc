@@ -1,0 +1,24 @@
+name: Suggest a feature
+description: Something Zinc should do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The task, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: Say if Zotero, a Zotero plugin or another app already does it, and link to it. A sketch or picture is welcome.
+    validations:
+      required: true
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to build it?
+      options:
+        - label: Yes, and I have read what a pull request needs in [CONTRIBUTING.md](https://github.com/ABorakati/zinc/blob/main/CONTRIBUTING.md).

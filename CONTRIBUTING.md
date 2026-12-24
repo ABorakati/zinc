@@ -10,6 +10,69 @@ Zinc is a fun side project that solved some of my own pain points. It is not run
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in Zinc is licensed under the Apache License, Version 2.0 ([`LICENSE-APACHE`](LICENSE-APACHE)), as defined in the Apache-2.0 licence, without any additional terms or conditions.
 
+## What a pull request needs
+
+Reviews here happen in spare time, so a pull request has to arrive with its own evidence. Scale it to the change: a typo needs none of this, a new feature needs all of it. The [pull request template](.github/pull_request_template.md) has the same list to tick off.
+
+1. **One change per pull request.** Say what a user notices, how you tested it, and what you did not test (for example "Linux only").
+2. **An AI review by you, before you open it.** Have a current frontier model (the strongest Claude, GPT or Gemini model you can use) review the whole diff with the repository open, not only the changed lines. Ask it for wrong results, lost data, slow paths with a large library, other platforms, and missing tests. Fix what it finds or say why it is not a problem, and name the model in the pull request. You are responsible for the code, whoever or whatever wrote it.
+3. **Zinc's own style and crates.** Look for an existing helper, component, theme colour or test fixture first, and match the file you are in. A second way to do something that already exists will be sent back. [`rust-policy.md`](.agents/rules/rust-policy.md) says which crate new code belongs in.
+4. **No new dependency without a reason.** Use what the workspace already has. If you need a new crate, say what it does, why the standard library or an existing crate is not enough, its licence, how many crates it pulls in, what it adds to the program's size, and whether it works on `wasm32`. The same goes for a new feature flag of a large crate.
+5. **Tests that fail without your change.** See [Tests](#tests).
+6. **Numbers for anything about speed, memory or size.** See [Benchmarks](#benchmarks).
+7. **Pictures for anything you can see.** See [Screenshots and recordings](#screenshots-and-recordings).
+8. **All three systems and the browser edition.** Zinc runs on Windows, macOS, Linux and `wasm32`. Say which ones you ran it on. If you change a file in `gpui-rs/third_party/`, update its [README](gpui-rs/third_party/README.md).
+
+### Tests
+
+- Fixing a bug: add a test that fails before the fix and passes after it. Check both, and say so.
+- Test what a user would notice, not how the code is wired. Cover the edges: empty, one, very many, right-to-left text, a read-only library, a cancelled dialog.
+- **A change to a screen needs a UI test.** The tests in `gpui-rs/crates/zn-ui-tests/tests/` open the real app without a window and use real clicks, keys and scrolling. Add your file to `tests/ui.rs`, or it never runs. To run one file's tests:
+
+  ```
+  cargo nextest run --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests -E 'binary(ui) & test(/^table_columns::/)'
+  ```
+
+- **A parser, or anything that reads files, web pages or messages from outside, needs a fuzz target.** See [Fuzzing](#fuzzing).
+- Citations: run the parity tests against `citeproc-js`. The Word add-in: run the real-Word tests (see [Testing](docs/developer-guide/testing.md)).
+- Tests use `:memory:` or temporary folders. Never your own library, and never the network.
+
+### Proofs
+
+Tests show that some cases work. Where a mistake would lose data or corrupt memory, and the rule is small enough to state exactly, prove it for all cases:
+
+- **`unsafe` code and SIMD (AVX2, NEON):** write a `// SAFETY:` comment with the reason, keep a plain version that every processor can run, choose the fast one at run time, test that both give identical results, and make the code run under [Miri](https://github.com/rust-lang/miri). If the bit arithmetic is not obvious, add a Z3 proof next to the others in `gpui-rs/scripts/verify_codebase_proofs.py`.
+- **Rules with states, such as sync, merging, undo and the citation session:** state what must always hold ("a hand-edited citation is never overwritten"). There are Z3 proofs in the same script and [Verus](https://github.com/verus-lang/verus) models in `docs/spikes/`. If you change a rule that has a proof, change the proof too.
+- Otherwise use a property test. A proof of code that is simple or changes often costs more than it gives.
+
+```
+uv run --with z3-solver python gpui-rs/scripts/verify_codebase_proofs.py
+MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows" cargo +nightly miri test --manifest-path core/native/Cargo.toml -p zn-onnx --lib
+```
+
+CI runs the proofs and Miri when the code they cover changes, and mutation tests on your diff: small deliberate mistakes that your tests should catch.
+
+### Benchmarks
+
+- Measure before and after on the same computer, with nothing else running, in an optimised build. Give the middle of at least five runs and the range, and the command you used.
+- **Use a large library.** Much of what is instant with 50 items is slow with 12,000: `zinc-bench --synthetic 12000` makes one up. See [Running benchmarks](docs/developer-guide/building.md#running-benchmarks-zn-bench).
+- A change that makes something slower or bigger can still be right. Say so and give the numbers.
+
+### Screenshots and recordings
+
+A change to the interface needs a picture before and after, in the light and the dark theme. Movement (scrolling, dragging, animation) needs a short GIF or video. Use demo papers (`zinc-gpui --demo`), never your own library. Any of these is fine:
+
+- **You:** any screenshot or screen recorder.
+- **Without a window:** the app can draw itself into image files. Copy the pattern of `headless_visual_showcase.rs`, or run it:
+
+  ```
+  ZN_SHOT_DIR=/tmp/zinc-shots cargo test --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui headless_visual_showcase -- --ignored
+  ```
+
+- **An agent:** let it use the running app with a tool such as [DeskDive](https://github.com/lymvista/DeskDive) or [agent-desktop](https://github.com/vercel-labs/agent-desktop). Such tools see your whole screen, so close anything private.
+
+Put the pictures in the pull request, not in the repository.
+
 ## Changelog entries
 
 For user-visible changes, add a bullet under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) under the appropriate [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) heading (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`). Start each bullet with a short bold label followed by a plain-language summary of the impact.
@@ -53,7 +116,7 @@ Disable it anytime with `git config --unset core.hooksPath`. When enabled, inval
 
 ## Running the CI checks locally
 
-CI runs two primary workflows on pushes and pull requests: `.github/workflows/gpui-rs.yml` (pure-Rust GPUI desktop and WebAssembly) and `.github/workflows/ci.yml` (shared Rust core, Word add-in, and commit-message checks). Everything they run works locally too. Use **Cargo** and **Bun 1.4.5** only (no Node/npm). Run from the repo root.
+CI runs two primary workflows on pushes and pull requests: `.github/workflows/gpui-rs.yml` (pure-Rust GPUI desktop and WebAssembly) and `.github/workflows/ci.yml` (shared Rust core, Word add-in, and commit-message checks). Everything they run works locally too. Use **Cargo** and **Bun 1.5.0** only (no Node/npm). Run from the repo root.
 
 This is the short version. The full developer guide (architecture, building, testing, database migrations, releasing) is in
 [`docs/developer-guide/`](docs/developer-guide/README.md), and the user documentation in [`docs/`](docs/README.md). To read the docs with search
@@ -62,20 +125,18 @@ on this machine, run `bun run docs:dev` (or `bun run docs:preview`) from the rep
 ## Pure-Rust GPUI & core checks (primary)
 
 ```
-# Pure-Rust GPUI workspace (15 crates, includes headless E2E and Word/connector tests)
-cargo test --offline --manifest-path gpui-rs/Cargo.toml --workspace
+# Pure-Rust GPUI workspace, with the UI tests. cargo-nextest (https://nexte.st) runs the tests in parallel: minutes instead of
+# a quarter of an hour. It leaves out the slowest citation checks; NEXTEST_PROFILE=full runs them, and so does CI.
+cargo nextest run --offline --manifest-path gpui-rs/Cargo.toml --workspace
 
-# The UI tests are one test program (run one file's tests with `ui <module>::`, e.g. `ui table_columns::`)
-cargo test --release --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui
-
-# Pure-Rust property fuzz suite (8 targets)
+# Pure-Rust property fuzz suite
 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust
 
 # Browser WebAssembly build check (stable Rust, wasm32-unknown-unknown)
 cargo check --offline --manifest-path gpui-rs/Cargo.toml -p zn-gpui-web --target wasm32-unknown-unknown
 
-# Shared 20-crate Rust core and WASM core check
-cargo test --offline --manifest-path core/native/Cargo.toml --workspace --target-dir core/native/target
+# Shared Rust core and WASM core check
+cargo nextest run --offline --manifest-path core/native/Cargo.toml --workspace --target-dir core/native/target
 cargo check --offline --manifest-path core/native/Cargo.toml -p zn-core-wasm --target wasm32-unknown-unknown --target-dir core/native/target
 
 # Optional, nightly: faster debug builds with Cranelift (not for release, wasm or timings; see docs/developer-guide/building.md)
@@ -115,11 +176,24 @@ Typecheck with `bun check`, not `tsc`.
 
 ## Fuzzing
 
-Zinc runs a **pure-Rust property fuzz suite** (`gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs`, 8 targets covering importers, notes HTML/Markdown and its XSS sanitizer, BBT citekeys, bidirectional text and UTF-8 truncation, the layout editor, plugin ZIP/manifest installation, PDF parsing and annotations, and CSL formatting with Word citation clusters).
+A fuzz test feeds random and broken input to the code and checks that a rule still holds. Zinc has two kinds:
+
+- **Input fuzzing** (`gpui-rs/crates/zn-ui-tests/tests/fuzz_rust.rs`): importers, notes HTML/Markdown and its XSS sanitizer, BBT citekeys, bidirectional text and UTF-8 truncation, the layout editor, plugin ZIP/manifest installation, PDF parsing and annotations, file paths, and CSL formatting with Word citation clusters.
+- **Interface fuzzing** (`gpui-rs/crates/zn-ui-tests/tests/stateful_ui_fuzz.rs`): random clicks, keys and commands in the whole app. It shortens a failing sequence to the few steps that matter.
+
+When to add to them:
+
+- **New parser, importer, file format or network message:** add a target next to the closest one in `fuzz_rust.rs`. Not crashing is the minimum. Also check a rule, such as "writing it out and reading it back gives the same thing", "the fast version gives the same answer as the plain one", or "the result never leaves the library folder".
+- **New screen, dialog or command:** add its actions to `stateful_ui_fuzz.rs`.
+- **A failure you found by fuzzing:** a failing run prints a `replay:` line with its seed. Put that line in the pull request, and add the input as an ordinary test.
+- Before you open the pull request, run the targets your change touches with at least 5,000 cases, and say so.
 
 ```
 # Pure-Rust fuzz suite (set ZN_FUZZ_RUNS and ZN_FUZZ_SEED to reproduce)
-ZN_FUZZ_RUNS=1000 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust
+ZN_FUZZ_RUNS=5000 cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test fuzz_rust
+
+# Random use of the whole app
+ZN_UI_FUZZ_RUNS=60 ZN_UI_FUZZ_STEPS=40 ZN_UI_FUZZ_SEED=random cargo test --offline --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui stateful_ui_fuzz::
 ```
 
 The nightly workflow (`.github/workflows/fuzz-nightly.yml`) runs `fuzz-rust` with 5000 cases per property and uploads any failure seeds as an
