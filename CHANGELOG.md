@@ -19,6 +19,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.
 - **Choosing a reference for Google Docs:** you can now take up to 15 minutes to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
 - **Page appearance:** a change in **Settings** now also applies to PDFs that are open or that you opened before. A PDF keeps its own look only if you choose one with its toolbar button. If you did that in an earlier version, choose it again.
+- **Saving to a large library:** each paper you added froze the window, for about a second in a library of 12,000 papers, and saving many at once could fail with "The Zinc library is busy". Both are fixed, and imports finish much sooner.
 - **Your place in a PDF:** closing a PDF before it had loaded, or while it asked for its password, no longer sends you back to the first page.
 - **Areas in a PDF:** click an area to select it and write a comment, also while the area tool is on.
 - **Comments in a PDF:** a comment you are typing on an annotation is saved when you click elsewhere or close the PDF. Press `Esc` to discard it.

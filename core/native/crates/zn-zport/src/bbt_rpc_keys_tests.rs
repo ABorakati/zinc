@@ -13,8 +13,8 @@ use zn_db::db::items::{list_items, ListOptions};
 
 use super::test_support::*;
 use super::{
-    ensure_keys, fill_stored_citation_keys, flush_dirty, formula_version, get_bbt_settings,
-    items_for_citekey, refresh_keys,
+    FLUSH_CHUNK, TAKEN_SQL, ensure_keys, fill_stored_citation_keys, flush_dirty, formula_version,
+    get_bbt_settings, items_for_citekey, refresh_keys,
 };
 
 const D1: &str = "2024-01-01T00:00:00Z";
@@ -430,6 +430,49 @@ fn flush_dirty_drains_the_dirty_list_and_reports_how_many_items_it_visited() {
     assert_eq!(count(&db, "SELECT count(*) AS n FROM bbt_dirty", &[]), 0);
     assert_eq!(count(&db, "SELECT count(*) AS n FROM bbt_keys", &[]), 2);
     assert_eq!(flush_dirty(&db).expect("flush again"), 0);
+}
+
+/// Looking up one key must not read the whole library: with 12,000 items that took 46 ms per
+/// key tried, so every saved paper froze the window.
+#[test]
+fn looking_up_a_taken_key_starts_from_the_key_index() {
+    let db = mem();
+    let plan: Vec<String> = db
+        .query_rows(
+            &format!("EXPLAIN QUERY PLAN {TAKEN_SQL}"),
+            &[text_param("smith2020"), text_param("ITM00001")],
+        )
+        .expect("plan")
+        .iter()
+        .filter_map(|r| r.get_str("detail").map(str::to_owned))
+        .collect();
+    assert!(
+        plan[0].starts_with("SEARCH k USING INDEX bbt_keys_key"),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("items_by_library")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn keys_stay_unique_when_a_flush_takes_several_chunks() {
+    let db = mem();
+    let total = FLUSH_CHUNK * 2 + 1;
+    for n in 0..total {
+        add_item(&db, &format!("ITM{n:05}"), smith(), D1);
+    }
+    assert_eq!(flush_dirty(&db).expect("flush"), total);
+    assert_eq!(count(&db, "SELECT count(*) AS n FROM bbt_dirty", &[]), 0);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(DISTINCT lower(key)) AS n FROM bbt_keys",
+            &[]
+        ),
+        total as i64
+    );
 }
 
 #[test]

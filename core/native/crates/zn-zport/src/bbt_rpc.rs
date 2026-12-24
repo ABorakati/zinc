@@ -220,11 +220,16 @@ fn cannot_write(db: &dyn SqlBackend) -> bool {
         == Some(1)
 }
 
+/// Whether another item of the same library holds a citation key.
+/// `CROSS JOIN` makes SQLite start from the key's index. A plain `JOIN` let it start from
+/// `items_by_library` and walk the whole library for every key it tried.
+const TAKEN_SQL: &str = "SELECT k.key FROM bbt_keys k CROSS JOIN items i ON i.key = k.item_key
+     WHERE k.key = ?1 COLLATE NOCASE AND k.item_key <> ?2 AND i.deleted = 0
+     AND i.library_id = COALESCE((SELECT library_id FROM items WHERE key = ?2), 1)";
+
 fn taken(db: &dyn SqlBackend, candidate: &str, self_key: &str, s: &BbtSettings) -> CoreResult<bool> {
     let rows = db.query_rows(
-        "SELECT k.key FROM bbt_keys k JOIN items i ON i.key = k.item_key
-         WHERE k.key = ?1 COLLATE NOCASE AND k.item_key <> ?2 AND i.deleted = 0
-         AND i.library_id = COALESCE((SELECT library_id FROM items WHERE key = ?2), 1)",
+        TAKEN_SQL,
         &[
             SqlValue::Text(candidate.to_owned()),
             SqlValue::Text(self_key.to_owned()),
@@ -385,7 +390,7 @@ fn sync_one(
         upsert_key_row(db, item_key, &pin, true, "", &hash)?;
         // A generated key that is now taken by this pin has to be made again.
         let holders = db.query_rows(
-            "SELECT k.item_key, k.key FROM bbt_keys k JOIN items i ON i.key = k.item_key
+            "SELECT k.item_key, k.key FROM bbt_keys k CROSS JOIN items i ON i.key = k.item_key
              WHERE k.key = ?1 COLLATE NOCASE AND k.item_key <> ?2 AND k.pinned = 0 AND i.deleted = 0
              AND i.library_id = (SELECT library_id FROM items WHERE key = ?2)",
             &[
@@ -445,6 +450,10 @@ fn sync_one(
     Ok(true)
 }
 
+/// Items whose keys are made in one transaction: other writers (a save from the browser) get their
+/// turn between two chunks of a large import.
+const FLUSH_CHUNK: usize = 200;
+
 pub fn flush_dirty(db: &dyn SqlBackend) -> CoreResult<usize> {
     if cannot_write(db) {
         return Ok(0);
@@ -461,22 +470,27 @@ pub fn flush_dirty(db: &dyn SqlBackend) -> CoreResult<usize> {
     let compiled = compile(&s.citekey_format).ok();
     let cfg = formula_config_from_settings(&s);
     let mut n = 0usize;
-    in_tx(db, || {
-        for r in &dirty {
-            let Some(ik) = r.get_str("item_key") else {
-                continue;
-            };
-            if !sync_one(db, ik, &s, &fv, compiled.as_ref(), &cfg, false)? {
-                return Ok(());
+    for chunk in dirty.chunks(FLUSH_CHUNK) {
+        let formula_runs = in_tx(db, || {
+            for r in chunk {
+                let Some(ik) = r.get_str("item_key") else {
+                    continue;
+                };
+                if !sync_one(db, ik, &s, &fv, compiled.as_ref(), &cfg, false)? {
+                    return Ok(false);
+                }
+                db.execute(
+                    "DELETE FROM bbt_dirty WHERE item_key = ?",
+                    &[SqlValue::Text(ik.to_owned())],
+                )?;
+                n += 1;
             }
-            db.execute(
-                "DELETE FROM bbt_dirty WHERE item_key = ?",
-                &[SqlValue::Text(ik.to_owned())],
-            )?;
-            n += 1;
+            Ok(true)
+        })?;
+        if !formula_runs {
+            break;
         }
-        Ok(())
-    })?;
+    }
     Ok(n)
 }
 
@@ -583,7 +597,7 @@ pub fn items_for_citekey(
 ) -> CoreResult<Vec<String>> {
     flush_dirty(db)?;
     let rows = db.query_rows(
-        "SELECT k.item_key FROM bbt_keys k JOIN items i ON i.key = k.item_key
+        "SELECT k.item_key FROM bbt_keys k CROSS JOIN items i ON i.key = k.item_key
          WHERE k.key = ? COLLATE NOCASE AND i.deleted = 0 AND i.library_id = ?
          ORDER BY k.pinned DESC, i.date_added",
         &[
