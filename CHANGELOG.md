@@ -11,6 +11,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 - **Drawing on a PDF:** the pointer stays an arrow for ink and the eraser, and becomes a cross for areas. You can now start a stroke on a link or a citation.
+- **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
 
 ### Fixed
 - **Firefox add-on:** releases are now signed, so Firefox can install it.

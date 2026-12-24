@@ -84,7 +84,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    scroll::{KINETIC_TICK_INTERVAL, KineticPhysics, TOUCHPAD_SCROLL_SCALE, TouchpadScrollTracker},
+    scroll::{KINETIC_TICK_INTERVAL, KineticPhysics, TouchpadScrollTracker},
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
@@ -2862,16 +2862,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     wl_pointer::Axis::HorizontalScroll => state.horizontal_modifier,
                     _ => 1.0,
                 };
+                let touchpad_scale = gpui::touchpad_scroll_scale();
                 state.scroll_event_received = true;
                 let scroll_delta = state
                     .continuous_scroll_delta
                     .get_or_insert(point(px(0.0), px(0.0)));
                 match axis {
                     wl_pointer::Axis::VerticalScroll => {
-                        scroll_delta.y += px(value as f32 * TOUCHPAD_SCROLL_SCALE * axis_modifier);
+                        scroll_delta.y += px(value as f32 * touchpad_scale * axis_modifier);
                     }
                     wl_pointer::Axis::HorizontalScroll => {
-                        scroll_delta.x += px(value as f32 * TOUCHPAD_SCROLL_SCALE * axis_modifier);
+                        scroll_delta.x += px(value as f32 * touchpad_scale * axis_modifier);
                     }
                     _ => unreachable!(),
                 }

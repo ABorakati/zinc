@@ -10,9 +10,6 @@ use std::time::{Duration, Instant};
 
 use gpui::{Pixels, Point, point, px};
 
-/// Wayland `wl_pointer::Event::Axis` continuous values scaled for crisp browser/GTK4-like travel.
-pub(crate) const TOUCHPAD_SCROLL_SCALE: f32 = 1.35;
-
 /// Exponential friction coefficient (s^-1). Total glide distance for initial speed `v` is `v / k`:
 /// e.g. 1500 px/s -> ~682 px over ~2.1 s, 2000 px/s -> ~902 px.
 pub(crate) const KINETIC_FRICTION: f32 = 2.2;

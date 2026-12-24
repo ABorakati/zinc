@@ -362,6 +362,7 @@ pub fn segmented<T: Copy + PartialEq + 'static>(
         let ring = focus_ring_shadows(theme);
         let tab = div()
             .id(SharedString::from(format!("{id_prefix}-{idx}")))
+            .debug_selector(move || format!("{id_prefix}-{idx}"))
             .tab_index(0)
             .role(Role::RadioButton)
             .aria_label(label)

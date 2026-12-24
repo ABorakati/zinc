@@ -1293,6 +1293,10 @@ pub struct PersistedPrefs {
     /// Settings > Appearance). Older preference files have no such field.
     #[serde(default = "default_true")]
     pub elastic_scrolling: bool,
+    /// Pixels scrolled per unit of touchpad movement on Linux with Wayland ("Touchpad scrolling
+    /// speed" in Settings > Appearance).
+    #[serde(default = "default_touchpad_scroll_scale")]
+    pub touchpad_scroll_scale: f32,
     /// Reader defaults from Settings > Reader.
     #[serde(default = "default_reader_zoom")]
     pub reader_default_zoom: String,
@@ -1463,6 +1467,7 @@ impl Default for PersistedPrefs {
             tags_section_open: true,
             show_auto_tags: true,
             elastic_scrolling: true,
+            touchpad_scroll_scale: default_touchpad_scroll_scale(),
             reader_default_zoom: default_reader_zoom(),
             reader_appearance: default_reader_appearance(),
             reader_scroll_mode: default_reader_scroll_mode(),
@@ -1527,6 +1532,10 @@ pub fn default_edge_cite_sidebar_width() -> f32 {
 
 fn default_reader_zoom() -> String {
     "fit-width".into()
+}
+
+fn default_touchpad_scroll_scale() -> f32 {
+    gpui::DEFAULT_TOUCHPAD_SCROLL_SCALE
 }
 
 fn default_reader_appearance() -> String {

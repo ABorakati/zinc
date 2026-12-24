@@ -811,3 +811,21 @@ fn about_embedded_rust_crates_metadata_lists_mit_and_apache_licenses() {
     assert!(has_mit_or_apache, "expected MIT OR Apache-2.0 entries");
     assert!(has_apache, "expected Apache-2.0 entries");
 }
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn the_touchpad_scrolling_speed_applies_at_once_and_is_kept(cx: &mut TestAppContext) {
+    let mut rig = open_settings_rig(cx, "settings-touchpad-speed", "appearance", |_| {});
+    rig.set_query("touchpad scrolling speed");
+    assert_eq!(rig.cx.read(|cx| rig.state.read(cx).touchpad_scroll_scale), 4.0);
+    let eight = rig
+        .cx
+        .debug_bounds("settings-touchpad-scroll-5")
+        .expect("the choices are shown");
+    rig.cx.simulate_click(eight.center(), gpui::Modifiers::default());
+    assert_eq!(rig.cx.read(|cx| rig.state.read(cx).touchpad_scroll_scale), 8.0);
+
+    let reopened = AppState::open(Some(rig.fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("reopen");
+    assert_eq!(reopened.touchpad_scroll_scale, 8.0);
+}

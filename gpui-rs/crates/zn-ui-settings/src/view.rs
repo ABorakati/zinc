@@ -97,6 +97,16 @@ const TEXT_SIZE_OPTIONS: &[(u32, &'static str)] = &[
     (20, "20px"),
 ];
 
+const TOUCHPAD_SCROLL_OPTIONS: &[(f32, &'static str)] = &[
+    (1.0, "1"),
+    (2.0, "2"),
+    (3.0, "3"),
+    (4.0, "4"),
+    (6.0, "6"),
+    (8.0, "8"),
+    (12.0, "12"),
+];
+
 const READER_ZOOM_OPTIONS: &[(&'static str, &'static str, Option<&'static str>)] = &[
     ("fit-width", "Fit width", Some("Fill viewer width")),
     ("fit-page", "Fit page", Some("Entire page visible")),
@@ -682,6 +692,7 @@ pub(crate) struct SettingsSnapshot {
     tags_section_open: bool,
     show_auto_tags: bool,
     elastic_scrolling: bool,
+    touchpad_scroll_scale: f32,
 
     qmode: QuickSearchMode,
     view_mode: ViewMode,
@@ -817,6 +828,7 @@ impl SettingsSnapshot {
             tags_section_open: s.tags_section_open,
             show_auto_tags: s.show_auto_tags,
             elastic_scrolling: s.elastic_scrolling,
+            touchpad_scroll_scale: s.touchpad_scroll_scale,
             qmode: s.qmode,
             view_mode: s.view_mode,
             cards: s.card_view_config(),

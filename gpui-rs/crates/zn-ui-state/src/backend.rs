@@ -288,6 +288,8 @@ pub struct AppState {
     pub show_auto_tags: bool,
     /// Rubber-band stretch past the ends of scrolling lists (Settings > Appearance).
     pub elastic_scrolling: bool,
+    /// Change it with [`Self::set_touchpad_scroll_scale`].
+    pub touchpad_scroll_scale: f32,
 
     // Library / sidebar data
     pub libraries: Vec<Library>,
@@ -899,6 +901,20 @@ pub struct PreparedLibrary {
     attachments_base_dir: Option<String>,
 }
 
+/// A touchpad scroll scale that scrolls at all and stays controllable, whatever the file says.
+fn usable_touchpad_scroll_scale(scale: f32) -> f32 {
+    if scale.is_nan() {
+        return gpui::DEFAULT_TOUCHPAD_SCROLL_SCALE;
+    }
+    scale.clamp(0.5, 20.0)
+}
+
+fn apply_touchpad_scroll_scale(scale: f32) -> f32 {
+    let scale = usable_touchpad_scroll_scale(scale);
+    gpui::set_touchpad_scroll_scale(scale);
+    scale
+}
+
 impl AppState {
     /// Returns `true` when opening `db_path` requires a first-write backup or a schema upgrade
     /// that should run off the UI thread with the startup progress window.
@@ -1384,6 +1400,7 @@ impl AppState {
             tags_section_open: !fast_boot && prefs.tags_section_open,
             show_auto_tags: prefs.show_auto_tags,
             elastic_scrolling: prefs.elastic_scrolling,
+            touchpad_scroll_scale: apply_touchpad_scroll_scale(prefs.touchpad_scroll_scale),
             libraries: Vec::new(),
             library_id: USER_LIBRARY,
             view: LibraryView::MyLibrary,
@@ -1862,6 +1879,13 @@ impl AppState {
         self.journal_color_style = JournalColorStyle::default();
         self.custom_journal = default_custom_journal();
         self.custom_theme = None;
+    }
+
+    /// Change how far touchpad scrolling moves on Linux with Wayland, and save it.
+    pub fn set_touchpad_scroll_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.touchpad_scroll_scale = apply_touchpad_scroll_scale(scale);
+        self.save_prefs_now();
+        cx.notify();
     }
 
     /// Resets appearance customization to defaults while keeping `theme_mode` unchanged.
@@ -10170,6 +10194,20 @@ mod tests {
         let encoded = serde_json::to_string(&custom).expect("serialize prefs");
         let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
         assert!(!decoded.custom_titlebar);
+    }
+
+    #[test]
+    fn touchpad_scroll_scale_defaults_to_four_and_refuses_nonsense() {
+        let mut old = serde_json::to_value(PersistedPrefs::default()).expect("prefs");
+        old.as_object_mut().unwrap().remove("touchpad_scroll_scale");
+        let old: PersistedPrefs = serde_json::from_value(old).expect("older prefs");
+        assert_eq!(old.touchpad_scroll_scale, 4.0);
+
+        assert_eq!(usable_touchpad_scroll_scale(2.5), 2.5);
+        assert_eq!(usable_touchpad_scroll_scale(0.0), 0.5);
+        assert_eq!(usable_touchpad_scroll_scale(-3.0), 0.5);
+        assert_eq!(usable_touchpad_scroll_scale(1e9), 20.0);
+        assert_eq!(usable_touchpad_scroll_scale(f32::NAN), 4.0);
     }
 
     #[test]

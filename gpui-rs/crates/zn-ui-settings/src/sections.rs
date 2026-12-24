@@ -499,6 +499,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Lists and panels stretch a little when you scroll past the top or bottom, then spring back. Turn off for plain scrolling."),
         keywords: &["rubber band", "bounce", "overscroll", "spring", "animation", "reduce motion", "motion"],
     },
+    #[cfg(target_os = "linux")]
+    SettingMeta {
+        id: "appearance.touchpad_scroll_scale",
+        section: SectionId::Appearance,
+        group: None,
+        label: "Touchpad scrolling speed",
+        description: Some("How far pages and lists move when you scroll with a touchpad. 4 is the same as Firefox. Works on Wayland only."),
+        keywords: &["scroll", "speed", "touchpad", "trackpad", "factor", "faster", "slower", "wayland"],
+    },
     SettingMeta {
         id: "appearance.reset",
         section: SectionId::Appearance,
