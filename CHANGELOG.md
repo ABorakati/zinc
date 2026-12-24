@@ -19,6 +19,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
 - **Faster selecting:** items, and most entries in the sidebars and in Settings react when you press the mouse button, not when you release it. Buttons, menus, tabs and collections still wait for the release.
 - **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
+- **Holding an arrow key in the item list:** the selection moves more smoothly. The item pane shows the new item as soon as you stop.
 
 ### Fixed
 - **Saving from PubMed:** the browser button now saves the whole abstract, the page numbers and the authors' full names. Before, the abstract was cut short and names could be the wrong way round.
