@@ -9,6 +9,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Changed
 - **Searching a large library:** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.
 
+### Fixed
+- **Opening Zinc:** the window opens about a second sooner if you have downloaded the AI search model. Zinc waited for the graphics card first, and stopped answering for a few seconds when the download finished.
+- **AI search and long PDFs:** preparing long PDFs for AI search now stays on the graphics card. Before, it failed there, and AI search used the slower processor until you restarted Zinc.
+
 ## [0.9.2] - 2026-12-25
 
 ### Added

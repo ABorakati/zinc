@@ -183,11 +183,14 @@ struct RopeParams {
 @group(0) @binding(0) var<storage, read_write> rope_qkv: array<f32>;
 @group(0) @binding(1) var<uniform> rope_params: RopeParams;
 
+// One full row of `dispatch_wide`: 65535 groups of 64.
+const WIDE_ROW: u32 = 4194240u;
+
 @compute @workgroup_size(64, 1, 1)
 fn rope_qkv_kernel(@builtin(global_invocation_id) gid: vec3<u32>) {
     let half_d = rope_params.head_dim >> 1u;
     let total_work = rope_params.total_tokens * rope_params.num_heads * half_d;
-    let idx = gid.x;
+    let idx = gid.x + gid.y * WIDE_ROW;
     if (idx >= total_work) {
         return;
     }
@@ -388,7 +391,7 @@ fn gelu_exact(x: f32) -> f32 {
 @compute @workgroup_size(64, 1, 1)
 fn geglu(@builtin(global_invocation_id) gid: vec3<u32>) {
     let total = geglu_params.total_tokens * geglu_params.intermediate;
-    let idx = gid.x;
+    let idx = gid.x + gid.y * WIDE_ROW;
     if (idx >= total) {
         return;
     }

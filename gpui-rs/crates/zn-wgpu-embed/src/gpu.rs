@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
@@ -219,28 +219,6 @@ fn create_wgpu_instance() -> wgpu::Instance {
     wgpu::Instance::new(desc)
 }
 
-/// Probe the best available hardware `wgpu 30` compute adapter once per process.
-pub fn probe_hardware_adapter_label() -> Option<String> {
-    static PROBED: OnceLock<Option<String>> = OnceLock::new();
-    PROBED
-        .get_or_init(|| {
-            let instance = create_wgpu_instance();
-            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-                apply_limit_buckets: false,
-            }))
-            .ok()?;
-            let info = adapter.get_info();
-            if info.backend == wgpu::Backend::Noop || info.device_type == wgpu::DeviceType::Cpu {
-                return None;
-            }
-            Some(friendly_adapter_label(&info))
-        })
-        .clone()
-}
-
 pub struct WgpuModernBertEngine {
     cfg: ModernBertConfig,
     device: wgpu::Device,
@@ -248,6 +226,8 @@ pub struct WgpuModernBertEngine {
     adapter_label: String,
     uniform_align: usize,
     error_state: Arc<GpuErrorState>,
+    /// The most tokens (rows * row length) one run may hold: its buffers must fit the device's limits.
+    max_tokens: usize,
 
     ln_pipeline: wgpu::ComputePipeline,
     ln_bgl: wgpu::BindGroupLayout,
@@ -326,7 +306,14 @@ impl WgpuModernBertEngine {
             });
         }
 
-        let uniform_align = (device.limits().min_uniform_buffer_offset_alignment as usize).max(32);
+        let limits = device.limits();
+        let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(32);
+        // The two widest buffers per token hold Q, K and V, and both halves of the MLP. Buffers grow in
+        // powers of two. Beyond 16384 tokens a run only gets longer, not faster per token.
+        let token_bytes = (3 * cfg.hidden_size).max(2 * cfg.intermediate_size) * size_of::<f32>();
+        let buffer_bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let fits = (buffer_bytes as usize / token_bytes.max(1)).clamp(1, 16_384);
+        let max_tokens = 1 << fits.ilog2();
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zinc-modernbert-wgsl"),
@@ -440,6 +427,7 @@ impl WgpuModernBertEngine {
             adapter_label,
             uniform_align,
             error_state,
+            max_tokens,
             ln_pipeline,
             ln_bgl,
             gemm_pipeline,
@@ -466,7 +454,32 @@ impl WgpuModernBertEngine {
     }
 
     /// Execute the full ModernBERT forward pass on GPU and return L2-normalized Matryoshka-256 vectors.
+    /// A batch too large for the device runs in parts.
     pub fn forward_pooled_256(
+        &mut self,
+        token_embeds: &[f32],
+        mask: &[u32],
+        batch: usize,
+        seq_len: usize,
+        out_dims: usize,
+    ) -> EmbedResult<Vec<[f32; BEKKO_EMBED_DIM]>> {
+        let rows = (self.max_tokens / seq_len.max(1)).max(1);
+        let row_embeds = seq_len * self.cfg.hidden_size;
+        let mut out = Vec::with_capacity(batch);
+        for start in (0..batch).step_by(rows) {
+            let end = (start + rows).min(batch);
+            out.extend(self.run(
+                &token_embeds[start * row_embeds..end * row_embeds],
+                &mask[start * seq_len..end * seq_len],
+                end - start,
+                seq_len,
+                out_dims,
+            )?);
+        }
+        Ok(out)
+    }
+
+    fn run(
         &mut self,
         token_embeds: &[f32],
         mask: &[u32],
@@ -657,7 +670,7 @@ impl WgpuModernBertEngine {
             );
 
             // In-place RoPE on Q and K
-            dispatch_1d(&mut encoder, &self.rope_pipeline, &bg.rope, off.rope, rope_groups);
+            dispatch_wide(&mut encoder, &self.rope_pipeline, &bg.rope, off.rope, rope_groups);
 
             // FlashAttention: qkv + mask -> hidden_b
             dispatch_3d(
@@ -700,7 +713,7 @@ impl WgpuModernBertEngine {
             );
 
             // Fused GeGLU: wi_buf -> geglu_buf
-            dispatch_1d(
+            dispatch_wide(
                 &mut encoder,
                 &self.geglu_pipeline,
                 &bg.geglu,
@@ -778,6 +791,8 @@ impl WgpuModernBertEngine {
         let device = &self.device;
         let error_state = &self.error_state;
         let pooled_res: EmbedResult<Vec<f32>> = (|| {
+            // A refused submission says why here; waiting for it would only say that it does not exist.
+            error_state.check()?;
             let slice = scratch.staging.slice(..readback_bytes);
             let ready =
                 Arc::new((Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>), Condvar::new()));
@@ -1258,6 +1273,26 @@ fn dispatch_1d(
     groups_x: u32,
 ) {
     dispatch_3d(encoder, pipeline, bg, dyn_offset, groups_x.max(1), 1, 1);
+}
+
+/// Like [`dispatch_1d`] for more groups than one dimension may have. The shader must add `gid.y * WIDE_ROW`.
+fn dispatch_wide(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bg: &wgpu::BindGroup,
+    dyn_offset: u32,
+    groups: u32,
+) {
+    // WebGPU's guaranteed limit, and the one wgpu asks for by default.
+    const MAX_GROUPS: u32 = 65_535;
+    dispatch_2d(
+        encoder,
+        pipeline,
+        bg,
+        dyn_offset,
+        groups.min(MAX_GROUPS),
+        groups.div_ceil(MAX_GROUPS),
+    );
 }
 
 fn dispatch_2d(

@@ -126,8 +126,11 @@ fn compute_backend_label(
             if !embeddings_gpu_enabled() || wgpu_local::gpu_failed_for_session() {
                 return "Local AI model (Processor)".to_owned();
             }
-            let caps = zn_wgpu_embed::capabilities();
-            return format!("Local AI model ({})", caps.hardware_label);
+            // Only names a graphics card already in use: asking for one takes a second or more.
+            return match wgpu_local::gpu_name() {
+                Some(name) => format!("Local AI model ({name})"),
+                None => "Local AI model".to_owned(),
+            };
         }
     }
     if local_model_compiled && legacy_model_needs_redownload {
@@ -379,6 +382,13 @@ mod wgpu_local {
     /// or runtime execution fails and falls back to the processor.
     static GPU_FAILED_FOR_SESSION: AtomicBool = AtomicBool::new(false);
 
+    /// The graphics card the model runs on, once it has been loaded there.
+    static GPU_NAME: OnceLock<String> = OnceLock::new();
+
+    pub fn gpu_name() -> Option<&'static str> {
+        GPU_NAME.get().map(String::as_str)
+    }
+
     pub fn gpu_failed_for_session() -> bool {
         GPU_FAILED_FOR_SESSION.load(Ordering::Acquire)
     }
@@ -417,7 +427,9 @@ mod wgpu_local {
             })
             .map_err(|e| format!("Failed to load local AI search model: {e}"))?;
             let actual_gpu = embedder.is_gpu();
-            if desired_gpu && !actual_gpu {
+            if actual_gpu {
+                let _ = GPU_NAME.set(embedder.provider().to_owned());
+            } else if desired_gpu {
                 GPU_FAILED_FOR_SESSION.store(true, Ordering::Release);
             }
             *guard = Some(LoadedBekko {
@@ -1230,8 +1242,7 @@ impl AppState {
         );
     }
 
-    /// Refreshes the displayed local AI search backend label without probing the GPU when CPU
-    /// mode is active.
+    /// Refreshes the displayed local AI search backend label. Never sets up the graphics card.
     pub fn refresh_semantic_backend_label(&mut self) {
         self.semantic.active_backend_label = compute_backend_label(
             &self.semantic.endpoint_url,

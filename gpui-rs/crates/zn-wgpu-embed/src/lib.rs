@@ -19,7 +19,6 @@ pub mod safetensors;
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use thiserror::Error;
 
 use crate::config::ModernBertConfig;
@@ -44,33 +43,6 @@ pub enum EmbedError {
 }
 
 pub type EmbedResult<T> = Result<T, EmbedError>;
-
-/// Platform GPU / compute capability summary for Settings and diagnostics.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EmbedderCapabilities {
-    pub platform: &'static str,
-    pub hardware_label: String,
-    pub supports_gpu: bool,
-}
-
-/// Probe hardware `wgpu 30` availability (cached once per process).
-pub fn capabilities() -> EmbedderCapabilities {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(label) = gpu::probe_hardware_adapter_label() {
-        return EmbedderCapabilities {
-            platform: std::env::consts::OS,
-            hardware_label: label,
-            supports_gpu: true,
-        };
-    }
-
-    EmbedderCapabilities {
-        platform: std::env::consts::OS,
-        hardware_label: "Processor".to_owned(),
-        supports_gpu: false,
-    }
-}
 
 /// Configuration for loading a [`WgpuTextEmbedder`].
 #[derive(Debug, Clone)]
@@ -109,7 +81,6 @@ const _: fn() = || {
     assert_send::<WgpuTextEmbedder>();
     assert_send_sync::<SafeTensorsStore>();
     assert_send_sync::<ModernBertConfig>();
-    assert_send_sync::<EmbedderCapabilities>();
 };
 
 impl WgpuTextEmbedder {
@@ -863,6 +834,45 @@ mod tests {
             norm_bias: false,
             attention_bias: false,
             mlp_bias: false,
+        }
+    }
+
+    /// Indexing PDFs sends 16 long texts at once. The device refused such a batch: too many groups in one
+    /// dimension, or buffers over its limit. The session then stayed on the processor.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn batches_beyond_the_device_limits_stay_on_the_gpu() {
+        let cfg = ModernBertConfig {
+            hidden_size: 64,
+            intermediate_size: 1152,
+            num_hidden_layers: 1,
+            max_position_embeddings: 8192,
+            ..small_test_cfg()
+        };
+        let bytes = build_synthetic_safetensors(&cfg, DType::F32);
+        let load = |gpu| {
+            let store = SafeTensorsStore::from_bytes(bytes.clone()).unwrap();
+            WgpuTextEmbedder::from_store(cfg.clone(), store, BEKKO_EMBED_DIM, gpu).unwrap()
+        };
+        let (mut gpu, mut cpu) = (load(true), load(false));
+        if !gpu.is_gpu() {
+            return; // no graphics card here
+        }
+        // One text over 65535 groups (3640 tokens at this width), then a batch that must run in parts.
+        for (rows, len) in [(1usize, 4000usize), (5, 4000)] {
+            let ids: Vec<Vec<i64>> = (0..rows)
+                .map(|r| (0..len).map(|t| ((t * 7 + r * 13) % 64) as i64).collect())
+                .collect();
+            let mask: Vec<Vec<i64>> = (0..rows).map(|r| vec![1; len - r * 100]).collect();
+            let ids: Vec<Vec<i64>> =
+                ids.into_iter().zip(&mask).map(|(i, m)| i[..m.len()].to_vec()).collect();
+            let on_gpu = gpu.embed_tokens_batch_f32(&ids, &mask).unwrap();
+            assert!(gpu.is_gpu(), "{rows} x {len} tokens fell back to the processor");
+            let on_cpu = cpu.embed_tokens_batch_f32(&ids, &mask).unwrap();
+            for (g, c) in on_gpu.iter().zip(&on_cpu) {
+                let cos: f32 = g.iter().zip(c).map(|(a, b)| a * b).sum();
+                assert!(cos > 0.999, "{rows} x {len}: cosine {cos}");
+            }
         }
     }
 
