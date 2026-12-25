@@ -45,8 +45,6 @@ GPUI_RS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$GPUI_RS_ROOT/.." && pwd)"
 MANIFEST_PATH="$GPUI_RS_ROOT/Cargo.toml"
 TARGET_DIR="$GPUI_RS_ROOT/target"
-HOST_MANIFEST_PATH="$REPO_ROOT/core/native/Cargo.toml"
-HOST_TARGET_DIR="$REPO_ROOT/core/native/target"
 
 if [ "$RELEASE" -eq 1 ]; then
   PROFILE_DIR="release"
@@ -54,7 +52,6 @@ else
   PROFILE_DIR="debug"
 fi
 
-HOST_PROFILE_DIR="$PROFILE_DIR"
 if [ "$FAST" -eq 1 ]; then
   PROFILE_DIR="fast-portable"
 fi
@@ -64,36 +61,26 @@ VENDOR_DIR="$BUNDLE_DIR/vendor"
 
 echo "[bundle-standalone] Profile: $PROFILE_DIR"
 
-# 1. Build zinc-gpui and zinc-host binaries
+# 1. Build zinc-gpui and zinc-host. The app links the host's crate too, so building both here compiles it once.
 if [ "$SKIP_BUILD" -eq 0 ]; then
   CARGO_ARGS=(
     build
     -p zn-gpui-app
     --bin zinc-gpui
+    -p zn-connector-host
+    --bin zinc-host
     --manifest-path "$MANIFEST_PATH"
     --target-dir "$TARGET_DIR"
   )
-  HOST_CARGO_ARGS=(
-    build
-    -p zn-connector-host
-    --bin zinc-host
-    --manifest-path "$HOST_MANIFEST_PATH"
-    --target-dir "$HOST_TARGET_DIR"
-  )
   if [ "$RELEASE" -eq 1 ]; then
     CARGO_ARGS+=(--profile "$PROFILE_DIR")
-    HOST_CARGO_ARGS+=(--release)
   fi
   if [ "$OFFLINE" -eq 1 ]; then
     CARGO_ARGS+=(--offline)
-    HOST_CARGO_ARGS+=(--offline)
   fi
 
   echo "[bundle-standalone] Running: cargo ${CARGO_ARGS[*]}"
   cargo "${CARGO_ARGS[@]}"
-
-  echo "[bundle-standalone] Running: cargo ${HOST_CARGO_ARGS[*]}"
-  cargo "${HOST_CARGO_ARGS[@]}"
 fi
 
 BINARY_SRC="$TARGET_DIR/$PROFILE_DIR/zinc-gpui"
@@ -102,7 +89,7 @@ if [ ! -f "$BINARY_SRC" ]; then
   exit 1
 fi
 
-HOST_BINARY_SRC="$HOST_TARGET_DIR/$HOST_PROFILE_DIR/zinc-host"
+HOST_BINARY_SRC="$TARGET_DIR/$PROFILE_DIR/zinc-host"
 if [ ! -f "$HOST_BINARY_SRC" ]; then
   echo "Error: expected built connector host binary not found at: $HOST_BINARY_SRC" >&2
   exit 1
