@@ -573,7 +573,8 @@ pub fn pubmed_to_item(article: &str) -> Map<String, Value> {
         }
     }
 
-    let ids = xml_blocks(article, "PubmedData")
+    // The article's own ids come first; each paper in its reference list has an `ArticleIdList` too.
+    let ids = xml_blocks(article, "ArticleIdList")
         .into_iter()
         .next()
         .unwrap_or_default();
@@ -1664,6 +1665,23 @@ pub fn extract_and_enrich_html(
     let extracted = extract_html_metadata(html, page_url);
     let mut item = extracted.item.clone();
     let mut enriched_via = None;
+
+    // PubMed's pages cut the abstract short, leave out the page numbers and give only initials for
+    // the authors, so its own record is used instead.
+    if enrich && let Some(pmid) = find_pmid_in_url(page_url) {
+        let opts = NetOptions {
+            retries: 0,
+            ..opts.clone()
+        };
+        if let Ok(Some(mut record)) = fetch_pubmed(http, &pmid, mailto, &opts) {
+            record.insert("libraryCatalog".into(), Value::String("PubMed".into()));
+            return Ok(UrlMetadataResult {
+                item: record,
+                extracted,
+                enriched_via: Some(IdKind::Pmid),
+            });
+        }
+    }
 
     if enrich && !has_complete_html_metadata(&extracted.item) {
         // Best-effort enrichment on sparse pages fails fast rather than sleeping on retries.
@@ -2957,6 +2975,59 @@ mod tests {
 <Abstract><AbstractText Label="OBJECTIVE">To build a chart.</AbstractText><AbstractText Label="METHODS">We measured.</AbstractText></Abstract>
 <AuthorList><Author><LastName>Doe</LastName><ForeName>John</ForeName></Author><Author><CollectiveName>The Fetal Group</CollectiveName></Author></AuthorList><Language>eng</Language></Article></MedlineCitation>
 <PubmedData><ArticleIdList><ArticleId IdType="pubmed">31452104</ArticleId><ArticleId IdType="doi">10.1002/UOG.20123</ArticleId><ArticleId IdType="pmc">PMC7000001</ArticleId></ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>"#;
+
+    /// What a PubMed page says about its article.
+    const PUBMED_PAGE: &str = r#"<html><head><title>Fetal growth: a new chart - PubMed</title>
+<meta name="description" content="To build a ...">
+<meta name="citation_title" content="Fetal growth: a new chart">
+<meta name="citation_authors" content="Doe J;The Fetal Group;">
+<meta name="citation_journal_title" content="Ultrasound in obstetrics & gynecology">
+<meta name="citation_publisher" content="Ultrasound Obstet Gynecol">
+<meta name="citation_volume" content="55"><meta name="citation_issue" content="2">
+<meta name="citation_date" content="02/2020"><meta name="citation_pmid" content="31452104">
+</head><body></body></html>"#;
+
+    #[test]
+    fn a_pubmed_page_is_saved_with_pubmeds_own_record() {
+        let http = MockHttp::new();
+        let save = |url: &str, enrich: bool| {
+            extract_and_enrich_html(&http, PUBMED_PAGE, url, None, &NetOptions::default(), enrich)
+                .unwrap()
+                .item
+        };
+        let item = save("https://pubmed.ncbi.nlm.nih.gov/31452104/?term=growth", true);
+        assert_eq!(item["creators"][0]["lastName"], "Doe");
+        assert_eq!(item["creators"][0]["firstName"], "John");
+        assert_eq!(item["abstractNote"], "OBJECTIVE: To build a chart.\n\nMETHODS: We measured.");
+        assert_eq!(item["pages"], "150-160");
+        assert_eq!(item["libraryCatalog"], "PubMed");
+        assert!(!item.contains_key("publisher"));
+        assert_eq!(http.calls.borrow().len(), 1);
+
+        // Without an answer, the page's own details, with the authors the right way round.
+        for (url, enrich) in [
+            ("https://pubmed.ncbi.nlm.nih.gov/31452104/", false),
+            ("https://pubmed.ncbi.nlm.nih.gov/99999999/", true),
+        ] {
+            let item = save(url, enrich);
+            assert_eq!(item["title"], "Fetal growth: a new chart");
+            assert_eq!(item["creators"][0]["lastName"], "Doe", "{url}");
+            assert_eq!(item["creators"][0]["firstName"], "J");
+            assert_eq!(item["creators"][1]["name"], "The Fetal Group");
+        }
+    }
+
+    #[test]
+    fn a_pubmed_record_takes_no_id_from_its_reference_list() {
+        let refs = r#"<ReferenceList><Reference><ArticleIdList><ArticleId IdType="doi">10.1/other</ArticleId><ArticleId IdType="pmc">PMC1</ArticleId></ArticleIdList></Reference></ReferenceList></PubmedData>"#;
+        let xml = PUBMED_XML
+            .replace(r#"<ArticleId IdType="doi">10.1002/UOG.20123</ArticleId>"#, "")
+            .replace(r#"<ArticleId IdType="pmc">PMC7000001</ArticleId>"#, "")
+            .replace("</PubmedData>", refs);
+        let item = pubmed_to_item(&xml);
+        assert!(!item.contains_key("DOI"));
+        assert_eq!(item["extra"], "PMID: 31452104");
+    }
 
     const ARXIV_XML: &str = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/1706.03762v7</id><published>2017-06-12T17:57:34Z</published>
 <title>Attention Is

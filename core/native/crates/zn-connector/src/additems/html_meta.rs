@@ -1376,6 +1376,29 @@ fn parse_author_name(raw: &str, creator_type: &'static str) -> Option<CreatorEnt
     })
 }
 
+/// An author as PubMed's pages write them: "Lim WS" is W. S. Lim, "Recovery Group" is a group.
+fn pubmed_author(name: &str) -> Option<CreatorEntry> {
+    let creator_type = "author";
+    if name.contains(',') {
+        return parse_author_name(name, creator_type);
+    }
+    Some(match name.rsplit_once(' ') {
+        Some((last, initials))
+            if initials.chars().count() <= 4 && initials.chars().all(char::is_uppercase) =>
+        {
+            CreatorEntry::Person {
+                creator_type,
+                first_name: initials.to_owned(),
+                last_name: last.to_owned(),
+            }
+        }
+        _ => CreatorEntry::Single {
+            creator_type,
+            name: name.to_owned(),
+        },
+    })
+}
+
 fn push_authors_list(target: &mut Vec<CreatorEntry>, raw: &str, creator_type: &'static str) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2645,6 +2668,14 @@ fn extract_highwire(metas: &[MetaTag], base: Option<&ParsedUrl>) -> SourceRecord
                 if let Some(c) = parse_author_name(val, "author") {
                     singular_authors.push(c);
                 }
+            }
+            "citation_authors" if base.is_some_and(|b| b.hostname == "pubmed.ncbi.nlm.nih.gov") => {
+                plural_authors.extend(
+                    val.split(';')
+                        .map(clean_text)
+                        .filter(|name| !name.is_empty())
+                        .filter_map(|name| pubmed_author(&name)),
+                );
             }
             "citation_authors" => {
                 push_authors_list(&mut plural_authors, val, "author");
