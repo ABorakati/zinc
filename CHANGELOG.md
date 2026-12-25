@@ -11,6 +11,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB).
 
 ### Changed
+- **Adding a citation in Word is much faster:** in a 200-citation document, adding a citation that does not renumber the others (such as APA, or Vancouver near the end) now finishes in about a second after you pick it instead of 4 to 10 seconds. Adding one at the very start of a 200-citation numbered document, where all 200 numbers change, now takes about 5 to 6 seconds instead of 9 to 11.
 - **AI search on Linux:** local AI search now runs on the processor instead of the graphics card.
 - **Pointer glow:** the soft glow that follows the pointer over items and sidebar rows is now off, because it redrew the window for every movement of the mouse. Turn it on in **Settings > Appearance > Pointer glow**.
 - **Less work while you move the mouse, scroll and click:** the sidebar, the item list and the item pane are now drawn again only when they change, not whenever anything in the window does.
@@ -20,6 +21,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
 
 ### Fixed
+- **Word proofing and layout settings:** Zinc no longer switches off Word's spelling, grammar and background page layout settings while it updates many citations; if Word was closed during an update, they could stay off; you can switch spelling check back on under File > Options > Proofing.
+- **Hand-edited citations in LibreOffice, WordCraft and Google Docs:** adding a citation or a reference list no longer overwrites a citation you edited by hand without asking.
+- **Hand-edited reference lists in Word:** if you edit or delete an entry in the reference list by hand — or a reviewer adds a tracked insertion inside it — Zinc now asks once whether to keep your changes instead of replacing them without warning.
+- **Tracked citations and undo in Word:** renumbering a citation that someone else inserted with Track Changes on now keeps their tracked insertion, author and date instead of turning it into ordinary text, and pressing Undo once after inserting a citation in the main text now also restores renumbered citations in footnotes and endnotes.
 - **Saving from PubMed:** the browser button now saves the whole abstract, the page numbers and the authors' full names. Before, the abstract was cut short and names could be the wrong way round.
 - **Keyboard focus:** a button without a background, such as the tools button beside the search box, turned solid blue when you reached it with `Tab`, and the search box could do so after `Backspace`. Buttons now get an outline.
 - **Saving from the browser:** Zinc no longer also says "Library updated externally" when the browser adds the PDF or a snapshot to a paper it has just saved.

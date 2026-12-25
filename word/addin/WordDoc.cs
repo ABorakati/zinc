@@ -19,7 +19,7 @@ namespace ZoteroNext.Word
     /// Fields.Add(.., "ADDIN ..") creates a field WITHOUT a result part (text cannot be put inside it), so a field with
     /// a result is created as QUOTE "x" and its code is then replaced.
     /// </summary>
-    internal sealed class WordDoc
+    internal sealed partial class WordDoc
     {
         const int wdFieldEmpty = -1, wdFieldQuote = 35, wdFieldAddin = 81, wdMainTextStory = 1, wdFootnotesStory = 2, wdEndnotesStory = 3;
         const int wdInFieldCode = 44, wdInFieldResult = 45;
@@ -195,6 +195,7 @@ namespace ZoteroNext.Word
         {
             public int Note; public string Story; public int Idx; public string Kind; public string Code; public string Text; public long Pos; public int Rank; public int Start, End;
             public bool Tracked;
+            public bool ResultTracked;
         }
 
         static string KindOf(string code)
@@ -217,7 +218,16 @@ namespace ZoteroNext.Word
         // back on before the call returns, so nothing the user types is ever untracked. New and deleted citations stay
         // tracked: those are the user's edits.
 
+        const int wdRevisionInsert = 1;
         const int wdRevisionDelete = 2;
+        const int wdRevisionMovedFrom = 14;
+        const int wdRevisionMovedTo = 15;
+
+        /// <summary>Revisions that alter text (insert, delete, move); formatting/language revisions do not damage field codes or results.</summary>
+        static bool IsTextRevision(int type)
+        {
+            return type == wdRevisionInsert || type == wdRevisionDelete || type == wdRevisionMovedFrom || type == wdRevisionMovedTo;
+        }
 
         // ---------------------------------------------------------------- locked tracking
         //
@@ -269,6 +279,257 @@ namespace ZoteroNext.Word
             finally { if (was) { try { d.TrackRevisions = true; } catch (Exception e) { Log.Error("could not switch Track Changes back on", e); } } }
         }
 
+        struct TrackedInsert
+        {
+            public string Author;
+            public string DateUtc;
+            public bool WholeField;
+        }
+
+        /// <summary>
+        /// If a citation's entire result sits inside one tracked insertion (e.g. a reviewer inserted the citation with
+        /// Track Changes on), returns its original author, UTC date, and whether the insertion wraps the whole field.
+        /// Accepts any number of formatting revisions alongside that single insertion; any deletion, move, or second
+        /// insertion returns null. Read by index with RevisionBudgetMs cap, never foreach. Never touches Application.UserName.
+        /// </summary>
+        static TrackedInsert? FindTrackedInsertion(object resObj, object codeRangeObj)
+        {
+            try
+            {
+                dynamic res = resObj;
+                dynamic revs = res.Revisions;
+                int n = (int)revs.Count;
+                if (n == 0) return null;
+                int rs = (int)res.Start, re = (int)res.End;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                TrackedInsert? found = null;
+                int foundStart = -1, foundEnd = -1;
+                for (int i = 1; i <= n; i++)
+                {
+                    if (sw.ElapsedMilliseconds > RevisionBudgetMs) return null;
+                    dynamic rev = revs.Item(i);
+                    int type = (int)rev.Type;
+                    if (type == wdRevisionInsert)
+                    {
+                        dynamic rg = rev.Range;
+                        int vs = (int)rg.Start, ve = (int)rg.End;
+                        if (vs > rs || ve < re) return null;
+                        string author = (string)rev.Author;
+                        if (string.IsNullOrEmpty(author)) return null;
+                        string dateUtc = ((DateTime)rev.Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ");
+                        if (found.HasValue)
+                        {
+                            // Word repeats the same field-spanning insertion entry once per run when a formatting revision sits on the field.
+                            if (found.Value.Author == author && found.Value.DateUtc == dateUtc && vs == foundStart && ve == foundEnd) continue;
+                            return null;
+                        }
+                        bool whole = false;
+                        if (codeRangeObj != null)
+                        {
+                            dynamic cr = codeRangeObj;
+                            whole = vs <= (int)cr.Start - 1 && ve >= re + 1;
+                        }
+                        found = new TrackedInsert { Author = author, DateUtc = dateUtc, WholeField = whole };
+                        foundStart = vs; foundEnd = ve;
+                    }
+                    else if (IsTextRevision(type))
+                    {
+                        return null;
+                    }
+                }
+                return found;
+            }
+            catch { return null; }
+        }
+
+        static string XmlEsc(string s)
+        {
+            return (s ?? "").Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;").Replace("'", "&apos;");
+        }
+
+        const int wdStyleTypeCharacter = 2;
+        const int wdColorAutomatic = -16777216;
+        static readonly string[] HighlightNames = {
+            null, "black", "blue", "cyan", "green", "magenta", "red", "yellow", "white",
+            "darkBlue", "darkCyan", "darkGreen", "darkMagenta", "darkRed", "darkYellow", "darkGray", "lightGray"
+        };
+
+        struct RunFormatBase
+        {
+            public string CharStyleName;
+            public string FontName;
+            public float FontSize;
+            public string ColorHex;
+            public string HighlightName;
+        }
+
+        static RunFormatBase ReadRunFormatBase(object resObj)
+        {
+            var fmt = new RunFormatBase
+            {
+                FontName = GetRangeFontName(resObj),
+                FontSize = GetRangeFontSize(resObj),
+            };
+            try
+            {
+                dynamic first = ((dynamic)resObj).Duplicate;
+                first.Collapse(1);
+                first.MoveEnd(1, 1);
+                try
+                {
+                    dynamic st = first.Style;
+                    if (st != null && (int)st.Type == wdStyleTypeCharacter)
+                    {
+                        string name = (string)st.NameLocal;
+                        if (!string.IsNullOrEmpty(name)) fmt.CharStyleName = name;
+                    }
+                }
+                catch { }
+                try
+                {
+                    int col = (int)first.Font.Color;
+                    if (col != wdColorAutomatic && col != (int)wdUndefined)
+                        fmt.ColorHex = string.Format("{0:X2}{1:X2}{2:X2}", col & 0xFF, (col >> 8) & 0xFF, (col >> 16) & 0xFF);
+                }
+                catch { }
+                try
+                {
+                    int hl = (int)first.HighlightColorIndex;
+                    if (hl >= 1 && hl < HighlightNames.Length) fmt.HighlightName = HighlightNames[hl];
+                }
+                catch { }
+            }
+            catch { }
+            return fmt;
+        }
+
+        static string BuildTrackedRunsXml(List<RunSpan> spans, RunFormatBase fmt, string rStyleId)
+        {
+            var sb = new StringBuilder();
+            string rStyleXml = !string.IsNullOrEmpty(rStyleId)
+                ? "<w:rStyle w:val=\"" + XmlEsc(rStyleId) + "\"/>"
+                : "";
+            string rFontsXml = !string.IsNullOrEmpty(fmt.FontName)
+                ? "<w:rFonts w:ascii=\"" + XmlEsc(fmt.FontName) + "\" w:hAnsi=\"" + XmlEsc(fmt.FontName) + "\"/>"
+                : "";
+            string colorXml = !string.IsNullOrEmpty(fmt.ColorHex)
+                ? "<w:color w:val=\"" + fmt.ColorHex + "\"/>"
+                : "";
+            string szXml = fmt.FontSize > 0 && fmt.FontSize != wdUndefined
+                ? "<w:sz w:val=\"" + ((int)Math.Round(fmt.FontSize * 2)) + "\"/>"
+                : "";
+            string hlXml = !string.IsNullOrEmpty(fmt.HighlightName)
+                ? "<w:highlight w:val=\"" + fmt.HighlightName + "\"/>"
+                : "";
+            for (int k = 0; k < spans.Count; k++)
+            {
+                var sp = spans[k];
+                if (sp.Text.Length == 0) continue;
+                // OOXML CT_RPr schema order: rStyle, rFonts, b, i, smallCaps, color, sz, highlight, u, vertAlign.
+                var rpr = new StringBuilder();
+                if (rStyleXml.Length > 0) rpr.Append(rStyleXml);
+                if (rFontsXml.Length > 0) rpr.Append(rFontsXml);
+                if ((sp.Flags & FlagBold) != 0) rpr.Append("<w:b/>");
+                if ((sp.Flags & FlagItalic) != 0) rpr.Append("<w:i/>");
+                if ((sp.Flags & FlagSmallCaps) != 0) rpr.Append("<w:smallCaps/>");
+                if (colorXml.Length > 0) rpr.Append(colorXml);
+                if (szXml.Length > 0) rpr.Append(szXml);
+                if (hlXml.Length > 0) rpr.Append(hlXml);
+                if ((sp.Flags & FlagUnderlineDash) != 0) rpr.Append("<w:u w:val=\"dash\"/>");
+                if ((sp.Flags & FlagSup) != 0) rpr.Append("<w:vertAlign w:val=\"superscript\"/>");
+                else if ((sp.Flags & FlagSub) != 0) rpr.Append("<w:vertAlign w:val=\"subscript\"/>");
+                sb.Append("<w:r>");
+                if (rpr.Length > 0) sb.Append("<w:rPr>").Append(rpr).Append("</w:rPr>");
+                sb.Append("<w:t xml:space=\"preserve\">").Append(XmlEsc(sp.Text)).Append("</w:t></w:r>");
+            }
+            return sb.ToString();
+        }
+
+        static string WrapFlatOpcIns(TrackedInsert ins, string innerRunsXml, string charStyleId, string charStyleName)
+        {
+            string stylesParts = "";
+            if (!string.IsNullOrEmpty(charStyleId) && !string.IsNullOrEmpty(charStyleName))
+            {
+                stylesParts =
+                    "<pkg:part pkg:name=\"/word/_rels/document.xml.rels\" pkg:contentType=\"application/vnd.openxmlformats-package.relationships+xml\"><pkg:xmlData>"
+                    + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                    + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+                    + "</Relationships></pkg:xmlData></pkg:part>"
+                    + "<pkg:part pkg:name=\"/word/styles.xml\" pkg:contentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"><pkg:xmlData>"
+                    + "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+                    + "<w:style w:type=\"character\" w:styleId=\"" + XmlEsc(charStyleId) + "\"><w:name w:val=\"" + XmlEsc(charStyleName) + "\"/></w:style>"
+                    + "</w:styles></pkg:xmlData></pkg:part>";
+            }
+            return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+                + "<?mso-application progid=\"Word.Document\"?>"
+                + "<pkg:package xmlns:pkg=\"http://schemas.microsoft.com/office/2006/xmlPackage\">"
+                + "<pkg:part pkg:name=\"/_rels/.rels\" pkg:contentType=\"application/vnd.openxmlformats-package.relationships+xml\"><pkg:xmlData>"
+                + "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+                + "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+                + "</Relationships></pkg:xmlData></pkg:part>"
+                + stylesParts
+                + "<pkg:part pkg:name=\"/word/document.xml\" pkg:contentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"><pkg:xmlData>"
+                + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p>"
+                + "<w:ins w:id=\"1\" w:author=\"" + XmlEsc(ins.Author) + "\" w:date=\"" + XmlEsc(ins.DateUtc) + "\">"
+                + innerRunsXml
+                + "</w:ins></w:p></w:body></w:document></pkg:xmlData></pkg:part></pkg:package>";
+        }
+
+        /// <summary>
+        /// Replace a tracked-inserted citation via Range.InsertXML carrying the original author, date, direct run
+        /// formatting (font, size, colour, highlight) and character style so the suggestion stays intact without ever
+        /// touching Word's user-name settings. Called inside Untracked. Returns false if InsertXML cannot handle the
+        /// citation (caller falls back to ordinary rewrite).
+        /// </summary>
+        static bool TryWriteTrackedInsertXml(object fObj, object codeRangeObj, object resObj, TrackedInsert ins, string wrappedCode, string existingCode, List<RunSpan> spans)
+        {
+            // Multi-paragraph citations are rare; keep InsertXML strictly single-paragraph so no extra paragraph is introduced.
+            if (spans.Any(s => s.Text.IndexOf('\r') >= 0 || s.Text.IndexOf('\n') >= 0)) return false;
+            try
+            {
+                dynamic res = resObj;
+                var fmt = ReadRunFormatBase(resObj);
+                string rStyleId = !string.IsNullOrEmpty(fmt.CharStyleName) ? Regex.Replace(fmt.CharStyleName, @"\s+", "") : null;
+                string runsXml = BuildTrackedRunsXml(spans, fmt, rStyleId);
+                if (ins.WholeField && codeRangeObj != null)
+                {
+                    dynamic cr = codeRangeObj;
+                    string codeText = wrappedCode ?? existingCode;
+                    string fieldXml =
+                        "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
+                        + "<w:r><w:instrText xml:space=\"preserve\">" + XmlEsc(codeText) + "</w:instrText></w:r>"
+                        + "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>"
+                        + runsXml
+                        + "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>";
+                    dynamic whole = res.Duplicate;
+                    whole.SetRange((int)cr.Start - 1, (int)res.End + 1);
+                    whole.InsertXML(WrapFlatOpcIns(ins, fieldXml, rStyleId, fmt.CharStyleName));
+                    return true;
+                }
+                if (wrappedCode != null && codeRangeObj != null) ((dynamic)codeRangeObj).Text = wrappedCode;
+                res.InsertXML(WrapFlatOpcIns(ins, runsXml, rStyleId, fmt.CharStyleName));
+                return true;
+            }
+            catch (Exception e)
+            {
+                Log.Error("InsertXML for tracked citation failed; falling back to ordinary rewrite", e);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Group story writes so no story is revisited after another within one UndoRecord (revisiting main after editing
+        /// footnotes/endnotes causes Word to drop the footnote/endnote undo entries on Undo(1)).
+        /// </summary>
+        static int StoryWriteRank(string story, string firstStory)
+        {
+            string first = firstStory ?? "main";
+            if (story == first) return 0;
+            if (story == "main") return 1;
+            if (story == "fn") return 2;
+            return 3;
+        }
+
         /// <summary>
         /// The tracked changes of one field's range as [start, end, type], or null when there are none. Never asked of a
         /// whole story: each change costs Word real work (a manuscript under review held 352: 33 s from another process).
@@ -300,7 +561,12 @@ namespace ZoteroNext.Word
                 }
                 return list.Count == 0 ? null : list;
             }
-            catch { RevisionReadsCut++; return null; }
+            catch (Exception ex)
+            {
+                RevisionReadsCut++;
+                Log.Write("tracked changes: failed reading revisions in one field: " + ex.Message);
+                return null;
+            }
         }
 
         /// <summary>Counts reads of a field's tracked changes that stopped early or failed: a scan that saw one cannot vouch for the document.</summary>
@@ -322,10 +588,10 @@ namespace ZoteroNext.Word
             var cut = new List<int[]>();
             foreach (var r in revs)
             {
-                int s = r[0], e = r[1];
+                int s = r[0], e = r[1], type = r[2];
                 if (e <= rs || s >= re) continue;
-                if (s >= rs && e <= re) contained = true;
-                if (r[2] != wdRevisionDelete) continue;
+                if (s >= rs && e <= re && IsTextRevision(type)) contained = true;
+                if (type != wdRevisionDelete) continue;
                 if (s <= rs && e >= re) { wholeDeleted = true; continue; }
                 cut.Add(new[] { Math.Max(s, rs) - rs, Math.Min(e, re) - rs });
             }
@@ -352,7 +618,7 @@ namespace ZoteroNext.Word
         // change sits on a paragraph mark, often the last one, just after the field's end. Deleting that mark (and those
         // inside the result, which a rewrite of the result replaces) with tracking off does.
 
-        const int wdRevisionInsert = 1;
+        // tracked formatting change on the bibliography's paragraphs (see BibliographyNeedsRebuild below).
 
         /// <summary>
         /// The whole paragraphs a field occupies, as [start, end]: from the start of the paragraph its code begins in to the
@@ -455,6 +721,7 @@ namespace ZoteroNext.Word
                 var kind = KindOf(code);
                 if (kind == null) continue;
                 bool tracked = false;
+                bool resultTracked = false;
                 string text = ""; int s = 0, e = 0;
                 try
                 {
@@ -478,15 +745,15 @@ namespace ZoteroNext.Word
                     }
                     text = (string)res.Text ?? ""; s = cs - 1;
                     e = re + 1;
-                    // a renumbering an older tracked refresh left in the result ("16" deleted, "15" inserted) is flagged as
-                    // well, so the next refresh writes the result back clean (the result's start is needed only then)
-                    if (revs != null) { bool c, w; text = FinalText(text, (int)res.Start, re, revs, out c, out w); tracked = tracked || c; }
+                    // a renumbering an older tracked refresh left in the result ("16" deleted, "15" inserted) is flagged
+                    // separately from code damage so frozen/kept fields do not rewrite their code on every refresh
+                    if (revs != null) { bool c, w; text = FinalText(text, (int)res.Start, re, revs, out c, out w); resultTracked = c; }
                 }
                 catch { }
                 // tracked formatting changes on the bibliography's paragraphs: flagged, so the refresh rewrites it, and the
                 // rewrite rebuilds it without them (see BibliographyNeedsRebuild)
-                if (kind == "bibl" && checkBibl && !tracked) { try { tracked = BibliographyNeedsRebuild(f); } catch { } }
-                list.Add(new Entry { Story = story, Idx = i, Kind = kind, Code = code.Trim(), Text = text, Start = s, End = e, Pos = posOf(s), Tracked = tracked });
+                if (kind == "bibl" && checkBibl && !resultTracked) { try { resultTracked = BibliographyNeedsRebuild(f); } catch { } }
+                list.Add(new Entry { Story = story, Idx = i, Kind = kind, Code = code.Trim(), Text = text, Start = s, End = e, Pos = posOf(s), Tracked = tracked, ResultTracked = resultTracked });
             }
             return list;
         }
@@ -598,8 +865,8 @@ namespace ZoteroNext.Word
             foreach (var e in all) if (e.Story == "main") { var slot = FieldOrder.Place(true, e.Start, null); e.Pos = slot.Pos; e.Rank = slot.Rank; }
             // every field looked at and none damaged: later refreshes need not ask again (a document with no tracked
             // changes at all was not looked at, needs no lookups anyway, and is left unmarked)
-            if (checkTracked && _scanCheckedTracked && RevisionReadsCut == cut && !all.Any(e => e.Tracked)) MarkTrackChecked(d);
-            return FieldOrder.Sort(all, e => e.Pos, e => e.Rank).Select(e => Json.Map("story", e.Story, "idx", e.Idx, "kind", e.Kind, "code", e.Code, "text", e.Text, "start", e.Start, "end", e.End, "note", e.Note, "tracked", e.Tracked)).ToList();
+            if (checkTracked && _scanCheckedTracked && RevisionReadsCut == cut && !all.Any(e => e.Tracked || e.ResultTracked)) MarkTrackChecked(d);
+            return FieldOrder.Sort(all, e => e.Pos, e => e.Rank).Select(e => Json.Map("story", e.Story, "idx", e.Idx, "kind", e.Kind, "code", e.Code, "text", e.Text, "start", e.Start, "end", e.End, "note", e.Note, "tracked", e.Tracked, "resultTracked", e.ResultTracked)).ToList();
         }
 
         dynamic StoryFields(string story)
@@ -1046,6 +1313,7 @@ namespace ZoteroNext.Word
                 dynamic at = prev.Result.Duplicate;
                 at.SetRange(pos, pos);
                 dynamic added = NewField((object)at, code, runs);
+                if (_depth > 0 && _batchStory == null) _batchStory = afterStory;
                 int place = asRead ? IndexOf((object)added, afterStory) : 0;
                 return place > 0 ? Json.Map("ok", true, "story", afterStory, "idx", place) : Json.Map("ok", true, "story", afterStory);
             }
@@ -1072,6 +1340,8 @@ namespace ZoteroNext.Word
                     throw new InvalidOperationException("Move the cursor to the document body, a footnote, or an endnote before inserting a citation or bibliography.");
                 range = sel.Range;
             }
+            // collapse before checking whether the insertion point lies inside a field (a selection can start outside and end inside)
+            range.Collapse(0);
             if ((bool)range.Information(wdInFieldResult) || (bool)range.Information(wdInFieldCode))
             {
                 // never nest: continue after the field the cursor is in
@@ -1081,13 +1351,11 @@ namespace ZoteroNext.Word
             }
             if (kind == "bibl")
             {
-                range.Collapse(0);
                 range.InsertParagraphAfter();
                 range.Collapse(0);
             }
             else
             {
-                range.Collapse(0);
                 if ((footnote || endnote) && storyType == wdMainTextStory)
                 {
                     dynamic nt = footnote ? d.Footnotes.Add(range) : d.Endnotes.Add(range);
@@ -1109,6 +1377,7 @@ namespace ZoteroNext.Word
             }
             int st = storyType;
             string story = st == wdMainTextStory ? (footnote ? "fn" : (endnote ? "en" : "main")) : (st == wdFootnotesStory ? "fn" : "en");
+            if (_depth > 0 && _batchStory == null) _batchStory = story;
             if (sel != null && st == wdMainTextStory && !footnote && !endnote) { try { sel.SetRange(endPos, endPos); } catch { } }
             // in a note that was already there the note's number is not at hand: the caller reads the fields
             int idx = unchanged && (story == "main" || note > 0) ? IndexOf((object)f, story) : 0;
@@ -1248,19 +1517,23 @@ namespace ZoteroNext.Word
             return story;
         }
 
-        /// <summary>Position just after the field that contains position pos in the story, or -1.</summary>
+        /// <summary>Position just after the field that position pos is strictly inside of, or -1. Directly before or after
+        /// a field is outside it: that is where the user put the cursor (Word's "in a field code" is true at the start).</summary>
         int FieldEndAround(dynamic d, int storyType, int pos)
         {
             try
             {
                 dynamic story = storyType == wdMainTextStory ? d.Content : StoryOf((object)Sel);
                 dynamic before = story.Duplicate; before.SetRange(story.Start, pos);
-                int idx = (int)before.Fields.Count + 1;
-                for (int i = Math.Max(1, idx - 1); i <= idx + 1 && i <= (int)story.Fields.Count; i++)
+                int count = (int)story.Fields.Count;
+                int idx = Math.Min((int)before.Fields.Count + 1, count);
+                // a range ending in a table takes in the rest of its row, so before.Fields.Count can overshoot: step back
+                for (int i = Math.Min(count, idx + 1); i >= 1; i--)
                 {
                     dynamic f = story.Fields.Item(i);
                     int s = (int)f.Code.Start - 1, e = (int)f.Result.End + 1;
-                    if (pos >= s && pos <= e) return e;
+                    if (pos > s && pos < e) return e;
+                    if (e <= pos && i < idx - 1) break;
                 }
             }
             catch { }
@@ -1285,6 +1558,7 @@ namespace ZoteroNext.Word
 
         sealed class FieldWrite
         {
+            public string Story;
             public object Field;
             public object CodeRange;
             public string ExistingCode;
@@ -1370,15 +1644,27 @@ namespace ZoteroNext.Word
                 object checkedField = (object)CheckField(f, r, out kind, out codeRange, out existingCode);
                 bool hasRevs;
                 storyHasRevs.TryGetValue(story, out hasRevs);
-                todo.Add(new FieldWrite { Field = checkedField, CodeRange = codeRange, ExistingCode = existingCode, Kind = kind, StoryHasRevs = hasRevs, Item = it });
+                todo.Add(new FieldWrite { Story = story, Field = checkedField, CodeRange = codeRange, ExistingCode = existingCode, Kind = kind, StoryHasRevs = hasRevs, Item = it });
             }
             foreach (var t in todo) PrepareText(t);
+            // Keep each story contiguous within the UndoRecord so Word's single Undo restores footnote/endnote edits too.
+            var ordered = todo.OrderBy(t => StoryWriteRank(t.Story, _batchStory)).ToList();
             Untracked((object)d, () =>
             {
-                foreach (var t in todo)
+                foreach (var t in ordered)
                 {
                     if (t.Result == null) { WriteField((object)d, t.Field, t.Item, t.Kind, t.CodeRange, t.ExistingCode, t.StoryHasRevs); continue; }
                     string wrapped = CodeToWrite(t.Item, t.ExistingCode, t.StoryHasRevs);
+                    if (t.StoryHasRevs && t.Kind != "bibl")
+                    {
+                        var ins = FindTrackedInsertion(t.Result, t.CodeRange);
+                        if (ins.HasValue)
+                        {
+                            List<RunSpan> spans; int styled; bool one; byte fl;
+                            ParseRuns(Json.Arr(Json.Get(t.Item, "runs")), out spans, out styled, out one, out fl);
+                            if (TryWriteTrackedInsertXml(t.Field, t.CodeRange, t.Result, ins.Value, wrapped, t.ExistingCode, spans)) continue;
+                        }
+                    }
                     if (wrapped != null) ((dynamic)t.CodeRange).Text = wrapped;
                     ((dynamic)t.Result).Text = t.Text;
                 }
@@ -1420,6 +1706,17 @@ namespace ZoteroNext.Word
                     else { if (writeCode) codeRange.Text = wrapped; SetResult(fObj, runs, isBibl: true); }
                     ApplyBibliographyFormat(docObj, fObj, Json.Obj(Json.Get(p, "format")), Json.Obj(Json.Get(p, "styleFormat")));
                     return;
+                }
+                if (storyHasRevs)
+                {
+                    object resObj = (object)f.Result;
+                    var ins = FindTrackedInsertion(resObj, codeRangeObj);
+                    if (ins.HasValue)
+                    {
+                        List<RunSpan> spans; int styled; bool one; byte fl;
+                        ParseRuns(runs, out spans, out styled, out one, out fl);
+                        if (TryWriteTrackedInsertXml(fObj, codeRangeObj, resObj, ins.Value, wrapped, existingCode, spans)) return;
+                    }
                 }
                 if (writeCode) codeRange.Text = wrapped;
                 SetResult(fObj, runs, isBibl: false);
@@ -1476,11 +1773,146 @@ namespace ZoteroNext.Word
             dynamic f = fObj;
             dynamic style = BibliographyStyle(d);
             if (styleFormat != null && style != null) SetBibliographyStyleFormat(style, styleFormat);
-            dynamic res = f.Result;
-            try { if (style != null) res.Style = style; } catch (Exception e) { Log.Error("could not give the bibliography its style", e); }
+            ApplyBibliographyRangeStyle(docObj, (object)f.Result, style);
+        }
+
+        static void ApplyBibliographyRangeStyle(object docObj, object rangeObj, object styleObj = null)
+        {
+            dynamic d = docObj;
+            dynamic range = rangeObj;
+            dynamic style = styleObj ?? BibliographyStyle(d);
+            try { if (style != null) range.Style = style; } catch (Exception e) { Log.Error("could not give the bibliography its style", e); }
             // no direct paragraph formatting (older add-ins put a fixed hanging indent and spacing on every entry): the style's
             // format shows through, as in a document Zotero wrote
-            try { res.Paragraphs.Reset(); } catch { }
+            try { range.Paragraphs.Reset(); } catch { }
+        }
+
+        /// <summary>Apply parsed character formatting to an already-written range (explicitly clearing inherited effects first).</summary>
+        static void FormatRangeRuns(object rangeObj, List<RunSpan> spans, int styledCount, bool oneStyle, byte uniformFlags)
+        {
+            dynamic range = rangeObj;
+            if (oneStyle)
+            {
+                ApplyUniformFont((object)range.Font, uniformFlags);
+                return;
+            }
+            ApplyUniformFont((object)range.Font, 0);
+            int start = (int)range.Start;
+            dynamic r = null;
+            for (int k = 0; k < spans.Count; k++)
+            {
+                var sp = spans[k];
+                if (sp.Text.Length == 0 || sp.Flags == 0) continue;
+                if (r == null) r = range.Duplicate;
+                r.SetRange(start + sp.Offset, start + sp.Offset + sp.Text.Length);
+                if ((sp.Flags & (FlagSup | FlagSub | FlagSmallCaps | FlagUnderlineDash)) == 0)
+                {
+                    if ((sp.Flags & FlagItalic) != 0) r.Italic = 1;
+                    if ((sp.Flags & FlagBold) != 0) r.Bold = 1;
+                }
+                else
+                {
+                    dynamic rf = r.Font;
+                    if ((sp.Flags & FlagItalic) != 0) rf.Italic = 1;
+                    if ((sp.Flags & FlagBold) != 0) rf.Bold = 1;
+                    if ((sp.Flags & FlagSup) != 0) rf.Superscript = 1;
+                    if ((sp.Flags & FlagSub) != 0) rf.Subscript = 1;
+                    if ((sp.Flags & FlagSmallCaps) != 0) rf.SmallCaps = 1;
+                    if ((sp.Flags & FlagUnderlineDash) != 0) rf.Underline = wdUnderlineDash;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Replace one contiguous range of entries [start, start + removed) inside a bibliography field result with
+        /// `entries`, leaving all other paragraphs untouched. Returns false if the field's paragraph count does not match
+        /// `total` or the result boundary moved unexpectedly (caller falls back to rewriting the whole result). Run inside Untracked.
+        /// </summary>
+        bool EditBibliographyRange(object docObj, object fieldObj, Dictionary<string, object> edit)
+        {
+            int start = Json.Int(edit, "start", -1);
+            int removed = Json.Int(edit, "removed", -1);
+            int total = Json.Int(edit, "total", -1);
+            var rawEntries = Json.Arr(Json.Get(edit, "entries"));
+            if (total < 1 || start < 0 || removed < 0 || start + removed > total || removed >= total) return false;
+            if (rawEntries.Length == 0 && removed == 0) return false;
+            if (total - removed + rawEntries.Length < 1) return false;
+            // When most of a large list is replaced (e.g. renumbering Vancouver from #1), full-list SetResult is faster.
+            if (total > 20 && removed * 2 >= total) return false;
+
+            // Flatten entry run arrays into one combined run list separated by \r.
+            var combined = new List<object>();
+            for (int e = 0; e < rawEntries.Length; e++)
+            {
+                if (e > 0) combined.Add(Json.Map("t", "\r"));
+                var entryRuns = Json.Arr(rawEntries[e]);
+                for (int j = 0; j < entryRuns.Length; j++) combined.Add(entryRuns[j]);
+            }
+            List<RunSpan> spans = null; int styledCount = 0; bool oneStyle = true; byte uniformFlags = 0;
+            string text = combined.Count > 0 ? ParseRuns(combined.ToArray(), out spans, out styledCount, out oneStyle, out uniformFlags) : "";
+            // Very many styled runs in one range (rare: numbered style with italics renumbering dozens of entries): whole-list RTF is faster.
+            if (styledCount > 40) return false;
+
+            dynamic d = docObj, f = fieldObj, res = f.Result;
+            dynamic paras = res.Paragraphs;
+            if ((int)paras.Count != total) return false;
+            int resStart = (int)res.Start, resEnd = (int)res.End;
+
+            Func<int, int> entryStart = idx => idx == 0 ? resStart : (int)paras.Item(idx + 1).Range.Start;
+            Func<int, int> entryEnd = idx => idx == total - 1 ? resEnd : (int)paras.Item(idx + 1).Range.End - 1;
+
+            // Pure delete.
+            if (rawEntries.Length == 0)
+            {
+                int delStart = start + removed < total ? entryStart(start) : entryEnd(start - 1);
+                int delEnd = start + removed < total ? entryStart(start + removed) : resEnd;
+                dynamic r = res.Duplicate;
+                r.SetRange(delStart, delEnd);
+                r.Text = "";
+                return (int)f.Result.End == resEnd - (delEnd - delStart);
+            }
+
+            dynamic written = res.Duplicate;
+            int expectedEnd;
+            if (removed == 0 && start == 0)
+            {
+                // Insert before first entry; InsertBefore keeps the new text inside f.Result.
+                res.InsertBefore(text + "\r");
+                written.SetRange(resStart, resStart + text.Length);
+                expectedEnd = resEnd + text.Length + 1;
+            }
+            else if (removed == 0 && start == total)
+            {
+                // Append after last entry; InsertAfter keeps the new text inside f.Result.
+                res.InsertAfter("\r" + text);
+                written.SetRange(resEnd + 1, resEnd + 1 + text.Length);
+                expectedEnd = resEnd + text.Length + 1;
+            }
+            else if (removed == 0)
+            {
+                int at = entryStart(start);
+                dynamic r = res.Duplicate;
+                r.SetRange(at, at);
+                r.Text = text + "\r";
+                written.SetRange(at, at + text.Length);
+                expectedEnd = resEnd + text.Length + 1;
+            }
+            else
+            {
+                int repStart = entryStart(start);
+                int repEnd = entryEnd(start + removed - 1);
+                dynamic r = res.Duplicate;
+                r.SetRange(repStart, repEnd);
+                r.Text = text;
+                written.SetRange(repStart, repStart + text.Length);
+                expectedEnd = resEnd - (repEnd - repStart) + text.Length;
+            }
+
+            if ((int)f.Result.End != expectedEnd) return false;
+            // Apply Bibliography style BEFORE direct character effects so Word does not strip italics on an entry.
+            ApplyBibliographyRangeStyle(docObj, (object)written);
+            FormatRangeRuns((object)written, spans, styledCount, oneStyle, uniformFlags);
+            return true;
         }
 
         /// <summary>The document's Bibliography paragraph style, made when the template has none (as Zotero does).</summary>
@@ -1698,9 +2130,14 @@ namespace ZoteroNext.Word
         static int _activeBatches;
         dynamic _undo;
         dynamic _batchView;
-        bool _restoreFieldCodes, _restoreSpell, _restoreGrammar, _restorePagination;
+        string _batchStory;
+        bool _restoreFieldCodes;
+        bool _layoutPaused;
         int _restoreViewType;
         int _depth;
+
+        /// <summary>Above this many fields in one write, pausing layout saves more than switching the view and back costs.</summary>
+        const int ManyWrites = 10;
 
         /// <summary>True while this WordDoc is inside an open Begin/End batch.</summary>
         public bool InBatch { get { return _depth > 0; } }
@@ -1708,7 +2145,8 @@ namespace ZoteroNext.Word
         /// <summary>True while any WordDoc instance in this process (sidebar or MCP) holds an open Begin/End batch.</summary>
         public static bool AnyBatchOpen { get { return Volatile.Read(ref _activeBatches) > 0; } }
 
-        /// <summary>Start a batch: one Undo step, no screen flicker, and paused layout/proofing. Calls nest; only the outermost one acts.</summary>
+        /// <summary>Start a batch: one Undo step, no screen flicker, and paused layout. Calls nest; only the outermost one acts.
+        /// p.keepView: layout is paused only once the batch turns out to write many fields (<see cref="PauseLayout"/>).</summary>
         public object Begin(Dictionary<string, object> p)
         {
             if (_depth++ == 0)
@@ -1718,19 +2156,8 @@ namespace ZoteroNext.Word
                 if (trace) Log.Write("begin: screen updating off");
                 try { _app.ScreenUpdating = false; } catch { }
 
-                // Pause view/layout/proofing work while many fields are rewritten: ScreenUpdating=false stops painting but
-                // not Print Layout repagination or background spell/grammar checks. Each property is guarded so a missing
-                // window (invisible Word in tests) or protected view never breaks the batch.
-                dynamic win = null;
                 dynamic view = null;
-                try
-                {
-                    if ((int)_app.Windows.Count > 0)
-                    {
-                        win = Window;
-                        if (win != null) view = win.View;
-                    }
-                }
+                try { if ((int)_app.Windows.Count > 0) view = Window.View; }
                 catch { }
                 _batchView = view;
                 if (view != null)
@@ -1740,27 +2167,8 @@ namespace ZoteroNext.Word
                         if ((bool)view.ShowFieldCodes) { view.ShowFieldCodes = false; _restoreFieldCodes = true; }
                     }
                     catch { }
-                    try
-                    {
-                        // Switching Print Layout to Draft view kicks Selection out of footnotes, endnotes, headers,
-                        // footers, text boxes, and comments back into wdMainTextStory, so only switch from the main story.
-                        int vt = (int)view.Type;
-                        if (vt == wdPrintView && (int)win.Selection.StoryType == wdMainTextStory)
-                        {
-                            view.Type = wdNormalView;
-                            _restoreViewType = vt;
-                        }
-                    }
-                    catch { }
                 }
-                dynamic opts = null;
-                try { opts = _app.Options; } catch { }
-                if (opts != null)
-                {
-                    try { if ((bool)opts.Pagination) { opts.Pagination = false; _restorePagination = true; } } catch { }
-                    try { if ((bool)opts.CheckSpellingAsYouType) { opts.CheckSpellingAsYouType = false; _restoreSpell = true; } } catch { }
-                    try { if ((bool)opts.CheckGrammarAsYouType) { opts.CheckGrammarAsYouType = false; _restoreGrammar = true; } } catch { }
-                }
+                if (!Json.Bool(p, "keepView")) PauseLayout();
 
                 if (trace) Log.Write("begin: undo record");
                 if (Environment.GetEnvironmentVariable("ZN_NO_UNDO") != "1")
@@ -1768,6 +2176,33 @@ namespace ZoteroNext.Word
                 if (trace) Log.Write("begin: done");
             }
             return Json.Map("ok", true);
+        }
+
+        /// <summary>
+        /// Pause view/layout work while many fields are rewritten: ScreenUpdating=false stops painting but not Print Layout
+        /// repagination. Never touches Word's global Options (spelling, grammar, pagination) so a crash or kill cannot leave
+        /// the user's saved settings off. Guarded so a missing window or protected view never breaks the batch. End() restores.
+        /// </summary>
+        void PauseLayout()
+        {
+            if (_depth == 0 || _layoutPaused) return;
+            _layoutPaused = true;
+            dynamic view = _batchView;
+            if (view != null)
+            {
+                try
+                {
+                    // Switching Print Layout to Draft view kicks Selection out of footnotes, endnotes, headers,
+                    // footers, text boxes, and comments back into wdMainTextStory, so only switch from the main story.
+                    int vt = (int)view.Type;
+                    if (vt == wdPrintView && (int)Window.Selection.StoryType == wdMainTextStory)
+                    {
+                        view.Type = wdNormalView;
+                        _restoreViewType = vt;
+                    }
+                }
+                catch { }
+            }
         }
 
         public object End()
@@ -1779,21 +2214,8 @@ namespace ZoteroNext.Word
                     dynamic undo = _undo; _undo = null;
                     if (undo != null) { try { undo.EndCustomRecord(); } catch { } }
 
-                    bool rPag = _restorePagination; _restorePagination = false;
-                    bool rGram = _restoreGrammar; _restoreGrammar = false;
-                    bool rSpell = _restoreSpell; _restoreSpell = false;
-                    if (rPag || rGram || rSpell)
-                    {
-                        dynamic opts = null;
-                        try { opts = _app.Options; } catch { }
-                        if (opts != null)
-                        {
-                            if (rPag) { try { opts.Pagination = true; } catch { } }
-                            if (rGram) { try { opts.CheckGrammarAsYouType = true; } catch { } }
-                            if (rSpell) { try { opts.CheckSpellingAsYouType = true; } catch { } }
-                        }
-                    }
-
+                    _layoutPaused = false;
+                    _batchStory = null;
                     dynamic view = _batchView; _batchView = null;
                     int rViewType = _restoreViewType; _restoreViewType = 0;
                     bool rCodes = _restoreFieldCodes; _restoreFieldCodes = false;

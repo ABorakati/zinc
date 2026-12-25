@@ -95,6 +95,7 @@ const allSuites: Suite[] = [
 	{ name: "core flow", file: "test/word-e2e.test.ts", needsDb: true },
 	{ name: "Track Changes and notes", file: "test/word-track.test.ts" },
 	{ name: "tracked edits, ibid, tables", file: "test/word-e2e-coverage.test.ts" },
+	{ name: "fast insert structure", file: "test/word-e2e-structure.test.ts" },
 	{ name: "MCP agent", file: "test/mcp-e2e.test.ts", needsDb: true },
 	...engines.map((e) => ({ name: `same as Zotero (${e})`, file: "test/word-e2e-identical.test.ts", env: { ZN_CITE_ENGINE: e } })),
 ];

@@ -11,6 +11,7 @@ import {
 	isDelayedFormatted,
 	itemUri,
 	jsonEqual,
+	listFingerprint,
 	markRunsDelayed,
 	newCitationID,
 	numericId,
@@ -23,6 +24,15 @@ import {
 	uriToKey,
 	wrapDelayedRtf,
 } from "../src/fields";
+
+test("the reference list fingerprint ignores breaks and hyphen forms, and matches Zinc's", () => {
+	// the same vector as zn-zport's integration.rs: both write these documents
+	const shown = "1.\tSmith J. A study\u2011title \u2013 pp.\u00a01\u00ad-9.\r2.\u000bMüller Ω. Ein Titel\u001e2.";
+	expect(listFingerprint(shown)).toBe("50:0e6cb86317b4cbcb");
+	expect(listFingerprint("1. Smith J. A study-title - pp. 1-9. 2. Müller Ω. Ein Titel-2.")).toBe("50:0e6cb86317b4cbcb");
+	expect(listFingerprint("{Bibliography}")).toBeNull();
+	expect(listFingerprint(" \r\t")).toBeNull();
+});
 
 const sample = {
 	citationID: "a1B2c3D4",

@@ -315,7 +315,7 @@ describe("compatibility with the field codes and preferences real Zotero writes"
 		expect(d.citationItems[0].id).toBe(9);
 		expect(d.citationItems[0].locator).toBe("7");
 		expect(d.schema).toBe(zot.schema);
-		expect(host.fields[1].code).toBe('ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY');
+		expect(host.fields[1].code).toStartWith('ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[],"zincText":"');
 		expect(host.fields[1].text).toContain("Machine perfusion");
 		// Zotero's own prefs (session, automatic abbreviations) are kept
 		expect(host.prefsXml).toContain('<session id="mAGnqnH1"/>');
@@ -335,5 +335,30 @@ describe("compatibility with the field codes and preferences real Zotero writes"
 		expect(host.fields.length).toBe(0);
 		expect(host.unlinked.map((u: any) => u.text)).toContain("(1)");
 		expect(host.prefsXml).toBe(prefs);
+	});
+
+	test("a wrong hasBibliography preference does no harm in either direction and is corrected on insert", async () => {
+		// Case 1: hasBibliography="1" with no bibliography field (e.g. after Ctrl+Z of Insert bibliography)
+		const prefsTrue =
+			'<data data-version="3" zotero-version="7.0.11"><session id="s1"/><style id="http://www.zotero.org/styles/vancouver" locale="en-US" hasBibliography="1" bibliographyStyleHasBeenSet="0"/><prefs><pref name="fieldType" value="Field"/><pref name="automaticJournalAbbreviations" value="false"/><pref name="noteType" value="0"/></prefs></data>';
+		const { app: a1, host: h1 } = setup([], prefsTrue);
+		await a1.init();
+		const r1 = await a1.insertCitation([(await a1.pickFromKey("AAAA1111"))!]);
+		expect(r1.citations).toBe(1);
+		expect(r1.bibliographies).toBe(0);
+		expect(h1.fields.map((f: any) => f.text)).toEqual(["(1)"]);
+		expect(parsePrefsXml(h1.prefsXml)!.hasBibliography).toBe(false);
+
+		// Case 2: hasBibliography="0" while a bibliography field is present in the document
+		const { app: a2, host: h2 } = setup();
+		await a2.init();
+		await a2.insertCitation([(await a2.pickFromKey("AAAA1111"))!]);
+		await a2.insertBibliography();
+		await h2.call("doc.setPrefs", { xml: h2.prefsXml!.replace('hasBibliography="1"', 'hasBibliography="0"') });
+		expect(parsePrefsXml(h2.prefsXml)!.hasBibliography).toBe(false);
+		const r2 = await a2.insertCitation([(await a2.pickFromKey("BBBB2222"))!]);
+		expect(r2.bibliographies).toBe(1);
+		expect(h2.fields.find((f: any) => f.kind === "bibl")!.text).toContain("Machine perfusion");
+		expect(parsePrefsXml(h2.prefsXml)!.hasBibliography).toBe(true);
 	});
 });

@@ -243,7 +243,7 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
     let slot = slot_for(ctx.ui_selection);
     let fmt = AppFormatter::for_request(ctx);
     if matches!(route, Route::Prepare) {
-        return Some(handle_prepare(ctx, &slot.sessions, req));
+        return Some(handle_prepare(ctx, &slot, req));
     }
     {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -661,6 +661,16 @@ impl IntegrationSessions {
         true
     }
 
+    fn ready_bibliography(
+        &self,
+        key: &CiteSessionKey,
+    ) -> Option<(Option<String>, Option<BibliographyDetail>)> {
+        let inner = self.lock_inner();
+        let rec = inner.records.get(key)?;
+        rec.bibliography_ready
+            .then(|| (rec.bibliography.clone(), rec.bibliography_detail.clone()))
+    }
+
     #[cfg(test)]
     fn has_record(&self, key: &CiteSessionKey) -> bool {
         self.lock_inner().records.contains_key(key)
@@ -670,9 +680,22 @@ impl IntegrationSessions {
 /// Start opening a document's citation session on a background thread using the same field and
 /// library resolution as a real command. Returns `true` if a background open started, or `false`
 /// if one is already open, already in progress, or there is no file-backed library.
+#[cfg(test)]
 pub(crate) fn prepare_session(
     rt: Arc<CiteRuntime>,
     sessions: Arc<IntegrationSessions>,
+    db_path: Option<String>,
+    doc_id: String,
+    prefs_xml: String,
+    fields: Vec<WireField>,
+) -> bool {
+    prepare_session_inner(rt, sessions, None, db_path, doc_id, prefs_xml, fields)
+}
+
+fn prepare_session_inner(
+    rt: Arc<CiteRuntime>,
+    sessions: Arc<IntegrationSessions>,
+    slot: Option<Weak<SlotState>>,
     db_path: Option<String>,
     doc_id: String,
     prefs_xml: String,
@@ -695,6 +718,22 @@ pub(crate) fn prepare_session(
     let locale_opt = (!locale_clean.is_empty()).then_some(locale_clean.as_str());
     let key = integration_session_key(&doc_id, &style, locale_opt);
     if !sessions.try_begin_prepare(&key) {
+        // Session already open (e.g. bibliography inserted after an earlier citation): still seed DocCopies
+        // from its cached bibliography when there are no custom/omitted bibliography overrides.
+        if let Some(slot) = slot.and_then(|w| w.upgrade())
+            && let Some((bib_str, detail)) = sessions.ready_bibliography(&key)
+        {
+            let bib = bibliography_of_parts(
+                bib_str.as_deref(),
+                detail.as_ref(),
+                &[],
+                &BTreeMap::new(),
+            );
+            let mut shared = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            shared
+                .state
+                .seed_doc_copy(&doc_id, &prefs.style_id, &prefs.locale, &bib);
+        }
         return false;
     }
     let guard = OwnedActiveGuard {
@@ -750,6 +789,22 @@ pub(crate) fn prepare_session(
                         &update,
                         want_bibliography,
                     );
+                    // Seed DocCopies so even the first insert after opening a document can splice
+                    // one contiguous bibliography range (verified by doc_copy::matches_text before use).
+                    if want_bibliography
+                        && let Some(slot) = slot.and_then(|w| w.upgrade())
+                    {
+                        let bib = bibliography_of_parts(
+                            record.bibliography.as_deref(),
+                            record.bibliography_detail.as_ref(),
+                            &input.omitted,
+                            &input.custom,
+                        );
+                        let mut shared = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        shared
+                            .state
+                            .seed_doc_copy(&doc_id, &prefs.style_id, &prefs.locale, &bib);
+                    }
                     sessions.store(key, record);
                     #[cfg(test)]
                     sessions.record_op("prepare-open", 0, items.len());
@@ -768,7 +823,7 @@ pub(crate) fn prepare_session(
 
 fn handle_prepare(
     ctx: &RouteCtx<'_>,
-    sessions: &Arc<IntegrationSessions>,
+    slot: &Slot,
     req: &ApiRequest,
 ) -> ApiResponse {
     let body = parse_body(req);
@@ -802,9 +857,10 @@ fn handle_prepare(
         None => return json_response(400, &json!({ "error": "fields array is required" })),
     };
 
-    let started = prepare_session(
+    let started = prepare_session_inner(
         Arc::clone(ctx.ui_selection.cite_runtime()),
-        Arc::clone(sessions),
+        Arc::clone(&slot.sessions),
+        Some(Arc::downgrade(slot)),
         ctx.db_path.map(str::to_owned),
         doc_id,
         prefs_xml,

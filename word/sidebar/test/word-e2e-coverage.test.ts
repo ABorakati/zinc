@@ -494,4 +494,139 @@ d("coverage scenarios in an invisible Word", () => {
 		expect((await h.call<{ on: boolean }>("h.track")).on).toBe(true);
 		await h.call("h.close");
 	}, 120_000);
+
+	test("single-range reference list updates (first, middle, last with Bibliography style, numbered, two lists, empty) preserve undo and refresh=0", async () => {
+		let lastAdd: { ok?: boolean; steps?: string } | null = null;
+		const origCall = h.call.bind(h);
+		h.call = (async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+			const r = await origCall<T>(m, p);
+			if (m === "doc.addCitation") lastAdd = r as { ok?: boolean; steps?: string };
+			return r;
+		}) as typeof h.call;
+		const waitPrepare = async () => {
+			await h.call("doc.prepare", {});
+			for (let i = 0; i < 40; i++) {
+				await h.call("h.pump", { ms: 50 });
+				if ((await h.call<{ running: boolean }>("doc.prepareStatus")).running === false) break;
+			}
+			await Bun.sleep(150);
+		};
+		try {
+			// Empty list -> 1 entry -> 2 entries (APA), then middle + last (Bibliography style checked) + 1-undo + refresh=0
+			await h.call("h.newDoc");
+			await app.setStyle("apa", "en-US");
+			await h.call("h.type", { text: "Solo " });
+			await h.call("h.para");
+			await app.insertBibliography(); // empty list
+			await h.call("h.cursor", { start: 2 });
+			await app.insertCitation([picks[2]!]); // Author3 (only entry)
+			expect((await app.refreshAll()).updated).toBe(0);
+
+			// Seed doc_copy via prepare, then insert Author1 (FIRST entry) and Author6 (LAST entry) and Author2 (MIDDLE)
+			await waitPrepare();
+			const beforeFirst = (await h.call<{ text: string }>("h.text")).text;
+			await h.call("h.cursor", { start: 2 });
+			await app.insertCitation([picks[0]!]); // Author1 -> FIRST
+			expect((await app.refreshAll()).updated).toBe(0);
+			await h.call("h.undo", { times: 1 });
+			expect((await h.call<{ text: string }>("h.text")).text).toBe(beforeFirst);
+
+			await h.call("h.cursor", { start: 2 });
+			await app.insertCitation([picks[0]!]);
+			await h.call("h.cursor", { start: 2 });
+			await app.insertCitation([picks[5]!]); // Author6 -> LAST
+			const bibStyle = await h.call<{ paragraphs: { style: string }[] }>("h.biblStyle");
+			expect(bibStyle.paragraphs.length).toBe(3);
+			expect(bibStyle.paragraphs.every((p) => p.style === "Bibliography")).toBe(true);
+			expect((await app.refreshAll()).updated).toBe(0);
+
+			await h.call("h.cursor", { start: 2 });
+			await app.insertCitation([picks[1]!]); // Author2 -> MIDDLE
+			expect((await app.refreshAll()).updated).toBe(0);
+			await h.call("h.close");
+
+			// Numbered style (Vancouver) renumber + chunked prepare cancel + unfinished prepare pick
+			await h.call("h.newDoc");
+			await app.setStyle("vancouver", "en-US");
+			await h.call("h.type", { text: "One " });
+			await app.insertCitation([picks[0]!]);
+			await h.call("h.type", { text: " two " });
+			await app.insertCitation([picks[1]!]);
+			await h.call("h.para");
+			await app.insertBibliography();
+			await h.call("doc.prepare", {});
+			await h.call("doc.cancelPrepare", {});
+			const cancelled = await h.call<{ cancelled: boolean; done: boolean }>("doc.prepareStatus");
+			expect(cancelled.cancelled).toBe(true);
+			expect(cancelled.done).toBe(false);
+
+			// Unfinished prepare + immediate pick must work
+			await h.call("doc.prepare", {});
+			await h.call("h.cursor", { start: 2 });
+			await app.insertCitation([picks[2]!]);
+			expect(await texts()).toEqual(["(1)", "(2)", "(3)"]);
+			expect((await app.refreshAll()).updated).toBe(0);
+			expect(lastAdd).not.toBeNull();
+
+			// Updating > 10 fields (PauseLayout threshold) must never change Word's Pagination, spelling, or grammar options.
+			for (let i = 0; i < 9; i++) {
+				await h.call("h.cursor", { start: 2 });
+				await h.call("h.type", { text: " x " });
+				await app.insertCitation([picks[i % picks.length]!]);
+			}
+			const optsBefore = await origCall<{ pagination: boolean; spell: boolean; grammar: boolean }>("h.wordOptions");
+			await h.call("h.cursor", { start: 2 });
+			await app.insertCitation([picks[3]!]); // renumbers 12 citations + bibliography (> ManyWrites)
+			expect(await origCall("h.wordOptions")).toEqual(optsBefore);
+			let optsDuring: { pagination: boolean; spell: boolean; grammar: boolean } | undefined;
+			h.call = (async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+				if (m === "doc.setMany" && !optsDuring) optsDuring = await origCall("h.wordOptions");
+				return origCall<T>(m, p);
+			}) as typeof h.call;
+			await app.setStyle("apa", "en-US"); // runs doc.begin (PauseLayout active) -> doc.setMany (> 10 writes) -> doc.end
+			expect(optsDuring).toEqual(optsBefore);
+			expect(await origCall("h.wordOptions")).toEqual(optsBefore);
+			await h.call("h.close");
+		} finally {
+			h.call = origCall;
+		}
+	}, 180_000);
+
+	test("note style (chicago-notes-bibliography) creates footnotes/endnotes, updates subsequent notes, and restores in one undo", async () => {
+		// Footnotes (noteType = 1)
+		await h.call("h.newDoc");
+		await app.setStyle("chicago-notes-bibliography", "en-US");
+		await h.call("h.type", { text: "Claim one" });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " claim two" });
+		const beforeFn = (await app.readFields()).filter((f) => f.story === "fn").map((f) => f.text);
+		expect(beforeFn.length).toBe(1);
+		const repFn = await app.insertCitation([picks[0]!]);
+		expect(repFn.citations).toBe(2);
+		const afterFn = (await app.readFields()).filter((f) => f.story === "fn").map((f) => f.text);
+		expect(afterFn.length).toBe(2);
+		// Second citation to the same item uses a shorter subsequent form
+		expect(afterFn[1]!.length).toBeLessThan(afterFn[0]!.length);
+		expect((await app.refreshAll()).updated).toBe(0);
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		expect((await app.readFields()).filter((f) => f.story === "fn").length).toBe(1);
+		await h.call("h.close");
+
+		// Endnotes (noteType = 2)
+		await h.call("h.newDoc");
+		await app.setStyle("chicago-notes-bibliography", "en-US");
+		await app.setNoteType(2);
+		await h.call("h.type", { text: "Endnote one" });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " endnote two" });
+		const repEn = await app.insertCitation([picks[1]!]);
+		expect(repEn.citations).toBe(2);
+		expect((await app.readFields()).filter((f) => f.story === "en").length).toBe(2);
+		expect((await app.refreshAll()).updated).toBe(0);
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		expect((await app.readFields()).filter((f) => f.story === "en").length).toBe(1);
+		await h.call("h.close");
+	}, 120_000);
 });

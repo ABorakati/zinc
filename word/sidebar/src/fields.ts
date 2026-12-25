@@ -64,6 +64,34 @@ export function jsonEqual(a: unknown, b: unknown): boolean {
 	return aCount === bCount;
 }
 
+// A reference list edited by hand: the bibliography's field code keeps a fingerprint of the list as it was written, and
+// a list that no longer reads like it is asked about before it is replaced. The same keys and the same fingerprint as
+// Zinc's word-processor server (zn-zport integration.rs), which writes these documents too.
+
+/** Bibliography code key: the fingerprint of the list as written. */
+export const LIST_TEXT_KEY = "zincText";
+/** Bibliography code key: set while the user keeps an edited list, which is then left alone until a Refresh asks again. */
+export const LIST_KEPT_KEY = "zincKeep";
+
+/**
+ * Length and hash (FNV-1a) of what a reference list says. White space, line and paragraph breaks and invisible characters
+ * are left out, and every hyphen and dash counts alike: a word processor gives back other ones than were written. Null
+ * for a list that says nothing (also the `{Bibliography}` placeholder).
+ */
+export function listFingerprint(text: string): string | null {
+	const utf8 = new TextEncoder();
+	let count = 0;
+	let hash = BigInt("0xcbf29ce484222325");
+	const prime = BigInt("0x100000001b3");
+	for (const ch of text) {
+		const c = /[\u001e\u2010-\u2015\u2212]/.test(ch) ? "-" : ch;
+		if (/[\u00ad\u200b-\u200f\ufeff\p{White_Space}\p{Cc}]/u.test(c)) continue;
+		count++;
+		for (const b of utf8.encode(c)) hash = BigInt.asUintN(64, (hash ^ BigInt(b)) * prime);
+	}
+	return count && text.trim() !== "{Bibliography}" ? `${count}:${hash.toString(16).padStart(16, "0")}` : null;
+}
+
 /** Normalize line endings when comparing Word field result text (\r) against formatted plain text (\n or \r). */
 export function normFieldText(s: string): string {
 	return s.split("\r\n").join("\n").split("\r").join("\n");

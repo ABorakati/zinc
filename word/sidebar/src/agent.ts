@@ -155,6 +155,8 @@ export class Agent {
 
 	constructor(readonly host: Host) {
 		this.app = new App(host);
+		// Non-interactive MCP calls must never block Word on a modal prompt; leave hand-edited lists untouched.
+		this.app.askKeepList = "leave";
 	}
 
 	/** Name, description and schema of every tool (what tools/list serves). */

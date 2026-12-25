@@ -67,7 +67,11 @@ d("sidebar controller driving a headless LibreOffice", () => {
 		expect(c1.kind).toBe("item");
 		if (c1.kind === "item") expect(c1.data.citationItems[0]!.uris[0]).toBe(`${app.uriBase}/items/AAAA1111`);
 		expect(fields[2]!.text.split("\r").length).toBe(3);
-		expect(fields[2]!.code).toBe('ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY');
+		const biblCode = fields[2]!.code;
+		expect(biblCode.startsWith("ADDIN ZOTERO_BIBL ") && biblCode.endsWith(" CSL_BIBLIOGRAPHY")).toBe(true);
+		const biblJson = JSON.parse(biblCode.slice("ADDIN ZOTERO_BIBL ".length, -" CSL_BIBLIOGRAPHY".length));
+		delete biblJson.zincText;
+		expect(biblJson).toEqual({ uncited: [], omitted: [], custom: [] });
 
 		const text = (await h.raw<{ text: string }>("h.text")).text;
 		expect(text).toContain("Liver transplant outcomes vary by centre(1), and machine perfusion may help(see 2,3).");

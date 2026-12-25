@@ -24,12 +24,13 @@ type Revision = { type: number; text: string };
 d("Track Changes and the cursor watcher in an invisible Word", () => {
 	let h: HarnessHost;
 	let app: App;
+	let tmp: string;
 	const picks: Pick[] = [];
 
 	beforeAll(async () => {
 		if (!existsSync(HARNESS_EXE)) throw new Error("build the harness first: pwsh word/build.ps1 -Harness");
 		// Zinc's own code builds the test library (zinc-test-library, see test-library.ts)
-		const tmp = mkdtempSync(join(tmpdir(), "zn-word-track-"));
+		tmp = mkdtempSync(join(tmpdir(), "zn-word-track-"));
 		const dbPath = join(tmp, "lib.sqlite");
 		buildTestLibrary(dbPath, {
 			items: Array.from({ length: 12 }, (_, k) => ({
@@ -154,12 +155,15 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 			idx: before[1]!.idx,
 			code: buildItemCode({ ...p.data, schema: String(p.data.schema ?? "") + "#v2" }),
 		});
-		// a document under review: dozens of the user's own tracked changes (separate insertions, apart from the fields)
-		// (an untracked space after each one, or Word merges them into one insertion)
+		// a document under review: dozens of the user's own tracked changes (separate insertions, in their own
+		// paragraph of plain English words so Word's language detector does not stamp a formatting revision on the citations)
+		await h.call("h.cursor", { start: 0 });
+		await h.call("h.track", { on: false });
+		await h.call("h.para");
 		for (let i = 0; i < 45; i++) {
-			await h.call("h.cursor", { start: 1 });
+			await h.call("h.cursor", { start: 0 });
 			await h.call("h.track", { on: true });
-			await h.call("h.type", { text: "y" });
+			await h.call("h.type", { text: "note" });
 			await h.call("h.track", { on: false });
 			await h.call("h.type", { text: " " });
 		}
@@ -381,6 +385,267 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 		expect(fields.map((f) => f.text)).toEqual(["(1)", "(2)"]);
 		expect((await h.call<{ text: string }>("h.text")).text).toContain("Claim (1)(2) end.");
 		expect((await h.call<{ count: number }>("h.footnotes")).count).toBe(0);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("a cursor inside a field's hidden code or a selection ending inside a field never nests on either route", async () => {
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Claim " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " end." });
+		const [first] = await app.readFields();
+		// Put the collapsed cursor strictly inside the hidden field code (first.start is \x13; +10 is inside "ADDIN ZOTERO_ITEM")
+		await h.call("h.cursor", { start: first!.start + 10 });
+		await app.insertCitation([picks[1]!]);
+		let fields = await app.readFields();
+		expect((await h.call<{ count: number }>("h.fieldCount")).count).toBe(2);
+		expect(fields.map((f) => f.text)).toEqual(["(1)", "(2)"]);
+		expect(fields.every((f) => f.parsed !== null)).toBe(true);
+		expect((await h.call<{ text: string }>("h.text")).text).toContain("Claim (1)(2) end.");
+
+		// Partial selection starting outside a field and ending inside its hidden code must also land after, never nest
+		const second = fields[1]!;
+		await h.call("h.cursor", { start: 0, end: second.start + 10 });
+		await app.insertCitation([picks[2]!]);
+		fields = await app.readFields();
+		expect((await h.call<{ count: number }>("h.fieldCount")).count).toBe(3);
+		expect(fields.map((f) => f.text)).toEqual(["(1)", "(2)", "(3)"]);
+		expect(fields.every((f) => f.parsed !== null)).toBe(true);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("a wrong hasBibliography preference (e.g. after undoing insertBibliography) does no harm in real Word", async () => {
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Alpha " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.para");
+		await app.insertBibliography();
+		// Undo removes the bibliography field, but Word does not undo CustomDocumentProperties: hasBibliography stays "1"
+		await h.call("h.undo", { times: 1 });
+		expect((await app.docState()).prefs?.hasBibliography).toBe(true);
+		expect((await app.readFields()).some((f) => f.kind === "bibl")).toBe(false);
+		await h.call("h.cursor", { start: 2 });
+		await app.insertCitation([picks[1]!]);
+		expect((await app.docState()).prefs?.hasBibliography).toBe(false);
+		expect((await app.readFields()).filter((f) => f.kind === "item").map((f) => f.text)).toEqual(["(1)", "(2)"]);
+
+		// Now insert a bibliography, force hasBibliography="0" in prefs, and verify the next insert still updates it
+		await h.call("h.cursorEnd");
+		await h.call("h.para");
+		await app.insertBibliography();
+		const st = await app.docState();
+		await h.call("doc.setPrefs", { xml: st.prefsXml!.replace('hasBibliography="1"', 'hasBibliography="0"') });
+		expect((await app.docState()).prefs?.hasBibliography).toBe(false);
+		await h.call("h.cursor", { start: 2 });
+		await app.insertCitation([picks[2]!]);
+		expect((await app.docState()).prefs?.hasBibliography).toBe(true);
+		const bib = (await app.readFields()).find((f) => f.kind === "bibl");
+		expect(bib?.text).toContain("Author3");
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("deleting an entry from the reference list asks once, keeps the deletion, and skips asking on a later insert", async () => {
+		await h.call("h.newDoc");
+		await h.call("h.answer", { keep: true });
+		await h.call("h.type", { text: "One " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " two " });
+		await app.insertCitation([picks[1]!]);
+		await h.call("h.para");
+		await app.insertBibliography();
+		const bibBefore = (await app.readFields()).find((f) => f.kind === "bibl")!;
+		expect(bibBefore.text).toContain("Author2");
+		// Delete entry 2 from the bibliography field result in Word
+		const cut = bibBefore.text.indexOf("\r");
+		expect(cut).toBeGreaterThan(0);
+		await h.call("h.cursor", { start: bibBefore.end - 1 - (bibBefore.text.length - cut), end: bibBefore.end - 1 });
+		await h.call("h.type", { text: " " });
+		expect((await app.readFields()).find((f) => f.kind === "bibl")!.text).not.toContain("Author2");
+
+		const q0 = (await h.call<{ seen: string[] }>("h.questions")).seen.length;
+		await h.call("h.cursor", { start: 2 });
+		await app.insertCitation([picks[2]!]);
+		const q1 = (await h.call<{ seen: string[] }>("h.questions")).seen.slice(q0);
+		expect(q1.length).toBe(1);
+		expect((await app.readFields()).find((f) => f.kind === "bibl")!.text).not.toContain("Author2");
+
+		// Kept: a second insert does not ask again and leaves the deletion intact
+		await h.call("h.cursor", { start: 2 });
+		await app.insertCitation([picks[3]!]);
+		const q2 = (await h.call<{ seen: string[] }>("h.questions")).seen.slice(q0);
+		expect(q2.length).toBe(1);
+		expect((await app.readFields()).find((f) => f.kind === "bibl")!.text).not.toContain("Author2");
+		await h.call("h.close");
+	}, 120_000);
+
+	test("renumbering a tracked-inserted citation by another author preserves its tracked insertion and author", async () => {
+		const path = join(tmp, "item8-tracked-ins.docx");
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "First " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " second " });
+		await h.call("h.track", { on: true });
+		await app.insertCitation([picks[1]!]);
+		await h.call("h.track", { on: false });
+		// Style the suggested citation with a character style, red colour (255), and yellow highlight (7)
+		const f2 = (await app.readFields()).filter((f) => f.kind === "item")[1]!;
+		await h.call("h.setFont", { start: f2.end - 1 - f2.text.length, end: f2.end - 1, style: "Intense Emphasis", color: 255, highlight: 7 });
+		await h.call("h.type", { text: " end." });
+		await h.call("h.saveAs", { path });
+		await h.call("h.close");
+
+		// Attribute the tracked insertion in document.xml to a different author ("Reviewer") and fixed UTC date
+		const ps = [
+			"Add-Type -AssemblyName System.IO.Compression.FileSystem;",
+			`$z = [System.IO.Compression.ZipFile]::Open('${path.replace(/'/g, "''")}', 'Update');`,
+			"try {",
+			"  $e = $z.GetEntry('word/document.xml');",
+			"  $sr = New-Object System.IO.StreamReader($e.Open()); $xml = $sr.ReadToEnd(); $sr.Dispose();",
+			"  $xml = [regex]::Replace($xml, '(<w:ins\\b[^>]*\\bw:author=\")[^\"]*(\")', '${1}Reviewer${2}');",
+			"  $xml = [regex]::Replace($xml, '(<w:ins\\b[^>]*\\bw:date=\")[^\"]*(\")', '${1}2026-01-12T10:30:00Z${2}');",
+			"  $e.Delete(); $ne = $z.CreateEntry('word/document.xml');",
+			"  $sw = New-Object System.IO.StreamWriter($ne.Open()); $sw.Write($xml); $sw.Dispose();",
+			"} finally { $z.Dispose() }",
+		].join(" ");
+		const patchRes = Bun.spawnSync(["pwsh", "-NoProfile", "-Command", ps]);
+		expect(patchRes.exitCode).toBe(0);
+
+		await h.call("h.open", { path });
+		const parasBefore = (await h.call<{ text: string }>("h.text")).text.split("\r").length;
+		await h.call("h.cursor", { start: 2 });
+		await app.insertCitation([picks[2]!]);
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)"]);
+		expect((await h.call<{ text: string }>("h.text")).text.split("\r").length).toBe(parasBefore);
+		const xmlAfter = (await h.call<{ xml: string }>("h.docXml")).xml;
+		const insBlocks = [...xmlAfter.matchAll(/<w:ins\b[^>]*>[\s\S]*?<\/w:ins>/g)].map((m) => m[0]);
+		const delBlocks = [...xmlAfter.matchAll(/<w:del\b[^>]*>[\s\S]*?<\/w:del>/g)].map((m) => m[0]);
+		expect(delBlocks.length).toBe(0);
+		expect(insBlocks.length).toBe(1);
+		expect(insBlocks[0]).toContain('w:author="Reviewer"');
+		expect(insBlocks[0]).toContain('w:date="2026-01-12T10:30:00Z"');
+		expect(insBlocks[0]).toContain("(3)");
+		// Direct colour, highlight and character style survive the InsertXML rewrite
+		const f3 = (await app.readFields()).filter((f) => f.kind === "item")[2]!;
+		const fmtAfter = await h.call<{ color: number; highlight: number; style: string }>("h.fontOf", {
+			start: f3.end - 1 - f3.text.length,
+			end: f3.end - 1,
+		});
+		expect(fmtAfter.color).toBe(255);
+		expect(fmtAfter.highlight).toBe(7);
+		expect(fmtAfter.style).toBe("Intense Emphasis");
+		// One undo restores Reviewer's citation back to "(2)"
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		expect(await texts()).toEqual(["(1)", "(2)"]);
+		const xmlUndo = (await h.call<{ xml: string }>("h.docXml")).xml;
+		expect(
+			[...xmlUndo.matchAll(/<w:ins\b[^>]*>[\s\S]*?<\/w:ins>/g)].some((m) => /w:author="Reviewer"/.test(m[0]) && m[0].includes("(2)")),
+		).toBe(true);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("a tracked formatting change across a citation (code and result) is not flagged as tracked damage and survives refresh", async () => {
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Alpha " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " beta " });
+		await app.insertCitation([picks[1]!]);
+		await h.call("h.type", { text: " end." });
+		const f1 = (await app.readFields())[0]!;
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		await h.call("h.setFont", { start: f1.start, end: f1.end, bold: 1 });
+		const beforeInfo = await info();
+		expect(beforeInfo[0]!.codeRevisions).toBeGreaterThan(0);
+		expect(beforeInfo[0]!.resultRevisions).toBeGreaterThan(0);
+		expect((await revisions()).some((r) => r.type === 3)).toBe(true);
+
+		const checked = await app.readFields({ checkTracked: true });
+		expect(checked.every((f) => !f.tracked)).toBe(true);
+		expect((await app.refreshAll()).updated).toBe(0);
+		expect((await revisions()).some((r) => r.type === 3)).toBe(true);
+		expect((await info())[0]!.resultRevisions).toBeGreaterThan(0);
+		await h.call("h.close");
+	}, 120_000);
+
+	test("renumbering a tracked-inserted citation by Reviewer that also carries a tracked formatting change keeps its insertion, author and date", async () => {
+		const path = join(tmp, "tracked-insert-with-fmt.docx");
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Alpha " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " beta " });
+		await h.call("h.track", { on: true });
+		await app.insertCitation([picks[1]!]);
+		await h.call("h.track", { on: false });
+		await h.call("h.saveAs", { path });
+		await h.call("h.close");
+
+		const ps = [
+			"Add-Type -AssemblyName System.IO.Compression.FileSystem;",
+			`$z = [System.IO.Compression.ZipFile]::Open('${path.replace(/'/g, "''")}', 'Update');`,
+			"try {",
+			"  $e = $z.GetEntry('word/document.xml');",
+			"  $sr = New-Object System.IO.StreamReader($e.Open()); $xml = $sr.ReadToEnd(); $sr.Dispose();",
+			"  $xml = [regex]::Replace($xml, '(<w:ins\\b[^>]*\\bw:author=\")[^\"]*(\")', '${1}Reviewer${2}');",
+			"  $xml = [regex]::Replace($xml, '(<w:ins\\b[^>]*\\bw:date=\")[^\"]*(\")', '${1}2026-01-12T10:30:00Z${2}');",
+			"  $e.Delete(); $ne = $z.CreateEntry('word/document.xml');",
+			"  $sw = New-Object System.IO.StreamWriter($ne.Open()); $sw.Write($xml); $sw.Dispose();",
+			"} finally { $z.Dispose() }",
+		].join(" ");
+		expect(Bun.spawnSync(["pwsh", "-NoProfile", "-Command", ps]).exitCode).toBe(0);
+
+		await h.call("h.open", { path });
+		const f2 = (await app.readFields())[1]!;
+		// A second author stamps a tracked formatting revision onto Reviewer's suggested citation (Revisions.Count >= 2).
+		await h.call("h.track", { on: true, author: "Editor" });
+		await h.call("h.setFont", { start: f2.start, end: f2.end, bold: 1 });
+		await h.call("h.track", { on: false });
+		expect((await info())[1]!.resultRevisions).toBeGreaterThanOrEqual(2);
+
+		await h.call("h.cursor", { start: 2 });
+		await app.insertCitation([picks[2]!]);
+		expect(await texts()).toEqual(["(1)", "(2)", "(3)"]);
+		const xmlAfter = (await h.call<{ xml: string }>("h.docXml")).xml;
+		const insBlocks = [...xmlAfter.matchAll(/<w:ins\b[^>]*>[\s\S]*?<\/w:ins>/g)].map((m) => m[0]);
+		const delBlocks = [...xmlAfter.matchAll(/<w:del\b[^>]*>[\s\S]*?<\/w:del>/g)].map((m) => m[0]);
+		expect(delBlocks.length).toBe(0);
+		expect(insBlocks.length).toBe(1);
+		expect(insBlocks[0]).toContain('w:author="Reviewer"');
+		expect(insBlocks[0]).toContain('w:date="2026-01-12T10:30:00Z"');
+		expect(insBlocks[0]).toContain("(3)");
+		await h.call("h.close");
+	}, 120_000);
+
+	test("one undo after inserting in the body restores renumbered footnote and endnote citations too", async () => {
+		const path = join(tmp, "item9-fn-en-undo.docx");
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Body " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " mid " });
+		await h.call("h.noteAdd", { story: "fn" });
+		await h.call("h.noteSelect", { story: "fn", n: 1, at: "end" });
+		await app.insertCitation([picks[1]!]);
+		await h.call("h.cursorEnd");
+		await h.call("h.noteAdd", { story: "en" });
+		await h.call("h.noteSelect", { story: "en", n: 1, at: "end" });
+		await app.insertCitation([picks[2]!]);
+		await h.call("h.cursorEnd");
+		await h.call("h.para");
+		await app.insertBibliography();
+		await h.call("h.saveAs", { path });
+		await h.call("h.close");
+
+		await h.call("h.open", { path });
+		const { pos } = await h.call<{ pos: number }>("doc.locate", { afterText: "mid " });
+		await h.call("h.cursor", { start: pos });
+		await app.insertCitation([picks[3]!]);
+		const after = await app.readFields();
+		expect(after.find((f) => f.story === "fn")?.text).toBe("(3)");
+		expect(after.find((f) => f.story === "en")?.text).toBe("(4)");
+
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		const undone = await app.readFields();
+		expect(undone.filter((f) => f.kind === "item").map((f) => `${f.story}:${f.text}`)).toEqual(["main:(1)", "fn:(2)", "en:(3)"]);
 		await h.call("h.close");
 	}, 120_000);
 });
