@@ -1875,7 +1875,12 @@ mod tests {
             fs::write(&note, "as read").unwrap();
             let _ = fs::remove_dir_all(dir.0.join("originals"));
             turn.store(round, Ordering::Relaxed);
-            let _ = replace(&mut writer, &note);
+            // Zinc leaves a note alone that a virus scanner has open, which happens to new files.
+            while matches!(replace(&mut writer, &note), Ok(Replaced::InUse))
+                && turn.load(Ordering::Relaxed) == round
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             for save in saves.lock().unwrap().drain(..) {
                 save.join().unwrap();
             }
@@ -2356,7 +2361,13 @@ mod tests {
             new: NEW_PLAN.as_bytes(),
             ..change(note)
         };
-        writer.replace(&plan, || Some(()))
+        loop {
+            match writer.replace(&plan, || Some(())) {
+                // A virus scanner has the new file open.
+                Ok(Replaced::InUse) => std::thread::sleep(Duration::from_millis(1)),
+                replaced => return replaced,
+            }
+        }
     }
 
     /// [`swap_in_two_steps`] with something done while the note has no name.
@@ -2795,7 +2806,11 @@ mod tests {
             }
             assert_eq!(dir.vault_files(), 20);
             let left = left_behind_in(&data_dir(&dir));
-            let only_unfinished = |file: &PathBuf| file_name(file).starts_with(UNFINISHED_PREFIX);
+            // Unfinished files, which a later start deletes once they are a day old.
+            let only_unfinished = |file: &PathBuf| {
+                file_name(file).starts_with(UNFINISHED_PREFIX)
+                    || is_watch_temp(file.file_name().unwrap())
+            };
             assert!(left.iter().all(only_unfinished), "round {round}: {left:?}");
         }
     }
