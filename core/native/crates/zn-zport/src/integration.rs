@@ -828,7 +828,16 @@ pub fn is_hand_edited(props: &CitationProperties, field_text: &str) -> bool {
     let Some(plain) = props.plain_citation.as_deref().filter(|s| !s.is_empty()) else {
         return false;
     };
-    norm_text(field_text) != norm_text(plain)
+    !shows_text(field_text, plain)
+}
+
+/// Whether a field that reads `shown` still holds the text `written` to it. Word returns text formatted
+/// as All Caps in capitals, so that is not a change.
+fn shows_text(shown: &str, written: &str) -> bool {
+    let (shown, written) = (norm_text(shown), norm_text(written));
+    shown == written
+        || (!shown.chars().any(|c| c.is_lowercase() && c != 'ß')
+            && shown.to_uppercase() == written.to_uppercase())
 }
 
 pub fn item_uri(base: &str, key: &str) -> String {
@@ -6233,6 +6242,20 @@ mod tests {
         word.alert_answer = 1;
         word.run(&mut state, &db, &fmt, Some(&mut ui), "removeCodes");
         assert!(word.fields.is_empty());
+    }
+
+    #[test]
+    fn a_citation_in_all_caps_text_is_not_hand_edited() {
+        let props = CitationProperties {
+            plain_citation: Some("(Straße et al., 2016a)".to_owned()),
+            ..Default::default()
+        };
+        for same in ["(Straße et al., 2016a)", "(STRASSE ET AL., 2016A)", "(STRAßE ET AL., 2016A)"] {
+            assert!(!is_hand_edited(&props, same), "{same}");
+        }
+        for edited in ["(STRASSE, 2016A)", "(straße et al., 2016a)", "(Straße ET AL., 2016a)", ""] {
+            assert!(is_hand_edited(&props, edited), "{edited}");
+        }
     }
 
     /// Zotero updates with ignoreCitationChanges = false after adding a citation or a bibliography: a citation the user

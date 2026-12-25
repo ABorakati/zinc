@@ -1054,6 +1054,23 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 		await h.call("h.close");
 	}, 180_000);
 
+	test("a refresh keeps updating an author-date citation in All Caps text", async () => {
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Heading " });
+		await app.setStyle("apa", "en-US");
+		const end = (await h.call<{ pos: number }>("doc.locate", { end: true })).pos;
+		await h.call("h.setFont", { start: 0, end, allCaps: -1 });
+		await h.call("h.cursorEnd");
+		await app.insertCitation([picks[0]!]);
+		const [cited] = await app.readFields();
+		// Word returns the visible text in capitals: not a hand edit, and nothing to write
+		expect(cited!.text).toBe(cited!.text.toUpperCase());
+		expect(cited!.text).toMatch(/[A-Z]/);
+		expect(await app.refreshAll({ onModified: () => "keep" })).toMatchObject({ updated: 0, kept: 0 });
+		await app.setStyle("vancouver", "en-US");
+		expect((await h.call<FieldInfo[]>("h.fieldInfo")).map((f) => f.result)).toEqual(["(1)"]);
+	});
+
 	test("reading an old All Caps citation never dirties doc.Saved or alters Undo/Redo, and adding next to it stays fast", async () => {
 		const adds: Array<{ ok?: boolean; reason?: string }> = [];
 		const spyHost = {
