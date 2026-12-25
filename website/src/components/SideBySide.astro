@@ -5,8 +5,9 @@ import Icon from "./Icon.astro";
 
 const base = import.meta.env.BASE_URL;
 const clips = [
-	{ id: "open", label: "Opening", icon: "app-window", text: "Opening a library of 12,000 papers. Zinc shows it after 1.1 s and Zotero after 5.7 s." },
-	{ id: "search", label: "Searching", icon: "search", text: "Typing \u201ctransplantation\u201d into the search box. Zinc shows the results 1.4 s after the first letter and Zotero after 2.1 s." },
+	{ id: "open", label: "Opening", icon: "app-window", height: 736, text: "Opening a library of 12,000 papers. Zinc shows it after 1.1 s and Zotero after 5.7 s." },
+	{ id: "search", label: "Searching", icon: "search", height: 736, text: "Typing \u201ctransplantation\u201d into the search box. Zinc shows the results 1.4 s after the first letter and Zotero after 2.1 s." },
+	{ id: "save", label: "Saving", icon: "globe", height: 918, text: "Saving an article from its web page, each with its own browser button. Zinc shows the paper after 0.5 s and Zotero after 1.5 s, counted from the click that saves (in Zinc, Save in the button's pop-up)." },
 ];
 ---
 <div class="films" data-films>
@@ -18,7 +19,7 @@ const clips = [
 	</div>
 	{clips.map((c, i) => (
 		<figure class="film" data-panel={c.id} hidden={i !== 0}>
-			<video muted playsinline controls preload="none" width="1918" height="736" poster={`${base}screenshots/film-${c.id}.webp`} aria-label={`${c.text} No sound.`}>
+			<video muted playsinline controls preload="none" width="1918" height={c.height} poster={`${base}screenshots/film-${c.id}.webp`} aria-label={`${c.text} No sound.`}>
 				<source src={`${base}screenshots/film-${c.id}.mp4`} type="video/mp4" />
 			</video>
 			<figcaption>{c.text}</figcaption>

@@ -3,3 +3,4 @@
 - [Open UI-harness work](open-ui-harness-work.md) — note scenarios block the UI pass record; fuzz timeouts; main checkout runs the fork addon
 - [Use Gemini Neon subagents](use-gemini-neon-subagents.md) — delegate via Paseo `antigravity/gemini-4-neon` (unmodified `agy`), never `omp/antigravity-cli/*`
 - [Spawn subagents via Paseo only](spawn-subagents-via-paseo.md) — always use `mcp_paseo_create_agent` (never internal `invoke_subagent`) so subagents are visible in Paseo
+- [Word insert slower than Zotero](word-insert-slower-than-zotero.md) - Zotero's own plug-in adds a citation in about 1 s, Zinc in 6 to 7; measure in a visible Word
