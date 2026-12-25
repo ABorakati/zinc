@@ -1452,6 +1452,7 @@ pub fn render_info_section(
         (st.editing_field.clone(), ck, secs)
     };
     let is_citekey_pinned = view.state.read(cx).bbt_is_pinned(&item_key);
+    let citekey_wait = view.state.read(cx).bbt_key_wait(detail);
     let item_type_str = item_type_label(data_str(detail, "itemType"));
     let item_lang = {
         let l = data_str(detail, "language").trim();
@@ -1792,10 +1793,23 @@ pub fn render_info_section(
                                 if is_citekey_pinned { theme.foreground } else { theme.muted_foreground },
                             )),
                     );
+                let key_row = if let Some(wait) = citekey_wait {
+                    div()
+                        .debug_selector(|| "ip-citekey-pending".into())
+                        .flex()
+                        .items_center()
+                        .min_h(px(26.))
+                        .px(px(4.))
+                        .text_size(px(11.5 * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(wait)
+                } else {
+                    chip_row
+                };
                 col = col.child(render_meta_row(
                     "Citekey",
                     Some("key-round"),
-                    chip_row.into_any_element(),
+                    key_row.into_any_element(),
                     theme,
                 ));
             }

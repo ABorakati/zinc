@@ -13,7 +13,8 @@ use zn_db::db::items::{list_items, ListOptions};
 
 use super::test_support::*;
 use super::{
-    FLUSH_CHUNK, TAKEN_SQL, ensure_keys, fill_stored_citation_keys, flush_dirty, formula_version,
+    FLUSH_CHUNK, TAKEN_SQL, ensure_keys, fill_stored_citation_keys, flush_dirty,
+    flush_dirty_with_progress, formula_version,
     get_bbt_settings, items_for_citekey, refresh_keys,
 };
 
@@ -472,6 +473,28 @@ fn keys_stay_unique_when_a_flush_takes_several_chunks() {
             &[]
         ),
         total as i64
+    );
+}
+
+#[test]
+fn a_flush_reports_its_progress_between_its_transactions() {
+    let db = mem();
+    let total = FLUSH_CHUNK * 2 + 1;
+    for n in 0..total {
+        add_item(&db, &format!("ITM{n:05}"), smith(), D1);
+    }
+    let mut seen = Vec::new();
+    let made = flush_dirty_with_progress(&db, |done, of| {
+        let waiting = count(&db, "SELECT count(*) AS n FROM bbt_dirty", &[]);
+        // Fails inside a transaction: other writers get their turn here.
+        db.execute_batch("BEGIN IMMEDIATE; COMMIT;").expect("between transactions");
+        seen.push((done, of, waiting as usize));
+    })
+    .expect("flush");
+    assert_eq!(made, total);
+    assert_eq!(
+        seen,
+        [0, FLUSH_CHUNK, FLUSH_CHUNK * 2, total].map(|done| (done, total, total - done))
     );
 }
 
