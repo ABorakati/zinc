@@ -1486,6 +1486,10 @@ pub struct ReaderView {
     pub(crate) active_match_idx: usize,
     /// Searchable page text, the list of matches and its scroll place (see `find_results.rs`).
     find_ui: find_results::FindUi,
+    /// Cancelable generation token for debounced Reader Find queries (120 ms).
+    find_debounce_gen: u64,
+    /// Pending debounced query flushed immediately on Submit / F3.
+    pending_find_query: Option<String>,
     /// Monotonic counter incremented each time `self.doc` is replaced.
     doc_generation: u64,
 
@@ -1975,13 +1979,23 @@ impl ReaderView {
                 }
                 // Typing shows the list of matches again.
                 this.find_ui.results_open = true;
-                this.run_find(q.clone(), cx);
+                if q.is_empty() {
+                    this.cancel_find_debounce();
+                    this.run_find(q.clone(), cx);
+                } else {
+                    this.schedule_find_debounce(q.clone(), cx);
+                }
             }
             TextInputEvent::Submit(_) => {
-                this.step_find(1, cx);
+                if this.pending_find_query.is_some() {
+                    this.flush_pending_find(cx);
+                } else {
+                    this.step_find(1, cx);
+                }
             }
             TextInputEvent::Cancel => {
                 // Esc closes Find (hiding its highlights) and hands the keys back to the page.
+                this.cancel_find_debounce();
                 this.find_open = false;
                 this.needs_find_focus = false;
                 this.find_ui.refocus_reader = true;
@@ -1998,10 +2012,19 @@ impl ReaderView {
                             .update(cx, |inp, cx| inp.set_text(q.clone(), cx));
                     }
                     this.find_ui.results_open = true;
-                    this.run_find(q.clone(), cx);
+                    if q.is_empty() {
+                        this.cancel_find_debounce();
+                        this.run_find(q.clone(), cx);
+                    } else {
+                        this.schedule_find_debounce(q.clone(), cx);
+                    }
                 }
                 TextInputEvent::Submit(_) => {
-                    this.step_find(1, cx);
+                    if this.pending_find_query.is_some() {
+                        this.flush_pending_find(cx);
+                    } else {
+                        this.step_find(1, cx);
+                    }
                 }
                 TextInputEvent::Cancel => {
                     this.clear_find_query(cx);
@@ -2100,44 +2123,90 @@ impl ReaderView {
             }),
         );
 
-        let sub_state = cx.observe(&state, |this, st, cx| hot_call(|| {
-            let gpu_pref = st.read(cx).effective_pdf_gpu();
-            if gpu_pref != this.last_pdf_gpu_rendering {
-                this.last_pdf_gpu_rendering = gpu_pref;
-                crate::gpu_render::set_pdf_gpu_enabled(gpu_pref);
+        let mut last_snapshot = ReaderObserveSnapshot::from_state(
+            state.read(cx),
+            cx.try_global::<ThemeTokens>(),
+            &attachment_key,
+            false,
+            false,
+        );
+        let sub_state = cx.observe(&state, move |this, st, cx| hot_call(|| {
+            let (next, lock_needs_refresh) = {
+                let st_ref = st.read(cx);
+                let jump_matches = st_ref
+                    .pending_reader_jump
+                    .as_ref()
+                    .is_some_and(|(k, _, _)| this.matches_jump_target(k, st_ref));
+                let next = ReaderObserveSnapshot::from_state(
+                    st_ref,
+                    cx.try_global::<ThemeTokens>(),
+                    &this.attachment_key,
+                    this.needs_live_ref_matching(),
+                    jump_matches,
+                );
+                let lock_needs_refresh = next.ro_sig != last_snapshot.ro_sig
+                    || next.annotations_revision != last_snapshot.annotations_revision;
+                (next, lock_needs_refresh)
+            };
+
+            if next == last_snapshot {
+                return;
+            }
+            let prev = std::mem::replace(&mut last_snapshot, next.clone());
+            let mut should_notify = next.is_active;
+
+            if next.pdf_gpu != this.last_pdf_gpu_rendering {
+                this.last_pdf_gpu_rendering = next.pdf_gpu;
+                crate::gpu_render::set_pdf_gpu_enabled(next.pdf_gpu);
                 this.tile_cache.clear();
                 this.clear_all_caches_for_document_reload();
             }
             // A new page appearance in Settings applies to the open documents at once.
-            let default_appearance = PageAppearance::from_pref(&st.read(cx).reader_appearance);
-            if default_appearance != this.default_appearance {
-                this.default_appearance = default_appearance;
+            if next.default_appearance != this.default_appearance {
+                this.default_appearance = next.default_appearance;
                 this.appearance_chosen = false;
-                if this.appearance != default_appearance {
-                    this.appearance = default_appearance;
+                if this.appearance != next.default_appearance {
+                    this.appearance = next.default_appearance;
                     this.on_appearance_changed();
                 }
                 this.persist_session();
             }
-            if this.needs_live_ref_matching() {
+            if next.items_sig != prev.items_sig && this.needs_live_ref_matching() {
                 this.ensure_refs_matched_to_library(cx);
             }
-            let (lock, revision) = {
-                let state = st.read(cx);
-                (
-                    state.reader_annotations_lock(&this.attachment_key),
-                    state.annotations_revision,
-                )
-            };
-            this.annotations_lock = lock;
-            if revision != this.seen_annotations_revision {
-                this.seen_annotations_revision = revision;
+            let mut lock_changed = false;
+            if lock_needs_refresh {
+                let lock = st.read(cx).reader_annotations_lock(&this.attachment_key);
+                if lock != this.annotations_lock {
+                    this.annotations_lock = lock;
+                    lock_changed = true;
+                }
+            }
+            if !lock_changed {
+                let mut p = prev.clone();
+                p.ro_sig = next.ro_sig;
+                if p == next {
+                    should_notify = false;
+                }
+            }
+            if next.annotations_revision != this.seen_annotations_revision {
+                this.seen_annotations_revision = next.annotations_revision;
                 this.refresh_annotations(cx);
             }
-            this.apply_pending_reader_jump(cx);
-            this.apply_pending_sidebar_tab(cx);
-            this.recognition_state_changed(cx);
-            cx.notify();
+            if next.pending_jump_hash.is_some() {
+                this.apply_pending_reader_jump(cx);
+            }
+            if next.pending_sidebar_hash.is_some() {
+                this.apply_pending_sidebar_tab(cx);
+            }
+            if next.ocr_downloading != prev.ocr_downloading
+                || next.ocr_error_hash != prev.ocr_error_hash
+            {
+                this.recognition_state_changed(cx);
+            }
+            if should_notify {
+                cx.notify();
+            }
         }));
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -2259,6 +2328,8 @@ impl ReaderView {
             find_matches: Vec::new(),
             active_match_idx: 0,
             find_ui: find_results::FindUi::default(),
+            find_debounce_gen: 0,
+            pending_find_query: None,
             doc_generation: 0,
             rendered_pages: HashMap::new(),
             stale_page_cache: HashMap::new(),
@@ -7216,7 +7287,40 @@ impl ReaderView {
             .collect()
     }
 
+    fn schedule_find_debounce(&mut self, query: String, cx: &mut Context<Self>) {
+        self.find_debounce_gen = self.find_debounce_gen.wrapping_add(1);
+        let debounce_gen = self.find_debounce_gen;
+        self.pending_find_query = Some(query);
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.find_debounce_gen == debounce_gen
+                    && let Some(q) = view.pending_find_query.take()
+                {
+                    view.run_find(q, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_find_debounce(&mut self) {
+        self.find_debounce_gen = self.find_debounce_gen.wrapping_add(1);
+        self.pending_find_query = None;
+    }
+
+    fn flush_pending_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(q) = self.pending_find_query.take() {
+            self.find_debounce_gen = self.find_debounce_gen.wrapping_add(1);
+            self.run_find(q, cx);
+        }
+    }
+
     fn run_find(&mut self, query: String, cx: &mut Context<Self>) {
+        self.cancel_find_debounce();
         self.find_query = query.clone();
         self.active_match_idx = 0;
         if self.doc.is_some() {
@@ -7236,6 +7340,12 @@ impl ReaderView {
     }
 
     pub(crate) fn step_find(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.pending_find_query.is_some() {
+            self.flush_pending_find(cx);
+            if delta >= 0 {
+                return;
+            }
+        }
         let len = self.find_matches.len();
         if len == 0 {
             return;
@@ -7297,6 +7407,7 @@ impl ReaderView {
     }
 
     pub(crate) fn clear_find_query(&mut self, cx: &mut Context<Self>) {
+        self.cancel_find_debounce();
         self.find_query.clear();
         self.find_matches.clear();
         self.active_match_idx = 0;
@@ -7627,6 +7738,7 @@ impl ReaderView {
             return;
         }
         self.tile_poll_active = true;
+        let mut last_rendered = self.tile_cache.stats().rendered;
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor()
@@ -7640,16 +7752,17 @@ impl ReaderView {
                         let stepped = false;
                         let st = view.tile_cache.stats();
                         let active = st.in_flight > 0 || st.queued > 0;
-                        if stepped || active {
-                            cx.notify();
-                        }
+                        let completed_advanced = st.rendered != last_rendered;
+                        last_rendered = st.rendered;
                         if !active && !stepped {
                             view.tile_poll_active = false;
                             cx.notify();
-                            false
-                        } else {
-                            true
+                            return false;
                         }
+                        if stepped || completed_advanced {
+                            cx.notify();
+                        }
+                        true
                     })
                     .unwrap_or(false);
                 if !keep_going {
@@ -9676,6 +9789,166 @@ impl Render for ReaderView {
             }
         }
         element
+    }
+}
+
+fn is_tab_for_reader(tab: &zn_ui_state::ActiveTab, attachment_key: &str) -> bool {
+    matches!(tab, zn_ui_state::ActiveTab::Reader(k) if k == attachment_key)
+}
+
+fn is_reader_tab_visible(st: &AppState, attachment_key: &str) -> bool {
+    is_tab_for_reader(&st.active_tab, attachment_key)
+        || st.tab_split.as_ref().is_some_and(|split| {
+            is_tab_for_reader(&split.primary, attachment_key)
+                || is_tab_for_reader(&split.secondary, attachment_key)
+        })
+}
+
+fn hash_reader_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 {
+    let mut h = DefaultHasher::new();
+    std::mem::discriminant(&st.theme_mode).hash(&mut h);
+    st.system_dark.hash(&mut h);
+    std::mem::discriminant(&st.color_scheme).hash(&mut h);
+    st.custom_accent.hash(&mut h);
+    std::mem::discriminant(&st.font_choice).hash(&mut h);
+    st.base_font_size.to_bits().hash(&mut h);
+    std::mem::discriminant(&st.title_font).hash(&mut h);
+    std::mem::discriminant(&st.card_surface).hash(&mut h);
+    std::mem::discriminant(&st.section_header).hash(&mut h);
+    std::mem::discriminant(&st.base_palette).hash(&mut h);
+    std::mem::discriminant(&st.contrast_level).hash(&mut h);
+    std::mem::discriminant(&st.corner_style).hash(&mut h);
+    std::mem::discriminant(&st.item_header_style).hash(&mut h);
+    std::mem::discriminant(&st.journal_color_style).hash(&mut h);
+    st.custom_journal.hash(&mut h);
+    st.custom_theme.is_some().hash(&mut h);
+    if let Some(t) = theme {
+        t.dark.hash(&mut h);
+        t.scale.to_bits().hash(&mut h);
+        t.base_size.to_bits().hash(&mut h);
+        t.primary.h.to_bits().hash(&mut h);
+        t.primary.s.to_bits().hash(&mut h);
+        t.primary.l.to_bits().hash(&mut h);
+        t.background.l.to_bits().hash(&mut h);
+        t.card.l.to_bits().hash(&mut h);
+        t.foreground.l.to_bits().hash(&mut h);
+        t.border.l.to_bits().hash(&mut h);
+        t.accent.l.to_bits().hash(&mut h);
+        t.muted_foreground.l.to_bits().hash(&mut h);
+        t.radius_lg.to_bits().hash(&mut h);
+        t.font_sans.hash(&mut h);
+        t.font_title.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_reader_ro_sig(st: &AppState) -> u64 {
+    let mut h = DefaultHasher::new();
+    st.library_read_only.hash(&mut h);
+    st.library_read_only_reason.hash(&mut h);
+    st.library_id.hash(&mut h);
+    st.libraries.len().hash(&mut h);
+    for l in &st.libraries {
+        l.id.hash(&mut h);
+        l.editable.hash(&mut h);
+        l.removed.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_plugin_reader_buttons(st: &AppState) -> u64 {
+    let mut h = DefaultHasher::new();
+    st.plugins.reader_buttons.len().hash(&mut h);
+    for btn in &st.plugins.reader_buttons {
+        btn.plugin_id.hash(&mut h);
+        btn.id.hash(&mut h);
+        btn.label.hash(&mut h);
+        btn.icon.hash(&mut h);
+        let enabled = st
+            .plugins
+            .plugins
+            .iter()
+            .find(|p| p.id == btn.plugin_id)
+            .map_or(true, |p| p.enabled);
+        enabled.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Compact equality snapshot of every `AppState` and `ThemeTokens` field observed by `ReaderView`.
+/// Used in `cx.observe(&state, ...)` to skip `cx.notify()` when nothing rendered by this reader
+/// changed or while the reader tab is inactive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReaderObserveSnapshot {
+    is_active: bool,
+    pdf_gpu: bool,
+    default_appearance: PageAppearance,
+    annotations_revision: u64,
+    ro_sig: u64,
+    ocr_downloading: bool,
+    ocr_error_hash: Option<u64>,
+    pending_jump_hash: Option<u64>,
+    pending_sidebar_hash: Option<u64>,
+    plugin_reader_buttons_hash: u64,
+    theme_sig: u64,
+    elastic_scrolling: bool,
+    read_aloud_seq: u64,
+    shortcuts_revision: u64,
+    items_sig: Option<(usize, usize)>,
+}
+
+impl ReaderObserveSnapshot {
+    fn from_state(
+        st: &AppState,
+        theme: Option<&ThemeTokens>,
+        attachment_key: &str,
+        needs_live_refs: bool,
+        jump_matches: bool,
+    ) -> Self {
+        let ocr_error_hash = st.text_recognition.error.as_ref().map(|e| {
+            let mut h = DefaultHasher::new();
+            e.hash(&mut h);
+            h.finish()
+        });
+        let pending_jump_hash = if jump_matches {
+            st.pending_reader_jump.as_ref().map(|(k, p, q)| {
+                let mut h = DefaultHasher::new();
+                k.hash(&mut h);
+                p.hash(&mut h);
+                q.hash(&mut h);
+                h.finish()
+            })
+        } else {
+            None
+        };
+        let pending_sidebar_hash = st
+            .extra
+            .pending_reader_sidebar
+            .as_ref()
+            .filter(|(k, _)| k == attachment_key)
+            .map(|(_, tab_id)| {
+                let mut h = DefaultHasher::new();
+                tab_id.hash(&mut h);
+                h.finish()
+            });
+        let items_sig = needs_live_refs.then(|| (st.items.as_ptr() as usize, st.items.len()));
+        Self {
+            is_active: is_reader_tab_visible(st, attachment_key),
+            pdf_gpu: st.effective_pdf_gpu(),
+            default_appearance: PageAppearance::from_pref(&st.reader_appearance),
+            annotations_revision: st.annotations_revision,
+            ro_sig: hash_reader_ro_sig(st),
+            ocr_downloading: st.text_recognition.downloading,
+            ocr_error_hash,
+            pending_jump_hash,
+            pending_sidebar_hash,
+            plugin_reader_buttons_hash: hash_plugin_reader_buttons(st),
+            theme_sig: hash_reader_theme_sig(st, theme),
+            elastic_scrolling: st.elastic_scrolling,
+            read_aloud_seq: st.read_aloud_seq,
+            shortcuts_revision: st.shortcuts_revision,
+            items_sig,
+        }
     }
 }
 

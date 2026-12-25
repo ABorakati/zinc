@@ -1392,6 +1392,84 @@ fn with_vello_resources<R>(f: impl FnOnce(&mut Resources) -> R) -> R {
     })
 }
 
+/// Render one page from an already-parsed [`Pdf`] directly on CPU (`vello_cpu` SIMD) without
+/// recording or probing a GPU display list. Used by the tile fallback path when the caller
+/// already holds a [`crate::hayro_render::DisplayList`] with `gpu_fallback_reason().is_some()`.
+fn rasterize_parsed_pdf_page_bgra_cpu(
+    pdf: &Pdf,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let pages = pdf.pages();
+    let page = pages.get(page_index)?;
+    let (pw, ph) = page.render_dimensions();
+    let rot = rotation % 360;
+    let (bw, bh) = if rot % 180 == 0 { (pw, ph) } else { (ph, pw) };
+    let eff_scale = clamp_scale(bw, bh, scale);
+    let fw = ((bw * eff_scale) as u16).max(1) as u32;
+    let fh = ((bh * eff_scale) as u16).max(1) as u32;
+
+    let rotm = match rot {
+        90 => Affine::new([0.0, 1.0, -1.0, 0.0, ph as f64, 0.0]),
+        180 => Affine::new([-1.0, 0.0, 0.0, -1.0, pw as f64, ph as f64]),
+        270 => Affine::new([0.0, -1.0, 1.0, 0.0, 0.0, pw as f64]),
+        _ => Affine::IDENTITY,
+    };
+    let transform =
+        Affine::scale(eff_scale as f64) * rotm * page.initial_transform(true).to_kurbo();
+
+    let render_theme = appearance.to_render_theme();
+    let hr_cache = crate::hayro_render::RenderCache::new();
+    let interp_settings = InterpreterSettings::default();
+    let hr_settings = crate::hayro_render::RenderSettings::default();
+    let buf = crate::hayro_render::render_page_into_bgra(
+        page,
+        &hr_cache,
+        &interp_settings,
+        &hr_settings,
+        fw as u16,
+        fh as u16,
+        transform,
+        render_theme,
+    );
+    if buf.len() == (fw as usize) * (fh as usize) * 4 {
+        Some((fw, fh, buf))
+    } else {
+        None
+    }
+}
+
+/// CPU-only single-page BGRA8 rasterizer that skips the GPU DisplayList probe entirely.
+fn rasterize_page_bgra_cpu_only_with_password(
+    bytes: &Arc<Vec<u8>>,
+    page_index: usize,
+    scale: f32,
+    rotation: u16,
+    appearance: PageAppearance,
+    password: Option<&str>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.is_empty() {
+        let mut buf = vec![255u8; 612 * 792 * 4];
+        recolor_rgba_to_bgra(&mut buf, appearance);
+        return Some((612, 792, buf));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(session) = crate::plugin_pages::session_for(bytes) {
+        return crate::plugin_pages::rasterize(&session, page_index, scale, rotation, appearance);
+    }
+
+    let resolved_pw = resolve_password(bytes, password).map(Cow::into_owned);
+    let bytes = Arc::clone(bytes);
+    catch_unwind(AssertUnwindSafe(move || {
+        let pdf = get_or_parse_pdf(&bytes, resolved_pw.as_deref()).ok()?;
+        rasterize_parsed_pdf_page_bgra_cpu(&pdf, page_index, scale, rotation, appearance)
+    }))
+    .ok()
+    .flatten()
+}
+
 /// Render one page from an already-parsed [`Pdf`] into BGRA8 pixels, using GPU `vello`
 /// compute shaders when initialized and enabled, or falling straight back to `hayro_render`
 /// (`vello_cpu` SIMD) without stalling or recording an unused GPU display list.
@@ -1544,12 +1622,36 @@ struct CachedPageDisplayList {
     gpu_scene: Option<Arc<crate::gpu_render::GpuPageScene>>,
 }
 
+const MAX_FALLBACK_PAGE_CACHE_ENTRIES: usize = 2;
+/// Cap cached full-page CPU fallback bitmaps (2 × 64 MiB `MAX_PIXELS` pages).
+const MAX_FALLBACK_PAGE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FallbackPageKey {
+    doc_id: u64,
+    page_index: u32,
+    rotation: u16,
+    appearance: crate::tile_cache::TileAppearanceTag,
+    scale_x1000: u32,
+    page_w_px: u32,
+    page_h_px: u32,
+    password: Option<String>,
+}
+
+struct CachedFallbackPage {
+    key: FallbackPageKey,
+    width: u32,
+    height: u32,
+    bgra: Arc<Vec<u8>>,
+}
+
 /// Shared [`crate::tile_cache::TileBackend`] driving `512×512` viewport tiles via recorded
 /// [`crate::hayro_render::DisplayList`]s, preferring GPU `vello` compute shaders by default and
 /// falling back automatically per-page or per-device to `vello_cpu` SIMD.
 pub struct PdfTileBackend {
     docs: Mutex<HashMap<u64, RegisteredTileDoc>>,
     lists: Mutex<std::collections::VecDeque<CachedPageDisplayList>>,
+    fallback_pages: Mutex<std::collections::VecDeque<CachedFallbackPage>>,
 }
 
 static NEXT_TILE_DOC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1560,6 +1662,9 @@ pub fn global_pdf_tile_backend() -> Arc<PdfTileBackend> {
         Arc::new(PdfTileBackend {
             docs: Mutex::new(HashMap::new()),
             lists: Mutex::new(std::collections::VecDeque::with_capacity(16)),
+            fallback_pages: Mutex::new(std::collections::VecDeque::with_capacity(
+                MAX_FALLBACK_PAGE_CACHE_ENTRIES,
+            )),
         })
     }))
 }
@@ -1579,6 +1684,9 @@ pub fn unregister_tile_doc(doc_id: u64) {
     }
     if let Ok(mut lists) = backend.lists.lock() {
         lists.retain(|entry| entry.doc_id != doc_id);
+    }
+    if let Ok(mut pages) = backend.fallback_pages.lock() {
+        pages.retain(|entry| entry.key.doc_id != doc_id);
     }
 }
 
@@ -1700,6 +1808,71 @@ impl PdfTileBackend {
         }
         Some((fw, fh, rec_scale, dl, gpu_scene))
     }
+
+    fn get_or_render_fallback_page(
+        &self,
+        key: FallbackPageKey,
+        bytes: &Arc<Vec<u8>>,
+        target_scale: f32,
+        appearance: PageAppearance,
+        password: Option<&str>,
+    ) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        if let Ok(mut pages) = self.fallback_pages.lock()
+            && let Some(pos) = pages.iter().position(|e| e.key == key)
+            && let Some(entry) = pages.remove(pos)
+        {
+            let out = (entry.width, entry.height, Arc::clone(&entry.bgra));
+            pages.push_back(entry);
+            return Some(out);
+        }
+
+        let (fw, fh, full_bgra) = rasterize_page_bgra_cpu_only_with_password(
+            bytes,
+            key.page_index as usize,
+            target_scale,
+            key.rotation,
+            appearance,
+            password,
+        )?;
+        let expected_len = (fw as usize).checked_mul(fh as usize)?.checked_mul(4)?;
+        if full_bgra.len() < expected_len {
+            return None;
+        }
+        let bgra = Arc::new(full_bgra);
+        let new_bytes = bgra.len();
+
+        let still_registered = self
+            .docs
+            .lock()
+            .ok()
+            .is_some_and(|docs| docs.contains_key(&key.doc_id));
+        if still_registered
+            && new_bytes <= MAX_FALLBACK_PAGE_CACHE_BYTES
+            && let Ok(mut pages) = self.fallback_pages.lock()
+        {
+            // Invalidate any stale zoom/appearance/rotation entry for this doc + page.
+            pages.retain(|e| {
+                !(e.key.doc_id == key.doc_id && e.key.page_index == key.page_index)
+            });
+            let mut total_bytes: usize = pages.iter().map(|e| e.bgra.len()).sum();
+            while pages.len() >= MAX_FALLBACK_PAGE_CACHE_ENTRIES
+                || total_bytes.saturating_add(new_bytes) > MAX_FALLBACK_PAGE_CACHE_BYTES
+            {
+                let Some(evicted) = pages.pop_front() else {
+                    break;
+                };
+                total_bytes = total_bytes.saturating_sub(evicted.bgra.len());
+            }
+            pages.push_back(CachedFallbackPage {
+                key,
+                width: fw,
+                height: fh,
+                bgra: Arc::clone(&bgra),
+            });
+        }
+
+        Some((fw, fh, bgra))
+    }
 }
 
 impl crate::tile_cache::TileBackend for PdfTileBackend {
@@ -1753,19 +1926,30 @@ impl crate::tile_cache::TileBackend for PdfTileBackend {
         }
 
         // 2. If DisplayList had soft masks/filters (`gpu_fallback_reason().is_some()`) and fit
-        //    within direct rasterization bounds, render directly via `vello_cpu` and slice tile.
+        //    within direct rasterization bounds, render directly on CPU once (skipping any
+        //    redundant GPU DisplayList probe) and slice tiles from the bounded fallback LRU.
         if dl.gpu_fallback_reason().is_some() && page_w_px <= 8192 && page_h_px <= 8192 {
             let (bytes, password) = {
                 let docs = self.docs.lock().ok()?;
                 let d = docs.get(&key.doc_id)?;
                 (Arc::clone(&d.bytes), d.password.clone())
             };
-            if let Some((fw, fh, full_bgra)) = rasterize_page_bgra_with_password(
+            let appearance = PageAppearance::from_tile_tag(key.appearance);
+            let fb_key = FallbackPageKey {
+                doc_id: key.doc_id,
+                page_index: key.page_index,
+                rotation: key.rotation,
+                appearance: key.appearance,
+                scale_x1000: (target_scale.max(0.0) * 1000.0).round() as u32,
+                page_w_px,
+                page_h_px,
+                password: password.clone(),
+            };
+            if let Some((fw, fh, full_bgra)) = self.get_or_render_fallback_page(
+                fb_key,
                 &bytes,
-                key.page_index as usize,
                 target_scale,
-                key.rotation,
-                PageAppearance::from_tile_tag(key.appearance),
+                appearance,
                 password.as_deref(),
             ) && tx < fw
                 && ty < fh

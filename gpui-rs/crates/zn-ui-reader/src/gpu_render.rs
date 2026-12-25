@@ -1020,7 +1020,13 @@ mod native {
             let needs_realloc = self.staging.as_ref().is_none_or(|(cap, _)| *cap < needed);
             if needs_realloc {
                 let min_cap = u64::from(INITIAL_TARGET_DIM) * u64::from(INITIAL_TARGET_DIM) * 4;
-                let cap = needed.max(min_cap);
+                let max_padded_row = (u64::from(MAX_TARGET_DIM) * 4)
+                    .next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+                let max_cap = max_padded_row * u64::from(MAX_TARGET_DIM);
+                let cap = needed
+                    .clamp(min_cap, max_cap)
+                    .next_power_of_two()
+                    .min(max_cap);
                 let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("zinc-pdf-gpu-staging"),
                     size: cap,
@@ -1164,47 +1170,52 @@ mod native {
             let read_bytes = (padded_row * region_h as usize) as u64;
             self.ensure_staging(read_bytes);
 
-            let texture = &self.target.as_ref().expect("target allocated").2;
-            let staging = &self.staging.as_ref().expect("staging allocated").1;
             let mut encoder =
                 self.device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("zinc-pdf-gpu-readback"),
                     });
-            encoder.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded_row as u32),
-                        rows_per_image: Some(region_h),
+            {
+                let texture = &self.target.as_ref().expect("target allocated").2;
+                let staging = &self.staging.as_ref().expect("staging allocated").1;
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
                     },
-                },
-                wgpu::Extent3d {
-                    width: region_w,
-                    height: region_h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            self.queue.submit(std::iter::once(encoder.finish()));
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_row as u32),
+                            rows_per_image: Some(region_h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: region_w,
+                        height: region_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let sub = self.queue.submit(std::iter::once(encoder.finish()));
 
             // 0 = pending, 1 = mapped ok, 2 = map error
             let map_state = Arc::new(AtomicU8::new(0));
             let map_flag = Arc::clone(&map_state);
-            staging
+            self.staging
+                .as_ref()
+                .expect("staging allocated")
+                .1
                 .slice(..read_bytes)
                 .map_async(wgpu::MapMode::Read, move |res| {
                     map_flag.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
                 });
 
             let poll_res = self.device.poll(wgpu::PollType::Wait {
-                submission_index: None,
+                submission_index: Some(sub),
                 timeout: Some(WATCHDOG),
             });
             let status = map_state.load(Ordering::Acquire);
@@ -1212,10 +1223,18 @@ mod native {
                 if status == 0 {
                     log::warn!("gpu_render: staging readback timed out after {WATCHDOG:?}; using CPU");
                     self.stalled = true;
+                } else if let Err(err) = &poll_res {
+                    log::warn!("gpu_render: staging readback poll failed: {err}; using CPU");
+                } else {
+                    log::warn!("gpu_render: staging buffer map failed; using CPU");
                 }
+                // Drop the staging buffer so it is never left mapped or with a pending map
+                // callback for the next call.
+                self.staging = None;
                 return None;
             }
 
+            let staging = &self.staging.as_ref().expect("staging allocated").1;
             let mapped = match staging.slice(..read_bytes).get_mapped_range() {
                 Ok(view) => view,
                 Err(err) => {
