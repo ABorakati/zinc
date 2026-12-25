@@ -11327,6 +11327,7 @@ dependencies = [
  "subsecond",
  "wasm-bindgen",
  "web-time",
+ "zn-base",
  "zn-gpui-workspace-hack",
 ]
 

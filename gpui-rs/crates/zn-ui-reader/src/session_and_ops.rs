@@ -1067,12 +1067,7 @@ mod tests {
             p.file_name().and_then(|s| s.to_str()),
             Some("reader_sessions.json")
         );
-        assert_eq!(
-            p.parent()
-                .and_then(|d| d.file_name())
-                .and_then(|s| s.to_str()),
-            Some("zotero-next-gpui")
-        );
+        assert_eq!(p.parent(), Some(zn_ui_theme::platform::app_config_dir().as_path()));
     }
 
     #[test]

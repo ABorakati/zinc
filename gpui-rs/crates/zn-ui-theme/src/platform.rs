@@ -11,39 +11,17 @@ use std::process::Command;
 /// Application folder name used under OS config and data directories.
 pub const APP_DIR_NAME: &str = "zotero-next-gpui";
 
-/// Environment variable that replaces Zinc's config folder on every platform (tests, portable
-/// installs). A non-blank value is used as-is: no `zotero-next-gpui` subfolder is added.
-pub const CONFIG_DIR_ENV: &str = "ZN_CONFIG_DIR";
-
-/// Environment variable that replaces Zinc's data folder on every platform; same rules as
-/// [`CONFIG_DIR_ENV`].
-pub const DATA_DIR_ENV: &str = "ZN_DATA_DIR";
+/// `ZN_CONFIG_DIR` and `ZN_DATA_DIR`, which replace Zinc's config and data folder on every platform
+/// (tests, portable installs). Here the value is used as-is: no `zotero-next-gpui` subfolder is added.
+/// They win over `APPDATA`, `XDG_CONFIG_HOME` and `HOME`, so a test can move every file without changing
+/// `HOME` (changing it under a running macOS app crashes system libraries).
+pub use zn_base::util::platform_dirs::{config_dir_override, data_dir_override};
 
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
-}
-
-/// The folder an override value names: the trimmed value, or `None` when missing or blank.
-pub fn dir_override(value: Option<&str>) -> Option<PathBuf> {
-    value
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-}
-
-/// `ZN_CONFIG_DIR` when set and not blank. It wins over `APPDATA`, `XDG_CONFIG_HOME` and `HOME`,
-/// so a test can move every config file without changing `HOME` (changing `HOME` under a running
-/// macOS app crashes system libraries).
-pub fn config_dir_override() -> Option<PathBuf> {
-    dir_override(non_empty_env(CONFIG_DIR_ENV).as_deref())
-}
-
-/// `ZN_DATA_DIR` when set and not blank; the data-folder twin of [`config_dir_override`].
-pub fn data_dir_override() -> Option<PathBuf> {
-    dir_override(non_empty_env(DATA_DIR_ENV).as_deref())
 }
 
 /// Folder for the app folder `app_dir` when `root` is the config override. Zinc's own folder
@@ -750,15 +728,6 @@ mod tests {
 
     #[test]
     fn app_config_dir_follows_platform_conventions() {
-        if config_dir_override().is_none() {
-            let live = app_config_dir();
-            assert_eq!(
-                live.file_name().and_then(|s| s.to_str()),
-                Some(APP_DIR_NAME),
-                "app_config_dir should end with {APP_DIR_NAME}: {live:?}"
-            );
-        }
-
         assert_eq!(
             config_dir_windows(Some(r"C:\Users\alice\AppData\Roaming"), None),
             PathBuf::from(r"C:\Users\alice\AppData\Roaming").join(APP_DIR_NAME)
@@ -789,18 +758,6 @@ mod tests {
     }
 
     #[test]
-    fn dir_override_trims_and_ignores_blank_values() {
-        assert_eq!(dir_override(None), None);
-        assert_eq!(dir_override(Some("")), None);
-        assert_eq!(dir_override(Some("   ")), None);
-        // Used as-is: no app folder is appended.
-        assert_eq!(
-            dir_override(Some("  /tmp/zn-test  ")),
-            Some(PathBuf::from("/tmp/zn-test"))
-        );
-    }
-
-    #[test]
     fn override_app_dir_uses_root_for_zinc_and_nests_other_folders() {
         let root = Path::new("/tmp/zn-test");
         assert_eq!(override_app_dir(root, APP_DIR_NAME), root.to_path_buf());
@@ -816,15 +773,6 @@ mod tests {
 
     #[test]
     fn app_data_dir_follows_platform_conventions() {
-        if data_dir_override().is_none() {
-            let live = app_data_dir();
-            assert_eq!(
-                live.file_name().and_then(|s| s.to_str()),
-                Some(APP_DIR_NAME),
-                "app_data_dir should end with {APP_DIR_NAME}: {live:?}"
-            );
-        }
-
         assert_eq!(
             data_dir_windows(
                 Some(r"C:\Users\alice\AppData\Local"),
