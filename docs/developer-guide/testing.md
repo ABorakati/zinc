@@ -214,6 +214,17 @@ The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNE
 - `core/test/websync/` tests zotero.org sync against a mock server (`mock.ts`, `rig.ts`), with no network.
 - `core/test/update/e2e.test.ts` runs the real updater against a local `Bun.serve` feed with a signed manifest and a stub `.cmd` installer. `ZN_E2E_OUT=<dir>` keeps the evidence files; otherwise a temp folder is used. Run it with `cd core && bun test test/update`.
 
+### Speed as a user feels it
+
+`scripts/ui-bench.ts` (Windows) starts release builds of Zinc on a throwaway library, scrolls, clicks and types in them, and prints the waits and the processor time. Give it two builds to compare them:
+
+```powershell
+bun scripts/ui-bench.ts --make big.sqlite --items 12000
+bun scripts/ui-bench.ts --db big.sqlite old\zinc-gpui.exe new\zinc-gpui.exe
+```
+
+The windows stay outside the screen, so you can keep using the mouse and keyboard, but other heavy programs change the numbers. The UI tests check what Zinc does, in unoptimised builds without a real window; they cannot show this.
+
 ## Continuous integration
 
 - **`gpui-rs.yml`** runs on pushes, pull requests, and releases: runs `cargo nextest run --workspace --profile ci` and `cargo test --workspace --doc` across `windows-latest`, `ubuntu-latest`, and `macos-latest`. The CI test profile includes the slow citeproc-js checks. The workflow also checks `zn-gpui-web` and `zn-core-wasm` on `wasm32-unknown-unknown` and builds attested desktop release packages. Its `macos` job also runs the `core/native` tests: free Mac runners are scarce, so a push asks for only one.
