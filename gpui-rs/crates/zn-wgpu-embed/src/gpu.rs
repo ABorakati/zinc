@@ -176,18 +176,39 @@ struct GpuLayerBuffers {
     mlp_wo: wgpu::Buffer,
 }
 
+struct LayerBindGroups {
+    attn_norm: Option<wgpu::BindGroup>,
+    wqkv: wgpu::BindGroup,
+    rope: wgpu::BindGroup,
+    attn: wgpu::BindGroup,
+    attn_wo: wgpu::BindGroup,
+    mlp_norm: wgpu::BindGroup,
+    mlp_wi: wgpu::BindGroup,
+    geglu: wgpu::BindGroup,
+    mlp_wo: wgpu::BindGroup,
+}
+
 struct ScratchBuffers {
     token_cap: usize,
     batch_cap: usize,
     out_dims: usize,
+    // Retained for lifetime clarity alongside the cached bind groups below.
+    #[allow(dead_code)]
     hidden_a: wgpu::Buffer,
     hidden_b: wgpu::Buffer,
+    #[allow(dead_code)]
     qkv: wgpu::Buffer,
+    #[allow(dead_code)]
     wi_buf: wgpu::Buffer,
+    #[allow(dead_code)]
     geglu_buf: wgpu::Buffer,
     mask_buf: wgpu::Buffer,
     pooled: wgpu::Buffer,
     staging: wgpu::Buffer,
+    emb_ln_bg: wgpu::BindGroup,
+    layer_bgs: Vec<LayerBindGroups>,
+    final_ln_bg: wgpu::BindGroup,
+    pool_bg: wgpu::BindGroup,
 }
 
 fn create_wgpu_instance() -> wgpu::Instance {
@@ -602,238 +623,121 @@ impl WgpuModernBertEngine {
             });
 
         // 1. Embeddings LayerNorm: hidden_b -> hidden_a
-        {
-            let bg = make_bind_group_3s_1u(
-                &self.device,
-                &self.ln_bgl,
-                &scratch.hidden_b,
-                &self.emb_norm,
-                &scratch.hidden_a,
-                &self.uniform_buf,
-                std::mem::size_of::<LayerNormParams>(),
-            );
-            dispatch_1d(&mut encoder, &self.ln_pipeline, &bg, u_emb_ln, total_tokens as u32);
-        }
+        dispatch_1d(
+            &mut encoder,
+            &self.ln_pipeline,
+            &scratch.emb_ln_bg,
+            u_emb_ln,
+            total_tokens as u32,
+        );
 
         // 2. Encoder layers
         let rope_groups = ((total_tokens * num_heads * (head_dim / 2)) as u32).div_ceil(64);
         let geglu_groups = ((total_tokens * inter) as u32).div_ceil(64);
 
-        for (layer, off) in self.layers.iter().zip(layer_offsets.iter()) {
-            let attn_in_buf = if let (Some(w_norm), Some(u_off)) =
-                (&layer.attn_norm, off.attn_norm)
-            {
-                let bg = make_bind_group_3s_1u(
-                    &self.device,
-                    &self.ln_bgl,
-                    &scratch.hidden_a,
-                    w_norm,
-                    &scratch.hidden_b,
-                    &self.uniform_buf,
-                    std::mem::size_of::<LayerNormParams>(),
-                );
-                dispatch_1d(&mut encoder, &self.ln_pipeline, &bg, u_off, total_tokens as u32);
-                &scratch.hidden_b
-            } else {
-                &scratch.hidden_a
-            };
-
-            // QKV projection -> qkv
-            {
-                let bg = make_bind_group_3s_1u(
-                    &self.device,
-                    &self.gemm_bgl,
-                    attn_in_buf,
-                    &layer.attn_wqkv,
-                    &scratch.qkv,
-                    &self.uniform_buf,
-                    std::mem::size_of::<GemmParams>(),
-                );
-                dispatch_2d(
-                    &mut encoder,
-                    &self.gemm_pipeline,
-                    &bg,
-                    off.wqkv,
-                    ((3 * h) as u32).div_ceil(16),
-                    (total_tokens as u32).div_ceil(16),
-                );
-            }
-
-            // In-place RoPE on Q and K
-            {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.rope_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: scratch.qkv.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: uniform_binding(&self.uniform_buf, std::mem::size_of::<RopeParams>()),
-                        },
-                    ],
-                });
-                dispatch_1d(&mut encoder, &self.rope_pipeline, &bg, off.rope, rope_groups);
-            }
-
-            // FlashAttention: qkv + mask -> hidden_b
-            {
-                let bg = make_bind_group_3s_1u(
-                    &self.device,
-                    &self.attn_bgl,
-                    &scratch.qkv,
-                    &scratch.mask_buf,
-                    &scratch.hidden_b,
-                    &self.uniform_buf,
-                    std::mem::size_of::<AttnParams>(),
-                );
-                dispatch_3d(
-                    &mut encoder,
-                    &self.attn_pipeline,
-                    &bg,
-                    off.attn,
-                    seq_len as u32,
-                    num_heads as u32,
-                    batch as u32,
-                );
-            }
-
-            // Attention Wo + residual add into hidden_a
-            {
-                let bg = make_bind_group_3s_1u(
-                    &self.device,
-                    &self.gemm_bgl,
-                    &scratch.hidden_b,
-                    &layer.attn_wo,
-                    &scratch.hidden_a,
-                    &self.uniform_buf,
-                    std::mem::size_of::<GemmParams>(),
-                );
-                dispatch_2d(
-                    &mut encoder,
-                    &self.gemm_pipeline,
-                    &bg,
-                    off.attn_wo,
-                    (h as u32).div_ceil(16),
-                    (total_tokens as u32).div_ceil(16),
-                );
-            }
-
-            // MLP LayerNorm: hidden_a -> hidden_b
-            {
-                let bg = make_bind_group_3s_1u(
-                    &self.device,
-                    &self.ln_bgl,
-                    &scratch.hidden_a,
-                    &layer.mlp_norm,
-                    &scratch.hidden_b,
-                    &self.uniform_buf,
-                    std::mem::size_of::<LayerNormParams>(),
-                );
+        for (bg, off) in scratch.layer_bgs.iter().zip(layer_offsets.iter()) {
+            if let (Some(attn_norm_bg), Some(u_off)) = (&bg.attn_norm, off.attn_norm) {
                 dispatch_1d(
                     &mut encoder,
                     &self.ln_pipeline,
-                    &bg,
-                    off.mlp_norm,
+                    attn_norm_bg,
+                    u_off,
                     total_tokens as u32,
                 );
             }
 
+            // QKV projection -> qkv
+            dispatch_2d(
+                &mut encoder,
+                &self.gemm_pipeline,
+                &bg.wqkv,
+                off.wqkv,
+                ((3 * h) as u32).div_ceil(16),
+                (total_tokens as u32).div_ceil(16),
+            );
+
+            // In-place RoPE on Q and K
+            dispatch_1d(&mut encoder, &self.rope_pipeline, &bg.rope, off.rope, rope_groups);
+
+            // FlashAttention: qkv + mask -> hidden_b
+            dispatch_3d(
+                &mut encoder,
+                &self.attn_pipeline,
+                &bg.attn,
+                off.attn,
+                seq_len as u32,
+                num_heads as u32,
+                batch as u32,
+            );
+
+            // Attention Wo + residual add into hidden_a
+            dispatch_2d(
+                &mut encoder,
+                &self.gemm_pipeline,
+                &bg.attn_wo,
+                off.attn_wo,
+                (h as u32).div_ceil(16),
+                (total_tokens as u32).div_ceil(16),
+            );
+
+            // MLP LayerNorm: hidden_a -> hidden_b
+            dispatch_1d(
+                &mut encoder,
+                &self.ln_pipeline,
+                &bg.mlp_norm,
+                off.mlp_norm,
+                total_tokens as u32,
+            );
+
             // MLP Wi: hidden_b -> wi_buf
-            {
-                let bg = make_bind_group_3s_1u(
-                    &self.device,
-                    &self.gemm_bgl,
-                    &scratch.hidden_b,
-                    &layer.mlp_wi,
-                    &scratch.wi_buf,
-                    &self.uniform_buf,
-                    std::mem::size_of::<GemmParams>(),
-                );
-                dispatch_2d(
-                    &mut encoder,
-                    &self.gemm_pipeline,
-                    &bg,
-                    off.mlp_wi,
-                    ((2 * inter) as u32).div_ceil(16),
-                    (total_tokens as u32).div_ceil(16),
-                );
-            }
+            dispatch_2d(
+                &mut encoder,
+                &self.gemm_pipeline,
+                &bg.mlp_wi,
+                off.mlp_wi,
+                ((2 * inter) as u32).div_ceil(16),
+                (total_tokens as u32).div_ceil(16),
+            );
 
             // Fused GeGLU: wi_buf -> geglu_buf
-            {
-                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.geglu_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: scratch.wi_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: scratch.geglu_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: uniform_binding(&self.uniform_buf, std::mem::size_of::<GegluParams>()),
-                        },
-                    ],
-                });
-                dispatch_1d(&mut encoder, &self.geglu_pipeline, &bg, off.geglu, geglu_groups);
-            }
+            dispatch_1d(
+                &mut encoder,
+                &self.geglu_pipeline,
+                &bg.geglu,
+                off.geglu,
+                geglu_groups,
+            );
 
             // MLP Wo + residual add into hidden_a
-            {
-                let bg = make_bind_group_3s_1u(
-                    &self.device,
-                    &self.gemm_bgl,
-                    &scratch.geglu_buf,
-                    &layer.mlp_wo,
-                    &scratch.hidden_a,
-                    &self.uniform_buf,
-                    std::mem::size_of::<GemmParams>(),
-                );
-                dispatch_2d(
-                    &mut encoder,
-                    &self.gemm_pipeline,
-                    &bg,
-                    off.mlp_wo,
-                    (h as u32).div_ceil(16),
-                    (total_tokens as u32).div_ceil(16),
-                );
-            }
+            dispatch_2d(
+                &mut encoder,
+                &self.gemm_pipeline,
+                &bg.mlp_wo,
+                off.mlp_wo,
+                (h as u32).div_ceil(16),
+                (total_tokens as u32).div_ceil(16),
+            );
         }
 
         // 3. Final LayerNorm: hidden_a -> hidden_b
-        {
-            let bg = make_bind_group_3s_1u(
-                &self.device,
-                &self.ln_bgl,
-                &scratch.hidden_a,
-                &self.final_norm,
-                &scratch.hidden_b,
-                &self.uniform_buf,
-                std::mem::size_of::<LayerNormParams>(),
-            );
-            dispatch_1d(&mut encoder, &self.ln_pipeline, &bg, u_final_ln, total_tokens as u32);
-        }
+        dispatch_1d(
+            &mut encoder,
+            &self.ln_pipeline,
+            &scratch.final_ln_bg,
+            u_final_ln,
+            total_tokens as u32,
+        );
 
         // 4. Masked mean pool -> pooled [batch, trunc]
         {
-            let bg = make_bind_group_3s_1u(
-                &self.device,
-                &self.pool_bgl,
-                &scratch.hidden_b,
-                &scratch.mask_buf,
-                &scratch.pooled,
-                &self.uniform_buf,
-                std::mem::size_of::<PoolParams>(),
-            );
             let pool_groups = ((batch * trunc) as u32).div_ceil(64);
-            dispatch_1d(&mut encoder, &self.pool_pipeline, &bg, u_pool, pool_groups);
+            dispatch_1d(
+                &mut encoder,
+                &self.pool_pipeline,
+                &scratch.pool_bg,
+                u_pool,
+                pool_groups,
+            );
         }
 
         let readback_bytes = (batch * trunc * std::mem::size_of::<f32>()) as u64;
@@ -869,74 +773,93 @@ impl WgpuModernBertEngine {
         #[cfg(not(test))]
         let simulate_stuck_map = false;
 
-        // Map only the tiny [batch, trunc] staging slice.
-        let slice = scratch.staging.slice(..readback_bytes);
-        let ready = Arc::new((Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>), Condvar::new()));
-        if !simulate_stuck_map {
-            let ready_cb = Arc::clone(&ready);
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                if let Ok(mut guard) = ready_cb.0.lock() {
-                    *guard = Some(res);
-                    ready_cb.1.notify_all();
-                }
-            });
-        }
-        let deadline = Instant::now() + timeout;
-        let poll_res = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(timeout),
-        });
-        if let Err(err) = poll_res {
-            return Err(EmbedError::Runtime(format!(
-                "graphics device wait timed out or failed: {err}"
-            )));
-        }
-        self.error_state.check()?;
+        // Map only the tiny [batch, trunc] staging slice. On any error/timeout, drop
+        // `self.scratch` so a pending or mapped staging buffer is never reused.
+        let device = &self.device;
+        let error_state = &self.error_state;
+        let pooled_res: EmbedResult<Vec<f32>> = (|| {
+            let slice = scratch.staging.slice(..readback_bytes);
+            let ready =
+                Arc::new((Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>), Condvar::new()));
+            if !simulate_stuck_map {
+                let ready_cb = Arc::clone(&ready);
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    if let Ok(mut guard) = ready_cb.0.lock() {
+                        *guard = Some(res);
+                        ready_cb.1.notify_all();
+                    }
+                });
+            }
+            let deadline = Instant::now() + timeout;
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(timeout),
+                })
+                .map_err(|err| {
+                    EmbedError::Runtime(format!("graphics device wait timed out or failed: {err}"))
+                })?;
+            error_state.check()?;
 
-        let map_res = {
-            let (lock, cv) = &*ready;
-            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+            let map_res = {
+                let (lock, cv) = &*ready;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.is_none() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(EmbedError::Runtime(format!(
+                            "graphics readback timed out after {}ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                    let (next_guard, wait_res) = cv
+                        .wait_timeout(guard, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() && guard.is_none() {
+                        return Err(EmbedError::Runtime(format!(
+                            "graphics readback timed out after {}ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                }
+                guard.take()
+            };
+            error_state.check()?;
+            match map_res {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    return Err(EmbedError::Runtime(format!("wgpu buffer map failed: {e}")));
+                }
+                None => {
+                    return Err(EmbedError::Runtime(
+                        "wgpu buffer map did not complete".to_owned(),
+                    ));
+                }
+            }
+
+            let data = match slice.get_mapped_range() {
+                Ok(mapped) => bytemuck::cast_slice::<u8, f32>(&mapped).to_vec(),
+                Err(e) => {
+                    scratch.staging.unmap();
                     return Err(EmbedError::Runtime(format!(
-                        "graphics readback timed out after {}ms",
-                        timeout.as_millis()
+                        "wgpu get_mapped_range failed: {e}"
                     )));
                 }
-                let (next_guard, wait_res) = cv
-                    .wait_timeout(guard, remaining)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next_guard;
-                if wait_res.timed_out() && guard.is_none() {
-                    return Err(EmbedError::Runtime(format!(
-                        "graphics readback timed out after {}ms",
-                        timeout.as_millis()
-                    )));
-                }
-            }
-            guard.take()
-        };
-        self.error_state.check()?;
-        match map_res {
-            Some(Ok(())) => {}
-            Some(Err(e)) => {
-                return Err(EmbedError::Runtime(format!("wgpu buffer map failed: {e}")));
-            }
-            None => {
-                return Err(EmbedError::Runtime("wgpu buffer map did not complete".to_owned()));
-            }
-        }
+            };
+            scratch.staging.unmap();
+            error_state.check()?;
+            Ok(data)
+        })();
 
         #[cfg_attr(not(test), allow(unused_mut))]
-        let mut pooled_f32: Vec<f32> = {
-            let mapped = slice.get_mapped_range().map_err(|e| {
-                EmbedError::Runtime(format!("wgpu get_mapped_range failed: {e}"))
-            })?;
-            bytemuck::cast_slice::<u8, f32>(&mapped).to_vec()
+        let mut pooled_f32 = match pooled_res {
+            Ok(data) => data,
+            Err(err) => {
+                self.scratch = None;
+                return Err(err);
+            }
         };
-        scratch.staging.unmap();
-        self.error_state.check()?;
 
         #[cfg(test)]
         if matches!(injected_fault, Some(TestGpuFault::WrongSelfTest)) {
@@ -960,7 +883,7 @@ impl WgpuModernBertEngine {
 
     fn ensure_scratch(&mut self, total_tokens: usize, batch: usize, out_dims: usize) {
         let needs_realloc = match &self.scratch {
-            Some(s) => s.token_cap < total_tokens || s.batch_cap < batch || s.out_dims != out_dims,
+            Some(s) => s.token_cap < total_tokens || s.batch_cap < batch || s.out_dims < out_dims,
             None => true,
         };
         if !needs_realloc {
@@ -982,6 +905,13 @@ impl WgpuModernBertEngine {
             })
         };
 
+        let hidden_a = make_rw("zinc-embed-hidden-a", token_cap * h);
+        let hidden_b = make_rw("zinc-embed-hidden-b", token_cap * h);
+        let qkv = make_rw("zinc-embed-qkv", token_cap * 3 * h);
+        let wi_buf = make_rw("zinc-embed-wi", token_cap * 2 * inter);
+        let geglu_buf = make_rw("zinc-embed-geglu", token_cap * inter);
+        let mask_buf = make_rw("zinc-embed-mask", token_cap);
+
         let pooled_size = ((batch_cap * out_dims).max(1) as u64) * f32_bytes;
         let pooled = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("zinc-embed-pooled"),
@@ -996,18 +926,174 @@ impl WgpuModernBertEngine {
             mapped_at_creation: false,
         });
 
+        let emb_ln_bg = make_bind_group_3s_1u(
+            &self.device,
+            &self.ln_bgl,
+            &hidden_b,
+            &self.emb_norm,
+            &hidden_a,
+            &self.uniform_buf,
+            std::mem::size_of::<LayerNormParams>(),
+        );
+
+        let mut layer_bgs = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let attn_norm = layer.attn_norm.as_ref().map(|w_norm| {
+                make_bind_group_3s_1u(
+                    &self.device,
+                    &self.ln_bgl,
+                    &hidden_a,
+                    w_norm,
+                    &hidden_b,
+                    &self.uniform_buf,
+                    std::mem::size_of::<LayerNormParams>(),
+                )
+            });
+            let attn_in_buf = if layer.attn_norm.is_some() {
+                &hidden_b
+            } else {
+                &hidden_a
+            };
+            let wqkv = make_bind_group_3s_1u(
+                &self.device,
+                &self.gemm_bgl,
+                attn_in_buf,
+                &layer.attn_wqkv,
+                &qkv,
+                &self.uniform_buf,
+                std::mem::size_of::<GemmParams>(),
+            );
+            let rope = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.rope_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: qkv.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: uniform_binding(
+                            &self.uniform_buf,
+                            std::mem::size_of::<RopeParams>(),
+                        ),
+                    },
+                ],
+            });
+            let attn = make_bind_group_3s_1u(
+                &self.device,
+                &self.attn_bgl,
+                &qkv,
+                &mask_buf,
+                &hidden_b,
+                &self.uniform_buf,
+                std::mem::size_of::<AttnParams>(),
+            );
+            let attn_wo = make_bind_group_3s_1u(
+                &self.device,
+                &self.gemm_bgl,
+                &hidden_b,
+                &layer.attn_wo,
+                &hidden_a,
+                &self.uniform_buf,
+                std::mem::size_of::<GemmParams>(),
+            );
+            let mlp_norm = make_bind_group_3s_1u(
+                &self.device,
+                &self.ln_bgl,
+                &hidden_a,
+                &layer.mlp_norm,
+                &hidden_b,
+                &self.uniform_buf,
+                std::mem::size_of::<LayerNormParams>(),
+            );
+            let mlp_wi = make_bind_group_3s_1u(
+                &self.device,
+                &self.gemm_bgl,
+                &hidden_b,
+                &layer.mlp_wi,
+                &wi_buf,
+                &self.uniform_buf,
+                std::mem::size_of::<GemmParams>(),
+            );
+            let geglu = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.geglu_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wi_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: geglu_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: uniform_binding(
+                            &self.uniform_buf,
+                            std::mem::size_of::<GegluParams>(),
+                        ),
+                    },
+                ],
+            });
+            let mlp_wo = make_bind_group_3s_1u(
+                &self.device,
+                &self.gemm_bgl,
+                &geglu_buf,
+                &layer.mlp_wo,
+                &hidden_a,
+                &self.uniform_buf,
+                std::mem::size_of::<GemmParams>(),
+            );
+            layer_bgs.push(LayerBindGroups {
+                attn_norm,
+                wqkv,
+                rope,
+                attn,
+                attn_wo,
+                mlp_norm,
+                mlp_wi,
+                geglu,
+                mlp_wo,
+            });
+        }
+
+        let final_ln_bg = make_bind_group_3s_1u(
+            &self.device,
+            &self.ln_bgl,
+            &hidden_a,
+            &self.final_norm,
+            &hidden_b,
+            &self.uniform_buf,
+            std::mem::size_of::<LayerNormParams>(),
+        );
+        let pool_bg = make_bind_group_3s_1u(
+            &self.device,
+            &self.pool_bgl,
+            &hidden_b,
+            &mask_buf,
+            &pooled,
+            &self.uniform_buf,
+            std::mem::size_of::<PoolParams>(),
+        );
+
         self.scratch = Some(ScratchBuffers {
             token_cap,
             batch_cap,
             out_dims,
-            hidden_a: make_rw("zinc-embed-hidden-a", token_cap * h),
-            hidden_b: make_rw("zinc-embed-hidden-b", token_cap * h),
-            qkv: make_rw("zinc-embed-qkv", token_cap * 3 * h),
-            wi_buf: make_rw("zinc-embed-wi", token_cap * 2 * inter),
-            geglu_buf: make_rw("zinc-embed-geglu", token_cap * inter),
-            mask_buf: make_rw("zinc-embed-mask", token_cap),
+            hidden_a,
+            hidden_b,
+            qkv,
+            wi_buf,
+            geglu_buf,
+            mask_buf,
             pooled,
             staging,
+            emb_ln_bg,
+            layer_bgs,
+            final_ln_bg,
+            pool_bg,
         });
     }
 }

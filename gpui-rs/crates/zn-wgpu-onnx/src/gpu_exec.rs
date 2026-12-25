@@ -135,6 +135,19 @@ const MAX_POOL_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_POOL_PER_BUCKET: usize = 32;
 
+/// Maximum total host-visible memory retained across recycled `MAP_READ` staging buffers.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STAGING_POOL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum cached staging buffers per power-of-two size bucket.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STAGING_PER_BUCKET: usize = 8;
+
+/// Alignment for packing multiple readback targets into a single staging buffer.
+/// Strictly satisfies `wgpu::COPY_BUFFER_ALIGNMENT` (4) and keeps slices 256-byte aligned.
+#[cfg(not(target_arch = "wasm32"))]
+const STAGING_OFFSET_ALIGN: u64 = 256;
+
 // ---------------------------------------------------------------------------
 // Fused Conv/ConvTranspose activation descriptor & static fusion plan
 // ---------------------------------------------------------------------------
@@ -594,8 +607,9 @@ impl FusionPlan {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct BufferPool {
-    buckets: HashMap<u64, Vec<wgpu::Buffer>>,
+    buckets: HashMap<u64, Vec<(u64, wgpu::Buffer)>>,
     total_bytes: u64,
+    next_batch_id: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -606,6 +620,60 @@ impl BufferPool {
         pow2.max(256).min(max_binding)
     }
 
+    fn next_batch(&mut self) -> u64 {
+        self.next_batch_id = self.next_batch_id.wrapping_add(1).max(1);
+        self.next_batch_id
+    }
+
+    fn acquire(&mut self, size: u64) -> Option<wgpu::Buffer> {
+        let (_, buf) = self.buckets.get_mut(&size)?.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(size);
+        Some(buf)
+    }
+
+    /// Acquire a pooled buffer that was NOT released during `current_batch`, ensuring
+    /// `queue.write_buffer` cannot overwrite a buffer still referenced by unsubmitted
+    /// commands in the active encoder.
+    fn acquire_clean(&mut self, size: u64, current_batch: u64) -> Option<wgpu::Buffer> {
+        let bucket = self.buckets.get_mut(&size)?;
+        let idx = bucket.iter().position(|(rel, _)| *rel != current_batch)?;
+        let (_, buf) = bucket.swap_remove(idx);
+        self.total_bytes = self.total_bytes.saturating_sub(size);
+        Some(buf)
+    }
+
+    fn release(&mut self, buf: wgpu::Buffer, batch_id: u64) {
+        let sz = buf.size();
+        if self.total_bytes.saturating_add(sz) > MAX_POOL_BYTES {
+            return;
+        }
+        let bucket = self.buckets.entry(sz).or_default();
+        if bucket.len() >= MAX_POOL_PER_BUCKET {
+            return;
+        }
+        bucket.push((batch_id, buf));
+        self.total_bytes = self.total_bytes.saturating_add(sz);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Power-of-two `MAP_READ` staging buffer pool
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct StagingPool {
+    buckets: HashMap<u64, Vec<wgpu::Buffer>>,
+    total_bytes: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StagingPool {
+    fn bucket_size(byte_len: u64) -> u64 {
+        let min = byte_len.max(STAGING_OFFSET_ALIGN);
+        min.checked_next_power_of_two().unwrap_or(min)
+    }
+
     fn acquire(&mut self, size: u64) -> Option<wgpu::Buffer> {
         let buf = self.buckets.get_mut(&size)?.pop()?;
         self.total_bytes = self.total_bytes.saturating_sub(size);
@@ -614,11 +682,11 @@ impl BufferPool {
 
     fn release(&mut self, buf: wgpu::Buffer) {
         let sz = buf.size();
-        if self.total_bytes.saturating_add(sz) > MAX_POOL_BYTES {
+        if self.total_bytes.saturating_add(sz) > MAX_STAGING_POOL_BYTES {
             return;
         }
         let bucket = self.buckets.entry(sz).or_default();
-        if bucket.len() >= MAX_POOL_PER_BUCKET {
+        if bucket.len() >= MAX_STAGING_PER_BUCKET {
             return;
         }
         bucket.push(buf);
@@ -1005,6 +1073,7 @@ struct GpuContext {
     provider_label: String,
     slot_stride: usize,
     max_wg_per_dim: u32,
+    max_buffer_size: u64,
     max_storage_binding_size: u64,
     error_state: Arc<GpuErrorState>,
     pipelines: GpuPipelines,
@@ -1021,6 +1090,8 @@ struct GpuContext {
     fusion: FusionPlan,
     /// Power-of-two activation buffer pool recycled across dead intermediates and runs.
     buffer_pool: Mutex<BufferPool>,
+    /// Power-of-two `MAP_READ` staging buffer pool recycled across readbacks.
+    staging_pool: Mutex<StagingPool>,
     /// Idle dynamic-offset uniform rings recycled across completed runs.
     uniform_pool: Mutex<Vec<wgpu::Buffer>>,
 }
@@ -1470,8 +1541,9 @@ impl GpuContext {
         let min_uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
         let slot_stride = MAX_UNIFORM_STRUCT_BYTES.next_multiple_of(min_uniform_align);
         let max_wg_per_dim = limits.max_compute_workgroups_per_dimension;
+        let max_buffer_size = to_u64(limits.max_buffer_size);
         let max_storage_binding_size =
-            to_u64(limits.max_storage_buffer_binding_size).min(to_u64(limits.max_buffer_size));
+            to_u64(limits.max_storage_buffer_binding_size).min(max_buffer_size);
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zinc-wgpu-onnx-wgsl"),
@@ -1588,6 +1660,7 @@ impl GpuContext {
             provider_label,
             slot_stride,
             max_wg_per_dim,
+            max_buffer_size,
             max_storage_binding_size,
             error_state,
             pipelines,
@@ -1598,8 +1671,29 @@ impl GpuContext {
             bn_packed_stats,
             fusion,
             buffer_pool: Mutex::new(BufferPool::default()),
+            staging_pool: Mutex::new(StagingPool::default()),
             uniform_pool: Mutex::new(Vec::new()),
         })
+    }
+
+    fn acquire_staging(&self, size: u64) -> wgpu::Buffer {
+        if let Ok(mut pool) = self.staging_pool.lock()
+            && let Some(buf) = pool.acquire(size)
+        {
+            return buf;
+        }
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("zinc-onnx-staging"),
+            size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn release_staging(&self, buf: wgpu::Buffer) {
+        if let Ok(mut pool) = self.staging_pool.lock() {
+            pool.release(buf);
+        }
     }
 }
 
@@ -1947,10 +2041,15 @@ struct GpuBatch<'a> {
     used_slots: usize,
     has_dispatches: bool,
     batch_alloc_bytes: u64,
+    batch_id: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> GpuBatch<'a> {
+    fn next_batch_id(gpu: &GpuContext) -> u64 {
+        gpu.buffer_pool.lock().map_or(0, |mut p| p.next_batch())
+    }
+
     fn acquire_uniform_ring(gpu: &GpuContext, cap: usize) -> wgpu::Buffer {
         if let Ok(mut pool) = gpu.uniform_pool.lock()
             && let Some(buf) = pool.pop()
@@ -1976,6 +2075,7 @@ impl<'a> GpuBatch<'a> {
             used_slots: 0,
             has_dispatches: false,
             batch_alloc_bytes: 0,
+            batch_id: Self::next_batch_id(gpu),
         }
     }
 
@@ -2001,7 +2101,7 @@ impl<'a> GpuBatch<'a> {
         if let Ok(raw) = Arc::try_unwrap(buf)
             && let Ok(mut pool) = self.gpu.buffer_pool.lock()
         {
-            pool.release(raw);
+            pool.release(raw, self.batch_id);
         }
     }
 
@@ -2019,14 +2119,27 @@ impl<'a> GpuBatch<'a> {
     }
 
     fn upload_f32(&mut self, data: &[f32], label: &str) -> Arc<wgpu::Buffer> {
-        let size = (data.len().max(1) as u64) * 4;
-        self.batch_alloc_bytes = self.batch_alloc_bytes.saturating_add(size);
-        Arc::new(upload_f32_buffer(
-            &self.gpu.device,
-            &self.gpu.queue,
-            label,
-            data,
-        ))
+        let size = BufferPool::bucket_size(data.len(), self.gpu.max_storage_binding_size);
+        let buf = if let Ok(mut pool) = self.gpu.buffer_pool.lock()
+            && let Some(buf) = pool.acquire_clean(size, self.batch_id)
+        {
+            buf
+        } else {
+            self.batch_alloc_bytes = self.batch_alloc_bytes.saturating_add(size);
+            self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let bytes = bytemuck::cast_slice(data);
+        if !bytes.is_empty() {
+            self.gpu.queue.write_buffer(&buf, 0, bytes);
+        }
+        Arc::new(buf)
     }
 
     /// Guarantee a free slot and bounded VRAM before creating a bind group referencing
@@ -2077,6 +2190,7 @@ impl<'a> GpuBatch<'a> {
         self.batch_alloc_bytes = 0;
 
         let sub = self.gpu.queue.submit(std::iter::once(finished.finish()));
+        self.batch_id = Self::next_batch_id(self.gpu);
         if wait {
             self.gpu
                 .device
@@ -2210,15 +2324,48 @@ impl<'a> GpuBatch<'a> {
         Ok(())
     }
 
-    /// Flush the active encoder, copy every requested `(buffer, numel)` into a `MAP_READ`
-    /// staging buffer in the same submission, wait once, and return the host `Vec<f32>`s.
+    /// Flush the active encoder, pack every requested `(buffer, numel)` into a single pooled
+    /// `MAP_READ` staging buffer in the same submission, wait once, and return the host `Vec<f32>`s.
     fn readback_many(&mut self, targets: &[(&wgpu::Buffer, usize)]) -> OnnxResult<Vec<Vec<f32>>> {
         self.gpu.error_state.check()?;
         if targets.is_empty() {
-            if self.has_dispatches {
+            if self.has_dispatches || self.used_slots > 0 {
                 self.flush_only(false)?;
             }
             return Ok(Vec::new());
+        }
+
+        let mut total_bytes: u64 = 0;
+        let mut layout: Vec<Option<(u64, u64)>> = Vec::with_capacity(targets.len());
+        for &(_, numel) in targets {
+            if numel == 0 {
+                layout.push(None);
+                continue;
+            }
+            let byte_len = (numel as u64)
+                .checked_mul(4)
+                .ok_or_else(|| OnnxError::Runtime("staging readback size overflow".to_owned()))?;
+            let offset = total_bytes
+                .checked_next_multiple_of(STAGING_OFFSET_ALIGN)
+                .ok_or_else(|| OnnxError::Runtime("staging readback offset overflow".to_owned()))?;
+            total_bytes = offset
+                .checked_add(byte_len)
+                .ok_or_else(|| OnnxError::Runtime("staging readback offset overflow".to_owned()))?;
+            layout.push(Some((offset, byte_len)));
+        }
+
+        if total_bytes == 0 {
+            if self.has_dispatches || self.used_slots > 0 {
+                self.flush_only(false)?;
+            }
+            return Ok(vec![Vec::new(); targets.len()]);
+        }
+
+        if total_bytes > self.gpu.max_buffer_size {
+            return Err(OnnxError::Runtime(format!(
+                "staging readback ({total_bytes} bytes) exceeds device max buffer size ({})",
+                self.gpu.max_buffer_size
+            )));
         }
 
         if self.used_slots > 0 {
@@ -2228,22 +2375,13 @@ impl<'a> GpuBatch<'a> {
                 .write_buffer(&self.uniform_buf, 0, &self.uniform_bytes[..valid_bytes]);
         }
 
-        let mut stagings: Vec<Option<(wgpu::Buffer, u64)>> = Vec::with_capacity(targets.len());
-        for &(src, numel) in targets {
-            if numel == 0 {
-                stagings.push(None);
-                continue;
+        let staging_size = StagingPool::bucket_size(total_bytes).min(self.gpu.max_buffer_size);
+        let staging = self.gpu.acquire_staging(staging_size);
+        for (&(src, _), entry) in targets.iter().zip(layout.iter()) {
+            if let Some((offset, byte_len)) = *entry {
+                self.encoder
+                    .copy_buffer_to_buffer(src, 0, &staging, offset, byte_len);
             }
-            let byte_len = (numel as u64) * 4;
-            let staging = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("zinc-onnx-staging"),
-                size: byte_len,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.encoder
-                .copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
-            stagings.push(Some((staging, byte_len)));
         }
 
         let finished = std::mem::replace(
@@ -2259,6 +2397,7 @@ impl<'a> GpuBatch<'a> {
         self.batch_alloc_bytes = 0;
 
         let sub = self.gpu.queue.submit(std::iter::once(finished.finish()));
+        self.batch_id = Self::next_batch_id(self.gpu);
 
         #[cfg(test)]
         let injected_fault = take_test_gpu_fault();
@@ -2291,26 +2430,21 @@ impl<'a> GpuBatch<'a> {
         let simulate_stuck_map = false;
 
         type MapSignal = Arc<(Mutex<Option<Result<(), wgpu::BufferAsyncError>>>, Condvar)>;
-        let mut signals: Vec<Option<MapSignal>> = Vec::with_capacity(stagings.len());
-        for st in &stagings {
-            if let Some((buf, byte_len)) = st {
-                let sig: MapSignal = Arc::new((Mutex::new(None), Condvar::new()));
-                if !simulate_stuck_map {
-                    let sig_cb = Arc::clone(&sig);
-                    buf.slice(..*byte_len)
-                        .map_async(wgpu::MapMode::Read, move |res| {
-                            if let Ok(mut guard) = sig_cb.0.lock() {
-                                *guard = Some(res);
-                                sig_cb.1.notify_all();
-                            }
-                        });
-                }
-                signals.push(Some(sig));
-            } else {
-                signals.push(None);
-            }
+        let sig: MapSignal = Arc::new((Mutex::new(None), Condvar::new()));
+        if !simulate_stuck_map {
+            let sig_cb = Arc::clone(&sig);
+            staging
+                .slice(..total_bytes)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    if let Ok(mut guard) = sig_cb.0.lock() {
+                        *guard = Some(res);
+                        sig_cb.1.notify_all();
+                    }
+                });
         }
 
+        // Any early return below drops `staging` instead of returning a possibly-mapped
+        // buffer to the staging pool.
         let deadline = Instant::now() + timeout;
         self.gpu
             .device
@@ -2323,68 +2457,69 @@ impl<'a> GpuBatch<'a> {
             })?;
         self.gpu.error_state.check()?;
 
-        let mut results = Vec::with_capacity(stagings.len());
-        for (st, sig) in stagings.into_iter().zip(signals) {
-            let Some((buf, byte_len)) = st else {
-                results.push(Vec::new());
-                continue;
-            };
-            let Some(sig) = sig else {
-                return Err(OnnxError::Runtime("missing wgpu map signal".to_owned()));
-            };
-            let map_res = {
-                let (lock, cv) = &*sig;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while guard.is_none() {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(OnnxError::Runtime(format!(
-                            "graphics readback timed out after {}ms",
-                            timeout.as_millis()
-                        )));
-                    }
-                    let (next_guard, wait_res) = cv
-                        .wait_timeout(guard, remaining)
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard = next_guard;
-                    if wait_res.timed_out() && guard.is_none() {
-                        return Err(OnnxError::Runtime(format!(
-                            "graphics readback timed out after {}ms",
-                            timeout.as_millis()
-                        )));
-                    }
+        let map_res = {
+            let (lock, cv) = &*sig;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.is_none() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(OnnxError::Runtime(format!(
+                        "graphics readback timed out after {}ms",
+                        timeout.as_millis()
+                    )));
                 }
-                guard.take()
-            };
-            self.gpu.error_state.check()?;
-            match map_res {
-                Some(Ok(())) => {}
-                Some(Err(e)) => {
-                    return Err(OnnxError::Runtime(format!("wgpu buffer map failed: {e}")));
-                }
-                None => {
-                    return Err(OnnxError::Runtime(
-                        "wgpu buffer map did not complete".to_owned(),
-                    ));
+                let (next_guard, wait_res) = cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() && guard.is_none() {
+                    return Err(OnnxError::Runtime(format!(
+                        "graphics readback timed out after {}ms",
+                        timeout.as_millis()
+                    )));
                 }
             }
-            let slice = buf.slice(..byte_len);
-            #[cfg_attr(not(test), allow(unused_mut))]
-            let mut data = {
-                let mapped = slice.get_mapped_range().map_err(|e| {
-                    OnnxError::Runtime(format!("wgpu get_mapped_range failed: {e}"))
-                })?;
-                bytemuck::cast_slice::<u8, f32>(&mapped).to_vec()
-            };
-            buf.unmap();
-            #[cfg(test)]
-            if matches!(injected_fault, Some(TestGpuFault::WrongSelfTest)) {
-                for v in &mut data {
-                    *v = -*v;
-                }
+            guard.take()
+        };
+        self.gpu.error_state.check()?;
+        match map_res {
+            Some(Ok(())) => {}
+            Some(Err(e)) => {
+                return Err(OnnxError::Runtime(format!("wgpu buffer map failed: {e}")));
             }
-            results.push(data);
+            None => {
+                return Err(OnnxError::Runtime(
+                    "wgpu buffer map did not complete".to_owned(),
+                ));
+            }
         }
+
+        let slice = staging.slice(..total_bytes);
+        let mut results = Vec::with_capacity(layout.len());
+        {
+            let mapped = slice.get_mapped_range().map_err(|e| {
+                OnnxError::Runtime(format!("wgpu get_mapped_range failed: {e}"))
+            })?;
+            for entry in &layout {
+                let Some((offset, byte_len)) = *entry else {
+                    results.push(Vec::new());
+                    continue;
+                };
+                let start = offset as usize;
+                let end = start + byte_len as usize;
+                #[cfg_attr(not(test), allow(unused_mut))]
+                let mut data = bytemuck::cast_slice::<u8, f32>(&mapped[start..end]).to_vec();
+                #[cfg(test)]
+                if matches!(injected_fault, Some(TestGpuFault::WrongSelfTest)) {
+                    for v in &mut data {
+                        *v = -*v;
+                    }
+                }
+                results.push(data);
+            }
+        }
+        staging.unmap();
+        self.gpu.release_staging(staging);
 
         Ok(results)
     }
@@ -2868,6 +3003,7 @@ impl<'a> HybridRunner<'a> {
             let buf = self.batch.upload_f32(&slice, name);
             if let Some(rv_mut) = self.values.get_mut(name) {
                 rv_mut.gpu = Some(Arc::clone(&buf));
+                rv_mut.pooled = true;
             }
             return Ok(Some((shape, buf)));
         }
@@ -2888,7 +3024,7 @@ impl<'a> HybridRunner<'a> {
                     dtype: DType::Float32,
                     cpu: None,
                     gpu: Some(Arc::clone(&buf)),
-                    pooled: false,
+                    pooled: true,
                 },
             );
             return Ok(Some((shape, buf)));
@@ -3785,15 +3921,27 @@ impl<'a> HybridRunner<'a> {
         let (in_shape, _) = self.value_meta(&data_name)?;
         let rank = in_shape.len();
 
-        let starts_name = node.inputs[1].clone();
-        let ends_name = node.inputs[2].clone();
-        let starts = self.get_cpu_tensor(&starts_name)?.to_i64_vec();
-        let ends = self.get_cpu_tensor(&ends_name)?.to_i64_vec();
+        let starts_name = node.inputs[1].as_str();
+        let ends_name = node.inputs[2].as_str();
+        let axis_name = node.inputs.get(3).filter(|s| !s.is_empty()).map(String::as_str);
+        let steps_name = node.inputs.get(4).filter(|s| !s.is_empty()).map(String::as_str);
+        let mut cpu_names: Vec<&str> = Vec::with_capacity(4);
+        cpu_names.push(starts_name);
+        cpu_names.push(ends_name);
+        if let Some(ax_name) = axis_name {
+            cpu_names.push(ax_name);
+        }
+        if let Some(st_name) = steps_name {
+            cpu_names.push(st_name);
+        }
+        self.ensure_cpu_for_names(&cpu_names)?;
+        let starts = self.get_cpu_tensor(starts_name)?.to_i64_vec();
+        let ends = self.get_cpu_tensor(ends_name)?.to_i64_vec();
         if starts.len() != 1 || ends.len() != 1 {
             return Ok(GpuDispatchOutcome::FallbackToCpu);
         }
-        let raw_axis = if let Some(ax_name) = node.inputs.get(3).filter(|s| !s.is_empty()).cloned() {
-            let ax = self.get_cpu_tensor(&ax_name)?.to_i64_vec();
+        let raw_axis = if let Some(ax_name) = axis_name {
+            let ax = self.get_cpu_tensor(ax_name)?.to_i64_vec();
             if ax.len() != 1 {
                 return Ok(GpuDispatchOutcome::FallbackToCpu);
             }
@@ -3801,8 +3949,8 @@ impl<'a> HybridRunner<'a> {
         } else {
             0
         };
-        if let Some(st_name) = node.inputs.get(4).filter(|s| !s.is_empty()).cloned() {
-            let st = self.get_cpu_tensor(&st_name)?.to_i64_vec();
+        if let Some(st_name) = steps_name {
+            let st = self.get_cpu_tensor(st_name)?.to_i64_vec();
             if st.len() != 1 || st[0] != 1 {
                 return Ok(GpuDispatchOutcome::FallbackToCpu);
             }
@@ -4536,11 +4684,11 @@ impl<'a> HybridRunner<'a> {
         let stats_overridden = node.inputs[1..5]
             .iter()
             .any(|n| self.values.contains_key(n));
-        let stats_buf = if !stats_overridden
+        let (stats_buf, stats_pooled) = if !stats_overridden
             && let Some((c, cached)) = self.gpu.bn_packed_stats.get(&node_idx)
             && *c == channels
         {
-            Arc::clone(cached)
+            (Arc::clone(cached), false)
         } else {
             let names = [
                 node.inputs[1].as_str(),
@@ -4554,6 +4702,7 @@ impl<'a> HybridRunner<'a> {
                     return Ok(GpuDispatchOutcome::FallbackToCpu);
                 }
             }
+            self.ensure_cpu_for_names(&names)?;
             let s = self.get_cpu_tensor(&node.inputs[1])?;
             let b = self.get_cpu_tensor(&node.inputs[2])?;
             let m = self.get_cpu_tensor(&node.inputs[3])?;
@@ -4566,7 +4715,7 @@ impl<'a> HybridRunner<'a> {
             if !self.fits_storage_binding(packed.len()) {
                 return Ok(GpuDispatchOutcome::FallbackToCpu);
             }
-            self.batch.upload_f32(&packed, "bn-stats-dyn")
+            (self.batch.upload_f32(&packed, "bn-stats-dyn"), true)
         };
 
         let x_name = node.inputs[0].clone();
@@ -4589,6 +4738,9 @@ impl<'a> HybridRunner<'a> {
             &params,
             (gx, gy, 1),
         )?;
+        if stats_pooled {
+            self.batch.release_pooled(stats_buf);
+        }
         Ok(Self::single_gpu_out(node, x_shape, out_buf))
     }
 
@@ -5187,8 +5339,23 @@ impl<'a> HybridRunner<'a> {
         }
 
         // Opset 11+ passes optional `min`/`max` as scalar inputs 1 & 2; opset <= 10 uses attrs.
-        let min_val = if let Some(min_name) = node.inputs.get(1).filter(|s| !s.is_empty()).cloned() {
-            let t = self.get_cpu_tensor(&min_name)?;
+        let min_name = node.inputs.get(1).filter(|s| !s.is_empty()).map(String::as_str);
+        let max_name = node.inputs.get(2).filter(|s| !s.is_empty()).map(String::as_str);
+        {
+            let mut cpu_names: Vec<&str> = Vec::with_capacity(2);
+            if let Some(n) = min_name {
+                cpu_names.push(n);
+            }
+            if let Some(n) = max_name {
+                cpu_names.push(n);
+            }
+            if !cpu_names.is_empty() {
+                self.ensure_cpu_for_names(&cpu_names)?;
+            }
+        }
+
+        let min_val = if let Some(n) = min_name {
+            let t = self.get_cpu_tensor(n)?;
             let v = t.to_f32_vec();
             if v.len() != 1 {
                 return Ok(GpuDispatchOutcome::FallbackToCpu);
@@ -5198,8 +5365,8 @@ impl<'a> HybridRunner<'a> {
             node.attr_float("min", -f32::MAX)
         };
 
-        let max_val = if let Some(max_name) = node.inputs.get(2).filter(|s| !s.is_empty()).cloned() {
-            let t = self.get_cpu_tensor(&max_name)?;
+        let max_val = if let Some(n) = max_name {
+            let t = self.get_cpu_tensor(n)?;
             let v = t.to_f32_vec();
             if v.len() != 1 {
                 return Ok(GpuDispatchOutcome::FallbackToCpu);
