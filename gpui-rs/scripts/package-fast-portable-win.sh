@@ -22,7 +22,7 @@ BUILD_STAMP="${VERSION}+${SHORT_SHA}-${BUILD_DATE}-fast-portable"
 export ZN_RELEASE="$VERSION"
 export ZN_BUILD_STAMP="$BUILD_STAMP"
 
-echo "[fast-portable] Cross-compiling zinc-gpui.exe ($TARGET_TRIPLE, profile=$PROFILE) | $BUILD_STAMP"
+echo "[fast-portable] Cross-compiling zinc-gpui.exe and zinc-cli.exe ($TARGET_TRIPLE, profile=$PROFILE) | $BUILD_STAMP"
 cargo xwin build \
   --manifest-path "$GPUI_RS_ROOT/Cargo.toml" \
   --locked \
@@ -31,11 +31,18 @@ cargo xwin build \
   --no-default-features \
   -p zn-gpui-app \
   --bin zinc-gpui \
+  -p zn-cli \
+  --bin zinc-cli \
   --target-dir "$TARGET_DIR"
 
 BIN_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-gpui.exe"
 if [ ! -f "$BIN_SRC" ]; then
   echo "error: expected built binary not found at $BIN_SRC" >&2
+  exit 1
+fi
+CLI_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-cli.exe"
+if [ ! -f "$CLI_SRC" ]; then
+  echo "error: expected built CLI binary not found at $CLI_SRC" >&2
   exit 1
 fi
 
@@ -48,12 +55,14 @@ rm -rf "$STAGE_ROOT" "$OUT_DIR"
 mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts" "$OUT_DIR"
 
 cp "$BIN_SRC" "$APP_DIR/zinc-gpui.exe"
+cp "$CLI_SRC" "$APP_DIR/zinc-cli.exe"
 printf '%s' "$BUILD_STAMP" > "$APP_DIR/version.txt"
 
 # Prune final linked executable outputs before CI target-dir caching so only .rlib/.rmeta/build/.fingerprint
 # artifacts (including [patch.crates-io] gpui, hayro, vello, and core/native crates) are persisted.
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  rm -f "$BIN_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-gpui.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc_gpui-"*
+  rm -f "$BIN_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-gpui.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc_gpui-"* \
+    "$CLI_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-cli.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc_cli-"*
 fi
 
 # Stage Lucide SVG icons

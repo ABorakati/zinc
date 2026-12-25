@@ -84,6 +84,10 @@ if [ ! -f "$BUNDLE_DIR/zinc-gpui" ]; then
   echo "Error: expected binary not found at $BUNDLE_DIR/zinc-gpui" >&2
   exit 1
 fi
+if [ ! -f "$BUNDLE_DIR/zinc-cli" ]; then
+  echo "Error: expected CLI binary not found at $BUNDLE_DIR/zinc-cli" >&2
+  exit 1
+fi
 
 # 3. Assemble Zinc.app bundle
 mkdir -p "$OUT_DIR"
@@ -96,6 +100,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BUNDLE_DIR/zinc-gpui" "$MACOS_DIR/zinc-gpui"
 chmod 755 "$MACOS_DIR/zinc-gpui"
+cp "$BUNDLE_DIR/zinc-cli" "$MACOS_DIR/zinc-cli"
+chmod 755 "$MACOS_DIR/zinc-cli"
 for rt_lib in "$BUNDLE_DIR"/*.dylib*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$MACOS_DIR/"
 done
@@ -176,9 +182,11 @@ EOF
 if command -v codesign >/dev/null 2>&1; then
   if [ -n "${ZN_MAC_SIGN_IDENTITY:-}" ]; then
     echo "[package-macos] Signing Zinc.app with Developer ID identity..."
+    codesign --force --sign "$ZN_MAC_SIGN_IDENTITY" --options runtime --timestamp "$MACOS_DIR/zinc-cli"
     codesign --force --sign "$ZN_MAC_SIGN_IDENTITY" --options runtime --timestamp "$APP_DIR"
   else
     echo "[package-macos] Ad-hoc signing Zinc.app..."
+    codesign --force --sign - "$MACOS_DIR/zinc-cli"
     codesign --force --sign - "$APP_DIR"
   fi
   codesign --verify --strict --verbose=2 "$APP_DIR"

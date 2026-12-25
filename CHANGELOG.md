@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **Zinc on the command line:** `zinc-cli`, installed next to Zinc, searches and edits your library from a terminal or a script, also while Zinc is closed. It has the same tools that AI assistants get, including those of your plugins.
+
 ### Changed
 - **Searching a large library:** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.
 

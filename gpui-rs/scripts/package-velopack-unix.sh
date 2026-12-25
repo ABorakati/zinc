@@ -133,6 +133,10 @@ if [ ! -f "$BUNDLE_DIR/zinc-gpui" ]; then
   echo "Error: expected binary not found at $BUNDLE_DIR/zinc-gpui" >&2
   exit 1
 fi
+if [ ! -f "$BUNDLE_DIR/zinc-cli" ]; then
+  echo "Error: expected CLI binary not found at $BUNDLE_DIR/zinc-cli" >&2
+  exit 1
+fi
 if [ ! -f "$BUNDLE_DIR/zinc-host" ]; then
   echo "Error: expected connector host binary not found at $BUNDLE_DIR/zinc-host" >&2
   exit 1
@@ -179,6 +183,8 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 cp "$BUNDLE_DIR/zinc-gpui" "$STAGE_DIR/zinc-gpui"
 chmod 755 "$STAGE_DIR/zinc-gpui"
+cp "$BUNDLE_DIR/zinc-cli" "$STAGE_DIR/zinc-cli"
+chmod 755 "$STAGE_DIR/zinc-cli"
 for rt_lib in "$BUNDLE_DIR"/*.so* "$BUNDLE_DIR"/*.dylib*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$STAGE_DIR/"
 done
@@ -268,6 +274,7 @@ EOF
   if [ -z "$SIGN_IDENTITY" ] && command -v codesign >/dev/null 2>&1; then
     echo "[package-velopack] No signing identity set; ad-hoc signing staged binaries for Apple Silicon compatibility..."
     codesign --force --deep --sign - "$STAGE_DIR/zinc-gpui"
+    codesign --force --deep --sign - "$STAGE_DIR/zinc-cli"
     codesign --force --deep --sign - "$STAGE_DIR/zinc-host"
   fi
 
@@ -412,6 +419,8 @@ else
 
   cp "$BUNDLE_DIR/zinc-gpui" "$APPDIR/usr/bin/zinc-gpui"
   chmod 755 "$APPDIR/usr/bin/zinc-gpui"
+  cp "$BUNDLE_DIR/zinc-cli" "$APPDIR/usr/bin/zinc-cli"
+  chmod 755 "$APPDIR/usr/bin/zinc-cli"
   for rt_lib in "$BUNDLE_DIR"/*.so*; do
     [ -f "$rt_lib" ] && cp -L "$rt_lib" "$APPDIR/usr/bin/"
   done

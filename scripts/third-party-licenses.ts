@@ -1,6 +1,6 @@
-// Writes gpui-rs/assets/third-party/rust-crates.json: every crate the desktop app is built from
-// (normal and build dependencies of zn-gpui-app, all platforms), with its version, licence and
-// repository, for Settings > About. Run after changing dependencies:
+// Writes gpui-rs/assets/third-party/rust-crates.json: every crate the desktop app and zinc-cli
+// are built from (normal and build dependencies of zn-gpui-app and zn-cli, all platforms), with
+// its version, licence and repository, for Settings > About. Run after changing dependencies:
 //   bun scripts/third-party-licenses.ts
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,9 +14,11 @@ if (meta.exitCode !== 0) process.exit(meta.exitCode ?? 1);
 const md = JSON.parse(meta.stdout.toString());
 const pkgs = new Map<string, any>(md.packages.map((p: any) => [p.id, p]));
 const nodes = new Map<string, any>(md.resolve.nodes.map((n: any) => [n.id, n]));
-const app = md.workspace_members.find((id: string) => pkgs.get(id)?.name === "zn-gpui-app");
+const roots = ["zn-gpui-app", "zn-cli"]
+  .map((name) => md.workspace_members.find((id: string) => pkgs.get(id)?.name === name))
+  .filter(Boolean);
 const seen = new Set<string>();
-const stack = [app];
+const stack = [...roots];
 while (stack.length) {
   const id = stack.pop()!;
   if (seen.has(id)) continue;

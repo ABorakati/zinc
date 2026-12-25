@@ -31,6 +31,7 @@ How to install and use Zinc. Zinc runs on Windows, Linux and macOS; where a feat
 ## Agents, settings and upkeep
 
 - [MCP for AI agents](mcp.md)
+- [Command line (`zinc-cli`)](command-line.md): run every MCP tool from a terminal
 - [Plugins](plugins.md): turning plugins on, permissions, tools for AI agents (experimental)
 - [Settings reference](settings.md)
 - [Logs and Report a problem](logs-and-reports.md)
