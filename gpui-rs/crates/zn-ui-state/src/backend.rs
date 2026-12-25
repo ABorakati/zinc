@@ -3363,6 +3363,7 @@ impl AppState {
                 }
                 self.reindex_item(key);
                 self.services.acknowledge_db_self_write();
+                self.item_pane_changed();
                 #[cfg(not(target_arch = "wasm32"))]
                 self.live_bib.mark_dirty();
                 if self.apply_patched_item_in_place(key, field, detail) {

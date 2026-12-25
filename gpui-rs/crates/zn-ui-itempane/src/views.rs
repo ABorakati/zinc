@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use gpui::{
     Context, Div, EntityId, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, div,
@@ -7,8 +8,8 @@ use gpui::{
 };
 use zn_db::db::tags::remove_tags;
 use zn_ui_state::{
-    ActiveDialog, BulkFieldEditMode, CitationCopy, ItemDetail, ItemSummary, LibraryView,
-    MenuAction, SharedFieldValue, ToastKind,
+    ActiveDialog, AppState, BulkFieldEditMode, CitationCopy, Collection, ItemDetail, ItemSummary,
+    LibraryView, MenuAction, SharedFieldValue, ToastKind,
 };
 use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
@@ -708,6 +709,19 @@ const BATCH_EDIT_FIELDS: &[(&str, &str)] = &[
 /// Titles listed under **Selected items**: a row for each of thousands would be built at every redraw.
 const LISTED_ITEMS: usize = 100;
 
+/// What the pane shows about the selection. `ItemPaneView::multi_select_cache` keeps it between redraws.
+pub(crate) struct MultiSelectSummary {
+    pub(crate) selected_keys: Rc<[String]>,
+    pub(crate) listed_items: Vec<(String, String, String)>,
+    pub(crate) type_counts: BTreeMap<String, usize>,
+    pub(crate) year_range: Option<String>,
+    pub(crate) all_starred: bool,
+    pub(crate) all_read: bool,
+    pub(crate) in_trash: bool,
+    pub(crate) collections: Rc<[Collection]>,
+    pub(crate) shared_fields: Vec<(&'static str, &'static str, SharedFieldValue)>,
+}
+
 /// Lightweight UI-only state for the inline batch editor, stored per `ItemPaneView` entity id.
 /// Holds only plain data (never GPUI `Entity` handles or subscriptions), so it is safe on
 /// single-threaded `wasm32-unknown-unknown` and across multiple test `App` lifetimes.
@@ -715,7 +729,7 @@ const LISTED_ITEMS: usize = 100;
 struct BatchEditState {
     active_field: Option<&'static str>,
     edited_undo_hint: bool,
-    selection_sig: Vec<String>,
+    selection_sig: Option<Rc<[String]>>,
 }
 
 thread_local! {
@@ -736,11 +750,14 @@ fn with_batch_state<R>(view_id: EntityId, f: impl FnOnce(&mut BatchEditState) ->
     })
 }
 
-fn sync_batch_selection(view_id: EntityId, selected_keys: &[String]) -> (Option<&'static str>, bool) {
+fn sync_batch_selection(view_id: EntityId, selected_keys: &Rc<[String]>) -> (Option<&'static str>, bool) {
     with_batch_state(view_id, |st| {
-        if st.selection_sig.as_slice() != selected_keys {
-            st.selection_sig.clear();
-            st.selection_sig.extend(selected_keys.iter().cloned());
+        let same = st
+            .selection_sig
+            .as_ref()
+            .is_some_and(|sig| Rc::ptr_eq(sig, selected_keys) || sig.as_ref() == selected_keys.as_ref());
+        if !same {
+            st.selection_sig = Some(Rc::clone(selected_keys));
             st.active_field = None;
             st.edited_undo_hint = false;
         }
@@ -1144,103 +1161,107 @@ fn render_batch_edit_section(
         .child(card)
 }
 
+fn compute_multi_select_summary(state: &AppState) -> Rc<MultiSelectSummary> {
+    let selected_keys: Rc<[String]> = Rc::from(state.selected_keys.as_slice());
+    // One lookup per selected key: searching the list for each froze Zinc after "select all".
+    let by_key: HashMap<&str, &ItemSummary> =
+        state.items.iter().map(|i| (i.key.as_str(), i)).collect();
+    let mut type_map: BTreeMap<String, usize> = BTreeMap::new();
+    let mut min_y: Option<i64> = None;
+    let mut max_y: Option<i64> = None;
+    let mut starred_cnt = 0usize;
+    let mut read_cnt = 0usize;
+
+    let listed_items: Vec<(String, String, String)> = selected_keys
+        .iter()
+        .enumerate()
+        .filter_map(|(at, k)| {
+            let item = by_key.get(k.as_str());
+            if !state.key_is_unread(k, item.map_or("", |i| &i.date_added)) {
+                read_cnt += 1;
+            }
+            if let Some(item) = item {
+                *type_map.entry(item.item_type.clone()).or_insert(0) += 1;
+                if let Some(y) = item.year {
+                    min_y = Some(min_y.map_or(y, |m| m.min(y)));
+                    max_y = Some(max_y.map_or(y, |m| m.max(y)));
+                }
+                if item
+                    .tags
+                    .as_ref()
+                    .is_some_and(|ts| ts.iter().any(|t| t.tag == "Starred"))
+                {
+                    starred_cnt += 1;
+                }
+                (at < LISTED_ITEMS).then(|| {
+                    let title = if item.title.trim().is_empty() {
+                        "Untitled".to_owned()
+                    } else {
+                        item.title.clone()
+                    };
+                    (k.clone(), item.item_type.clone(), title)
+                })
+            } else {
+                *type_map.entry("document".into()).or_insert(0) += 1;
+                (at < LISTED_ITEMS).then(|| (k.clone(), "document".to_owned(), k.clone()))
+            }
+        })
+        .collect();
+
+    let year_range = match (min_y, max_y) {
+        (Some(a), Some(b)) if a == b => Some(a.to_string()),
+        (Some(a), Some(b)) => Some(format!("{a}–{b}")),
+        _ => None,
+    };
+    let field_keys: Vec<&str> = BATCH_EDIT_FIELDS.iter().map(|(k, _)| *k).collect();
+    let summaries = state.inspect_shared_fields(&field_keys);
+    let shared_fields: Vec<(&'static str, &'static str, SharedFieldValue)> = BATCH_EDIT_FIELDS
+        .iter()
+        .map(|(k, lbl)| {
+            let st = summaries
+                .iter()
+                .find(|s| s.field == *k)
+                .map(|s| s.state.clone())
+                .unwrap_or(SharedFieldValue::Empty);
+            (*k, *lbl, st)
+        })
+        .collect();
+    let total = selected_keys.len();
+    Rc::new(MultiSelectSummary {
+        selected_keys,
+        listed_items,
+        type_counts: type_map,
+        year_range,
+        all_starred: total > 0 && starred_cnt == total,
+        all_read: total > 0 && read_cnt == total,
+        in_trash: state.view == LibraryView::Trash,
+        collections: Rc::from(state.collections.as_slice()),
+        shared_fields,
+    })
+}
+
 pub fn render_multi_select(
     view: &ItemPaneView,
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let view_id = cx.entity_id();
-    let (
-        selected_keys,
-        selected_items,
-        type_counts,
-        year_range,
-        all_starred,
-        all_read,
-        in_trash,
-        collections,
-        shared_fields,
-    ) = {
-        let state = view.state.read(cx);
-        let keys = state.selected_keys.clone();
-        // One lookup per selected key: searching the list for each froze Zinc after "select all".
-        let by_key: HashMap<&str, &ItemSummary> =
-            state.items.iter().map(|i| (i.key.as_str(), i)).collect();
-        let mut type_map: BTreeMap<String, usize> = BTreeMap::new();
-        let mut min_y: Option<i64> = None;
-        let mut max_y: Option<i64> = None;
-        let mut starred_cnt = 0usize;
-        let mut read_cnt = 0usize;
+    let summary = Rc::clone(
+        view.multi_select_cache
+            .borrow_mut()
+            .get_or_insert_with(|| compute_multi_select_summary(view.state.read(cx))),
+    );
+    let selected_keys = &summary.selected_keys;
+    let selected_items = &summary.listed_items;
+    let type_counts = &summary.type_counts;
+    let year_range = &summary.year_range;
+    let all_starred = summary.all_starred;
+    let all_read = summary.all_read;
+    let in_trash = summary.in_trash;
+    let collections = &summary.collections;
+    let shared_fields = &summary.shared_fields;
 
-        let items: Vec<(String, String, String)> = keys
-            .iter()
-            .enumerate()
-            .filter_map(|(at, k)| {
-                let item = by_key.get(k.as_str());
-                if !state.key_is_unread(k, item.map_or("", |i| &i.date_added)) {
-                    read_cnt += 1;
-                }
-                if let Some(item) = item {
-                    *type_map.entry(item.item_type.clone()).or_insert(0) += 1;
-                    if let Some(y) = item.year {
-                        min_y = Some(min_y.map_or(y, |m| m.min(y)));
-                        max_y = Some(max_y.map_or(y, |m| m.max(y)));
-                    }
-                    if item
-                        .tags
-                        .as_ref()
-                        .is_some_and(|ts| ts.iter().any(|t| t.tag == "Starred"))
-                    {
-                        starred_cnt += 1;
-                    }
-                    (at < LISTED_ITEMS).then(|| {
-                        let title = if item.title.trim().is_empty() {
-                            "Untitled".to_owned()
-                        } else {
-                            item.title.clone()
-                        };
-                        (k.clone(), item.item_type.clone(), title)
-                    })
-                } else {
-                    *type_map.entry("document".into()).or_insert(0) += 1;
-                    (at < LISTED_ITEMS).then(|| (k.clone(), "document".to_owned(), k.clone()))
-                }
-            })
-            .collect();
-
-        let yr = match (min_y, max_y) {
-            (Some(a), Some(b)) if a == b => Some(a.to_string()),
-            (Some(a), Some(b)) => Some(format!("{a}–{b}")),
-            _ => None,
-        };
-        let field_keys: Vec<&str> = BATCH_EDIT_FIELDS.iter().map(|(k, _)| *k).collect();
-        let summaries = state.inspect_shared_fields(&field_keys);
-        let shared: Vec<(&'static str, &'static str, SharedFieldValue)> = BATCH_EDIT_FIELDS
-            .iter()
-            .map(|(k, lbl)| {
-                let st = summaries
-                    .iter()
-                    .find(|s| s.field == *k)
-                    .map(|s| s.state.clone())
-                    .unwrap_or(SharedFieldValue::Empty);
-                (*k, *lbl, st)
-            })
-            .collect();
-        let total = keys.len();
-        (
-            keys,
-            items,
-            type_map,
-            yr,
-            total > 0 && starred_cnt == total,
-            total > 0 && read_cnt == total,
-            state.view == LibraryView::Trash,
-            state.collections.clone(),
-            shared,
-        )
-    };
-
-    let (active_batch_field, show_undo_hint) = sync_batch_selection(view_id, &selected_keys);
+    let (active_batch_field, show_undo_hint) = sync_batch_selection(view_id, selected_keys);
     let item_type_summary = if type_counts.len() == 1 {
         let (ty, _) = type_counts.iter().next().expect("len == 1");
         SharedFieldValue::Uniform(item_type_label(ty).to_owned())
@@ -1258,7 +1279,7 @@ pub fn render_multi_select(
         view,
         view_id,
         item_type_summary,
-        &shared_fields,
+        shared_fields,
         active_batch_field,
         show_undo_hint,
         theme,
@@ -1275,7 +1296,7 @@ pub fn render_multi_select(
         .w_full();
 
     for (ty, n) in type_counts {
-        let lbl = item_type_label(&ty);
+        let lbl = item_type_label(ty);
         summary_pills = summary_pills.child(
             div()
                 .flex()
@@ -1287,7 +1308,7 @@ pub fn render_multi_select(
                 .border_color(theme.primary_line)
                 .px(px(8.))
                 .py(px(2.))
-                .child(icon(item_type_icon(&ty), 11., theme.primary_deep))
+                .child(icon(item_type_icon(ty), 11., theme.primary_deep))
                 .child(
                     div()
                         .text_size(px(11. * theme.scale))
@@ -1299,7 +1320,7 @@ pub fn render_multi_select(
         );
     }
 
-    if let Some(yr) = year_range {
+    if let Some(yr) = year_range.as_ref() {
         summary_pills = summary_pills.child(
             div()
                 .flex()
@@ -1318,7 +1339,7 @@ pub fn render_multi_select(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.secondary_foreground)
                         .whitespace_nowrap()
-                        .child(yr),
+                        .child(yr.clone()),
                 ),
         );
     }
@@ -1439,9 +1460,9 @@ pub fn render_multi_select(
 
             for col in collections.iter().take(limit) {
                 let col_key = col.key.clone();
-                let path = collection_path(&col.key, &collections).join(" › ");
+                let path = collection_path(&col.key, collections).join(" › ");
                 let folder_color = collection_folder_color(&col.key, theme.dark);
-                let keys_for_col = selected_keys.clone();
+                let keys_for_col = Rc::clone(selected_keys);
 
                 list = list.child(
                     div()
@@ -1480,11 +1501,11 @@ pub fn render_multi_select(
     };
 
     // Bulk Actions 2-column grid
-    let keys_cite = selected_keys.clone();
-    let keys_bib = selected_keys.clone();
-    let keys_star = selected_keys.clone();
-    let keys_read = selected_keys.clone();
-    let keys_trash = selected_keys.clone();
+    let keys_cite = Rc::clone(selected_keys);
+    let keys_bib = Rc::clone(selected_keys);
+    let keys_star = Rc::clone(selected_keys);
+    let keys_read = Rc::clone(selected_keys);
+    let keys_trash = Rc::clone(selected_keys);
 
     let actions_grid = div()
         .flex()
@@ -1518,7 +1539,7 @@ pub fn render_multi_select(
                     )
                     .flex_1()
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        let keys = keys_cite.clone();
+                        let keys = keys_cite.to_vec();
                         this.state.update(cx, |s, cx| {
                             s.copy_citations(
                                 CitationCopy {
@@ -1544,7 +1565,7 @@ pub fn render_multi_select(
                     )
                     .flex_1()
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        let keys = keys_bib.clone();
+                        let keys = keys_bib.to_vec();
                         this.state.update(cx, |s, cx| {
                             s.copy_citations(
                                 CitationCopy {
@@ -1579,7 +1600,7 @@ pub fn render_multi_select(
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.update(cx, |s, cx| {
                             if all_starred {
-                                for k in &keys_star {
+                                for k in keys_star.iter() {
                                     let _ = remove_tags(s.db(), k, &["Starred".into()]);
                                 }
                                 s.reload_all_sync();
@@ -1811,9 +1832,9 @@ pub fn render_multi_select(
                                 .text_color(theme.muted_foreground)
                                 .child("SELECTED ITEMS"),
                         )
-                        .children(selected_items.into_iter().map(|(k, ty, title)| {
-                            let rtl = is_rtl(&title);
-                            let display_title = auto_bidi(&title);
+                        .children(selected_items.iter().map(|(k, ty, title)| {
+                            let rtl = is_rtl(title);
+                            let display_title = auto_bidi(title);
                             div()
                                 .id(SharedString::from(format!("ip-multi-item-{k}")))
                                 .flex()
@@ -1826,7 +1847,7 @@ pub fn render_multi_select(
                                 .bg(theme.card)
                                 .border_1()
                                 .border_color(theme.border_soft)
-                                .child(icon(item_type_icon(&ty), 14., theme.muted_foreground))
+                                .child(icon(item_type_icon(ty), 14., theme.muted_foreground))
                                 .child(
                                     div()
                                         .flex_1()

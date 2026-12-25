@@ -2,6 +2,8 @@
 //!
 //! Pure Rust with zero OS or thread dependencies; compiles cleanly on `wasm32-unknown-unknown`.
 
+use std::collections::HashSet;
+
 use serde_json::{Map, Value};
 use zn_base::traits::SqlBackend;
 use zn_db::db::annotations::{delete_annotations, upsert_annotations};
@@ -9,7 +11,8 @@ use zn_db::db::collections::{
     CreateCollectionOptions, add_items_to_collection, create_collection, delete_collection,
     remove_items_from_collection,
 };
-use zn_db::db::items::{add_related, patch_item, remove_related, set_items_deleted};
+use zn_db::db::items::{add_related, patch_item_in_tx, remove_related, set_items_deleted};
+use zn_db::db::keys::{in_tx, resolve_now_iso};
 use zn_db::db::tags::{add_tags, remove_tags};
 
 /// Maximum number of undo entries retained in [`UndoStack`] before the oldest is dropped.
@@ -227,21 +230,27 @@ pub fn apply_undo_action(
     let mut touched = Vec::new();
     match action {
         UndoAction::ItemFieldEdits { changes } => {
-            let iter: Box<dyn Iterator<Item = &ItemFieldSnapshot>> = if is_redo {
-                Box::new(changes.iter())
-            } else {
-                Box::new(changes.iter().rev())
-            };
-            for snap in iter {
-                let target = if is_redo { &snap.after } else { &snap.before };
-                let value = target.clone().unwrap_or_else(|| Value::String(String::new()));
-                let mut patch = Map::new();
-                patch.insert(snap.field.clone(), value);
-                patch_item(db, &snap.item_key, &patch).map_err(|e| e.to_string())?;
-                if !touched.contains(&snap.item_key) {
-                    touched.push(snap.item_key.clone());
+            let now = resolve_now_iso(db, None);
+            let mut seen: HashSet<&str> = HashSet::with_capacity(changes.len());
+            in_tx(db, || {
+                let iter: Box<dyn Iterator<Item = &ItemFieldSnapshot>> = if is_redo {
+                    Box::new(changes.iter())
+                } else {
+                    Box::new(changes.iter().rev())
+                };
+                for snap in iter {
+                    let target = if is_redo { &snap.after } else { &snap.before };
+                    let value = target.clone().unwrap_or_else(|| Value::String(String::new()));
+                    let mut patch = Map::new();
+                    patch.insert(snap.field.clone(), value);
+                    patch_item_in_tx(db, &snap.item_key, &patch, Some(&now))?;
+                    if seen.insert(snap.item_key.as_str()) {
+                        touched.push(snap.item_key.clone());
+                    }
                 }
-            }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?;
         }
         UndoAction::CollectionMembership {
             collection_key,
@@ -372,7 +381,7 @@ mod tests {
     use serde_json::json;
     use zn_db::db::collections::create_collection;
     use zn_db::db::collections::CreateCollectionOptions;
-    use zn_db::db::items::{create_item, get_item_detail, CreateItemOptions};
+    use zn_db::db::items::{create_item, get_item_detail, patch_item, CreateItemOptions};
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
 

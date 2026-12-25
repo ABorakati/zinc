@@ -296,6 +296,9 @@ impl AppState {
                 changed |= self.persistence_rt.read_meta.unread_keys.insert(k.clone());
             }
         }
+        if changed {
+            self.item_pane_changed();
+        }
         changed
     }
 

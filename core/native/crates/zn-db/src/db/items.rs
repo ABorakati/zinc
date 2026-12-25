@@ -1803,12 +1803,11 @@ pub fn create_item_value(
     create_item(db, obj, library_id, opts)
 }
 
-pub fn patch_item_at(
+fn prepare_patch_item(
     db: &dyn SqlBackend,
     key: &str,
     patch: &Map<String, Value>,
-    now_iso: Option<&str>,
-) -> CoreResult<ItemDetail> {
+) -> CoreResult<(i64, Map<String, Value>)> {
     let mut patch_fields = Map::new();
     let patch_type = patch.get("itemType");
     for (k, v) in patch {
@@ -1847,142 +1846,173 @@ pub fn patch_item_at(
             data = converted;
         }
     }
+    Ok((lib, data))
+}
 
-    let now = resolve_now_iso(db, now_iso);
-    in_tx(db, || {
-        for (k, v) in patch {
-            if matches!(
-                k.as_str(),
-                "key" | "itemType" | "dateAdded" | "parentItem" | "version"
-            ) {
-                continue;
-            }
-            data.insert(k.clone(), v.clone());
+fn write_patched_item_in_tx(
+    db: &dyn SqlBackend,
+    key: &str,
+    lib: i64,
+    mut data: Map<String, Value>,
+    patch: &Map<String, Value>,
+    now: &str,
+) -> CoreResult<()> {
+    for (k, v) in patch {
+        if matches!(
+            k.as_str(),
+            "key" | "itemType" | "dateAdded" | "parentItem" | "version"
+        ) {
+            continue;
         }
-        data.insert("dateModified".into(), Value::String(now.clone()));
+        data.insert(k.clone(), v.clone());
+    }
+    data.insert("dateModified".into(), Value::String(now.to_owned()));
 
-        if let Some(tags_val) = patch.get("tags") {
-            db.execute(
-                "DELETE FROM item_tags WHERE item_key = ?",
-                &[SqlValue::Text(key.to_owned())],
-            )?;
-            let mut seen = HashSet::new();
-            let mut norm = Vec::new();
-            if let Some(arr) = tags_val.as_array() {
-                for t in arr {
-                    let (raw_tag, ty) = match t {
-                        Value::String(s) => (s.as_str(), 0i64),
-                        Value::Object(o) => (
-                            o.get("tag").and_then(Value::as_str).unwrap_or(""),
-                            o.get("type").and_then(Value::as_i64).unwrap_or(0),
-                        ),
-                        _ => ("", 0),
-                    };
-                    let tag = raw_tag.trim();
-                    if tag.is_empty() || !seen.insert(tag.to_owned()) {
-                        continue;
-                    }
-                    db.execute(
-                        "INSERT INTO item_tags(item_key, tag, type) VALUES(?, ?, ?)",
-                        &[
-                            SqlValue::Text(key.to_owned()),
-                            SqlValue::Text(tag.to_owned()),
-                            SqlValue::Integer(ty),
-                        ],
-                    )?;
-                    if ty != 0 {
-                        norm.push(json!({ "tag": tag, "type": ty }));
-                    } else {
-                        norm.push(json!({ "tag": tag }));
-                    }
-                }
-            }
-            data.insert("tags".into(), Value::Array(norm));
-        }
-
-        if let Some(colls_val) = patch.get("collections") {
-            db.execute(
-                "DELETE FROM collection_items WHERE item_key = ?",
-                &[SqlValue::Text(key.to_owned())],
-            )?;
-            let mut valid = Vec::new();
-            if let Some(arr) = colls_val.as_array() {
-                for v in arr {
-                    let Some(ck) = v.as_str() else {
-                        continue;
-                    };
-                    if !collection_exists(db, ck)? {
-                        continue;
-                    }
-                    if library_of_collection(db, ck)? != Some(lib) {
-                        return Err(CoreError::http(
-                            400,
-                            format!("collection {ck} is in another library than the item"),
-                        ));
-                    }
-                    db.execute(
-                        "INSERT OR IGNORE INTO collection_items(collection_key, item_key) VALUES(?, ?)",
-                        &[SqlValue::Text(ck.to_owned()), SqlValue::Text(key.to_owned())],
-                    )?;
-                    valid.push(Value::String(ck.to_owned()));
-                }
-            }
-            data.insert("collections".into(), Value::Array(valid));
-        }
-
-        if let Some(del_val) = patch.get("deleted") {
-            if is_truthy(Some(del_val)) {
-                data.insert("deleted".into(), Value::from(1));
-            } else {
-                data.remove("deleted");
-            }
-        }
-        if let Some(pub_val) = patch.get("inPublications") {
-            if is_truthy(Some(pub_val)) {
-                data.insert("inPublications".into(), Value::Bool(true));
-            } else {
-                data.remove("inPublications");
-            }
-        }
-
-        let cols = derive_columns(&data);
-        let item_type = data
-            .get("itemType")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let deleted_flag = i64::from(is_truthy(data.get("deleted")));
-        let data_json = serde_json::to_string(&data)?;
-
+    if let Some(tags_val) = patch.get("tags") {
         db.execute(
-            "UPDATE items SET data = ?, item_type = ?, title = ?, creators_summary = ?, year = ?, publication = ?, date_modified = ?, deleted = ? WHERE key = ?",
-            &[
-                SqlValue::Text(data_json),
-                SqlValue::Text(item_type.clone()),
-                SqlValue::Text(cols.title),
-                SqlValue::Text(cols.creators_summary),
-                cols.year.map(SqlValue::Integer).unwrap_or(SqlValue::Null),
-                cols.publication
-                    .map(SqlValue::Text)
-                    .unwrap_or(SqlValue::Null),
-                SqlValue::Text(now.clone()),
-                SqlValue::Integer(deleted_flag),
-                SqlValue::Text(key.to_owned()),
-            ],
+            "DELETE FROM item_tags WHERE item_key = ?",
+            &[SqlValue::Text(key.to_owned())],
         )?;
-
-        if item_type == "attachment" {
-            let opt_text = |k: &str| -> Option<Option<&str>> {
-                patch.get(k).map(|v| v.as_str().filter(|s| !s.is_empty()))
-            };
-            let lm = patch
-                .get("linkMode")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            update_attachment_fields(db, key, lm, opt_text("contentType"), opt_text("url"))?;
+        let mut seen = HashSet::new();
+        let mut norm = Vec::new();
+        if let Some(arr) = tags_val.as_array() {
+            for t in arr {
+                let (raw_tag, ty) = match t {
+                    Value::String(s) => (s.as_str(), 0i64),
+                    Value::Object(o) => (
+                        o.get("tag").and_then(Value::as_str).unwrap_or(""),
+                        o.get("type").and_then(Value::as_i64).unwrap_or(0),
+                    ),
+                    _ => ("", 0),
+                };
+                let tag = raw_tag.trim();
+                if tag.is_empty() || !seen.insert(tag.to_owned()) {
+                    continue;
+                }
+                db.execute(
+                    "INSERT INTO item_tags(item_key, tag, type) VALUES(?, ?, ?)",
+                    &[
+                        SqlValue::Text(key.to_owned()),
+                        SqlValue::Text(tag.to_owned()),
+                        SqlValue::Integer(ty),
+                    ],
+                )?;
+                if ty != 0 {
+                    norm.push(json!({ "tag": tag, "type": ty }));
+                } else {
+                    norm.push(json!({ "tag": tag }));
+                }
+            }
         }
-        Ok(())
-    })?;
+        data.insert("tags".into(), Value::Array(norm));
+    }
+
+    if let Some(colls_val) = patch.get("collections") {
+        db.execute(
+            "DELETE FROM collection_items WHERE item_key = ?",
+            &[SqlValue::Text(key.to_owned())],
+        )?;
+        let mut valid = Vec::new();
+        if let Some(arr) = colls_val.as_array() {
+            for v in arr {
+                let Some(ck) = v.as_str() else {
+                    continue;
+                };
+                if !collection_exists(db, ck)? {
+                    continue;
+                }
+                if library_of_collection(db, ck)? != Some(lib) {
+                    return Err(CoreError::http(
+                        400,
+                        format!("collection {ck} is in another library than the item"),
+                    ));
+                }
+                db.execute(
+                    "INSERT OR IGNORE INTO collection_items(collection_key, item_key) VALUES(?, ?)",
+                    &[SqlValue::Text(ck.to_owned()), SqlValue::Text(key.to_owned())],
+                )?;
+                valid.push(Value::String(ck.to_owned()));
+            }
+        }
+        data.insert("collections".into(), Value::Array(valid));
+    }
+
+    if let Some(del_val) = patch.get("deleted") {
+        if is_truthy(Some(del_val)) {
+            data.insert("deleted".into(), Value::from(1));
+        } else {
+            data.remove("deleted");
+        }
+    }
+    if let Some(pub_val) = patch.get("inPublications") {
+        if is_truthy(Some(pub_val)) {
+            data.insert("inPublications".into(), Value::Bool(true));
+        } else {
+            data.remove("inPublications");
+        }
+    }
+
+    let cols = derive_columns(&data);
+    let item_type = data
+        .get("itemType")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let deleted_flag = i64::from(is_truthy(data.get("deleted")));
+    let data_json = serde_json::to_string(&data)?;
+
+    db.execute(
+        "UPDATE items SET data = ?, item_type = ?, title = ?, creators_summary = ?, year = ?, publication = ?, date_modified = ?, deleted = ? WHERE key = ?",
+        &[
+            SqlValue::Text(data_json),
+            SqlValue::Text(item_type.clone()),
+            SqlValue::Text(cols.title),
+            SqlValue::Text(cols.creators_summary),
+            cols.year.map(SqlValue::Integer).unwrap_or(SqlValue::Null),
+            cols.publication
+                .map(SqlValue::Text)
+                .unwrap_or(SqlValue::Null),
+            SqlValue::Text(now.to_owned()),
+            SqlValue::Integer(deleted_flag),
+            SqlValue::Text(key.to_owned()),
+        ],
+    )?;
+
+    if item_type == "attachment" {
+        let opt_text = |k: &str| -> Option<Option<&str>> {
+            patch.get(k).map(|v| v.as_str().filter(|s| !s.is_empty()))
+        };
+        let lm = patch
+            .get("linkMode")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        update_attachment_fields(db, key, lm, opt_text("contentType"), opt_text("url"))?;
+    }
+    Ok(())
+}
+
+/// Apply a patch to one item inside the caller's open transaction.
+/// Validates the patch and library permissions without opening a nested transaction or reloading detail.
+pub fn patch_item_in_tx(
+    db: &dyn SqlBackend,
+    key: &str,
+    patch: &Map<String, Value>,
+    now_iso: Option<&str>,
+) -> CoreResult<()> {
+    let (lib, data) = prepare_patch_item(db, key, patch)?;
+    let now = resolve_now_iso(db, now_iso);
+    write_patched_item_in_tx(db, key, lib, data, patch, &now)
+}
+
+pub fn patch_item_at(
+    db: &dyn SqlBackend,
+    key: &str,
+    patch: &Map<String, Value>,
+    now_iso: Option<&str>,
+) -> CoreResult<ItemDetail> {
+    let (lib, data) = prepare_patch_item(db, key, patch)?;
+    let now = resolve_now_iso(db, now_iso);
+    in_tx(db, || write_patched_item_in_tx(db, key, lib, data, patch, &now))?;
 
     get_item_detail(db, key)?.ok_or_else(|| CoreError::Sql("patched item missing".into()))
 }
@@ -4786,6 +4816,56 @@ mod tests {
                     count: 1,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn patch_item_in_tx_commits_and_rolls_back_atomically() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let make = |title: &str| {
+            let mut m = Map::new();
+            m.insert("itemType".into(), json!("journalArticle"));
+            m.insert("title".into(), json!(title));
+            create_item(&db, &m, Some(USER_LIBRARY), CreateItemOptions::default())
+                .unwrap()
+                .data["key"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let k1 = make("First");
+        let k2 = make("Second");
+
+        // Error on second patch inside one transaction rolls back the first item too.
+        let mut ok_patch = Map::new();
+        ok_patch.insert("title".into(), json!("Updated First"));
+        let res = in_tx(&db, || {
+            patch_item_in_tx(&db, &k1, &ok_patch, Some("2026-01-01T00:00:00Z"))?;
+            patch_item_in_tx(&db, "MISSING1", &ok_patch, Some("2026-01-01T00:00:00Z"))?;
+            Ok(())
+        });
+        assert!(res.is_err());
+        assert_eq!(
+            get_item_detail(&db, &k1).unwrap().unwrap().data["title"].as_str(),
+            Some("First")
+        );
+
+        // Committing patches both items without nesting transactions.
+        let mut p2 = Map::new();
+        p2.insert("title".into(), json!("Updated Second"));
+        in_tx(&db, || {
+            patch_item_in_tx(&db, &k1, &ok_patch, Some("2026-01-01T00:00:00Z"))?;
+            patch_item_in_tx(&db, &k2, &p2, Some("2026-01-01T00:00:00Z"))?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            get_item_detail(&db, &k1).unwrap().unwrap().data["title"].as_str(),
+            Some("Updated First")
+        );
+        assert_eq!(
+            get_item_detail(&db, &k2).unwrap().unwrap().data["title"].as_str(),
+            Some("Updated Second")
         );
     }
 }

@@ -233,6 +233,9 @@ pub struct ItemPaneView {
     /// Cached result of `AppState::item_header_favicon(url, doi)` so repeated frames avoid
     /// synchronous `path.is_file()` stats on the UI thread.
     pub(crate) header_favicon_cache: RefCell<Option<CachedHeaderFavicon>>,
+    /// What `render_multi_select` shows, kept until `on_state_changed` sees a change, so that
+    /// hover, press and typing do not read the whole selection again.
+    pub(crate) multi_select_cache: RefCell<Option<Rc<views::MultiSelectSummary>>>,
     last_item_key: Option<String>,
     /// Whether `selected_keys.len() > 1` on the last state notification.
     was_multi_select: bool,
@@ -452,6 +455,7 @@ impl ItemPaneView {
             attachment_targets: RefCell::default(),
             similar_count_cache: RefCell::new(None),
             header_favicon_cache: RefCell::new(None),
+            multi_select_cache: RefCell::new(None),
             last_item_key: initial_key,
             was_multi_select: initial_multi_select,
             selection_moves: None,
@@ -623,6 +627,9 @@ impl ItemPaneView {
         }
         let snapshot_changed = next_snapshot != self.last_observe_snapshot;
         let revision_changed = next_snapshot.items_revision != self.last_observe_snapshot.items_revision;
+        if !multi_select || snapshot_changed {
+            *self.multi_select_cache.borrow_mut() = None;
+        }
         self.last_observe_snapshot = next_snapshot;
 
         if revision_changed && self.related_tab != related_discovery::RelatedSubTab::Linked {
@@ -2924,14 +2931,8 @@ impl ItemPaneObserveSnapshot {
             let mut h = DefaultHasher::new();
             let len = st.selected_keys.len();
             len.hash(&mut h);
-            if len <= 16 {
-                for k in &st.selected_keys {
-                    k.hash(&mut h);
-                }
-            } else {
-                st.selected_keys[0].hash(&mut h);
-                st.selected_keys[len / 2].hash(&mut h);
-                st.selected_keys[len - 1].hash(&mut h);
+            for k in &st.selected_keys {
+                k.hash(&mut h);
             }
             h.finish()
         };
@@ -3450,5 +3451,232 @@ mod pane_tests {
                 "the conversion did not run"
             );
         });
+    }
+
+    #[gpui::test]
+    fn multi_select_cache_skips_db_reads_on_unchanged_redraws_and_updates_on_every_change(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zn_base::error::CoreResult;
+        use zn_base::traits::{SqlBackend, SqlRow, SqlValue};
+        use zn_db::db::rusqlite_backend::RusqliteBackend;
+        use zn_db::db::tags::remove_tags;
+        use zn_ui_state::{BulkFieldEditMode, SharedFieldValue, ToastKind};
+
+        struct QueryCountingDb {
+            inner: RusqliteBackend,
+            queries: Arc<AtomicUsize>,
+        }
+
+        impl SqlBackend for QueryCountingDb {
+            fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                self.inner.query_rows(sql, params)
+            }
+            fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+                self.inner.execute(sql, params)
+            }
+            fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+                self.inner.execute_batch(sql)
+            }
+            fn last_insert_rowid(&self) -> CoreResult<i64> {
+                self.inner.last_insert_rowid()
+            }
+            fn begin_transaction(&self) -> CoreResult<()> {
+                self.inner.begin_transaction()
+            }
+            fn commit(&self) -> CoreResult<()> {
+                self.inner.commit()
+            }
+            fn rollback(&self) -> CoreResult<()> {
+                self.inner.rollback()
+            }
+        }
+
+        let queries = Arc::new(AtomicUsize::new(0));
+        let db = QueryCountingDb {
+            inner: RusqliteBackend::open_library(":memory:").expect("memory db"),
+            queries: Arc::clone(&queries),
+        };
+        let state = cx.update(|cx| {
+            cx.set_global(zn_ui_theme::ThemeTokens::default());
+            let mut s =
+                AppState::open_with_backend(Box::new(db), ":memory:".into(), true, false)
+                    .expect("state");
+            s.native_note_editor = false;
+            cx.new(|_| s)
+        });
+
+        let keys: Vec<String> = state.update(cx, |s, _| {
+            let mut ks = Vec::new();
+            for i in 0..20 {
+                let data = json!({
+                    "itemType": "journalArticle",
+                    "title": format!("Paper {i}"),
+                    "publisher": "InitialPub",
+                    "language": "en",
+                });
+                let k = create_item(
+                    s.db(),
+                    data.as_object().unwrap(),
+                    Some(s.library_id),
+                    CreateItemOptions::default(),
+                )
+                .unwrap()
+                .data["key"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                ks.push(k);
+            }
+            s.reload_all_sync();
+            s.selected_keys = ks[..18].to_vec();
+            s.primary_selected = Some(ks[0].clone());
+            ks
+        });
+
+        let st = state.clone();
+        let (view, cx) = cx.add_window_view(move |_, cx| ItemPaneView::new(st, cx));
+        cx.simulate_resize(size(px(500.), px(900.)));
+        cx.run_until_parked();
+
+        let cached_publisher = |view: &Entity<ItemPaneView>, cx: &VisualTestContext| {
+            cx.read(|cx| {
+                let cache = view.read(cx).multi_select_cache.borrow();
+                cache
+                    .as_ref()
+                    .unwrap()
+                    .shared_fields
+                    .iter()
+                    .find(|(k, _, _)| *k == "publisher")
+                    .map(|(_, _, v)| v.clone())
+                    .unwrap()
+            })
+        };
+
+        // Initial draw populated the cache.
+        assert_eq!(
+            cached_publisher(&view, cx),
+            SharedFieldValue::Uniform("InitialPub".into())
+        );
+
+        // Redraw without changes does ZERO database reads.
+        queries.store(0, Ordering::SeqCst);
+        cx.update(|_w, cx| {
+            view.update(cx, |_v, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            queries.load(Ordering::SeqCst),
+            0,
+            "unchanged redraw must not touch the database"
+        );
+
+        // Pure toast notification does ZERO database reads.
+        queries.store(0, Ordering::SeqCst);
+        state.update(cx, |s, cx| {
+            s.toast("Info toast", None, ToastKind::Info, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            queries.load(Ordering::SeqCst),
+            0,
+            "toast notification must not re-query the database"
+        );
+
+        // 1. Field edited updates the pane summary.
+        state.update(cx, |s, cx| {
+            s.bulk_edit_field_across_selected("publisher", BulkFieldEditMode::Set, "EditedPub", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cached_publisher(&view, cx),
+            SharedFieldValue::Uniform("EditedPub".into())
+        );
+
+        // 2. Undo restores the previous field value in the pane summary.
+        state.update(cx, |s, cx| {
+            assert!(s.undo(cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cached_publisher(&view, cx),
+            SharedFieldValue::Uniform("InitialPub".into())
+        );
+
+        // 3. Tag added / Starred updates all_starred.
+        state.update(cx, |s, cx| {
+            let sel = s.selected_keys.clone();
+            s.add_tag_to_items(&sel, "Starred", cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| view.read(cx).multi_select_cache.borrow().as_ref().unwrap().all_starred));
+
+        // Unstar via DB + reload_all_sync + notify updates all_starred back to false.
+        state.update(cx, |s, cx| {
+            for k in &s.selected_keys {
+                let _ = remove_tags(s.db(), k, &["Starred".into()]);
+            }
+            s.reload_all_sync();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| view.read(cx).multi_select_cache.borrow().as_ref().unwrap().all_starred));
+
+        // 4. Read state update flips all_read (mark all unread, then mark all read).
+        state.update(cx, |s, cx| {
+            let sel = s.selected_keys.clone();
+            s.set_keys_read(&sel, false);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| view.read(cx).multi_select_cache.borrow().as_ref().unwrap().all_read));
+
+        state.update(cx, |s, cx| {
+            let sel = s.selected_keys.clone();
+            s.set_keys_read(&sel, true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| view.read(cx).multi_select_cache.borrow().as_ref().unwrap().all_read));
+
+        // 5. Outside change directly in SQLite + reload updates the summary.
+        state.update(cx, |s, cx| {
+            let raw = r#"{"itemType":"journalArticle","title":"Outside","publisher":"OutsidePub","language":"en"}"#;
+            s.db()
+                .execute(
+                    "UPDATE items SET data = ? WHERE key = ?",
+                    &[SqlValue::Text(raw.into()), SqlValue::Text(keys[0].clone())],
+                )
+                .unwrap();
+            s.reload_all_sync();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cached_publisher(&view, cx), SharedFieldValue::Mixed(2));
+
+        // 6. Another selection of the same size (18 items, swapping interior key[5] while
+        // keeping indices 0, len/2, len-1 identical AND mutating in place so ptr is unchanged).
+        state.update(cx, |s, cx| {
+            // Confirm indices 0, 9, 17 stay the same; swap index 5 to keys[19] (which has InitialPub).
+            s.selected_keys[0] = keys[1].clone(); // remove the OutsidePub item from index 0
+            s.reload_all_sync();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cached_publisher(&view, cx),
+            SharedFieldValue::Uniform("InitialPub".into())
+        );
+
+        state.update(cx, |s, cx| {
+            // In-place swap at index 5 (neither first, mid, nor last!) with keys[0] (OutsidePub).
+            s.selected_keys[5] = keys[0].clone();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cached_publisher(&view, cx), SharedFieldValue::Mixed(2));
     }
 }

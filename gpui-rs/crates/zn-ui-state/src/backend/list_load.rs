@@ -854,6 +854,8 @@ impl AppState {
     /// the open item is read at once and the rest off the UI thread; headless states reload in
     /// place.
     pub(super) fn reload_after_write(&mut self, cx: &mut Context<Self>) {
+        // Bump immediately so the item pane refreshes even before an async disk reload lands.
+        self.item_pane_changed();
         if cfg!(target_arch = "wasm32") || self.async_ui_ops_ok() {
             self.load_selected_detail_sync();
             self.reload_all_async(cx);
