@@ -7,3 +7,4 @@
 - [Plugins are thin wrappers](plugins-are-thin-wrappers.md) — word processor plugins only snapshot and apply; citation logic lives in Zinc (Rust)
 - [Test small, merge small](test-small-merge-small.md) - only the changed part's tests while iterating; all real-Word suites once before merging
 - [Dev build folder](dev-build-folder.md) - `C:/dev/zinc-dev` holds the newest working build of main; use it, never clean it
+- [Use Forge locally](use-forge-locally.md) - `forge check/build/nextest` instead of cargo; shared store, not for timings
