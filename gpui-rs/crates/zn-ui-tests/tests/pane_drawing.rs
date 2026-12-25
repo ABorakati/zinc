@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    AppContext as _, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size,
+};
 use zn_gpui_app::ZincApp;
 use zn_http_fetch::favicon_cache;
 use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
@@ -47,6 +49,21 @@ impl Rig<'_> {
         self.cx.run_until_parked();
     }
 
+    fn press_down_after(&mut self, milliseconds: u64) {
+        self.cx.executor().advance_clock(Duration::from_millis(milliseconds));
+        self.cx.simulate_keystrokes("down");
+        self.cx.run_until_parked();
+    }
+
+    /// Not with a key: a press on the item pane takes the keyboard from the list.
+    fn select(&mut self, index: usize) {
+        self.state.update(self.cx, |st, cx| {
+            let key = st.items[index].key.clone();
+            st.select_item(key, index, false, false, cx);
+        });
+        self.cx.run_until_parked();
+    }
+
     /// The abstract of the selected item, and the one the item pane shows.
     fn selected_and_drawn_abstract(&mut self) -> (Option<String>, Option<String>) {
         self.cx.read(|cx| {
@@ -76,6 +93,98 @@ fn a_pane_is_drawn_again_only_when_what_it_shows_changes(cx: &mut TestAppContext
     r.state.update(r.cx, |_, cx| cx.notify());
     r.cx.run_until_parked();
     assert!(r.banner_is_drawn(), "the item list did not notice the storage banner");
+}
+
+/// Drawing the item pane takes longer than drawing the list, so with an arrow key held down it waits
+/// until the selection stops.
+#[gpui::test]
+fn the_item_pane_waits_while_the_selection_moves(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-moving-selection");
+    r.click("card-surface-1");
+    r.press_down_after(500);
+    let (first, drawn) = r.selected_and_drawn_abstract();
+    assert_eq!(drawn, first, "a single press is shown at once");
+
+    r.press_down_after(90);
+    r.press_down_after(90);
+    let (last, drawn) = r.selected_and_drawn_abstract();
+    assert_ne!(last, first);
+    assert_eq!(drawn, first, "the pane was drawn while the selection moved");
+
+    r.cx.executor().advance_clock(Duration::from_millis(120));
+    r.cx.run_until_parked();
+    let (_, drawn) = r.selected_and_drawn_abstract();
+    assert_eq!(drawn, last);
+}
+
+/// Otherwise a click on a field would put the text of an earlier item into the selected one.
+#[gpui::test]
+fn a_click_on_an_item_pane_that_is_behind_edits_nothing(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-behind");
+    r.click("card-surface-1");
+    r.press_down_after(500);
+    r.press_down_after(30);
+    r.click("ip-header-title");
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).editing_field.clone()), None);
+
+    // The press brought the pane up to date, so the next click edits the selected item.
+    let (selected, drawn) = r.selected_and_drawn_abstract();
+    assert_eq!(drawn, selected);
+    r.click("ip-header-title");
+    assert!(r.cx.read(|cx| r.state.read(cx).editing_field.is_some()));
+}
+
+/// Otherwise, if a loading list moves the selection meanwhile, the release would click a button that
+/// belongs to an earlier item.
+#[gpui::test]
+fn the_item_pane_does_not_wait_while_the_mouse_is_pressed_on_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-pressed");
+    r.click("card-surface-1");
+    let title = r.cx.debug_bounds("ip-header-title").expect("the title").center();
+    let outside = r.cx.debug_bounds("card-surface-1").expect("an item").center();
+    for release in [title, outside] {
+        r.click("card-surface-1");
+        r.press_down_after(500);
+        r.cx.simulate_mouse_down(title, MouseButton::Left, Modifiers::default());
+        for index in [2, 3] {
+            r.select(index);
+        }
+        let (selected, drawn) = r.selected_and_drawn_abstract();
+        assert_eq!(drawn, selected);
+        r.cx.simulate_mouse_up(release, MouseButton::Left, Modifiers::default());
+        r.cx.run_until_parked();
+
+        // From the release on, it waits again.
+        r.click("card-surface-1");
+        r.press_down_after(500);
+        r.press_down_after(30);
+        let (selected, drawn) = r.selected_and_drawn_abstract();
+        assert_ne!(drawn, selected);
+        r.cx.executor().advance_clock(Duration::from_millis(500));
+        r.cx.run_until_parked();
+    }
+}
+
+/// Opening a collection clears the selection and then selects the first item. That is not a moving
+/// selection, and the empty pane should not stay.
+#[gpui::test]
+fn the_item_pane_does_not_wait_after_an_empty_selection(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "pane-empty-selection");
+    r.click("card-surface-1");
+    r.press_down_after(500);
+    r.state.update(r.cx, |st, cx| {
+        st.selected_keys.clear();
+        st.primary_selected = None;
+        st.selected_detail = None;
+        cx.notify();
+    });
+    r.cx.run_until_parked();
+    assert_eq!(r.selected_and_drawn_abstract().1, None);
+
+    r.press_down_after(30);
+    let (selected, drawn) = r.selected_and_drawn_abstract();
+    assert!(selected.is_some());
+    assert_eq!(drawn, selected);
 }
 
 /// Below 760 px both side panes are closed, and their buttons in the top bar show one of them while
