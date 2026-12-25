@@ -216,7 +216,7 @@ The harness refuses to start while any `WINWORD.EXE` is running unless `ZN_HARNE
 
 ## Continuous integration
 
-- **`gpui-rs.yml`** runs on pushes, pull requests, and releases: runs `cargo nextest run --workspace --profile ci` and `cargo test --workspace --doc` across `windows-latest`, `ubuntu-latest`, and `macos-latest`. The CI test profile includes the slow citeproc-js checks. The workflow also checks `zn-gpui-web` and `zn-core-wasm` on `wasm32-unknown-unknown` and builds attested desktop release packages.
+- **`gpui-rs.yml`** runs on pushes, pull requests, and releases: runs `cargo nextest run --workspace --profile ci` and `cargo test --workspace --doc` across `windows-latest`, `ubuntu-latest`, and `macos-latest`. The CI test profile includes the slow citeproc-js checks. The workflow also checks `zn-gpui-web` and `zn-core-wasm` on `wasm32-unknown-unknown` and builds attested desktop release packages. Its `macos` job also runs the `core/native` tests: free Mac runners are scarce, so a push asks for only one.
 - **`web.yml`** builds the pure-Rust `zn-gpui-web` WebAssembly app (`gpui-rs/scripts/build-wasm-app.sh`) and deploys the Astro documentation site and live web demo to GitHub Pages.
 - **`ci.yml`** runs on every push and pull request (Bun pinned to 1.5.0) for the parts of the release that are not the app itself:
 
