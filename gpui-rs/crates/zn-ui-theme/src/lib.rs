@@ -11,6 +11,7 @@ pub mod telemetry;
 pub mod text_input;
 pub mod tokens;
 pub mod window_chrome;
+pub mod work_strip;
 
 pub use assets::{
     ZincAssets, ensure_font_choice_loaded, ensure_font_family_loaded, icon,
@@ -49,6 +50,7 @@ pub use tokens::{
     collection_folder_color, default_custom_journal, is_web_snapshot_content_type, item_type_icon,
     item_type_label, mix_hsla, parse_hex_color, with_alpha,
 };
+pub use work_strip::WorkStrip;
 pub use window_chrome::{
     CloseWindow, MACOS_TRAFFIC_LIGHTS_INSET_PX, MACOS_TRAFFIC_LIGHT_MENUBAR_Y_PX,
     MACOS_TRAFFIC_LIGHT_X_PX, MACOS_TRAFFIC_LIGHT_Y_PX, TopChromePlatform,

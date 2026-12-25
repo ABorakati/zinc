@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+- **Opening Zinc after a large import or sync:** the window could take seconds to appear, or freeze while it was open, because Zinc first created the citation keys of all new and changed papers. It now opens at once and creates them in the background. A thin strip under the top bar and the status bar show how far it is.
+
 ## [0.9.2] - 2026-12-25
 
 ### Added

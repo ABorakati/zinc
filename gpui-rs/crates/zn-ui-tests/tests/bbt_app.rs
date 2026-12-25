@@ -2,15 +2,17 @@
 //! date, pin / unpin / refresh, automatic exports that rewrite their file after a change,
 //! export targets that are refused, "Copy Citation Key" text, and the `/api/bbt/*` routes.
 
-use gpui::{AppContext as _, TestAppContext};
+use gpui::{point, px, size, AppContext as _, Entity, IntoElement as _, TestAppContext, VisualTestContext};
 use std::fs;
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use zn_base::traits::{SqlBackend as _, SqlValue};
 use zn_base::types::ApiRequest;
 use zn_services::bbt_service::{handle_bbt_api, AutoExportStatus};
 use zn_ui_state::AppState;
-use zn_test_fixtures::TempLibraryFixture;
+use zn_gpui_app::app::ZincApp;
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 const SMITH: &str = "AAAAAAA1";
 const JONES: &str = "AAAAAAA2";
@@ -131,6 +133,140 @@ fn opening_a_library_makes_a_key_for_every_regular_item_and_edits_move_the_key(
             assert!(moved.ends_with("2022"), "{moved}");
         });
     });
+}
+
+/// A library whose `n` articles would all get the same key and still wait for one, as after a
+/// large import, in the main window with the last article selected.
+fn window_with_waiting_keys<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &TempLibraryFixture,
+    n: usize,
+) -> (Entity<AppState>, Entity<ZincApp>, &'a mut VisualTestContext) {
+    for i in 0..n {
+        insert_article(fixture, &waiting(i), "Smith", 2020, "Deep learning");
+    }
+    let app_state = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open library");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (app, vcx) = cx.add_window_view(move |_, cx| ZincApp::new(st, cx));
+    state.update(vcx, |s, cx| s.select_item(waiting(n - 1), n - 1, false, false, cx));
+    vcx.executor().advance_clock(Duration::from_millis(200));
+    draw(vcx, &app);
+    (state, app, vcx)
+}
+
+fn waiting(i: usize) -> String {
+    format!("WAIT{i:04}")
+}
+
+fn draw(vcx: &mut VisualTestContext, app: &Entity<ZincApp>) {
+    let app = app.clone();
+    vcx.draw(point(px(0.), px(0.)), size(px(1400.), px(900.)), move |_, _| {
+        app.into_element()
+    });
+}
+
+fn waiting_keys(fixture: &TempLibraryFixture) -> i64 {
+    let db = fixture.open_db().expect("open fixture");
+    let rows = db.query_rows("SELECT count(*) AS n FROM bbt_dirty", &[]);
+    rows.expect("count")[0].get_i64("n").unwrap()
+}
+
+#[gpui::test]
+fn many_waiting_keys_are_made_in_the_background_while_a_strip_fills(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("bbt-many-waiting").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (state, app, vcx) = window_with_waiting_keys(cx, &fixture, 60);
+
+    // Drawing the item pane makes no key itself, and shows none that could still change.
+    assert_eq!(waiting_keys(&fixture), 60);
+    assert!(vcx.debug_bounds("ip-citekey-pending").is_some());
+    assert!(vcx.debug_bounds("library-work-strip").is_none());
+
+    state.update(vcx, |s, cx| s.bbt_tick(cx));
+    let mut steps = 0;
+    while vcx.read(|cx| state.read(cx).library_update().is_none()) {
+        assert!(vcx.executor().tick() && steps < 500, "the check reports no work");
+        steps += 1;
+    }
+    // What would make all the keys in the window, or get in the way of the check, waits.
+    state.update(vcx, |s, cx| {
+        s.copy_citation_keys(&[waiting(59)], cx);
+        s.bbt_pin_citekey(&waiting(59), None, cx);
+        s.bbt_refresh_citekeys(None, cx);
+        assert!(!s.bbt_refreshing_keys());
+        assert!(s.toasts.iter().any(|t| t.title.starts_with("Zinc is still creating")));
+    });
+    assert_eq!(waiting_keys(&fixture), 60);
+
+    draw(vcx, &app);
+    std::thread::sleep(Duration::from_millis(170));
+    draw(vcx, &app);
+    let strip = vcx.debug_bounds("library-work-strip").expect("the strip shows");
+    let window = vcx.debug_bounds("zinc-status-bar").expect("status bar");
+    assert_eq!(strip.size, size(window.size.width, px(2.)));
+    assert!(vcx.debug_bounds("status-library-update").is_some());
+
+    vcx.run_until_parked();
+    assert_eq!(waiting_keys(&fixture), 0);
+    draw(vcx, &app);
+    assert!(vcx.debug_bounds("ip-citekey-pending").is_none());
+    state.update(vcx, |s, _| {
+        assert_eq!(s.library_update(), None);
+        // In the order the items were added, not the one selected first.
+        let key = |i| s.bbt_key_info(&waiting(i)).expect("key").0;
+        assert!(key(0).ends_with("2020"), "{}", key(0));
+        assert_eq!(key(1), format!("{}a", key(0)));
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while vcx.debug_bounds("library-work-strip").is_some() {
+        assert!(std::time::Instant::now() < deadline, "the strip stays");
+        std::thread::sleep(Duration::from_millis(50));
+        draw(vcx, &app);
+    }
+    assert!(vcx.debug_bounds("status-library-update").is_none());
+}
+
+#[gpui::test]
+fn the_key_row_is_drawn_again_when_something_else_made_the_keys(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("bbt-keys-from-elsewhere").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (state, app, vcx) = window_with_waiting_keys(cx, &fixture, 60);
+    assert!(vcx.debug_bounds("ip-citekey-pending").is_some());
+
+    let db = fixture.open_db().expect("open fixture");
+    assert_eq!(zn_services::bbt_service::flush_keys(&db).expect("make keys"), 60);
+    // The pane is kept as it was drawn until this changes.
+    let drawn = vcx.read(|cx| state.read(cx).item_pane_revision);
+    state.update(vcx, |s, cx| s.bbt_tick(cx));
+    vcx.run_until_parked();
+    assert_ne!(vcx.read(|cx| state.read(cx).item_pane_revision), drawn);
+    draw(vcx, &app);
+    assert!(vcx.debug_bounds("ip-citekey-pending").is_none());
+}
+
+#[gpui::test]
+fn a_formula_that_does_not_run_does_not_leave_the_key_row_waiting(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("bbt-stuck-formula").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    fixture
+        .open_db()
+        .expect("open fixture")
+        .execute(
+            "INSERT INTO bbt_settings(name, value) VALUES('citekeyFormat', '\"auth.(((\"')",
+            &[],
+        )
+        .expect("save formula");
+    let (state, app, vcx) = window_with_waiting_keys(cx, &fixture, 60);
+    assert!(vcx.debug_bounds("ip-citekey-pending").is_some());
+
+    state.update(vcx, |s, cx| s.bbt_tick(cx));
+    vcx.run_until_parked();
+    draw(vcx, &app);
+    assert_eq!(waiting_keys(&fixture), 60);
+    assert!(vcx.debug_bounds("ip-citekey-pending").is_none());
 }
 
 #[gpui::test]
