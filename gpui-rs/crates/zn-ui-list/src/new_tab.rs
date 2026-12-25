@@ -158,6 +158,8 @@ enum NewTabRow {
     },
 }
 
+/// Changes when the rows can change. The text in the search box is not part of it: the rows stay
+/// until its results arrive, and those raise `rows_revision`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NewTabCacheKey {
     rows_revision: u64,
@@ -171,7 +173,6 @@ struct NewTabCacheKey {
     in_semantic: bool,
     semantic_len: usize,
     semantic_ptr: usize,
-    filter_query: String,
 }
 
 impl NewTabCacheKey {
@@ -190,7 +191,6 @@ impl NewTabCacheKey {
             in_semantic,
             semantic_len: st.hybrid_search_hits.len(),
             semantic_ptr: st.hybrid_search_hits.as_ptr() as usize,
-            filter_query: st.filter_query.clone(),
         }
     }
 }
@@ -894,6 +894,11 @@ impl NewTabView {
             thumbs: NewTabThumbs::new(),
             _subscriptions: vec![sub_input, sub_state],
         }
+    }
+
+    /// Index of the first row on screen, for tests.
+    pub fn first_visible_row(&self) -> usize {
+        self.list_state.logical_scroll_top().item_ix
     }
 
     pub fn tab_id(&self) -> &str {

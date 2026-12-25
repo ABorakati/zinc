@@ -331,14 +331,20 @@ fn field_str_ref<'a>(item: &'a ItemSummary, field: &str) -> Option<&'a str> {
     }
 }
 
+/// `raw` without these prefixes, each taken off as often as it is there. The height of every card
+/// needs this, and `trim_start_matches` would set up a text search for each prefix.
+fn without_prefixes<'a>(raw: &'a str, prefixes: &[&str]) -> &'a str {
+    let mut rest = raw.trim();
+    for prefix in prefixes {
+        while let Some(shorter) = rest.strip_prefix(prefix) {
+            rest = shorter;
+        }
+    }
+    rest.trim()
+}
+
 fn clean_doi_str(raw: &str) -> Option<&str> {
-    let clean = raw
-        .trim()
-        .trim_start_matches("https://doi.org/")
-        .trim_start_matches("http://doi.org/")
-        .trim_start_matches("doi:")
-        .trim_start_matches("DOI:")
-        .trim();
+    let clean = without_prefixes(raw, &["https://doi.org/", "http://doi.org/", "doi:", "DOI:"]);
     (!clean.is_empty()).then_some(clean)
 }
 
@@ -424,15 +430,17 @@ fn starts_with_http_scheme(s: &str) -> bool {
 }
 
 fn clean_doi_for_url(raw: &str) -> Option<&str> {
-    let cleaned = raw
-        .trim()
-        .trim_start_matches("https://doi.org/")
-        .trim_start_matches("http://doi.org/")
-        .trim_start_matches("https://dx.doi.org/")
-        .trim_start_matches("http://dx.doi.org/")
-        .trim_start_matches("doi:")
-        .trim_start_matches("DOI:")
-        .trim();
+    let cleaned = without_prefixes(
+        raw,
+        &[
+            "https://doi.org/",
+            "http://doi.org/",
+            "https://dx.doi.org/",
+            "http://dx.doi.org/",
+            "doi:",
+            "DOI:",
+        ],
+    );
     if cleaned.starts_with("10.") && !cleaned.contains(char::is_whitespace) {
         Some(cleaned)
     } else {
@@ -1867,7 +1875,12 @@ pub(crate) fn render_cards_view(
             let has_rendered_rows =
                 !this.card_rows.is_empty() && this.card_list_count == this.card_rows.len();
             let prev = &this.scrollbar.card_sync;
-            let next_query_sig = card_base_query_sig(st);
+            // While a typed search waits for its results, the rows still belong to the last one.
+            let next_query_sig = if st.search_pending && has_rendered_rows {
+                prev.base_query_sig
+            } else {
+                card_base_query_sig(st)
+            };
             let next_structure_sig = card_structure_sig(
                 &st.collapsed_groups,
                 &st.expanded_items,
@@ -4643,6 +4656,27 @@ mod tests {
 
         // Completely disjoint rows signal full reset
         assert_eq!(diff_card_rows(&[hdr("2026", 1)], &[hdr("2020", 1)]), None);
+    }
+
+    #[test]
+    fn doi_prefixes_are_taken_off() {
+        for (raw, short, link) in [
+            ("10.1/a", Some("10.1/a"), Some("10.1/a")),
+            (" https://doi.org/10.1/a ", Some("10.1/a"), Some("10.1/a")),
+            ("doi:doi: 10.1/a", Some("10.1/a"), Some("10.1/a")),
+            ("http://doi.org/DOI:10.1/a", Some("10.1/a"), Some("10.1/a")),
+            (
+                "https://dx.doi.org/10.1/a",
+                Some("https://dx.doi.org/10.1/a"),
+                Some("10.1/a"),
+            ),
+            ("10.1/a b", Some("10.1/a b"), None),
+            ("doi:", None, None),
+            ("", None, None),
+        ] {
+            assert_eq!(clean_doi_str(raw), short, "{raw:?}");
+            assert_eq!(clean_doi_for_url(raw), link, "{raw:?}");
+        }
     }
 
     #[test]

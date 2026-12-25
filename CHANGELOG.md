@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Typing in the search box:** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
+
 ## [0.9.2] - 2026-12-25
 
 ### Added

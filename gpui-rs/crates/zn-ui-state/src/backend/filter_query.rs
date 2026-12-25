@@ -486,7 +486,7 @@ impl AppState {
         }
         let was_pending = self.search_pending;
         self.filter_query = q;
-        let generation = self.list_load.begin_list_load();
+        let generation = self.list_load.begin_typed_search();
         self.search_pending = true;
         self.spawn_filter_query(generation, FILTER_QUERY_DEBOUNCE, cx);
         if !was_pending {
@@ -500,7 +500,7 @@ impl AppState {
         if !self.search_pending {
             return;
         }
-        let generation = self.list_load.begin_list_load();
+        let generation = self.list_load.begin_typed_search();
         self.spawn_filter_query(generation, Duration::ZERO, cx);
     }
 
