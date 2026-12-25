@@ -38,7 +38,6 @@ pub(super) enum ItemsQuery {
     /// Deduplicated union across two or more selected collections, saved searches, or libraries.
     MultiView {
         views: Vec<ListOptions>,
-        group_by: GroupBy,
         sort_levels: Vec<SortLevel>,
         fetch_first_detail: bool,
     },
@@ -96,10 +95,6 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
                         .map(|g| g.groups)
                         .unwrap_or_default()
                 }
-                list_load::ListGroupMode::Heuristic(group_by) => loaded
-                    .as_ref()
-                    .map(|(items, _)| compute_groups_from_items(items, group_by))
-                    .unwrap_or_default(),
             };
             ItemsQueryResult::List {
                 loaded,
@@ -109,7 +104,6 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
         }
         ItemsQuery::MultiView {
             views,
-            group_by,
             sort_levels,
             fetch_first_detail,
         } => {
@@ -128,7 +122,6 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
             }
             sort_items_by_levels(&mut union_items, &sort_levels);
             let total = union_items.len() as i64;
-            let groups = compute_groups_from_items(&union_items, group_by);
             let first_detail = if fetch_first_detail {
                 union_items
                     .first()
@@ -138,7 +131,7 @@ pub(super) fn run_items_query(db: &dyn SqlBackend, query: ItemsQuery) -> ItemsQu
             };
             ItemsQueryResult::List {
                 loaded: any_ok.then_some((union_items, total)),
-                groups,
+                groups: Vec::new(),
                 first_detail,
             }
         }
@@ -277,7 +270,6 @@ impl AppState {
                 .collect();
             return ItemsQuery::MultiView {
                 views,
-                group_by: self.group_by,
                 sort_levels: self.sort_levels.clone(),
                 fetch_first_detail: self.list_load.select_first_after_query,
             };

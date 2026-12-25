@@ -110,15 +110,10 @@ impl ListLoadState {
 
 /// How group buckets should be computed for a [`filter_query::ItemsQuery::List`] request.
 pub(super) enum ListGroupMode {
+    /// No buckets: the list groups the items it has.
     None,
     /// Full SQL bucket counts across the whole view.
     Sql(&'static str),
-    /// Fast first-paint estimate computed from the loaded first page only.
-    #[cfg_attr(
-        target_arch = "wasm32",
-        allow(dead_code, reason = "fast first paint runs on desktop only")
-    )]
-    Heuristic(GroupBy),
 }
 
 /// Self-contained specification for one list load that can run either on the UI thread or
@@ -734,7 +729,7 @@ impl AppState {
         let opts = self.build_list_options(60, 0);
         let query = filter_query::ItemsQuery::List {
             opts,
-            group_mode: ListGroupMode::Heuristic(self.group_by),
+            group_mode: ListGroupMode::None,
             load_everything: false,
             fetch_first_detail: false,
         };

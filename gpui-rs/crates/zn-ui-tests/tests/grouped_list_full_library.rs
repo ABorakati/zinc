@@ -6,7 +6,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::{App, TestAppContext};
-use zn_ui_state::GroupBy;
+use zn_base::traits::SqlBackend;
+use zn_test_fixtures::EnvIsolationGuard;
+use zn_ui_state::{AppState, GroupBy};
 use zn_ui_tests::{ZnTestHarness, seed_large_library};
 
 /// Items seeded: well over one page (the app loads 500 first, the database caps one request at 1,000).
@@ -38,6 +40,31 @@ fn wait_for_full_load(h: &ZnTestHarness, cx: &mut App) {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// At launch only the first page is there and the real groups are still being counted. Papers added on
+/// different days of a month used to get one heading per day, each with the name of the month.
+#[test]
+fn a_month_has_one_heading_while_the_library_still_loads() {
+    let fixture = seed_large_library(200).expect("seed temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    fixture
+        .open_db()
+        .expect("library")
+        .execute(
+            "UPDATE items SET date_added = printf('2026-12-%02dT10:00:00Z', 1 + rowid % 28)",
+            &[],
+        )
+        .expect("dates");
+    let path = fixture.db_path_str().expect("path").to_owned();
+    let prefs = std::path::Path::new(&std::env::var_os("ZN_CONFIG_DIR").expect("test settings"))
+        .join("prefs.json");
+    std::fs::write(prefs, r#"{"group_by":"dateAdded"}"#).expect("settings");
+    let st = AppState::open_fast(Some(path), false).expect("open");
+    assert_eq!(st.group_by, GroupBy::DateAdded);
+    assert!((st.items.len() as i64) < st.total_items, "still loading");
+    let groups = zn_ui_list::displayed_groups(&st);
+    assert_eq!(groups, [("Dec 2026".to_owned(), st.items.len() as i64)]);
 }
 
 #[gpui::test]

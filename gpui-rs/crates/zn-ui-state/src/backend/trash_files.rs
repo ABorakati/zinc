@@ -581,7 +581,7 @@ impl crate::AppState {
                 }
                 if !self.groups.is_empty() && removed > 0 {
                     if (self.items.len() as i64) >= self.total_items {
-                        self.groups = super::compute_groups_from_items(&self.items, self.group_by);
+                        self.groups.clear(); // the list groups the loaded items itself
                     } else {
                         needs_async_reload = true;
                     }

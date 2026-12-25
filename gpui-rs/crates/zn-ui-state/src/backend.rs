@@ -4066,7 +4066,7 @@ impl AppState {
             }
             if !self.groups.is_empty() && removed > 0 {
                 if (self.items.len() as i64) >= self.total_items {
-                    self.groups = compute_groups_from_items(&self.items, self.group_by);
+                    self.groups.clear(); // the list groups the loaded items itself
                 } else {
                     groups_partial = true;
                 }
@@ -8000,76 +8000,6 @@ impl ItemsToExport {
             }
         }
     }
-}
-
-fn compute_groups_from_items(items: &[ItemSummary], group_by: GroupBy) -> Vec<ItemGroup> {
-    if group_by == GroupBy::None {
-        return Vec::new();
-    }
-    let mut order: Vec<Option<String>> = Vec::new();
-    let mut counts: HashMap<Option<String>, i64> = HashMap::new();
-    for it in items {
-        let key: Option<String> = match group_by {
-            GroupBy::None => None,
-            GroupBy::Year => it.year.map(|y| y.to_string()),
-            GroupBy::ItemType => Some(it.item_type.clone()),
-            GroupBy::Publication => it.publication.clone().filter(|s| !s.is_empty()),
-            GroupBy::FirstAuthor => {
-                let first = it
-                    .creators
-                    .as_ref()
-                    .and_then(|c| c.first())
-                    .cloned()
-                    .unwrap_or_else(|| it.creators_summary.clone());
-                if first.trim().is_empty() {
-                    None
-                } else {
-                    Some(first)
-                }
-            }
-            GroupBy::DateAdded => {
-                let d: String = it.date_added.chars().take(10).collect();
-                if d.is_empty() { None } else { Some(d) }
-            }
-            GroupBy::DateModified => it
-                .fields
-                .as_ref()
-                .and_then(|f| f.get("dateModified"))
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(10).collect::<String>())
-                .filter(|s| !s.is_empty()),
-            GroupBy::HasPdf => Some(if it.primary_attachment.is_some() {
-                "Has PDF".into()
-            } else {
-                "No PDF".into()
-            }),
-            GroupBy::Language => it
-                .fields
-                .as_ref()
-                .and_then(|f| f.get("language"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            GroupBy::Publisher => it
-                .fields
-                .as_ref()
-                .and_then(|f| f.get("publisher"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        };
-        if !counts.contains_key(&key) {
-            order.push(key.clone());
-        }
-        *counts.entry(key).or_insert(0) += 1;
-    }
-    order
-        .into_iter()
-        .map(|value| {
-            let count = counts.get(&value).copied().unwrap_or(0);
-            ItemGroup { value, count }
-        })
-        .collect()
 }
 
 #[cfg(test)]
