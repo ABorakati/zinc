@@ -667,12 +667,24 @@ impl HeaderPdfLayout {
     }
 
     /// Pages `first..last` in or near the visible header preview viewport (with overscan).
+    #[allow(dead_code)]
     pub(crate) fn visible(&self, top: f32) -> (usize, usize) {
+        self.visible_for_mode(top, true)
+    }
+
+    /// Pages `first..last` in or near the visible header preview viewport.
+    /// In compact thumbnail mode (`expanded == false`), overscan is disabled so offscreen pages
+    /// are not eagerly mounted or rasterized.
+    pub(crate) fn visible_for_mode(&self, top: f32, expanded: bool) -> (usize, usize) {
         let n = self.heights.len();
         if n == 0 {
             return (0, 0);
         }
-        let overscan = self.viewport_h.max(160.0);
+        let overscan = if expanded {
+            self.viewport_h.max(160.0)
+        } else {
+            0.0
+        };
         let first = self.page_at(top - overscan);
         let last = (self.page_at(top + self.viewport_h + overscan) + 1).min(n);
         (first, last)
@@ -1035,6 +1047,11 @@ impl ItemPaneView {
         if !self.attachment_previews.entries.contains_key(&att.key)
             && !self.attachment_previews.pending.contains(&att.key)
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.selection_settled {
+                self.header_preview_deferred = true;
+                return;
+            }
             let (path, _url) = resolve_attachment_path_and_url(self, &att.key, cx);
             let hint = path.clone().unwrap_or_else(|| att.title.clone());
             let kind = classify_attachment(&att.content_type, Some(&hint));
@@ -1080,7 +1097,7 @@ impl ItemPaneView {
                 self.header_preview_viewport_h(),
             );
             let top = scroll_top(&self.header_preview_scroll);
-            let (first, last) = lay.visible(top);
+            let (first, last) = lay.visible_for_mode(top, self.header_preview_expanded);
             let (vis_first, vis_last) = lay.strict_visible(top);
             self.attachment_previews.set_header_layout(
                 &att.key,
@@ -1105,6 +1122,13 @@ impl ItemPaneView {
                 } else if !self.attachment_previews.pages.contains_key(&pk) {
                     overscan_to_enqueue.push(pk);
                 }
+            }
+
+            if !self.selection_settled {
+                if !visible_to_enqueue.is_empty() || !overscan_to_enqueue.is_empty() {
+                    self.header_preview_deferred = true;
+                }
+                return;
             }
 
             let queue = &mut self.attachment_previews.page_queue;
@@ -2420,6 +2444,8 @@ mod tests {
         assert_eq!(compact_lay.sheet_w, 116.0);
         assert_eq!(compact_lay.heights[0], 150.0);
         assert_eq!(compact_lay.current_page(compact_lay.page_top(1) + 90.0), 1);
+        assert_eq!(compact_lay.visible_for_mode(0.0, false), (0, 1));
+        assert!(compact_lay.visible_for_mode(0.0, true).1 > 1);
 
         // Short landscape slides in an expanded viewport report each slide at its exact page_top
         // and transition cleanly to the final slide near the bottom.

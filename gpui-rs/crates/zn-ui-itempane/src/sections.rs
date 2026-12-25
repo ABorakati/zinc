@@ -3933,11 +3933,6 @@ pub fn render_related_section(
     let related_rec_count =
         view.discovery_cache
             .count(&parent_key, &parent_doi, RelatedSubTab::RelatedRecords);
-    let similar_count = {
-        let st = view.state.read(cx);
-        (st.semantic.indexed_items > 0)
-            .then(|| st.similar_items_in_library(&parent_key, 8).len())
-    };
 
     let add_btn = render_small_action_btn("ip-rel-add-btn", "plus", "Add Related", theme)
         .when(adding, |d| {
@@ -3967,6 +3962,35 @@ pub fn render_related_section(
         theme,
         cx,
         |cx| {
+            let similar_count = {
+                let st = view.state.read(cx);
+                let indexed = st.semantic.indexed_items;
+                let enabled = st.semantic.enabled;
+                if indexed == 0 || !enabled {
+                    *view.similar_count_cache.borrow_mut() = None;
+                    None
+                } else {
+                    let rev = st.items_revision;
+                    let cached = view
+                        .similar_count_cache
+                        .borrow()
+                        .as_ref()
+                        .filter(|(k, r, idx, en, _)| {
+                            k == &parent_key && *r == rev && *idx == indexed && *en == enabled
+                        })
+                        .map(|(_, _, _, _, c)| *c);
+                    let len = match cached {
+                        Some(c) => c,
+                        None => {
+                            let c = st.similar_items_in_library(&parent_key, 8).len();
+                            *view.similar_count_cache.borrow_mut() =
+                                Some((parent_key.clone(), rev, indexed, enabled, c));
+                            c
+                        }
+                    };
+                    Some(len)
+                }
+            };
             let mut wrap = div().flex().flex_col().w_full().gap(px(6.));
 
             let sub_tabs = div()

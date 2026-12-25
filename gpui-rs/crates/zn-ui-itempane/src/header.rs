@@ -1105,7 +1105,7 @@ fn render_header_preview_stage(
                         let viewport_h = view.header_preview_viewport_h();
                         let lay = HeaderPdfLayout::new(&doc.sizes, stage_w, viewport_h);
                         let top = scroll_top(&view.header_preview_scroll);
-                        let (first, last) = lay.visible(top);
+                        let (first, last) = lay.visible_for_mode(top, expanded);
                         view.attachment_previews.set_header_layout(
                             &att.key,
                             LayoutNote {
@@ -1757,9 +1757,10 @@ fn render_header_preview_stage(
                 // Web snapshot preview card with browser chrome + live site favicon.
                 let url = data_str(detail, "url").trim();
                 let doi = data_str(detail, "DOI").trim();
-                let (host_opt, favicon_path) = view.state.read(cx).item_header_favicon(
+                let (host_opt, favicon_path) = view.cached_header_favicon(
                     (!url.is_empty()).then_some(url),
                     (!doi.is_empty()).then_some(doi),
+                    cx,
                 );
                 let domain_label = host_opt
                     .clone()
@@ -1904,7 +1905,7 @@ fn render_header_preview_stage(
         return None;
     }
 
-    let (host_opt, favicon_path) = view.state.read(cx).item_header_favicon(url_opt, doi_opt);
+    let (host_opt, favicon_path) = view.cached_header_favicon(url_opt, doi_opt, cx);
     let open_href = if let Some(u) = url_opt {
         u.to_owned()
     } else if let Some(d) = doi_opt {

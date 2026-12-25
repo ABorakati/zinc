@@ -120,6 +120,15 @@ pub(crate) enum AttachFormMode {
     LinkedUrl,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedHeaderFavicon {
+    pub(crate) url: String,
+    pub(crate) doi: String,
+    pub(crate) fetch_enabled: bool,
+    pub(crate) host: Option<String>,
+    pub(crate) path: Option<std::path::PathBuf>,
+}
+
 pub struct ItemPaneView {
     pub(crate) state: Entity<AppState>,
     pub(crate) field_input: Entity<ZnTextInput>,
@@ -218,9 +227,21 @@ pub struct ItemPaneView {
     pub(crate) note_preview_cache: RefCell<HashMap<String, (String, sections::CachedNotePreview)>>,
     /// File path and web address of the selected item's attachments, looked up once per change.
     pub(crate) attachment_targets: RefCell<sections::AttachmentTargets>,
+    /// Cached `similar_items_in_library(&parent_key, 8).len()` result keyed by
+    /// `(parent_key, items_revision, semantic_indexed_items, semantic_enabled)`.
+    pub(crate) similar_count_cache: RefCell<Option<(String, u64, usize, bool, usize)>>,
+    /// Cached result of `AppState::item_header_favicon(url, doi)` so repeated frames avoid
+    /// synchronous `path.is_file()` stats on the UI thread.
+    pub(crate) header_favicon_cache: RefCell<Option<CachedHeaderFavicon>>,
     last_item_key: Option<String>,
+    /// Whether `selected_keys.len() > 1` on the last state notification.
+    was_multi_select: bool,
     /// Runs while the selection may still be moving, see [`Self::draw_new_item`].
     selection_moves: Option<gpui::Task<()>>,
+    /// Whether the `SELECTION_STOPPED` timer has elapsed for the current item.
+    pub(crate) selection_settled: bool,
+    /// Set when `ensure_header_preview` skipped background work until `selection_settled`.
+    pub(crate) header_preview_deferred: bool,
     /// The pane still shows an item that was selected earlier.
     behind_selection: bool,
     /// The left mouse button went down on the pane and is not released yet.
@@ -321,7 +342,7 @@ impl ItemPaneView {
             hot_call(|| this.on_bulk_tag_input_event(input.clone(), event, cx))
         });
 
-        let (initial_key, init_mode, init_pane_w, initial_observe_snapshot) = {
+        let (initial_key, initial_multi_select, init_mode, init_pane_w, initial_observe_snapshot) = {
             let s = state.read(cx);
             let snap = ItemPaneObserveSnapshot::from_state(
                 s,
@@ -336,7 +357,13 @@ impl ItemPaneView {
             } else {
                 390.0
             };
-            (s.primary_selected.clone(), s.itempane_header_mode, w, snap)
+            (
+                s.primary_selected.clone(),
+                s.selected_keys.len() > 1,
+                s.itempane_header_mode,
+                w,
+                snap,
+            )
         };
         let (init_header_h, init_header_expanded) = match init_mode {
             ItemPaneHeaderMode::Expanded => (previews::HEADER_DEFAULT_EXPANDED_H, true),
@@ -423,8 +450,13 @@ impl ItemPaneView {
             note_html_cache: RefCell::new(HashMap::new()),
             note_preview_cache: RefCell::new(HashMap::new()),
             attachment_targets: RefCell::default(),
+            similar_count_cache: RefCell::new(None),
+            header_favicon_cache: RefCell::new(None),
             last_item_key: initial_key,
+            was_multi_select: initial_multi_select,
             selection_moves: None,
+            selection_settled: true,
+            header_preview_deferred: false,
             behind_selection: false,
             pressed: false,
             last_observe_snapshot: initial_observe_snapshot,
@@ -463,7 +495,8 @@ impl ItemPaneView {
         };
 
         let new_item = cur_key != self.last_item_key;
-        let switching_item = new_item || multi_select;
+        let multi_changed = multi_select != self.was_multi_select;
+        let switching_item = new_item || multi_changed;
         let mut should_notify = switching_item;
         if switching_item {
             let prev_key = self.last_item_key.clone();
@@ -477,8 +510,11 @@ impl ItemPaneView {
             // Save any pending note edits (rich editor or source box) before moving to another item.
             self.drop_note_session(cx);
             self.last_item_key = cur_key;
+            self.was_multi_select = multi_select;
             self.attachment_previews.on_item_switch();
             self.clear_note_caches();
+            *self.similar_count_cache.borrow_mut() = None;
+            *self.header_favicon_cache.borrow_mut() = None;
             self.open_note_key = None;
             self.note_view_mode = NoteViewMode::Rich;
             self.note_color_panel = NoteColorPanel::None;
@@ -625,9 +661,12 @@ impl ItemPaneView {
     fn draw_new_item(&mut self, cx: &mut Context<Self>) {
         if self.last_item_key.is_none() || self.pressed {
             self.selection_moves = None;
+            self.selection_settled = true;
+            self.header_preview_deferred = false;
             cx.notify();
             return;
         }
+        self.selection_settled = false;
         if self.selection_moves.is_some() {
             self.behind_selection = true;
         } else {
@@ -636,7 +675,9 @@ impl ItemPaneView {
         self.selection_moves = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SELECTION_STOPPED).await;
             let _ = this.update(cx, |view, cx| {
-                if view.behind_selection {
+                view.selection_settled = true;
+                if view.behind_selection || view.header_preview_deferred {
+                    view.header_preview_deferred = false;
                     cx.notify();
                 }
             });
@@ -2073,6 +2114,40 @@ impl ItemPaneView {
         });
     }
 
+    /// Return the cached `(host, favicon_path)` for `(url, doi)`, calling
+    /// `AppState::item_header_favicon` (which stats disk via `path.is_file()`) at most once per
+    /// `(url, doi, card_fetch_site_icons)` until an item switch or the background icon waiter
+    /// observes a newly downloaded icon.
+    pub(crate) fn cached_header_favicon(
+        &self,
+        url: Option<&str>,
+        doi: Option<&str>,
+        cx: &gpui::App,
+    ) -> (Option<String>, Option<std::path::PathBuf>) {
+        let u = url.unwrap_or("");
+        let d = doi.unwrap_or("");
+        let st = self.state.read(cx);
+        let fetch_enabled = st.card_fetch_site_icons;
+        let cached = self
+            .header_favicon_cache
+            .borrow()
+            .as_ref()
+            .filter(|e| e.url == u && e.doi == d && e.fetch_enabled == fetch_enabled)
+            .map(|e| (e.host.clone(), e.path.clone()));
+        if let Some(hit) = cached {
+            return hit;
+        }
+        let (host, path) = st.item_header_favicon(url, doi);
+        *self.header_favicon_cache.borrow_mut() = Some(CachedHeaderFavicon {
+            url: u.to_owned(),
+            doi: d.to_owned(),
+            fetch_enabled,
+            host: host.clone(),
+            path: path.clone(),
+        });
+        (host, path)
+    }
+
     /// When an item without a PDF/image triggers a background site favicon pre-warm, look for the
     /// icon a few times and draw the pane again once it is there. Choosing another item stops this.
     fn schedule_header_favicon_refresh(
@@ -2102,9 +2177,9 @@ impl ItemPaneView {
                 let d = data_str(detail, "DOI").trim();
                 (!d.is_empty()).then_some(d)
             };
-            let state = self.state.read(cx);
-            let (host_opt, cached) = state.item_header_favicon(url, doi);
-            let Some(host) = host_opt.filter(|_| cached.is_none() && state.card_fetch_site_icons)
+            let (host_opt, cached) = self.cached_header_favicon(url, doi, cx);
+            let fetch_enabled = self.state.read(cx).card_fetch_site_icons;
+            let Some(host) = host_opt.filter(|_| cached.is_none() && fetch_enabled)
             else {
                 self.header_site_icon_wait = None;
                 return;
@@ -2118,11 +2193,21 @@ impl ItemPaneView {
                 for pause in SITE_ICON_CHECKS {
                     cx.background_executor().timer(std::time::Duration::from_millis(pause)).await;
                     let done = this.update(cx, |view, cx| {
-                        let state = view.state.read(cx);
-                        // Ask this first: the fetch saves the icon before it ends.
-                        let over = state.item_header_favicon_is_final(url, doi);
-                        let (_, icon) = state.item_header_favicon(url, doi);
-                        if icon.is_some() {
+                        let (over, host_opt, icon, fetch_enabled) = {
+                            let state = view.state.read(cx);
+                            // Ask this first: the fetch saves the icon before it ends.
+                            let over = state.item_header_favicon_is_final(url, doi);
+                            let (host_opt, icon) = state.item_header_favicon(url, doi);
+                            (over, host_opt, icon, state.card_fetch_site_icons)
+                        };
+                        if let Some(ref p) = icon {
+                            *view.header_favicon_cache.borrow_mut() = Some(CachedHeaderFavicon {
+                                url: url.unwrap_or("").to_owned(),
+                                doi: doi.unwrap_or("").to_owned(),
+                                fetch_enabled,
+                                host: host_opt,
+                                path: Some(p.clone()),
+                            });
                             cx.notify();
                         }
                         over || icon.is_some()
@@ -2851,31 +2936,54 @@ impl ItemPaneObserveSnapshot {
             h.finish()
         };
 
+        let multi_keys = st.selected_keys.len() > 1 && st.selected_keys.len() <= 256;
+        let scan_len = if multi_keys {
+            st.selected_keys.len()
+        } else {
+            st.selected_keys.len().min(15)
+        };
+        let mut remaining: HashSet<&str> = HashSet::with_capacity(
+            scan_len + usize::from(st.primary_selected.is_some()),
+        );
+        if let Some(pk) = st.primary_selected.as_deref() {
+            remaining.insert(pk);
+        }
+        for key in st.selected_keys.iter().take(scan_len) {
+            remaining.insert(key.as_str());
+        }
+        let mut unread_set: HashSet<&str> = HashSet::new();
+        if !remaining.is_empty() {
+            for item in &st.items {
+                if let Some(k) = remaining.take(item.key.as_str()) {
+                    if st.key_is_unread(k, &item.date_added) {
+                        unread_set.insert(k);
+                    }
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+            }
+            for k in remaining {
+                if st.key_is_unread(k, "") {
+                    unread_set.insert(k);
+                }
+            }
+        }
         let mut selected_unread_mask = 0u16;
-        let pk_unread = st
-            .primary_selected
-            .as_deref()
-            .map(|pk| (pk, st.is_key_unread_in_list(pk)));
-        if matches!(pk_unread, Some((_, true))) {
+        if let Some(pk) = st.primary_selected.as_deref()
+            && unread_set.contains(pk)
+        {
             selected_unread_mask |= 1;
         }
         for (idx, key) in st.selected_keys.iter().take(15).enumerate() {
-            let unread = if let Some((pk, val)) = pk_unread
-                && pk == key.as_str()
-            {
-                val
-            } else {
-                st.is_key_unread_in_list(key)
-            };
-            if unread {
+            if unread_set.contains(key.as_str()) {
                 selected_unread_mask |= 1u16 << (idx + 1);
             }
         }
-        let multi_select_read_count = if st.selected_keys.len() > 1 && st.selected_keys.len() <= 256
-        {
+        let multi_select_read_count = if multi_keys {
             st.selected_keys
                 .iter()
-                .filter(|k| !st.is_key_unread_in_list(k))
+                .filter(|k| !unread_set.contains(k.as_str()))
                 .count()
         } else {
             0
