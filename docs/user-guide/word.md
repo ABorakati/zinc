@@ -78,6 +78,7 @@ When the cursor rests inside a citation and Word is the active window, a small p
 
 - **Insert bibliography** inserts a bibliography at the cursor if the document has none; if there is one, it updates it.
 - **Edit bibliography** lets you exclude an entry, change its text (use `<i>...</i>` for italics and `<b>...</b>` for bold), or add an item the text does not cite (search for it in the box). Choose **Save**, or **Revert all** to undo the changes. This is stored in the bibliography field, as Zotero does. It needs a bibliography to exist first.
+- **Hand-edited reference lists:** if you type into the reference list or delete an entry directly in Word (or a reviewer leaves a tracked insertion inside it), Zinc asks once on the next insert or refresh whether to keep your edited list or replace it with the formatted list. If you choose to keep it, Zinc leaves your list alone on later inserts until you click **Refresh all**, which asks again. Formatting-only changes inside the reference list (such as changing a font or making text italic without changing the words) are not noticed and may be overwritten when the list updates.
 
 ### Refresh
 
@@ -136,7 +137,7 @@ These times are the total time from the click to a finished document, measured w
 | Vancouver | Change the style to APA and back | 21.3 s | 28.8 s |
 | Vancouver | Insert one citation at the start | 8.0 s | 13.6 s |
 
-With citeproc-rs, Zinc's own formatting is a small part of this: 0.06 seconds of the APA open and refresh, against 5.9 seconds with citeproc-js. Word spent the rest. When you insert a citation, most of the time goes into reading the citations that are already in the document, so long documents take longer. If that gets in your way, turn off [automatic updates](#delayed-updates) while you write. A numbered style such as Vancouver is slowest when you insert a citation at the start, because every later citation is renumbered and Word rewrites each one.
+With citeproc-rs, Zinc's own formatting is a small part of this: 0.06 seconds of the APA open and refresh, against 5.9 seconds with citeproc-js. Word spent the rest. Adding a citation in an existing document now reads the citations in bulk, prepares in short pauses while you search, and updates only the changed part of the reference list: in a visible Word window on a 200-citation document, a citation that does not renumber the others (APA, or Vancouver near the end) takes about 0.8 to 1.2 seconds after you pick it (down from 4 to 10 seconds before), and inserting at the very start of a 200-citation numbered document (renumbering all 200 citations) takes about 5 to 6 seconds (down from 9 to 11 seconds before). Documents with Track Changes fall back to the slower per-citation check so tracked edits are handled safely. If updates still get in your way on very long documents, turn off [automatic updates](#delayed-updates) while you write. A numbered style such as Vancouver is slowest when you insert a citation near the start, because every later citation is renumbered and Word rewrites each one.
 
 ## Delayed updates
 
@@ -150,7 +151,7 @@ When an automatic update takes longer than 15 seconds, the sidebar shows a **Slo
 ## Tables and Track Changes
 
 - **Tables.** Citations inside tables work. The add-in finds them in document order (body text, table cells, the text after the table, then the bibliography), numbers them correctly and fills the bibliography. Clicking **Refresh all** again gives the same result.
-- **Track Changes on.** A citation you insert shows as one tracked insertion. A refresh does not add the hidden citation data to the tracked changes (checked for citations in footnotes and in table cells). A citation whose deletion is tracked no longer counts when Zinc numbers the others.
+- **Track Changes on.** A citation you insert shows as one tracked insertion. A refresh does not add the hidden citation data to the tracked changes (checked for citations in footnotes and in table cells). A citation whose deletion is tracked no longer counts when Zinc numbers the others, and renumbering a citation that someone else inserted with Track Changes on keeps their tracked insertion, author and date.
 - **Track Changes locked.** If you lock tracking (**Review > Track Changes > Lock Tracking**), Zinc cannot switch Track Changes off while it updates citations, and updating with tracking on would damage the citation fields. So it changes no citation, and the sidebar shows "Track Changes locked: citations can't be changed". Unlock tracking (it needs the password) or work on a copy without the lock.
 
 ## Things to know

@@ -720,6 +720,17 @@ fn parse_wire_field_code(wire_code: &str) -> Option<ParsedFieldCode> {
     parse_classified_field(kind, rest)
 }
 
+/// Whether two field codes say the same: the same words around the same JSON, whatever its key order (Zotero's plugin,
+/// the sidebar and this module order the same data differently). Writing such a code again changes nothing.
+fn same_code(a: &str, b: &str) -> bool {
+    fn parts(code: &str) -> Option<(&str, Value, &str)> {
+        let (from, to) = (code.find('{')?, code.rfind('}')?);
+        let data = serde_json::from_str(code.get(from..=to)?).ok()?;
+        Some((&code[..from], data, &code[to + 1..]))
+    }
+    a == b || matches!((parts(a), parts(b)), (Some(x), Some(y)) if x == y)
+}
+
 fn format_prefixed_json<T: Serialize>(prefix: &str, data: &T, suffix: &str) -> String {
     let json = serde_json::to_string(data).unwrap_or_else(|_| "{}".to_owned());
     let mut out = String::with_capacity(prefix.len() + json.len() + suffix.len());
@@ -2206,6 +2217,220 @@ struct UpdateState {
     pending_code: Option<String>,
     pending_edited: bool,
     pending_set_text_only: bool,
+    /// The fields' visible texts have been asked for and not yet answered (`codesOnly` clients).
+    awaiting_texts: bool,
+    /// The writes collected for one `Document.writeFields` (`batchWrite` clients).
+    batch: Vec<Value>,
+    /// Waiting for `Document.writeFields` to succeed before committing `pending_doc_copy`.
+    awaiting_batch_write: bool,
+    /// `Document.setBibliographyStyle` ran in this update (formatting changed -> rewrite whole list).
+    bib_style_changed: bool,
+    /// Bibliography copy to store in `IntegrationState::doc_copies` once writes succeed.
+    pending_doc_copy: Option<(String, doc_copy::DocCopy)>,
+    /// The bibliography being updated keeps its text: the user edited it and said so.
+    keep_list: bool,
+}
+
+/// What a client of this server announced it can do beyond Zotero's commands. All off for Zotero's own plugins,
+/// LibreOffice, WordCraft and Google Docs, which see no change.
+#[derive(Debug, Clone, Copy, Default)]
+struct Abilities {
+    /// `Document.getFields` may be answered without the fields' visible text; the text of the few fields about to be
+    /// written is then asked for with `Document.getFieldTexts`.
+    codes_only: bool,
+    /// The writes of an update come as one `Document.writeFields`.
+    batch_write: bool,
+}
+
+/// What one citation field is to hold after an update.
+struct ItemUpdate {
+    code: String,
+    /// The new text as `Field.setText` takes it, and whether that is rich; `None` while the text stays.
+    text: Option<(String, bool)>,
+    runs: Vec<Run>,
+}
+
+/// The data and text of the citation at `pos` of the active ones after the update. `edited`: its text differs from
+/// what was last written and the user did not ask to keep it, so it is written even when the formatting is the same.
+fn item_after_update(
+    st: &mut UpdateState,
+    db: &dyn SqlBackend,
+    pos: usize,
+    mut props: CitationProperties,
+    edited: bool,
+    output_format: &str,
+    uri_base: &str,
+) -> ItemUpdate {
+    let f = &st.fields[st.active_indices[pos]];
+    let dc = &st.doc_citations[pos];
+    let orig_props = &f.cite.as_ref().unwrap().properties;
+    let mut text = None;
+    let mut written = Vec::new();
+
+    if props.dont_update != Some(true) {
+        let custom_runs = props
+            .custom
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(rich_to_runs);
+        let runs = custom_runs
+            .as_deref()
+            .or_else(|| st.formatted_citations.get(&dc.citation_id).map(Vec::as_slice));
+        if let Some(r) = runs {
+            let formatted = if output_format == "rtf" {
+                runs_to_rtf(r)
+            } else {
+                runs_to_html(r)
+            };
+            if st.mode == UpdateMode::Reset
+                || Some(formatted.as_str()) != props.formatted_citation.as_deref()
+                || edited
+            {
+                let plain = runs_to_plain(r);
+                let is_rich = runs_need_rich(r);
+                text = Some(if output_format == "rtf" {
+                    if is_rich {
+                        (format!("{{\\rtf {formatted}}}"), true)
+                    } else {
+                        (plain.clone(), false)
+                    }
+                } else if is_rich || plain.contains(['<', '>', '&']) {
+                    (formatted.clone(), true)
+                } else {
+                    (plain.clone(), false)
+                });
+                written = r.to_vec();
+                props.formatted_citation = Some(formatted);
+                props.plain_citation = Some(plain);
+            }
+        }
+    }
+
+    // In Normal mode (add/edit citation, Zotero's FORCE_CITATIONS_FALSE), leave untouched
+    // citations alone instead of rewriting their embedded itemData from the library.
+    if st.mode == UpdateMode::Normal
+        && text.is_none()
+        && !edited
+        && props.note_index == Some(dc.note_index)
+        && props.dont_update == orig_props.dont_update
+    {
+        let lib = st.lib.get_or_insert_with(|| IntegrationLibrary::new(db));
+        let uri_needs_update = f.cite.as_ref().unwrap().citation_items.iter().any(|ci| {
+            if let Ok(Some(r)) = lib.resolve(db, ci)
+                && let Some(rkey) = &r.key
+            {
+                let local = item_uri(uri_base, rkey);
+                !ci.uris.contains(&local) && !keys_of_citation_item(ci).contains(rkey)
+            } else {
+                false
+            }
+        });
+        if !uri_needs_update {
+            return ItemUpdate {
+                code: f.wire.code.trim().to_owned(),
+                text: None,
+                runs: Vec::new(),
+            };
+        }
+    }
+
+    props.note_index = Some(dc.note_index);
+    let mut data_out = f.cite.clone().unwrap();
+    data_out.properties = props;
+    let lib = st.lib.get_or_insert_with(|| IntegrationLibrary::new(db));
+    for ci in &mut data_out.citation_items {
+        if let Ok(Some(r)) = lib.resolve(db, ci)
+            && let Some(rkey) = &r.key
+        {
+            let nid = if ci.id.is_number() {
+                ci.id.clone()
+            } else {
+                Value::from(numeric_id(rkey))
+            };
+            ci.id = nid.clone();
+            let mut item_csl = r.csl;
+            item_csl.insert("id".into(), nid);
+            ci.item_data = Some(item_csl);
+            let local = item_uri(uri_base, rkey);
+            if !ci.uris.contains(&local) && !keys_of_citation_item(ci).contains(rkey) {
+                ci.uris.push(local);
+            }
+        }
+    }
+    if data_out.schema.is_none() {
+        data_out.schema = Some(CITATION_SCHEMA.to_owned());
+    }
+    ItemUpdate {
+        code: format_prefixed_json("ITEM CSL_CITATION ", &data_out, ""),
+        text,
+        runs: written,
+    }
+}
+
+// ---- a reference list the user edited ------------------------------------------------------------
+//
+// The bibliography's field code keeps a fingerprint of the list as it was written (`zincText`). A list that no longer
+// reads like it was edited by hand, and is asked about before it is replaced. Keys Zotero's plugin does not know are
+// kept by nobody but Zinc: when a code lacks the fingerprint nothing is known, and the list is replaced as before.
+
+const LIST_TEXT_KEY: &str = "zincText";
+/// Set while the user keeps an edited list: it is left alone until a Refresh asks again.
+const LIST_KEPT_KEY: &str = "zincKeep";
+const LIST_QUESTION: &str = "The reference list was edited by hand. Do you want to keep your changes?\n\nIf you keep them, the list gets no new references until you Refresh.";
+
+/// Length and hash (FNV-1a) of what a reference list says. White space, line and paragraph breaks and invisible
+/// characters are left out, and every hyphen and dash counts alike: a word processor gives back other ones than were
+/// written. `None` for a list that says nothing (also the `{Bibliography}` placeholder).
+fn list_fingerprint(text: &str) -> Option<String> {
+    let (mut count, mut hash) = (0u32, 0xcbf2_9ce4_8422_2325u64);
+    let mut utf8 = [0u8; 4];
+    for c in text.chars() {
+        let c = match c {
+            '\u{1e}' | '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{feff}' => continue,
+            c if c.is_whitespace() || c.is_control() => continue,
+            c => c,
+        };
+        count += 1;
+        for b in c.encode_utf8(&mut utf8).bytes() {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    (count > 0 && text.trim() != "{Bibliography}").then(|| format!("{count}:{hash:016x}"))
+}
+
+/// The bibliography's runs, one paragraph per entry (as the sidebar writes them).
+fn bibliography_runs(bib: &FormattedBibliography) -> Vec<Run> {
+    let mut runs = Vec::new();
+    for (n, entry) in bib.all.iter().filter(|e| !e.omitted).enumerate() {
+        if n > 0 {
+            runs.push(Run {
+                t: "\r".to_owned(),
+                ..Default::default()
+            });
+        }
+        runs.extend_from_slice(&entry.runs);
+    }
+    runs
+}
+
+/// Non-omitted bibliography entries for [`doc_copy::DocCopy`] and single-range diffing.
+fn bibliography_entries(bib: &FormattedBibliography) -> Vec<doc_copy::Entry> {
+    bib.all
+        .iter()
+        .filter(|e| !e.omitted)
+        .map(|e| doc_copy::Entry {
+            key: e.ids.join(","),
+            runs: e.runs.clone(),
+        })
+        .collect()
+}
+
+/// True when any entry contains an internal paragraph/line break (breaks 1-entry == 1-paragraph).
+fn entries_have_line_break(entries: &[doc_copy::Entry]) -> bool {
+    entries
+        .iter()
+        .any(|e| e.runs.iter().any(|r| r.t.contains(['\r', '\n'])))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2215,6 +2440,9 @@ enum UpdateStage {
     ItemsAlertWait,
     ItemsSetText,
     ItemsSetCode,
+    BiblsCheckEdit,
+    BiblsSelectWait,
+    BiblsAlertWait,
     BiblsSetCode,
     BiblsSetStyle,
     BiblsSetText,
@@ -2248,6 +2476,9 @@ struct ActiveTransaction {
     abandoned: bool,
     completed: bool,
     last_client_response: Option<ClientCommand>,
+    client: Abilities,
+    /// The citation the client picked itself (`addCitation`): used instead of opening the citation dialog.
+    picked: Option<CitationChoice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2292,6 +2523,8 @@ pub struct IntegrationState {
     bib_editor_field_id: String,
     // Ids of the works the document cites, kept while the bibliography editor is open
     bib_editor_cited: BTreeSet<String>,
+    /// Last-written bibliography copy per document for single-range updates (`doc_copy`).
+    doc_copies: doc_copy::DocCopies,
 }
 
 impl Default for IntegrationState {
@@ -2310,7 +2543,30 @@ impl IntegrationState {
             tx: None,
             bib_editor_field_id: String::new(),
             bib_editor_cited: BTreeSet::new(),
+            doc_copies: doc_copy::DocCopies::new(),
         }
+    }
+
+    /// Record a document's formatted bibliography copy (e.g. from background prepare).
+    /// Safe if the document changes later: `doc_copy::matches_text` checks the exact text before any range edit.
+    pub fn seed_doc_copy(
+        &mut self,
+        doc_id: &str,
+        style_id: &str,
+        locale: &str,
+        bib: &FormattedBibliography,
+    ) {
+        if doc_id.is_empty() {
+            return;
+        }
+        self.doc_copies.insert(
+            doc_id.to_owned(),
+            doc_copy::DocCopy {
+                entries: bibliography_entries(bib),
+                style_id: style_id.to_owned(),
+                locale: locale.to_owned(),
+            },
+        );
     }
 
     pub fn in_progress(&self) -> bool {
@@ -2382,9 +2638,43 @@ impl IntegrationState {
             abandoned: false,
             completed: false,
             last_client_response: None,
+            client: Abilities::default(),
+            picked: None,
         };
         self.tx = Some(tx);
         Ok(cmd)
+    }
+
+    /// For a client that announced abilities with its `execCommand`: note them and the citation it picked, and answer
+    /// with the ones this server honours (the first command's argument, so the client can tell an older Zinc, which
+    /// sends none, from this one).
+    pub fn extend_command(&mut self, abilities: &Value, picked: Option<CitationChoice>) -> Value {
+        let Some(tx) = self.tx.as_mut() else {
+            return Value::Null;
+        };
+        let announced = |name: &str| {
+            abilities
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name)))
+        };
+        tx.client = Abilities {
+            codes_only: announced("codesOnly"),
+            batch_write: announced("batchWrite"),
+        };
+        if tx.command == "addCitation" && announced("pickedItem") {
+            tx.picked = picked;
+        }
+        let mut honoured = Vec::new();
+        for (on, name) in [
+            (tx.client.codes_only, "codesOnly"),
+            (tx.client.batch_write, "batchWrite"),
+            (tx.picked.is_some(), "pickedItem"),
+        ] {
+            if on {
+                honoured.push(Value::from(name));
+            }
+        }
+        json!({ "zincAbilities": honoured })
     }
 
     pub fn poll_dialogs(&mut self, now_ms: i64) -> Value {
@@ -2504,6 +2794,12 @@ impl IntegrationState {
             && let Some(err_kind) = obj.get("error").and_then(Value::as_str)
             && !err_kind.is_empty()
         {
+            if let Some(ref tx) = self.tx
+                && !tx.info.document_id.is_empty()
+            {
+                // A failed or aborted write leaves the document's bibliography state uncertain: drop cached copy.
+                self.doc_copies.remove(&tx.info.document_id);
+            }
             let msg = obj
                 .get("message")
                 .and_then(Value::as_str)
@@ -3074,12 +3370,14 @@ impl IntegrationState {
                     "addCitation" | "editCitation" | "addEditCitation"
                 );
                 if after_cite {
+                    // asks before it replaces text the user typed into another citation, as Zotero does (the citation
+                    // just written has no stored plain text yet, so it is never asked about)
                     self.start_update(
                         db,
                         fmt,
                         UpdateMode::Normal,
                         false,
-                        true,
+                        false,
                         UpdateReturnTarget::SaveAndFinish,
                         now_ms,
                     )
@@ -3534,7 +3832,7 @@ impl IntegrationState {
                         fmt,
                         mode,
                         true,
-                        true,
+                        false,
                         UpdateReturnTarget::SaveAndFinish,
                         now_ms,
                     );
@@ -3546,7 +3844,7 @@ impl IntegrationState {
                         fmt,
                         UpdateMode::Normal,
                         true,
-                        true,
+                        false,
                         UpdateReturnTarget::SaveAndFinish,
                         now_ms,
                     );
@@ -3592,6 +3890,9 @@ impl IntegrationState {
                 .unwrap_or(false),
             style: style_url_to_id(&style_id),
         };
+        if let Some(choice) = self.tx.as_mut().and_then(|tx| tx.picked.take()) {
+            return self.apply_citation_choice(db, fmt, Some(choice), now_ms);
+        }
         if let Some(u) = ui {
             let choice = u.citation(&req);
             return self.apply_citation_choice(db, fmt, choice, now_ms);
@@ -3926,7 +4227,7 @@ impl IntegrationState {
                 fmt,
                 UpdateMode::Normal,
                 false,
-                true,
+                false,
                 UpdateReturnTarget::BibEditor { bf_id_idx: 0 },
                 now_ms,
             );
@@ -3982,6 +4283,12 @@ impl IntegrationState {
             pending_code: None,
             pending_edited: false,
             pending_set_text_only: false,
+            awaiting_texts: false,
+            batch: Vec::new(),
+            awaiting_batch_write: false,
+            bib_style_changed: false,
+            pending_doc_copy: None,
+            keep_list: false,
         });
     }
 
@@ -4022,9 +4329,13 @@ impl IntegrationState {
             tx.prefs.field_type.clone()
         };
         tx.last_command_sent_ms = now_ms;
+        let mut arguments = vec![Value::String(doc_id), Value::String(ft)];
+        if tx.client.codes_only && mode == UpdateMode::Normal {
+            arguments.push(Value::from("codesOnly"));
+        }
         StepOutput::ClientCommand(ClientCommand {
             command: "Document.getFields".to_owned(),
-            arguments: vec![Value::String(doc_id), Value::String(ft)],
+            arguments,
         })
     }
 
@@ -4058,6 +4369,19 @@ impl IntegrationState {
         if is_initial {
             let wires: Vec<WireField> = serde_json::from_value(data).unwrap_or_default();
             return self.process_initial_update_wires(db, fmt, ui, wires, now_ms);
+        }
+
+        let tx = self.tx.as_mut().unwrap();
+        let st = tx.update_state.as_mut().unwrap();
+        if st.awaiting_texts {
+            // `Document.getFieldTexts`: {field id: visible text}
+            st.awaiting_texts = false;
+            for f in &mut st.fields {
+                if let Some(text) = data.get(&f.wire.id).and_then(Value::as_str) {
+                    text.clone_into(&mut f.wire.text);
+                }
+            }
+            return self.advance_update_loop(db, fmt, ui, None, now_ms);
         }
 
         self.advance_update_loop(db, fmt, ui, Some(data), now_ms)
@@ -4186,6 +4510,37 @@ impl IntegrationState {
         st.remove_list = st.to_remove_code.iter().copied().rev().collect();
         st.delete_list = st.to_delete.iter().copied().rev().collect();
         st.stage = UpdateStage::ItemsCheckEdit;
+        if tx.client.codes_only && st.mode == UpdateMode::Normal {
+            // the client sent no texts: ask for those of the fields about to be written (where a citation the user
+            // typed into has to be noticed), and take every other field's text to be what was written
+            let output_format = tx.info.output_format.clone();
+            let uri_base = tx.uri_base.clone();
+            let mut wanted = Vec::new();
+            for pos in 0..st.active_indices.len() {
+                let fi = st.active_indices[pos];
+                let props = st.fields[fi].cite.as_ref().unwrap().properties.clone();
+                let plain = props.plain_citation.clone().unwrap_or_default();
+                let after = item_after_update(st, db, pos, props, false, &output_format, &uri_base);
+                let wire = &mut st.fields[fi].wire;
+                if !plain.is_empty() && (after.text.is_some() || !same_code(&after.code, wire.code.trim())) {
+                    wanted.push(Value::String(wire.id.clone()));
+                }
+                wire.text = plain;
+            }
+            wanted.extend(
+                st.live_bibl_indices
+                    .iter()
+                    .map(|&bi| Value::String(st.fields[bi].wire.id.clone())),
+            );
+            if !wanted.is_empty() {
+                st.awaiting_texts = true;
+                tx.last_command_sent_ms = now_ms;
+                return StepOutput::ClientCommand(ClientCommand {
+                    command: "Document.getFieldTexts".to_owned(),
+                    arguments: vec![Value::String(doc_id), Value::Array(wanted)],
+                });
+            }
+        }
         self.advance_update_loop(db, fmt, ui, None, now_ms)
     }
 
@@ -4198,17 +4553,19 @@ impl IntegrationState {
         now_ms: i64,
     ) -> StepOutput {
         loop {
+            let doc_copies = &mut self.doc_copies;
             let tx = self.tx.as_mut().unwrap();
             let doc_id = tx.info.document_id.clone();
             let output_format = tx.info.output_format.clone();
             let uri_base = tx.uri_base.clone();
             let bib_style_set = tx.prefs.bibliography_style_has_been_set;
+            let batched = tx.client.batch_write;
             let st = tx.update_state.as_mut().unwrap();
 
             match st.stage {
                 UpdateStage::ItemsCheckEdit => {
                     if st.item_rev_pos == 0 {
-                        st.stage = UpdateStage::BiblsSetCode;
+                        st.stage = UpdateStage::BiblsCheckEdit;
                         continue;
                     }
                     let pos = st.item_rev_pos - 1;
@@ -4269,86 +4626,40 @@ impl IntegrationState {
                 UpdateStage::ItemsSetText => {
                     let pos = st.item_rev_pos - 1;
                     let fi = st.active_indices[pos];
+                    let props = st.pending_props.take().unwrap();
+                    let edited = st.pending_edited;
+                    let after = item_after_update(st, db, pos, props, edited, &output_format, &uri_base);
                     let f = &st.fields[fi];
-                    let dc = &st.doc_citations[pos];
-                    let mut props = st.pending_props.take().unwrap();
-                    let mut text_changed = false;
-                    let mut wire_text_to_send: Option<(String, bool)> = None;
-
-                    if props.dont_update != Some(true) {
-                        let custom_runs = props
-                            .custom
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .map(rich_to_runs);
-                        let runs = custom_runs
-                            .as_deref()
-                            .or_else(|| st.formatted_citations.get(&dc.citation_id).map(Vec::as_slice));
-                        if let Some(r) = runs {
-                            let formatted = if output_format == "rtf" {
-                                runs_to_rtf(r)
-                            } else {
-                                runs_to_html(r)
-                            };
-                            text_changed = st.mode == UpdateMode::Reset
-                                || Some(formatted.as_str()) != props.formatted_citation.as_deref()
-                                || st.pending_edited;
-                            if text_changed {
-                                let plain = runs_to_plain(r);
-                                let is_rich = runs_need_rich(r);
-                                let payload = if output_format == "rtf" {
-                                    if is_rich {
-                                        (format!("{{\\rtf {formatted}}}"), true)
-                                    } else {
-                                        (plain.clone(), false)
-                                    }
-                                } else if is_rich || plain.contains(['<', '>', '&']) {
-                                    (formatted.clone(), true)
-                                } else {
-                                    (plain.clone(), false)
-                                };
-                                wire_text_to_send = Some(payload);
-                                props.formatted_citation = Some(formatted);
-                                props.plain_citation = Some(plain);
-                            }
-                        }
-                    }
-
-                    props.note_index = Some(dc.note_index);
-                    let mut data_out = f.cite.clone().unwrap();
-                    data_out.properties = props;
-                    let lib = st.lib.get_or_insert_with(|| IntegrationLibrary::new(db));
-                    for ci in &mut data_out.citation_items {
-                        if let Ok(Some(r)) = lib.resolve(db, ci)
-                            && let Some(ref rkey) = r.key
-                        {
-                            let nid = if ci.id.is_number() {
-                                ci.id.clone()
-                            } else {
-                                Value::from(numeric_id(rkey))
-                            };
-                            ci.id = nid.clone();
-                            let mut item_csl = r.csl;
-                            item_csl.insert("id".into(), nid);
-                            ci.item_data = Some(item_csl);
-                            let local = item_uri(&uri_base, rkey);
-                            if !ci.uris.contains(&local) && !keys_of_citation_item(ci).contains(rkey)
-                            {
-                                ci.uris.push(local);
-                            }
-                        }
-                    }
-                    if data_out.schema.is_none() {
-                        data_out.schema = Some(CITATION_SCHEMA.to_owned());
-                    }
-                    let code = format_prefixed_json("ITEM CSL_CITATION ", &data_out, "");
                     let fid = f.wire.id.clone();
-                    let code_changed = code != f.wire.code.trim();
-                    st.pending_code = code_changed.then_some(code);
-                    st.pending_set_text_only = text_changed && !code_changed;
+                    let code_changed = !same_code(&after.code, f.wire.code.trim());
+                    if batched {
+                        if code_changed || after.text.is_some() {
+                            let mut write = json!({
+                                "id": fid,
+                                "expectCode": f.wire.code,
+                                // never written blind: the client compares what the field shows before it writes
+                                "expectText": f.cite.as_ref().and_then(|c| c.properties.plain_citation.as_ref())
+                                    .map(|_| f.wire.text.clone()),
+                            });
+                            if code_changed {
+                                write["code"] = Value::String(after.code);
+                            }
+                            if let Some((text, rich)) = after.text {
+                                write["text"] = Value::String(text);
+                                write["isRich"] = Value::Bool(rich);
+                                write["runs"] = serde_json::to_value(&after.runs).unwrap_or(Value::Null);
+                            }
+                            st.batch.push(write);
+                        }
+                        st.item_rev_pos -= 1;
+                        st.stage = UpdateStage::ItemsCheckEdit;
+                        continue;
+                    }
+                    st.pending_set_text_only = after.text.is_some() && !code_changed;
+                    st.pending_code = code_changed.then_some(after.code);
                     st.stage = UpdateStage::ItemsSetCode;
 
-                    if let Some((wt, wire_is_rich)) = wire_text_to_send {
+                    if let Some((wt, wire_is_rich)) = after.text {
                         tx.last_command_sent_ms = now_ms;
                         return StepOutput::ClientCommand(ClientCommand {
                             command: "Field.setText".to_owned(),
@@ -4379,21 +4690,80 @@ impl IntegrationState {
                         });
                     }
                 }
-                UpdateStage::BiblsSetCode => {
+                UpdateStage::BiblsCheckEdit => {
                     if st.bibl_rev_pos == 0 {
                         st.stage = UpdateStage::RemoveCodes;
                         continue;
                     }
+                    let f = &st.fields[st.live_bibl_indices[st.bibl_rev_pos - 1]];
+                    let extra = f.bibl.as_ref().map(|b| &b.extra);
+                    let written = extra.and_then(|e| e.get(LIST_TEXT_KEY)).and_then(Value::as_str);
+                    let kept = extra.is_some_and(|e| e.contains_key(LIST_KEPT_KEY));
+                    let shown = list_fingerprint(&f.wire.text);
+                    let new = st
+                        .bibliography
+                        .as_ref()
+                        .and_then(|b| list_fingerprint(&runs_to_plain(&bibliography_runs(b))));
+                    // asked only when the list is about to change, and only when it is known what was written
+                    let edited = written.is_some() && shown.is_some() && shown.as_deref() != written && shown != new;
+                    st.keep_list = kept && st.mode != UpdateMode::Refresh;
+                    st.stage = UpdateStage::BiblsSetCode;
+                    if edited && !st.keep_list {
+                        let fid = f.wire.id.clone();
+                        st.stage = UpdateStage::BiblsSelectWait;
+                        tx.last_command_sent_ms = now_ms;
+                        return StepOutput::ClientCommand(ClientCommand {
+                            command: "Field.select".to_owned(),
+                            arguments: vec![Value::String(doc_id), Value::String(fid)],
+                        });
+                    }
+                }
+                UpdateStage::BiblsSelectWait => {
+                    st.stage = UpdateStage::BiblsAlertWait;
+                    tx.last_command_sent_ms = now_ms;
+                    return StepOutput::ClientCommand(ClientCommand {
+                        command: "Document.displayAlert".to_owned(),
+                        arguments: vec![
+                            Value::String(doc_id),
+                            Value::String(LIST_QUESTION.to_owned()),
+                            Value::from(ICON_CAUTION),
+                            Value::from(BTN_YES_NO),
+                        ],
+                    });
+                }
+                UpdateStage::BiblsAlertWait => {
+                    st.keep_list = last_answer.as_ref().is_some_and(truthy_number);
+                    st.stage = UpdateStage::BiblsSetCode;
+                }
+                UpdateStage::BiblsSetCode => {
                     let bi = st.live_bibl_indices[st.bibl_rev_pos - 1];
                     let b = &st.fields[bi];
                     let code = b.bibl.as_ref().map_or_else(
                         || "BIBL {} CSL_BIBLIOGRAPHY".to_owned(),
-                        |bd| format_prefixed_json("BIBL ", bd, " CSL_BIBLIOGRAPHY"),
+                        |bd| {
+                            let mut bd = bd.clone();
+                            if st.keep_list {
+                                bd.extra.insert(LIST_KEPT_KEY.to_owned(), Value::Bool(true));
+                            } else {
+                                bd.extra.remove(LIST_KEPT_KEY);
+                                let new = st
+                                    .bibliography
+                                    .as_ref()
+                                    .and_then(|b| list_fingerprint(&runs_to_plain(&bibliography_runs(b))));
+                                match new {
+                                    Some(print) => bd.extra.insert(LIST_TEXT_KEY.to_owned(), Value::String(print)),
+                                    None => bd.extra.remove(LIST_TEXT_KEY),
+                                };
+                            }
+                            format_prefixed_json("BIBL ", &bd, " CSL_BIBLIOGRAPHY")
+                        },
                     );
                     let fid = b.wire.id.clone();
-                    let need_code = st.force_bibliography || code != b.wire.code.trim();
+                    let need_code = st.force_bibliography || !same_code(&code, b.wire.code.trim());
                     st.stage = UpdateStage::BiblsSetStyle;
-                    if need_code {
+                    if batched {
+                        st.pending_code = need_code.then_some(code);
+                    } else if need_code {
                         tx.last_command_sent_ms = now_ms;
                         return StepOutput::ClientCommand(ClientCommand {
                             command: "Field.setCode".to_owned(),
@@ -4413,6 +4783,7 @@ impl IntegrationState {
                     let bib = st.bibliography.as_ref().unwrap();
                     st.stage = UpdateStage::BiblsSetText;
                     if !bib_style_set {
+                        st.bib_style_changed = true;
                         let indent = if bib.hanging || bib.second_field_align {
                             720i64
                         } else {
@@ -4468,7 +4839,80 @@ impl IntegrationState {
                         ("{Bibliography}".to_owned(), false)
                     };
                     st.bibl_rev_pos -= 1;
-                    st.stage = UpdateStage::BiblsSetCode;
+                    st.stage = UpdateStage::BiblsCheckEdit;
+                    if !st.keep_list
+                        && let Some(ref bib) = st.bibliography
+                    {
+                        st.pending_doc_copy = Some((
+                            doc_id.clone(),
+                            doc_copy::DocCopy {
+                                entries: bibliography_entries(bib),
+                                style_id: tx.prefs.style_id.clone(),
+                                locale: tx.prefs.locale.clone(),
+                            },
+                        ));
+                    }
+                    if batched {
+                        let f = &st.fields[bi];
+                        let runs = st.bibliography.as_ref().map(bibliography_runs).unwrap_or_default();
+                        let code = st.pending_code.take();
+                        let same_text =
+                            st.keep_list || norm_text(&runs_to_plain(&runs)) == norm_text(&f.wire.text);
+                        if code.is_some() || !same_text {
+                            let mut write = json!({
+                                "id": fid,
+                                "bibliography": true,
+                                "expectCode": f.wire.code,
+                                "expectText": tx.client.codes_only.then(|| f.wire.text.clone()),
+                            });
+                            if let Some(code) = code {
+                                write["code"] = Value::String(code);
+                            }
+                            if !same_text {
+                                write["text"] = Value::String(text);
+                                write["isRich"] = Value::Bool(bib_is_rich);
+                                write["runs"] = serde_json::to_value(&runs).unwrap_or(Value::Null);
+                                // Single-range bibliography edit when we have a matching copy for this style/locale.
+                                if !st.bib_style_changed
+                                    && !st.force_bibliography
+                                    && st.mode == UpdateMode::Normal
+                                    && let Some(ref bib) = st.bibliography
+                                {
+                                    let new_entries = bibliography_entries(bib);
+                                    let prev_copy = doc_copies.get(&doc_id).filter(|c| {
+                                        c.style_id == tx.prefs.style_id && c.locale == tx.prefs.locale
+                                    });
+                                    if let Some(prev) = prev_copy
+                                        && !prev.entries.is_empty()
+                                        && !new_entries.is_empty()
+                                        && doc_copy::matches_text(&prev.entries, &f.wire.text)
+                                        && let Some(change) =
+                                            doc_copy::bibliography_change(&prev.entries, &new_entries)
+                                        && change.removed < prev.entries.len()
+                                        && !entries_have_line_break(&prev.entries)
+                                        && !entries_have_line_break(change.inserted)
+                                    {
+                                        let inserted: Vec<Value> = change
+                                            .inserted
+                                            .iter()
+                                            .map(|e| serde_json::to_value(&e.runs).unwrap_or(Value::Null))
+                                            .collect();
+                                        write["bibEdit"] = json!({
+                                            "start": change.start,
+                                            "removed": change.removed,
+                                            "total": prev.entries.len(),
+                                            "entries": inserted,
+                                        });
+                                    }
+                                }
+                            }
+                            st.batch.push(write);
+                        }
+                        continue;
+                    }
+                    if st.keep_list {
+                        continue;
+                    }
                     tx.last_command_sent_ms = now_ms;
                     return StepOutput::ClientCommand(ClientCommand {
                         command: "Field.setText".to_owned(),
@@ -4503,6 +4947,19 @@ impl IntegrationState {
                     st.stage = UpdateStage::Done;
                 }
                 UpdateStage::Done => {
+                    if !st.batch.is_empty() {
+                        let writes = std::mem::take(&mut st.batch);
+                        st.awaiting_batch_write = true;
+                        tx.last_command_sent_ms = now_ms;
+                        return StepOutput::ClientCommand(ClientCommand {
+                            command: "Document.writeFields".to_owned(),
+                            arguments: vec![Value::String(doc_id), Value::Array(writes)],
+                        });
+                    }
+                    if let Some((id, copy)) = st.pending_doc_copy.take() {
+                        doc_copies.insert(id, copy);
+                    }
+                    st.awaiting_batch_write = false;
                     tx.update_state = None;
                     return self.finish_update_return(db, fmt, ui, now_ms);
                 }
@@ -5018,18 +5475,69 @@ fn uri_list(v: &Value) -> Vec<String> {
     }
 }
 
+/// Inputs built from wire fields and the library for [`IntegrationFormatter::format_document`],
+/// shared by real commands and background session preparation.
+pub struct PreparedDocumentInput {
+    pub style_info: StyleInfo,
+    pub style_id: String,
+    pub locale: String,
+    pub citations: Vec<DocCitationInput>,
+    pub csl_by_id: BTreeMap<String, Map<String, Value>>,
+    pub uncited: Vec<String>,
+    pub omitted: Vec<String>,
+    pub custom: BTreeMap<String, Vec<Run>>,
+}
+
+/// Parse document preferences XML and wire fields (`getFields`) and resolve every cited/uncited
+/// item from `db` using the same code as a real integration command.
+pub fn prepare_document_input(
+    db: &dyn SqlBackend,
+    fmt: &dyn IntegrationFormatter,
+    prefs_xml: &str,
+    wires: Vec<WireField>,
+) -> CoreResult<Option<PreparedDocumentInput>> {
+    let Some(prefs) = parse_prefs_xml(Some(prefs_xml)) else {
+        return Ok(None);
+    };
+    let style_id = style_url_to_id(&prefs.style_id);
+    if style_id.is_empty() {
+        return Ok(None);
+    }
+    let fields = parse_wire_fields(wires);
+    let active_indices: Vec<usize> = fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (f.kind == FieldKind::Item && f.cite.is_some()).then_some(i))
+        .collect();
+    let bd = fields
+        .iter()
+        .find(|f| f.kind == FieldKind::Bibl)
+        .and_then(|f| f.bibl.as_ref());
+    let lib = IntegrationLibrary::new(db);
+    build_format_input(
+        db,
+        fmt,
+        &lib,
+        &style_id,
+        &prefs.locale,
+        &fields,
+        &active_indices,
+        bd,
+    )
+    .map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prepare_and_format(
+fn build_format_input(
     db: &dyn SqlBackend,
     fmt: &dyn IntegrationFormatter,
     lib: &IntegrationLibrary,
-    doc_id: &str,
     style_id: &str,
     locale: &str,
     fields: &[ParsedField],
     active_indices: &[usize],
     bd: Option<&BibliographyData>,
-) -> CoreResult<(StyleInfo, Vec<DocCitationInput>, FormatDocumentOutput)> {
+) -> CoreResult<PreparedDocumentInput> {
     let style_info = fmt.resolve_style(style_id)?;
     let is_note = style_info.xclass == "note";
 
@@ -5152,17 +5660,42 @@ fn prepare_and_format(
         }
     }
 
+    Ok(PreparedDocumentInput {
+        style_info,
+        style_id: style_id.to_owned(),
+        locale: locale.to_owned(),
+        citations: doc_citations,
+        csl_by_id,
+        uncited,
+        omitted,
+        custom,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_format(
+    db: &dyn SqlBackend,
+    fmt: &dyn IntegrationFormatter,
+    lib: &IntegrationLibrary,
+    doc_id: &str,
+    style_id: &str,
+    locale: &str,
+    fields: &[ParsedField],
+    active_indices: &[usize],
+    bd: Option<&BibliographyData>,
+) -> CoreResult<(StyleInfo, Vec<DocCitationInput>, FormatDocumentOutput)> {
+    let input = build_format_input(db, fmt, lib, style_id, locale, fields, active_indices, bd)?;
     let out = fmt.format_document(
         doc_id,
-        style_id,
-        locale,
-        &doc_citations,
-        &csl_by_id,
-        &uncited,
-        &omitted,
-        &custom,
+        &input.style_id,
+        &input.locale,
+        &input.citations,
+        &input.csl_by_id,
+        &input.uncited,
+        &input.omitted,
+        &input.custom,
     )?;
-    Ok((style_info, doc_citations, out))
+    Ok((input.style_info, input.citations, out))
 }
 
 // -----------------------------------------------------------------------------
@@ -5203,7 +5736,15 @@ pub fn handle_integration_request(
             return Some(text_response(400, "text/plain", "Invalid request"));
         };
         return Some(match state.exec_command(cmd, now_ms) {
-            Ok(c) => json_response(200, &c.to_json()),
+            Ok(mut c) => {
+                if let Some(abilities) = body.get("zincAbilities") {
+                    let picked = body
+                        .get("citation")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok());
+                    c.arguments.push(state.extend_command(abilities, picked));
+                }
+                json_response(200, &c.to_json())
+            }
             Err((status, msg)) => text_response(status, "text/plain", msg),
         });
     }
@@ -5244,6 +5785,8 @@ pub fn handle_integration_request(
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
+
+pub mod doc_copy;
 
 #[cfg(test)]
 mod docfields_parity_tests;
@@ -5401,6 +5944,12 @@ mod tests {
         alert_answer: i64,
         log: Vec<String>,
         set_text_ids: Vec<String>,
+        /// Where `Document.insertField` puts the next field (else at the end).
+        insert_at: Option<usize>,
+        /// The ids asked for with `Document.getFieldTexts`, and the writes of `Document.writeFields`.
+        texts_asked: Vec<String>,
+        writes: Vec<Value>,
+        output_format: String,
     }
     impl FakeWord {
         fn new() -> Self {
@@ -5413,6 +5962,10 @@ mod tests {
                 alert_answer: 1,
                 log: Vec::new(),
                 set_text_ids: Vec::new(),
+                insert_at: None,
+                texts_asked: Vec::new(),
+                writes: Vec::new(),
+                output_format: "html".to_owned(),
             }
         }
         fn handle(&mut self, cmd: &str, args: &[Value]) -> Value {
@@ -5420,7 +5973,7 @@ mod tests {
             match cmd {
                 "Application.getActiveDocument" => json!({
                     "documentID": "doc1",
-                    "outputFormat": "html",
+                    "outputFormat": self.output_format,
                     "supportedNotes": ["footnotes", "endnotes"],
                     "supportsTextInsertion": true,
                     "supportsCitationMerging": true,
@@ -5449,10 +6002,45 @@ mod tests {
                         adjacent: Some(Value::Bool(false)),
                     };
                     self.cursor = Some(f.id.clone());
-                    self.fields.push(f.clone());
+                    let at = self.insert_at.take().unwrap_or(self.fields.len());
+                    self.fields.insert(at, f.clone());
                     serde_json::to_value(f).unwrap()
                 }
-                "Document.getFields" => serde_json::to_value(&self.fields).unwrap(),
+                "Document.getFields" => {
+                    let mut fields = self.fields.clone();
+                    if args.get(2).and_then(Value::as_str) == Some("codesOnly") {
+                        fields.iter_mut().for_each(|f| f.text.clear());
+                    }
+                    serde_json::to_value(fields).unwrap()
+                }
+                "Document.getFieldTexts" => {
+                    let mut texts = Map::new();
+                    for id in args[1].as_array().unwrap() {
+                        let id = id.as_str().unwrap();
+                        let f = self.fields.iter().find(|f| f.id == id).unwrap();
+                        self.texts_asked.push(id.to_owned());
+                        texts.insert(id.to_owned(), Value::String(f.text.clone()));
+                    }
+                    Value::Object(texts)
+                }
+                "Document.writeFields" => {
+                    for write in args[1].as_array().unwrap() {
+                        let f = self.fields.iter_mut().find(|f| write["id"] == f.id.as_str()).unwrap();
+                        assert_eq!(write["expectCode"], f.code.as_str());
+                        if !write["expectText"].is_null() {
+                            assert_eq!(write["expectText"], f.text.as_str());
+                        }
+                        if let Some(code) = write["code"].as_str() {
+                            f.code = code.to_owned();
+                        }
+                        if !write["runs"].is_null() {
+                            let runs: Vec<Run> = serde_json::from_value(write["runs"].clone()).unwrap();
+                            f.text = runs_to_plain(&runs);
+                        }
+                        self.writes.push(write.clone());
+                    }
+                    Value::Null
+                }
                 "Document.setBibliographyStyle"
                 | "Field.select"
                 | "Document.activate"
@@ -5493,10 +6081,36 @@ mod tests {
             state: &mut IntegrationState,
             db: &dyn SqlBackend,
             fmt: &dyn IntegrationFormatter,
-            mut ui: Option<&mut dyn IntegrationUi>,
+            ui: Option<&mut dyn IntegrationUi>,
             command: &str,
         ) {
-            let mut cmd = state.exec_command(command, 1000).unwrap();
+            let cmd = state.exec_command(command, 1000).unwrap();
+            self.drive(state, db, fmt, ui, cmd);
+        }
+
+        /// `addCitation` as a client with every ability sends it: the item already picked, so no dialog.
+        fn add_picked(&mut self, state: &mut IntegrationState, db: &dyn SqlBackend, key: &str) {
+            let cmd = state.exec_command("addCitation", 1000).unwrap();
+            let picked = CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some(key.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let honoured = state.extend_command(&json!(["codesOnly", "batchWrite", "pickedItem"]), Some(picked));
+            assert_eq!(honoured, json!({ "zincAbilities": ["codesOnly", "batchWrite", "pickedItem"] }));
+            self.drive(state, db, &MockFormatter, None, cmd);
+        }
+
+        fn drive(
+            &mut self,
+            state: &mut IntegrationState,
+            db: &dyn SqlBackend,
+            fmt: &dyn IntegrationFormatter,
+            mut ui: Option<&mut dyn IntegrationUi>,
+            mut cmd: ClientCommand,
+        ) {
             loop {
                 if cmd.command == "Document.complete" {
                     break;
@@ -5619,6 +6233,691 @@ mod tests {
         word.alert_answer = 1;
         word.run(&mut state, &db, &fmt, Some(&mut ui), "removeCodes");
         assert!(word.fields.is_empty());
+    }
+
+    /// Zotero updates with ignoreCitationChanges = false after adding a citation or a bibliography: a citation the user
+    /// typed into is asked about, never silently overwritten. The citation just added is never asked about.
+    #[test]
+    fn a_hand_edited_citation_elsewhere_is_asked_about_when_something_is_added() {
+        const EDITED: &str = "(1, see also my notes)";
+        for command in ["addCitation", "addBibliography"] {
+            for (answer, kept) in [(1, true), (0, false)] {
+                let db = RusqliteBackend::open_library(":memory:").unwrap();
+                for (key, title) in [("AAAAAAA1", "First work"), ("BBBBBBB2", "Second work")] {
+                    create_item(
+                        &db,
+                        json!({ "itemType": "book", "title": title }).as_object().unwrap(),
+                        None,
+                        CreateItemOptions {
+                            key: Some(key.into()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                }
+                let pick = |key: &str| {
+                    Some(CitationChoice {
+                        items: vec![CitationChoiceItem {
+                            key: Some(key.into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                };
+                let mut ui = ScriptedUi {
+                    doc_prefs_q: vec![Some(DocPrefsChoice {
+                        style: "vancouver".into(),
+                        locale: Some("en-US".into()),
+                        note_type: Some(1),
+                        field_type: Some("Field".into()),
+                        ..Default::default()
+                    })],
+                    citation_q: vec![pick("AAAAAAA1"), pick("BBBBBBB2")],
+                };
+                let mut state = IntegrationState::new();
+                let mut word = FakeWord::new();
+                word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+                assert!(word.alerts.is_empty(), "{:?}", word.alerts);
+
+                word.fields[0].text = EDITED.to_owned();
+                word.cursor = None;
+                word.alert_answer = answer;
+                word.run(&mut state, &db, &MockFormatter, Some(&mut ui), command);
+
+                assert_eq!(word.alerts.len(), 1, "{command}: {:?}", word.alerts);
+                assert!(word.alerts[0].contains(EDITED), "{command}: {:?}", word.alerts);
+                assert_eq!(word.fields[0].text == EDITED, kept, "{command}, answer {answer}");
+                assert_eq!(word.fields[0].code.contains("\"dontUpdate\":true"), kept, "{command}");
+            }
+        }
+    }
+
+    /// A code that only orders its JSON differently (another plugin wrote it) is left alone; one whose item data differs
+    /// from the library is still written.
+    #[test]
+    fn a_code_in_another_key_order_is_not_written_again() {
+        fn reversed(v: &Value) -> Value {
+            match v {
+                Value::Object(m) => Value::Object(m.iter().rev().map(|(k, v)| (k.clone(), reversed(v))).collect()),
+                Value::Array(a) => Value::Array(a.iter().map(reversed).collect()),
+                other => other.clone(),
+            }
+        }
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        create_item(
+            &db,
+            json!({ "itemType": "book", "title": "First work" }).as_object().unwrap(),
+            None,
+            CreateItemOptions {
+                key: Some("AAAAAAA1".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pick = || {
+            Some(CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some("AAAAAAA1".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        let mut ui = ScriptedUi {
+            doc_prefs_q: vec![Some(DocPrefsChoice {
+                style: "vancouver".into(),
+                locale: Some("en-US".into()),
+                note_type: Some(1),
+                field_type: Some("Field".into()),
+                ..Default::default()
+            })],
+            citation_q: vec![pick(), pick(), pick()],
+        };
+        let mut state = IntegrationState::new();
+        let mut word = FakeWord::new();
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+
+        // Key-order-only difference is left alone even on Refresh.
+        let written = word.fields[0].code.clone();
+        let json_at = written.find('{').unwrap();
+        let data: Value = serde_json::from_str(&written[json_at..]).unwrap();
+        let other_order = format!("{}{}", &written[..json_at], reversed(&data));
+        assert_ne!(other_order, written);
+        word.fields[0].code.clone_from(&other_order);
+        word.cursor = None;
+        word.run(&mut state, &db, &MockFormatter, None, "refresh");
+        assert_eq!(word.fields[0].code, other_order);
+
+        // On addCitation (FORCE_CITATIONS_FALSE), an untouched citation's stale itemData stays as is.
+        word.fields[0].code = other_order.replace("First work", "An older title");
+        word.cursor = None;
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+        assert!(word.fields[0].code.contains("An older title"), "{}", word.fields[0].code);
+
+        // On Refresh (FORCE_CITATIONS_REGENERATE), stale itemData is updated from the library.
+        word.cursor = None;
+        word.run(&mut state, &db, &MockFormatter, None, "refresh");
+        assert!(word.fields[0].code.contains("First work"), "{}", word.fields[0].code);
+    }
+
+    /// A client that announces the abilities (the Word add-in) ends with the same document as Zotero's own command set
+    /// gives, asks for the texts of only the fields it writes, and writes them in one command.
+    #[test]
+    fn a_client_with_abilities_writes_the_same_document_in_one_batch() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, title) in [("AAAAAAA1", "First work"), ("BBBBBBB2", "Second work"), ("CCCCCCC3", "Third work")] {
+            create_item(
+                &db,
+                json!({ "itemType": "book", "title": title }).as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let pick = |key: &str| {
+            Some(CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some(key.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        // two citations and a bibliography, then a third citation between the two
+        let built = || {
+            let mut state = IntegrationState::new();
+            let mut word = FakeWord::new();
+            let mut ui = ScriptedUi {
+                doc_prefs_q: vec![Some(DocPrefsChoice {
+                    style: "vancouver".into(),
+                    locale: Some("en-US".into()),
+                    note_type: Some(1),
+                    field_type: Some("Field".into()),
+                    ..Default::default()
+                })],
+                citation_q: vec![pick("AAAAAAA1"), pick("BBBBBBB2")],
+            };
+            word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+            word.cursor = None;
+            word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+            word.cursor = None;
+            word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addBibliography");
+            word.cursor = None;
+            word.log.clear();
+            word.insert_at = Some(1);
+            (state, word)
+        };
+        let without_ids = |word: &FakeWord| -> Vec<(String, String)> {
+            word.fields
+                .iter()
+                .map(|f| {
+                    let id_at = f.code.find("\"citationID\":\"").map(|i| i + 14);
+                    let mut code = f.code.clone();
+                    if let Some(from) = id_at {
+                        let to = from + code[from..].find('"').unwrap();
+                        code.replace_range(from..to, "");
+                    }
+                    // the stand-in's HTML path drops the breaks between bibliography entries
+                    (code, f.text.replace(['\r', '\n'], ""))
+                })
+                .collect()
+        };
+
+        let (mut state, mut plain) = built();
+        let mut ui = ScriptedUi {
+            doc_prefs_q: Vec::new(),
+            citation_q: vec![pick("CCCCCCC3")],
+        };
+        plain.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+
+        let (mut state, mut able) = built();
+        able.add_picked(&mut state, &db, "CCCCCCC3");
+
+        assert_eq!(without_ids(&able), without_ids(&plain));
+        // (but for the session id, random in every new document)
+        let data = |word: &FakeWord| {
+            let (head, rest) = word.doc_data.split_once("<session id=\"").unwrap();
+            format!("{head}{}", rest.split_once('"').unwrap().1)
+        };
+        assert_eq!(data(&able), data(&plain));
+        let count = |word: &FakeWord, name: &str| word.log.iter().filter(|c| *c == name).count();
+        assert_eq!(count(&able, "Document.writeFields"), 1, "{:?}", able.log);
+        assert_eq!(count(&able, "Field.setText"), 0, "{:?}", able.log);
+        assert_eq!(count(&able, "Document.getFieldTexts"), 1, "{:?}", able.log);
+        // f1 keeps its number and code: neither its text is asked for nor is it written
+        assert!(!able.texts_asked.contains(&"f1".to_owned()), "{:?}", able.texts_asked);
+        assert!(able.writes.iter().all(|w| w["id"] != "f1"), "{:?}", able.writes);
+
+        // the citation that gets a new number was typed into: the question comes before anything is written over it
+        for (answer, kept) in [(1, true), (0, false)] {
+            let (mut state, mut word) = built();
+            word.fields[1].text = "(2, my notes)".to_owned();
+            word.alert_answer = answer;
+            word.add_picked(&mut state, &db, "CCCCCCC3");
+            assert_eq!(word.alerts.len(), 1, "{:?}", word.alerts);
+            assert_eq!(word.fields[2].text == "(2, my notes)", kept);
+        }
+        // one that nothing is written to keeps its text without a question
+        let (mut state, mut word) = built();
+        word.fields[0].text = "(1, my notes)".to_owned();
+        word.add_picked(&mut state, &db, "CCCCCCC3");
+        assert!(word.alerts.is_empty(), "{:?}", word.alerts);
+        assert_eq!(word.fields[0].text, "(1, my notes)");
+    }
+
+    /// A reference list that was edited by hand is asked about before it is replaced; a kept one is left alone until a
+    /// Refresh asks again. Nothing is asked when the code does not say what was written, or only white space differs.
+    #[test]
+    fn a_hand_edited_reference_list_is_asked_about_before_it_is_replaced() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, title) in [("AAAAAAA1", "First work"), ("BBBBBBB2", "Second work")] {
+            create_item(
+                &db,
+                json!({ "itemType": "book", "title": title }).as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let pick = |key: &str| {
+            Some(CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some(key.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        // one citation and the list; the user then changes the list
+        let built = |edit: fn(&str) -> String| {
+            let mut ui = ScriptedUi {
+                doc_prefs_q: vec![Some(DocPrefsChoice {
+                    style: "vancouver".into(),
+                    locale: Some("en-US".into()),
+                    note_type: Some(1),
+                    field_type: Some("Field".into()),
+                    ..Default::default()
+                })],
+                citation_q: vec![pick("AAAAAAA1")],
+            };
+            let mut state = IntegrationState::new();
+            let mut word = FakeWord::new();
+            word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+            word.cursor = None;
+            word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addBibliography");
+            word.cursor = None;
+            word.alerts.clear();
+            assert!(word.fields[1].code.contains(LIST_TEXT_KEY), "{}", word.fields[1].code);
+            word.fields[1].text = edit(&word.fields[1].text);
+            (state, word)
+        };
+        let add = |state: &mut IntegrationState, word: &mut FakeWord| {
+            let mut ui = ScriptedUi {
+                doc_prefs_q: Vec::new(),
+                citation_q: vec![pick("BBBBBBB2")],
+            };
+            word.cursor = None;
+            word.run(state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+        };
+        let edited = |t: &str| format!("{t} (my note)");
+
+        let (mut state, mut word) = built(edited);
+        let mine = word.fields[1].text.clone();
+        add(&mut state, &mut word);
+        assert_eq!(word.alerts, [LIST_QUESTION]);
+        assert_eq!(word.fields[1].text, mine);
+        assert!(word.fields[1].code.contains(LIST_KEPT_KEY));
+        // kept: later citations do not ask, and the list stays
+        add(&mut state, &mut word);
+        assert_eq!(word.alerts.len(), 1, "{:?}", word.alerts);
+        assert_eq!(word.fields[1].text, mine);
+        // a Refresh asks again; "no" replaces the list and forgets the choice
+        word.alert_answer = 0;
+        word.run(&mut state, &db, &MockFormatter, None, "refresh");
+        assert_eq!(word.alerts.len(), 2, "{:?}", word.alerts);
+        assert!(!word.fields.iter().any(|f| f.text.contains("my note")));
+        assert!(!word.fields.iter().any(|f| f.code.contains(LIST_KEPT_KEY)));
+
+        // the same value as the sidebar's (word/sidebar/test/fields.test.ts): both write these documents
+        let shown = "1.\tSmith J. A study\u{2011}title \u{2013} pp.\u{a0}1\u{ad}-9.\r2.\u{b}Müller Ω. Ein Titel\u{1e}2.";
+        assert_eq!(list_fingerprint(shown).as_deref(), Some("50:0e6cb86317b4cbcb"));
+
+        // breaks, tabs and hyphen forms are not edits
+        let (mut state, mut word) = built(|t| format!("\t{}\u{a0}\u{b}", t.replace('-', "\u{1e}")));
+        add(&mut state, &mut word);
+        assert!(word.alerts.is_empty(), "{:?}", word.alerts);
+
+        // without the fingerprint nothing is known: replaced, not asked
+        let (mut state, mut word) = built(edited);
+        word.fields[1].code = "BIBL {\"uncited\":[],\"omitted\":[],\"custom\":[]} CSL_BIBLIOGRAPHY".to_owned();
+        add(&mut state, &mut word);
+        assert!(word.alerts.is_empty(), "{:?}", word.alerts);
+        assert!(!word.fields[1].text.contains("my note"));
+
+        // deleting an entry from a multi-entry list triggers the question and keeps the deletion
+        let (mut state, mut word) = built(|t| t.to_owned());
+        add(&mut state, &mut word);
+        assert!(word.alerts.is_empty());
+        let bibl_idx = word.fields.iter().position(|f| f.code.contains("BIBL")).unwrap();
+        let before_del = word.fields[bibl_idx].text.clone();
+        let cut = before_del.find("Second work").expect("second entry in list");
+        let first_only = before_del[..cut].trim_end().to_owned();
+        assert_ne!(first_only, before_del);
+        word.fields[bibl_idx].text = first_only.clone();
+        word.alert_answer = 1;
+        word.add_picked(&mut state, &db, "AAAAAAA1");
+        assert_eq!(word.alerts, [LIST_QUESTION]);
+        assert_eq!(word.fields[bibl_idx].text, first_only);
+        assert!(word.fields[bibl_idx].code.contains(LIST_KEPT_KEY));
+    }
+
+    /// Rich bibliography formatter simulating numbered tabs, links/URLs, italics, non-breaking spaces,
+    /// dashes, and non-Latin text (Greek, Cyrillic, Japanese, Arabic) across RTF and HTML clients.
+    struct RichBiblFormatter;
+
+    impl IntegrationFormatter for RichBiblFormatter {
+        fn quick_copy_settings(&self, _db: &dyn SqlBackend) -> (String, String) {
+            ("vancouver".to_owned(), "en-US".to_owned())
+        }
+
+        fn resolve_style(&self, style_id: &str) -> CoreResult<StyleInfo> {
+            Ok(StyleInfo {
+                xml: "<style class=\"in-text\"><bibliography/></style>".to_owned(),
+                default_locale: Some("en-US".to_owned()),
+                xclass: "in-text".to_owned(),
+                title: style_id.to_owned(),
+                has_bibliography: true,
+            })
+        }
+
+        fn format_document(
+            &self,
+            _doc_id: &str,
+            _style_id: &str,
+            _locale: &str,
+            citations: &[DocCitationInput],
+            csl_by_id: &BTreeMap<String, Map<String, Value>>,
+            _uncited: &[String],
+            _omitted: &[String],
+            _custom: &BTreeMap<String, Vec<Run>>,
+        ) -> CoreResult<FormatDocumentOutput> {
+            let mut map = BTreeMap::new();
+            let mut order: Vec<String> = Vec::new();
+            for c in citations {
+                let mut nums = Vec::new();
+                for it in &c.items {
+                    let pos = if let Some(p) = order.iter().position(|x| x == &it.id) {
+                        p + 1
+                    } else {
+                        order.push(it.id.clone());
+                        order.len()
+                    };
+                    nums.push(pos.to_string());
+                }
+                map.insert(
+                    c.citation_id.clone(),
+                    vec![Run {
+                        t: format!("({})", nums.join(",")),
+                        ..Default::default()
+                    }],
+                );
+            }
+            let entries = order
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let title = csl_by_id
+                        .get(&id)
+                        .and_then(|c| c.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled");
+                    let html = format!(
+                        "<div class=\"csl-left-margin\">{}. </div><div class=\"csl-right-inline\">Müller Ω, <i>Journal of Ελληνικά &amp; 日本語 ({title})</i>. Кириллица العربية\u{200f}; pp.\u{a0}1\u{2013}9. <a href=\"https://doi.org/10.1000/abc-{}\">https://doi.org/10.1000/abc-{}</a></div>",
+                        i + 1,
+                        i + 1,
+                        i + 1
+                    );
+                    let runs = html_to_runs(&html);
+                    FormattedBibEntry {
+                        ids: vec![id],
+                        runs: runs.clone(),
+                        default_runs: runs,
+                        omitted: false,
+                        custom: false,
+                    }
+                })
+                .collect();
+            Ok(FormatDocumentOutput {
+                citations: map,
+                bibliography: Some(FormattedBibliography {
+                    all: entries,
+                    hanging: false,
+                    second_field_align: true,
+                    entry_spacing: 1.0,
+                }),
+            })
+        }
+
+        fn format_single(
+            &self,
+            _style_id: &str,
+            _locale: &str,
+            _citation: &DocCitationInput,
+            _csl_by_id: &BTreeMap<String, Map<String, Value>>,
+        ) -> CoreResult<Vec<Run>> {
+            Ok(vec![Run {
+                t: "(1)".to_owned(),
+                ..Default::default()
+            }])
+        }
+    }
+
+    #[test]
+    fn untouched_bibliography_never_asks_across_libreoffice_wordcraft_and_google_docs() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, title) in [("AAAAAAA1", "First work"), ("BBBBBBB2", "Second work")] {
+            create_item(
+                &db,
+                json!({ "itemType": "book", "title": title }).as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let pick = |k: &str| {
+            Some(CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some(k.to_owned()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        // Simulate each client's real outputFormat and what it reads back after save, close, and reopen:
+        // - LibreOffice (RTF, \r\n paragraphs, \t tab, NBSP, auto-linked URL plain text, trailing \r\n)
+        // - WordCraft (RTF, \n paragraphs, space instead of tab, ASCII hyphen, plain URL)
+        // - Google Docs (HTML, \n paragraphs, spaces for tabs/NBSP, auto-linked URL plain text, \u{200f} stripped)
+        let cases: &[(&str, &str, fn(&str) -> String)] = &[
+            ("libreoffice", "rtf", |written| {
+                let plain = runs_to_plain(&rtf_to_runs(written));
+                format!("{}\r\n", plain.replace('\n', "\r\n"))
+            }),
+            ("wordcraft", "rtf", |written| {
+                let plain = runs_to_plain(&rtf_to_runs(written));
+                plain.replace('\t', " ").replace('\u{2013}', "-").replace('\u{a0}', " ")
+            }),
+            ("google-docs", "html", |written| {
+                let plain = runs_to_plain(&html_to_runs(written));
+                format!("{}\n", plain.replace('\t', " ").replace('\u{a0}', " ").replace('\u{200f}', ""))
+            }),
+        ];
+
+        for &(client_name, fmt, client_readback) in cases {
+            let mut state = IntegrationState::new();
+            let mut client = FakeWord::new();
+            client.output_format = fmt.to_owned();
+
+            let mut ui = ScriptedUi {
+                doc_prefs_q: vec![Some(DocPrefsChoice {
+                    style: "vancouver".to_owned(),
+                    locale: Some("en-US".to_owned()),
+                    field_type: Some("ReferenceMark".to_owned()),
+                    note_type: Some(0),
+                    automatic_journal_abbreviations: Some(true),
+                    delay_citation_updates: Some(false),
+                })],
+                citation_q: vec![pick("AAAAAAA1")],
+            };
+            client.run(&mut state, &db, &RichBiblFormatter, Some(&mut ui), "addCitation");
+            client.cursor = None;
+            client.run(&mut state, &db, &RichBiblFormatter, Some(&mut ui), "addBibliography");
+            client.cursor = None;
+            assert!(client.alerts.is_empty(), "{client_name}: initial alerts {:?}", client.alerts);
+
+            // Simulate save, close, and reopen with a brand-new IntegrationState and the client's read-back wire text.
+            let bib = client.fields.iter_mut().find(|f| f.code.contains("BIBL")).unwrap();
+            assert!(bib.code.contains(LIST_TEXT_KEY), "{client_name}: missing zincText in {}", bib.code);
+            bib.text = client_readback(&bib.text);
+
+            let mut reopened_state = IntegrationState::new();
+            let mut ui2 = ScriptedUi {
+                doc_prefs_q: Vec::new(),
+                citation_q: vec![pick("BBBBBBB2")],
+            };
+            client.run(&mut reopened_state, &db, &RichBiblFormatter, Some(&mut ui2), "addCitation");
+            assert!(
+                client.alerts.is_empty(),
+                "{client_name}: untouched list falsely asked after reopen: {:?}",
+                client.alerts
+            );
+
+            // Confirm an actual user edit in the same reopened client DOES trigger the question.
+            let bib2 = client.fields.iter_mut().find(|f| f.code.contains("BIBL")).unwrap();
+            bib2.text = format!("{} (reviewer note)", client_readback(&bib2.text));
+            let mut ui3 = ScriptedUi {
+                doc_prefs_q: Vec::new(),
+                citation_q: vec![pick("AAAAAAA1")],
+            };
+            client.run(&mut reopened_state, &db, &RichBiblFormatter, Some(&mut ui3), "refresh");
+            assert_eq!(client.alerts, [LIST_QUESTION], "{client_name}: edited list must ask");
+        }
+    }
+
+    /// A wrong hasBibliography flag in document preferences (e.g. after Ctrl+Z, which Word does not revert on
+    /// CustomDocumentProperties) does no harm in either direction and is corrected when a citation is added.
+    #[test]
+    fn wrong_has_bibliography_does_no_harm_and_is_corrected() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, title) in [("AAAAAAA1", "First work"), ("BBBBBBB2", "Second work")] {
+            create_item(
+                &db,
+                json!({ "itemType": "book", "title": title }).as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let pick = |key: &str| {
+            Some(CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some(key.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        // Case 1: prefs claim hasBibliography="1", but there is no bibliography field in the document.
+        let mut state = IntegrationState::new();
+        let mut word = FakeWord::new();
+        let mut prefs = default_prefs("vancouver", "en-US");
+        prefs.has_bibliography = true;
+        word.doc_data = build_prefs_xml(&prefs, None);
+        word.add_picked(&mut state, &db, "AAAAAAA1");
+        assert_eq!(word.fields.len(), 1);
+        assert_eq!(word.fields[0].text, "(1)");
+        assert!(!parse_prefs_xml(Some(&word.doc_data)).unwrap().has_bibliography);
+
+        // Case 2: prefs claim hasBibliography="0", but a bibliography field exists in the document.
+        let mut state = IntegrationState::new();
+        let mut word = FakeWord::new();
+        let mut ui = ScriptedUi {
+            doc_prefs_q: vec![Some(DocPrefsChoice {
+                style: "vancouver".into(),
+                locale: Some("en-US".into()),
+                note_type: Some(1),
+                field_type: Some("Field".into()),
+                ..Default::default()
+            })],
+            citation_q: vec![pick("AAAAAAA1")],
+        };
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+        word.cursor = None;
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addBibliography");
+        let mut stale = parse_prefs_xml(Some(&word.doc_data)).unwrap();
+        stale.has_bibliography = false;
+        word.doc_data = build_prefs_xml(&stale, None);
+
+        word.add_picked(&mut state, &db, "BBBBBBB2");
+        assert!(parse_prefs_xml(Some(&word.doc_data)).unwrap().has_bibliography);
+        let bibl = word.fields.iter().find(|f| f.code.contains("BIBL")).unwrap();
+        assert!(bibl.text.contains("Second work"), "{}", bibl.text);
+    }
+
+    /// `doc_copy` emits a single-range `bibEdit` only when a matching prior bibliography copy exists
+    /// for the same style/locale, and falls back to whole-list writes otherwise (and drops the copy on error).
+    #[test]
+    fn single_range_bibliography_edit_uses_doc_copy_and_falls_back_safely() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for (key, title) in [
+            ("AAAAAAA1", "Alpha work"),
+            ("BBBBBBB2", "Beta work"),
+            ("CCCCCCC3", "Gamma work"),
+            ("DDDDDDD4", "Delta work"),
+        ] {
+            create_item(
+                &db,
+                json!({ "itemType": "book", "title": title }).as_object().unwrap(),
+                None,
+                CreateItemOptions {
+                    key: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let pick = |key: &str| {
+            Some(CitationChoice {
+                items: vec![CitationChoiceItem {
+                    key: Some(key.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        let mut state = IntegrationState::new();
+        let mut word = FakeWord::new();
+        let mut ui = ScriptedUi {
+            doc_prefs_q: vec![Some(DocPrefsChoice {
+                style: "vancouver".into(),
+                locale: Some("en-US".into()),
+                note_type: Some(1),
+                field_type: Some("Field".into()),
+                ..Default::default()
+            })],
+            citation_q: vec![pick("AAAAAAA1")],
+        };
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addCitation");
+        word.cursor = None;
+        word.run(&mut state, &db, &MockFormatter, Some(&mut ui), "addBibliography");
+        // 1. After addBibliography stored DocCopy, appending a second citation emits bibEdit at start=1, removed=0, total=1.
+        let bib_idx = word.fields.iter().position(|f| f.code.contains("BIBL")).unwrap();
+        assert_eq!(word.fields[bib_idx].text, "Alpha work");
+        word.cursor = None;
+        word.insert_at = Some(1); // before BIBL
+        word.add_picked(&mut state, &db, "BBBBBBB2");
+        let bib_write = word.writes.iter().find(|w| w["bibliography"] == true).unwrap();
+        let edit = bib_write.get("bibEdit").expect("expected bibEdit when copy matches");
+        assert_eq!(edit["start"], 1);
+        assert_eq!(edit["removed"], 0);
+        assert_eq!(edit["total"], 1);
+        assert_eq!(edit["entries"].as_array().unwrap().len(), 1);
+
+        // 2. If document text does not match DocCopy, bibEdit is omitted (whole-list rewrite).
+        word.writes.clear();
+        let bib_idx = word.fields.iter().position(|f| f.code.contains("BIBL")).unwrap();
+        word.fields[bib_idx].text = "Alpha work\rBeta work EXTRA".to_owned();
+        word.alert_answer = 0; // Replace
+        word.insert_at = Some(2);
+        word.add_picked(&mut state, &db, "CCCCCCC3");
+        let bib_write = word.writes.iter().find(|w| w["bibliography"] == true).unwrap();
+        assert!(bib_write.get("bibEdit").is_none(), "mismatch must rewrite whole list: {bib_write}");
+
+        // 3. After successful rewrite, DocCopy is refreshed; inserting at start emits bibEdit at start=0.
+        word.writes.clear();
+        let bib_idx = word.fields.iter().position(|f| f.code.contains("BIBL")).unwrap();
+        word.fields[bib_idx].text = "Alpha work\rBeta work\rGamma work".to_owned();
+        word.insert_at = Some(0);
+        word.add_picked(&mut state, &db, "DDDDDDD4");
+        let bib_write = word.writes.iter().find(|w| w["bibliography"] == true).unwrap();
+        let edit = bib_write.get("bibEdit").expect("expected bibEdit after refreshed copy");
+        assert_eq!(edit["start"], 0);
+        assert_eq!(edit["removed"], 0);
+        assert_eq!(edit["total"], 3);
+        assert_eq!(edit["entries"].as_array().unwrap().len(), 1);
     }
 
     #[test]

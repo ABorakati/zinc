@@ -522,10 +522,13 @@ fn parity_second_citation_bibliography_then_refresh_after_a_library_edit() {
     e.run("addEditBibliography");
     assert_eq!(e.word.fields.len(), 3);
     let bib = &e.word.fields[2];
-    assert_eq!(
-        bib.code,
-        "BIBL {\"uncited\":[],\"omitted\":[],\"custom\":[]} CSL_BIBLIOGRAPHY"
+    // Zotero's three lists, and Zinc's fingerprint of what it wrote (to notice a list edited by hand)
+    assert!(
+        bib.code.starts_with("BIBL {\"uncited\":[],\"omitted\":[],\"custom\":[],\"zincText\":\""),
+        "{}",
+        bib.code
     );
+    assert!(bib.code.ends_with("\"} CSL_BIBLIOGRAPHY"), "{}", bib.code);
     assert!(bib.text.contains("Surgical anatomy"));
     assert!(bib.text.contains("Deep learning for radiology"));
     assert!(bib.text.find("Surgical").unwrap() < bib.text.find("Deep learning").unwrap());

@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Xml;
+using Microsoft.Win32;
 using ZoteroNext.Word;
 
 // Line protocol: one JSON request per stdin line -> one JSON response per stdout line.
@@ -27,6 +28,115 @@ internal static class Program
     static PaneControl _paneCtl;
     static System.Windows.Forms.Control _inv;
     static McpServer _mcp;
+    static readonly List<string> _questions = new List<string>();
+    static readonly string HarnessUserFile = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "ZoteroNextWord",
+        "harness-user.json");
+    const string OfficeUserInfoKey = @"Software\Microsoft\Office\Common\UserInfo";
+    static Dictionary<string, object> _savedUser;
+
+    /// <summary>Load saved original Office user info from harness-user.json if present (e.g. after a killed run).</summary>
+    static Dictionary<string, object> LoadSavedUserFile()
+    {
+        if (!File.Exists(HarnessUserFile)) return null;
+        try { return Json.Obj(Json.Parse(File.ReadAllText(HarnessUserFile, new UTF8Encoding(false)))); }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Save the user's original Office UserName, UserInitials, and UseLocalUserInfo to harness-user.json before the
+    /// harness changes UserName. Written completely via temp+move; never overwrites an existing file.
+    /// Throws if an existing file cannot be read or if Application.UserName cannot be read (refusing to change settings).
+    /// </summary>
+    static void SaveOriginalUserOnce()
+    {
+        if (_savedUser != null) return;
+        if (File.Exists(HarnessUserFile))
+        {
+            var existing = LoadSavedUserFile();
+            if (existing == null || string.IsNullOrEmpty(Json.Str(existing, "userName")))
+                throw new InvalidOperationException("harness-user.json exists at '" + HarnessUserFile + "' but could not be read; refusing to change Word settings.");
+            _savedUser = existing;
+            return;
+        }
+        string userName = null, userInitials = null;
+        bool hasLocal = false, useLocal = false;
+        try { userName = (string)_app.UserName; } catch { }
+        if (string.IsNullOrEmpty(userName))
+            throw new InvalidOperationException("could not read Application.UserName from Word; refusing to change Word settings.");
+        try { userInitials = (string)_app.UserInitials; } catch { }
+        try { useLocal = (bool)_app.Options.UseLocalUserInfo; hasLocal = true; } catch { }
+        var map = Json.Map(
+            "userName", userName,
+            "userInitials", userInitials,
+            "hasUseLocalUserInfo", hasLocal,
+            "useLocalUserInfo", useLocal);
+        string dir = Path.GetDirectoryName(HarnessUserFile);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string tmp = HarnessUserFile + "." + Process.GetCurrentProcess().Id + ".tmp";
+        File.WriteAllText(tmp, Json.Dump(map), new UTF8Encoding(false));
+        try
+        {
+            // Never overwrite an existing file (another run or earlier crash already captured the true original).
+            if (!File.Exists(HarnessUserFile)) File.Move(tmp, HarnessUserFile);
+            else { try { File.Delete(tmp); } catch { } }
+        }
+        catch
+        {
+            try { File.Delete(tmp); } catch { }
+            if (!File.Exists(HarnessUserFile)) throw;
+        }
+        var loaded = LoadSavedUserFile();
+        if (loaded == null || string.IsNullOrEmpty(Json.Str(loaded, "userName")))
+            throw new InvalidOperationException("could not verify saved harness-user.json; refusing to change Word settings.");
+        _savedUser = loaded;
+    }
+
+    /// <summary>Apply saved original user info back onto the running Word Application before quitting.</summary>
+    static void RestoreUserOnApp()
+    {
+        var saved = _savedUser ?? LoadSavedUserFile();
+        if (saved == null || _app == null) return;
+        _savedUser = saved;
+        string userName = Json.Str(saved, "userName");
+        string userInitials = Json.Str(saved, "userInitials");
+        if (!string.IsNullOrEmpty(userName)) { try { _app.UserName = userName; } catch { } }
+        if (userInitials != null) { try { _app.UserInitials = userInitials; } catch { } }
+        if (Json.Bool(saved, "hasUseLocalUserInfo")) { try { _app.Options.UseLocalUserInfo = Json.Bool(saved, "useLocalUserInfo"); } catch { } }
+    }
+
+    /// <summary>
+    /// After Word exits (or on process exit), verify HKCU\Software\Microsoft\Office\Common\UserInfo matches the saved
+    /// original values and write them back if Word overwrote them on exit, then delete harness-user.json.
+    /// </summary>
+    static void VerifyAndRestoreUserRegistry(bool deleteFile)
+    {
+        var saved = _savedUser ?? LoadSavedUserFile();
+        if (saved == null) return;
+        string wantName = Json.Str(saved, "userName");
+        string wantInit = Json.Str(saved, "userInitials");
+        bool ok = true;
+        try
+        {
+            using (var key = Registry.CurrentUser.OpenSubKey(OfficeUserInfoKey, writable: true))
+            {
+                if (key != null)
+                {
+                    if (!string.IsNullOrEmpty(wantName) && !string.Equals(key.GetValue("UserName") as string, wantName, StringComparison.Ordinal))
+                        key.SetValue("UserName", wantName, RegistryValueKind.String);
+                    if (wantInit != null && !string.Equals(key.GetValue("UserInitials") as string, wantInit, StringComparison.Ordinal))
+                        key.SetValue("UserInitials", wantInit, RegistryValueKind.String);
+                }
+            }
+        }
+        catch { ok = false; }
+        if (ok && deleteFile)
+        {
+            _savedUser = null;
+            try { if (File.Exists(HarnessUserFile)) File.Delete(HarnessUserFile); } catch { }
+        }
+    }
 
     /// <summary>A borderless window parked far off-screen, no taskbar button, never activated.</summary>
     sealed class OffscreenForm : System.Windows.Forms.Form
@@ -61,8 +171,8 @@ internal static class Program
         }
         if (!hasPort || port < 0 || (port == 0 && string.IsNullOrEmpty(portFile)))
             throw new ArgumentException("--port N (or --port 0 --port-file PATH) is required (loopback TCP, one client, newline-delimited JSON)");
-        AppDomain.CurrentDomain.ProcessExit += (s, e) => KillWordByPid(0);
-        Console.CancelKeyPress += (s, e) => KillWordByPid(0);
+        AppDomain.CurrentDomain.ProcessExit += (s, e) => { KillWordByPid(0); VerifyAndRestoreUserRegistry(deleteFile: true); };
+        Console.CancelKeyPress += (s, e) => { KillWordByPid(0); VerifyAndRestoreUserRegistry(deleteFile: true); };
         // Like Word's own UI thread, the STA thread that owns the Word object pumps messages (a blocking read
         // here deadlocks COM callbacks from Word). Requests are read on a worker thread and run on this one.
         var inv = new System.Windows.Forms.Control();
@@ -107,7 +217,8 @@ internal static class Program
             }
         }) { IsBackground = true };
         reader.Start();
-        System.Windows.Forms.Application.Run();
+        try { System.Windows.Forms.Application.Run(); }
+        finally { Cleanup(); }
         return 0;
     }
 
@@ -182,6 +293,13 @@ internal static class Program
                             AttachKillOnCloseJob(_pid);
                             _app.Visible = false;
                             _app.DisplayAlerts = 0;
+                            // If a previous run was killed after changing UserName, restore the original values first
+                            // (keep the file until Word quits cleanly and the registry is verified).
+                            if (File.Exists(HarnessUserFile))
+                            {
+                                RestoreUserOnApp();
+                                VerifyAndRestoreUserRegistry(deleteFile: false);
+                            }
                             _bridge = new Bridge(new WordDoc((object)_app));
                             return Json.Map("pid", _pid, "version", (string)_app.Version);
                         }
@@ -190,6 +308,31 @@ internal static class Program
                             if (locked) try { startLock.ReleaseMutex(); } catch { }
                         }
                     }
+                }
+            case "h.answer":
+                {
+                    // answer Zinc's yes/no questions (instead of a message box) and remember them
+                    bool keep = Json.Bool(p, "keep", true);
+                    WordDoc.Ask = message => { _questions.Add(message); return keep; };
+                    return Json.Map("ok", true);
+                }
+            case "h.questions": return Json.Map("seen", _questions);
+            case "h.meanwhile":
+                {
+                    // {actions: [{method, params}, ...]}: h.* or bridge calls run once, between the next doc.addCitation's read
+                    // of the fields and its writes (inside its undo step, so a command that gives up takes them back too)
+                    var actions = Json.Arr(Json.Get(p, "actions")).Select(Json.Obj).ToList();
+                    WordDoc.Meanwhile = () =>
+                    {
+                        foreach (var a in actions)
+                        {
+                            string name = Json.Str(a, "method");
+                            var args = Json.Obj(Json.Get(a, "params")) ?? new Dictionary<string, object>();
+                            if (name.StartsWith("h.")) Harness(name, args);
+                            else _bridge.Call(name, args);
+                        }
+                    };
+                    return Json.Map("ok", true);
                 }
             case "h.newDoc": _app.Documents.Add(); return Json.Map("ok", true);
             case "h.open": _app.Documents.Open(Json.Str(p, "path")); return Json.Map("ok", true);
@@ -296,19 +439,39 @@ internal static class Program
                 }
             case "h.fontOf":
                 {
-                    // formatting probe: italic/superscript flags of a range
+                    // formatting probe: italic/superscript/bold/color/highlight/style of a range
                     dynamic r = _app.ActiveDocument.Range(Json.Int(p, "start"), Json.Int(p, "end"));
-                    return Json.Map("italic", (int)r.Font.Italic, "sup", (int)r.Font.Superscript, "bold", (int)r.Font.Bold, "text", (string)r.Text);
+                    string styleName = ""; try { styleName = (string)r.Style.NameLocal; } catch { }
+                    return Json.Map("italic", (int)r.Font.Italic, "sup", (int)r.Font.Superscript, "bold", (int)r.Font.Bold,
+                        "color", (int)r.Font.Color, "highlight", (int)r.HighlightColorIndex, "style", styleName, "text", (string)r.Text);
                 }
-            case "h.setFont": { dynamic r = _app.ActiveDocument.Range(Json.Int(p, "start"), Json.Int(p, "end")); r.Font.Bold = Json.Int(p, "bold"); r.Font.Italic = Json.Int(p, "italic"); return Json.Map("ok", true); }
+            case "h.setFont":
+                {
+                    dynamic r = _app.ActiveDocument.Range(Json.Int(p, "start"), Json.Int(p, "end"));
+                    if (p.ContainsKey("style")) r.Style = _app.ActiveDocument.Styles.Item(Json.Str(p, "style"));
+                    if (p.ContainsKey("bold")) r.Font.Bold = Json.Int(p, "bold");
+                    if (p.ContainsKey("italic")) r.Font.Italic = Json.Int(p, "italic");
+                    if (p.ContainsKey("color")) r.Font.Color = Json.Int(p, "color");
+                    if (p.ContainsKey("highlight")) r.HighlightColorIndex = Json.Int(p, "highlight");
+                    return Json.Map("ok", true);
+                }
             case "h.undo": return Json.Map("ok", (bool)_app.ActiveDocument.Undo(Json.Int(p, "times", 1)));
             case "h.fieldCount": return Json.Map("count", (int)_app.ActiveDocument.Fields.Count);
             // ---- Track Changes probes
             case "h.track":
                 {
                     if (p.ContainsKey("on")) _app.ActiveDocument.TrackRevisions = Json.Bool(p, "on");
-                    if (p.ContainsKey("author")) _app.UserName = Json.Str(p, "author");
+                    if (p.ContainsKey("author"))
+                    {
+                        SaveOriginalUserOnce();
+                        _app.UserName = Json.Str(p, "author");
+                    }
                     return Json.Map("on", (bool)_app.ActiveDocument.TrackRevisions);
+                }
+            case "h.wordOptions":
+                {
+                    dynamic opts = _app.Options;
+                    return Json.Map("pagination", (bool)opts.Pagination, "spell", (bool)opts.CheckSpellingAsYouType, "grammar", (bool)opts.CheckGrammarAsYouType);
                 }
             case "h.lockTracking":
                 {
@@ -651,6 +814,7 @@ internal static class Program
         {
             if (_app != null)
             {
+                RestoreUserOnApp();
                 try { while ((int)_app.Documents.Count > 0) _app.Documents.Item(1).Close(0); } catch { }
                 try { _app.NormalTemplate.Saved = true; } catch { }
                 try { _app.Quit(0); } catch { }
@@ -660,6 +824,7 @@ internal static class Program
         }
         catch { }
         KillWordByPid(3000);
+        VerifyAndRestoreUserRegistry(deleteFile: true);
     }
 
     static void KillWordByPid(int waitMs)

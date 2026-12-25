@@ -117,7 +117,8 @@ function fmtReport(r: RefreshReport): string {
 	const kept = r.kept ? `, ${r.kept} hand-edited citation(s) left as they are` : "";
 	const stayed = r.stayedInNotes ? `, ${r.stayedInNotes} citation(s) left in notes that have other text` : "";
 	const damaged = r.unreadable ? `, ${r.unreadable.length} damaged field(s) left out` : "";
-	return `${r.citations} citation(s), ${r.updated} updated${miss}${merged}${kept}${stayed}${damaged}`;
+	const list = r.listKept ? ", the edited reference list left as it is" : "";
+	return `${r.citations} citation(s), ${r.updated} updated${miss}${merged}${kept}${stayed}${damaged}${list}`;
 }
 
 /** Refresh asks once when citations were typed into: keep the edits (they are flagged so Refresh leaves them alone) or overwrite them. */
@@ -1120,6 +1121,16 @@ async function main() {
 	const ready = app.init(true).catch((e) => toast(e instanceof Error ? e.message : String(e), true, 10000));
 	const q = $<HTMLInputElement>("q");
 	let timer: ReturnType<typeof setTimeout> | undefined;
+	app.askKeepList = () =>
+		!window.confirm(
+			"The reference list was edited by hand. Replace it with the new list?\n\nOK replaces your changes. Cancel keeps them: the list then gets no new references until you Refresh.",
+		);
+	q.addEventListener("focus", () => {
+		if (!isBusy) app.prepareInsert();
+	});
+	window.addEventListener("blur", () => {
+		app.cancelPrepare();
+	});
 	q.addEventListener("input", () => {
 		clearTimeout(timer);
 		timer = setTimeout(() => void runSearch(), 120);

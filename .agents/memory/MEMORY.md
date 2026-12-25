@@ -5,3 +5,4 @@
 - [Spawn subagents via Paseo only](spawn-subagents-via-paseo.md) — always use `mcp_paseo_create_agent` (never internal `invoke_subagent`) so subagents are visible in Paseo
 - [Word insert slower than Zotero](word-insert-slower-than-zotero.md) - Zotero's own plug-in adds a citation in about 1 s, Zinc in 6 to 7; measure in a visible Word
 - [Plugins are thin wrappers](plugins-are-thin-wrappers.md) — word processor plugins only snapshot and apply; citation logic lives in Zinc (Rust)
+- [Test small, merge small](test-small-merge-small.md) - only the changed part's tests while iterating; all real-Word suites once before merging

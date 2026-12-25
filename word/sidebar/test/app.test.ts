@@ -78,7 +78,8 @@ describe("App against a mock Word document", () => {
 		expect(host.fields[1].text).toBe("(2)");
 		await app.insertBibliography();
 		const bib = host.fields.find((f: any) => f.kind === "bibl");
-		expect(bib.code).toBe('ADDIN ZOTERO_BIBL {"uncited":[],"omitted":[],"custom":[]} CSL_BIBLIOGRAPHY');
+		// Zotero's three lists, and Zinc's fingerprint of what it wrote (to notice a list edited by hand)
+		expect(bib.code).toMatch(/^ADDIN ZOTERO_BIBL \{"uncited":\[\],"omitted":\[\],"custom":\[\],"zincText":"\d+:[0-9a-f]{16}"\} CSL_BIBLIOGRAPHY$/);
 		const entries = bib.text.split("\r");
 		expect(entries.length).toBe(2);
 		expect(entries[0]).toContain("Machine perfusion");
@@ -119,6 +120,46 @@ describe("App against a mock Word document", () => {
 		expect(host.fields.map((f: any) => f.code)).toEqual(before);
 		expect(host.fields.every((f: any) => !f.tracked)).toBe(true);
 		expect((await app.refreshAll()).updated).toBe(0);
+	});
+
+	test("a reference list edited by hand is asked about before it is replaced", async () => {
+		const { app, host } = setup();
+		await app.init();
+		await app.insertCitation([(await app.pickFromKey("AAAA1111"))!]);
+		await app.insertBibliography();
+		const list = () => host.fields.find((f: any) => f.kind === "bibl")!;
+		list().text += " (my note)";
+		const mine = list().text;
+		const other = (await app.pickFromKey("BBBB2222"))!;
+
+		// nobody to ask: the text stays and nothing records a choice
+		const silent = await app.insertCitation([other]);
+		expect(silent.listKept).toBe(true);
+		expect(list().text).toBe(mine);
+		expect(list().code).not.toContain("zincKeep");
+
+		let asked = 0;
+		let keep = true;
+		app.askKeepList = () => {
+			asked++;
+			return keep;
+		};
+		await app.insertCitation([(await app.pickFromKey("CCCC3333"))!]);
+		expect(asked).toBe(1);
+		expect(list().text).toBe(mine);
+		expect(list().code).toContain('"zincKeep":true');
+		// kept: a later citation does not ask
+		await app.insertCitation([other]);
+		expect(asked).toBe(1);
+		expect(list().text).toBe(mine);
+
+		keep = false;
+		await app.refreshAll();
+		expect(asked).toBe(2);
+		expect(list().text).not.toContain("my note");
+		expect(list().code).not.toContain("zincKeep");
+		expect((await app.refreshAll()).updated).toBe(0);
+		expect(asked).toBe(2);
 	});
 
 	test("changing the style reformats everything and updates the prefs", async () => {
@@ -912,7 +953,8 @@ describe("minimal Word field writes (Zotero-parity filtering)", () => {
 		expect(written[0]![0].code).toBeDefined();
 		expect(written[0]![0].runs).toBeUndefined();
 		expect(written[0]![1].runs).toBeDefined();
-		expect(written[0]![1].code).toBeUndefined();
+		// the list reads differently now, so its code takes the new fingerprint
+		expect(written[0]![1].code).toContain('"zincText":');
 
 		// text-only overwrite: field code already matches, so only runs are rewritten
 		written.length = 0;
@@ -1201,7 +1243,8 @@ describe("delayed citation updates (Zotero parity)", () => {
 		host.calls.length = 0;
 		await app.insertCitation([b!]);
 		expect(biblOf(host).text).toBe(DELAYED_BIBLIOGRAPHY_NOTICE);
-		expect(biblOf(host).code).toBe(bibCodeBefore);
+		// the notice is not an edit of the list, so the code stops saying what the list read like
+		expect(biblOf(host).code).toBe(bibCodeBefore.replace(/,"zincText":"[^"]*"/, ""));
 		expect(host.calls.filter((x: string) => x === "doc.fields").length).toBe(1);
 		expect(host.calls.filter((x: string) => x === "doc.set").length).toBe(1);
 

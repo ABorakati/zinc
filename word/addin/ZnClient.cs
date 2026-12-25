@@ -137,6 +137,23 @@ namespace ZoteroNext.Word
             return Json.Map("ok", true, "started", started);
         }
 
+        /// <summary>One request to Zinc's word-processor server (/connector/document/*, what Zotero's plugins use). {status, body}.</summary>
+        public static Dictionary<string, object> WordProcessor(string path, object body)
+        {
+            using (var req = new HttpRequestMessage(HttpMethod.Post, Settings.ApiBase() + path))
+            {
+                AddAuth(req);
+                req.Content = new StringContent(Json.Dump(body), Encoding.UTF8, "application/json");
+                using (var r = CiteHttp.SendAsync(req).GetAwaiter().GetResult())
+                {
+                    var text = r.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    object parsed = text;
+                    try { if (text.Length > 0) parsed = Json.Parse(text); } catch { }
+                    return Json.Map("status", (int)r.StatusCode, "body", parsed);
+                }
+            }
+        }
+
         /// <summary>Formatting a whole long document can take a while; nothing else here waits this long.</summary>
         static readonly HttpClient CiteHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
 

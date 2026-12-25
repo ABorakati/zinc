@@ -25,10 +25,11 @@
 //! Every reply has to be a command, because the client reads `command` without checking. There is
 //! no in-process answer function: the app window answers over HTTP.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
@@ -36,12 +37,15 @@ use zn_base::error::{CoreError, CoreResult};
 use zn_base::http::{header, json_response, text_response};
 use zn_base::traits::SqlBackend;
 use zn_base::types::{ApiRequest, ApiResponse};
-use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat};
-use zn_cite_runtime::{CiteRuntime, CiteSessionKey, CiteSessionUpdate};
+use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
+use zn_cite_runtime::{
+    BibliographyDetail, CiteRuntime, CiteSessionKey, CiteSessionUpdate, ClusterRef,
+};
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_zport::integration::{
-    handle_integration_request, html_to_runs, ClientCommand, DocCitationInput,
-    FormatDocumentOutput, FormattedBibEntry, FormattedBibliography, IntegrationFormatter,
-    IntegrationState, Run, StyleInfo,
+    handle_integration_request, html_to_runs, parse_prefs_xml, prepare_document_input,
+    style_url_to_id, ClientCommand, DocCitationInput, FormatDocumentOutput, FormattedBibEntry,
+    FormattedBibliography, IntegrationFormatter, IntegrationState, Run, StyleInfo, WireField,
 };
 
 use super::RouteCtx;
@@ -141,6 +145,8 @@ pub(crate) fn set_dialog_wake(ui: &Arc<UiSelectionState>, wake: DialogWake) {
 pub(crate) struct SlotState {
     inner: Mutex<Shared>,
     changed: Condvar,
+    /// Per-document citation session tracker shared by all requests of one app.
+    pub(crate) sessions: Arc<IntegrationSessions>,
 }
 
 impl SlotState {
@@ -148,6 +154,7 @@ impl SlotState {
         Self {
             inner: Mutex::new(shared),
             changed: Condvar::new(),
+            sessions: Arc::new(IntegrationSessions::default()),
         }
     }
 
@@ -210,6 +217,7 @@ enum Route<'a> {
     Exec,
     Respond,
     Poll,
+    Prepare,
     Answer(&'a str),
 }
 
@@ -220,6 +228,7 @@ fn route_of(req: &ApiRequest) -> Option<Route<'_>> {
         "/connector/document/execCommand" if post => Some(Route::Exec),
         "/connector/document/respond" if post => Some(Route::Respond),
         "/zotero-next/integration/dialogs" if get => Some(Route::Poll),
+        "/zotero-next/integration/prepare" if post => Some(Route::Prepare),
         path if post => {
             let id = path.strip_prefix("/zotero-next/integration/dialogs/")?;
             (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -233,6 +242,9 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
     let route = route_of(req)?;
     let slot = slot_for(ctx.ui_selection);
     let fmt = AppFormatter::for_request(ctx);
+    if matches!(route, Route::Prepare) {
+        return Some(handle_prepare(ctx, &slot, req));
+    }
     {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let shared = &mut *guard;
@@ -275,6 +287,7 @@ pub(super) fn handle(ctx: &RouteCtx<'_>, req: &ApiRequest) -> Option<ApiResponse
             Route::Poll => {
                 return handle_integration_request(&mut shared.state, ctx.db, &fmt, None, req, now);
             }
+            Route::Prepare => unreachable!("handled before locking the dialog slot"),
             Route::Answer(id) => {
                 let body = parse_body(req);
                 let secret = header(req, "x-zinc-dialog-secret")
@@ -438,6 +451,499 @@ pub(crate) fn tick_dialog(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Kept per-document citation sessions + background prepare
+// ---------------------------------------------------------------------------------------------
+
+/// Namespace prefix for kept integration sessions so they never collide with the sidebar route's
+/// `/api/cite/document` sessions (`doc_id` alone).
+const INTEGRATION_DOC_PREFIX: &str = "integration\u{1e}";
+/// Maximum documents kept in the integration session tracker (matches `CiteRuntime`'s
+/// `DEFAULT_SESSION_CAP * 2`).
+const INTEGRATION_SESSION_CAP: usize = 8;
+/// How long a real command waits for an in-flight background `prepare` (or concurrent edit) on
+/// the same document before formatting itself with `format_document_once`.
+const PREPARE_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn integration_session_key(doc_id: &str, style_id: &str, locale: Option<&str>) -> CiteSessionKey {
+    let namespaced = format!("{INTEGRATION_DOC_PREFIX}{doc_id}");
+    CiteSessionKey::new(&namespaced, style_id, locale, CiteOutputFormat::Html)
+}
+
+#[derive(Clone)]
+struct DocSessionRecord {
+    engine: CiteRuntimeEngine,
+    /// Clusters last sent to the engine (using stable engine ids, with note indexes).
+    clusters: Vec<CiteCluster>,
+    /// CSL item objects last sent to the engine (keyed by item id).
+    items: BTreeMap<String, Map<String, Value>>,
+    /// Uncited item ids last sent to the engine.
+    uncited: Vec<String>,
+    /// Latest formatted HTML per stable engine cluster id.
+    texts: BTreeMap<String, String>,
+    /// Latest bibliography string and entry detail (valid when `bibliography_ready` is true).
+    bibliography: Option<String>,
+    bibliography_detail: Option<BibliographyDetail>,
+    bibliography_ready: bool,
+    last_used: u64,
+}
+
+impl DocSessionRecord {
+    fn from_open(
+        engine: CiteRuntimeEngine,
+        clusters: Vec<CiteCluster>,
+        items: BTreeMap<String, Map<String, Value>>,
+        uncited: Vec<String>,
+        update: &CiteSessionUpdate,
+        want_bibliography: bool,
+    ) -> Self {
+        let mut record = Self {
+            engine,
+            clusters,
+            items,
+            uncited,
+            texts: BTreeMap::new(),
+            bibliography: None,
+            bibliography_detail: None,
+            bibliography_ready: false,
+            last_used: 0,
+        };
+        record.apply_update(update, want_bibliography);
+        record
+    }
+
+    fn apply_update(&mut self, update: &CiteSessionUpdate, want_bibliography: bool) {
+        if let Some(texts) = &update.citations {
+            self.texts.clear();
+            for (cluster, text) in self.clusters.iter().zip(texts) {
+                self.texts.insert(cluster.id.clone(), text.clone());
+            }
+        } else {
+            for ch in &update.changes {
+                self.texts.insert(ch.id.clone(), ch.text.clone());
+            }
+            for id in &update.removed {
+                self.texts.remove(id);
+            }
+        }
+        if want_bibliography {
+            self.bibliography = update.bibliography.clone();
+            self.bibliography_detail = update.bibliography_detail.clone();
+            self.bibliography_ready = true;
+        } else if update.bibliography.is_none() {
+            self.bibliography_ready = false;
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionsInner {
+    records: HashMap<CiteSessionKey, DocSessionRecord>,
+    /// Keys currently being opened by a background `prepare` or updated by a real command.
+    active: HashSet<CiteSessionKey>,
+    tick: u64,
+}
+
+/// Tracks the last document state sent to each kept `CiteRuntime` session so `AppFormatter`
+/// sends only the diff on subsequent commands.
+#[derive(Default)]
+pub(crate) struct IntegrationSessions {
+    inner: Mutex<SessionsInner>,
+    changed: Condvar,
+    #[cfg(test)]
+    ops: Mutex<Vec<SessionOp>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionOp {
+    kind: &'static str,
+    modified_items: usize,
+    added_items: usize,
+}
+
+enum SessionLease {
+    Acquired(Option<DocSessionRecord>),
+    TimedOut,
+}
+
+struct OwnedActiveGuard {
+    sessions: Arc<IntegrationSessions>,
+    key: CiteSessionKey,
+}
+
+impl Drop for OwnedActiveGuard {
+    fn drop(&mut self) {
+        let mut inner = self
+            .sessions
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        inner.active.remove(&self.key);
+        self.sessions.changed.notify_all();
+    }
+}
+
+impl IntegrationSessions {
+    fn lock_inner(&self) -> MutexGuard<'_, SessionsInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    fn record_op(&self, kind: &'static str, modified_items: usize, added_items: usize) {
+        self.ops
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(SessionOp {
+                kind,
+                modified_items,
+                added_items,
+            });
+    }
+
+    #[cfg(test)]
+    fn take_ops(&self) -> Vec<SessionOp> {
+        std::mem::take(&mut *self.ops.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn acquire_or_timeout(&self, key: &CiteSessionKey, timeout: Duration) -> SessionLease {
+        let start = Instant::now();
+        let mut inner = self.lock_inner();
+        while inner.active.contains(key) {
+            let spent = start.elapsed();
+            if spent >= timeout {
+                return SessionLease::TimedOut;
+            }
+            inner = match self.changed.wait_timeout(inner, timeout - spent) {
+                Ok((g, _)) => g,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+        inner.active.insert(key.clone());
+        let next_tick = inner.tick + 1;
+        let prev = inner.records.get_mut(key).map(|r| {
+            r.last_used = next_tick;
+            r.clone()
+        });
+        if prev.is_some() {
+            inner.tick = next_tick;
+        }
+        SessionLease::Acquired(prev)
+    }
+
+    fn store(&self, key: CiteSessionKey, mut record: DocSessionRecord) {
+        let mut inner = self.lock_inner();
+        inner.tick += 1;
+        record.last_used = inner.tick;
+        inner.records.insert(key, record);
+        while inner.records.len() > INTEGRATION_SESSION_CAP {
+            let Some(oldest) = inner
+                .records
+                .iter()
+                .min_by_key(|(_, r)| r.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.records.remove(&oldest);
+        }
+    }
+
+    fn remove(&self, key: &CiteSessionKey) {
+        self.lock_inner().records.remove(key);
+    }
+
+    fn try_begin_prepare(&self, key: &CiteSessionKey) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.records.contains_key(key) || inner.active.contains(key) {
+            return false;
+        }
+        inner.active.insert(key.clone());
+        true
+    }
+
+    fn ready_bibliography(
+        &self,
+        key: &CiteSessionKey,
+    ) -> Option<(Option<String>, Option<BibliographyDetail>)> {
+        let inner = self.lock_inner();
+        let rec = inner.records.get(key)?;
+        rec.bibliography_ready
+            .then(|| (rec.bibliography.clone(), rec.bibliography_detail.clone()))
+    }
+
+    #[cfg(test)]
+    fn has_record(&self, key: &CiteSessionKey) -> bool {
+        self.lock_inner().records.contains_key(key)
+    }
+}
+
+/// Start opening a document's citation session on a background thread using the same field and
+/// library resolution as a real command. Returns `true` if a background open started, or `false`
+/// if one is already open, already in progress, or there is no file-backed library.
+#[cfg(test)]
+pub(crate) fn prepare_session(
+    rt: Arc<CiteRuntime>,
+    sessions: Arc<IntegrationSessions>,
+    db_path: Option<String>,
+    doc_id: String,
+    prefs_xml: String,
+    fields: Vec<WireField>,
+) -> bool {
+    prepare_session_inner(rt, sessions, None, db_path, doc_id, prefs_xml, fields)
+}
+
+fn prepare_session_inner(
+    rt: Arc<CiteRuntime>,
+    sessions: Arc<IntegrationSessions>,
+    slot: Option<Weak<SlotState>>,
+    db_path: Option<String>,
+    doc_id: String,
+    prefs_xml: String,
+    fields: Vec<WireField>,
+) -> bool {
+    let Some(db_path) = db_path.filter(|p| !p.trim().is_empty() && p != ":memory:") else {
+        return false;
+    };
+    if doc_id.is_empty() {
+        return false;
+    }
+    let Some(prefs) = parse_prefs_xml(Some(&prefs_xml)) else {
+        return false;
+    };
+    let style = engine_style_id(&style_url_to_id(&prefs.style_id)).to_owned();
+    if style.is_empty() {
+        return false;
+    }
+    let locale_clean = prefs.locale.trim().to_owned();
+    let locale_opt = (!locale_clean.is_empty()).then_some(locale_clean.as_str());
+    let key = integration_session_key(&doc_id, &style, locale_opt);
+    if !sessions.try_begin_prepare(&key) {
+        // Session already open (e.g. bibliography inserted after an earlier citation): still seed DocCopies
+        // from its cached bibliography when there are no custom/omitted bibliography overrides.
+        if let Some(slot) = slot.and_then(|w| w.upgrade())
+            && let Some((bib_str, detail)) = sessions.ready_bibliography(&key)
+        {
+            let bib = bibliography_of_parts(
+                bib_str.as_deref(),
+                detail.as_ref(),
+                &[],
+                &BTreeMap::new(),
+            );
+            let mut shared = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            shared
+                .state
+                .seed_doc_copy(&doc_id, &prefs.style_id, &prefs.locale, &bib);
+        }
+        return false;
+    }
+    let guard = OwnedActiveGuard {
+        sessions: Arc::clone(&sessions),
+        key: key.clone(),
+    };
+    let spawned = thread::Builder::new()
+        .name("zn-cite-prepare".to_owned())
+        .spawn(move || {
+            let _guard = guard;
+            let db = match RusqliteBackend::open_existing(&db_path) {
+                Ok(db) => db,
+                Err(err) => {
+                    log::warn!("zn-services: prepare could not open library ({err})");
+                    return;
+                }
+            };
+            if let Err(err) = db.execute_batch("PRAGMA cache_size = -16384; PRAGMA query_only = ON;")
+            {
+                log::warn!("zn-services: prepare could not restrict reader ({err})");
+                return;
+            }
+            let fmt = AppFormatter {
+                rt: &rt,
+                hint_style: String::new(),
+                settings_file: None,
+                sessions: Arc::clone(&sessions),
+            };
+            let input = match prepare_document_input(&db, &fmt, &prefs_xml, fields) {
+                Ok(Some(input)) => input,
+                Ok(None) => return,
+                Err(err) => {
+                    log::warn!("zn-services: prepare input failed: {err}");
+                    return;
+                }
+            };
+            let want_bibliography = input.style_info.has_bibliography;
+            let (clusters, _) = stable_clusters_of(&input.citations, &input.csl_by_id);
+            let uncited_ids = filter_uncited(want_bibliography, &input.uncited, &input.csl_by_id);
+            if clusters.is_empty() && uncited_ids.is_empty() {
+                return;
+            }
+            let engine = rt.document_engine();
+            let items = engine_items(&input.csl_by_id);
+            match rt.session_open(&key, engine, &items, &clusters, &uncited_ids, want_bibliography)
+            {
+                Ok(update) => {
+                    let record = DocSessionRecord::from_open(
+                        engine,
+                        clusters,
+                        input.csl_by_id,
+                        uncited_ids,
+                        &update,
+                        want_bibliography,
+                    );
+                    // Seed DocCopies so even the first insert after opening a document can splice
+                    // one contiguous bibliography range (verified by doc_copy::matches_text before use).
+                    if want_bibliography
+                        && let Some(slot) = slot.and_then(|w| w.upgrade())
+                    {
+                        let bib = bibliography_of_parts(
+                            record.bibliography.as_deref(),
+                            record.bibliography_detail.as_ref(),
+                            &input.omitted,
+                            &input.custom,
+                        );
+                        let mut shared = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        shared
+                            .state
+                            .seed_doc_copy(&doc_id, &prefs.style_id, &prefs.locale, &bib);
+                    }
+                    sessions.store(key, record);
+                    #[cfg(test)]
+                    sessions.record_op("prepare-open", 0, items.len());
+                }
+                Err(err) => {
+                    log::warn!("zn-services: background session prepare failed: {err:#}");
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        log::error!("zn-services: failed to spawn citation prepare thread: {err}");
+        return false;
+    }
+    true
+}
+
+fn handle_prepare(
+    ctx: &RouteCtx<'_>,
+    slot: &Slot,
+    req: &ApiRequest,
+) -> ApiResponse {
+    let body = parse_body(req);
+    let Some(obj) = body.as_object() else {
+        return json_response(400, &json!({ "error": "request body must be a JSON object" }));
+    };
+    let Some(doc_id) = obj
+        .get("docId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return json_response(400, &json!({ "error": "docId is required" }));
+    };
+    let Some(prefs_xml) = obj
+        .get("prefs")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+    else {
+        return json_response(400, &json!({ "error": "prefs XML string is required" }));
+    };
+    let fields: Vec<WireField> = match obj.get("fields") {
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(f) => f,
+            Err(e) => {
+                return json_response(400, &json!({ "error": format!("invalid fields: {e}") }));
+            }
+        },
+        None => return json_response(400, &json!({ "error": "fields array is required" })),
+    };
+
+    let started = prepare_session_inner(
+        Arc::clone(ctx.ui_selection.cite_runtime()),
+        Arc::clone(&slot.sessions),
+        Some(Arc::downgrade(slot)),
+        ctx.db_path.map(str::to_owned),
+        doc_id,
+        prefs_xml,
+        fields,
+    );
+    json_response(202, &json!({ "accepted": true, "started": started }))
+}
+
+/// A cluster list diff between the previous session state and the incoming document.
+enum DiffPlan {
+    Reopen,
+    NoClusterChange,
+    UpdateOne { target_pos: usize },
+}
+
+fn plan_diff(prev: &[CiteCluster], next: &[CiteCluster]) -> DiffPlan {
+    if prev.len() != next.len() && prev.len() + 1 != next.len() {
+        return DiffPlan::Reopen;
+    }
+    let old_by_id: HashMap<&str, &CiteCluster> =
+        prev.iter().map(|c| (c.id.as_str(), c)).collect();
+    let new_by_id: HashMap<&str, (usize, &CiteCluster)> = next
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.as_str(), (i, c)))
+        .collect();
+
+    if prev.iter().any(|c| !new_by_id.contains_key(c.id.as_str())) {
+        return DiffPlan::Reopen;
+    }
+    let mut target_pos = None;
+    let mut added = 0usize;
+    let mut modified = 0usize;
+    let mut note_index_changed = false;
+    for (i, nc) in next.iter().enumerate() {
+        match old_by_id.get(nc.id.as_str()) {
+            None => {
+                added += 1;
+                target_pos = Some(i);
+            }
+            Some(oc) => {
+                if oc.items != nc.items || oc.unsorted != nc.unsorted {
+                    modified += 1;
+                    target_pos = Some(i);
+                }
+                if oc.note_index != nc.note_index {
+                    note_index_changed = true;
+                }
+            }
+        }
+    }
+    let order_ok = prev
+        .iter()
+        .map(|c| c.id.as_str())
+        .eq(next.iter().filter(|c| old_by_id.contains_key(c.id.as_str())).map(|c| c.id.as_str()));
+    if !order_ok {
+        return DiffPlan::Reopen;
+    }
+    match (added, modified) {
+        (0, 0) if note_index_changed => DiffPlan::Reopen,
+        (0, 0) => DiffPlan::NoClusterChange,
+        (1, 0) | (0, 1) => match target_pos {
+            Some(pos) => DiffPlan::UpdateOne { target_pos: pos },
+            None => DiffPlan::Reopen,
+        },
+        _ => DiffPlan::Reopen,
+    }
+}
+
+fn cluster_refs(clusters: &[CiteCluster]) -> Vec<ClusterRef> {
+    clusters
+        .iter()
+        .map(|c| (c.id.clone(), c.note_index.unwrap_or(0)))
+        .collect()
+}
+
+fn item_value(id: &str, map: &Map<String, Value>) -> Value {
+    let mut item = map.clone();
+    item.insert("id".to_owned(), Value::String(id.to_owned()));
+    Value::Object(item)
+}
+
+// ---------------------------------------------------------------------------------------------
 // The formatter over the app's citation engine
 // ---------------------------------------------------------------------------------------------
 
@@ -448,6 +954,8 @@ pub(crate) struct AppFormatter<'a> {
     hint_style: String,
     /// `cite-settings.json` beside the library, which can carry the Quick Copy locale.
     settings_file: Option<PathBuf>,
+    /// Kept document sessions shared by all requests of this app.
+    sessions: Arc<IntegrationSessions>,
 }
 
 impl<'a> AppFormatter<'a> {
@@ -465,15 +973,18 @@ impl<'a> AppFormatter<'a> {
             .filter(|p| !p.trim().is_empty() && *p != ":memory:")
             .and_then(|p| Path::new(p).parent().map(|d| d.join("cite-settings.json")));
         let rt: &'a CiteRuntime = ctx.ui_selection.cite_runtime();
+        let sessions = Arc::clone(&slot_for(ctx.ui_selection).sessions);
         Self {
             rt,
             hint_style,
             settings_file,
+            sessions,
         }
     }
 
-    /// One formatting pass with no kept session (every Word command sends the whole document).
-    fn run_engine(
+    /// One formatting pass with no kept session (`format_single`, empty `doc_id`, or fallback when
+    /// a session is gone or busy).
+    fn run_once(
         &self,
         style_id: &str,
         locale: &str,
@@ -485,11 +996,250 @@ impl<'a> AppFormatter<'a> {
         let locale = Some(locale.trim()).filter(|l| !l.is_empty());
         let key = CiteSessionKey::new("", style_id, locale, CiteOutputFormat::Html);
         let engine = self.rt.document_engine();
-        let update = self
-            .rt
+        self.rt
             .format_document_once(&key, engine, items, clusters, uncited, want_bibliography)
-            .map_err(engine_error)?;
-        Ok(update)
+            .map_err(engine_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_with_session(
+        &self,
+        doc_id: &str,
+        style_id: &str,
+        locale: &str,
+        clusters: &[CiteCluster],
+        id_pairs: &[(String, String)],
+        csl_by_id: &BTreeMap<String, Map<String, Value>>,
+        uncited_ids: &[String],
+        want_bibliography: bool,
+        omitted: &[String],
+        custom: &BTreeMap<String, Vec<Run>>,
+    ) -> CoreResult<FormatDocumentOutput> {
+        let locale_opt = Some(locale.trim()).filter(|l| !l.is_empty());
+        let key = integration_session_key(doc_id, style_id, locale_opt);
+        let engine = self.rt.document_engine();
+
+        let prev = match self.sessions.acquire_or_timeout(&key, PREPARE_WAIT_TIMEOUT) {
+            SessionLease::Acquired(prev) => prev,
+            SessionLease::TimedOut => {
+                let items = engine_items(csl_by_id);
+                let update = self.run_once(
+                    style_id,
+                    locale,
+                    &items,
+                    clusters,
+                    uncited_ids,
+                    want_bibliography,
+                )?;
+                return Ok(output_from_once(
+                    clusters,
+                    id_pairs,
+                    &update,
+                    want_bibliography,
+                    omitted,
+                    custom,
+                ));
+            }
+        };
+        let _guard = OwnedActiveGuard {
+            sessions: Arc::clone(&self.sessions),
+            key: key.clone(),
+        };
+
+        let result = match prev {
+            Some(record) if record.engine == engine => self.update_kept_session(
+                &key,
+                engine,
+                record,
+                clusters,
+                csl_by_id,
+                uncited_ids,
+                want_bibliography,
+            ),
+            _ => self.open_kept_session(
+                &key,
+                engine,
+                clusters,
+                csl_by_id,
+                uncited_ids,
+                want_bibliography,
+            ),
+        };
+
+        match result {
+            Ok(record) => {
+                let out = output_from_record(id_pairs, &record, want_bibliography, omitted, custom);
+                self.sessions.store(key, record);
+                Ok(out)
+            }
+            Err(err) => {
+                // On any session failure, drop our record and format the whole document once.
+                log::warn!("zn-services: kept citation session failed ({err:#}); falling back to full format");
+                self.sessions.remove(&key);
+                #[cfg(test)]
+                self.sessions.record_op("fallback-once", 0, 0);
+                let items = engine_items(csl_by_id);
+                let update = self.run_once(
+                    style_id,
+                    locale,
+                    &items,
+                    clusters,
+                    uncited_ids,
+                    want_bibliography,
+                )?;
+                Ok(output_from_once(
+                    clusters,
+                    id_pairs,
+                    &update,
+                    want_bibliography,
+                    omitted,
+                    custom,
+                ))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_kept_session(
+        &self,
+        key: &CiteSessionKey,
+        engine: CiteRuntimeEngine,
+        clusters: &[CiteCluster],
+        csl_by_id: &BTreeMap<String, Map<String, Value>>,
+        uncited_ids: &[String],
+        want_bibliography: bool,
+    ) -> anyhow::Result<DocSessionRecord> {
+        let items = engine_items(csl_by_id);
+        let update = self.rt.session_open(
+            key,
+            engine,
+            &items,
+            clusters,
+            uncited_ids,
+            want_bibliography,
+        )?;
+        #[cfg(test)]
+        self.sessions.record_op("open", 0, items.len());
+        Ok(DocSessionRecord::from_open(
+            engine,
+            clusters.to_vec(),
+            csl_by_id.clone(),
+            uncited_ids.to_vec(),
+            &update,
+            want_bibliography,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_kept_session(
+        &self,
+        key: &CiteSessionKey,
+        engine: CiteRuntimeEngine,
+        mut record: DocSessionRecord,
+        clusters: &[CiteCluster],
+        csl_by_id: &BTreeMap<String, Map<String, Value>>,
+        uncited_ids: &[String],
+        want_bibliography: bool,
+    ) -> anyhow::Result<DocSessionRecord> {
+        let plan = plan_diff(&record.clusters, clusters);
+        if matches!(plan, DiffPlan::Reopen) {
+            return self.open_kept_session(
+                key,
+                engine,
+                clusters,
+                csl_by_id,
+                uncited_ids,
+                want_bibliography,
+            );
+        }
+
+        let mut modified_items = Vec::new();
+        let mut added_items = Vec::new();
+        let mut next_items = record.items.clone();
+        for (id, map) in csl_by_id {
+            match record.items.get(id) {
+                Some(old) if old == map => {}
+                Some(_) => {
+                    modified_items.push(item_value(id, map));
+                    next_items.insert(id.clone(), map.clone());
+                }
+                None => {
+                    added_items.push(item_value(id, map));
+                    next_items.insert(id.clone(), map.clone());
+                }
+            }
+        }
+        let uncited_changed = record.uncited != uncited_ids;
+
+        match plan {
+            DiffPlan::Reopen => unreachable!(),
+            DiffPlan::NoClusterChange => {
+                let mut all_changed = modified_items;
+                all_changed.extend(added_items);
+                let has_items = !all_changed.is_empty();
+                let need_bib_only =
+                    !has_items && !uncited_changed && want_bibliography && !record.bibliography_ready;
+
+                if has_items {
+                    let wb = want_bibliography && !uncited_changed;
+                    let upd = self.rt.session_update_items(key, &all_changed, wb)?;
+                    record.apply_update(&upd, wb);
+                    record.items = next_items;
+                    #[cfg(test)]
+                    self.sessions.record_op("update-items", all_changed.len(), 0);
+                }
+                if uncited_changed {
+                    let upd = self.rt.session_set_uncited(key, uncited_ids, want_bibliography)?;
+                    record.apply_update(&upd, want_bibliography);
+                    record.uncited = uncited_ids.to_vec();
+                    #[cfg(test)]
+                    self.sessions.record_op("set-uncited", 0, 0);
+                }
+                if need_bib_only {
+                    let bib = self.rt.session_bibliography(key)?;
+                    let detail = self.rt.session_bibliography_detail(key)?;
+                    record.bibliography = Some(bib);
+                    record.bibliography_detail = detail;
+                    record.bibliography_ready = true;
+                    #[cfg(test)]
+                    self.sessions.record_op("bibliography", 0, 0);
+                }
+                #[cfg(test)]
+                if !has_items && !uncited_changed && !need_bib_only {
+                    self.sessions.record_op("noop", 0, 0);
+                }
+            }
+            DiffPlan::UpdateOne { target_pos } => {
+                #[cfg(test)]
+                let (mod_count, add_count) = (modified_items.len(), added_items.len());
+                if !modified_items.is_empty() {
+                    let upd = self.rt.session_update_items(key, &modified_items, false)?;
+                    record.apply_update(&upd, false);
+                }
+                let refs = cluster_refs(clusters);
+                let wb = want_bibliography && !uncited_changed;
+                let upd = self.rt.session_update_citation(
+                    key,
+                    &clusters[target_pos],
+                    &refs[..target_pos],
+                    &refs[target_pos + 1..],
+                    &added_items,
+                    wb,
+                )?;
+                record.clusters = clusters.to_vec();
+                record.items = next_items;
+                record.apply_update(&upd, wb);
+                #[cfg(test)]
+                self.sessions.record_op("update-one", mod_count, add_count);
+                if uncited_changed {
+                    let upd = self.rt.session_set_uncited(key, uncited_ids, want_bibliography)?;
+                    record.apply_update(&upd, want_bibliography);
+                    record.uncited = uncited_ids.to_vec();
+                }
+            }
+        }
+
+        Ok(record)
     }
 }
 
@@ -576,7 +1326,7 @@ impl IntegrationFormatter for AppFormatter<'_> {
     #[allow(clippy::too_many_arguments)]
     fn format_document(
         &self,
-        _doc_id: &str,
+        doc_id: &str,
         style_id: &str,
         locale: &str,
         citations: &[DocCitationInput],
@@ -590,18 +1340,15 @@ impl IntegrationFormatter for AppFormatter<'_> {
             CoreError::InvalidInput(format!("the citation style \"{id}\" is not installed"))
         })?;
         let want_bibliography = summary.has_bibliography;
-        let clusters = clusters_of(citations, csl_by_id);
-        let mut seen = BTreeSet::new();
-        let uncited_ids: Vec<String> = if want_bibliography {
-            uncited
-                .iter()
-                .filter(|id| csl_by_id.contains_key(*id) && seen.insert((*id).clone()))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let (clusters, id_pairs) = stable_clusters_of(citations, csl_by_id);
+        let uncited_ids = filter_uncited(want_bibliography, uncited, csl_by_id);
         if clusters.is_empty() && uncited_ids.is_empty() {
+            if !doc_id.is_empty() {
+                let locale_opt = Some(locale.trim()).filter(|l| !l.is_empty());
+                let key = integration_session_key(doc_id, id, locale_opt);
+                self.sessions.remove(&key);
+                self.rt.session_close(&key);
+            }
             return Ok(FormatDocumentOutput {
                 citations: BTreeMap::new(),
                 bibliography: want_bibliography.then(|| FormattedBibliography {
@@ -612,20 +1359,36 @@ impl IntegrationFormatter for AppFormatter<'_> {
                 }),
             });
         }
-        let update = self.run_engine(
-            engine_style_id(style_id),
+        if doc_id.is_empty() {
+            let update = self.run_once(
+                id,
+                locale,
+                &engine_items(csl_by_id),
+                &clusters,
+                &uncited_ids,
+                want_bibliography,
+            )?;
+            return Ok(output_from_once(
+                &clusters,
+                &id_pairs,
+                &update,
+                want_bibliography,
+                omitted,
+                custom,
+            ));
+        }
+        self.format_with_session(
+            doc_id,
+            id,
             locale,
-            &engine_items(csl_by_id),
             &clusters,
+            &id_pairs,
+            csl_by_id,
             &uncited_ids,
             want_bibliography,
-        )?;
-        let citations = citation_runs(&clusters, &update);
-        let bibliography = want_bibliography.then(|| bibliography_of(&update, omitted, custom));
-        Ok(FormatDocumentOutput {
-            citations,
-            bibliography,
-        })
+            omitted,
+            custom,
+        )
     }
 
     fn format_single(
@@ -635,11 +1398,11 @@ impl IntegrationFormatter for AppFormatter<'_> {
         citation: &DocCitationInput,
         csl_by_id: &BTreeMap<String, Map<String, Value>>,
     ) -> CoreResult<Vec<Run>> {
-        let clusters = clusters_of(std::slice::from_ref(citation), csl_by_id);
+        let (clusters, id_pairs) = stable_clusters_of(std::slice::from_ref(citation), csl_by_id);
         if clusters.is_empty() {
             return Ok(Vec::new());
         }
-        let update = self.run_engine(
+        let update = self.run_once(
             engine_style_id(style_id),
             locale,
             &engine_items(csl_by_id),
@@ -647,64 +1410,118 @@ impl IntegrationFormatter for AppFormatter<'_> {
             &[],
             false,
         )?;
-        let mut runs = citation_runs(&clusters, &update);
-        Ok(runs.remove(&clusters[0].id).unwrap_or_default())
+        let mut runs = citation_runs(&clusters, &id_pairs, &update);
+        Ok(runs.remove(&id_pairs[0].1).unwrap_or_default())
     }
+}
+
+fn filter_uncited(
+    want_bibliography: bool,
+    uncited: &[String],
+    csl_by_id: &BTreeMap<String, Map<String, Value>>,
+) -> Vec<String> {
+    if !want_bibliography {
+        return Vec::new();
+    }
+    let mut seen = BTreeSet::new();
+    uncited
+        .iter()
+        .filter(|id| csl_by_id.contains_key(*id) && seen.insert((*id).clone()))
+        .cloned()
+        .collect()
 }
 
 /// Every CSL item with its map key as `id` (the id the clusters cite).
 fn engine_items(csl_by_id: &BTreeMap<String, Map<String, Value>>) -> Vec<Value> {
     csl_by_id
         .iter()
-        .map(|(id, csl)| {
-            let mut item = csl.clone();
-            item.insert("id".to_owned(), Value::String(id.clone()));
-            Value::Object(item)
-        })
+        .map(|(id, csl)| item_value(id, csl))
         .collect()
 }
 
-/// The clusters the engine formats. A citation with nothing known to cite is left out, so it is
-/// not part of the context the others are formatted in (as in the old server).
-fn clusters_of(
+/// `zn-zport::integration::prepare_and_format` appends `~{field_index}` to each citation's
+/// `citationID`, so inserting or removing a citation shifts every later wire id. Strip that
+/// trailing index suffix so unchanged citations keep a stable id in the kept session.
+fn base_citation_id(raw: &str) -> &str {
+    match raw.rsplit_once('~') {
+        Some((base, suffix))
+            if !base.is_empty()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => raw,
+    }
+}
+
+/// The clusters the engine formats, with stable engine ids, plus `(engine_id, caller_id)` pairs
+/// so formatted citations map back to the exact keys the caller passed. A citation with nothing
+/// known to cite is left out, so it is not part of the context the others are formatted in.
+fn stable_clusters_of(
     citations: &[DocCitationInput],
     csl_by_id: &BTreeMap<String, Map<String, Value>>,
-) -> Vec<CiteCluster> {
+) -> (Vec<CiteCluster>, Vec<(String, String)>) {
     let non_empty = |s: &Option<String>| s.clone().filter(|v| !v.is_empty());
-    citations
-        .iter()
-        .filter_map(|c| {
-            let items: Vec<CiteClusterItem> = c
-                .items
-                .iter()
-                .filter(|i| csl_by_id.contains_key(&i.id))
-                .map(|i| {
-                    let locator = non_empty(&i.locator);
-                    CiteClusterItem {
-                        id: i.id.clone(),
-                        label: locator.as_ref().and(non_empty(&i.label)),
-                        locator,
-                        prefix: non_empty(&i.prefix),
-                        suffix: non_empty(&i.suffix),
-                        suppress_author: i.suppress_author == Some(true),
-                        author_only: i.author_only == Some(true),
-                    }
-                })
-                .collect();
-            (!items.is_empty()).then(|| CiteCluster {
-                id: c.citation_id.clone(),
-                items,
-                // 0 (an in-text style) lets the engine number the clusters itself
-                note_index: u32::try_from(c.note_index).ok().filter(|n| *n > 0),
-                unsorted: c.unsorted,
+    let mut kept: Vec<(&DocCitationInput, Vec<CiteClusterItem>, &str)> = Vec::new();
+    let mut bases: HashSet<&str> = HashSet::new();
+    for c in citations {
+        let items: Vec<CiteClusterItem> = c
+            .items
+            .iter()
+            .filter(|i| csl_by_id.contains_key(&i.id))
+            .map(|i| {
+                let locator = non_empty(&i.locator);
+                CiteClusterItem {
+                    id: i.id.clone(),
+                    label: locator.as_ref().and(non_empty(&i.label)),
+                    locator,
+                    prefix: non_empty(&i.prefix),
+                    suffix: non_empty(&i.suffix),
+                    suppress_author: i.suppress_author == Some(true),
+                    author_only: i.author_only == Some(true),
+                }
             })
-        })
-        .collect()
+            .collect();
+        if !items.is_empty() {
+            let base = base_citation_id(&c.citation_id);
+            bases.insert(base);
+            kept.push((c, items, base));
+        }
+    }
+
+    let mut used: HashSet<String> = HashSet::with_capacity(kept.len());
+    let mut clusters = Vec::with_capacity(kept.len());
+    let mut id_pairs = Vec::with_capacity(kept.len());
+    for (c, items, base) in kept {
+        let engine_id = if used.insert(base.to_owned()) {
+            base.to_owned()
+        } else {
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{base}#{n}");
+                if !bases.contains(candidate.as_str()) && used.insert(candidate.clone()) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        id_pairs.push((engine_id.clone(), c.citation_id.clone()));
+        clusters.push(CiteCluster {
+            id: engine_id,
+            items,
+            // 0 (an in-text style) lets the engine number the clusters itself
+            note_index: u32::try_from(c.note_index).ok().filter(|n| *n > 0),
+            unsorted: c.unsorted,
+        });
+    }
+    (clusters, id_pairs)
 }
 
-/// Formatted runs per citation id.
+/// Formatted runs per caller citation id.
 fn citation_runs(
     clusters: &[CiteCluster],
+    id_pairs: &[(String, String)],
     update: &CiteSessionUpdate,
 ) -> BTreeMap<String, Vec<Run>> {
     let mut html: BTreeMap<&str, &str> = update
@@ -717,25 +1534,77 @@ fn citation_runs(
             html.insert(cluster.id.as_str(), text.as_str());
         }
     }
-    clusters
+    id_pairs
         .iter()
-        .filter_map(|c| {
-            html.get(c.id.as_str())
-                .map(|text| (c.id.clone(), layout_runs(text)))
+        .filter_map(|(engine_id, caller_id)| {
+            html.get(engine_id.as_str())
+                .map(|text| (caller_id.clone(), layout_runs(text)))
         })
         .collect()
+}
+
+fn output_from_once(
+    clusters: &[CiteCluster],
+    id_pairs: &[(String, String)],
+    update: &CiteSessionUpdate,
+    want_bibliography: bool,
+    omitted: &[String],
+    custom: &BTreeMap<String, Vec<Run>>,
+) -> FormatDocumentOutput {
+    FormatDocumentOutput {
+        citations: citation_runs(clusters, id_pairs, update),
+        bibliography: want_bibliography.then(|| {
+            bibliography_of_parts(
+                update.bibliography.as_deref(),
+                update.bibliography_detail.as_ref(),
+                omitted,
+                custom,
+            )
+        }),
+    }
+}
+
+fn output_from_record(
+    id_pairs: &[(String, String)],
+    record: &DocSessionRecord,
+    want_bibliography: bool,
+    omitted: &[String],
+    custom: &BTreeMap<String, Vec<Run>>,
+) -> FormatDocumentOutput {
+    let citations = id_pairs
+        .iter()
+        .filter_map(|(engine_id, caller_id)| {
+            record
+                .texts
+                .get(engine_id)
+                .map(|text| (caller_id.clone(), layout_runs(text)))
+        })
+        .collect();
+    let bibliography = want_bibliography.then(|| {
+        bibliography_of_parts(
+            record.bibliography.as_deref(),
+            record.bibliography_detail.as_ref(),
+            omitted,
+            custom,
+        )
+    });
+    FormatDocumentOutput {
+        citations,
+        bibliography,
+    }
 }
 
 /// The bibliography entry by entry with the style's layout, the bibliography editor's choices
 /// applied: entries whose items are all omitted are flagged, a single-item entry takes its custom
 /// text.
-fn bibliography_of(
-    update: &CiteSessionUpdate,
+fn bibliography_of_parts(
+    bibliography: Option<&str>,
+    detail: Option<&BibliographyDetail>,
     omitted: &[String],
     custom: &BTreeMap<String, Vec<Run>>,
 ) -> FormattedBibliography {
     let omitted: BTreeSet<&str> = omitted.iter().map(String::as_str).collect();
-    let (raw, params) = match &update.bibliography_detail {
+    let (raw, params) = match detail {
         Some(detail) => (
             detail
                 .entries
@@ -746,9 +1615,7 @@ fn bibliography_of(
         ),
         // an engine that reports no entries: the text, one entry per line, with no item ids
         None => (
-            update
-                .bibliography
-                .as_deref()
+            bibliography
                 .unwrap_or("")
                 .lines()
                 .filter(|l| !l.trim().is_empty())
@@ -1364,6 +2231,7 @@ mod tests {
             rt: &rt,
             hint_style: String::new(),
             settings_file: None,
+            sessions: Arc::new(IntegrationSessions::default()),
         };
         let ui = Arc::new(UiSelectionState::new());
         let wakes = Arc::new(AtomicUsize::new(0));
@@ -1522,6 +2390,7 @@ mod tests {
             rt,
             hint_style: hint.to_owned(),
             settings_file: None,
+            sessions: Arc::new(IntegrationSessions::default()),
         }
     }
 
@@ -1711,6 +2580,660 @@ mod tests {
             fmt.quick_copy_settings(&db),
             ("nature".to_owned(), "fr-FR".to_owned())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bib_snapshot(b: &FormattedBibliography) -> Value {
+        json!({
+            "hanging": b.hanging,
+            "secondFieldAlign": b.second_field_align,
+            "entrySpacing": b.entry_spacing,
+            "entries": b.all.iter().map(|e| json!({
+                "ids": e.ids,
+                "omitted": e.omitted,
+                "custom": e.custom,
+                "runs": e.runs,
+                "defaultRuns": e.default_runs,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn output_snapshot(out: &FormatDocumentOutput) -> Value {
+        json!({
+            "citations": out.citations,
+            "bibliography": out.bibliography.as_ref().map(bib_snapshot),
+        })
+    }
+
+    fn reference_output(
+        rt: &CiteRuntime,
+        style_id: &str,
+        locale: &str,
+        citations: &[DocCitationInput],
+        csl_by_id: &BTreeMap<String, Map<String, Value>>,
+        uncited: &[String],
+    ) -> FormatDocumentOutput {
+        // Fresh `IntegrationSessions` and empty `doc_id` forces `format_document_once`.
+        let fmt = formatter(rt, "");
+        fmt.format_document("", style_id, locale, citations, csl_by_id, uncited, &[], &BTreeMap::new())
+            .expect("reference format_document_once")
+    }
+
+    fn rich_item(id: &str, fam: &str, given: &str, year: i64, title: &str) -> (String, Map<String, Value>) {
+        let item = json!({
+            "id": id,
+            "type": "article-journal",
+            "title": title,
+            "author": [{ "family": fam, "given": given }],
+            "container-title": "Journal of Tests",
+            "volume": "12",
+            "page": "10-20",
+            "issued": { "date-parts": [[year]] }
+        });
+        (id.to_owned(), item.as_object().unwrap().clone())
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 16
+        }
+        fn usize(&mut self, upper: usize) -> usize {
+            (self.next() as usize) % upper
+        }
+    }
+
+    fn wire_citations(
+        logical: &[DocCitationInput],
+        is_note: bool,
+    ) -> Vec<DocCitationInput> {
+        // Mirror `zn-zport::integration::prepare_and_format`: append `~{index}` to citationID and
+        // assign 1-based noteIndex for note styles.
+        logical
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let mut out = c.clone();
+                out.citation_id = format!("{}~{}", c.citation_id, i);
+                out.note_index = if is_note { i + 1 } else { 0 };
+                out
+            })
+            .collect()
+    }
+
+    fn assert_random_edits_match_once(style_a: &str, style_b: &str, seed: u64, require_ibid: bool) {
+        let rt = CiteRuntime::new();
+        let kept_sessions = Arc::new(IntegrationSessions::default());
+        let fmt = AppFormatter {
+            rt: &rt,
+            hint_style: String::new(),
+            settings_file: None,
+            sessions: Arc::clone(&kept_sessions),
+        };
+        let mut rng = Rng(seed);
+        let pool: Vec<(String, Map<String, Value>)> = vec![
+            rich_item("i0", "Smith", "Jane", 2020, "Alpha outcomes"),
+            rich_item("i1", "Smith", "Jane", 2020, "Beta outcomes"),
+            rich_item("i2", "Smith", "John", 2020, "Gamma methods"),
+            rich_item("i3", "Jones", "Alan", 2019, "Transplantation protocols"),
+            rich_item("i4", "Brown", "Mary", 2021, "Enhanced recovery"),
+            rich_item("i5", "Patel", "Ravi", 2022, "Multicentre cohort"),
+        ];
+        let mut items: BTreeMap<String, Map<String, Value>> =
+            pool[..4].iter().cloned().collect();
+        let item_ids: Vec<String> = pool.iter().map(|(id, _)| id.clone()).collect();
+        let mut logical: Vec<DocCitationInput> = vec![
+            citation("c0", &["i0"]),
+            citation("c1", &["i0"]),
+            citation("c2", &["i3"]),
+        ];
+        let mut uncited: Vec<String> = Vec::new();
+        let mut style = style_a;
+        let mut next_cid = 3usize;
+        let mut rev = 0usize;
+        let mut saw_ibid = false;
+
+        let check = |step: usize,
+                     op: &str,
+                     style: &str,
+                     logical: &[DocCitationInput],
+                     items: &BTreeMap<String, Map<String, Value>>,
+                     uncited: &[String],
+                     saw_ibid: &mut bool| {
+            let is_note = fmt.resolve_style(style).expect("style").xclass == "note";
+            let wired = wire_citations(logical, is_note);
+            let got = fmt
+                .format_document("prop-doc", style, "", &wired, items, uncited, &[], &BTreeMap::new())
+                .unwrap_or_else(|e| panic!("{style_a} step {step} ({op}): kept session failed: {e}"));
+            let want = reference_output(&rt, style, "", &wired, items, uncited);
+            assert_eq!(
+                output_snapshot(&got),
+                output_snapshot(&want),
+                "{style_a} step {step} ({op}, style={style}): kept session diverged from format_document_once"
+            );
+            for runs in got.citations.values() {
+                if runs_to_plain(runs).to_ascii_lowercase().contains("ibid") {
+                    *saw_ibid = true;
+                }
+            }
+        };
+
+        check(0, "open", style, &logical, &items, &uncited, &mut saw_ibid);
+
+        for step in 1..=60 {
+            let (op, action) = match rng.usize(10) {
+                0..=2 => {
+                    // Add at start (0), middle (1), or end (2).
+                    let pos = match rng.usize(3) {
+                        0 => 0,
+                        1 => logical.len() / 2,
+                        _ => logical.len(),
+                    };
+                    let id = format!("c{next_cid}");
+                    next_cid += 1;
+                    let pick = if !logical.is_empty() && rng.usize(2) == 0 {
+                        // Repeat previous cited item to trigger ibid. in note styles.
+                        logical[pos.saturating_sub(1)].items[0].id.clone()
+                    } else {
+                        item_ids[rng.usize(item_ids.len())].clone()
+                    };
+                    if !items.contains_key(&pick) {
+                        let (_, m) = pool.iter().find(|(k, _)| k == &pick).unwrap();
+                        items.insert(pick.clone(), m.clone());
+                    }
+                    let mut c = citation(&id, &[pick.as_str()]);
+                    if rng.usize(3) == 0 {
+                        c.items[0].locator = Some(format!("{}", 1 + rng.usize(90)));
+                        c.items[0].label = Some("page".to_owned());
+                    }
+                    logical.insert(pos, c);
+                    ("add", pos)
+                }
+                3 => {
+                    // Remove one citation (if any).
+                    if !logical.is_empty() {
+                        let pos = rng.usize(logical.len());
+                        logical.remove(pos);
+                        ("remove", pos)
+                    } else {
+                        ("remove-empty", 0)
+                    }
+                }
+                4 => {
+                    // Move one citation to another position.
+                    if logical.len() >= 2 {
+                        let from = rng.usize(logical.len());
+                        let mut to = rng.usize(logical.len());
+                        if to == from {
+                            to = (to + 1) % logical.len();
+                        }
+                        let c = logical.remove(from);
+                        logical.insert(to, c);
+                        ("move", to)
+                    } else {
+                        ("move-skip", 0)
+                    }
+                }
+                5 => {
+                    // Change locator on an existing citation.
+                    if !logical.is_empty() {
+                        let pos = rng.usize(logical.len());
+                        let item = &mut logical[pos].items[0];
+                        if rng.usize(3) == 0 {
+                            item.locator = None;
+                            item.label = None;
+                        } else {
+                            item.locator = Some(format!("{}", 10 + rng.usize(200)));
+                            item.label = Some("page".to_owned());
+                        }
+                        ("locator", pos)
+                    } else {
+                        ("locator-empty", 0)
+                    }
+                }
+                6 => {
+                    // Change item metadata.
+                    let keys: Vec<String> = items.keys().cloned().collect();
+                    let k = &keys[rng.usize(keys.len())];
+                    rev += 1;
+                    let m = items.get_mut(k).unwrap();
+                    m.insert("title".to_owned(), Value::String(format!("Updated title {rev}")));
+                    m.insert("issued".to_owned(), json!({ "date-parts": [[2015 + (rev % 10)]] }));
+                    ("item-data", rev)
+                }
+                7 => {
+                    // Change uncited list.
+                    let pick = &item_ids[rng.usize(item_ids.len())];
+                    if !items.contains_key(pick) {
+                        let (_, m) = pool.iter().find(|(k, _)| k == pick).unwrap();
+                        items.insert(pick.clone(), m.clone());
+                    }
+                    if rng.usize(3) == 0 {
+                        uncited.clear();
+                    } else if let Some(pos) = uncited.iter().position(|u| u == pick) {
+                        uncited.remove(pos);
+                    } else {
+                        uncited.push(pick.clone());
+                    }
+                    ("uncited", uncited.len())
+                }
+                8 => {
+                    // Switch style and back.
+                    style = if style == style_a { style_b } else { style_a };
+                    ("style-switch", 0)
+                }
+                _ => {
+                    // Insert two citations at once to exercise the reopen path.
+                    let a = format!("c{next_cid}");
+                    let b = format!("c{}", next_cid + 1);
+                    next_cid += 2;
+                    let ka = &item_ids[rng.usize(4)];
+                    let kb = &item_ids[rng.usize(4)];
+                    logical.insert(0, citation(&a, &[ka.as_str()]));
+                    logical.push(citation(&b, &[kb.as_str()]));
+                    ("multi-add", logical.len())
+                }
+            };
+            let label = format!("{op}#{action}");
+            check(step, &label, style, &logical, &items, &uncited, &mut saw_ibid);
+        }
+
+        // Always finish back on the primary style too.
+        style = style_a;
+        check(61, "final-style-return", style, &logical, &items, &uncited, &mut saw_ibid);
+
+        if require_ibid {
+            assert!(saw_ibid, "note style {style_a} never produced 'ibid' during the sequence");
+        }
+    }
+
+    #[test]
+    fn kept_session_matches_once_on_random_edits_apa() {
+        assert_random_edits_match_once("apa", "vancouver", 0xA9A1_2345, false);
+    }
+
+    #[test]
+    fn kept_session_matches_once_on_random_edits_vancouver() {
+        assert_random_edits_match_once("vancouver", "apa", 0x7A4C_0001, false);
+    }
+
+    #[test]
+    fn kept_session_matches_once_on_random_edits_oscola_with_ibid() {
+        assert_random_edits_match_once("oscola", "apa", 0x05C0_1A99, true);
+    }
+
+    #[test]
+    fn integration_session_keys_do_not_collide_with_sidebar_sessions() {
+        let rt = CiteRuntime::new();
+        let sessions = Arc::new(IntegrationSessions::default());
+        let fmt = AppFormatter {
+            rt: &rt,
+            hint_style: String::new(),
+            settings_file: None,
+            sessions: Arc::clone(&sessions),
+        };
+        let doc_id = "shared-doc";
+        let sidebar_key = CiteSessionKey::new(doc_id, "vancouver", None, CiteOutputFormat::Html);
+        let int_key = integration_session_key(doc_id, "vancouver", None);
+        assert_ne!(sidebar_key, int_key);
+
+        let items = BTreeMap::from([csl("i1", "Paper one"), csl("i2", "Paper two")]);
+        let sidebar_items = engine_items(&items);
+        let sidebar_clusters = vec![CiteCluster::from_ids("sc1", &["i1".to_owned()])];
+        rt.session_open(
+            &sidebar_key,
+            CiteRuntimeEngine::CiteprocRs,
+            &sidebar_items,
+            &sidebar_clusters,
+            &[],
+            true,
+        )
+        .expect("open sidebar session");
+
+        let int_citations = [citation("ic1~0", &["i2"])];
+        let out = fmt
+            .format_document(doc_id, "vancouver", "", &int_citations, &items, &[], &[], &BTreeMap::new())
+            .expect("format integration doc");
+        assert!(runs_to_plain(&out.citations["ic1~0"]).contains('1'));
+        assert!(sessions.has_record(&int_key));
+
+        // Sidebar session is completely untouched.
+        let sc = rt.session_citations(&sidebar_key).expect("sidebar still open");
+        assert_eq!(sc.len(), 1);
+        assert_eq!(sc[0].0, "sc1");
+        assert!(sc[0].1.contains('1'));
+    }
+
+    #[test]
+    fn dropped_runtime_session_falls_back_to_format_document_once() {
+        let rt = CiteRuntime::new();
+        let sessions = Arc::new(IntegrationSessions::default());
+        let fmt = AppFormatter {
+            rt: &rt,
+            hint_style: String::new(),
+            settings_file: None,
+            sessions: Arc::clone(&sessions),
+        };
+        let items = BTreeMap::from([csl("i1", "First"), csl("i2", "Second")]);
+        let c1 = [citation("a~0", &["i1"])];
+        fmt.format_document("evict-doc", "vancouver", "", &c1, &items, &[], &[], &BTreeMap::new())
+            .expect("open");
+
+        let key = integration_session_key("evict-doc", "vancouver", None);
+        assert!(sessions.has_record(&key));
+        assert!(rt.session_close(&key));
+
+        let c2 = [citation("a~0", &["i1"]), citation("b~1", &["i2"])];
+        let got = fmt
+            .format_document("evict-doc", "vancouver", "", &c2, &items, &[], &[], &BTreeMap::new())
+            .expect("fallback format");
+        let want = reference_output(&rt, "vancouver", "", &c2, &items, &[]);
+        assert_eq!(output_snapshot(&got), output_snapshot(&want));
+        // Stale record was removed when the session was gone.
+        assert!(!sessions.has_record(&key));
+    }
+
+    #[test]
+    fn stable_ids_strip_wire_index_and_deduplicate_without_collision() {
+        let items = BTreeMap::from([csl("i1", "One")]);
+        let citations = [
+            citation("dup~0", &["i1"]),
+            citation("dup#2~1", &["i1"]),
+            citation("dup~2", &["i1"]),
+        ];
+        let (clusters, pairs) = stable_clusters_of(&citations, &items);
+        let ids: Vec<&str> = clusters.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["dup", "dup#2", "dup#3"]);
+        assert_eq!(pairs[0].1, "dup~0");
+        assert_eq!(pairs[1].1, "dup#2~1");
+        assert_eq!(pairs[2].1, "dup~2");
+    }
+
+    fn wire_field_for(id: &str, citation_id: &str, item_key: &str) -> Value {
+        let code = json!({
+            "citationID": citation_id,
+            "properties": {},
+            "citationItems": [{ "id": item_key, "uris": [format!("http://zotero.org/users/local/0/items/{item_key}")] }],
+            "schema": zn_zport::integration::CITATION_SCHEMA
+        });
+        json!({
+            "id": id,
+            "code": format!("ADDIN ZOTERO_ITEM CSL_CITATION {code}"),
+            "text": "",
+            "noteIndex": 0,
+            "noteType": 0,
+            "adjacent": false
+        })
+    }
+
+    #[test]
+    fn prepare_route_resolves_library_and_next_insert_is_incremental() {
+        let srv = server("int-prepare");
+        let prefs = vancouver_doc();
+        let f1 = wire_field_for("f1", "c1", "AAAAAAA1");
+        let body = json!({
+            "docId": "prep-doc",
+            "prefs": prefs,
+            "fields": [f1]
+        });
+
+        let first = srv.post("/zotero-next/integration/prepare", &body);
+        assert_eq!(first.status, 202, "{}", first.text());
+        assert_eq!(first.json(), json!({ "accepted": true, "started": true }));
+
+        // Second call for the same document does nothing.
+        let second = srv.post("/zotero-next/integration/prepare", &body);
+        assert_eq!(second.status, 202, "{}", second.text());
+        assert_eq!(second.json(), json!({ "accepted": true, "started": false }));
+
+        // Wait for the background thread to finish opening the session from the library.
+        let sessions = Arc::clone(&slot_for(srv.server.ui_selection()).sessions);
+        let key = integration_session_key("prep-doc", "vancouver", Some("en-US"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sessions.has_record(&key) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(sessions.has_record(&key), "background prepare did not store session");
+        assert_eq!(
+            sessions.take_ops(),
+            vec![SessionOp {
+                kind: "prepare-open",
+                modified_items: 0,
+                added_items: 1,
+            }]
+        );
+
+        // Third call after open also does nothing.
+        let third = srv.post("/zotero-next/integration/prepare", &body);
+        assert_eq!(third.status, 202, "{}", third.text());
+        assert_eq!(third.json(), json!({ "accepted": true, "started": false }));
+
+        // Now run a real refresh command with ONE new citation (`BBBBBBB2`) via `prepare_document_input`
+        // + `AppFormatter::format_document`: must send ONE update-one with 0 modified items and 1 new item,
+        // and must NOT reopen the session.
+        let db = RusqliteBackend::open_existing(&srv.dir.join("library.sqlite").to_string_lossy())
+            .expect("open existing library");
+        let rt = srv.server.ui_selection().cite_runtime();
+        let fmt = AppFormatter {
+            rt,
+            hint_style: String::new(),
+            settings_file: None,
+            sessions: Arc::clone(&sessions),
+        };
+        let f2 = wire_field_for("f2", "c2", "BBBBBBB2");
+        let wires: Vec<WireField> = serde_json::from_value(json!([f1, f2])).unwrap();
+        let input = prepare_document_input(&db, &fmt, &prefs, wires)
+            .expect("prepare_document_input")
+            .expect("some input");
+        let out = fmt
+            .format_document(
+                "prep-doc",
+                &input.style_id,
+                &input.locale,
+                &input.citations,
+                &input.csl_by_id,
+                &input.uncited,
+                &input.omitted,
+                &input.custom,
+            )
+            .expect("incremental format after prepare");
+        assert_eq!(
+            sessions.take_ops(),
+            vec![SessionOp {
+                kind: "update-one",
+                modified_items: 0,
+                added_items: 1,
+            }]
+        );
+        let bib = out.bibliography.expect("bibliography");
+        assert_eq!(bib.all.len(), 2);
+
+        // Only `{ docId, prefs: "<xml>", fields: [...] }` is accepted.
+        for bad in [
+            json!({ "prefs": prefs, "fields": [] }),
+            json!({ "docId": "x", "prefs": { "styleId": "apa" }, "fields": [] }),
+            json!({ "docId": "x", "prefs": prefs }),
+            json!({ "docId": "x", "style": "apa", "items": {} }),
+        ] {
+            let res = srv.post("/zotero-next/integration/prepare", &bad);
+            assert_eq!(res.status, 400, "expected 400 for {bad}: {}", res.text());
+        }
+    }
+
+    #[test]
+    fn real_command_does_not_block_for_long_when_prepare_is_stuck() {
+        let rt = CiteRuntime::new();
+        let sessions = Arc::new(IntegrationSessions::default());
+        let key = integration_session_key("busy-doc", "vancouver", None);
+        // Simulate an in-flight background prepare that does not finish quickly.
+        assert!(sessions.try_begin_prepare(&key));
+        let fmt = AppFormatter {
+            rt: &rt,
+            hint_style: String::new(),
+            settings_file: None,
+            sessions: Arc::clone(&sessions),
+        };
+        let items = BTreeMap::from([csl("i1", "Busy doc paper")]);
+        let citations = [citation("c1~0", &["i1"])];
+        let start = Instant::now();
+        let out = fmt
+            .format_document("busy-doc", "vancouver", "", &citations, &items, &[], &[], &BTreeMap::new())
+            .expect("should fall back to format_document_once");
+        let elapsed = start.elapsed();
+        assert!(runs_to_plain(&out.citations["c1~0"]).contains('1'));
+        assert!(elapsed >= PREPARE_WAIT_TIMEOUT, "{elapsed:?}");
+        assert!(elapsed < PREPARE_WAIT_TIMEOUT + Duration::from_secs(2), "{elapsed:?}");
+        // Clean up the simulated active entry.
+        sessions.lock_inner().active.remove(&key);
+    }
+
+    #[test]
+    #[ignore]
+    fn app_formatter_kept_session_timing() {
+        let mut rng = Rng(7);
+        let surnames = ["Smith", "Jones", "Brown", "Patel", "Garcia", "Chen", "Okafor", "Novak"];
+        let dir = std::env::temp_dir().join(format!("zn-prep-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite").to_string_lossy().into_owned();
+        let db = RusqliteBackend::open_library(&db_path).expect("open temp library");
+        let mut item_keys = Vec::with_capacity(120);
+        for i in 0..120 {
+            let key = format!("IT{i:06}");
+            let fam = surnames[i % surnames.len()];
+            let year = 2000 + (i / 16) as i64;
+            item(
+                &db,
+                &key,
+                json!({
+                    "itemType": "journalArticle",
+                    "title": format!("Study {i}"),
+                    "creators": [{ "creatorType": "author", "firstName": format!("A{}", i % 3), "lastName": fam }],
+                    "publicationTitle": "Journal of Tests",
+                    "volume": format!("{}", i % 40 + 1),
+                    "pages": format!("{}-{}", i + 1, i + 9),
+                    "date": format!("{year}")
+                }),
+            );
+            item_keys.push(key);
+        }
+        let base_fields: Vec<WireField> = (0..200)
+            .map(|c| {
+                let n = 1 + rng.usize(3);
+                let mut chosen: Vec<&str> = (0..n).map(|_| item_keys[rng.usize(120)].as_str()).collect();
+                chosen.dedup();
+                let code = json!({
+                    "citationID": format!("c{c}"),
+                    "properties": {},
+                    "citationItems": chosen.iter().map(|k| json!({
+                        "id": k,
+                        "uris": [format!("http://zotero.org/users/local/0/items/{k}")]
+                    })).collect::<Vec<_>>(),
+                    "schema": zn_zport::integration::CITATION_SCHEMA
+                });
+                WireField {
+                    id: format!("f{c}"),
+                    code: format!("ADDIN ZOTERO_ITEM CSL_CITATION {code}"),
+                    text: String::new(),
+                    note_index: Some(0),
+                    note_type: Some(0),
+                    adjacent: None,
+                }
+            })
+            .collect();
+
+        let rt = Arc::new(CiteRuntime::new());
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let run_step = |fmt: &AppFormatter<'_>, prefs: &str, fields: &[WireField]| -> (f64, FormatDocumentOutput) {
+            let input = prepare_document_input(&db, fmt, prefs, fields.to_vec())
+                .expect("prepare_document_input")
+                .expect("some input");
+            let t = Instant::now();
+            let out = fmt
+                .format_document(
+                    "bench-doc",
+                    &input.style_id,
+                    &input.locale,
+                    &input.citations,
+                    &input.csl_by_id,
+                    &input.uncited,
+                    &input.omitted,
+                    &input.custom,
+                )
+                .expect("format");
+            (ms(t), out)
+        };
+        let mk_field = |id: &str, cid: &str, key: &str| -> WireField {
+            serde_json::from_value(wire_field_for(id, cid, key)).unwrap()
+        };
+
+        for style in ["vancouver", "apa"] {
+            let prefs = build_prefs_xml(&default_prefs(style, "en-US"), None);
+            let sessions = Arc::new(IntegrationSessions::default());
+            let kept = AppFormatter {
+                rt: &rt,
+                hint_style: String::new(),
+                settings_file: None,
+                sessions: Arc::clone(&sessions),
+            };
+            let key = integration_session_key("bench-doc", style, Some("en-US"));
+
+            // Background prepare (measure wall time until ready).
+            let t_prep = Instant::now();
+            assert!(prepare_session(
+                Arc::clone(&rt),
+                Arc::clone(&sessions),
+                Some(db_path.clone()),
+                "bench-doc".to_owned(),
+                prefs.clone(),
+                base_fields.clone(),
+            ));
+            while !sessions.has_record(&key) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let prep_ms = ms(t_prep);
+            let _ = sessions.take_ops();
+
+            // 1. First insert after prepare (at end).
+            let mut fields = base_fields.clone();
+            fields.push(mk_field("fn1", "new1", &item_keys[7]));
+            let (first_ms, got1) = run_step(&kept, &prefs, &fields);
+            let ops1 = sessions.take_ops();
+            let (full_ms, want1) = {
+                let once = formatter(&rt, "");
+                let input = prepare_document_input(&db, &once, &prefs, fields.clone()).unwrap().unwrap();
+                let t = Instant::now();
+                let out = once.format_document("", &input.style_id, &input.locale, &input.citations, &input.csl_by_id, &input.uncited, &input.omitted, &input.custom).unwrap();
+                (ms(t), out)
+            };
+            assert_eq!(output_snapshot(&got1), output_snapshot(&want1));
+
+            // 2. Second insert at start.
+            let mut f_start = fields.clone();
+            f_start.insert(0, mk_field("fns", "news", &item_keys[5]));
+            let (start_ms, _) = run_step(&kept, &prefs, &f_start);
+            let ops_start = sessions.take_ops();
+
+            // 3. Second insert in middle (re-open? No, first revert? Use a fresh step right after start!).
+            let mid = f_start.len() / 2;
+            let mut f_mid = f_start.clone();
+            f_mid.insert(mid, mk_field("fnm", "newm", &item_keys[9]));
+            let (mid_ms, _) = run_step(&kept, &prefs, &f_mid);
+            let ops_mid = sessions.take_ops();
+
+            // 4. Second insert at end.
+            let mut f_end = f_mid.clone();
+            f_end.push(mk_field("fne", "newe", &item_keys[11]));
+            let (end_ms, _) = run_step(&kept, &prefs, &f_end);
+            let ops_end = sessions.take_ops();
+
+            println!(
+                "AppFormatter {style:10} full {full_ms:6.1} | prepare {prep_ms:6.1} | 1st {first_ms:5.1} ({:?}) | start {start_ms:5.1} ({:?}) | mid {mid_ms:5.1} ({:?}) | end {end_ms:5.1} ({:?})",
+                ops1[0].kind, ops_start[0].kind, ops_mid[0].kind, ops_end[0].kind
+            );
+        }
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

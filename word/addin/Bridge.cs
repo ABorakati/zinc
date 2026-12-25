@@ -36,7 +36,7 @@ namespace ZoteroNext.Word
         }
 
         /// <summary>doc.* methods that change the document: the cursor watcher reads the cursor again after them.</summary>
-        static readonly HashSet<string> Writes = new HashSet<string> { "doc.insert", "doc.set", "doc.setMany", "doc.delete", "doc.unlink", "doc.convert", "doc.setPrefs", "doc.end" };
+        static readonly HashSet<string> Writes = new HashSet<string> { "doc.addCitation", "doc.insert", "doc.set", "doc.setMany", "doc.delete", "doc.unlink", "doc.convert", "doc.setPrefs", "doc.end" };
 
         public object Call(string method, Dictionary<string, object> p)
         {
@@ -100,6 +100,11 @@ namespace ZoteroNext.Word
                 case "doc.fields": return _doc.Fields(Json.Bool(p, "checkTracked"));
                 case "doc.signature": return _doc.Signature();
                 case "doc.cursor": return _doc.Cursor();
+                case "doc.addCitation": return _doc.AddCitation(p);
+                case "doc.ask": return Json.Map("yes", WordDoc.Ask(Json.Str(p, "message", "")));
+                case "doc.prepare": return _doc.Prepare();
+                case "doc.cancelPrepare": return _doc.CancelPrepare();
+                case "doc.prepareStatus": return _doc.PrepareStatus();
                 case "doc.insert": return _doc.InsertField(p);
                 case "doc.set": return _doc.SetField(p);
                 case "doc.setMany": return _doc.SetFields(p);

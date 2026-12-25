@@ -31,7 +31,10 @@ import {
 	type ParsedField,
 	type Run,
 	CITATION_SCHEMA,
+	LIST_KEPT_KEY,
+	LIST_TEXT_KEY,
 	buildBiblCode,
+	listFingerprint,
 	buildItemCode,
 	buildPrefsXml,
 	defaultPrefs,
@@ -83,6 +86,8 @@ export interface FieldInfo {
 	/** The field code holds tracked changes of its own (an earlier rewrite made with Track Changes on): `code` is how it
 	 * reads with them accepted, and the next refresh rewrites it untracked so the old JSON leaves the document. */
 	tracked?: boolean;
+	/** The field result holds tracked changes (or a bibliography holds tracked paragraph formatting to rebuild). */
+	resultTracked?: boolean;
 	/** Which text the field sits in (body, a table cell, a frame, one note), from a host whose story positions do not tell
 	 * them apart (LibreOffice): fields of different containers never touch. Hosts that send none compare as equal. */
 	container?: string;
@@ -155,6 +160,8 @@ export interface RefreshReport {
 	unreadable?: UnreadableField[];
 	/** true when a slow automatic update (>15 s) suggests offering to turn off automatic updates for this document */
 	suggestDelayUpdates?: boolean;
+	/** true when a reference list edited by hand was left as it is */
+	listKept?: boolean;
 }
 
 /** A damaged field, as doc.select takes it. */
@@ -250,6 +257,9 @@ const DEFAULT_STYLE = "vancouver";
 /** Notice written into the bibliography on the first delayed edit after the document was up to date (Zotero's wording). */
 export const DELAYED_BIBLIOGRAPHY_NOTICE = "Bibliography is not up to date. Click Refresh in Zinc to update it.";
 
+const LIST_QUESTION =
+	"The reference list was edited by hand. Do you want to keep your changes?\n\nIf you keep them, the list gets no new references until you Refresh.";
+
 /** Elapsed time (ms) for an automatic update before suggesting turning off automatic updates (Zotero: 15 s). */
 export const DELAY_PROMPT_TIMEOUT_MS = 15_000;
 
@@ -341,6 +351,9 @@ export class App {
 	delayPromptTimeoutMs: number = DELAY_PROMPT_TIMEOUT_MS;
 	/** Optional UI callback fired when a slow automatic update suggests turning off automatic updates. */
 	onSuggestDelayUpdates?: (docName: string) => void;
+	/** Asks whether to keep a reference list the user edited (true) or replace it. "leave" skips prompting and keeps
+	 * the list untouched (used by non-interactive agent tools); undefined asks the host (doc.ask) when supported. */
+	askKeepList?: (() => boolean | Promise<boolean>) | "leave";
 	/** Optional UI callback fired by every full format of the document with its damaged fields (none: an empty list). */
 	onUnreadable?: (fields: UnreadableField[]) => void;
 	/** Names the undo records of the edits, for a caller that names them itself (the agent tools: "Zinc: <tool>"). */
@@ -786,8 +799,12 @@ export class App {
 		const writes: Record<string, unknown>[] = [];
 		for (const b of bibls) {
 			if (normFieldText(b.text) === normFieldText(DELAYED_BIBLIOGRAPHY_NOTICE)) continue;
+			// the notice is not an edit of the list: the code stops saying what the list read like
+			const data = b.parsed?.kind === "bibl" && LIST_TEXT_KEY in b.parsed.data ? { ...b.parsed.data } : null;
+			if (data) delete data[LIST_TEXT_KEY];
 			writes.push({
 				ref: { story: b.story, idx: b.idx, kind: "bibl" },
+				...(data ? { code: buildBiblCode(data) } : {}),
 				runs: [{ t: DELAYED_BIBLIOGRAPHY_NOTICE }],
 			});
 		}
@@ -832,6 +849,11 @@ export class App {
 				};
 			});
 		}
+		// an existing document, the items in the library: Zinc can do the whole insert itself (body, footnotes, endnotes, and note styles)
+		if (st.prefs && !opts.at && !opts.citationID) {
+			const done = await this.insertThroughZinc(picks, st, f);
+			if (done) return done;
+		}
 		const startedAt = this.now();
 		const expect = await this.beforeRead();
 		const fields = await this.readFields({ checkTracked: true });
@@ -853,6 +875,62 @@ export class App {
 				startedAt,
 			});
 		});
+	}
+
+	/** Set once a host said it has no doc.addCitation (Office.js, LibreOffice, the demo): not asked again. */
+	private noZincInsert = false;
+	private preparedAt = -Infinity;
+
+	/** The user turned to the search box: the add-in does now what Word only does slowly the first time (doc.prepare). */
+	prepareInsert(): void {
+		if (this.noZincInsert || this.now() - this.preparedAt < 30_000) return;
+		this.preparedAt = this.now();
+		void this.host.call("doc.prepare").catch(() => { });
+	}
+
+	/** Stop an unfinished early-start prepare (e.g. when focus returns to the Word document). */
+	cancelPrepare(): void {
+		if (this.noZincInsert) return;
+		void this.host.call("doc.cancelPrepare").catch(() => { });
+	}
+
+	/**
+	 * The insert as Zinc does it for every word processor it serves (doc.addCitation: the add-in only carries out Zinc's
+	 * commands). Null when the add-in or Zinc cannot, with the document untouched: the sidebar then inserts itself.
+	 */
+	private async insertThroughZinc(picks: Pick[], st: DocState, f: AppFormatter): Promise<RefreshReport | null> {
+		// only library items: an embedded copy or a group library's item keeps its own address, which Zinc would replace
+		if (this.noZincInsert || picks.some((p) => !p.key || !p.inLibrary || p.uris.some((u) => u.includes("/groups/")))) return null;
+		const items = picks.map((p) => ({
+			key: p.key,
+			locator: p.locator,
+			label: p.label,
+			prefix: p.prefix,
+			suffix: p.suffix,
+			suppressAuthor: p.suppressAuthor,
+		}));
+		let r: { ok: boolean; citations?: number; bibliographies?: number; updated?: number };
+		try {
+			r = await this.host.call("doc.addCitation", { name: this.undoName ?? "Insert citation", citation: { items } });
+		} catch (e) {
+			// any other failure may have left the citation in the document: inserting again would add it twice
+			if (!/unknown method/i.test(String(e))) throw e;
+			this.noZincInsert = true;
+			return null;
+		}
+		if (!r.ok) return null;
+		// Zinc wrote past this sidebar's formatting session: its next request sends the whole document again
+		await f.close(this.sessionId(st)).catch(() => { });
+		this.labelCache = null;
+		this.delayedDirtyDocs.delete(this.docKey(st));
+		return {
+			citations: r.citations ?? 0,
+			updated: r.updated ?? 0,
+			bibliographies: r.bibliographies ?? (st.prefs?.hasBibliography ? 1 : 0),
+			missing: [],
+			style: styleUrlToId(st.prefs!.styleId),
+			changed: ["item#new:zinc"],
+		};
 	}
 
 	/**
@@ -1610,6 +1688,7 @@ export class App {
 						!changedIds.has(eid) &&
 						!touched &&
 						!f.tracked &&
+						!f.resultTracked &&
 						!!f.parsed.data.properties.formattedCitation &&
 						!isDelayedFormatted(f.parsed.data.properties.formattedCitation)
 					)
@@ -1624,6 +1703,39 @@ export class App {
 				pausedMs += this.now() - p0;
 			}
 			const editedSet = new Set(edited);
+			// the reference list: one the user edited is asked about before it is replaced. "keep": the user said so, now or
+			// before; "leave": nobody can be asked, so the text stays and the question stays open
+			const lists = new Map<DocField, "keep" | "leave">();
+			const listPlain = out.bibliography?.runs.map((r) => r.t).join("") ?? "";
+			for (const b of out.bibliography ? bibls : []) {
+				const data = b.parsed.data;
+				// the editor's Save is the user asking for another list, and so is a Refresh
+				if (LIST_KEPT_KEY in data && mode !== "refresh" && !opts.bibCodes?.has(b)) {
+					lists.set(b, "keep");
+					continue;
+				}
+				const written = data[LIST_TEXT_KEY];
+				const now = listFingerprint(b.text);
+				if (typeof written !== "string" || now === null || now === written || now === listFingerprint(listPlain)) continue;
+				if (opts.onModified === "overwrite") continue;
+				if (this.askKeepList === "leave") lists.set(b, "leave");
+				else if (this.askKeepList) {
+					const p0 = this.now();
+					if (await this.askKeepList()) lists.set(b, "keep");
+					pausedMs += this.now() - p0;
+				} else {
+					const p0 = this.now();
+					try {
+						const ans = await this.host.call<{ yes?: boolean }>("doc.ask", { message: LIST_QUESTION });
+						if (ans?.yes) lists.set(b, "keep");
+					} catch (e) {
+						// Hosts without doc.ask (mock, Office.js, LibreOffice) leave the edited list untouched.
+						if (!/unknown method/i.test(String(e))) throw e;
+						lists.set(b, "leave");
+					}
+					pausedMs += this.now() - p0;
+				}
+			}
 
 			await this.beginEdit({ name: "Refresh citations" });
 			try {
@@ -1645,7 +1757,7 @@ export class App {
 
 					// Stage 1 (FORCE_CITATIONS_FALSE): on an incremental session update during insert/edit/delete,
 					// skip untouched citations whose formatted text, noteIndex and URIs did not change.
-					if (mode === "edit" && changedIds !== null && !changedIds.has(eid) && !isTouched && !f.tracked && !wasDelayed) {
+					if (mode === "edit" && changedIds !== null && !changedIds.has(eid) && !isTouched && !f.tracked && !f.resultTracked && !wasDelayed) {
 						const uriReplaced = curData.citationItems.some((ci) => !!resolved.get(ci)?.replacedFrom);
 						if (!uriReplaced && origProps.noteIndex === dc.noteIndex && !!origProps.formattedCitation) continue;
 					}
@@ -1663,7 +1775,7 @@ export class App {
 					// Cold-session Stage 1 (FORCE_CITATIONS_FALSE when no prior formatter session existed, e.g. first
 					// insert into an opened Zotero document): skip untouched citations whose visible citation, noteIndex,
 					// hand-edit state and URIs are unchanged, without rewriting their embedded itemData.
-					if (mode === "edit" && changedIds === null && !isTouched && !f.tracked && !textChanged && !keepEdit && !(wasFrozen && !frozen)) {
+					if (mode === "edit" && changedIds === null && !isTouched && !f.tracked && !f.resultTracked && !textChanged && !keepEdit && !(wasFrozen && !frozen)) {
 						const uriReplaced = curData.citationItems.some((ci) => !!resolved.get(ci)?.replacedFrom);
 						if (!uriReplaced && origProps.noteIndex === dc.noteIndex) continue;
 					}
@@ -1700,7 +1812,7 @@ export class App {
 					const writeCode = codeChanged || !!f.tracked;
 					// tracked changes can live in the field result as well as the code (WordDoc.cs ScanStory), so a
 					// tracked non-frozen field rewrites both; an edit that cleared dontUpdate resets any hand-styled text.
-					const writeRuns = !frozen && (forceResetText || textChanged || !!f.tracked || wasFrozen);
+					const writeRuns = !frozen && (forceResetText || textChanged || !!f.tracked || !!f.resultTracked || wasFrozen);
 					if (!writeCode && !writeRuns) continue;
 					writes.push({
 						ref: { story: f.story, idx: f.idx, kind: "item", cid: origData.citationID },
@@ -1721,21 +1833,35 @@ export class App {
 					const plain = bib.runs.map((r) => r.t).join("");
 					const withStyle = setStyleFormat && !styleFormatSent;
 					const newCode = bibCodes?.get(b);
-					const writeCode = !!b.tracked || newCode !== undefined;
+					const held = lists.get(b);
+					// what the code is to say: that the list is kept, or what the list now reads like
+					const data = { ...b.parsed.data };
+					if (held === "keep") data[LIST_KEPT_KEY] = true;
+					else if (!held) {
+						delete data[LIST_KEPT_KEY];
+						const print = listFingerprint(plain);
+						if (print) data[LIST_TEXT_KEY] = print;
+						else delete data[LIST_TEXT_KEY];
+					}
+					if (held) report.listKept = true;
+					const inWord = parseFieldCode(b.code);
+					const writeCode = !!b.tracked || newCode !== undefined || !jsonEqual(inWord?.kind === "bibl" ? inWord.data : null, data);
 					const textChanged = normFieldText(plain) !== normFieldText(b.text);
 					const writeRuns =
-						textChanged ||
-						!!b.tracked ||
-						withStyle ||
-						!!opts.forceBib ||
-						bibChanged === true ||
-						(newCode !== undefined && bibChanged === undefined);
+						!held &&
+						(textChanged ||
+							!!b.tracked ||
+							!!b.resultTracked ||
+							withStyle ||
+							!!opts.forceBib ||
+							bibChanged === true ||
+							(newCode !== undefined && bibChanged === undefined));
 					if (!writeCode && !writeRuns) continue;
 					const item: Record<string, unknown> = {
 						ref: { story: b.story, idx: b.idx, kind: "bibl" },
 						// a code left as old + new by a tracked rewrite is written back as it reads with the changes accepted;
-						// saveBibliography passes the new code in bibCodes so code and result go in one write
-						...(writeCode ? { code: newCode ?? b.code } : {}),
+						// saveBibliography's changes are in b.parsed.data, so code and result go in one write
+						...(writeCode ? { code: buildBiblCode(data) } : {}),
 					};
 					if (writeRuns) {
 						// every entry left out: the field is emptied rather than left showing the old text
