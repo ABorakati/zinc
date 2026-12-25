@@ -403,14 +403,11 @@ mod tests {
         );
 
         let all_releases = parse_changelog_releases(CHANGELOG_MD, usize::MAX);
-        let v070 = releases
+        // Not from `releases`: every newer release pushes 0.7.0 further out of the recent ones.
+        let v070 = all_releases
             .iter()
             .find(|r| r.version == "0.7.0")
-            .expect("recent_release_notes() must include 0.7.0");
-        assert!(
-            all_releases.iter().any(|r| r.version == "0.7.0"),
-            "embedded CHANGELOG.md must include 0.7.0"
-        );
+            .expect("embedded CHANGELOG.md must include 0.7.0");
         assert_eq!(v070.date.as_deref(), Some("2026-12-21"));
         let v070_added = v070
             .groups
