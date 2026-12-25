@@ -31,8 +31,8 @@ use zn_db::db::{
     },
     items::{
         ChildSummary, CreateItemOptions, DeletedItemChange, ItemDetail, ItemGroup, ItemSummary,
-        ListOptions, create_item, get_item_detail, list_item_groups, list_items, patch_item,
-        set_items_deleted as db_set_items_deleted,
+        ListOptions, create_item, get_item_detail, list_item_groups, list_items,
+        list_items_to_end, patch_item, set_items_deleted as db_set_items_deleted,
     },
     libraries::{Library, USER_LIBRARY, library_of_item, list_libraries},
     tags::{TagColor, TagCount, add_tags, get_tag_colors, remove_tags, set_tag_colors},
@@ -1717,7 +1717,7 @@ impl AppState {
                     .name("zn-picker-styles".into())
                     .spawn(move || cite_runtime.ensure_disk_styles_loaded());
             }
-            state.spawn_background_hydration();
+            state.spawn_background_hydration(false);
         } else {
             state.sync_plugins_ui();
             state.reload_all_sync();
@@ -7939,7 +7939,7 @@ pub fn evaluate_saved_search(def: &SavedSearchDef, items: &[ItemSummary]) -> Vec
         .collect()
 }
 
-/// `list_items` caps one request at 1,000 rows, so full loads walk the view in pages.
+/// The most rows one `list_items` request returns.
 const ITEM_PAGE_SIZE: i64 = 1000;
 /// First synchronous page when the rest of the view is loaded in the background.
 #[cfg(not(target_arch = "wasm32"))]
@@ -7953,45 +7953,18 @@ const BG_HYDRATE_FIRST_BATCH_ITEMS: i64 = FIRST_PAGE_ITEMS;
 #[cfg(not(target_arch = "wasm32"))]
 const BG_HYDRATE_BATCH_ITEMS: usize = 15_000;
 
-/// Walk the view described by `opts` page by page, handing each page (with its starting row and
-/// the reported total) to `on_page`; stop early when it returns `false`. Returns the reported
-/// total, or `None` when the first page fails. A failing later page ends the walk quietly.
-fn list_item_pages(
-    db: &dyn SqlBackend,
-    opts: &mut ListOptions,
-    mut on_page: impl FnMut(i64, Vec<ItemSummary>, i64) -> bool,
-) -> Option<i64> {
-    opts.limit = Some(ITEM_PAGE_SIZE);
-    let mut total = 0i64;
-    let mut offset = 0i64;
-    loop {
-        opts.offset = Some(offset);
-        let page = match list_items(db, opts) {
-            Ok(p) => p,
-            Err(_) if offset > 0 => return Some(total),
-            Err(_) => return None,
-        };
-        total = page.total;
-        let n = page.items.len() as i64;
-        if !on_page(offset, page.items, total) {
-            return Some(total);
-        }
-        offset += n;
-        if n == 0 || offset >= total {
-            return Some(total);
-        }
-    }
-}
-
 /// Load every item of the view described by `opts` (all pages). Returns the items and the
 /// reported total, or `None` when the first page fails. A failing later page keeps what loaded.
 fn list_all_items(db: &dyn SqlBackend, opts: &mut ListOptions) -> Option<(Vec<ItemSummary>, i64)> {
+    opts.offset = Some(0);
     let mut items: Vec<ItemSummary> = Vec::new();
-    let total = list_item_pages(db, opts, |_, page, _| {
-        items.extend(page);
+    let mut total = 0;
+    let read = list_items_to_end(db, opts, |page| {
+        total = page.total;
+        items.extend(page.items);
         true
-    })?;
-    Some((items, total))
+    });
+    (read.is_ok() || !items.is_empty()).then_some((items, total))
 }
 
 /// The keys of every item of the view described by `opts`. Unlike [`list_all_items`] a failed

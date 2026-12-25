@@ -882,6 +882,9 @@ fn summarize(db: &dyn SqlBackend, rows: &[SqlRow]) -> CoreResult<Vec<ItemSummary
     Ok(out)
 }
 
+/// The most items that one request returns.
+const MAX_PAGE: i64 = 1000;
+
 fn attach_creators(db: &dyn SqlBackend, items: &mut [ItemSummary]) -> CoreResult<()> {
     if items.is_empty() {
         return Ok(());
@@ -984,19 +987,15 @@ fn attach_fields(
     Ok(())
 }
 
-pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemList> {
+/// The bare rows of the listing: `limit` of them (all when negative) from row `offset` on.
+fn list_rows(
+    db: &dyn SqlBackend,
+    opts: &ListOptions,
+    f: &FilterSql,
+    limit: i64,
+    offset: i64,
+) -> CoreResult<Vec<SqlRow>> {
     let (order_by, extra_terms) = list_order(opts)?;
-    let f = build_filter(db, opts)?;
-    let mut field_names: Vec<&'static str> = Vec::with_capacity(opts.fields.len());
-    for raw_field in &opts.fields {
-        let Some(c) = canonical_field(raw_field) else {
-            return Err(CoreError::http(400, format!("invalid field: {raw_field}")));
-        };
-        field_names.push(c);
-    }
-
-    let limit = opts.limit.unwrap_or(50).clamp(1, 1000);
-    let offset = opts.offset.unwrap_or(0).max(0);
     let sort_key = opts.sort.as_deref().unwrap_or("dateAdded");
     let dir = opts.dir.as_deref().unwrap_or("desc").to_ascii_lowercase();
 
@@ -1040,26 +1039,27 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
         );
         db.query_rows(&sql, &params)
     };
-    let rows = match page(ordered_from.as_deref().unwrap_or(f.from.as_str())) {
-        Ok(rows) => rows,
+    match page(ordered_from.as_deref().unwrap_or(f.from.as_str())) {
         // SQLite can reject a forced index with "no query solution". Retry with `f.from`.
-        Err(_) if ordered_from.is_some() => page(f.from.as_str())?,
-        Err(e) => return Err(e),
-    };
+        Err(_) if ordered_from.is_some() => page(f.from.as_str()),
+        rows => rows,
+    }
+}
 
-    // A short page proves the exact count unless the offset skipped to or past the end.
-    let total = if f.expensive && rows.len() < limit as usize && (offset == 0 || !rows.is_empty()) {
-        offset + rows.len() as i64
-    } else {
-        let sql = format!(
-            "SELECT count(*) AS n FROM {} WHERE {}",
-            f.from, f.where_sql
-        );
-        let rows = db.query_rows(&sql, &f.params)?;
-        rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0)
-    };
-
-    let mut items = summarize(db, &rows)?;
+/// The items for `rows`, with the fields, creators and tags that `opts` asks for.
+fn items_from_rows(
+    db: &dyn SqlBackend,
+    opts: &ListOptions,
+    rows: &[SqlRow],
+) -> CoreResult<Vec<ItemSummary>> {
+    let mut field_names: Vec<&'static str> = Vec::with_capacity(opts.fields.len());
+    for raw_field in &opts.fields {
+        let Some(c) = canonical_field(raw_field) else {
+            return Err(CoreError::http(400, format!("invalid field: {raw_field}")));
+        };
+        field_names.push(c);
+    }
+    let mut items = summarize(db, rows)?;
     let mut inc = HashSet::new();
     for x in &opts.include {
         if x != "creators" && x != "tags" {
@@ -1075,7 +1075,52 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
     if inc.contains("tags") {
         attach_tags(db, &mut items)?;
     }
+    Ok(items)
+}
+
+pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemList> {
+    let f = build_filter(db, opts)?;
+    let limit = opts.limit.unwrap_or(50).clamp(1, MAX_PAGE);
+    let offset = opts.offset.unwrap_or(0).max(0);
+    let rows = list_rows(db, opts, &f, limit, offset)?;
+
+    // A short page proves the exact count unless the offset skipped to or past the end.
+    let total = if f.expensive && rows.len() < limit as usize && (offset == 0 || !rows.is_empty()) {
+        offset + rows.len() as i64
+    } else {
+        let sql = format!(
+            "SELECT count(*) AS n FROM {} WHERE {}",
+            f.from, f.where_sql
+        );
+        let rows = db.query_rows(&sql, &f.params)?;
+        rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0)
+    };
+
+    let items = items_from_rows(db, opts, &rows)?;
     Ok(ItemList { total, items })
+}
+
+/// Every item of the listing from `opts.offset` on, handed to `on_page` in pages of up to 1,000
+/// with the total of the listing. Stops when `on_page` returns `false`.
+///
+/// Searches and sorts once. Paging through [`list_items`] does both again for every page, and
+/// counts the matches each time. `on_page` is not called when there is no item from there on.
+pub fn list_items_to_end(
+    db: &dyn SqlBackend,
+    opts: &ListOptions,
+    mut on_page: impl FnMut(ItemList) -> bool,
+) -> CoreResult<()> {
+    let f = build_filter(db, opts)?;
+    let offset = opts.offset.unwrap_or(0).max(0);
+    let rows = list_rows(db, opts, &f, -1, offset)?;
+    let total = offset + rows.len() as i64;
+    for rows in rows.chunks(MAX_PAGE as usize) {
+        let items = items_from_rows(db, opts, rows)?;
+        if !on_page(ItemList { total, items }) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- item detail & related
@@ -3526,6 +3571,17 @@ mod tests {
                             assert_eq!(one.total, all.total, "{mode} {q:?} {sort} {dir} @{n}");
                             assert_eq!(one.items[0].key, *key, "{mode} {q:?} {sort} {dir} @{n}");
                             assert_eq!(item_index(&db, key, &base).unwrap(), n as i64, "{mode} {q:?} {sort} {dir}");
+                        }
+                        for n in [0, 1, keys.len(), keys.len() + 3] {
+                            let mut rest = Vec::new();
+                            let from = ListOptions { offset: Some(n as i64), ..base.clone() };
+                            list_items_to_end(&db, &from, |page| {
+                                assert_eq!(page.total, all.total, "{mode} {q:?} {sort} {dir} from {n}");
+                                rest.extend(page.items.into_iter().map(|i| i.key));
+                                true
+                            })
+                            .unwrap();
+                            assert_eq!(rest, keys[n.min(keys.len())..], "{mode} {q:?} {sort} {dir} from {n}");
                         }
                         let grouped: i64 = list_item_groups(&db, "itemType", None, &base)
                             .unwrap()
