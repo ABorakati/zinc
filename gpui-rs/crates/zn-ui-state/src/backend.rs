@@ -650,6 +650,8 @@ pub(super) struct CiteRuntimeState {
     pub(super) cite_prewarmed_style: Option<String>,
     pub(super) cite_preview_generation: u64,
     pub(super) cite_preview_request: Option<CitePreviewRequest>,
+    pub(super) copy_generation: u64,
+    pub(super) copy_progress_toast: Option<u64>,
     pub(super) universal_picker_seq: u64,
     /// App the open picker was called from (`zn_doc_cite::normalize_app_id`).
     pub(super) universal_picker_app: Option<String>,
@@ -668,6 +670,8 @@ impl Default for CiteRuntimeState {
             cite_prewarmed_style: None,
             cite_preview_generation: 0,
             cite_preview_request: None,
+            copy_generation: 0,
+            copy_progress_toast: None,
             universal_picker_seq: 0,
             universal_picker_app: None,
             foreground_app_fn: None,
