@@ -441,26 +441,55 @@ fn wait_for_full_load(h: &ZnTestHarness, cx: &mut App) {
 }
 
 #[gpui::test]
-fn a_big_library_streams_in_more_than_one_batch(cx: &mut TestAppContext) {
+fn a_big_library_loads_its_first_rows_and_then_only_the_rest(cx: &mut TestAppContext) {
     let fixture = seed_large_library(BIG).expect("seed temp library");
     crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
         let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
         wait_for_full_load(&h, cx);
 
-        // A fresh load of the whole view: group buckets first, then the rows page by page.
+        // A new query shows its first rows and groups. The background load adds only the rest.
         h.state.update(cx, |st, cx| st.set_group_by(GroupBy::ItemType, cx));
         wait_for_full_load(&h, cx);
 
         let st = h.state.read(cx);
         assert_eq!(st.total_items, BIG as i64);
         assert_eq!(st.items.len(), BIG);
-        assert!(
-            st.bg_hydrate_batches > 1,
-            "items arrived in {} batch(es); expected several pages",
-            st.bg_hydrate_batches
-        );
+        assert_eq!(st.bg_hydrate_batches, 1, "the first rows were loaded a second time");
         let sum: i64 = st.groups.iter().map(|g| g.count).sum();
         assert_eq!(sum, BIG as i64, "group counts cover the whole library");
+
+        // The two parts join without a double or a gap, in the order of the view.
+        let mut keys: Vec<&str> = st.items.iter().map(|i| i.key.as_str()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), BIG);
+        assert!(st.items.is_sorted_by_key(|i| &i.item_type));
+    });
+}
+
+/// Deleting an item for good takes it out of the list at once, without a reload.
+#[gpui::test]
+fn an_item_removed_while_the_rest_loads_does_not_lose_the_rest(cx: &mut TestAppContext) {
+    let fixture = seed_large_library(BIG).expect("seed temp library");
+    crate::run_test_app_with_fixture(cx, fixture, |fx, cx| {
+        let h = ZnTestHarness::from_fixture(fx, cx).expect("mount harness");
+        wait_for_full_load(&h, cx);
+        h.state.update(cx, |st, cx| {
+            st.set_group_by(GroupBy::ItemType, cx);
+            // Time for the rest to be read. It is only added to the list after this update.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(st.items.len() < BIG, "the rest is not in the list yet");
+            let gone = st.items.remove(3).key;
+            st.total_items -= 1;
+            let conn = zn_db::db::rusqlite_backend::RusqliteBackend::open_file(&st.db_path);
+            conn.and_then(|db| {
+                db.execute_batch("PRAGMA busy_timeout = 5000")?;
+                db.execute("UPDATE items SET deleted = 1 WHERE key = ?", &[text(&gone)])
+            })
+            .expect("delete the item");
+        });
+        wait_for_full_load(&h, cx);
+        assert_eq!(h.state.read(cx).items.len(), BIG - 1);
     });
 }
 

@@ -179,6 +179,115 @@ pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -
     }
 }
 
+/// What [`load_remaining_rows`] hands over.
+#[cfg(not(target_arch = "wasm32"))]
+enum ListPart {
+    Groups(Vec<ItemGroup>),
+    /// Rows of the view from row `offset` on; from 0 they replace the rows on screen.
+    Rows {
+        offset: usize,
+        items: Vec<ItemSummary>,
+        total: i64,
+    },
+}
+
+/// Load the rows that follow `shown` (how many rows are on screen, and the key of the last one).
+/// Without `shown`, or when the library changed so that the rest no longer follows it, load the
+/// groups and all rows. Stops when `send` returns `false`.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_remaining_rows(
+    db: &dyn SqlBackend,
+    mut opts: ListOptions,
+    group_by: Option<&str>,
+    mut shown: Option<(usize, String)>,
+    mut send: impl FnMut(ListPart) -> bool,
+    cancelled: &impl Fn() -> bool,
+) {
+    // Once for `shown`, and twice in case the library changes during the load.
+    for _ in 0..3 {
+        if let Some((rows, last_key)) = shown.take()
+            && (load_rows_after(db, &mut opts, rows, &last_key, &mut send, cancelled)
+                || cancelled())
+        {
+            return;
+        }
+        if let Some(by) = group_by {
+            let groups = list_item_groups(db, by, opts.dir.as_deref(), &opts)
+                .map(|g| g.groups)
+                .unwrap_or_default();
+            if !send(ListPart::Groups(groups)) {
+                return;
+            }
+        }
+        opts.limit = Some(BG_HYDRATE_FIRST_BATCH_ITEMS);
+        opts.offset = Some(0);
+        let Ok(page) = list_items(db, &opts) else {
+            return;
+        };
+        let (items, total) = (page.items, page.total);
+        let rows = items.len();
+        shown = items.last().map(|last| (rows, last.key.clone()));
+        let done = rows as i64 >= total;
+        if !send(ListPart::Rows {
+            offset: 0,
+            items,
+            total,
+        }) || done
+        {
+            return;
+        }
+    }
+}
+
+/// Load the rows after the first `rows`, the last of which is `last_key`. Returns `false`,
+/// without sending anything, when that item is no longer in this place.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_rows_after(
+    db: &dyn SqlBackend,
+    opts: &mut ListOptions,
+    rows: usize,
+    last_key: &str,
+    send: &mut impl FnMut(ListPart) -> bool,
+    cancelled: &impl Fn() -> bool,
+) -> bool {
+    opts.offset = Some(rows as i64 - 1);
+    let mut follows = false;
+    let mut offset = rows;
+    let mut batch: Vec<ItemSummary> = Vec::new();
+    let mut total = 0;
+    let _ = list_items_to_end(db, opts, |page| {
+        let mut items = page.items.into_iter();
+        if !follows {
+            follows = items.next().is_some_and(|item| item.key == last_key);
+            if !follows {
+                return false;
+            }
+        }
+        total = page.total;
+        batch.extend(items);
+        if batch.len() < BG_HYDRATE_BATCH_ITEMS {
+            return !cancelled();
+        }
+        let start = offset;
+        offset += batch.len();
+        let items = std::mem::take(&mut batch);
+        send(ListPart::Rows {
+            offset: start,
+            items,
+            total,
+        })
+    });
+    // An empty batch right after `rows` says that nothing is left.
+    if follows && (!batch.is_empty() || offset == rows) {
+        send(ListPart::Rows {
+            offset,
+            items: batch,
+            total,
+        });
+    }
+    follows
+}
+
 struct SidebarLoadOptions {
     library_id: i64,
     with_collection_counts: bool,
@@ -381,6 +490,8 @@ impl AppState {
                 self.fulltext_hits.clear();
                 self.fulltext_total = 0;
                 first_detail_loaded = first_detail;
+                #[cfg(not(target_arch = "wasm32"))]
+                let rows_are_new = loaded.is_some();
                 if let Some((items, total)) = loaded {
                     self.total_items = total;
                     self.items = items;
@@ -392,7 +503,7 @@ impl AppState {
                         && self.background_reads_ok()
                         && (self.items.len() as i64) < self.total_items
                     {
-                        self.spawn_background_hydration();
+                        self.spawn_background_hydration(rows_are_new);
                     }
                 }
             }
@@ -871,8 +982,10 @@ impl AppState {
         self.list_load.cancel_hydration();
     }
 
+    /// Load the rest of the view on another thread. With `keep_shown` the rows and groups on
+    /// screen are results of the current query and are not loaded again.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn spawn_background_hydration(&mut self) {
+    pub(super) fn spawn_background_hydration(&mut self, keep_shown: bool) {
         use std::sync::atomic::Ordering;
         if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
             return;
@@ -883,7 +996,12 @@ impl AppState {
         let db_path = self.db_path.clone();
         let lib_id = self.library_id;
         let load_gen = self.list_load.generation;
-        let mut list_opts = self.build_list_options(ITEM_PAGE_SIZE, 0);
+        let shown = self
+            .items
+            .last()
+            .filter(|_| keep_shown)
+            .map(|last| (self.items.len(), last.key.clone()));
+        let list_opts = self.build_list_options(BG_HYDRATE_FIRST_BATCH_ITEMS, 0);
         let group_by_key = self.group_by.api_key();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_for_thread = Arc::clone(&cancel);
@@ -917,109 +1035,34 @@ impl AppState {
                 }
 
                 let _span = TraceSpan::start("bg_items_groups", "");
-                if let Some(by) = group_by_key {
-                    let groups = list_item_groups(&ro_db, by, list_opts.dir.as_deref(), &list_opts)
-                        .map(|g| g.groups)
-                        .unwrap_or_default();
-                    if cancelled()
-                        || tx
-                            .send(BgHydrateMsg::Groups {
+                load_remaining_rows(
+                    &ro_db,
+                    list_opts,
+                    group_by_key,
+                    shown,
+                    |part| {
+                        let msg = match part {
+                            ListPart::Groups(groups) => BgHydrateMsg::Groups {
                                 library_id: lib_id,
                                 load_gen,
                                 groups,
-                            })
-                            .is_err()
-                    {
-                        return;
-                    }
-                }
-                let mut offset = 0i64;
-                let mut first_batch = true;
-                let mut batch_offset = 0usize;
-                let mut batch: Vec<ItemSummary> = Vec::new();
-                let mut last_total = 0i64;
-                loop {
-                    if cancelled() {
-                        return;
-                    }
-                    list_opts.limit = Some(if first_batch {
-                        BG_HYDRATE_FIRST_BATCH_ITEMS
-                    } else {
-                        ITEM_PAGE_SIZE
-                    });
-                    list_opts.offset = Some(offset);
-                    let page = match list_items(&ro_db, &list_opts) {
-                        Ok(p) => p,
-                        Err(_) if offset > 0 => {
-                            if !batch.is_empty() && !cancelled() {
-                                let _ = tx.send(BgHydrateMsg::Page {
-                                    library_id: lib_id,
-                                    load_gen,
-                                    offset: batch_offset,
-                                    items: std::mem::take(&mut batch),
-                                    total: last_total,
-                                });
-                            }
-                            return;
-                        }
-                        Err(_) => return,
-                    };
-                    if cancelled() {
-                        return;
-                    }
-                    let total = page.total;
-                    last_total = total;
-                    let n = page.items.len() as i64;
-                    if first_batch {
-                        first_batch = false;
-                        if tx
-                            .send(BgHydrateMsg::Page {
+                            },
+                            ListPart::Rows {
+                                offset,
+                                items,
+                                total,
+                            } => BgHydrateMsg::Page {
                                 library_id: lib_id,
                                 load_gen,
-                                offset: 0,
-                                items: page.items,
+                                offset,
+                                items,
                                 total,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                        offset += n;
-                        if n == 0 || offset >= total {
-                            return;
-                        }
-                        batch_offset = offset as usize;
-                        continue;
-                    }
-                    if batch.is_empty() {
-                        batch_offset = offset as usize;
-                        let remaining = (total - offset).max(0) as usize;
-                        batch.reserve(remaining.min(BG_HYDRATE_BATCH_ITEMS));
-                    }
-                    batch.extend(page.items);
-                    offset += n;
-                    let done = n == 0 || offset >= total;
-                    if done || batch.len() >= BG_HYDRATE_BATCH_ITEMS {
-                        if !batch.is_empty()
-                            && (cancelled()
-                                || tx
-                                    .send(BgHydrateMsg::Page {
-                                        library_id: lib_id,
-                                        load_gen,
-                                        offset: batch_offset,
-                                        items: std::mem::take(&mut batch),
-                                        total,
-                                    })
-                                    .is_err())
-                        {
-                            return;
-                        }
-                        if done {
-                            return;
-                        }
-                        batch_offset = offset as usize;
-                    }
-                }
+                            },
+                        };
+                        !cancelled() && tx.send(msg).is_ok()
+                    },
+                    &cancelled,
+                );
             });
         if spawned.is_ok() {
             self.list_load.bg_hydrate_rx = Some(rx);
@@ -1033,6 +1076,7 @@ impl AppState {
         let mut groups_changed = false;
         let mut items_changed = false;
         let mut disconnected = false;
+        let mut out_of_step = false;
         if let Some(rx) = self.list_load.bg_hydrate_rx.as_ref() {
             loop {
                 match rx.try_recv() {
@@ -1070,8 +1114,9 @@ impl AppState {
                             } else if offset == self.items.len() {
                                 self.items.extend(items);
                             } else {
-                                // Out of step with what is shown; the next view change reloads.
-                                continue;
+                                // An item was deleted from the list meanwhile.
+                                out_of_step = true;
+                                break;
                             }
                             self.total_items = total;
                             self.bg_hydrate_batches += 1;
@@ -1105,7 +1150,9 @@ impl AppState {
             // The last page is in: a selected item that the list does not hold is hidden.
             self.reconcile_selection(false);
         }
-        if disconnected {
+        if out_of_step {
+            self.spawn_background_hydration(false);
+        } else if disconnected {
             self.list_load.bg_hydrate_rx = None;
         }
         changed
@@ -1543,6 +1590,112 @@ mod tests {
         fn last_insert_rowid(&self) -> CoreResult<i64> {
             self.inner.last_insert_rowid()
         }
+    }
+
+    fn library_with_items(count: usize) -> RusqliteBackend {
+        let db = RusqliteBackend::open_library(":memory:").expect("memory db");
+        for n in 0..count {
+            add_item(&db, &format!("ITEM{n:04}"), "2026-01-01");
+        }
+        db
+    }
+
+    fn add_item(db: &RusqliteBackend, key: &str, added: &str) {
+        db.execute(
+            "INSERT INTO items(key, item_type, title, creators_summary, data, date_added, date_modified, deleted, library_id)
+             VALUES(?1, 'book', ?1, '', '{}', ?2, ?2, 0, 1)",
+            &[SqlValue::Text(key.to_owned()), SqlValue::Text(added.to_owned())],
+        )
+        .expect("add an item");
+    }
+
+    fn keys_of(items: &[ItemSummary]) -> Vec<String> {
+        items.iter().map(|i| i.key.clone()).collect()
+    }
+
+    /// The first 500 rows, then `change`, then the background load. Returns the keys on screen,
+    /// the total, the offsets of the parts that arrived, and whether groups were loaded.
+    fn first_rows_then_rest(
+        db: &RusqliteBackend,
+        change: impl FnOnce(&RusqliteBackend),
+    ) -> (Vec<String>, i64, Vec<usize>, bool) {
+        let opts = ListOptions {
+            library: Some(1),
+            limit: Some(FIRST_PAGE_ITEMS),
+            ..Default::default()
+        };
+        let first = list_items(db, &opts).unwrap();
+        let (mut keys, mut shown_total) = (keys_of(&first.items), first.total);
+        change(db);
+        let shown = Some((keys.len(), keys.last().unwrap().clone()));
+        let (mut offsets, mut groups) = (Vec::new(), false);
+        load_remaining_rows(
+            db,
+            opts,
+            Some("itemType"),
+            shown,
+            |part| {
+                match part {
+                    ListPart::Groups(_) => groups = true,
+                    ListPart::Rows {
+                        offset,
+                        items,
+                        total,
+                    } => {
+                        keys.truncate(offset);
+                        assert_eq!(keys.len(), offset);
+                        keys.extend(keys_of(&items));
+                        shown_total = total;
+                        offsets.push(offset);
+                    }
+                }
+                true
+            },
+            &|| false,
+        );
+        (keys, shown_total, offsets, groups)
+    }
+
+    fn all_keys(db: &RusqliteBackend) -> Vec<String> {
+        let mut opts = ListOptions {
+            library: Some(1),
+            ..Default::default()
+        };
+        keys_of(&list_all_items(db, &mut opts).unwrap().0)
+    }
+
+    #[test]
+    fn the_rest_of_the_list_follows_the_rows_on_screen() {
+        let db = library_with_items(1700);
+        let (keys, total, offsets, groups) = first_rows_then_rest(&db, |_| {});
+        assert_eq!((keys, total), (all_keys(&db), 1700));
+        assert_eq!(offsets, [500], "the first rows were loaded again");
+        assert!(!groups, "the groups were loaded again");
+    }
+
+    #[test]
+    fn a_library_that_changed_after_the_first_rows_is_loaded_from_the_start() {
+        let db = library_with_items(1700);
+        let (keys, total, ..) = first_rows_then_rest(&db, |db| add_item(db, "NEW", "2026-02-01"));
+        assert_eq!(keys[0], "NEW");
+        assert_eq!((keys, total), (all_keys(&db), 1701));
+
+        let (keys, total, ..) = first_rows_then_rest(&db, |db| {
+            db.execute("UPDATE items SET deleted = 1 WHERE key = 'NEW'", &[])
+                .unwrap();
+        });
+        assert_eq!((keys, total), (all_keys(&db), 1700));
+
+        // Everything after the first rows is gone.
+        let kept = all_keys(&db)[..500].to_vec();
+        let (keys, total, ..) = first_rows_then_rest(&db, |db| {
+            db.execute(
+                "UPDATE items SET deleted = 1 WHERE key NOT IN (SELECT value FROM json_each(?))",
+                &[SqlValue::Text(serde_json::to_string(&kept).unwrap())],
+            )
+            .unwrap();
+        });
+        assert_eq!((keys, total), (kept, 500));
     }
 
     #[gpui::test]
