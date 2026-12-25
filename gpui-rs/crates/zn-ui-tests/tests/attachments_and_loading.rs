@@ -489,7 +489,10 @@ fn an_item_removed_while_the_rest_loads_does_not_lose_the_rest(cx: &mut TestAppC
             .expect("delete the item");
         });
         wait_for_full_load(&h, cx);
-        assert_eq!(h.state.read(cx).items.len(), BIG - 1);
+        let st = h.state.read(cx);
+        assert_eq!(st.items.len(), BIG - 1);
+        let sum: i64 = st.groups.iter().map(|g| g.count).sum();
+        assert_eq!(sum, (BIG - 1) as i64, "group counts match the remaining items");
     });
 }
 

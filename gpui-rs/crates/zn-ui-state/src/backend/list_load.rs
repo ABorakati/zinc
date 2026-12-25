@@ -63,6 +63,10 @@ pub(super) struct ListLoadState {
     /// Tells the running background load to stop (set when a newer list load supersedes it).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) bg_hydrate_cancel: Option<Arc<AtomicBool>>,
+    /// True while collection counts loaded by fast first paint are still placeholders and have
+    /// not yet been hydrated in the background or by a full sidebar reload.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) collections_counts_pending: bool,
     pub(super) tags_library_id: Option<i64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) bg_tags_rx: Option<mpsc::Receiver<(i64, Vec<TagCount>, HashSet<String>)>>,
@@ -191,26 +195,47 @@ enum ListPart {
     },
 }
 
-/// Load the rows that follow `shown` (how many rows are on screen, and the key of the last one).
-/// Without `shown`, or when the library changed so that the rest no longer follows it, load the
-/// groups and all rows. Stops when `send` returns `false`.
+/// Snapshot of the rows already on screen before background continuation.
+#[cfg(not(target_arch = "wasm32"))]
+struct ShownPrefix {
+    rows: usize,
+    last_key: String,
+    total: i64,
+    /// SQLite `PRAGMA data_version` read on the same connection right before loading this prefix
+    /// (`None` when the prefix came from a different connection).
+    data_version: Option<i64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn db_data_version(db: &dyn SqlBackend) -> Option<i64> {
+    db.query_rows("PRAGMA data_version", &[])
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| r.get_i64("data_version")))
+}
+
+/// Load the rows that follow `shown`. Without `shown`, or when the library changed so that the
+/// rest no longer follows it (or its total or connection data version shifted), load the groups
+/// and all rows. Stops when `send` returns `false`.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_remaining_rows(
     db: &dyn SqlBackend,
     mut opts: ListOptions,
     group_by: Option<&str>,
-    mut shown: Option<(usize, String)>,
+    mut shown: Option<ShownPrefix>,
     mut send: impl FnMut(ListPart) -> bool,
     cancelled: &impl Fn() -> bool,
 ) {
+    const MAX_ATTEMPTS: usize = 3;
     // Once for `shown`, and twice in case the library changes during the load.
-    for _ in 0..3 {
-        if let Some((rows, last_key)) = shown.take()
-            && (load_rows_after(db, &mut opts, rows, &last_key, &mut send, cancelled)
-                || cancelled())
+    // On the final attempt, load all rows from offset 0 in one consistent query so concurrent
+    // writes cannot leave the list stuck at the first page.
+    for attempt in 0..MAX_ATTEMPTS {
+        if let Some(prefix) = shown.take()
+            && (load_rows_after(db, &mut opts, &prefix, &mut send, cancelled) || cancelled())
         {
             return;
         }
+        let version_before = db_data_version(db);
         if let Some(by) = group_by {
             let groups = list_item_groups(db, by, opts.dir.as_deref(), &opts)
                 .map(|g| g.groups)
@@ -219,6 +244,10 @@ fn load_remaining_rows(
                 return;
             }
         }
+        if attempt + 1 == MAX_ATTEMPTS {
+            load_all_rows_from_start(db, &mut opts, &mut send, cancelled);
+            return;
+        }
         opts.limit = Some(BG_HYDRATE_FIRST_BATCH_ITEMS);
         opts.offset = Some(0);
         let Ok(page) = list_items(db, &opts) else {
@@ -226,7 +255,12 @@ fn load_remaining_rows(
         };
         let (items, total) = (page.items, page.total);
         let rows = items.len();
-        shown = items.last().map(|last| (rows, last.key.clone()));
+        shown = items.last().map(|last| ShownPrefix {
+            rows,
+            last_key: last.key.clone(),
+            total,
+            data_version: version_before,
+        });
         let done = rows as i64 >= total;
         if !send(ListPart::Rows {
             offset: 0,
@@ -239,26 +273,38 @@ fn load_remaining_rows(
     }
 }
 
-/// Load the rows after the first `rows`, the last of which is `last_key`. Returns `false`,
-/// without sending anything, when that item is no longer in this place.
+/// Load the rows after the first `shown.rows`, the last of which is `shown.last_key`. Returns
+/// `false`, without flushing a trailing batch, when that item is no longer in this place, the
+/// total or connection data version changed, or the query failed.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_rows_after(
     db: &dyn SqlBackend,
     opts: &mut ListOptions,
-    rows: usize,
-    last_key: &str,
+    shown: &ShownPrefix,
     send: &mut impl FnMut(ListPart) -> bool,
     cancelled: &impl Fn() -> bool,
 ) -> bool {
-    opts.offset = Some(rows as i64 - 1);
+    debug_assert!(shown.rows > 0);
+    if let Some(expected_ver) = shown.data_version
+        && db_data_version(db) != Some(expected_ver)
+    {
+        return false;
+    }
+    opts.offset = Some(shown.rows as i64 - 1);
     let mut follows = false;
-    let mut offset = rows;
+    let mut offset = shown.rows;
     let mut batch: Vec<ItemSummary> = Vec::new();
     let mut total = 0;
-    let _ = list_items_to_end(db, opts, |page| {
+    let res = list_items_to_end(db, opts, |page| {
         let mut items = page.items.into_iter();
         if !follows {
-            follows = items.next().is_some_and(|item| item.key == last_key);
+            if let Some(expected_ver) = shown.data_version
+                && db_data_version(db) != Some(expected_ver)
+            {
+                return false;
+            }
+            follows = items.next().is_some_and(|item| item.key == shown.last_key)
+                && page.total == shown.total;
             if !follows {
                 return false;
             }
@@ -277,8 +323,11 @@ fn load_rows_after(
             total,
         })
     });
-    // An empty batch right after `rows` says that nothing is left.
-    if follows && (!batch.is_empty() || offset == rows) {
+    if res.is_err() {
+        return false;
+    }
+    // An empty batch right after `shown.rows` says that nothing is left.
+    if follows && !cancelled() && (!batch.is_empty() || offset == shown.rows) {
         send(ListPart::Rows {
             offset,
             items: batch,
@@ -286,6 +335,48 @@ fn load_rows_after(
         });
     }
     follows
+}
+
+/// Load every row from offset 0 in one `list_items_to_end` pass, sending the first page size
+/// first so the list updates promptly.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_all_rows_from_start(
+    db: &dyn SqlBackend,
+    opts: &mut ListOptions,
+    send: &mut impl FnMut(ListPart) -> bool,
+    cancelled: &impl Fn() -> bool,
+) {
+    opts.offset = Some(0);
+    let mut offset = 0usize;
+    let mut batch: Vec<ItemSummary> = Vec::new();
+    let mut total = 0;
+    let res = list_items_to_end(db, opts, |page| {
+        total = page.total;
+        batch.extend(page.items);
+        let want = if offset == 0 {
+            BG_HYDRATE_FIRST_BATCH_ITEMS as usize
+        } else {
+            BG_HYDRATE_BATCH_ITEMS
+        };
+        if batch.len() < want {
+            return !cancelled();
+        }
+        let start = offset;
+        offset += batch.len();
+        let items = std::mem::take(&mut batch);
+        send(ListPart::Rows {
+            offset: start,
+            items,
+            total,
+        })
+    });
+    if res.is_ok() && !cancelled() && (!batch.is_empty() || offset == 0) {
+        send(ListPart::Rows {
+            offset,
+            items: batch,
+            total,
+        });
+    }
 }
 
 struct SidebarLoadOptions {
@@ -297,6 +388,8 @@ struct SidebarLoadOptions {
 
 struct SidebarLoadResult {
     library_id: i64,
+    #[cfg(not(target_arch = "wasm32"))]
+    with_collection_counts: bool,
     libraries: Vec<Library>,
     collections: Vec<Collection>,
     saved_searches: Vec<SavedSearchDef>,
@@ -349,6 +442,8 @@ fn load_sidebar_snapshot(db: &dyn SqlBackend, opts: &SidebarLoadOptions) -> Side
     });
     SidebarLoadResult {
         library_id: opts.library_id,
+        #[cfg(not(target_arch = "wasm32"))]
+        with_collection_counts: opts.with_collection_counts,
         libraries,
         collections,
         saved_searches,
@@ -547,6 +642,10 @@ impl AppState {
         self.libraries = snap.libraries;
         if self.library_id == snap.library_id {
             self.collections = snap.collections;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.list_load.collections_counts_pending = !snap.with_collection_counts;
+            }
             if self
                 .collection_styles
                 .sync_stamps(&self.collections, zn_ops::maintenance::now_ms())
@@ -983,7 +1082,8 @@ impl AppState {
     }
 
     /// Load the rest of the view on another thread. With `keep_shown` the rows and groups on
-    /// screen are results of the current query and are not loaded again.
+    /// screen are results of the current query and are not loaded again, and collection counts
+    /// are skipped unless fast first paint left them pending.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn spawn_background_hydration(&mut self, keep_shown: bool) {
         use std::sync::atomic::Ordering;
@@ -996,11 +1096,17 @@ impl AppState {
         let db_path = self.db_path.clone();
         let lib_id = self.library_id;
         let load_gen = self.list_load.generation;
+        let need_collections = !keep_shown || self.list_load.collections_counts_pending;
         let shown = self
             .items
             .last()
             .filter(|_| keep_shown)
-            .map(|last| (self.items.len(), last.key.clone()));
+            .map(|last| ShownPrefix {
+                rows: self.items.len(),
+                last_key: last.key.clone(),
+                total: self.total_items,
+                data_version: None,
+            });
         let list_opts = self.build_list_options(BG_HYDRATE_FIRST_BATCH_ITEMS, 0);
         let group_by_key = self.group_by.api_key();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1017,7 +1123,7 @@ impl AppState {
                     return;
                 };
 
-                {
+                if need_collections {
                     let _span = TraceSpan::start("bg_collections_counts", "");
                     if let Ok(collections) = list_collections(&ro_db, lib_id) {
                         if cancelled()
@@ -1087,6 +1193,7 @@ impl AppState {
                     }) => {
                         if library_id == self.library_id && self.list_load.is_current(load_gen) {
                             self.collections = collections;
+                            self.list_load.collections_counts_pending = false;
                             changed = true;
                         }
                     }
@@ -1133,7 +1240,13 @@ impl AppState {
             }
         }
         if changed {
-            self.items_revision = self.items_revision.wrapping_add(1);
+            if items_changed || groups_changed {
+                self.items_revision = self.items_revision.wrapping_add(1);
+                // The last page is in: a selected item that the list does not hold is hidden.
+                if items_changed {
+                    self.reconcile_selection(false);
+                }
+            }
             if items_changed {
                 trace_mark(
                     "bg_items_page",
@@ -1147,13 +1260,14 @@ impl AppState {
             } else if groups_changed {
                 trace_mark("bg_groups_ready", &format!("groups={}", self.groups.len()));
             }
-            // The last page is in: a selected item that the list does not hold is hidden.
-            self.reconcile_selection(false);
+        }
+        if disconnected {
+            self.list_load.bg_hydrate_rx = None;
+            self.list_load.bg_hydrate_cancel = None;
         }
         if out_of_step {
+            self.list_load.cancel_hydration();
             self.spawn_background_hydration(false);
-        } else if disconnected {
-            self.list_load.bg_hydrate_rx = None;
         }
         changed
     }
@@ -1627,7 +1741,12 @@ mod tests {
         let first = list_items(db, &opts).unwrap();
         let (mut keys, mut shown_total) = (keys_of(&first.items), first.total);
         change(db);
-        let shown = Some((keys.len(), keys.last().unwrap().clone()));
+        let shown = Some(ShownPrefix {
+            rows: keys.len(),
+            last_key: keys.last().unwrap().clone(),
+            total: first.total,
+            data_version: None,
+        });
         let (mut offsets, mut groups) = (Vec::new(), false);
         load_remaining_rows(
             db,
@@ -1688,7 +1807,7 @@ mod tests {
 
         // Everything after the first rows is gone.
         let kept = all_keys(&db)[..500].to_vec();
-        let (keys, total, ..) = first_rows_then_rest(&db, |db| {
+        let (keys, total, _, groups) = first_rows_then_rest(&db, |db| {
             db.execute(
                 "UPDATE items SET deleted = 1 WHERE key NOT IN (SELECT value FROM json_each(?))",
                 &[SqlValue::Text(serde_json::to_string(&kept).unwrap())],
@@ -1696,6 +1815,7 @@ mod tests {
             .unwrap();
         });
         assert_eq!((keys, total), (kept, 500));
+        assert!(groups, "groups must reload when total changed");
     }
 
     #[gpui::test]

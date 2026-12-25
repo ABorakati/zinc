@@ -393,6 +393,7 @@ struct FilterSql {
     can_use_sort_index: bool,
     unfiltered: bool,
     expensive: bool,
+    has_quick_query: bool,
 }
 
 fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql> {
@@ -539,6 +540,7 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
     };
     let expensive =
         opts.extra_filter.is_some() || (q_nonempty.is_some() && (extended_qmode || indexed_quick));
+    let has_quick_query = q_nonempty.is_some();
     let mut all_params = driver_params;
     all_params.extend(params);
 
@@ -549,6 +551,7 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
         can_use_sort_index,
         unfiltered,
         expensive,
+        has_quick_query,
     })
 }
 
@@ -1055,7 +1058,10 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
     let rows = list_rows(db, opts, &f, limit, offset)?;
 
     // A short page proves the exact count unless the offset skipped to or past the end.
-    let total = if f.expensive && rows.len() < limit as usize && (offset == 0 || !rows.is_empty()) {
+    let total = if (f.expensive || f.has_quick_query)
+        && rows.len() < limit as usize
+        && (offset == 0 || !rows.is_empty())
+    {
         offset + rows.len() as i64
     } else {
         let sql = format!(
@@ -1066,16 +1072,12 @@ pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemLis
         rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0)
     };
 
-    let items = items_from_rows(db, opts, &rows)?;
+    let (field_names, inc) = parse_item_extras(opts)?;
+    let items = items_from_rows(db, &rows, &field_names, &inc)?;
     Ok(ItemList { total, items })
 }
 
-/// The items for `rows`, with the fields, creators and tags that `opts` asks for.
-fn items_from_rows(
-    db: &dyn SqlBackend,
-    opts: &ListOptions,
-    rows: &[SqlRow],
-) -> CoreResult<Vec<ItemSummary>> {
+fn parse_item_extras(opts: &ListOptions) -> CoreResult<(Vec<&'static str>, HashSet<&str>)> {
     let mut field_names: Vec<&'static str> = Vec::with_capacity(opts.fields.len());
     for raw_field in &opts.fields {
         let Some(c) = canonical_field(raw_field) else {
@@ -1083,16 +1085,26 @@ fn items_from_rows(
         };
         field_names.push(c);
     }
-    let mut items = summarize(db, rows)?;
-    let mut inc = HashSet::new();
+    let mut inc = HashSet::with_capacity(opts.include.len());
     for x in &opts.include {
         if x != "creators" && x != "tags" {
             return Err(CoreError::http(400, format!("invalid include: {x}")));
         }
         inc.insert(x.as_str());
     }
+    Ok((field_names, inc))
+}
+
+/// The items for `rows`, with the validated fields, creators and tags that `opts` asks for.
+fn items_from_rows(
+    db: &dyn SqlBackend,
+    rows: &[SqlRow],
+    field_names: &[&'static str],
+    inc: &HashSet<&str>,
+) -> CoreResult<Vec<ItemSummary>> {
+    let mut items = summarize(db, rows)?;
     if !field_names.is_empty() {
-        attach_fields(db, &mut items, &field_names, inc.contains("creators"))?;
+        attach_fields(db, &mut items, field_names, inc.contains("creators"))?;
     } else if inc.contains("creators") {
         attach_creators(db, &mut items)?;
     }
@@ -1113,11 +1125,12 @@ pub fn list_items_to_end(
     mut on_page: impl FnMut(ItemList) -> bool,
 ) -> CoreResult<()> {
     let f = build_filter(db, opts)?;
+    let (field_names, inc) = parse_item_extras(opts)?;
     let offset = opts.offset.unwrap_or(0).max(0);
     let rows = list_rows(db, opts, &f, -1, offset)?;
     let total = offset + rows.len() as i64;
     for rows in rows.chunks(MAX_PAGE as usize) {
-        let items = items_from_rows(db, opts, rows)?;
+        let items = items_from_rows(db, rows, &field_names, &inc)?;
         if !on_page(ItemList { total, items }) {
             break;
         }
@@ -3563,6 +3576,35 @@ mod tests {
         };
         assert_eq!(sizes(true), [1000, 1000, 1]);
         assert_eq!(sizes(false), [1000]);
+    }
+
+    #[test]
+    fn list_items_to_end_validates_fields_and_include_even_when_empty() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+
+        let bad_field = list_items_to_end(
+            &db,
+            &ListOptions {
+                fields: vec!["notARealField".into()],
+                ..Default::default()
+            },
+            |_| panic!("on_page must not run when fields are invalid"),
+        )
+        .unwrap_err();
+        assert!(matches!(bad_field, CoreError::Http { status: 400, .. }));
+        assert!(bad_field.to_string().contains("invalid field"));
+
+        let bad_include = list_items_to_end(
+            &db,
+            &ListOptions {
+                include: vec!["notARealInclude".into()],
+                ..Default::default()
+            },
+            |_| panic!("on_page must not run when include is invalid"),
+        )
+        .unwrap_err();
+        assert!(matches!(bad_include, CoreError::Http { status: 400, .. }));
+        assert!(bad_include.to_string().contains("invalid include"));
     }
 
     #[test]
