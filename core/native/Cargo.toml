@@ -84,8 +84,9 @@ strip = "none"
 opt-level = 2
 incremental = true
 
-# Hayro 0.10 subcrates with Zinc's codec safety & CJK fixes (see gpui-rs/third_party/README.md).
+# Hayro 0.10 & Citationberg 0.6.1 with Zinc's patches (see gpui-rs/third_party/README.md).
 [patch.crates-io]
+citationberg = { path = "../../gpui-rs/third_party/citationberg" }
 hayro-cmap = { path = "../../gpui-rs/third_party/hayro_cmap" }
 hayro-font = { path = "../../gpui-rs/third_party/hayro_font" }
 hayro-jbig2 = { path = "../../gpui-rs/third_party/hayro_jbig2" }

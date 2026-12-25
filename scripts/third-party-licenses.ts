@@ -25,8 +25,9 @@ while (stack.length) {
     if (d.dep_kinds.some((k: any) => k.kind === null || k.kind === "build")) stack.push(d.pkg);
   }
 }
-// Zinc's own crates (path dependencies) are left out; the vendored GPUI copy is listed.
+// Zinc's own crates (path dependencies) are left out; vendored third-party copies are listed.
 const vendored = new Set([
+  "citationberg",
   "gpui",
   "gpui_platform_linux",
   "gpui_platform_windows",

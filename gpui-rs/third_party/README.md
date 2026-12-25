@@ -258,3 +258,24 @@ Two further changes (`e68d69c1`):
   when the script runs, not when it was compiled, so checkouts that share a
   target directory do not read each other's shaders. Test: build two checkouts
   into one target directory. Upstream: yes.
+
+---
+
+# Vendored Citationberg 0.6.1
+
+`citationberg/` (`0.6.1`) is the crates.io release (MIT OR Apache-2.0, Typst)
+patched through `[patch.crates-io]` in both `gpui-rs/Cargo.toml` and
+`core/native/Cargo.toml`.
+
+- **`Cargo.toml` (`quick-xml`).** Bumps `quick-xml` from `0.38.1` to `0.41`
+  (matching upstream `typst/citationberg#44`) to clear `RUSTSEC-2026-0194` and
+  `RUSTSEC-2026-0195` without upgrading `hayagriva` past `0.9.1`. Zero source
+  files are changed.
+
+## Dropping
+
+Remove `gpui-rs/third_party/citationberg/`, the `[patch.crates-io]` entries in
+`gpui-rs/Cargo.toml` and `core/native/Cargo.toml`, and `"citationberg"` from
+`scripts/third-party-licenses.ts` once crates.io has a `citationberg` release
+with `quick-xml >= 0.41` (see `typst/citationberg#49`) and a compatible
+`hayagriva` release.
