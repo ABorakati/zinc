@@ -1039,11 +1039,35 @@ fn list_rows(
         );
         db.query_rows(&sql, &params)
     };
-    match page(ordered_from.as_deref().unwrap_or(f.from.as_str())) {
+    let rows = match page(ordered_from.as_deref().unwrap_or(f.from.as_str())) {
+        Ok(rows) => rows,
         // SQLite can reject a forced index with "no query solution". Retry with `f.from`.
-        Err(_) if ordered_from.is_some() => page(f.from.as_str()),
-        rows => rows,
-    }
+        Err(_) if ordered_from.is_some() => page(f.from.as_str())?,
+        Err(e) => return Err(e),
+    };
+    Ok(rows)
+}
+
+pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemList> {
+    let f = build_filter(db, opts)?;
+    let limit = opts.limit.unwrap_or(50).clamp(1, MAX_PAGE);
+    let offset = opts.offset.unwrap_or(0).max(0);
+    let rows = list_rows(db, opts, &f, limit, offset)?;
+
+    // A short page proves the exact count unless the offset skipped to or past the end.
+    let total = if f.expensive && rows.len() < limit as usize && (offset == 0 || !rows.is_empty()) {
+        offset + rows.len() as i64
+    } else {
+        let sql = format!(
+            "SELECT count(*) AS n FROM {} WHERE {}",
+            f.from, f.where_sql
+        );
+        let rows = db.query_rows(&sql, &f.params)?;
+        rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0)
+    };
+
+    let items = items_from_rows(db, opts, &rows)?;
+    Ok(ItemList { total, items })
 }
 
 /// The items for `rows`, with the fields, creators and tags that `opts` asks for.
@@ -1076,28 +1100,6 @@ fn items_from_rows(
         attach_tags(db, &mut items)?;
     }
     Ok(items)
-}
-
-pub fn list_items(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<ItemList> {
-    let f = build_filter(db, opts)?;
-    let limit = opts.limit.unwrap_or(50).clamp(1, MAX_PAGE);
-    let offset = opts.offset.unwrap_or(0).max(0);
-    let rows = list_rows(db, opts, &f, limit, offset)?;
-
-    // A short page proves the exact count unless the offset skipped to or past the end.
-    let total = if f.expensive && rows.len() < limit as usize && (offset == 0 || !rows.is_empty()) {
-        offset + rows.len() as i64
-    } else {
-        let sql = format!(
-            "SELECT count(*) AS n FROM {} WHERE {}",
-            f.from, f.where_sql
-        );
-        let rows = db.query_rows(&sql, &f.params)?;
-        rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0)
-    };
-
-    let items = items_from_rows(db, opts, &rows)?;
-    Ok(ItemList { total, items })
 }
 
 /// Every item of the listing from `opts.offset` on, handed to `on_page` in pages of up to 1,000
@@ -3542,6 +3544,25 @@ mod tests {
         .unwrap();
         assert!(!has_quick_all(&db).unwrap());
         assert_eq!(check(&db), indexed, "quick_all and the JSON path must agree");
+    }
+
+    #[test]
+    fn reading_to_the_end_goes_past_one_page_and_stops_when_told_to() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        for n in 0..2001 {
+            create_with_key(&db, json!({"itemType": "book", "title": "A book"}), &format!("B{n:07}"));
+        }
+        let sizes = |go_on: bool| {
+            let mut sizes = Vec::new();
+            list_items_to_end(&db, &ListOptions::default(), |page| {
+                sizes.push(page.items.len());
+                go_on
+            })
+            .unwrap();
+            sizes
+        };
+        assert_eq!(sizes(true), [1000, 1000, 1]);
+        assert_eq!(sizes(false), [1000]);
     }
 
     #[test]
