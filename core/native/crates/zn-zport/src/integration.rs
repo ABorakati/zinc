@@ -5018,18 +5018,69 @@ fn uri_list(v: &Value) -> Vec<String> {
     }
 }
 
+/// Inputs built from wire fields and the library for [`IntegrationFormatter::format_document`],
+/// shared by real commands and background session preparation.
+pub struct PreparedDocumentInput {
+    pub style_info: StyleInfo,
+    pub style_id: String,
+    pub locale: String,
+    pub citations: Vec<DocCitationInput>,
+    pub csl_by_id: BTreeMap<String, Map<String, Value>>,
+    pub uncited: Vec<String>,
+    pub omitted: Vec<String>,
+    pub custom: BTreeMap<String, Vec<Run>>,
+}
+
+/// Parse document preferences XML and wire fields (`getFields`) and resolve every cited/uncited
+/// item from `db` using the same code as a real integration command.
+pub fn prepare_document_input(
+    db: &dyn SqlBackend,
+    fmt: &dyn IntegrationFormatter,
+    prefs_xml: &str,
+    wires: Vec<WireField>,
+) -> CoreResult<Option<PreparedDocumentInput>> {
+    let Some(prefs) = parse_prefs_xml(Some(prefs_xml)) else {
+        return Ok(None);
+    };
+    let style_id = style_url_to_id(&prefs.style_id);
+    if style_id.is_empty() {
+        return Ok(None);
+    }
+    let fields = parse_wire_fields(wires);
+    let active_indices: Vec<usize> = fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (f.kind == FieldKind::Item && f.cite.is_some()).then_some(i))
+        .collect();
+    let bd = fields
+        .iter()
+        .find(|f| f.kind == FieldKind::Bibl)
+        .and_then(|f| f.bibl.as_ref());
+    let lib = IntegrationLibrary::new(db);
+    build_format_input(
+        db,
+        fmt,
+        &lib,
+        &style_id,
+        &prefs.locale,
+        &fields,
+        &active_indices,
+        bd,
+    )
+    .map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn prepare_and_format(
+fn build_format_input(
     db: &dyn SqlBackend,
     fmt: &dyn IntegrationFormatter,
     lib: &IntegrationLibrary,
-    doc_id: &str,
     style_id: &str,
     locale: &str,
     fields: &[ParsedField],
     active_indices: &[usize],
     bd: Option<&BibliographyData>,
-) -> CoreResult<(StyleInfo, Vec<DocCitationInput>, FormatDocumentOutput)> {
+) -> CoreResult<PreparedDocumentInput> {
     let style_info = fmt.resolve_style(style_id)?;
     let is_note = style_info.xclass == "note";
 
@@ -5152,17 +5203,42 @@ fn prepare_and_format(
         }
     }
 
+    Ok(PreparedDocumentInput {
+        style_info,
+        style_id: style_id.to_owned(),
+        locale: locale.to_owned(),
+        citations: doc_citations,
+        csl_by_id,
+        uncited,
+        omitted,
+        custom,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_format(
+    db: &dyn SqlBackend,
+    fmt: &dyn IntegrationFormatter,
+    lib: &IntegrationLibrary,
+    doc_id: &str,
+    style_id: &str,
+    locale: &str,
+    fields: &[ParsedField],
+    active_indices: &[usize],
+    bd: Option<&BibliographyData>,
+) -> CoreResult<(StyleInfo, Vec<DocCitationInput>, FormatDocumentOutput)> {
+    let input = build_format_input(db, fmt, lib, style_id, locale, fields, active_indices, bd)?;
     let out = fmt.format_document(
         doc_id,
-        style_id,
-        locale,
-        &doc_citations,
-        &csl_by_id,
-        &uncited,
-        &omitted,
-        &custom,
+        &input.style_id,
+        &input.locale,
+        &input.citations,
+        &input.csl_by_id,
+        &input.uncited,
+        &input.omitted,
+        &input.custom,
     )?;
-    Ok((style_info, doc_citations, out))
+    Ok((input.style_info, input.citations, out))
 }
 
 // -----------------------------------------------------------------------------
@@ -5244,6 +5320,8 @@ pub fn handle_integration_request(
 // -----------------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------------
+
+pub mod doc_copy;
 
 #[cfg(test)]
 mod docfields_parity_tests;
