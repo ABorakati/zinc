@@ -6576,35 +6576,44 @@ impl AppState {
             );
             return;
         }
-        let (updated, errors) = relate_item_keys_in_db(&*self.db, &keys, true);
-        if updated > 0 {
-            let mut pairs = Vec::new();
-            for i in 0..keys.len() {
-                for j in (i + 1)..keys.len() {
-                    pairs.push((keys[i].clone(), keys[j].clone()));
-                }
-            }
-            self.undo_stack.push(
-                format!("Relate {} items", keys.len()),
-                crate::undo::UndoAction::RelatedPairs { pairs, added: true },
+        if keys.len() > MAX_RELATE_ITEMS {
+            self.toast(
+                format!("Select up to {MAX_RELATE_ITEMS} papers to relate"),
+                Some(
+                    "Every paper gets linked to every other, so relating more than 100 at once would create too many links."
+                        .to_owned(),
+                ),
+                ToastKind::Info,
+                cx,
             );
+            return;
         }
-        self.services.acknowledge_db_self_write();
-        self.reload_after_write(cx);
-        if errors > 0 && updated == 0 {
-            self.toast(
-                "Couldn't relate selected items",
-                Some("One or more items could not be updated.".to_owned()),
-                ToastKind::Error,
-                cx,
-            );
-        } else {
-            self.toast(
-                format!("Related {} items", keys.len()),
-                (errors > 0).then(|| format!("{errors} item group(s) could not be updated.")),
-                ToastKind::Success,
-                cx,
-            );
+        match zn_db::db::items::relate_items(&*self.db, &keys) {
+            Ok(pairs) if pairs.is_empty() => {
+                self.toast("Those papers are already related", None, ToastKind::Info, cx);
+            }
+            Ok(pairs) => {
+                self.undo_stack.push(
+                    format!("Relate {} items", keys.len()),
+                    crate::undo::UndoAction::RelatedPairs { pairs, added: true },
+                );
+                self.services.acknowledge_db_self_write();
+                self.reload_after_write(cx);
+                self.toast(
+                    format!("Related {} items", keys.len()),
+                    None,
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.toast(
+                    "Couldn't relate selected items",
+                    Some(err.to_string()),
+                    ToastKind::Error,
+                    cx,
+                );
+            }
         }
     }
 
@@ -6623,38 +6632,35 @@ impl AppState {
             );
             return;
         }
-        let (updated, errors) = relate_item_keys_in_db(&*self.db, &keys, false);
-        if updated > 0 {
-            let mut pairs = Vec::new();
-            for i in 0..keys.len() {
-                for j in (i + 1)..keys.len() {
-                    pairs.push((keys[i].clone(), keys[j].clone()));
-                }
+        match zn_db::db::items::unrelate_items(&*self.db, &keys) {
+            Ok(pairs) if pairs.is_empty() => {
+                self.toast("Those papers aren't related", None, ToastKind::Info, cx);
             }
-            self.undo_stack.push(
-                format!("Unrelate {} items", keys.len()),
-                crate::undo::UndoAction::RelatedPairs {
-                    pairs,
-                    added: false,
-                },
-            );
-        }
-        self.services.acknowledge_db_self_write();
-        self.reload_after_write(cx);
-        if errors > 0 && updated == 0 {
-            self.toast(
-                "Couldn't unrelate selected items",
-                Some("One or more items could not be updated.".to_owned()),
-                ToastKind::Error,
-                cx,
-            );
-        } else {
-            self.toast(
-                format!("Unrelated {} items", keys.len()),
-                (errors > 0).then(|| format!("{errors} item group(s) could not be updated.")),
-                ToastKind::Success,
-                cx,
-            );
+            Ok(pairs) => {
+                self.undo_stack.push(
+                    format!("Unrelate {} items", keys.len()),
+                    crate::undo::UndoAction::RelatedPairs {
+                        pairs,
+                        added: false,
+                    },
+                );
+                self.services.acknowledge_db_self_write();
+                self.reload_after_write(cx);
+                self.toast(
+                    format!("Unrelated {} items", keys.len()),
+                    None,
+                    ToastKind::Success,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.toast(
+                    "Couldn't unrelate selected items",
+                    Some(err.to_string()),
+                    ToastKind::Error,
+                    cx,
+                );
+            }
         }
     }
 
@@ -7386,27 +7392,8 @@ fn dedup_keys(raw: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Apply symmetric add (`add = true`) or remove (`add = false`) relations across every pair in
-/// `keys`. Returns `(succeeded_calls, failed_calls)`.
-fn relate_item_keys_in_db(db: &dyn SqlBackend, keys: &[String], add: bool) -> (usize, usize) {
-    if keys.len() < 2 {
-        return (0, 0);
-    }
-    let mut ok = 0usize;
-    let mut err = 0usize;
-    for i in 0..keys.len() - 1 {
-        let res = if add {
-            zn_db::db::items::add_related(db, &keys[i], &keys[i + 1..])
-        } else {
-            zn_db::db::items::remove_related(db, &keys[i], &keys[i + 1..])
-        };
-        match res {
-            Ok(_) => ok += 1,
-            Err(_) => err += 1,
-        }
-    }
-    (ok, err)
-}
+/// Cap on relating selected papers so one click cannot create quadratic links (100 = 4,950 pairs).
+pub const MAX_RELATE_ITEMS: usize = 100;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn is_safe_storage_key(key: &str) -> bool {
@@ -10432,7 +10419,7 @@ mod tests {
         let kc = c.data.get("key").and_then(Value::as_str).unwrap().to_owned();
         let keys = vec![ka.clone(), kb.clone(), kc.clone()];
 
-        assert_eq!(relate_item_keys_in_db(&db, &keys, true), (2, 0));
+        assert_eq!(zn_db::db::items::relate_items(&db, &keys).unwrap().len(), 3);
         for k in &keys {
             let det = get_item_detail(&db, k).unwrap().unwrap();
             let rel: HashSet<String> = det
@@ -10445,7 +10432,7 @@ mod tests {
             assert_eq!(rel, expected, "item {k} should relate to all other selected items");
         }
 
-        assert_eq!(relate_item_keys_in_db(&db, &keys, false), (2, 0));
+        assert_eq!(zn_db::db::items::unrelate_items(&db, &keys).unwrap().len(), 3);
         for k in &keys {
             let det = get_item_detail(&db, k).unwrap().unwrap();
             assert!(
@@ -10453,7 +10440,7 @@ mod tests {
                 "item {k} should have no remaining relations"
             );
         }
-        assert_eq!(relate_item_keys_in_db(&db, std::slice::from_ref(&ka), true), (0, 0));
+        assert!(zn_db::db::items::relate_items(&db, std::slice::from_ref(&ka)).unwrap().is_empty());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -10768,6 +10755,137 @@ mod tests {
                     .unwrap()
                     .enabled
             );
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn relate_and_unrelate_undo_redo_exact_and_enforce_limit(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+
+        let related_keys = |db: &dyn SqlBackend, k: &str| -> HashSet<String> {
+            get_item_detail(db, k)
+                .unwrap()
+                .unwrap()
+                .related
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.key)
+                .collect()
+        };
+
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            let make = |db: &dyn SqlBackend, title: &str| -> String {
+                create_item(
+                    db,
+                    json!({ "itemType": "journalArticle", "title": title })
+                        .as_object()
+                        .unwrap(),
+                    Some(USER_LIBRARY),
+                    CreateItemOptions::default(),
+                )
+                .unwrap()
+                .data["key"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let a = make(&*st.db, "Rel A");
+            let b = make(&*st.db, "Rel B");
+            let c = make(&*st.db, "Rel C");
+
+            // Pre-link A <-> B only.
+            zn_db::db::items::add_related(&*st.db, &a, std::slice::from_ref(&b)).unwrap();
+
+            // Relate [A, B, C]: only (A, C) and (B, C) are new.
+            st.selected_keys = vec![a.clone(), b.clone(), c.clone()];
+            st.relate_selected_items(cx);
+            assert_eq!(st.undo_stack.undo_len(), 1);
+            assert!(related_keys(&*st.db, &a).contains(&c));
+
+            // Relating again changes nothing: no undo entry, plain info toast.
+            st.relate_selected_items(cx);
+            assert_eq!(st.undo_stack.undo_len(), 1);
+            let toast = st.toasts.last().expect("toast");
+            assert_eq!(
+                (toast.title.as_str(), toast.kind),
+                ("Those papers are already related", ToastKind::Info)
+            );
+
+            // Undo of Relate keeps the pre-existing A <-> B link!
+            assert!(st.undo(cx));
+            assert_eq!(related_keys(&*st.db, &a), HashSet::from([b.clone()]));
+            assert_eq!(related_keys(&*st.db, &b), HashSet::from([a.clone()]));
+            assert!(related_keys(&*st.db, &c).is_empty());
+
+            // Redo restores A <-> C and B <-> C.
+            assert!(st.redo(cx));
+            assert_eq!(related_keys(&*st.db, &c), HashSet::from([a.clone(), b.clone()]));
+
+            // Remove C links, then unrelate [A, B, C]: only (A, B) existed.
+            zn_db::db::items::remove_related(&*st.db, &c, &[a.clone(), b.clone()]).unwrap();
+            let undo_before = st.undo_stack.undo_len();
+            st.unrelate_selected_items(cx);
+            assert_eq!(st.undo_stack.undo_len(), undo_before + 1);
+            assert!(related_keys(&*st.db, &a).is_empty());
+
+            // Unrelating again changes nothing: no undo entry, plain info toast.
+            st.unrelate_selected_items(cx);
+            assert_eq!(st.undo_stack.undo_len(), undo_before + 1);
+            let toast = st.toasts.last().expect("toast");
+            assert_eq!(
+                (toast.title.as_str(), toast.kind),
+                ("Those papers aren't related", ToastKind::Info)
+            );
+
+            // Undo of Unrelate restores only A <-> B, never creating A <-> C or B <-> C!
+            assert!(st.undo(cx));
+            assert_eq!(related_keys(&*st.db, &a), HashSet::from([b.clone()]));
+            assert_eq!(related_keys(&*st.db, &b), HashSet::from([a.clone()]));
+            assert!(related_keys(&*st.db, &c).is_empty());
+
+            // Redo removes A <-> B again.
+            assert!(st.redo(cx));
+            assert!(related_keys(&*st.db, &a).is_empty());
+
+            // Limit: 101 fails before any work with info toast; 100 succeeds.
+            let mut batch_keys = Vec::with_capacity(MAX_RELATE_ITEMS + 1);
+            zn_db::db::keys::in_tx(&*st.db, || {
+                for i in 0..(MAX_RELATE_ITEMS + 1) {
+                    let k = format!("LM{i:06}");
+                    let data = format!(r#"{{"key":"{k}","itemType":"book","title":"L{i}","relations":{{}}}}"#);
+                    st.db.execute(
+                        "INSERT INTO items (key, item_type, title, data, library_id, date_added, date_modified)
+                         VALUES (?, 'book', ?, ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                        &[
+                            zn_base::traits::SqlValue::Text(k.clone()),
+                            zn_base::traits::SqlValue::Text(format!("L{i}")),
+                            zn_base::traits::SqlValue::Text(data),
+                        ],
+                    )?;
+                    batch_keys.push(k);
+                }
+                Ok(())
+            })
+            .unwrap();
+
+            let undo_before = st.undo_stack.undo_len();
+            st.selected_keys = batch_keys.clone();
+            st.relate_selected_items(cx);
+            assert_eq!(st.undo_stack.undo_len(), undo_before);
+            let toast = st.toasts.last().expect("toast");
+            assert_eq!(
+                (toast.title.as_str(), toast.kind),
+                ("Select up to 100 papers to relate", ToastKind::Info)
+            );
+            assert!(related_keys(&*st.db, &batch_keys[0]).is_empty());
+
+            st.selected_keys = batch_keys[..MAX_RELATE_ITEMS].to_vec();
+            st.relate_selected_items(cx);
+            assert_eq!(st.undo_stack.undo_len(), undo_before + 1);
+            assert_eq!(related_keys(&*st.db, &batch_keys[0]).len(), MAX_RELATE_ITEMS - 1);
+            assert_eq!(st.toasts.last().expect("toast").kind, ToastKind::Success);
         });
     }
 }
