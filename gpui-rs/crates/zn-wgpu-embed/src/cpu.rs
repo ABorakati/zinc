@@ -14,6 +14,9 @@ use crate::{EmbedResult, normalize_l2_256};
 /// Minimum multiply-add work before fanning out across rayon worker threads.
 const PARALLEL_GEMM_MIN_OPS: usize = 262_144;
 
+/// K-panel width keeping 3 A-panel rows + 4 B-panel rows (~14 KB) resident in L1 cache.
+const GEMM_K_BLOCK: usize = 512;
+
 #[inline]
 fn cpu_thread_count() -> usize {
     std::thread::available_parallelism()
@@ -126,6 +129,7 @@ impl CpuModernBertEngine {
         let mut attn_out = vec![0.0f32; total_tokens * h];
         let mut wi_out = vec![0.0f32; total_tokens * 2 * inter];
         let mut geglu_out = vec![0.0f32; total_tokens * inter];
+        let mut gemm_scratch = Vec::new();
 
         for (layer_idx, layer) in self.weights.layers.iter().enumerate() {
             let attn_in = if let Some(ref w) = layer.attn_norm {
@@ -143,7 +147,7 @@ impl CpuModernBertEngine {
                 hidden.as_slice()
             };
 
-            gemm_nt(
+            gemm_nt_with_scratch(
                 attn_in,
                 &layer.attn_wqkv,
                 &mut qkv,
@@ -152,6 +156,7 @@ impl CpuModernBertEngine {
                 h,
                 false,
                 self.threads,
+                &mut gemm_scratch,
             );
 
             let theta = self.cfg.layer_rope_theta(layer_idx);
@@ -172,7 +177,7 @@ impl CpuModernBertEngine {
                 self.threads,
             );
 
-            gemm_nt(
+            gemm_nt_with_scratch(
                 &attn_out,
                 &layer.attn_wo,
                 &mut hidden,
@@ -181,6 +186,7 @@ impl CpuModernBertEngine {
                 h,
                 true,
                 self.threads,
+                &mut gemm_scratch,
             );
 
             layer_norm_rows(
@@ -192,7 +198,7 @@ impl CpuModernBertEngine {
                 self.cfg.norm_eps,
                 self.threads,
             );
-            gemm_nt(
+            gemm_nt_with_scratch(
                 &normed,
                 &layer.mlp_wi,
                 &mut wi_out,
@@ -201,9 +207,10 @@ impl CpuModernBertEngine {
                 h,
                 false,
                 self.threads,
+                &mut gemm_scratch,
             );
             apply_geglu(&wi_out, &mut geglu_out, total_tokens, inter, self.threads);
-            gemm_nt(
+            gemm_nt_with_scratch(
                 &geglu_out,
                 &layer.mlp_wo,
                 &mut hidden,
@@ -212,6 +219,7 @@ impl CpuModernBertEngine {
                 inter,
                 true,
                 self.threads,
+                &mut gemm_scratch,
             );
         }
 
@@ -351,15 +359,15 @@ unsafe fn gemm_nt_rows_avx2_fma(
     assert!(b.len() >= n.checked_mul(k).expect("b dims overflow"));
     assert!(out.len() >= m.checked_mul(n).expect("out dims overflow"));
 
-    let k8 = (k / 8) * 8;
     let n4 = (n / 4) * 4;
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
 
     // SAFETY: The assertions above guarantee `a` has `m * k` initialized `f32`s and `b` has at
-    // least `n * k` initialized `f32`s. For every `row < m`, `col < n`, and `p < k8` (step 8,
-    // `k8 <= k`), every 8-element unaligned load reads strictly inside `[0..m*k)` or `[0..n*k)`.
-    // Enclosing function is only invoked after `has_avx2_fma()` confirms AVX2 + FMA support.
+    // least `n * k` initialized `f32`s. For every `row < m`, `col < n`, and `p` in `k0..k1_8`
+    // (step 8, `k1_8 <= k1 <= k`), every 8-element unaligned load reads strictly inside
+    // `[0..m*k)` or `[0..n*k)`. Enclosing function is only invoked after `has_avx2_fma()`
+    // confirms AVX2 + FMA support.
     unsafe {
         let mut row = 0usize;
         while row + 3 <= m {
@@ -370,154 +378,163 @@ unsafe fn gemm_nt_rows_avx2_fma(
             let o1 = (row + 1) * n;
             let o2 = (row + 2) * n;
 
-            let mut col = 0usize;
-            while col < n4 {
-                let rb0 = col * k;
-                let rb1 = (col + 1) * k;
-                let rb2 = (col + 2) * k;
-                let rb3 = (col + 3) * k;
+            let mut k0 = 0usize;
+            while k0 < k {
+                let k1 = (k0 + GEMM_K_BLOCK).min(k);
+                let k1_8 = k0 + ((k1 - k0) / 8) * 8;
+                let accum_res = add_residual || k0 > 0;
 
-                let mut c00 = _mm256_setzero_ps();
-                let mut c01 = _mm256_setzero_ps();
-                let mut c02 = _mm256_setzero_ps();
-                let mut c03 = _mm256_setzero_ps();
-                let mut c10 = _mm256_setzero_ps();
-                let mut c11 = _mm256_setzero_ps();
-                let mut c12 = _mm256_setzero_ps();
-                let mut c13 = _mm256_setzero_ps();
-                let mut c20 = _mm256_setzero_ps();
-                let mut c21 = _mm256_setzero_ps();
-                let mut c22 = _mm256_setzero_ps();
-                let mut c23 = _mm256_setzero_ps();
+                let mut col = 0usize;
+                while col < n4 {
+                    let rb0 = col * k;
+                    let rb1 = (col + 1) * k;
+                    let rb2 = (col + 2) * k;
+                    let rb3 = (col + 3) * k;
 
-                let mut p = 0usize;
-                while p < k8 {
-                    let va0 = _mm256_loadu_ps(a_ptr.add(ra0 + p));
-                    let va1 = _mm256_loadu_ps(a_ptr.add(ra1 + p));
-                    let va2 = _mm256_loadu_ps(a_ptr.add(ra2 + p));
+                    let mut c00 = _mm256_setzero_ps();
+                    let mut c01 = _mm256_setzero_ps();
+                    let mut c02 = _mm256_setzero_ps();
+                    let mut c03 = _mm256_setzero_ps();
+                    let mut c10 = _mm256_setzero_ps();
+                    let mut c11 = _mm256_setzero_ps();
+                    let mut c12 = _mm256_setzero_ps();
+                    let mut c13 = _mm256_setzero_ps();
+                    let mut c20 = _mm256_setzero_ps();
+                    let mut c21 = _mm256_setzero_ps();
+                    let mut c22 = _mm256_setzero_ps();
+                    let mut c23 = _mm256_setzero_ps();
 
-                    let vb0 = _mm256_loadu_ps(b_ptr.add(rb0 + p));
-                    c00 = _mm256_fmadd_ps(va0, vb0, c00);
-                    c10 = _mm256_fmadd_ps(va1, vb0, c10);
-                    c20 = _mm256_fmadd_ps(va2, vb0, c20);
+                    let mut p = k0;
+                    while p < k1_8 {
+                        let va0 = _mm256_loadu_ps(a_ptr.add(ra0 + p));
+                        let va1 = _mm256_loadu_ps(a_ptr.add(ra1 + p));
+                        let va2 = _mm256_loadu_ps(a_ptr.add(ra2 + p));
 
-                    let vb1 = _mm256_loadu_ps(b_ptr.add(rb1 + p));
-                    c01 = _mm256_fmadd_ps(va0, vb1, c01);
-                    c11 = _mm256_fmadd_ps(va1, vb1, c11);
-                    c21 = _mm256_fmadd_ps(va2, vb1, c21);
+                        let vb0 = _mm256_loadu_ps(b_ptr.add(rb0 + p));
+                        c00 = _mm256_fmadd_ps(va0, vb0, c00);
+                        c10 = _mm256_fmadd_ps(va1, vb0, c10);
+                        c20 = _mm256_fmadd_ps(va2, vb0, c20);
 
-                    let vb2 = _mm256_loadu_ps(b_ptr.add(rb2 + p));
-                    c02 = _mm256_fmadd_ps(va0, vb2, c02);
-                    c12 = _mm256_fmadd_ps(va1, vb2, c12);
-                    c22 = _mm256_fmadd_ps(va2, vb2, c22);
+                        let vb1 = _mm256_loadu_ps(b_ptr.add(rb1 + p));
+                        c01 = _mm256_fmadd_ps(va0, vb1, c01);
+                        c11 = _mm256_fmadd_ps(va1, vb1, c11);
+                        c21 = _mm256_fmadd_ps(va2, vb1, c21);
 
-                    let vb3 = _mm256_loadu_ps(b_ptr.add(rb3 + p));
-                    c03 = _mm256_fmadd_ps(va0, vb3, c03);
-                    c13 = _mm256_fmadd_ps(va1, vb3, c13);
-                    c23 = _mm256_fmadd_ps(va2, vb3, c23);
+                        let vb2 = _mm256_loadu_ps(b_ptr.add(rb2 + p));
+                        c02 = _mm256_fmadd_ps(va0, vb2, c02);
+                        c12 = _mm256_fmadd_ps(va1, vb2, c12);
+                        c22 = _mm256_fmadd_ps(va2, vb2, c22);
 
-                    p += 8;
+                        let vb3 = _mm256_loadu_ps(b_ptr.add(rb3 + p));
+                        c03 = _mm256_fmadd_ps(va0, vb3, c03);
+                        c13 = _mm256_fmadd_ps(va1, vb3, c13);
+                        c23 = _mm256_fmadd_ps(va2, vb3, c23);
+
+                        p += 8;
+                    }
+
+                    let mut s00 = hsum256(c00);
+                    let mut s01 = hsum256(c01);
+                    let mut s02 = hsum256(c02);
+                    let mut s03 = hsum256(c03);
+                    let mut s10 = hsum256(c10);
+                    let mut s11 = hsum256(c11);
+                    let mut s12 = hsum256(c12);
+                    let mut s13 = hsum256(c13);
+                    let mut s20 = hsum256(c20);
+                    let mut s21 = hsum256(c21);
+                    let mut s22 = hsum256(c22);
+                    let mut s23 = hsum256(c23);
+
+                    while p < k1 {
+                        let x0 = a[ra0 + p];
+                        let x1 = a[ra1 + p];
+                        let x2 = a[ra2 + p];
+                        let y0 = b[rb0 + p];
+                        let y1 = b[rb1 + p];
+                        let y2 = b[rb2 + p];
+                        let y3 = b[rb3 + p];
+                        s00 += x0 * y0;
+                        s01 += x0 * y1;
+                        s02 += x0 * y2;
+                        s03 += x0 * y3;
+                        s10 += x1 * y0;
+                        s11 += x1 * y1;
+                        s12 += x1 * y2;
+                        s13 += x1 * y3;
+                        s20 += x2 * y0;
+                        s21 += x2 * y1;
+                        s22 += x2 * y2;
+                        s23 += x2 * y3;
+                        p += 1;
+                    }
+
+                    if accum_res {
+                        out[o0 + col] += s00;
+                        out[o0 + col + 1] += s01;
+                        out[o0 + col + 2] += s02;
+                        out[o0 + col + 3] += s03;
+                        out[o1 + col] += s10;
+                        out[o1 + col + 1] += s11;
+                        out[o1 + col + 2] += s12;
+                        out[o1 + col + 3] += s13;
+                        out[o2 + col] += s20;
+                        out[o2 + col + 1] += s21;
+                        out[o2 + col + 2] += s22;
+                        out[o2 + col + 3] += s23;
+                    } else {
+                        out[o0 + col] = s00;
+                        out[o0 + col + 1] = s01;
+                        out[o0 + col + 2] = s02;
+                        out[o0 + col + 3] = s03;
+                        out[o1 + col] = s10;
+                        out[o1 + col + 1] = s11;
+                        out[o1 + col + 2] = s12;
+                        out[o1 + col + 3] = s13;
+                        out[o2 + col] = s20;
+                        out[o2 + col + 1] = s21;
+                        out[o2 + col + 2] = s22;
+                        out[o2 + col + 3] = s23;
+                    }
+                    col += 4;
                 }
 
-                let mut s00 = hsum256(c00);
-                let mut s01 = hsum256(c01);
-                let mut s02 = hsum256(c02);
-                let mut s03 = hsum256(c03);
-                let mut s10 = hsum256(c10);
-                let mut s11 = hsum256(c11);
-                let mut s12 = hsum256(c12);
-                let mut s13 = hsum256(c13);
-                let mut s20 = hsum256(c20);
-                let mut s21 = hsum256(c21);
-                let mut s22 = hsum256(c22);
-                let mut s23 = hsum256(c23);
-
-                while p < k {
-                    let x0 = a[ra0 + p];
-                    let x1 = a[ra1 + p];
-                    let x2 = a[ra2 + p];
-                    let y0 = b[rb0 + p];
-                    let y1 = b[rb1 + p];
-                    let y2 = b[rb2 + p];
-                    let y3 = b[rb3 + p];
-                    s00 += x0 * y0;
-                    s01 += x0 * y1;
-                    s02 += x0 * y2;
-                    s03 += x0 * y3;
-                    s10 += x1 * y0;
-                    s11 += x1 * y1;
-                    s12 += x1 * y2;
-                    s13 += x1 * y3;
-                    s20 += x2 * y0;
-                    s21 += x2 * y1;
-                    s22 += x2 * y2;
-                    s23 += x2 * y3;
-                    p += 1;
+                while col < n {
+                    let rb = col * k;
+                    let mut c0 = _mm256_setzero_ps();
+                    let mut c1 = _mm256_setzero_ps();
+                    let mut c2 = _mm256_setzero_ps();
+                    let mut p = k0;
+                    while p < k1_8 {
+                        let vb = _mm256_loadu_ps(b_ptr.add(rb + p));
+                        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(ra0 + p)), vb, c0);
+                        c1 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(ra1 + p)), vb, c1);
+                        c2 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(ra2 + p)), vb, c2);
+                        p += 8;
+                    }
+                    let mut s0 = hsum256(c0);
+                    let mut s1 = hsum256(c1);
+                    let mut s2 = hsum256(c2);
+                    while p < k1 {
+                        let yb = b[rb + p];
+                        s0 += a[ra0 + p] * yb;
+                        s1 += a[ra1 + p] * yb;
+                        s2 += a[ra2 + p] * yb;
+                        p += 1;
+                    }
+                    if accum_res {
+                        out[o0 + col] += s0;
+                        out[o1 + col] += s1;
+                        out[o2 + col] += s2;
+                    } else {
+                        out[o0 + col] = s0;
+                        out[o1 + col] = s1;
+                        out[o2 + col] = s2;
+                    }
+                    col += 1;
                 }
 
-                if add_residual {
-                    out[o0 + col] += s00;
-                    out[o0 + col + 1] += s01;
-                    out[o0 + col + 2] += s02;
-                    out[o0 + col + 3] += s03;
-                    out[o1 + col] += s10;
-                    out[o1 + col + 1] += s11;
-                    out[o1 + col + 2] += s12;
-                    out[o1 + col + 3] += s13;
-                    out[o2 + col] += s20;
-                    out[o2 + col + 1] += s21;
-                    out[o2 + col + 2] += s22;
-                    out[o2 + col + 3] += s23;
-                } else {
-                    out[o0 + col] = s00;
-                    out[o0 + col + 1] = s01;
-                    out[o0 + col + 2] = s02;
-                    out[o0 + col + 3] = s03;
-                    out[o1 + col] = s10;
-                    out[o1 + col + 1] = s11;
-                    out[o1 + col + 2] = s12;
-                    out[o1 + col + 3] = s13;
-                    out[o2 + col] = s20;
-                    out[o2 + col + 1] = s21;
-                    out[o2 + col + 2] = s22;
-                    out[o2 + col + 3] = s23;
-                }
-                col += 4;
-            }
-
-            while col < n {
-                let rb = col * k;
-                let mut c0 = _mm256_setzero_ps();
-                let mut c1 = _mm256_setzero_ps();
-                let mut c2 = _mm256_setzero_ps();
-                let mut p = 0usize;
-                while p < k8 {
-                    let vb = _mm256_loadu_ps(b_ptr.add(rb + p));
-                    c0 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(ra0 + p)), vb, c0);
-                    c1 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(ra1 + p)), vb, c1);
-                    c2 = _mm256_fmadd_ps(_mm256_loadu_ps(a_ptr.add(ra2 + p)), vb, c2);
-                    p += 8;
-                }
-                let mut s0 = hsum256(c0);
-                let mut s1 = hsum256(c1);
-                let mut s2 = hsum256(c2);
-                while p < k {
-                    let yb = b[rb + p];
-                    s0 += a[ra0 + p] * yb;
-                    s1 += a[ra1 + p] * yb;
-                    s2 += a[ra2 + p] * yb;
-                    p += 1;
-                }
-                if add_residual {
-                    out[o0 + col] += s0;
-                    out[o1 + col] += s1;
-                    out[o2 + col] += s2;
-                } else {
-                    out[o0 + col] = s0;
-                    out[o1 + col] = s1;
-                    out[o2 + col] = s2;
-                }
-                col += 1;
+                k0 = k1;
             }
             row += 3;
         }
@@ -525,73 +542,81 @@ unsafe fn gemm_nt_rows_avx2_fma(
         while row < m {
             let ra = row * k;
             let ro = row * n;
-            let mut col = 0usize;
-            while col < n4 {
-                let rb0 = col * k;
-                let rb1 = (col + 1) * k;
-                let rb2 = (col + 2) * k;
-                let rb3 = (col + 3) * k;
-                let mut c0 = _mm256_setzero_ps();
-                let mut c1 = _mm256_setzero_ps();
-                let mut c2 = _mm256_setzero_ps();
-                let mut c3 = _mm256_setzero_ps();
-                let mut p = 0usize;
-                while p < k8 {
-                    let va = _mm256_loadu_ps(a_ptr.add(ra + p));
-                    c0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb0 + p)), c0);
-                    c1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb1 + p)), c1);
-                    c2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb2 + p)), c2);
-                    c3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb3 + p)), c3);
-                    p += 8;
+            let mut k0 = 0usize;
+            while k0 < k {
+                let k1 = (k0 + GEMM_K_BLOCK).min(k);
+                let k1_8 = k0 + ((k1 - k0) / 8) * 8;
+                let accum_res = add_residual || k0 > 0;
+
+                let mut col = 0usize;
+                while col < n4 {
+                    let rb0 = col * k;
+                    let rb1 = (col + 1) * k;
+                    let rb2 = (col + 2) * k;
+                    let rb3 = (col + 3) * k;
+                    let mut c0 = _mm256_setzero_ps();
+                    let mut c1 = _mm256_setzero_ps();
+                    let mut c2 = _mm256_setzero_ps();
+                    let mut c3 = _mm256_setzero_ps();
+                    let mut p = k0;
+                    while p < k1_8 {
+                        let va = _mm256_loadu_ps(a_ptr.add(ra + p));
+                        c0 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb0 + p)), c0);
+                        c1 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb1 + p)), c1);
+                        c2 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb2 + p)), c2);
+                        c3 = _mm256_fmadd_ps(va, _mm256_loadu_ps(b_ptr.add(rb3 + p)), c3);
+                        p += 8;
+                    }
+                    let mut s0 = hsum256(c0);
+                    let mut s1 = hsum256(c1);
+                    let mut s2 = hsum256(c2);
+                    let mut s3 = hsum256(c3);
+                    while p < k1 {
+                        let xa = a[ra + p];
+                        s0 += xa * b[rb0 + p];
+                        s1 += xa * b[rb1 + p];
+                        s2 += xa * b[rb2 + p];
+                        s3 += xa * b[rb3 + p];
+                        p += 1;
+                    }
+                    if accum_res {
+                        out[ro + col] += s0;
+                        out[ro + col + 1] += s1;
+                        out[ro + col + 2] += s2;
+                        out[ro + col + 3] += s3;
+                    } else {
+                        out[ro + col] = s0;
+                        out[ro + col + 1] = s1;
+                        out[ro + col + 2] = s2;
+                        out[ro + col + 3] = s3;
+                    }
+                    col += 4;
                 }
-                let mut s0 = hsum256(c0);
-                let mut s1 = hsum256(c1);
-                let mut s2 = hsum256(c2);
-                let mut s3 = hsum256(c3);
-                while p < k {
-                    let xa = a[ra + p];
-                    s0 += xa * b[rb0 + p];
-                    s1 += xa * b[rb1 + p];
-                    s2 += xa * b[rb2 + p];
-                    s3 += xa * b[rb3 + p];
-                    p += 1;
+                while col < n {
+                    let rb = col * k;
+                    let mut c = _mm256_setzero_ps();
+                    let mut p = k0;
+                    while p < k1_8 {
+                        c = _mm256_fmadd_ps(
+                            _mm256_loadu_ps(a_ptr.add(ra + p)),
+                            _mm256_loadu_ps(b_ptr.add(rb + p)),
+                            c,
+                        );
+                        p += 8;
+                    }
+                    let mut s = hsum256(c);
+                    while p < k1 {
+                        s += a[ra + p] * b[rb + p];
+                        p += 1;
+                    }
+                    if accum_res {
+                        out[ro + col] += s;
+                    } else {
+                        out[ro + col] = s;
+                    }
+                    col += 1;
                 }
-                if add_residual {
-                    out[ro + col] += s0;
-                    out[ro + col + 1] += s1;
-                    out[ro + col + 2] += s2;
-                    out[ro + col + 3] += s3;
-                } else {
-                    out[ro + col] = s0;
-                    out[ro + col + 1] = s1;
-                    out[ro + col + 2] = s2;
-                    out[ro + col + 3] = s3;
-                }
-                col += 4;
-            }
-            while col < n {
-                let rb = col * k;
-                let mut c = _mm256_setzero_ps();
-                let mut p = 0usize;
-                while p < k8 {
-                    c = _mm256_fmadd_ps(
-                        _mm256_loadu_ps(a_ptr.add(ra + p)),
-                        _mm256_loadu_ps(b_ptr.add(rb + p)),
-                        c,
-                    );
-                    p += 8;
-                }
-                let mut s = hsum256(c);
-                while p < k {
-                    s += a[ra + p] * b[rb + p];
-                    p += 1;
-                }
-                if add_residual {
-                    out[ro + col] += s;
-                } else {
-                    out[ro + col] = s;
-                }
-                col += 1;
+                k0 = k1;
             }
             row += 1;
         }
@@ -619,12 +644,12 @@ unsafe fn gemm_nt_rows_neon(
     assert!(b.len() >= n.checked_mul(k).expect("b dims overflow"));
     assert!(out.len() >= m.checked_mul(n).expect("out dims overflow"));
 
-    let k4 = (k / 4) * 4;
     let n4 = (n / 4) * 4;
     let a_ptr = a.as_ptr();
     let b_ptr = b.as_ptr();
 
-    // SAFETY: NEON is mandatory on aarch64; upfront assertions prove all 4-float loads stay in bounds.
+    // SAFETY: NEON is mandatory on aarch64; upfront assertions prove all 4-float loads in
+    // `k0..k1_4` (`k1_4 <= k1 <= k`) stay strictly inside `[0..m*k)` or `[0..n*k)`.
     let mut row = 0usize;
     unsafe {
         while row + 3 <= m {
@@ -635,109 +660,117 @@ unsafe fn gemm_nt_rows_neon(
             let o1 = (row + 1) * n;
             let o2 = (row + 2) * n;
 
-            let mut col = 0usize;
-            while col < n4 {
-                let rb0 = col * k;
-                let rb1 = (col + 1) * k;
-                let rb2 = (col + 2) * k;
-                let rb3 = (col + 3) * k;
-                let zero = vdupq_n_f32(0.0);
-                let (mut c00, mut c01, mut c02, mut c03) = (zero, zero, zero, zero);
-                let (mut c10, mut c11, mut c12, mut c13) = (zero, zero, zero, zero);
-                let (mut c20, mut c21, mut c22, mut c23) = (zero, zero, zero, zero);
+            let mut k0 = 0usize;
+            while k0 < k {
+                let k1 = (k0 + GEMM_K_BLOCK).min(k);
+                let k1_4 = k0 + ((k1 - k0) / 4) * 4;
+                let accum_res = add_residual || k0 > 0;
 
-                let mut p = 0usize;
-                while p < k4 {
-                    let va0 = vld1q_f32(a_ptr.add(ra0 + p));
-                    let va1 = vld1q_f32(a_ptr.add(ra1 + p));
-                    let va2 = vld1q_f32(a_ptr.add(ra2 + p));
-                    let vb0 = vld1q_f32(b_ptr.add(rb0 + p));
-                    let vb1 = vld1q_f32(b_ptr.add(rb1 + p));
-                    let vb2 = vld1q_f32(b_ptr.add(rb2 + p));
-                    let vb3 = vld1q_f32(b_ptr.add(rb3 + p));
-                    c00 = vfmaq_f32(c00, va0, vb0);
-                    c10 = vfmaq_f32(c10, va1, vb0);
-                    c20 = vfmaq_f32(c20, va2, vb0);
-                    c01 = vfmaq_f32(c01, va0, vb1);
-                    c11 = vfmaq_f32(c11, va1, vb1);
-                    c21 = vfmaq_f32(c21, va2, vb1);
-                    c02 = vfmaq_f32(c02, va0, vb2);
-                    c12 = vfmaq_f32(c12, va1, vb2);
-                    c22 = vfmaq_f32(c22, va2, vb2);
-                    c03 = vfmaq_f32(c03, va0, vb3);
-                    c13 = vfmaq_f32(c13, va1, vb3);
-                    c23 = vfmaq_f32(c23, va2, vb3);
-                    p += 4;
-                }
+                let mut col = 0usize;
+                while col < n4 {
+                    let rb0 = col * k;
+                    let rb1 = (col + 1) * k;
+                    let rb2 = (col + 2) * k;
+                    let rb3 = (col + 3) * k;
+                    let zero = vdupq_n_f32(0.0);
+                    let (mut c00, mut c01, mut c02, mut c03) = (zero, zero, zero, zero);
+                    let (mut c10, mut c11, mut c12, mut c13) = (zero, zero, zero, zero);
+                    let (mut c20, mut c21, mut c22, mut c23) = (zero, zero, zero, zero);
 
-                let mut s00 = vaddvq_f32(c00);
-                let mut s01 = vaddvq_f32(c01);
-                let mut s02 = vaddvq_f32(c02);
-                let mut s03 = vaddvq_f32(c03);
-                let mut s10 = vaddvq_f32(c10);
-                let mut s11 = vaddvq_f32(c11);
-                let mut s12 = vaddvq_f32(c12);
-                let mut s13 = vaddvq_f32(c13);
-                let mut s20 = vaddvq_f32(c20);
-                let mut s21 = vaddvq_f32(c21);
-                let mut s22 = vaddvq_f32(c22);
-                let mut s23 = vaddvq_f32(c23);
-                while p < k {
-                    let (x0, x1, x2) = (a[ra0 + p], a[ra1 + p], a[ra2 + p]);
-                    let (y0, y1, y2, y3) = (b[rb0 + p], b[rb1 + p], b[rb2 + p], b[rb3 + p]);
-                    s00 += x0 * y0;
-                    s01 += x0 * y1;
-                    s02 += x0 * y2;
-                    s03 += x0 * y3;
-                    s10 += x1 * y0;
-                    s11 += x1 * y1;
-                    s12 += x1 * y2;
-                    s13 += x1 * y3;
-                    s20 += x2 * y0;
-                    s21 += x2 * y1;
-                    s22 += x2 * y2;
-                    s23 += x2 * y3;
-                    p += 1;
-                }
-                if add_residual {
-                    out[o0 + col] += s00;
-                    out[o0 + col + 1] += s01;
-                    out[o0 + col + 2] += s02;
-                    out[o0 + col + 3] += s03;
-                    out[o1 + col] += s10;
-                    out[o1 + col + 1] += s11;
-                    out[o1 + col + 2] += s12;
-                    out[o1 + col + 3] += s13;
-                    out[o2 + col] += s20;
-                    out[o2 + col + 1] += s21;
-                    out[o2 + col + 2] += s22;
-                    out[o2 + col + 3] += s23;
-                } else {
-                    out[o0 + col] = s00;
-                    out[o0 + col + 1] = s01;
-                    out[o0 + col + 2] = s02;
-                    out[o0 + col + 3] = s03;
-                    out[o1 + col] = s10;
-                    out[o1 + col + 1] = s11;
-                    out[o1 + col + 2] = s12;
-                    out[o1 + col + 3] = s13;
-                    out[o2 + col] = s20;
-                    out[o2 + col + 1] = s21;
-                    out[o2 + col + 2] = s22;
-                    out[o2 + col + 3] = s23;
-                }
-                col += 4;
-            }
-            while col < n {
-                for (ra, ro) in [(ra0, o0), (ra1, o1), (ra2, o2)] {
-                    let s = dot1_row(&a[ra..ra + k], &b[col * k..(col + 1) * k]);
-                    if add_residual {
-                        out[ro + col] += s;
-                    } else {
-                        out[ro + col] = s;
+                    let mut p = k0;
+                    while p < k1_4 {
+                        let va0 = vld1q_f32(a_ptr.add(ra0 + p));
+                        let va1 = vld1q_f32(a_ptr.add(ra1 + p));
+                        let va2 = vld1q_f32(a_ptr.add(ra2 + p));
+                        let vb0 = vld1q_f32(b_ptr.add(rb0 + p));
+                        let vb1 = vld1q_f32(b_ptr.add(rb1 + p));
+                        let vb2 = vld1q_f32(b_ptr.add(rb2 + p));
+                        let vb3 = vld1q_f32(b_ptr.add(rb3 + p));
+                        c00 = vfmaq_f32(c00, va0, vb0);
+                        c10 = vfmaq_f32(c10, va1, vb0);
+                        c20 = vfmaq_f32(c20, va2, vb0);
+                        c01 = vfmaq_f32(c01, va0, vb1);
+                        c11 = vfmaq_f32(c11, va1, vb1);
+                        c21 = vfmaq_f32(c21, va2, vb1);
+                        c02 = vfmaq_f32(c02, va0, vb2);
+                        c12 = vfmaq_f32(c12, va1, vb2);
+                        c22 = vfmaq_f32(c22, va2, vb2);
+                        c03 = vfmaq_f32(c03, va0, vb3);
+                        c13 = vfmaq_f32(c13, va1, vb3);
+                        c23 = vfmaq_f32(c23, va2, vb3);
+                        p += 4;
                     }
+
+                    let mut s00 = vaddvq_f32(c00);
+                    let mut s01 = vaddvq_f32(c01);
+                    let mut s02 = vaddvq_f32(c02);
+                    let mut s03 = vaddvq_f32(c03);
+                    let mut s10 = vaddvq_f32(c10);
+                    let mut s11 = vaddvq_f32(c11);
+                    let mut s12 = vaddvq_f32(c12);
+                    let mut s13 = vaddvq_f32(c13);
+                    let mut s20 = vaddvq_f32(c20);
+                    let mut s21 = vaddvq_f32(c21);
+                    let mut s22 = vaddvq_f32(c22);
+                    let mut s23 = vaddvq_f32(c23);
+                    while p < k1 {
+                        let (x0, x1, x2) = (a[ra0 + p], a[ra1 + p], a[ra2 + p]);
+                        let (y0, y1, y2, y3) = (b[rb0 + p], b[rb1 + p], b[rb2 + p], b[rb3 + p]);
+                        s00 += x0 * y0;
+                        s01 += x0 * y1;
+                        s02 += x0 * y2;
+                        s03 += x0 * y3;
+                        s10 += x1 * y0;
+                        s11 += x1 * y1;
+                        s12 += x1 * y2;
+                        s13 += x1 * y3;
+                        s20 += x2 * y0;
+                        s21 += x2 * y1;
+                        s22 += x2 * y2;
+                        s23 += x2 * y3;
+                        p += 1;
+                    }
+                    if accum_res {
+                        out[o0 + col] += s00;
+                        out[o0 + col + 1] += s01;
+                        out[o0 + col + 2] += s02;
+                        out[o0 + col + 3] += s03;
+                        out[o1 + col] += s10;
+                        out[o1 + col + 1] += s11;
+                        out[o1 + col + 2] += s12;
+                        out[o1 + col + 3] += s13;
+                        out[o2 + col] += s20;
+                        out[o2 + col + 1] += s21;
+                        out[o2 + col + 2] += s22;
+                        out[o2 + col + 3] += s23;
+                    } else {
+                        out[o0 + col] = s00;
+                        out[o0 + col + 1] = s01;
+                        out[o0 + col + 2] = s02;
+                        out[o0 + col + 3] = s03;
+                        out[o1 + col] = s10;
+                        out[o1 + col + 1] = s11;
+                        out[o1 + col + 2] = s12;
+                        out[o1 + col + 3] = s13;
+                        out[o2 + col] = s20;
+                        out[o2 + col + 1] = s21;
+                        out[o2 + col + 2] = s22;
+                        out[o2 + col + 3] = s23;
+                    }
+                    col += 4;
                 }
-                col += 1;
+                while col < n {
+                    for (ra, ro) in [(ra0, o0), (ra1, o1), (ra2, o2)] {
+                        let s = dot1_row(&a[ra + k0..ra + k1], &b[col * k + k0..col * k + k1]);
+                        if accum_res {
+                            out[ro + col] += s;
+                        } else {
+                            out[ro + col] = s;
+                        }
+                    }
+                    col += 1;
+                }
+                k0 = k1;
             }
             row += 3;
         }
@@ -826,37 +859,45 @@ fn gemm_nt_rows_scalar(
 ) {
     let n4 = (n / 4) * 4;
     for (a_row, out_row) in a.chunks_exact(k).zip(out.chunks_exact_mut(n)) {
-        let mut col = 0usize;
-        while col < n4 {
-            let base = col * k;
-            let [v0, v1, v2, v3] = dot4_row(
-                a_row,
-                &b[base..base + k],
-                &b[base + k..base + 2 * k],
-                &b[base + 2 * k..base + 3 * k],
-                &b[base + 3 * k..base + 4 * k],
-            );
-            if add_residual {
-                out_row[col] += v0;
-                out_row[col + 1] += v1;
-                out_row[col + 2] += v2;
-                out_row[col + 3] += v3;
-            } else {
-                out_row[col] = v0;
-                out_row[col + 1] = v1;
-                out_row[col + 2] = v2;
-                out_row[col + 3] = v3;
+        let mut k0 = 0usize;
+        while k0 < k {
+            let k1 = (k0 + GEMM_K_BLOCK).min(k);
+            let accum_res = add_residual || k0 > 0;
+            let a_panel = &a_row[k0..k1];
+
+            let mut col = 0usize;
+            while col < n4 {
+                let base = col * k;
+                let [v0, v1, v2, v3] = dot4_row(
+                    a_panel,
+                    &b[base + k0..base + k1],
+                    &b[base + k + k0..base + k + k1],
+                    &b[base + 2 * k + k0..base + 2 * k + k1],
+                    &b[base + 3 * k + k0..base + 3 * k + k1],
+                );
+                if accum_res {
+                    out_row[col] += v0;
+                    out_row[col + 1] += v1;
+                    out_row[col + 2] += v2;
+                    out_row[col + 3] += v3;
+                } else {
+                    out_row[col] = v0;
+                    out_row[col + 1] = v1;
+                    out_row[col + 2] = v2;
+                    out_row[col + 3] = v3;
+                }
+                col += 4;
             }
-            col += 4;
-        }
-        while col < n {
-            let acc = dot1_row(a_row, &b[col * k..(col + 1) * k]);
-            if add_residual {
-                out_row[col] += acc;
-            } else {
-                out_row[col] = acc;
+            while col < n {
+                let acc = dot1_row(a_panel, &b[col * k + k0..col * k + k1]);
+                if accum_res {
+                    out_row[col] += acc;
+                } else {
+                    out_row[col] = acc;
+                }
+                col += 1;
             }
-            col += 1;
+            k0 = k1;
         }
     }
 }
@@ -889,8 +930,9 @@ fn gemm_nt_rows(a: &[f32], b: &[f32], out: &mut [f32], n: usize, k: usize, add_r
 /// Uses runtime-detected AVX2+FMA / NEON 3x4 register-blocked kernels (with safe scalar fallback)
 /// and persistent `rayon` parallelism over `M` (for large batches) or `N` column strips (for short
 /// single-query sequences so each core still runs full 3x4 blocking without duplicating weight loads).
+/// Reuses `scratch` across calls when `1 < m < threads * 3` to avoid per-call allocations.
 #[allow(clippy::too_many_arguments)]
-fn gemm_nt(
+fn gemm_nt_with_scratch(
     a: &[f32],
     b: &[f32],
     out: &mut [f32],
@@ -899,6 +941,7 @@ fn gemm_nt(
     k: usize,
     add_residual: bool,
     threads: usize,
+    scratch: &mut Vec<f32>,
 ) {
     let total_ops = m.saturating_mul(n).saturating_mul(k);
     #[cfg(not(target_arch = "wasm32"))]
@@ -918,19 +961,35 @@ fn gemm_nt(
             let active = threads.min(n / 64).max(1);
             if active > 1 {
                 let cols_per_strip = n.div_ceil(active).next_multiple_of(4);
-                let strips: Vec<(usize, usize, Vec<f32>)> = (0..n)
-                    .step_by(cols_per_strip)
-                    .collect::<Vec<_>>()
-                    .into_par_iter()
-                    .map(|col_start| {
+                if m == 1 {
+                    out.par_chunks_mut(cols_per_strip)
+                        .enumerate()
+                        .for_each(|(strip_idx, out_strip)| {
+                            let col_start = strip_idx * cols_per_strip;
+                            let strip_n = out_strip.len();
+                            let b_strip = &b[col_start * k..(col_start + strip_n) * k];
+                            gemm_nt_rows(a, b_strip, out_strip, strip_n, k, add_residual);
+                        });
+                    return;
+                }
+                let needed = m * n;
+                if scratch.len() < needed {
+                    scratch.resize(needed, 0.0);
+                }
+                let strip_buf = &mut scratch[..needed];
+                let chunk_len = m * cols_per_strip;
+                strip_buf
+                    .par_chunks_mut(chunk_len)
+                    .enumerate()
+                    .for_each(|(strip_idx, local_out)| {
+                        let col_start = strip_idx * cols_per_strip;
                         let strip_n = (n - col_start).min(cols_per_strip);
                         let b_strip = &b[col_start * k..(col_start + strip_n) * k];
-                        let mut local_out = vec![0.0f32; m * strip_n];
-                        gemm_nt_rows(a, b_strip, &mut local_out, strip_n, k, false);
-                        (col_start, strip_n, local_out)
-                    })
-                    .collect();
-                for (col_start, strip_n, local_out) in strips {
+                        gemm_nt_rows(a, b_strip, local_out, strip_n, k, false);
+                    });
+                for (strip_idx, local_out) in strip_buf.chunks(chunk_len).enumerate() {
+                    let col_start = strip_idx * cols_per_strip;
+                    let strip_n = (n - col_start).min(cols_per_strip);
                     for r in 0..m {
                         let src = &local_out[r * strip_n..(r + 1) * strip_n];
                         let dst = &mut out[r * n + col_start..r * n + col_start + strip_n];
@@ -947,8 +1006,24 @@ fn gemm_nt(
             }
         }
     }
-    let _ = (m, threads, total_ops);
+    let _ = (m, threads, total_ops, scratch);
     gemm_nt_rows(a, b, out, n, k, add_residual);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_nt(
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
+    m: usize,
+    n: usize,
+    k: usize,
+    add_residual: bool,
+    threads: usize,
+) {
+    let mut scratch = Vec::new();
+    gemm_nt_with_scratch(a, b, out, m, n, k, add_residual, threads, &mut scratch);
 }
 
 fn apply_rope_qkv_inplace(

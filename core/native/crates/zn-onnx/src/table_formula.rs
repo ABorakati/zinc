@@ -5,7 +5,8 @@
 
 use std::path::Path;
 
-use ort::value::{DynValue, Tensor, TensorElementType};
+use ort::session::SessionInputValue;
+use ort::value::{DynValue, Tensor, TensorElementType, TensorRef};
 use serde::{Deserialize, Serialize};
 use zn_base::error::{CoreError, CoreResult};
 
@@ -1171,14 +1172,14 @@ fn detokenize_formula_tokens(token_ids: &[usize], vocab: &[String]) -> String {
     collapse_spaces(out.trim())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum DecoderFeedSpec {
     InputIds { name: String, is_i32: bool },
     EncoderHiddenStates { name: String },
-    EncoderAttentionMask { name: String, is_i32: bool },
     DecoderAttentionMask { name: String, is_i32: bool },
-    UseCacheBranch { name: String },
-    EmptyPastKv { name: String, dims: Vec<usize> },
+    /// Immutable tensors (`encoder_attention_mask`, `use_cache_branch = false`, empty `past_key_values.*`)
+    /// built once before the decoding loop and borrowed via `SessionInputValue::from` every step.
+    Static { name: String, value: DynValue },
 }
 
 fn extract_f32_tensor(val: &DynValue, label: &str) -> CoreResult<(Vec<usize>, Vec<f32>)> {
@@ -1306,7 +1307,22 @@ pub fn recognize_formula_onnx(
 
     let enc_seq_len = enc_dims.get(1).copied().unwrap_or(1).max(1);
 
-    // 2. Inspect decoder inputs once, then run greedy autoregressive decoding.
+    // 2. Build the encoder hidden-states tensor once (borrowed per step with zero copy),
+    //    inspect decoder inputs once, and run greedy autoregressive decoding.
+    //
+    //    Note on KV-cache (`use_cache_branch = true`): not yet enabled because this runner
+    //    accepts arbitrary encoder-decoder ONNX exports (`Pix2Text-MFR`, `UniMERNet`, etc.)
+    //    without a verified sidecar schema. Wiring KV caching safely requires knowing:
+    //      - exact `past_key_values.*` input <-> `present.*` output name mapping
+    //        (e.g. `decoder.key`/`decoder.value` vs `encoder.key`/`encoder.value`),
+    //      - which KV tensors are self-attention (updated every step) vs cross-attention
+    //        (static after step 0),
+    //      - exact element dtype (`f32` vs `f16`) and `[batch, heads, seq, head_dim]` shape,
+    //      - whether `input_ids` must be sliced to length 1 and how `decoder_attention_mask`
+    //        is expected when `use_cache_branch = true`.
+    let enc_hidden_tensor: Tensor<f32> = Tensor::from_array((enc_dims, enc_hidden))
+        .map_err(|e| CoreError::http(500, format!("decoder encoder_hidden_states: {e}")))?;
+
     let dec_arc = get_or_load_session(decoder_path, accelerator)?;
     let mut dec_session = dec_arc
         .lock()
@@ -1321,7 +1337,10 @@ pub fn recognize_formula_onnx(
         let is_i32 = ty == Some(TensorElementType::Int32);
 
         if lower == "use_cache_branch" || ty == Some(TensorElementType::Bool) {
-            specs.push(DecoderFeedSpec::UseCacheBranch { name });
+            let value: DynValue = Tensor::from_array((vec![1usize], vec![false]))
+                .map_err(|e| CoreError::http(500, format!("decoder cache flag: {e}")))?
+                .into_dyn();
+            specs.push(DecoderFeedSpec::Static { name, value });
         } else if lower.contains("past_key_values") || lower.starts_with("past_") {
             let num_heads = shape
                 .and_then(|s| s.get(1).copied())
@@ -1333,12 +1352,22 @@ pub fn recognize_formula_onnx(
                 .and_then(|d| usize::try_from(d).ok())
                 .filter(|&d| d > 0)
                 .unwrap_or(64);
-            specs.push(DecoderFeedSpec::EmptyPastKv {
-                name,
-                dims: vec![1, num_heads, 0, head_dim],
-            });
+            let value: DynValue =
+                Tensor::from_array((vec![1usize, num_heads, 0, head_dim], Vec::<f32>::new()))
+                    .map_err(|e| CoreError::http(500, format!("decoder past kv: {e}")))?
+                    .into_dyn();
+            specs.push(DecoderFeedSpec::Static { name, value });
         } else if lower.contains("encoder") && lower.contains("mask") {
-            specs.push(DecoderFeedSpec::EncoderAttentionMask { name, is_i32 });
+            let value: DynValue = if is_i32 {
+                Tensor::from_array((vec![1usize, enc_seq_len], vec![1i32; enc_seq_len]))
+                    .map_err(|e| CoreError::http(500, format!("decoder enc mask: {e}")))?
+                    .into_dyn()
+            } else {
+                Tensor::from_array((vec![1usize, enc_seq_len], vec![1i64; enc_seq_len]))
+                    .map_err(|e| CoreError::http(500, format!("decoder enc mask: {e}")))?
+                    .into_dyn()
+            };
+            specs.push(DecoderFeedSpec::Static { name, value });
         } else if lower.contains("mask") {
             specs.push(DecoderFeedSpec::DecoderAttentionMask { name, is_i32 });
         } else if lower.contains("hidden") || ty == Some(TensorElementType::Float32) {
@@ -1348,91 +1377,122 @@ pub fn recognize_formula_onnx(
         }
     }
 
+    let need_i32_ids = specs
+        .iter()
+        .any(|s| matches!(s, DecoderFeedSpec::InputIds { is_i32: true, .. }));
+    let need_i64_ids = specs
+        .iter()
+        .any(|s| matches!(s, DecoderFeedSpec::InputIds { is_i32: false, .. }));
+    let need_i32_dec_mask = specs
+        .iter()
+        .any(|s| matches!(s, DecoderFeedSpec::DecoderAttentionMask { is_i32: true, .. }));
+    let need_i64_dec_mask = specs
+        .iter()
+        .any(|s| matches!(s, DecoderFeedSpec::DecoderAttentionMask { is_i32: false, .. }));
+
     let bos_id = find_formula_bos_id(vocab);
-    let mut seq_ids: Vec<i64> = vec![bos_id];
-    let mut emitted_ids: Vec<usize> = Vec::new();
+    let mut seq_ids_i64: Vec<i64> = if need_i64_ids {
+        let mut v = Vec::with_capacity(max_steps + 1);
+        v.push(bos_id);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut seq_ids_i32: Vec<i32> = if need_i32_ids {
+        let mut v = Vec::with_capacity(max_steps + 1);
+        v.push(bos_id as i32);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut dec_mask_i64: Vec<i64> = if need_i64_dec_mask {
+        let mut v = Vec::with_capacity(max_steps + 1);
+        v.push(1);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut dec_mask_i32: Vec<i32> = if need_i32_dec_mask {
+        let mut v = Vec::with_capacity(max_steps + 1);
+        v.push(1);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut emitted_ids: Vec<usize> = Vec::with_capacity(max_steps);
 
     for _ in 0..max_steps {
-        let cur_len = seq_ids.len();
-        let mut feeds: Vec<(String, DynValue)> = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            match spec {
-                DecoderFeedSpec::InputIds { name, is_i32 } => {
-                    let val: DynValue = if *is_i32 {
-                        let data: Vec<i32> = seq_ids.iter().map(|&id| id as i32).collect();
-                        Tensor::from_array((vec![1usize, cur_len], data))
-                            .map_err(|e| CoreError::http(500, format!("decoder input_ids: {e}")))?
-                            .into_dyn()
-                    } else {
-                        Tensor::from_array((vec![1usize, cur_len], seq_ids.clone()))
-                            .map_err(|e| CoreError::http(500, format!("decoder input_ids: {e}")))?
-                            .into_dyn()
-                    };
-                    feeds.push((name.clone(), val));
-                }
-                DecoderFeedSpec::EncoderHiddenStates { name } => {
-                    let val: DynValue = Tensor::from_array((enc_dims.clone(), enc_hidden.clone()))
-                        .map_err(|e| {
-                            CoreError::http(500, format!("decoder encoder_hidden_states: {e}"))
-                        })?
-                        .into_dyn();
-                    feeds.push((name.clone(), val));
-                }
-                DecoderFeedSpec::EncoderAttentionMask { name, is_i32 } => {
-                    let val: DynValue = if *is_i32 {
-                        Tensor::from_array((vec![1usize, enc_seq_len], vec![1i32; enc_seq_len]))
-                            .map_err(|e| {
-                                CoreError::http(500, format!("decoder enc mask: {e}"))
-                            })?
-                            .into_dyn()
-                    } else {
-                        Tensor::from_array((vec![1usize, enc_seq_len], vec![1i64; enc_seq_len]))
-                            .map_err(|e| {
-                                CoreError::http(500, format!("decoder enc mask: {e}"))
-                            })?
-                            .into_dyn()
-                    };
-                    feeds.push((name.clone(), val));
-                }
-                DecoderFeedSpec::DecoderAttentionMask { name, is_i32 } => {
-                    let val: DynValue = if *is_i32 {
-                        Tensor::from_array((vec![1usize, cur_len], vec![1i32; cur_len]))
-                            .map_err(|e| CoreError::http(500, format!("decoder mask: {e}")))?
-                            .into_dyn()
-                    } else {
-                        Tensor::from_array((vec![1usize, cur_len], vec![1i64; cur_len]))
-                            .map_err(|e| CoreError::http(500, format!("decoder mask: {e}")))?
-                            .into_dyn()
-                    };
-                    feeds.push((name.clone(), val));
-                }
-                DecoderFeedSpec::UseCacheBranch { name } => {
-                    let val: DynValue = Tensor::from_array((vec![1usize], vec![false]))
-                        .map_err(|e| CoreError::http(500, format!("decoder cache flag: {e}")))?
-                        .into_dyn();
-                    feeds.push((name.clone(), val));
-                }
-                DecoderFeedSpec::EmptyPastKv { name, dims } => {
-                    let val: DynValue = Tensor::from_array((dims.clone(), Vec::<f32>::new()))
-                        .map_err(|e| CoreError::http(500, format!("decoder past kv: {e}")))?
-                        .into_dyn();
-                    feeds.push((name.clone(), val));
+        let cur_len = emitted_ids.len() + 1;
+        let best_id_opt = {
+            let mut feeds: Vec<(&str, SessionInputValue<'_>)> = Vec::with_capacity(specs.len());
+            for spec in &specs {
+                match spec {
+                    DecoderFeedSpec::InputIds { name, is_i32 } => {
+                        let val: SessionInputValue<'_> = if *is_i32 {
+                            SessionInputValue::from(
+                                TensorRef::from_array_view((
+                                    [1usize, cur_len],
+                                    seq_ids_i32.as_slice(),
+                                ))
+                                .map_err(|e| {
+                                    CoreError::http(500, format!("decoder input_ids: {e}"))
+                                })?,
+                            )
+                        } else {
+                            SessionInputValue::from(
+                                TensorRef::from_array_view((
+                                    [1usize, cur_len],
+                                    seq_ids_i64.as_slice(),
+                                ))
+                                .map_err(|e| {
+                                    CoreError::http(500, format!("decoder input_ids: {e}"))
+                                })?,
+                            )
+                        };
+                        feeds.push((name.as_str(), val));
+                    }
+                    DecoderFeedSpec::EncoderHiddenStates { name } => {
+                        feeds.push((name.as_str(), SessionInputValue::from(&enc_hidden_tensor)));
+                    }
+                    DecoderFeedSpec::DecoderAttentionMask { name, is_i32 } => {
+                        let val: SessionInputValue<'_> = if *is_i32 {
+                            SessionInputValue::from(
+                                TensorRef::from_array_view((
+                                    [1usize, cur_len],
+                                    dec_mask_i32.as_slice(),
+                                ))
+                                .map_err(|e| CoreError::http(500, format!("decoder mask: {e}")))?,
+                            )
+                        } else {
+                            SessionInputValue::from(
+                                TensorRef::from_array_view((
+                                    [1usize, cur_len],
+                                    dec_mask_i64.as_slice(),
+                                ))
+                                .map_err(|e| CoreError::http(500, format!("decoder mask: {e}")))?,
+                            )
+                        };
+                        feeds.push((name.as_str(), val));
+                    }
+                    DecoderFeedSpec::Static { name, value } => {
+                        feeds.push((name.as_str(), SessionInputValue::from(value)));
+                    }
                 }
             }
-        }
 
-        let outputs = dec_session
-            .run(feeds)
-            .map_err(|e| CoreError::http(500, format!("formula decoder run failed: {e}")))?;
+            let outputs = dec_session
+                .run(feeds)
+                .map_err(|e| CoreError::http(500, format!("formula decoder run failed: {e}")))?;
 
-        let best_id_opt = if let Some(v) = outputs.get("logits") {
-            argmax_last_logit(v)?
-        } else {
-            let (_, first_out) = outputs
-                .iter()
-                .next()
-                .ok_or_else(|| CoreError::http(500, "formula decoder returned no outputs"))?;
-            argmax_last_logit(&first_out)?
+            if let Some(v) = outputs.get("logits") {
+                argmax_last_logit(v)?
+            } else {
+                let (_, first_out) = outputs
+                    .iter()
+                    .next()
+                    .ok_or_else(|| CoreError::http(500, "formula decoder returned no outputs"))?;
+                argmax_last_logit(&first_out)?
+            }
         };
         let Some(best_id) = best_id_opt else {
             break;
@@ -1441,7 +1501,18 @@ pub fn recognize_formula_onnx(
         if is_formula_eos(best_id, vocab) {
             break;
         }
-        seq_ids.push(best_id as i64);
+        if need_i64_ids {
+            seq_ids_i64.push(best_id as i64);
+        }
+        if need_i32_ids {
+            seq_ids_i32.push(best_id as i32);
+        }
+        if need_i64_dec_mask {
+            dec_mask_i64.push(1);
+        }
+        if need_i32_dec_mask {
+            dec_mask_i32.push(1);
+        }
         emitted_ids.push(best_id);
     }
 

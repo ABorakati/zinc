@@ -4,12 +4,24 @@
 //! shape/integer ops and headless CPU-only runs across `block-seg`, `PP-OCRv6`,
 //! and `DocLayout-YOLO`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
 
 use crate::types::{
     OnnxAttr, OnnxError, OnnxGraph, OnnxNode, OnnxResult, Tensor, TensorData, broadcast_shape,
     compute_strides, numel_checked,
 };
+
+#[inline]
+fn as_f32_cow(t: &Tensor) -> Cow<'_, [f32]> {
+    match &t.data {
+        TensorData::F32(v) => Cow::Borrowed(v.as_slice()),
+        _ => Cow::Owned(t.to_f32_vec()),
+    }
+}
 
 /// Run an entire [`OnnxGraph`] on the CPU, returning either the requested outputs
 /// or all graph outputs when `wanted_outputs` is `None`.
@@ -18,11 +30,7 @@ pub fn run_graph_cpu(
     feeds: &HashMap<String, Tensor>,
     wanted_outputs: Option<&[&str]>,
 ) -> OnnxResult<HashMap<String, Tensor>> {
-    let mut values: HashMap<String, Tensor> =
-        HashMap::with_capacity(graph.initializers.len() + feeds.len() + 32);
-    for (name, tensor) in &graph.initializers {
-        values.insert(name.clone(), tensor.clone());
-    }
+    let mut values: HashMap<String, Tensor> = HashMap::with_capacity(feeds.len() + 32);
     for (name, tensor) in feeds {
         values.insert(name.clone(), tensor.clone());
     }
@@ -53,12 +61,15 @@ pub fn run_graph_cpu(
                 if inp.is_empty() {
                     input_refs.push(None);
                 } else {
-                    let tensor = values.get(inp.as_str()).ok_or_else(|| {
-                        OnnxError::Runtime(format!(
-                            "missing input '{inp}' for node '{}' ({})",
-                            node.name, node.op_type
-                        ))
-                    })?;
+                    let tensor = values
+                        .get(inp.as_str())
+                        .or_else(|| graph.initializers.get(inp.as_str()))
+                        .ok_or_else(|| {
+                            OnnxError::Runtime(format!(
+                                "missing input '{inp}' for node '{}' ({})",
+                                node.name, node.op_type
+                            ))
+                        })?;
                     input_refs.push(Some(tensor));
                 }
             }
@@ -82,15 +93,21 @@ pub fn run_graph_cpu(
     match wanted_outputs {
         Some(wanted) => {
             for &name in wanted {
-                let tensor = values.remove(name).ok_or_else(|| {
-                    OnnxError::Runtime(format!("requested output '{name}' not produced by graph"))
-                })?;
+                let tensor = values
+                    .remove(name)
+                    .or_else(|| graph.initializers.get(name).cloned())
+                    .ok_or_else(|| {
+                        OnnxError::Runtime(format!("requested output '{name}' not produced by graph"))
+                    })?;
                 result.insert(name.to_owned(), tensor);
             }
         }
         None => {
             for out in &graph.outputs {
-                if let Some(tensor) = values.remove(&out.name) {
+                if let Some(tensor) = values
+                    .remove(&out.name)
+                    .or_else(|| graph.initializers.get(&out.name).cloned())
+                {
                     result.insert(out.name.clone(), tensor);
                 }
             }
@@ -2267,7 +2284,7 @@ fn op_reduce(node: &OnnxNode, inputs: &[Option<&Tensor>], op: ReduceOp) -> OnnxR
 fn op_softmax(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor>> {
     let x = req_input(node, inputs, 0)?;
     let axis = normalize_axis(node.attr_int("axis", -1), x.shape.len(), "Softmax")?;
-    let xv = x.to_f32_vec();
+    let xv = as_f32_cow(x);
     let total = xv.len();
     if total == 0 {
         return Ok(vec![Tensor::from_f32(x.shape.clone(), Vec::new())?]);
@@ -2331,10 +2348,10 @@ fn op_softmax(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Ten
 
 fn op_batch_norm(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor>> {
     let x = req_input(node, inputs, 0)?;
-    let scale = req_input(node, inputs, 1)?.to_f32_vec();
-    let bias = req_input(node, inputs, 2)?.to_f32_vec();
-    let mean = req_input(node, inputs, 3)?.to_f32_vec();
-    let var = req_input(node, inputs, 4)?.to_f32_vec();
+    let scale = as_f32_cow(req_input(node, inputs, 1)?);
+    let bias = as_f32_cow(req_input(node, inputs, 2)?);
+    let mean = as_f32_cow(req_input(node, inputs, 3)?);
+    let var = as_f32_cow(req_input(node, inputs, 4)?);
     let eps = node.attr_float("epsilon", 1e-5);
 
     if x.shape.is_empty() {
@@ -2360,7 +2377,7 @@ fn op_batch_norm(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<
         add.push(bias[ch] - mean[ch] * m);
     }
 
-    let xv = x.to_f32_vec();
+    let xv = as_f32_cow(x);
     let mut out = vec![0.0f32; xv.len()];
     for bi in 0..n {
         for ch in 0..c {
@@ -2389,10 +2406,14 @@ fn op_layer_norm(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<
     let norm_shape = &x.shape[axis..];
     let norm_size: usize = norm_shape.iter().product();
 
-    let scale_bcast = broadcast_copy(&scale_t.to_f32_vec(), &scale_t.shape, norm_shape);
-    let bias_bcast = bias_t.map(|b| broadcast_copy(&b.to_f32_vec(), &b.shape, norm_shape));
+    let scale_raw = as_f32_cow(scale_t);
+    let scale_bcast = broadcast_copy(&scale_raw, &scale_t.shape, norm_shape);
+    let bias_bcast = bias_t.map(|b| {
+        let bv = as_f32_cow(b);
+        broadcast_copy(&bv, &b.shape, norm_shape)
+    });
 
-    let xv = x.to_f32_vec();
+    let xv = as_f32_cow(x);
     let mut out = vec![0.0f32; xv.len()];
     let want_stats = node.outputs.len() > 1;
     let mut means = if want_stats { vec![0.0f32; outer] } else { Vec::new() };
@@ -2466,31 +2487,28 @@ fn matmul_2d_f32(a: &[f32], b: &[f32], out: &mut [f32], m: usize, k: usize, n: u
     if m == 0 || k == 0 || n == 0 {
         return;
     }
-    let work = m.saturating_mul(k).saturating_mul(n);
-    let threads = if work >= 500_000 && m >= 8 {
-        std::thread::available_parallelism()
-            .map(|p| p.get().clamp(1, 8))
-            .unwrap_or(1)
-            .min(m / 4)
-            .max(1)
-    } else {
-        1
-    };
-
-    if threads <= 1 {
-        matmul_2d_f32_rows(a, b, out, 0, m, k, n);
-    } else {
-        let rows_per_chunk = m.div_ceil(threads);
-        std::thread::scope(|s| {
-            for (chunk_idx, out_chunk) in out.chunks_mut(rows_per_chunk * n).enumerate() {
-                let row_start = chunk_idx * rows_per_chunk;
-                let row_count = out_chunk.len() / n;
-                s.spawn(move || {
-                    matmul_2d_f32_rows(a, b, out_chunk, row_start, row_count, k, n);
-                });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let work = m.saturating_mul(k).saturating_mul(n);
+        if work >= 500_000 && m >= 8 {
+            let threads = rayon::current_num_threads()
+                .clamp(1, 16)
+                .min(m / 4)
+                .max(1);
+            if threads > 1 {
+                let rows_per_chunk = m.div_ceil(threads);
+                out.par_chunks_mut(rows_per_chunk * n)
+                    .enumerate()
+                    .for_each(|(chunk_idx, out_chunk)| {
+                        let row_start = chunk_idx * rows_per_chunk;
+                        let row_count = out_chunk.len() / n;
+                        matmul_2d_f32_rows(a, b, out_chunk, row_start, row_count, k, n);
+                    });
+                return;
             }
-        });
+        }
     }
+    matmul_2d_f32_rows(a, b, out, 0, m, k, n);
 }
 
 fn matmul_2d_f32_rows(
@@ -2596,69 +2614,50 @@ fn op_matmul(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tens
         return Ok(vec![Tensor::from_i64(out_shape, out)?]);
     }
 
-    let av_owned;
-    let av = match &a.data {
-        TensorData::F32(v) => v.as_slice(),
-        _ => {
-            av_owned = a.to_f32_vec();
-            av_owned.as_slice()
-        }
-    };
-    let bv_owned;
-    let bv = match &b.data {
-        TensorData::F32(v) => v.as_slice(),
-        _ => {
-            bv_owned = b.to_f32_vec();
-            bv_owned.as_slice()
-        }
-    };
+    let av_cow = as_f32_cow(a);
+    let bv_cow = as_f32_cow(b);
+    let av: &[f32] = &av_cow;
+    let bv: &[f32] = &bv_cow;
 
     let mut out = vec![0.0f32; out_numel];
     if batch_count == 1 {
         let (a_off, b_off) = batch_pairs[0];
         matmul_2d_f32(&av[a_off..a_off + a_mat], &bv[b_off..b_off + b_mat], &mut out, m, k, n);
     } else {
-        let total_work = batch_count
-            .saturating_mul(m)
-            .saturating_mul(k)
-            .saturating_mul(n);
-        let threads = if total_work >= 500_000 && batch_count >= 2 {
-            std::thread::available_parallelism()
-                .map(|p| p.get().clamp(1, 8))
-                .unwrap_or(1)
-                .min(batch_count)
-        } else {
-            1
-        };
-
-        if threads <= 1 {
-            for (bi, &(a_off, b_off)) in batch_pairs.iter().enumerate() {
-                let c_slice = &mut out[bi * c_mat..(bi + 1) * c_mat];
-                matmul_2d_f32_rows(&av[a_off..a_off + a_mat], &bv[b_off..b_off + b_mat], c_slice, 0, m, k, n);
-            }
-        } else {
-            let batches_per_chunk = batch_count.div_ceil(threads);
-            std::thread::scope(|s| {
-                for (chunk_idx, out_chunk) in out.chunks_mut(batches_per_chunk * c_mat).enumerate() {
-                    let b_start = chunk_idx * batches_per_chunk;
-                    let b_end = (b_start + batches_per_chunk).min(batch_count);
-                    let pairs = &batch_pairs[b_start..b_end];
-                    s.spawn(move || {
-                        for (local_i, &(a_off, b_off)) in pairs.iter().enumerate() {
-                            let c_slice = &mut out_chunk[local_i * c_mat..(local_i + 1) * c_mat];
-                            matmul_2d_f32_rows(
-                                &av[a_off..a_off + a_mat],
-                                &bv[b_off..b_off + b_mat],
-                                c_slice,
-                                0,
-                                m,
-                                k,
-                                n,
-                            );
-                        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let total_work = batch_count
+                .saturating_mul(m)
+                .saturating_mul(k)
+                .saturating_mul(n);
+            if total_work >= 500_000 && batch_count >= 2 && c_mat > 0 {
+                out.par_chunks_mut(c_mat)
+                    .zip(batch_pairs.par_iter())
+                    .for_each(|(c_slice, &(a_off, b_off))| {
+                        matmul_2d_f32_rows(
+                            &av[a_off..a_off + a_mat],
+                            &bv[b_off..b_off + b_mat],
+                            c_slice,
+                            0,
+                            m,
+                            k,
+                            n,
+                        );
                     });
-                }
-            });
+                return Ok(vec![Tensor::from_f32(out_shape, out)?]);
+            }
+        }
+        for (bi, &(a_off, b_off)) in batch_pairs.iter().enumerate() {
+            let c_slice = &mut out[bi * c_mat..(bi + 1) * c_mat];
+            matmul_2d_f32_rows(
+                &av[a_off..a_off + a_mat],
+                &bv[b_off..b_off + b_mat],
+                c_slice,
+                0,
+                m,
+                k,
+                n,
+            );
         }
     }
 
@@ -2677,17 +2676,17 @@ fn op_gemm(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor
     let trans_a = node.attr_int("transA", 0) != 0;
     let trans_b = node.attr_int("transB", 0) != 0;
 
-    let av_raw = a.to_f32_vec();
-    let bv_raw = b.to_f32_vec();
-    let (m, k, av) = if trans_a {
+    let av_raw = as_f32_cow(a);
+    let bv_raw = as_f32_cow(b);
+    let (m, k, av): (usize, usize, Cow<'_, [f32]>) = if trans_a {
         let (_, t) = transpose_slice(&av_raw, &a.shape, &[1, 0]);
-        (a.shape[1], a.shape[0], t)
+        (a.shape[1], a.shape[0], Cow::Owned(t))
     } else {
         (a.shape[0], a.shape[1], av_raw)
     };
-    let (kb, n, bv) = if trans_b {
+    let (kb, n, bv): (usize, usize, Cow<'_, [f32]>) = if trans_b {
         let (_, t) = transpose_slice(&bv_raw, &b.shape, &[1, 0]);
-        (b.shape[1], b.shape[0], t)
+        (b.shape[1], b.shape[0], Cow::Owned(t))
     } else {
         (b.shape[0], b.shape[1], bv_raw)
     };
@@ -2707,7 +2706,8 @@ fn op_gemm(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor
     if let Some(ct) = c
         && beta != 0.0
     {
-        let cv = broadcast_copy(&ct.to_f32_vec(), &ct.shape, &[m, n]);
+        let cv_raw = as_f32_cow(ct);
+        let cv = broadcast_copy(&cv_raw, &ct.shape, &[m, n]);
         for (dst, &cv_i) in out.iter_mut().zip(cv.iter()) {
             *dst += beta * cv_i;
         }
@@ -2850,24 +2850,12 @@ fn op_conv(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor
     let (pad_top, _, out_h) = compute_pad_and_out(in_h, kh, sh, dh, pt_in, pb_in, auto_pad, false)?;
     let (pad_left, _, out_w) = compute_pad_and_out(in_w, kw, sw, dw, pl_in, pr_in, auto_pad, false)?;
 
-    let xv_owned;
-    let xv = match &x.data {
-        TensorData::F32(v) => v.as_slice(),
-        _ => {
-            xv_owned = x.to_f32_vec();
-            xv_owned.as_slice()
-        }
-    };
-    let wv_owned;
-    let wv = match &w.data {
-        TensorData::F32(v) => v.as_slice(),
-        _ => {
-            wv_owned = w.to_f32_vec();
-            wv_owned.as_slice()
-        }
-    };
-    let bv_opt = b.map(Tensor::to_f32_vec);
-    let bv = bv_opt.as_deref();
+    let xv_cow = as_f32_cow(x);
+    let wv_cow = as_f32_cow(w);
+    let bv_cow = b.map(as_f32_cow);
+    let xv: &[f32] = &xv_cow;
+    let wv: &[f32] = &wv_cow;
+    let bv = bv_cow.as_deref();
 
     let out_plane = out_h * out_w;
     let in_plane = in_h * in_w;
@@ -2899,20 +2887,10 @@ fn op_conv(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor
                 }
             }
         }
-    } else {
+    } else if out_plane > 0 {
         let total_channels = n * c_out;
-        let work = total_channels
-            .saturating_mul(out_plane)
-            .saturating_mul(w_cin)
-            .saturating_mul(kh * kw);
-        let threads = if work >= 250_000 && total_channels >= 4 {
-            std::thread::available_parallelism()
-                .map(|p| p.get().clamp(1, 8))
-                .unwrap_or(1)
-                .min(total_channels)
-        } else {
-            1
-        };
+        // Keep the active output-row strip within ~32 KB (L1 cache) across all input channels & taps.
+        let row_block = (8192 / out_w.max(1)).clamp(1, 32);
 
         let run_channel = |ch_idx: usize, dst_plane: &mut [f32]| {
             let bi = ch_idx / c_out;
@@ -2921,70 +2899,84 @@ fn op_conv(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor
             let ic_base = g * w_cin;
 
             let init_val = bv.map_or(0.0f32, |b_slice| b_slice[oc]);
-            dst_plane.fill(init_val);
 
-            for ic_local in 0..w_cin {
-                let ic = ic_base + ic_local;
-                let x_plane = &xv[(bi * c_in + ic) * in_plane..(bi * c_in + ic + 1) * in_plane];
-                let w_base = (oc * w_cin + ic_local) * kh * kw;
+            for (blk_idx, dst_strip) in dst_plane.chunks_mut(row_block * out_w).enumerate() {
+                let blk_oh_start = blk_idx * row_block;
+                let blk_oh_end = blk_oh_start + dst_strip.len() / out_w;
+                dst_strip.fill(init_val);
 
-                for kh_i in 0..kh {
-                    let k_off_h = kh_i * dh;
-                    let oh_start = if pad_top > k_off_h {
-                        (pad_top - k_off_h).div_ceil(sh)
-                    } else {
-                        0
-                    };
-                    let oh_end = if in_h + pad_top > k_off_h {
-                        (in_h + pad_top - k_off_h).div_ceil(sh).min(out_h)
-                    } else {
-                        0
-                    };
-                    if oh_start >= oh_end {
-                        continue;
-                    }
+                for ic_local in 0..w_cin {
+                    let ic = ic_base + ic_local;
+                    let x_plane =
+                        &xv[(bi * c_in + ic) * in_plane..(bi * c_in + ic + 1) * in_plane];
+                    let w_base = (oc * w_cin + ic_local) * kh * kw;
 
-                    for kw_i in 0..kw {
-                        let w_val = wv[w_base + kh_i * kw + kw_i];
-                        if w_val == 0.0 {
-                            continue;
-                        }
-                        let k_off_w = kw_i * dw;
-                        let ow_start = if pad_left > k_off_w {
-                            (pad_left - k_off_w).div_ceil(sw)
+                    for kh_i in 0..kh {
+                        let k_off_h = kh_i * dh;
+                        let oh_start = if pad_top > k_off_h {
+                            (pad_top - k_off_h).div_ceil(sh)
                         } else {
                             0
                         };
-                        let ow_end = if in_w + pad_left > k_off_w {
-                            (in_w + pad_left - k_off_w).div_ceil(sw).min(out_w)
+                        let oh_end = if in_h + pad_top > k_off_h {
+                            (in_h + pad_top - k_off_h).div_ceil(sh).min(out_h)
                         } else {
                             0
                         };
-                        if ow_start >= ow_end {
+                        let oh_lo = blk_oh_start.max(oh_start);
+                        let oh_hi = blk_oh_end.min(oh_end);
+                        if oh_lo >= oh_hi {
                             continue;
                         }
 
-                        if sw == 1 {
-                            let iw_start = ow_start + k_off_w - pad_left;
-                            let span = ow_end - ow_start;
-                            for oh in oh_start..oh_end {
-                                let ih = oh * sh + k_off_h - pad_top;
-                                let x_row = &x_plane[ih * in_w + iw_start..ih * in_w + iw_start + span];
-                                let o_row = &mut dst_plane[oh * out_w + ow_start..oh * out_w + ow_start + span];
-                                for (o_v, &x_v) in o_row.iter_mut().zip(x_row.iter()) {
-                                    *o_v += x_v * w_val;
-                                }
+                        for kw_i in 0..kw {
+                            let w_val = wv[w_base + kh_i * kw + kw_i];
+                            if w_val == 0.0 {
+                                continue;
                             }
-                        } else {
-                            for oh in oh_start..oh_end {
-                                let ih = oh * sh + k_off_h - pad_top;
-                                let x_row = &x_plane[ih * in_w..(ih + 1) * in_w];
-                                let o_row = &mut dst_plane[oh * out_w..(oh + 1) * out_w];
-                                for (ow, dst) in
-                                    o_row.iter_mut().enumerate().take(ow_end).skip(ow_start)
-                                {
-                                    let iw = ow * sw + k_off_w - pad_left;
-                                    *dst += x_row[iw] * w_val;
+                            let k_off_w = kw_i * dw;
+                            let ow_start = if pad_left > k_off_w {
+                                (pad_left - k_off_w).div_ceil(sw)
+                            } else {
+                                0
+                            };
+                            let ow_end = if in_w + pad_left > k_off_w {
+                                (in_w + pad_left - k_off_w).div_ceil(sw).min(out_w)
+                            } else {
+                                0
+                            };
+                            if ow_start >= ow_end {
+                                continue;
+                            }
+
+                            let mut ih = oh_lo * sh + k_off_h - pad_top;
+                            if sw == 1 {
+                                let iw_start = ow_start + k_off_w - pad_left;
+                                let span = ow_end - ow_start;
+                                for oh in oh_lo..oh_hi {
+                                    let local_oh = oh - blk_oh_start;
+                                    let x_row =
+                                        &x_plane[ih * in_w + iw_start..ih * in_w + iw_start + span];
+                                    let o_row = &mut dst_strip
+                                        [local_oh * out_w + ow_start..local_oh * out_w + ow_end];
+                                    for (o_v, &x_v) in o_row.iter_mut().zip(x_row.iter()) {
+                                        *o_v += x_v * w_val;
+                                    }
+                                    ih += sh;
+                                }
+                            } else {
+                                for oh in oh_lo..oh_hi {
+                                    let local_oh = oh - blk_oh_start;
+                                    let x_row = &x_plane[ih * in_w..(ih + 1) * in_w];
+                                    let o_row =
+                                        &mut dst_strip[local_oh * out_w..(local_oh + 1) * out_w];
+                                    for (ow, dst) in
+                                        o_row.iter_mut().enumerate().take(ow_end).skip(ow_start)
+                                    {
+                                        let iw = ow * sw + k_off_w - pad_left;
+                                        *dst += x_row[iw] * w_val;
+                                    }
+                                    ih += sh;
                                 }
                             }
                         }
@@ -2993,27 +2985,30 @@ fn op_conv(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tensor
             }
         };
 
-        if threads <= 1 || out_plane == 0 {
-            for (ch_idx, dst_plane) in out.chunks_mut(out_plane.max(1)).enumerate().take(total_channels) {
-                if out_plane > 0 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let work = total_channels
+                .saturating_mul(out_plane)
+                .saturating_mul(w_cin)
+                .saturating_mul(kh * kw);
+            if work >= 250_000 && total_channels >= 4 {
+                out.par_chunks_mut(out_plane)
+                    .enumerate()
+                    .for_each(|(ch_idx, dst_plane)| {
+                        run_channel(ch_idx, dst_plane);
+                    });
+            } else {
+                for (ch_idx, dst_plane) in out.chunks_mut(out_plane).enumerate() {
                     run_channel(ch_idx, dst_plane);
                 }
             }
-        } else {
-            let ch_per_chunk = total_channels.div_ceil(threads);
-            let run_channel_ref = &run_channel;
-            std::thread::scope(|s| {
-                for (chunk_idx, out_chunk) in out.chunks_mut(ch_per_chunk * out_plane).enumerate() {
-                    let ch_start = chunk_idx * ch_per_chunk;
-                    let ch_count = out_chunk.len() / out_plane;
-                    s.spawn(move || {
-                        for local in 0..ch_count {
-                            let dst = &mut out_chunk[local * out_plane..(local + 1) * out_plane];
-                            run_channel_ref(ch_start + local, dst);
-                        }
-                    });
-                }
-            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = total_channels;
+            for (ch_idx, dst_plane) in out.chunks_mut(out_plane).enumerate() {
+                run_channel(ch_idx, dst_plane);
+            }
         }
     }
 
@@ -3112,64 +3107,89 @@ fn op_conv_transpose(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<
         .checked_sub(pad_left + pad_right)
         .ok_or_else(|| OnnxError::InvalidInput("ConvTranspose: output W underflow".into()))?;
 
-    let xv = x.to_f32_vec();
-    let wv = w.to_f32_vec();
-    let bv = b.map(Tensor::to_f32_vec);
+    let xv_cow = as_f32_cow(x);
+    let wv_cow = as_f32_cow(w);
+    let bv_cow = b.map(as_f32_cow);
+    let xv: &[f32] = &xv_cow;
+    let wv: &[f32] = &wv_cow;
+    let bv = bv_cow.as_deref();
 
     let out_plane = out_h * out_w;
     let in_plane = in_h * in_w;
     let mut out = vec![0.0f32; n * c_out * out_plane];
 
-    if let Some(ref bias) = bv {
-        for bi in 0..n {
-            for (oc, &b_val) in bias.iter().enumerate().take(c_out) {
-                let start = (bi * c_out + oc) * out_plane;
-                out[start..start + out_plane].fill(b_val);
-            }
-        }
-    }
+    if out_plane > 0 {
+        let total_channels = n * c_out;
+        let run_channel = |ch_idx: usize, o_plane: &mut [f32]| {
+            let bi = ch_idx / c_out;
+            let oc = ch_idx % c_out;
+            let g = oc / c_out_per_g;
+            let oc_local = oc % c_out_per_g;
+            let init_val = bv
+                .and_then(|b_slice| b_slice.get(oc).copied())
+                .unwrap_or(0.0);
+            o_plane.fill(init_val);
 
-    for bi in 0..n {
-        for g in 0..group {
             for ic_local in 0..c_in_per_g {
                 let ic = g * c_in_per_g + ic_local;
                 let x_plane = &xv[(bi * c_in + ic) * in_plane..(bi * c_in + ic + 1) * in_plane];
-                for oc_local in 0..c_out_per_g {
-                    let oc = g * c_out_per_g + oc_local;
-                    let o_plane =
-                        &mut out[(bi * c_out + oc) * out_plane..(bi * c_out + oc + 1) * out_plane];
-                    let w_base = (ic * c_out_per_g + oc_local) * kh * kw;
-                    for ih in 0..in_h {
-                        for iw in 0..in_w {
-                            let x_val = x_plane[ih * in_w + iw];
-                            if x_val == 0.0 {
+                let w_base = (ic * c_out_per_g + oc_local) * kh * kw;
+                for ih in 0..in_h {
+                    for iw in 0..in_w {
+                        let x_val = x_plane[ih * in_w + iw];
+                        if x_val == 0.0 {
+                            continue;
+                        }
+                        for kh_i in 0..kh {
+                            let oh_pos = ih * sh + kh_i * dh;
+                            if oh_pos < pad_top {
                                 continue;
                             }
-                            for kh_i in 0..kh {
-                                let oh_pos = ih * sh + kh_i * dh;
-                                if oh_pos < pad_top {
+                            let oh = oh_pos - pad_top;
+                            if oh >= out_h {
+                                continue;
+                            }
+                            let o_row_off = oh * out_w;
+                            for kw_i in 0..kw {
+                                let ow_pos = iw * sw + kw_i * dw;
+                                if ow_pos < pad_left {
                                     continue;
                                 }
-                                let oh = oh_pos - pad_top;
-                                if oh >= out_h {
+                                let ow = ow_pos - pad_left;
+                                if ow >= out_w {
                                     continue;
                                 }
-                                for kw_i in 0..kw {
-                                    let ow_pos = iw * sw + kw_i * dw;
-                                    if ow_pos < pad_left {
-                                        continue;
-                                    }
-                                    let ow = ow_pos - pad_left;
-                                    if ow >= out_w {
-                                        continue;
-                                    }
-                                    o_plane[oh * out_w + ow] +=
-                                        x_val * wv[w_base + kh_i * kw + kw_i];
-                                }
+                                o_plane[o_row_off + ow] += x_val * wv[w_base + kh_i * kw + kw_i];
                             }
                         }
                     }
                 }
+            }
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let work = total_channels
+                .saturating_mul(in_plane)
+                .saturating_mul(c_in_per_g)
+                .saturating_mul(kh * kw);
+            if work >= 200_000 && total_channels >= 4 {
+                out.par_chunks_mut(out_plane)
+                    .enumerate()
+                    .for_each(|(ch_idx, o_plane)| {
+                        run_channel(ch_idx, o_plane);
+                    });
+            } else {
+                for (ch_idx, o_plane) in out.chunks_mut(out_plane).enumerate() {
+                    run_channel(ch_idx, o_plane);
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = total_channels;
+            for (ch_idx, o_plane) in out.chunks_mut(out_plane).enumerate() {
+                run_channel(ch_idx, o_plane);
             }
         }
     }
@@ -3256,67 +3276,160 @@ fn op_pool(node: &OnnxNode, inputs: &[Option<&Tensor>], op: PoolOp) -> OnnxResul
     let (pad_top, _, out_h) = compute_pad_and_out(in_h, kh, sh, dh, pt_in, pb_in, auto_pad, ceil_mode)?;
     let (pad_left, _, out_w) = compute_pad_and_out(in_w, kw, sw, dw, pl_in, pr_in, auto_pad, ceil_mode)?;
 
-    let xv = x.to_f32_vec();
+    let xv_cow = as_f32_cow(x);
+    let xv: &[f32] = &xv_cow;
     let in_plane = in_h * in_w;
     let out_plane = out_h * out_w;
     let mut out = vec![0.0f32; n * c * out_plane];
 
-    for bi in 0..n {
-        for ch in 0..c {
-            let src = &xv[(bi * c + ch) * in_plane..(bi * c + ch + 1) * in_plane];
-            let dst = &mut out[(bi * c + ch) * out_plane..(bi * c + ch + 1) * out_plane];
+    if out_plane > 0 {
+        let total_channels = n * c;
+        let eff_kh_m1 = kh.saturating_sub(1).saturating_mul(dh);
+        let eff_kw_m1 = kw.saturating_sub(1).saturating_mul(dw);
+        let oh_full_start = pad_top.div_ceil(sh).min(out_h);
+        let oh_full_end = if in_h + pad_top > eff_kh_m1 {
+            (in_h + pad_top - eff_kh_m1).div_ceil(sh).min(out_h)
+        } else {
+            0
+        };
+        let ow_full_start = pad_left.div_ceil(sw).min(out_w);
+        let ow_full_end = if in_w + pad_left > eff_kw_m1 {
+            (in_w + pad_left - eff_kw_m1).div_ceil(sw).min(out_w)
+        } else {
+            0
+        };
+        let kernel_area = (kh * kw) as f64;
 
-            for oh in 0..out_h {
-                for ow in 0..out_w {
-                    match op {
-                        PoolOp::Max => {
-                            let mut best = f32::NEG_INFINITY;
-                            for kh_i in 0..kh {
-                                let ih_s = (oh * sh + kh_i * dh) as isize - pad_top as isize;
-                                if ih_s < 0 || ih_s >= in_h as isize {
-                                    continue;
-                                }
-                                let ih = ih_s as usize;
-                                for kw_i in 0..kw {
-                                    let iw_s = (ow * sw + kw_i * dw) as isize - pad_left as isize;
-                                    if iw_s < 0 || iw_s >= in_w as isize {
-                                        continue;
-                                    }
-                                    let v = src[ih * in_w + iw_s as usize];
-                                    if v > best {
-                                        best = v;
-                                    }
-                                }
-                            }
-                            dst[oh * out_w + ow] = best;
+        let pool_border_pixel = |src: &[f32], oh: usize, ow: usize| -> f32 {
+            match op {
+                PoolOp::Max => {
+                    let mut best = f32::NEG_INFINITY;
+                    for kh_i in 0..kh {
+                        let ih_s = (oh * sh + kh_i * dh) as isize - pad_top as isize;
+                        if ih_s < 0 || ih_s >= in_h as isize {
+                            continue;
                         }
-                        PoolOp::Average => {
-                            let mut sum = 0.0f64;
-                            let mut valid_count = 0usize;
-                            for kh_i in 0..kh {
-                                let ih_s = (oh * sh + kh_i * dh) as isize - pad_top as isize;
-                                if ih_s < 0 || ih_s >= in_h as isize {
-                                    continue;
-                                }
-                                let ih = ih_s as usize;
-                                for kw_i in 0..kw {
-                                    let iw_s = (ow * sw + kw_i * dw) as isize - pad_left as isize;
-                                    if iw_s < 0 || iw_s >= in_w as isize {
-                                        continue;
-                                    }
-                                    sum += f64::from(src[ih * in_w + iw_s as usize]);
-                                    valid_count += 1;
-                                }
+                        let ih = ih_s as usize;
+                        for kw_i in 0..kw {
+                            let iw_s = (ow * sw + kw_i * dw) as isize - pad_left as isize;
+                            if iw_s < 0 || iw_s >= in_w as isize {
+                                continue;
                             }
-                            let denom = if count_include_pad {
-                                (kh * kw) as f64
-                            } else {
-                                valid_count.max(1) as f64
-                            };
-                            dst[oh * out_w + ow] = (sum / denom) as f32;
+                            let v = src[ih * in_w + iw_s as usize];
+                            if v > best {
+                                best = v;
+                            }
                         }
                     }
+                    best
                 }
+                PoolOp::Average => {
+                    let mut sum = 0.0f64;
+                    let mut valid_count = 0usize;
+                    for kh_i in 0..kh {
+                        let ih_s = (oh * sh + kh_i * dh) as isize - pad_top as isize;
+                        if ih_s < 0 || ih_s >= in_h as isize {
+                            continue;
+                        }
+                        let ih = ih_s as usize;
+                        for kw_i in 0..kw {
+                            let iw_s = (ow * sw + kw_i * dw) as isize - pad_left as isize;
+                            if iw_s < 0 || iw_s >= in_w as isize {
+                                continue;
+                            }
+                            sum += f64::from(src[ih * in_w + iw_s as usize]);
+                            valid_count += 1;
+                        }
+                    }
+                    let denom = if count_include_pad {
+                        kernel_area
+                    } else {
+                        valid_count.max(1) as f64
+                    };
+                    (sum / denom) as f32
+                }
+            }
+        };
+
+        let pool_interior_pixel = |src: &[f32], oh: usize, ow: usize| -> f32 {
+            let ih_base = oh * sh - pad_top;
+            let iw_base = ow * sw - pad_left;
+            match op {
+                PoolOp::Max => {
+                    let mut best = f32::NEG_INFINITY;
+                    for kh_i in 0..kh {
+                        let row = &src[(ih_base + kh_i * dh) * in_w..];
+                        for kw_i in 0..kw {
+                            let v = row[iw_base + kw_i * dw];
+                            if v > best {
+                                best = v;
+                            }
+                        }
+                    }
+                    best
+                }
+                PoolOp::Average => {
+                    let mut sum = 0.0f64;
+                    for kh_i in 0..kh {
+                        let row = &src[(ih_base + kh_i * dh) * in_w..];
+                        for kw_i in 0..kw {
+                            sum += f64::from(row[iw_base + kw_i * dw]);
+                        }
+                    }
+                    (sum / kernel_area) as f32
+                }
+            }
+        };
+
+        let run_channel = |ch_idx: usize, dst: &mut [f32]| {
+            let src = &xv[ch_idx * in_plane..(ch_idx + 1) * in_plane];
+            for oh in 0..out_h {
+                let dst_row = &mut dst[oh * out_w..(oh + 1) * out_w];
+                if oh >= oh_full_start && oh < oh_full_end && ow_full_start < ow_full_end {
+                    for (ow, d) in dst_row.iter_mut().enumerate().take(ow_full_start) {
+                        *d = pool_border_pixel(src, oh, ow);
+                    }
+                    for (ow, d) in dst_row
+                        .iter_mut()
+                        .enumerate()
+                        .take(ow_full_end)
+                        .skip(ow_full_start)
+                    {
+                        *d = pool_interior_pixel(src, oh, ow);
+                    }
+                    for (ow, d) in dst_row.iter_mut().enumerate().skip(ow_full_end) {
+                        *d = pool_border_pixel(src, oh, ow);
+                    }
+                } else {
+                    for (ow, d) in dst_row.iter_mut().enumerate() {
+                        *d = pool_border_pixel(src, oh, ow);
+                    }
+                }
+            }
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let work = total_channels
+                .saturating_mul(out_plane)
+                .saturating_mul(kh * kw);
+            if work >= 200_000 && total_channels >= 4 {
+                out.par_chunks_mut(out_plane)
+                    .enumerate()
+                    .for_each(|(ch_idx, dst)| {
+                        run_channel(ch_idx, dst);
+                    });
+            } else {
+                for (ch_idx, dst) in out.chunks_mut(out_plane).enumerate() {
+                    run_channel(ch_idx, dst);
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = total_channels;
+            for (ch_idx, dst) in out.chunks_mut(out_plane).enumerate() {
+                run_channel(ch_idx, dst);
             }
         }
     }
@@ -3340,7 +3453,7 @@ fn op_global_avg_pool(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult
     let n = x.shape[0];
     let c = x.shape[1];
     let spatial: usize = x.shape[2..].iter().product();
-    let xv = x.to_f32_vec();
+    let xv = as_f32_cow(x);
 
     let mut out = vec![0.0f32; n * c];
     let inv = 1.0 / (spatial.max(1) as f64);
@@ -3442,7 +3555,8 @@ fn op_resize(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tens
     } else if let Some(sc_t) = scales_opt
         && !sc_t.is_empty()
     {
-        let sc: Vec<f64> = sc_t.to_f32_vec().into_iter().map(f64::from).collect();
+        let sc_raw = as_f32_cow(sc_t);
+        let sc: Vec<f64> = sc_raw.iter().map(|&s| f64::from(s)).collect();
         if sc.len() != rank {
             return Err(OnnxError::InvalidInput(format!(
                 "Resize: scales len {} != rank {rank}",
@@ -3467,7 +3581,7 @@ fn op_resize(node: &OnnxNode, inputs: &[Option<&Tensor>]) -> OnnxResult<Vec<Tens
         return Ok(vec![Tensor::from_f32(out_shape, Vec::new())?]);
     }
 
-    let xv = x.to_f32_vec();
+    let xv = as_f32_cow(x);
 
     match mode {
         "nearest" => {
