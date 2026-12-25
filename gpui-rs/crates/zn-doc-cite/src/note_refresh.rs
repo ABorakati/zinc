@@ -1801,7 +1801,8 @@ mod tests {
             let started = std::time::Instant::now();
             scan_note(&note);
             let took = started.elapsed();
-            assert!(took.as_millis() < 1_500, "{part:?} took {took:?}");
+            // A quadratic scan would take minutes. GitHub's slower machines need up to 1.7 s.
+            assert!(took.as_secs() < 5, "{part:?} took {took:?}");
         }
     }
 

@@ -7,7 +7,7 @@
 pub mod fuzz;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +48,20 @@ pub mod seed_keys {
     pub const ATT_LANCET_PDF: &str = "ATT00001";
     pub const ATT_ARABIC_PDF: &str = "ATT00004";
     pub const NOTE_RICH_V9: &str = "NOTE0001";
+}
+
+/// The text of a note that Zinc may be updating. On Windows such a note has no name for a moment, between moving the
+/// old file away and putting the new one there (`zn_doc_cite::note_write`), so a missing one is looked for again.
+pub fn read_watched_note(path: &Path) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match std::fs::read_to_string(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            read => return read.unwrap_or_else(|err| panic!("{}: {err}", path.display())),
+        }
+    }
 }
 
 /// Locate the repository's checked-in sample PDF (`gpui-rs/assets/demo-article.pdf`), if present.

@@ -28,7 +28,7 @@ use zn_ui_state::{
     EDGE_CITE_SIDEBAR_MIN_W, ItemSummary, MenuAction, ScanDocumentKind, UNIVERSAL_CITE_DIALOG_KIND,
     UniversalCiteFormat, default_scanned_output_path,
 };
-use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
+use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, read_watched_note};
 use zn_ui_theme::bind_text_input_keys;
 
 fn open_seeded_state(
@@ -1816,9 +1816,9 @@ fn note_folder_added_in_the_scanner_is_kept_current_paused_and_restored(cx: &mut
 
     state.update(vcx, |s, cx| s.watch_note_folder(vault.clone(), "apa".into(), cx));
     wait_for_watch(&state, vcx, |_| {
-        fs::read_to_string(&note).unwrap().contains("Enhanced recovery after surgery")
+        read_watched_note(&note).contains("Enhanced recovery after surgery")
     });
-    let text = fs::read_to_string(&note).unwrap();
+    let text = read_watched_note(&note);
     assert!(text.starts_with("[(Smith"), "{text}");
     assert!(text.contains("[@sobo2025gpu]"), "{text}");
     wait_for_watch(&state, vcx, |st| {
@@ -1872,7 +1872,7 @@ fn only_documents_the_user_agreed_to_are_refreshed_with_the_window_closed(cx: &m
     let paths: Vec<_> = saved.documents.iter().map(|doc| &doc.source_path).collect();
     assert_eq!(paths, [&new_note], "the new document is no yes for the old one");
 
-    let is_fresh = |note: &std::path::Path| fs::read_to_string(note).unwrap().starts_with("[(Smith");
+    let is_fresh = |note: &std::path::Path| read_watched_note(note).starts_with("[(Smith");
     state.update(vcx, |s, _| s.set_main_windows(0, None));
     fs::write(&old_note, link).unwrap();
     fs::write(&new_note, link).unwrap();

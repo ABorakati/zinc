@@ -13,6 +13,7 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 use super::*;
 use zn_doc_cite::doc_watch_service::{DocWatchMode, NOTE_QUIET_MS};
 use zn_doc_cite::note_write::KEEP_DISPLACED_MS;
+use zn_test_fixtures::read_watched_note as read;
 
 const LINK: &str = "[x](https://x.org#zn-cite:442695:v1:smith2020)";
 const FRESH_LINK: &str = "[(Smith, 2020)](https://x.org#zn-cite:427161:v1:smith2020)";
@@ -108,10 +109,6 @@ fn add_item(db: &RusqliteBackend, citekey: &str, last: &str, title: &str, year: 
         "creators": [{"creatorType": "author", "firstName": "Jane", "lastName": last}],
     });
     create_item(db, data.as_object().unwrap(), None, CreateItemOptions::default()).unwrap();
-}
-
-fn read(path: &Path) -> String {
-    String::from_utf8(fs::read(path).unwrap()).unwrap()
 }
 
 #[test]
