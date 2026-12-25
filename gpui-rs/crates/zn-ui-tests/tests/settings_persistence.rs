@@ -184,3 +184,102 @@ fn a_preferences_file_from_an_older_version_keeps_the_old_behaviour(cx: &mut Tes
         },
     );
 }
+
+#[gpui::test]
+fn graphics_acceleration_switches_update_runtime_flags_immediately(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, px, size};
+    use zn_ui_settings::SettingsView;
+    use zn_ui_state::GraphicsMode;
+
+    let fixture = TempLibraryFixture::empty("settings-graphics-switches").expect("empty fixture");
+    let _env = zn_test_fixtures::EnvIsolationGuard::enter(Some(&fixture));
+    let mut app_state = open(&fixture);
+    app_state.suppress_startup_connector_prompt();
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (_settings, vcx) = cx.add_window_view(move |_, cx| SettingsView::new(st, cx));
+    vcx.simulate_resize(size(px(1024.), px(2400.)));
+
+    state.update(vcx, |s, cx| {
+        s.open_settings(Some("general"), cx);
+        cx.notify();
+    });
+
+    let draw = |vcx: &mut gpui::VisualTestContext| {
+        vcx.run_until_parked();
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+    };
+    let click_with_query = |vcx: &mut gpui::VisualTestContext, query: &str, selector: &'static str| {
+        let q = query.to_owned();
+        state.update(vcx, |s, cx| {
+            s.settings_query = q;
+            cx.notify();
+        });
+        draw(vcx);
+        let bounds = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("expected settings control `{selector}` to be visible"));
+        let vp = vcx.update(|window, _| window.viewport_size());
+        assert!(
+            f32::from(bounds.center().y) < f32::from(vp.height),
+            "control `{selector}` at {:?} is outside viewport {:?}",
+            bounds,
+            vp
+        );
+        vcx.simulate_click(bounds.center(), Modifiers::default());
+        draw(vcx);
+    };
+
+    draw(vcx);
+
+    // Defaults: Auto mode, all three toggles ON and synced to runtime flags.
+    assert_eq!(vcx.read(|cx| state.read(cx).graphics_mode), GraphicsMode::Auto);
+    assert!(vcx.read(|cx| state.read(cx).effective_pdf_gpu()));
+    assert!(zn_ui_state::embeddings_gpu_enabled());
+    assert!(zn_ui_state::ocr_gpu_enabled());
+
+    // 1. Flip PDF rendering switch
+    click_with_query(vcx, "vello", "settings-graphics-pdf-gpu");
+    assert!(!vcx.read(|cx| state.read(cx).effective_pdf_gpu()));
+    click_with_query(vcx, "vello", "settings-graphics-pdf-gpu");
+    assert!(vcx.read(|cx| state.read(cx).effective_pdf_gpu()));
+
+    // 2. Flip Local AI search GPU switch -> updates embeddings runtime flag immediately
+    click_with_query(vcx, "local ai search", "settings-graphics-embeddings-gpu");
+    assert!(!vcx.read(|cx| state.read(cx).effective_embeddings_gpu()));
+    assert!(!zn_ui_state::embeddings_gpu_enabled());
+    click_with_query(vcx, "local ai search", "settings-graphics-embeddings-gpu");
+    assert!(vcx.read(|cx| state.read(cx).effective_embeddings_gpu()));
+    assert!(zn_ui_state::embeddings_gpu_enabled());
+
+    // 3. Flip Scanned PDF text recognition (OCR) GPU switch -> updates OCR runtime flag immediately
+    click_with_query(vcx, "scanned pdf text recognition", "settings-graphics-onnx-gpu");
+    assert!(!vcx.read(|cx| state.read(cx).effective_onnx_gpu()));
+    assert!(
+        !zn_ui_state::ocr_gpu_enabled(),
+        "flipping general.graphics_onnx_gpu must update ocr_gpu_enabled() immediately"
+    );
+    click_with_query(vcx, "scanned pdf text recognition", "settings-graphics-onnx-gpu");
+    assert!(vcx.read(|cx| state.read(cx).effective_onnx_gpu()));
+    assert!(zn_ui_state::ocr_gpu_enabled());
+
+    // 4. Master mode switch -> CPU only disables all three immediately; Auto restores them
+    click_with_query(vcx, "driver", "settings-graphics-mode-1");
+    assert_eq!(vcx.read(|cx| state.read(cx).graphics_mode), GraphicsMode::Cpu);
+    assert!(!vcx.read(|cx| state.read(cx).effective_pdf_gpu()));
+    assert!(!zn_ui_state::embeddings_gpu_enabled());
+    assert!(!zn_ui_state::ocr_gpu_enabled());
+
+    click_with_query(vcx, "driver", "settings-graphics-mode-0");
+    assert_eq!(vcx.read(|cx| state.read(cx).graphics_mode), GraphicsMode::Auto);
+    assert!(vcx.read(|cx| state.read(cx).effective_pdf_gpu()));
+    assert!(zn_ui_state::embeddings_gpu_enabled());
+    assert!(zn_ui_state::ocr_gpu_enabled());
+
+    // 5. Legacy saved `"gpu"` value in preferences deserializes as `Auto`.
+    let parsed_legacy: GraphicsMode =
+        serde_json::from_str("\"gpu\"").expect("legacy gpu mode should deserialize");
+    assert_eq!(parsed_legacy, GraphicsMode::Auto);
+}

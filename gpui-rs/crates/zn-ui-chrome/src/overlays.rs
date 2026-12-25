@@ -6729,6 +6729,53 @@ impl OverlayHostView {
                     toast_id, phase, false, theme, cx,
                 ));
             }
+            if toast.action == Some(zn_ui_state::ToastAction::DownloadSemanticModel) {
+                text_col = text_col.child(
+                    div()
+                        .mt(px(6.))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            button(
+                                ("toast-download-semantic-model", toast_id as usize),
+                                "Download (~202 MB)",
+                                Some("download"),
+                                ButtonVariant::Primary,
+                                24.,
+                                theme,
+                            )
+                            .debug_selector(|| "toast-download-semantic-model".into())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.update(cx, |st, cx| {
+                                    st.toasts.retain(|t| t.id != toast_id);
+                                    st.download_bekko_model(cx);
+                                });
+                            })),
+                        )
+                        .child(
+                            button(
+                                ("toast-dismiss-semantic-model", toast_id as usize),
+                                "Dismiss",
+                                None,
+                                ButtonVariant::Ghost,
+                                24.,
+                                theme,
+                            )
+                            .debug_selector(|| "toast-dismiss-semantic-model".into())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.update(cx, |st, cx| {
+                                    st.dismiss_toast(toast_id, cx);
+                                });
+                            })),
+                        ),
+                );
+            }
 
             let toast_role = if toast.kind == ToastKind::Error {
                 Role::Alert

@@ -642,6 +642,40 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Add tags from keywords and subject headings found in fetched metadata or imported files."),
         keywords: &["import", "tags", "keywords", "subjects", "metadata"],
     },
+    SettingMeta {
+        id: "general.graphics_mode",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "Graphics acceleration",
+        description: Some("Use the graphics card for PDF pages, local AI search and reading scanned pages. Choose CPU only if your graphics driver is slow or unstable. The window itself always uses the graphics card."),
+        keywords: &["graphics", "gpu", "hardware", "acceleration", "cpu", "older", "slow", "crash", "driver"],
+    },
+    SettingMeta {
+        id: "general.graphics_pdf_gpu",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "PDF page rendering",
+        description: Some("Draw PDF pages on the graphics card. Zinc uses the processor for pages the graphics card cannot draw."),
+        keywords: &["graphics", "pdf", "reader", "gpu", "hardware", "acceleration", "vello", "cpu", "render"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.graphics_embeddings_gpu",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "Local AI search",
+        description: Some("Run local AI search on the graphics card. Applies to the next search or index update."),
+        keywords: &["graphics", "ai", "semantic", "search", "embeddings", "bekko", "gpu", "cpu"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.graphics_onnx_gpu",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "Scanned PDF text recognition (OCR)",
+        description: Some("Read scanned pages on the graphics card when Zinc uses its downloaded models. Windows and macOS use their own text recognition instead."),
+        keywords: &["graphics", "ocr", "scan", "scanned", "gpu", "cpu", "text recognition"],
+    },
     #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {
         id: "general.proxies_enabled",

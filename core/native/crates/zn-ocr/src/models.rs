@@ -144,23 +144,45 @@ pub fn remove(dir: &Path) -> CoreResult<()> {
     }
 }
 
-/// Load the installed models, checking each file first.
+/// `PostProcess` settings from PP-OCRv6 `det` `inference.yml`.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn load(dir: &Path) -> CoreResult<PaddleOcrModels> {
+pub const PP_OCRV6_DET_PARAMS: DetParams = DetParams {
+    threshold: 0.2,
+    box_threshold: 0.45,
+    unclip_ratio: 1.4,
+};
+
+/// Verified in-memory bytes of the installed PP-OCRv6 model files.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct VerifiedPaddleFiles {
+    pub det_onnx: Vec<u8>,
+    pub rec_onnx: Vec<u8>,
+    pub rec_yml: Vec<u8>,
+}
+
+/// Read and SHA-256 verify the installed PP-OCRv6 files in `dir`, deleting any damaged file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_verified_files(dir: &Path) -> CoreResult<VerifiedPaddleFiles> {
     let [det, rec, yml] = FILES else {
         return Err(CoreError::InvalidInput("unexpected model set".into()));
     };
-    let det = read_checked(&dir.join(det.name), det)?;
-    let rec = read_checked(&dir.join(rec.name), rec)?;
-    let yml = read_checked(&dir.join(yml.name), yml)?;
-    let characters = character_list(&String::from_utf8_lossy(&yml)).join("\n");
-    let mut models = PaddleOcrModels::from_bytes(&det, &rec, None, &characters)?;
-    // `PostProcess` in the line finder's own inference.yml.
-    models.set_detection(DetParams {
-        threshold: 0.2,
-        box_threshold: 0.45,
-        unclip_ratio: 1.4,
-    });
+    let det_onnx = read_checked(&dir.join(det.name), det)?;
+    let rec_onnx = read_checked(&dir.join(rec.name), rec)?;
+    let rec_yml = read_checked(&dir.join(yml.name), yml)?;
+    Ok(VerifiedPaddleFiles {
+        det_onnx,
+        rec_onnx,
+        rec_yml,
+    })
+}
+
+/// Load the installed models, checking each file first.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load(dir: &Path) -> CoreResult<PaddleOcrModels> {
+    let files = read_verified_files(dir)?;
+    let characters = character_list(&String::from_utf8_lossy(&files.rec_yml)).join("\n");
+    let mut models = PaddleOcrModels::from_bytes(&files.det_onnx, &files.rec_onnx, None, &characters)?;
+    models.set_detection(PP_OCRV6_DET_PARAMS);
     Ok(models)
 }
 

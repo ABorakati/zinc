@@ -652,6 +652,13 @@ pub enum PendingUpdateNotificationAction {
     IgnoreForNow,
 }
 
+/// Optional interactive action rendered inside a toast notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastAction {
+    /// Offer to download the updated local AI search model (~202 MB) or dismiss permanently.
+    DownloadSemanticModel,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToastMessage {
     pub id: u64,
@@ -660,6 +667,8 @@ pub struct ToastMessage {
     pub kind: ToastKind,
     /// Present for app update toasts so the overlay can render phase-appropriate action buttons.
     pub update_phase: Option<UpdateNotificationPhase>,
+    /// Optional non-updater action buttons (such as downloading an updated local AI search model).
+    pub action: Option<ToastAction>,
     /// The auto-hide timer that hides this toast; a newer timer makes an older one a no-op.
     pub(crate) hide_token: u64,
 }
@@ -1179,6 +1188,28 @@ pub fn default_column_widths() -> HashMap<String, f32> {
     m
 }
 
+/// Global graphics card acceleration policy for PDF rendering, local AI search, and OCR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphicsMode {
+    /// Use the graphics card where helpful; individual switches still apply.
+    /// Old preferences saved as `"gpu"` load as `Auto`.
+    #[default]
+    #[serde(alias = "gpu")]
+    Auto,
+    /// Turn off graphics-card acceleration for PDF rendering, local AI search, and OCR.
+    Cpu,
+}
+
+impl GraphicsMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cpu => "CPU only",
+        }
+    }
+}
+
 /// What `prefs.json` holds. A field the file lacks takes its [`Default`] value, so a file from
 /// another version still loads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1312,10 +1343,19 @@ pub struct PersistedPrefs {
     pub reader_spread_mode: String,
     #[serde(default)]
     pub reader_open_reading_view: bool,
+    /// Global policy for offscreen `wgpu` acceleration (PDF rendering, local AI search, OCR).
+    #[serde(default)]
+    pub graphics_mode: GraphicsMode,
     /// Render PDF vector paths and text on the GPU when available, automatically falling back to
     /// CPU rendering for unsupported masks or hardware. Defaults to `true`.
     #[serde(default = "default_true")]
     pub pdf_gpu_rendering: bool,
+    /// Run local AI search embeddings on the GPU when available. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub embeddings_gpu: bool,
+    /// Run downloadable OCR and layout models on the GPU when available. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub onnx_gpu: bool,
     /// Import behaviour from Settings > General.
     #[serde(default = "default_true")]
     pub auto_attach_pdfs: bool,
@@ -1390,6 +1430,9 @@ pub struct PersistedPrefs {
     pub semantic_index_pdf_chunks: bool,
     #[serde(default)]
     pub semantic_endpoint_url: String,
+    /// Set once the user dismisses the one-time AI search model update notice after upgrading.
+    #[serde(default)]
+    pub semantic_model_update_dismissed: bool,
 }
 
 impl PersistedPrefs {
@@ -1478,7 +1521,10 @@ impl Default for PersistedPrefs {
             reader_scroll_mode: default_reader_scroll_mode(),
             reader_spread_mode: default_reader_spread_mode(),
             reader_open_reading_view: false,
+            graphics_mode: GraphicsMode::Auto,
             pdf_gpu_rendering: true,
+            embeddings_gpu: true,
+            onnx_gpu: true,
             auto_attach_pdfs: true,
             auto_tag: true,
             prefer_site_translators: false,
@@ -1505,6 +1551,7 @@ impl Default for PersistedPrefs {
             semantic_search_enabled: true,
             semantic_index_pdf_chunks: false,
             semantic_endpoint_url: String::new(),
+            semantic_model_update_dismissed: false,
         }
     }
 }

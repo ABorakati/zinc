@@ -182,11 +182,6 @@ chmod 755 "$STAGE_DIR/zinc-gpui"
 for rt_lib in "$BUNDLE_DIR"/*.so* "$BUNDLE_DIR"/*.dylib*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$STAGE_DIR/"
 done
-for license_file in "$BUNDLE_DIR"/onnxruntime-*.txt; do
-  if [ -f "$license_file" ]; then
-    cp "$license_file" "$STAGE_DIR/"
-  fi
-done
 cp "$BUNDLE_DIR/zinc-host" "$STAGE_DIR/zinc-host"
 chmod 755 "$STAGE_DIR/zinc-host"
 cp -R "$BUNDLE_DIR/vendor" "$STAGE_DIR/vendor"
@@ -419,11 +414,6 @@ else
   chmod 755 "$APPDIR/usr/bin/zinc-gpui"
   for rt_lib in "$BUNDLE_DIR"/*.so*; do
     [ -f "$rt_lib" ] && cp -L "$rt_lib" "$APPDIR/usr/bin/"
-  done
-  for license_file in "$BUNDLE_DIR"/onnxruntime-*.txt; do
-    if [ -f "$license_file" ]; then
-      cp "$license_file" "$APPDIR/usr/bin/"
-    fi
   done
   cp "$BUNDLE_DIR/zinc-host" "$APPDIR/usr/bin/zinc-host"
   chmod 755 "$APPDIR/usr/bin/zinc-host"

@@ -724,6 +724,100 @@ impl SettingsView {
                     .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
+            "general.graphics_mode" => {
+                let ctrl = segmented(
+                    "settings-graphics-mode",
+                    snap.graphics_mode,
+                    &[
+                        (GraphicsMode::Auto, GraphicsMode::Auto.label()),
+                        (GraphicsMode::Cpu, GraphicsMode::Cpu.label()),
+                    ],
+                    theme,
+                    move |mode, _window, cx| {
+                        state.update(cx, |s, cx| {
+                            s.graphics_mode = mode;
+                            s.sync_graphics_runtime();
+                            s.save_prefs_now();
+                            cx.notify();
+                        });
+                    },
+                )
+                .into_any_element();
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "general.graphics_pdf_gpu" => {
+                let cpu_only = snap.graphics_mode == GraphicsMode::Cpu;
+                let desc = if cpu_only {
+                    Some("Overridden while Graphics acceleration is set to CPU only.")
+                } else {
+                    meta.description
+                };
+                let effective = !cpu_only && snap.pdf_gpu_rendering;
+                let ctrl = toggle_switch("settings-graphics-pdf-gpu", effective, theme)
+                    .debug_selector(|| "settings-graphics-pdf-gpu".into())
+                    .when(!cpu_only, |el| {
+                        el.on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.pdf_gpu_rendering = !s.pdf_gpu_rendering;
+                                s.save_prefs_now();
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .when(cpu_only, |el| el.opacity(0.5))
+                    .into_any_element();
+                setting_row(meta.label, desc, last, ctrl, theme)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "general.graphics_embeddings_gpu" => {
+                let cpu_only = snap.graphics_mode == GraphicsMode::Cpu;
+                let desc = if cpu_only {
+                    Some("Overridden while Graphics acceleration is set to CPU only.")
+                } else {
+                    meta.description
+                };
+                let effective = !cpu_only && snap.embeddings_gpu;
+                let ctrl = toggle_switch("settings-graphics-embeddings-gpu", effective, theme)
+                    .debug_selector(|| "settings-graphics-embeddings-gpu".into())
+                    .when(!cpu_only, |el| {
+                        el.on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.embeddings_gpu = !s.embeddings_gpu;
+                                s.sync_graphics_runtime();
+                                s.save_prefs_now();
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .when(cpu_only, |el| el.opacity(0.5))
+                    .into_any_element();
+                setting_row(meta.label, desc, last, ctrl, theme)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "general.graphics_onnx_gpu" => {
+                let cpu_only = snap.graphics_mode == GraphicsMode::Cpu;
+                let desc = if cpu_only {
+                    Some("Overridden while Graphics acceleration is set to CPU only.")
+                } else {
+                    meta.description
+                };
+                let effective = !cpu_only && snap.onnx_gpu;
+                let ctrl = toggle_switch("settings-graphics-onnx-gpu", effective, theme)
+                    .debug_selector(|| "settings-graphics-onnx-gpu".into())
+                    .when(!cpu_only, |el| {
+                        el.on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.onnx_gpu = !s.onnx_gpu;
+                                s.sync_graphics_runtime();
+                                s.save_prefs_now();
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .when(cpu_only, |el| el.opacity(0.5))
+                    .into_any_element();
+                setting_row(meta.label, desc, last, ctrl, theme)
+            }
             #[cfg(not(target_arch = "wasm32"))]
             "general.proxies_enabled" => {
                 let ctrl =
@@ -1181,20 +1275,26 @@ impl SettingsView {
                 setting_row(meta.label, meta.description, last, ctrl, theme)
             }
             "reader.gpu_rendering" => {
-                let ctrl = toggle_switch(
-                    "settings-reader-gpu-rendering",
-                    snap.pdf_gpu_rendering,
-                    theme,
-                )
-                .on_click(move |_ev, _window, cx| {
-                    state.update(cx, |s, cx| {
-                        s.pdf_gpu_rendering = !s.pdf_gpu_rendering;
-                        s.save_prefs_now();
-                        cx.notify();
-                    });
-                })
-                .into_any_element();
-                setting_row(meta.label, meta.description, last, ctrl, theme)
+                let cpu_only = snap.graphics_mode == GraphicsMode::Cpu;
+                let desc = if cpu_only {
+                    Some("Overridden by CPU only in Settings > General > Graphics & Acceleration.")
+                } else {
+                    meta.description
+                };
+                let effective = !cpu_only && snap.pdf_gpu_rendering;
+                let ctrl = toggle_switch("settings-reader-gpu-rendering", effective, theme)
+                    .when(!cpu_only, |el| {
+                        el.on_click(move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| {
+                                s.pdf_gpu_rendering = !s.pdf_gpu_rendering;
+                                s.save_prefs_now();
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .when(cpu_only, |el| el.opacity(0.5))
+                    .into_any_element();
+                setting_row(meta.label, desc, last, ctrl, theme)
             }
             "reader.scroll_mode" => {
                 let cur = READER_SCROLL_OPTIONS

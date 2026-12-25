@@ -99,24 +99,9 @@ Windows PowerShell 5.1 runs [`zinc-installer-helper.ps1`](../packaging/nsis/zinc
 
 ---
 
-## ONNX Runtime on Windows and Linux
+## Local Neural Embeddings (`wgpu 30`)
 
-`zinc-gpui` does not link ONNX Runtime on Windows or Linux. It loads Microsoft's library (`onnxruntime.dll` on Windows, `libonnxruntime.so` on Linux) from its own folder when an AI feature is first used, so the program starts on processors without AVX2. (macOS still links ONNX Runtime with CoreML.)
-
-- **Windows**: `fetch-onnxruntime.ps1` downloads Microsoft's DirectML build (`onnxruntime.dll`) and `DirectML.dll` (pinned by SHA-256) with their licence files; `bundle-standalone.ps1` runs it.
-- **Linux**: `fetch-onnxruntime.sh` downloads Microsoft's CPU-only build (`libonnxruntime.so`, pinned by SHA-256) with its licence files; `bundle-standalone.sh` runs it.
-
-For `cargo run`, run the script once into the build folder:
-
-```powershell
-pwsh gpui-rs/scripts/fetch-onnxruntime.ps1 -Into gpui-rs/target/debug
-```
-
-```bash
-bash gpui-rs/scripts/fetch-onnxruntime.sh gpui-rs/target/debug
-```
-
-Tests that load a model need `ORT_DYLIB_PATH` set to the full path of `onnxruntime.dll` or `libonnxruntime.so`. `test-old-cpu.ps1` (Windows) and `test-old-cpu.sh` (Linux) check under Intel's emulator that a staged build starts on processors without AVX2 and without AVX.
+`zinc-gpui` runs local semantic search (`bekko-embedding-v1-a8m`) completely in-process via pure-Rust custom WGSL shaders on `wgpu 30` (`zn-wgpu-embed`, with automatic pure-Rust CPU fallback). It does not link or bundle ONNX Runtime (`onnxruntime.dll` / `libonnxruntime.so` / `DirectML.dll`). `test-old-cpu.ps1` (Windows) and `test-old-cpu.sh` (Linux) check under Intel's emulator that a staged build starts on processors without AVX2 and without AVX.
 
 ## 4. CI
 

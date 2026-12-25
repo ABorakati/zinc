@@ -112,20 +112,9 @@ fi
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts"
 
-# 3. Copy standalone executables; on Linux fetch the ONNX Runtime loaded on first AI use,
-#    and on macOS copy any linked ONNX Runtime dylib from the build directory.
+# 3. Copy standalone executables (local embeddings run in-process via pure-Rust wgpu 30; zero ONNX Runtime libraries)
 cp "$BINARY_SRC" "$BUNDLE_DIR/zinc-gpui"
 chmod +x "$BUNDLE_DIR/zinc-gpui"
-if [ "$(uname -s)" = "Linux" ]; then
-  bash "$SCRIPT_DIR/fetch-onnxruntime.sh" "$BUNDLE_DIR"
-else
-  for rt_lib in "$TARGET_DIR/$PROFILE_DIR"/libonnxruntime*.dylib*; do
-    if [ -f "$rt_lib" ]; then
-      cp -L "$rt_lib" "$BUNDLE_DIR/"
-      echo "[bundle-standalone] Staged runtime library $(basename "$rt_lib")"
-    fi
-  done
-fi
 cp "$HOST_BINARY_SRC" "$BUNDLE_DIR/zinc-host"
 chmod +x "$BUNDLE_DIR/zinc-host"
 if [ ! -f "$BUNDLE_DIR/zinc-host" ]; then

@@ -189,6 +189,28 @@ pub(super) enum PrefsProblem {
 }
 
 impl AppState {
+    /// Whether PDF page rendering should use the graphics card right now.
+    pub fn effective_pdf_gpu(&self) -> bool {
+        self.graphics_mode != GraphicsMode::Cpu && self.pdf_gpu_rendering
+    }
+
+    /// Whether local AI search embeddings should use the graphics card right now.
+    pub fn effective_embeddings_gpu(&self) -> bool {
+        self.graphics_mode != GraphicsMode::Cpu && self.embeddings_gpu
+    }
+
+    /// Whether downloadable OCR and layout models should use the graphics card right now.
+    pub fn effective_onnx_gpu(&self) -> bool {
+        self.graphics_mode != GraphicsMode::Cpu && self.onnx_gpu
+    }
+
+    /// Sync runtime GPU flags and refresh the displayed AI search backend label.
+    pub fn sync_graphics_runtime(&mut self) {
+        super::semantic_search::set_embeddings_gpu_enabled(self.effective_embeddings_gpu());
+        super::text_recognition::set_ocr_gpu_enabled(self.effective_onnx_gpu());
+        self.refresh_semantic_backend_label();
+    }
+
     pub fn save_prefs_now(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -261,7 +283,10 @@ impl AppState {
                 reader_scroll_mode: self.reader_scroll_mode.clone(),
                 reader_spread_mode: self.reader_spread_mode.clone(),
                 reader_open_reading_view: self.reader_open_reading_view,
+                graphics_mode: self.graphics_mode,
                 pdf_gpu_rendering: self.pdf_gpu_rendering,
+                embeddings_gpu: self.embeddings_gpu,
+                onnx_gpu: self.onnx_gpu,
                 auto_attach_pdfs: self.auto_attach_pdfs,
                 auto_tag: self.auto_tag,
                 prefer_site_translators: self.prefer_site_translators,
@@ -288,6 +313,7 @@ impl AppState {
                 semantic_search_enabled: self.semantic.enabled,
                 semantic_index_pdf_chunks: self.semantic.index_pdf_chunks,
                 semantic_endpoint_url: self.semantic.endpoint_url.clone(),
+                semantic_model_update_dismissed: self.semantic.legacy_notice_dismissed,
             };
             if let Some(path) = prefs_file_path() {
                 if let Ok(json) = serde_json::to_string_pretty(&prefs) {

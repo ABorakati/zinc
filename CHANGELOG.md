@@ -8,10 +8,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
-- **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB).
+- **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB). Downloaded recognition models now use the graphics card when available and fall back to the processor automatically.
+- **Graphics & Acceleration settings:** choose whether PDF rendering, local AI search, and scanned PDF text recognition use the graphics card or **CPU only** in **Settings > General > Graphics & Acceleration**.
 
 ### Changed
-- **AI search on Linux:** local AI search now runs on the processor instead of the graphics card.
+- **Local AI search on Windows, macOS, and Linux:** Zinc now runs the local AI search model directly on your graphics card (and falls back to your processor automatically) without bundling separate AI runtime libraries, reducing the app size. If you already downloaded the AI search model in an earlier version, your existing AI search index is kept; Zinc lets you know on your first AI search and asks for one updated model download (about 202 MB), then deletes the old model files automatically.
 - **Pointer glow:** the soft glow that follows the pointer over items and sidebar rows is now off, because it redrew the window for every movement of the mouse. Turn it on in **Settings > Appearance > Pointer glow**.
 - **Less work while you move the mouse, scroll and click:** the sidebar, the item list and the item pane are now drawn again only when they change, not whenever anything in the window does.
 - **Drawing on a PDF:** the pointer is now an arrow for ink and the eraser, and a cross for areas. You can now start a stroke on a link or a citation.

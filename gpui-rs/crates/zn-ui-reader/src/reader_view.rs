@@ -1826,7 +1826,7 @@ impl ReaderView {
         }))
         .detach();
 
-        let initial_gpu_pref = state.read(cx).pdf_gpu_rendering;
+        let initial_gpu_pref = state.read(cx).effective_pdf_gpu();
         crate::gpu_render::set_pdf_gpu_enabled(initial_gpu_pref);
 
         let saved_session = load_reader_session(&attachment_key);
@@ -2101,7 +2101,7 @@ impl ReaderView {
         );
 
         let sub_state = cx.observe(&state, |this, st, cx| hot_call(|| {
-            let gpu_pref = st.read(cx).pdf_gpu_rendering;
+            let gpu_pref = st.read(cx).effective_pdf_gpu();
             if gpu_pref != this.last_pdf_gpu_rendering {
                 this.last_pdf_gpu_rendering = gpu_pref;
                 crate::gpu_render::set_pdf_gpu_enabled(gpu_pref);

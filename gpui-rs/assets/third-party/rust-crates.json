@@ -354,12 +354,6 @@
   "repository": "https://github.com/marshallpierce/rust-base64"
  },
  {
-  "name": "base64ct",
-  "version": "1.8.3",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats"
- },
- {
   "name": "bit_field",
   "version": "0.10.4",
   "license": "MIT OR Apache-2.0",
@@ -1068,12 +1062,6 @@
   "repository": "https://github.com/servo/rust-url"
  },
  {
-  "name": "der",
-  "version": "0.8.3",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats"
- },
- {
   "name": "deranged",
   "version": "0.5.9",
   "license": "MIT OR Apache-2.0",
@@ -1459,12 +1447,6 @@
  },
  {
   "name": "foreign-types",
-  "version": "0.3.2",
-  "license": "MIT/Apache-2.0",
-  "repository": "https://github.com/sfackler/foreign-types"
- },
- {
-  "name": "foreign-types",
   "version": "0.5.0",
   "license": "MIT/Apache-2.0",
   "repository": "https://github.com/sfackler/foreign-types"
@@ -1472,12 +1454,6 @@
  {
   "name": "foreign-types-macros",
   "version": "0.2.4",
-  "license": "MIT/Apache-2.0",
-  "repository": "https://github.com/sfackler/foreign-types"
- },
- {
-  "name": "foreign-types-shared",
-  "version": "0.1.1",
   "license": "MIT/Apache-2.0",
   "repository": "https://github.com/sfackler/foreign-types"
  },
@@ -1980,12 +1956,6 @@
   "repository": "https://github.com/RustCrypto/MACs"
  },
  {
-  "name": "hmac-sha256",
-  "version": "1.1.15",
-  "license": "ISC",
-  "repository": "https://github.com/jedisct1/rust-hmac-sha256"
- },
- {
   "name": "html5ever",
   "version": "0.40.1",
   "license": "MIT OR Apache-2.0",
@@ -2418,12 +2388,6 @@
   "repository": "https://github.com/nical/lyon"
  },
  {
-  "name": "lzma-rust2",
-  "version": "0.15.8",
-  "license": "Apache-2.0",
-  "repository": "https://github.com/hasenbanck/lzma-rust2/"
- },
- {
   "name": "mac-notification-sys",
   "version": "0.6.15",
   "license": "MIT/Apache-2.0",
@@ -2452,12 +2416,6 @@
   "version": "0.40.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/servo/html5ever"
- },
- {
-  "name": "matrixmultiply",
-  "version": "0.3.11",
-  "license": "MIT/Apache-2.0",
-  "repository": "https://github.com/bluss/matrixmultiply/"
  },
  {
   "name": "maybe-rayon",
@@ -2554,18 +2512,6 @@
   "version": "31.0.1",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/gfx-rs/wgpu"
- },
- {
-  "name": "native-tls",
-  "version": "0.2.18",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/rust-native-tls/rust-native-tls"
- },
- {
-  "name": "ndarray",
-  "version": "0.17.2",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/rust-ndarray/ndarray"
  },
  {
   "name": "ndk",
@@ -2922,30 +2868,6 @@
   "repository": "https://github.com/Byron/open-rs"
  },
  {
-  "name": "openssl",
-  "version": "0.10.82",
-  "license": "Apache-2.0",
-  "repository": "https://github.com/rust-openssl/rust-openssl"
- },
- {
-  "name": "openssl-macros",
-  "version": "0.1.1",
-  "license": "MIT/Apache-2.0",
-  "repository": ""
- },
- {
-  "name": "openssl-probe",
-  "version": "0.2.2",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/rustls/openssl-probe"
- },
- {
-  "name": "openssl-sys",
-  "version": "0.9.118",
-  "license": "MIT",
-  "repository": "https://github.com/rust-openssl/rust-openssl"
- },
- {
   "name": "option-ext",
   "version": "0.2.0",
   "license": "MPL-2.0",
@@ -2962,18 +2884,6 @@
   "version": "0.2.0",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/danieldg/ordered-stream"
- },
- {
-  "name": "ort",
-  "version": "2.0.0-rc.15",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/pykeio/ort"
- },
- {
-  "name": "ort-sys",
-  "version": "2.0.0-rc.15",
-  "license": "MIT OR Apache-2.0",
-  "repository": "https://github.com/pykeio/ort"
  },
  {
   "name": "page_size",
@@ -3046,12 +2956,6 @@
   "version": "0.12.2",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2"
- },
- {
-  "name": "pem-rfc7468",
-  "version": "1.0.0",
-  "license": "Apache-2.0 OR MIT",
-  "repository": "https://github.com/RustCrypto/formats"
  },
  {
   "name": "peniko",
@@ -3498,12 +3402,6 @@
   "repository": "https://github.com/rust-windowing/raw-window-metal"
  },
  {
-  "name": "rawpointer",
-  "version": "0.2.1",
-  "license": "MIT/Apache-2.0",
-  "repository": "https://github.com/bluss/rawpointer/"
- },
- {
   "name": "rayon",
   "version": "1.12.0",
   "license": "MIT OR Apache-2.0",
@@ -3784,12 +3682,6 @@
   "version": "1.0.6",
   "license": "Unlicense/MIT",
   "repository": "https://github.com/BurntSushi/same-file"
- },
- {
-  "name": "schannel",
-  "version": "0.1.31",
-  "license": "MIT",
-  "repository": "https://github.com/steffengy/schannel-rs"
  },
  {
   "name": "schemars",
@@ -4930,12 +4822,6 @@
   "version": "3.1.0",
   "license": "MIT",
   "repository": "https://github.com/tauri-apps/webkit2gtk-rs"
- },
- {
-  "name": "webpki-root-certs",
-  "version": "1.0.12",
-  "license": "CDLA-Permissive-2.0",
-  "repository": "https://github.com/rustls/webpki-roots"
  },
  {
   "name": "webpki-roots",

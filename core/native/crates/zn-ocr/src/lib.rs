@@ -20,7 +20,7 @@ mod win_ocr;
 use serde::{Deserialize, Serialize};
 use zn_base::error::{CoreError, CoreResult};
 
-pub use paddle::{DetParams, PaddleOcrModels};
+pub use paddle::{DetParams, PaddleOcrBackend, PaddleOcrModels, RtenPaddleBackend};
 pub use page::{PageRaster, RecognisedPage, recognise_page};
 pub use preprocess::{InverseTransform, Preprocessed, is_blank_page};
 pub use text_layer::{Type3FontDef, Type3TextLayer, build_type3_ocr_layer};
@@ -322,7 +322,7 @@ pub fn recognize_page(
             let models = paddle_models.ok_or_else(|| {
                 CoreError::InvalidInput("PaddleRten backend selected but no models were provided".into())
             })?;
-            ("paddle_rten".to_string(), paddle::recognize(models, proc_ref, opts)?)
+            (models.backend_name().to_string(), paddle::recognize(models, proc_ref, opts)?)
         }
         OcrBackendKind::Auto => run_auto(proc_ref, opts, paddle_models)?,
     };
@@ -396,7 +396,7 @@ fn run_auto(
 
     if let Some(models) = paddle_models {
         let words = paddle::recognize(models, image, opts)?;
-        return Ok(("paddle_rten".to_string(), words));
+        return Ok((models.backend_name().to_string(), words));
     }
 
     Err(CoreError::Unsupported(

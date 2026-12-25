@@ -16,14 +16,16 @@ path = "src/main.rs"
 
 [features]
 test-support = []
-default = ["velopack", "onnx-embeddings"]
+default = ["velopack", "wgpu-embeddings", "wgpu-ocr"]
 # Live code patching under `dx serve --hot-patch` (debug builds only; the GPUI build script
 # leaves it out of release builds): GPUI connects to the dx server and swaps in patched code.
 hot-reload = ["zn-ui-theme/hot-reload", "gpui/hot-reload"]
 # Cross-platform desktop auto-updater via Velopack (Windows, macOS, Linux).
 velopack = ["dep:velopack", "zn-ui-settings/velopack"]
-# In-process hardware-accelerated ONNX Runtime inference for Zotero-#6012 `bekko-embedding-v1-a8m`.
-onnx-embeddings = ["zn-ui-state/onnx-embeddings"]
+# In-process pure-Rust GPU/CPU ModernBERT inference (`wgpu 30`) for Zotero-#6012 `bekko-embedding-v1-a8m`.
+wgpu-embeddings = ["zn-ui-state/wgpu-embeddings"]
+# GPU-accelerated pure-Rust PP-OCRv6 scanned PDF text recognition (`zn-wgpu-onnx` on `wgpu 30`).
+wgpu-ocr = ["zn-ui-state/wgpu-ocr"]
 
 [dependencies]
 gpui.workspace = true

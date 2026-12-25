@@ -49,16 +49,173 @@ const CLS_THRESH: f32 = 0.9;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
-struct PaddleOcrModelsInner {
+/// Optional external inference backend (such as `zn-wgpu-onnx` on `wgpu 30`) for PP-OCRv5/v6.
+pub trait PaddleOcrBackend: Send + Sync {
+    /// Short identifier returned in [`crate::OcrPageResult::backend_used`] (e.g. `"paddle_wgpu"`).
+    fn name(&self) -> &str;
+
+    /// Run text detection on an NCHW `[1, 3, height, width]` BGR ImageNet-normalized tensor;
+    /// returns a flat `[height * width]` probability map.
+    fn run_det(&self, nchw: &[f32], height: usize, width: usize) -> CoreResult<Vec<f32>>;
+
+    /// Run batched text recognition on an NCHW `[batch, 3, 48, padded_w]` BGR `[-1, 1]` tensor;
+    /// returns `(probs_flat, time_steps, num_classes)`.
+    fn run_rec_batch(
+        &self,
+        nchw: &[f32],
+        batch: usize,
+        padded_w: usize,
+    ) -> CoreResult<(Vec<f32>, usize, usize)>;
+
+    /// Optional fast path returning per-timestep `(class_idx, prob)` directly (e.g. from GPU
+    /// argmax), avoiding multi-hundred-MB `[batch, T, num_classes]` host readbacks.
+    fn run_rec_batch_argmax(
+        &self,
+        nchw: &[f32],
+        batch: usize,
+        padded_w: usize,
+    ) -> CoreResult<Option<(Vec<(usize, f32)>, usize, usize)>> {
+        let _ = (nchw, batch, padded_w);
+        Ok(None)
+    }
+}
+
+/// Pure-Rust `rten` implementation of [`PaddleOcrBackend`] for fast SIMD CPU execution and
+/// runtime fallback if a custom GPU backend fails mid-document.
+pub struct RtenPaddleBackend {
     det_model: Model,
     rec_model: Model,
-    cls_model: Option<Model>,
+}
+
+impl RtenPaddleBackend {
+    /// Load pure-Rust `rten` detector and recognizer models from in-memory `.onnx` / `.rten` bytes.
+    pub fn from_bytes(det_bytes: &[u8], rec_bytes: &[u8]) -> CoreResult<Self> {
+        let det_model = Model::load(det_bytes.to_vec())
+            .map_err(|e| CoreError::InvalidInput(format!("failed to load PP-OCR detector: {e}")))?;
+        let rec_model = Model::load(rec_bytes.to_vec())
+            .map_err(|e| CoreError::InvalidInput(format!("failed to load PP-OCR recognizer: {e}")))?;
+        Ok(Self {
+            det_model,
+            rec_model,
+        })
+    }
+}
+
+impl PaddleOcrBackend for RtenPaddleBackend {
+    fn name(&self) -> &str {
+        "paddle_rten"
+    }
+
+    fn run_det(&self, nchw: &[f32], height: usize, width: usize) -> CoreResult<Vec<f32>> {
+        let input = NdTensor::from_data([1, 3, height, width], nchw.to_vec());
+        let out = self
+            .det_model
+            .run_one(input.view().into(), None)
+            .map_err(|e| CoreError::Io(format!("PP-OCR detection inference failed: {e}")))?;
+        let prob_tensor: NdTensor<f32, 4> = out.try_into().map_err(|_| {
+            CoreError::InvalidInput("unexpected PP-OCR detector output tensor rank".into())
+        })?;
+        Ok(prob_tensor.iter().copied().collect())
+    }
+
+    fn run_rec_batch(
+        &self,
+        nchw: &[f32],
+        batch: usize,
+        padded_w: usize,
+    ) -> CoreResult<(Vec<f32>, usize, usize)> {
+        if batch == 0 {
+            return Ok((Vec::new(), 0, 0));
+        }
+        let input = NdTensor::from_data([batch, 3, REC_H, padded_w], nchw.to_vec());
+        let out = self
+            .rec_model
+            .run_one(input.view().into(), None)
+            .map_err(|e| CoreError::Io(format!("PP-OCR recognition inference failed: {e}")))?;
+        let out: NdTensor<f32, 3> = out.try_into().map_err(|_| {
+            CoreError::InvalidInput("unexpected PP-OCR recognizer output rank".into())
+        })?;
+        let [_, tlen, clen] = out.shape();
+        let flat = match out.data() {
+            Some(slice) => slice.to_vec(),
+            None => out.iter().copied().collect(),
+        };
+        Ok((flat, tlen, clen))
+    }
+
+    fn run_rec_batch_argmax(
+        &self,
+        nchw: &[f32],
+        batch: usize,
+        padded_w: usize,
+    ) -> CoreResult<Option<(Vec<(usize, f32)>, usize, usize)>> {
+        if batch == 0 {
+            return Ok(Some((Vec::new(), 0, 0)));
+        }
+        let input = NdTensor::from_data([batch, 3, REC_H, padded_w], nchw.to_vec());
+        let out = self
+            .rec_model
+            .run_one(input.view().into(), None)
+            .map_err(|e| CoreError::Io(format!("PP-OCR recognition inference failed: {e}")))?;
+        let out: NdTensor<f32, 3> = out.try_into().map_err(|_| {
+            CoreError::InvalidInput("unexpected PP-OCR recognizer output rank".into())
+        })?;
+        let [out_b, tlen, clen] = out.shape();
+        let flat: Cow<'_, [f32]> = match out.data() {
+            Some(slice) => Cow::Borrowed(slice),
+            None => Cow::Owned(out.iter().copied().collect()),
+        };
+        let rows = out_b * tlen;
+        let mut pairs = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let row = &flat[r * clen..(r + 1) * clen];
+            let best = row
+                .iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |best, (i, &p)| {
+                    if p > best.1 { (i, p) } else { best }
+                });
+            pairs.push(best);
+        }
+        Ok(Some((pairs, tlen, clen)))
+    }
+}
+
+enum PaddleEngine {
+    Rten {
+        det_model: Model,
+        rec_model: Model,
+        cls_model: Option<Model>,
+    },
+    Custom(Arc<dyn PaddleOcrBackend>),
+}
+
+struct PaddleOcrModelsInner {
+    engine: PaddleEngine,
     /// Index `0` is CTC blank `""`; `1..=dict.len()` are dictionary tokens; final index is `" "`.
     chars: Vec<String>,
     detection: DetParams,
 }
 
-/// Pure-Rust PP-OCR v5/v6 (`rten` `.onnx` / `.rten` format) model bundle.
+fn parse_dict_chars(dict_text: &str) -> CoreResult<Vec<String>> {
+    let raw_dict: Vec<String> = dict_text
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if raw_dict.is_empty() {
+        return Err(CoreError::InvalidInput("PP-OCR character dictionary is empty".into()));
+    }
+
+    let mut chars = Vec::with_capacity(raw_dict.len() + 2);
+    chars.push(String::new());
+    chars.extend(raw_dict);
+    chars.push(" ".to_string());
+    Ok(chars)
+}
+
+/// Pure-Rust PP-OCR v5/v6 (`rten` `.onnx` / `.rten` format, or external [`PaddleOcrBackend`])
+/// model bundle.
 #[derive(Clone)]
 pub struct PaddleOcrModels {
     inner: Arc<PaddleOcrModelsInner>,
@@ -83,30 +240,43 @@ impl PaddleOcrModels {
             })?),
             None => None,
         };
-
-        let raw_dict: Vec<String> = dict_text
-            .lines()
-            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
-            .filter(|line| !line.is_empty())
-            .collect();
-        if raw_dict.is_empty() {
-            return Err(CoreError::InvalidInput("PP-OCR character dictionary is empty".into()));
-        }
-
-        let mut chars = Vec::with_capacity(raw_dict.len() + 2);
-        chars.push(String::new());
-        chars.extend(raw_dict);
-        chars.push(" ".to_string());
+        let chars = parse_dict_chars(dict_text)?;
 
         Ok(Self {
             inner: Arc::new(PaddleOcrModelsInner {
-                det_model,
-                rec_model,
-                cls_model,
+                engine: PaddleEngine::Rten {
+                    det_model,
+                    rec_model,
+                    cls_model,
+                },
                 chars,
                 detection: DetParams::default(),
             }),
         })
+    }
+
+    /// Wrap an external [`PaddleOcrBackend`] (such as GPU-accelerated `zn-wgpu-onnx`) with a
+    /// newline-delimited character dictionary.
+    pub fn with_backend(
+        backend: Arc<dyn PaddleOcrBackend>,
+        dict_text: &str,
+    ) -> CoreResult<Self> {
+        let chars = parse_dict_chars(dict_text)?;
+        Ok(Self {
+            inner: Arc::new(PaddleOcrModelsInner {
+                engine: PaddleEngine::Custom(backend),
+                chars,
+                detection: DetParams::default(),
+            }),
+        })
+    }
+
+    /// Identifier reported in [`crate::OcrPageResult::backend_used`].
+    pub fn backend_name(&self) -> &str {
+        match &self.inner.engine {
+            PaddleEngine::Rten { .. } => "paddle_rten",
+            PaddleEngine::Custom(backend) => backend.name(),
+        }
     }
 
     /// Use the box settings of another detector than the default. Call before cloning.
@@ -150,6 +320,12 @@ impl PaddleOcrModels {
     }
 }
 
+/// Maximum line crops packed into one batched GPU recognition pass.
+const CUSTOM_REC_BATCH_SIZE: usize = 16;
+/// Maximum total crop width (`batch * max_crop_w`) per GPU recognition batch so `[batch, T, C]`
+/// CTC logits (C ≈ 18,710 for PP-OCRv6) stay well within WebGPU storage buffer binding limits.
+const CUSTOM_REC_MAX_BATCH_PIXELS: usize = 4096;
+
 /// Run end-to-end PP-OCR detection, optional 180° orientation check, and CTC recognition.
 pub(crate) fn recognize(
     models: &PaddleOcrModels,
@@ -157,35 +333,168 @@ pub(crate) fn recognize(
     opts: &OcrOptions,
 ) -> CoreResult<Vec<OcrWord>> {
     let max_side = opts.detect_max_side.max(64);
-    let mut boxes = detect_lines(&models.inner.det_model, models.inner.detection, image, max_side)?;
+    let mut boxes = detect_lines(&models.inner.engine, models.inner.detection, image, max_side)?;
     if boxes.is_empty() {
         return Ok(Vec::new());
     }
 
+    match &models.inner.engine {
+        PaddleEngine::Rten {
+            rec_model,
+            cls_model,
+            ..
+        } => {
+            let mut words = Vec::new();
+            for (line_idx, mut quad) in boxes.drain(..).enumerate() {
+                let len = edge_len(quad[0], quad[1]);
+                let height = edge_len(quad[0], quad[3]);
+                if len < 2.0 || height < 2.0 {
+                    continue;
+                }
+                let crop_w = ((REC_H as f64 * len / height).round() as usize).clamp(16, 4000);
+
+                if let Some(cls_model) = cls_model
+                    && should_flip_180(cls_model, image, quad)?
+                {
+                    quad = flip_quad_180(quad);
+                }
+
+                let line_words = recognize_line(
+                    rec_model,
+                    &models.inner.chars,
+                    image,
+                    quad,
+                    crop_w,
+                    line_idx as u32,
+                )?;
+                words.extend(line_words);
+            }
+            Ok(words)
+        }
+        PaddleEngine::Custom(backend) => {
+            recognize_lines_batched(backend.as_ref(), &models.inner.chars, image, &boxes)
+        }
+    }
+}
+
+/// Group detected text lines by width and run batched recognition on a custom backend (e.g. GPU).
+fn recognize_lines_batched(
+    backend: &dyn PaddleOcrBackend,
+    chars: &[String],
+    image: OcrImageRef<'_>,
+    boxes: &[Quad2D],
+) -> CoreResult<Vec<OcrWord>> {
+    let mut items: Vec<(u32, Quad2D, usize)> = boxes
+        .iter()
+        .enumerate()
+        .filter_map(|(line_idx, &quad)| {
+            let len = edge_len(quad[0], quad[1]);
+            let height = edge_len(quad[0], quad[3]);
+            if len < 2.0 || height < 2.0 {
+                return None;
+            }
+            let crop_w = ((REC_H as f64 * len / height).round() as usize).clamp(16, 4000);
+            Some((line_idx as u32, quad, crop_w))
+        })
+        .collect();
+
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Sort by crop width so lines in the same batch share similar lengths with minimal padding.
+    items.sort_by_key(|&(_, _, w)| w);
+
     let mut words = Vec::new();
-    for (line_idx, mut quad) in boxes.drain(..).enumerate() {
-        let len = edge_len(quad[0], quad[1]);
-        let height = edge_len(quad[0], quad[3]);
-        if len < 2.0 || height < 2.0 {
-            continue;
-        }
-        let crop_w = ((REC_H as f64 * len / height).round() as usize).clamp(16, 4000);
-
-        if let Some(cls_model) = &models.inner.cls_model
-            && should_flip_180(cls_model, image, quad)?
+    let mut idx = 0usize;
+    while idx < items.len() {
+        let min_w = items[idx].2;
+        let mut end = idx + 1;
+        while end < items.len()
+            && end - idx < CUSTOM_REC_BATCH_SIZE
+            && items[end].2 <= min_w.saturating_mul(2).max(160)
+            && (end - idx + 1).saturating_mul(items[end].2.max(64)) <= CUSTOM_REC_MAX_BATCH_PIXELS
         {
-            quad = flip_quad_180(quad);
+            end += 1;
         }
 
-        let line_words = recognize_line(
-            &models.inner.rec_model,
-            &models.inner.chars,
-            image,
-            quad,
-            crop_w,
-            line_idx as u32,
-        )?;
-        words.extend(line_words);
+        let batch_items = &items[idx..end];
+        let batch = batch_items.len();
+        let max_crop_w = batch_items
+            .iter()
+            .map(|&(_, _, w)| w)
+            .max()
+            .unwrap_or(64);
+        let padded_w = max_crop_w.max(64).div_ceil(8) * 8;
+
+        let crop_stride = 3 * REC_H * padded_w;
+        let mut batch_data = Vec::with_capacity(batch * crop_stride);
+        for &(_, quad, crop_w) in batch_items {
+            let crop = crop_quad_normalized(image, quad, crop_w, padded_w);
+            batch_data.extend_from_slice(&crop);
+        }
+
+        if let Some((argmax_flat, tlen, clen)) =
+            backend.run_rec_batch_argmax(&batch_data, batch, padded_w)?
+        {
+            if clen != chars.len() {
+                return Err(CoreError::InvalidInput(format!(
+                    "PP-OCR recognizer class count ({clen}) does not match dictionary size ({})",
+                    chars.len()
+                )));
+            }
+            if argmax_flat.len() < batch.saturating_mul(tlen) {
+                return Err(CoreError::InvalidInput(
+                    "PP-OCR batched argmax recognizer output too short".into(),
+                ));
+            }
+            for (b, &(line_idx, quad, content_w)) in batch_items.iter().enumerate() {
+                let slice = &argmax_flat[b * tlen..(b + 1) * tlen];
+                let step = padded_w as f64 / tlen.max(1) as f64 / content_w.max(1) as f64;
+                words.extend(decode_ctc_words_from_argmax(
+                    chars,
+                    slice,
+                    clen,
+                    step,
+                    quad,
+                    image.width,
+                    image.height,
+                    line_idx,
+                ));
+            }
+        } else {
+            let (probs_flat, tlen, clen) = backend.run_rec_batch(&batch_data, batch, padded_w)?;
+            if clen != chars.len() {
+                return Err(CoreError::InvalidInput(format!(
+                    "PP-OCR recognizer class count ({clen}) does not match dictionary size ({})",
+                    chars.len()
+                )));
+            }
+            let item_stride = tlen.saturating_mul(clen);
+            if probs_flat.len() < batch.saturating_mul(item_stride) {
+                return Err(CoreError::InvalidInput(
+                    "PP-OCR batched recognizer output too short".into(),
+                ));
+            }
+
+            for (b, &(line_idx, quad, content_w)) in batch_items.iter().enumerate() {
+                let slice = &probs_flat[b * item_stride..(b + 1) * item_stride];
+                let step = padded_w as f64 / tlen.max(1) as f64 / content_w.max(1) as f64;
+                words.extend(decode_ctc_words(
+                    chars,
+                    slice,
+                    tlen,
+                    clen,
+                    step,
+                    quad,
+                    image.width,
+                    image.height,
+                    line_idx,
+                ));
+            }
+        }
+
+        idx = end;
     }
 
     Ok(words)
@@ -246,7 +555,7 @@ fn sample_rgb_bilinear(image: OcrImageRef<'_>, x: f64, y: f64) -> [f32; 3] {
 }
 
 fn detect_lines(
-    model: &Model,
+    engine: &PaddleEngine,
     params: DetParams,
     image: OcrImageRef<'_>,
     max_side: u32,
@@ -279,14 +588,19 @@ fn detect_lines(
         }
     }
 
-    let input = NdTensor::from_data([1, 3, nh, nw], data);
-    let out = model
-        .run_one(input.view().into(), None)
-        .map_err(|e| CoreError::Io(format!("PP-OCR detection inference failed: {e}")))?;
-    let prob_tensor: NdTensor<f32, 4> = out
-        .try_into()
-        .map_err(|_| CoreError::InvalidInput("unexpected PP-OCR detector output tensor rank".into()))?;
-    let prob: Vec<f32> = prob_tensor.iter().copied().collect();
+    let prob: Vec<f32> = match engine {
+        PaddleEngine::Rten { det_model, .. } => {
+            let input = NdTensor::from_data([1, 3, nh, nw], data);
+            let out = det_model
+                .run_one(input.view().into(), None)
+                .map_err(|e| CoreError::Io(format!("PP-OCR detection inference failed: {e}")))?;
+            let prob_tensor: NdTensor<f32, 4> = out.try_into().map_err(|_| {
+                CoreError::InvalidInput("unexpected PP-OCR detector output tensor rank".into())
+            })?;
+            prob_tensor.iter().copied().collect()
+        }
+        PaddleEngine::Custom(backend) => backend.run_det(&data, nh, nw)?,
+    };
     if prob.len() < plane {
         return Err(CoreError::InvalidInput("PP-OCR detector output too short".into()));
     }
@@ -405,8 +719,7 @@ fn decode_ctc_words(
     image_height: u32,
     line_index: u32,
 ) -> Vec<OcrWord> {
-    let mut seq: Vec<(usize, f64, f32)> = Vec::new();
-    let mut prev = 0usize;
+    let mut argmax = Vec::with_capacity(tlen);
     for t in 0..tlen {
         let row = &probs[t * clen..(t + 1) * clen];
         let (class_idx, prob) = row
@@ -415,7 +728,35 @@ fn decode_ctc_words(
             .fold((0usize, f32::NEG_INFINITY), |best, (i, &p)| {
                 if p > best.1 { (i, p) } else { best }
             });
-        if class_idx != 0 && class_idx != prev {
+        argmax.push((class_idx, prob));
+    }
+    decode_ctc_words_from_argmax(
+        chars,
+        &argmax,
+        clen,
+        step,
+        quad,
+        image_width,
+        image_height,
+        line_index,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_ctc_words_from_argmax(
+    chars: &[String],
+    argmax: &[(usize, f32)],
+    clen: usize,
+    step: f64,
+    quad: Quad2D,
+    image_width: u32,
+    image_height: u32,
+    line_index: u32,
+) -> Vec<OcrWord> {
+    let mut seq: Vec<(usize, f64, f32)> = Vec::new();
+    let mut prev = 0usize;
+    for (t, &(class_idx, prob)) in argmax.iter().enumerate() {
+        if class_idx != 0 && class_idx < clen && class_idx != prev {
             seq.push((class_idx, (t as f64 + 0.5) * step, prob));
         }
         prev = class_idx;
@@ -683,5 +1024,108 @@ mod tests {
         let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
         assert_eq!(texts, vec!["HI", "Z"]);
         assert!(words.iter().all(|w| (w.confidence - 0.92).abs() < 1e-3));
+    }
+
+    #[test]
+    fn custom_paddle_backend_batches_lines_and_reports_backend_name() {
+        struct FakeBackend;
+
+        impl PaddleOcrBackend for FakeBackend {
+            fn name(&self) -> &str {
+                "paddle_wgpu"
+            }
+
+            fn run_det(&self, _nchw: &[f32], height: usize, width: usize) -> CoreResult<Vec<f32>> {
+                let mut prob = vec![0.0f32; height * width];
+                // Activate a crisp horizontal text band in the probability map.
+                let y0 = height / 3;
+                let y1 = (height / 3 + 18).min(height);
+                let x0 = width / 6;
+                let x1 = (width * 2 / 3).min(width);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        prob[y * width + x] = 0.95;
+                    }
+                }
+                Ok(prob)
+            }
+
+            fn run_rec_batch(
+                &self,
+                nchw: &[f32],
+                batch: usize,
+                padded_w: usize,
+            ) -> CoreResult<(Vec<f32>, usize, usize)> {
+                assert_eq!(nchw.len(), batch * 3 * REC_H * padded_w);
+                let clen = 5; // "", "H", "I", "Z", " "
+                let tlen = 4;
+                let mut out = vec![0.0f32; batch * tlen * clen];
+                for b in 0..batch {
+                    let base = b * tlen * clen;
+                    out[base + 1] = 0.95; // t=0 -> 'H'
+                    out[base + clen + 2] = 0.95; // t=1 -> 'I'
+                }
+                Ok((out, tlen, clen))
+            }
+        }
+
+        let models = PaddleOcrModels::with_backend(Arc::new(FakeBackend), "H\nI\nZ\n")
+            .expect("build custom backend models");
+        assert_eq!(models.backend_name(), "paddle_wgpu");
+
+        let (w, h) = (320u32, 200u32);
+        let rgba = vec![240u8; (w * h * 4) as usize];
+        let img = OcrImageRef {
+            data: &rgba,
+            width: w,
+            height: h,
+            format: crate::RasterPixelFormat::Rgba8,
+            dpi: 150.0,
+        };
+        let opts = OcrOptions {
+            backend: crate::OcrBackendKind::PaddleRten,
+            skip_blank: false,
+            ..Default::default()
+        };
+        let res = crate::recognize_page(img, &opts, Some(&models)).expect("recognize_page");
+        assert_eq!(res.backend_used, "paddle_wgpu");
+        assert_eq!(res.text.trim(), "HI");
+
+        // Verify optional `run_rec_batch_argmax` fast path bypasses dense `run_rec_batch`.
+        struct FakeArgmaxBackend;
+        impl PaddleOcrBackend for FakeArgmaxBackend {
+            fn name(&self) -> &str {
+                "paddle_wgpu"
+            }
+            fn run_det(&self, nchw: &[f32], height: usize, width: usize) -> CoreResult<Vec<f32>> {
+                FakeBackend.run_det(nchw, height, width)
+            }
+            fn run_rec_batch(
+                &self,
+                _nchw: &[f32],
+                _batch: usize,
+                _padded_w: usize,
+            ) -> CoreResult<(Vec<f32>, usize, usize)> {
+                panic!("dense run_rec_batch should not be called when run_rec_batch_argmax is Some")
+            }
+            fn run_rec_batch_argmax(
+                &self,
+                _nchw: &[f32],
+                batch: usize,
+                _padded_w: usize,
+            ) -> CoreResult<Option<(Vec<(usize, f32)>, usize, usize)>> {
+                let mut pairs = Vec::with_capacity(batch * 4);
+                for _ in 0..batch {
+                    pairs.extend([(1, 0.98), (2, 0.97), (0, 0.99), (0, 0.99)]);
+                }
+                Ok(Some((pairs, 4, 5)))
+            }
+        }
+        let argmax_models =
+            PaddleOcrModels::with_backend(Arc::new(FakeArgmaxBackend), "H\nI\nZ\n")
+                .expect("build argmax backend models");
+        let res2 = crate::recognize_page(img, &opts, Some(&argmax_models)).expect("recognize_page");
+        assert_eq!(res2.backend_used, "paddle_wgpu");
+        assert_eq!(res2.text.trim(), "HI");
     }
 }

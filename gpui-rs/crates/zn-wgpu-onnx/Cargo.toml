@@ -1,0 +1,31 @@
+[package]
+name = "zn-wgpu-onnx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust, zero-unsafe wgpu 30 ONNX graph runtime for PP-OCRv6, DocLayout-YOLO, and Zotero block-seg with CPU fallback."
+publish = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["bytemuck_derive"] }
+log.workspace = true
+serde.workspace = true
+thiserror = "2"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12", "vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["metal"] }
+
+[lints]
+workspace = true
