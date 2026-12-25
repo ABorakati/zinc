@@ -95,8 +95,8 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         id: SectionId::General,
         label: "General",
         icon: "sliders-horizontal",
-        description: "How items open and what the main window shows.",
-        keywords: &["preferences", "options", "window", "search", "openurl", "pdf", "tags"],
+        description: "How items open, what the main window shows, and graphics acceleration.",
+        keywords: &["preferences", "options", "window", "search", "openurl", "pdf", "tags", "graphics", "gpu", "hardware", "acceleration", "cpu", "ocr"],
     },
     SectionMeta {
         id: SectionId::Sidebars,
@@ -641,6 +641,40 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         label: "Automatically tag items with keywords",
         description: Some("Add tags from keywords and subject headings found in fetched metadata or imported files."),
         keywords: &["import", "tags", "keywords", "subjects", "metadata"],
+    },
+    SettingMeta {
+        id: "general.graphics_mode",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "Graphics acceleration",
+        description: Some("Controls graphics card acceleration for PDF rendering, local AI search, and downloadable OCR models. Choose CPU only if older graphics drivers are slow or unstable. The main window renderer is unchanged."),
+        keywords: &["graphics", "gpu", "hardware", "acceleration", "cpu", "older", "slow", "crash", "driver"],
+    },
+    SettingMeta {
+        id: "general.graphics_pdf_gpu",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "PDF page rendering",
+        description: Some("Draw PDF vector paths and text on the graphics card, automatically falling back to the processor for complex pages or unsupported hardware."),
+        keywords: &["pdf", "reader", "gpu", "hardware", "acceleration", "vello", "cpu", "render"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.graphics_embeddings_gpu",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "Local AI search",
+        description: Some("Run local AI search on the graphics card. Applies to the next search or index update."),
+        keywords: &["ai", "semantic", "search", "embeddings", "bekko", "gpu", "cpu"],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "general.graphics_onnx_gpu",
+        section: SectionId::General,
+        group: Some("Graphics & Acceleration"),
+        label: "Scanned PDF text recognition (OCR)",
+        description: Some("Use the graphics card for downloadable scanned PDF text recognition models. Windows and macOS still use built-in system text recognition when available."),
+        keywords: &["ocr", "scan", "scanned", "gpu", "cpu", "text recognition"],
     },
     #[cfg(not(target_arch = "wasm32"))]
     SettingMeta {

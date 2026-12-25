@@ -60,9 +60,8 @@ if (Test-Path -LiteralPath $BundleDir) {
 }
 New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
 
-# 3. Copy standalone executable; put the ONNX Runtime it loads on first AI use beside it
+# 3. Copy standalone executable (local embeddings run in-process via pure-Rust wgpu 30; zero ONNX/DirectML DLLs)
 Copy-Item -LiteralPath $BinarySrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
-& (Join-Path $ScriptDir "fetch-onnxruntime.ps1") -Into $BundleDir
 
 Add-VisualCppRuntime -Dir $BundleDir -Tag "bundle-standalone"
 

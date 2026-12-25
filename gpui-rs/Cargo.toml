@@ -22,6 +22,8 @@ members = [
     "crates/zn-ui-reader",
     "crates/zn-ui-webview",
     "crates/zn-ui-settings",
+    "crates/zn-wgpu-embed",
+    "crates/zn-wgpu-onnx",
     "crates/zn-gpui-app",
     "crates/zn-gpui-web",
     "crates/zn-test-fixtures",
@@ -100,7 +102,6 @@ zn-sync = { path = "../core/native/crates/zn-sync" }
 zn-connector = { path = "../core/native/crates/zn-connector" }
 zn-mcp = { path = "../core/native/crates/zn-mcp" }
 zn-plugin-sup = { path = "../core/native/crates/zn-plugin-sup" }
-zn-onnx = { path = "../core/native/crates/zn-onnx" }
 zn-core = { path = "../core/native/crates/zn-core" }
 citeproc = { git = "https://github.com/ABorakati/citeproc-rs", branch = "main" }
 # The official CSL locales citeproc-rs embeds; citeproc-js gets the same files from it.
@@ -146,6 +147,14 @@ opt-level = 2
 debug = 0
 
 [profile.dev.package.zn-ocr]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zn-wgpu-embed]
+opt-level = 2
+debug = 0
+
+[profile.dev.package.zn-wgpu-onnx]
 opt-level = 2
 debug = 0
 

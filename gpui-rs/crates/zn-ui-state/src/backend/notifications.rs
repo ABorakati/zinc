@@ -253,8 +253,43 @@ impl AppState {
     pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
         #[cfg(not(target_arch = "wasm32"))]
         self.plugin_toast_dismissed(id, cx);
+        let dismissed_legacy_model_notice = self
+            .toasts
+            .iter()
+            .any(|t| t.id == id && t.action == Some(ToastAction::DownloadSemanticModel));
         self.toasts.retain(|t| t.id != id);
+        if dismissed_legacy_model_notice && !self.semantic.legacy_notice_dismissed {
+            self.semantic.legacy_notice_dismissed = true;
+            self.save_prefs_now();
+        }
         cx.notify();
+    }
+
+    /// Show a persistent toast with an explicit action (stays visible until the user clicks
+    /// the action button or dismisses it).
+    pub(super) fn push_action_toast(
+        &mut self,
+        title: impl Into<String>,
+        desc: Option<String>,
+        kind: ToastKind,
+        action: ToastAction,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.notifications_rt.alloc_id();
+        self.toasts.push(ToastMessage {
+            id,
+            title: title.into(),
+            description: desc,
+            kind,
+            update_phase: None,
+            action: Some(action),
+            hide_token: 0,
+        });
+        if self.toasts.len() > TOAST_HISTORY_LIMIT {
+            self.toasts.remove(0);
+        }
+        cx.notify();
+        id
     }
 
     /// Toasts the overlay draws, oldest first: the newest `TOAST_VISIBLE_LIMIT` still on screen.
@@ -289,6 +324,7 @@ impl AppState {
             description: desc,
             kind,
             update_phase,
+            action: None,
             hide_token: 0,
         });
         if self.toasts.len() > TOAST_HISTORY_LIMIT {

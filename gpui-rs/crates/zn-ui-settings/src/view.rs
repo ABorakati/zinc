@@ -23,7 +23,7 @@ use zn_cite_runtime::{
 use zn_http_fetch::proxies::{ProxyConfig, ProxyRule};
 use zn_ui_state::{
     ActiveDialog, ActiveTab, AppState, CardViewConfig, Chord,
-    CiteEngine, CommandDef, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
+    CiteEngine, CommandDef, GraphicsMode, GroupBy, InstalledPluginInfo, ItemPaneHeaderMode, MenuAction,
     PendingUpdateNotificationAction, QuickSearchMode, ServiceStatus,
     SyncState, ToastKind, UpdateNotificationPhase, ViewMode,
 };
@@ -745,7 +745,12 @@ pub(crate) struct SettingsSnapshot {
     reader_scroll_mode: String,
     reader_spread_mode: String,
     reader_open_reading_view: bool,
+    graphics_mode: GraphicsMode,
     pdf_gpu_rendering: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    embeddings_gpu: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    onnx_gpu: bool,
 
     auto_attach_pdfs: bool,
     auto_tag: bool,
@@ -773,8 +778,9 @@ pub(crate) struct SettingsSnapshot {
     semantic_indexed_chunks: usize,
     semantic_index_bytes: u64,
     semantic_endpoint_url: String,
-    semantic_onnx_compiled: bool,
+    semantic_local_model_compiled: bool,
     semantic_model_downloaded: bool,
+    semantic_legacy_model_needs_redownload: bool,
     semantic_model_downloading: bool,
     semantic_backend_label: String,
     #[cfg(not(target_arch = "wasm32"))]
@@ -875,7 +881,12 @@ impl SettingsSnapshot {
             reader_scroll_mode: s.reader_scroll_mode.clone(),
             reader_spread_mode: s.reader_spread_mode.clone(),
             reader_open_reading_view: s.reader_open_reading_view,
+            graphics_mode: s.graphics_mode,
             pdf_gpu_rendering: s.pdf_gpu_rendering,
+            #[cfg(not(target_arch = "wasm32"))]
+            embeddings_gpu: s.embeddings_gpu,
+            #[cfg(not(target_arch = "wasm32"))]
+            onnx_gpu: s.onnx_gpu,
             auto_attach_pdfs: s.auto_attach_pdfs,
             auto_tag: s.auto_tag,
             native_note_editor: s.native_note_editor,
@@ -899,8 +910,9 @@ impl SettingsSnapshot {
             semantic_indexed_chunks: s.semantic.indexed_chunks,
             semantic_index_bytes: s.semantic.index_bytes,
             semantic_endpoint_url: s.semantic.endpoint_url.clone(),
-            semantic_onnx_compiled: s.semantic.onnx_compiled,
+            semantic_local_model_compiled: s.semantic.local_model_compiled,
             semantic_model_downloaded: s.semantic.model_downloaded,
+            semantic_legacy_model_needs_redownload: s.semantic.legacy_model_needs_redownload,
             semantic_model_downloading: s.semantic.model_downloading,
             semantic_backend_label: s.semantic.active_backend_label.clone(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -7106,7 +7118,7 @@ impl SettingsView {
                     .items_center()
                     .gap(px(8.))
                     .when(
-                        snap.semantic_onnx_compiled && !snap.semantic_model_downloaded,
+                        snap.semantic_local_model_compiled && !snap.semantic_model_downloaded,
                         |d| {
                             let downloading = snap.semantic_model_downloading;
                             let dl_hover = with_alpha(theme.primary, 0.14);
@@ -7132,8 +7144,10 @@ impl SettingsView {
                                         .whitespace_nowrap()
                                         .child(if downloading {
                                             "Downloading…"
+                                        } else if snap.semantic_legacy_model_needs_redownload {
+                                            "Download Update (~202 MB)"
                                         } else {
-                                            "Download ONNX Model"
+                                            "Download Model (~202 MB)"
                                         }),
                                 );
                             if downloading {
@@ -7144,7 +7158,7 @@ impl SettingsView {
                                     .hover(move |s| s.bg(dl_hover))
                                     .on_click(move |_ev, _window, cx| {
                                         state_download.update(cx, |s, cx| {
-                                            s.download_bekko_onnx_model(cx);
+                                            s.download_bekko_model(cx);
                                         });
                                     });
                             }
@@ -7184,6 +7198,39 @@ impl SettingsView {
                 pdf_ctrl,
                 theme,
             ))
+            .when(
+                snap.semantic_legacy_model_needs_redownload && !snap.semantic_model_downloaded,
+                |card| {
+                    card.child(
+                        div()
+                            .id("settings-semantic-legacy-notice")
+                            .debug_selector(|| "settings-semantic-legacy-notice".into())
+                            .mt(px(10.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(theme.radius_md))
+                            .border_1()
+                            .border_color(theme.primary_line)
+                            .bg(theme.primary_soft)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5 * theme.scale))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("One-time model update needed"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child("Your existing AI search index is kept. Download the updated local model once (about 202 MB) to resume updating it; old model files will be deleted automatically afterwards."),
+                            ),
+                    )
+                },
+            )
             .child(stats_bar)
     }
 

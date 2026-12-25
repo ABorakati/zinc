@@ -2791,14 +2791,14 @@ fn finish_startup_with_state(
 
             // Pre-compile Vello GPU compute pipelines in the background shortly after startup so
             // opening the first PDF never stalls on shader compilation.
-            zn_ui_reader::gpu_render::set_pdf_gpu_enabled(app_state.read(cx).pdf_gpu_rendering);
+            zn_ui_reader::gpu_render::set_pdf_gpu_enabled(app_state.read(cx).effective_pdf_gpu());
             if !launch.demo {
                 let state_gpu = app_state.clone();
                 cx.spawn(async move |cx| {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(800))
                         .await;
-                    let enabled = cx.update(|cx| state_gpu.read(cx).pdf_gpu_rendering);
+                    let enabled = cx.update(|cx| state_gpu.read(cx).effective_pdf_gpu());
                     zn_ui_reader::gpu_render::set_pdf_gpu_enabled(enabled);
                     if enabled {
                         zn_ui_reader::gpu_render::prewarm_pdf_gpu_renderer();

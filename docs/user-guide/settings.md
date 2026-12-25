@@ -88,7 +88,7 @@ Shown at the top of **Settings > General**. Compatible with Zotero `#6012` (`bek
 | --- | --- | --- |
 | Enable semantic & hybrid search | Combine keyword matching with local vector similarity to find papers by meaning in the Library, New Tab page, and the Item Pane's **Similar** tab. Turning it off hides Semantic mode while preserving stored vectors on disk so re-enabling resumes immediately. | **On** |
 | Include PDF full-text chunks | Embed titles, abstracts, tags, and notes by default (~0.3 MB per 1,000 papers); turn on to also chunk and embed PDF full text. | Off |
-| Download ONNX Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` asynchronously in the background for local neural embeddings, using hardware acceleration where available (DirectML on Windows, CoreML on macOS Apple Silicon) and the processor on Linux (and as a fallback elsewhere). | On demand (built-in fast local SIMD search works immediately before download) |
+| Download Model (button) | Downloads `hotchpotch/bekko-embedding-v1-a8m` (about 202 MB) in the background for local AI search, using the graphics card on Windows, macOS, and Linux when available and falling back to the processor automatically. | On demand (built-in fast local search works immediately before download) |
 | Rebuild Index (button) | Re-embeds new or changed items in the background without blocking the interface. | |
 
 ### Window
@@ -126,6 +126,15 @@ See [Locate engines](locate-engines.md).
 | --- | --- | --- |
 | Automatically attach associated PDFs when adding items | Find and attach available full-text PDFs when adding items by identifier or importing. | On |
 | Automatically tag items with keywords and subject headings | Add tags from keywords and subject headings found in fetched metadata or imported files. | On |
+
+### Graphics & Acceleration
+
+| Setting | What it does | Default / options |
+| --- | --- | --- |
+| Graphics acceleration | Controls graphics card acceleration for PDF rendering, local AI search, and downloadable OCR models. Choose **CPU only** if older graphics drivers are slow or unstable. The main window renderer is unchanged. | **Auto**, CPU only |
+| PDF page rendering | Draw PDF vector paths and text on the graphics card, automatically falling back to the processor for complex pages or unsupported hardware. | **On** |
+| Local AI search | Run local AI search on the graphics card (desktop app only). Applies to the next search or index update. | **On** |
+| Scanned PDF text recognition (OCR) | Use the graphics card for downloadable scanned PDF text recognition models (desktop app only). Windows and macOS still use built-in system text recognition when available. | **On** |
 
 ## Reader
 

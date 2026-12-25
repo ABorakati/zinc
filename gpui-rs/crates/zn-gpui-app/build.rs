@@ -11,23 +11,5 @@ fn main() {
         )
         .manifest_optional()
         .unwrap();
-    } else if target_os == "macos" {
-        // Static Objective-C++ objects in `ort-sys` (CoreML) emit `@available(...)` ->
-        // `___isPlatformVersionAtLeast`, which lives in Apple Clang's `libclang_rt.osx.a`.
-        if let Ok(out) = std::process::Command::new("clang")
-            .arg("-print-resource-dir")
-            .output()
-            && out.status.success()
-        {
-            let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let darwin_dir = format!("{}/lib/darwin", dir.trim());
-            if std::path::Path::new(&darwin_dir)
-                .join("libclang_rt.osx.a")
-                .exists()
-            {
-                println!("cargo:rustc-link-search=native={darwin_dir}");
-                println!("cargo:rustc-link-lib=static=clang_rt.osx");
-            }
-        }
     }
 }

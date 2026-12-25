@@ -108,13 +108,11 @@ num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
-rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", features = ["serde"] }
 sha2 = { version = "0.11" }
 slab = { version = "0.4" }
 slotmap = { version = "1", features = ["serde"] }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
-ureq = { version = "3", features = ["native-tls", "socks-proxy"] }
 ureq-proto = { version = "0.7", default-features = false, features = ["client", "server"] }
 uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v4", "v5"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
@@ -130,27 +128,17 @@ zerovec = { version = "0.11", default-features = false, features = ["alloc", "de
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-crc32fast = { version = "1" }
 fastrand = { version = "2" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
-http = { version = "1" }
-httparse = { version = "1" }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
-rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-simd-adler32 = { version = "0.3" }
-subtle = { version = "2", default-features = false, features = ["const-generics"] }
-ureq = { version = "3", features = ["native-tls", "socks-proxy"] }
-ureq-proto = { version = "0.7", default-features = false, features = ["client", "server"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Networking_WinSock", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming"] }
-zeroize = { version = "1", features = ["derive"] }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 aes = { version = "0.8", default-features = false, features = ["zeroize"] }
@@ -198,7 +186,6 @@ quote = { version = "1" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rustix = { version = "1", features = ["event", "mm", "net", "param", "pipe", "process", "shm", "system", "time"] }
-rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", features = ["serde"] }
 sha2 = { version = "0.11" }
 slab = { version = "0.4" }
@@ -208,7 +195,6 @@ subtle = { version = "2" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 tracing = { version = "0.1", features = ["log"] }
 ttf-parser = { version = "0.25", features = ["no-std-float"] }
-ureq = { version = "3", features = ["native-tls", "socks-proxy"] }
 ureq-proto = { version = "0.7", default-features = false, features = ["client", "server"] }
 uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v4", "v5"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
@@ -219,33 +205,23 @@ zerovec = { version = "0.11", default-features = false, features = ["alloc", "de
 anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
-crc32fast = { version = "1" }
 fastrand = { version = "2" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
-http = { version = "1" }
-httparse = { version = "1" }
 libc = { version = "0.2" }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
-rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_spanned = { version = "1", default-features = false, features = ["serde", "std"] }
-simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union", "write"] }
-subtle = { version = "2", features = ["const-generics"] }
 toml = { version = "1" }
 toml_datetime = { version = "1", features = ["serde"] }
-ureq = { version = "3", features = ["native-tls", "socks-proxy"] }
-ureq-proto = { version = "0.7", default-features = false, features = ["client", "server"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
-zeroize = { version = "1", features = ["derive"] }
 
 [target.aarch64-apple-darwin.dependencies]
 allocator-api2 = { version = "0.2", default-features = false, features = ["alloc"] }
@@ -290,14 +266,11 @@ once_cell = { version = "1" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "param", "pipe", "process", "time"] }
-rustls-pki-types = { version = "1", features = ["std"] }
-security-framework-sys = { version = "2" }
 semver = { version = "1", features = ["serde"] }
 sha2 = { version = "0.11" }
 slab = { version = "0.4" }
 slotmap = { version = "1", features = ["serde"] }
 smallvec = { version = "1", default-features = false, features = ["const_new", "serde", "union"] }
-ureq = { version = "3", features = ["native-tls", "socks-proxy"] }
 ureq-proto = { version = "0.7", default-features = false, features = ["client", "server"] }
 uuid = { version = "1", features = ["fast-rng", "macro-diagnostics", "serde", "v4"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
@@ -309,14 +282,10 @@ anyhow = { version = "1" }
 arrayvec = { version = "0.7" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
-crc32fast = { version = "1" }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
-flate2 = { version = "1", features = ["zlib-rs"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", default-features = false, features = ["serde"] }
-http = { version = "1" }
-httparse = { version = "1" }
 libc = { version = "0.2", features = ["extra_traits"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
@@ -325,18 +294,11 @@ objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSAutoreleasePool", "NSBundle", "NSCalendar", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSIndexPath", "NSIndexSet", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOperation", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSStream", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSValue", "NSZone", "block2", "objc2-core-foundation", "std"] }
 once_cell = { version = "1" }
 rustix = { version = "1", features = ["event", "fs", "mm", "net", "param", "pipe", "process", "time"] }
-rustls-pki-types = { version = "1", features = ["std"] }
-security-framework-sys = { version = "2" }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-simd-adler32 = { version = "0.3" }
-subtle = { version = "2", default-features = false, features = ["const-generics"] }
-ureq = { version = "3", features = ["native-tls", "socks-proxy"] }
-ureq-proto = { version = "0.7", default-features = false, features = ["client", "server"] }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = { version = "0.263", default-features = false, features = ["component-model", "features", "hash-collections", "serde", "simd", "std", "validate"] }
-zeroize = { version = "1", features = ["derive"] }
 
 [target.wasm32-unknown-unknown.dependencies]
 concurrent-queue = { version = "2", default-features = false, features = ["std"] }

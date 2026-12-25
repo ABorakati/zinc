@@ -43,6 +43,8 @@ pub use backend::attachment_files::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::default_user_db_path;
+pub use backend::semantic_search::embeddings_gpu_enabled;
+pub use backend::text_recognition::ocr_gpu_enabled;
 pub use backend::style_preview::{
     CITE_PREVIEW_MIN_PX, CITE_PREVIEW_SHARE, CITE_SIDE_BY_SIDE_MIN_PANE_PX, CiteColumns,
     OnlineStylePreview, OnlineStylePreviewStatus, SETTINGS_NAV_WIDTH_PX, SPEED_SAMPLE_NOTE,

@@ -6,6 +6,18 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Global runtime switch synced from `AppState::effective_embeddings_gpu()`.
+static EMBEDDINGS_GPU_ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn embeddings_gpu_enabled() -> bool {
+    EMBEDDINGS_GPU_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_embeddings_gpu_enabled(enabled: bool) {
+    EMBEDDINGS_GPU_ENABLED.store(enabled, Ordering::Release);
+}
 
 use gpui::{AppContext as _, AsyncApp, Context, WeakEntity};
 use serde_json::Value;
@@ -23,7 +35,7 @@ use zn_search::semantic::{
 };
 
 use super::AppState;
-use crate::types::{QuickSearchMode, SimilarLibraryItem, ToastKind};
+use crate::types::{QuickSearchMode, SimilarLibraryItem, ToastAction, ToastKind};
 
 const CHUNK_MAX_CHARS: usize = 900;
 const CHUNK_OVERLAP_CHARS: usize = 120;
@@ -46,8 +58,12 @@ pub struct SemanticRuntimeState {
     pub total_items: usize,
     pub indexed_chunks: usize,
     pub index_bytes: u64,
-    pub onnx_compiled: bool,
+    pub local_model_compiled: bool,
     pub model_downloaded: bool,
+    pub legacy_model_needs_redownload: bool,
+    pub legacy_notice_dismissed: bool,
+    pub legacy_notice_shown_this_session: bool,
+    pub stored_model_version: Option<String>,
     pub model_downloading: bool,
     pub active_backend_label: String,
     /// Monotonic generation token cancelling stale async query-embedding tasks.
@@ -57,9 +73,17 @@ pub struct SemanticRuntimeState {
 
 impl Default for SemanticRuntimeState {
     fn default() -> Self {
-        let onnx_compiled = cfg!(all(not(target_arch = "wasm32"), feature = "onnx-embeddings"));
+        let local_model_compiled =
+            cfg!(all(not(target_arch = "wasm32"), feature = "wgpu-embeddings"));
         let model_downloaded = bekko_model_downloaded();
-        let active_backend_label = compute_backend_label("", onnx_compiled, model_downloaded);
+        let legacy_model_needs_redownload =
+            !model_downloaded && bekko_legacy_onnx_present();
+        let active_backend_label = compute_backend_label(
+            "",
+            local_model_compiled,
+            model_downloaded,
+            legacy_model_needs_redownload,
+        );
         Self {
             enabled: true,
             index_pdf_chunks: false,
@@ -71,8 +95,12 @@ impl Default for SemanticRuntimeState {
             total_items: 0,
             indexed_chunks: 0,
             index_bytes: 0,
-            onnx_compiled,
+            local_model_compiled,
             model_downloaded,
+            legacy_model_needs_redownload,
+            legacy_notice_dismissed: false,
+            legacy_notice_shown_this_session: false,
+            stored_model_version: None,
             model_downloading: false,
             active_backend_label,
             query_gen: 0,
@@ -81,21 +109,32 @@ impl Default for SemanticRuntimeState {
     }
 }
 
-fn compute_backend_label(endpoint_url: &str, onnx_compiled: bool, model_downloaded: bool) -> String {
+fn compute_backend_label(
+    endpoint_url: &str,
+    local_model_compiled: bool,
+    model_downloaded: bool,
+    legacy_model_needs_redownload: bool,
+) -> String {
     if !endpoint_url.trim().is_empty() {
-        return "Local HTTP /v1/embeddings".to_owned();
+        return "Local server (/v1/embeddings)".to_owned();
     }
-    if onnx_compiled && model_downloaded {
-        #[cfg(all(not(target_arch = "wasm32"), feature = "onnx-embeddings"))]
+    if local_model_compiled && model_downloaded {
+        #[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-embeddings"))]
         {
-            let caps = zn_onnx::capabilities();
-            return format!("ONNX Runtime ({})", caps.hardware_label);
+            if !embeddings_gpu_enabled() || wgpu_local::gpu_failed_for_session() {
+                return "Local AI model (Processor)".to_owned();
+            }
+            let caps = zn_wgpu_embed::capabilities();
+            return format!("Local AI model ({})", caps.hardware_label);
         }
     }
-    if onnx_compiled {
-        return "Fast Local Hash (ONNX ready to download)".to_owned();
+    if local_model_compiled && legacy_model_needs_redownload {
+        return "Model update needed (about 202 MB)".to_owned();
     }
-    "Built-in Fast 256-dim SIMD".to_owned()
+    if local_model_compiled {
+        return "Built-in search (AI model ready to download)".to_owned();
+    }
+    "Built-in search".to_owned()
 }
 
 fn bekko_model_downloaded() -> bool {
@@ -109,6 +148,60 @@ fn bekko_model_downloaded() -> bool {
     }
 }
 
+fn bekko_legacy_onnx_present() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        bekko_model::has_legacy_onnx_model()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+/// Returns true if a stored SQLite semantic `model_version` represents a neural
+/// `bekko-embedding-v1-a8m` index (as opposed to the built-in lexical hash fallback).
+pub fn is_neural_bekko_version(version: &str) -> bool {
+    let v = version.trim();
+    (v.starts_with("bekko-embedding-v1-a8m/") || v.starts_with("bekko-embedding-v1-a8m:"))
+        && !v.ends_with(":hash")
+}
+
+/// Returns true when two `model_version` tags share the same vector space and do not require
+/// re-indexing existing papers.
+///
+/// Specifically, `bekko-embedding-v1-a8m/1` embeddings produced by the earlier ONNX runtime
+/// (`:onnx`), the pure-Rust engine (`:wgpu`), local (`:local`), or untagged Zotero imports have
+/// the exact same 256-dim int8 vector space. Switching between neural and `:hash` always requires
+/// re-embedding.
+pub fn model_versions_compatible(stored: Option<&str>, target: &str) -> bool {
+    let Some(stored) = stored.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let target = target.trim();
+    if stored == target {
+        return true;
+    }
+    fn canonical_neural_base(v: &str) -> Option<&str> {
+        if v.ends_with(":hash") {
+            return None;
+        }
+        for suffix in [":onnx", ":wgpu", ":local", ":http"] {
+            if let Some(base) = v.strip_suffix(suffix) {
+                return Some(base);
+            }
+        }
+        if v.starts_with("bekko-embedding-v1-a8m/") || v.starts_with("bekko-embedding-v1-a8m:") {
+            return Some(v);
+        }
+        None
+    }
+    match (canonical_neural_base(stored), canonical_neural_base(target)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod bekko_model {
     use std::path::{Path, PathBuf};
@@ -118,43 +211,111 @@ mod bekko_model {
 
     pub const BEKKO_TOKENIZER_URL: &str =
         "https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/main/tokenizer.json";
-    pub const BEKKO_ONNX_URL: &str =
-        "https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/main/onnx/model.onnx";
+    pub const BEKKO_CONFIG_URL: &str =
+        "https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/main/config.json";
+    pub const BEKKO_WEIGHTS_URL: &str =
+        "https://huggingface.co/hotchpotch/bekko-embedding-v1-a8m/resolve/main/model.safetensors";
 
-    /// Safety cap for streaming model downloads (512 MiB; `bekko-embedding-v1-a8m/onnx/model.onnx` is ~124 MiB).
+    /// Safety cap for streaming model downloads (512 MiB; `bekko-embedding-v1-a8m/model.safetensors` is ~202 MiB).
     const MAX_MODEL_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
     const MAX_TOKENIZER_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_CONFIG_DOWNLOAD_BYTES: u64 = 1024 * 1024;
 
     pub fn model_dir() -> Option<PathBuf> {
         let base = super::super::prefs_path()?.parent().map(|p| p.to_path_buf())?;
         Some(base.join("models").join("bekko-embedding-v1-a8m"))
     }
 
-    pub fn model_paths_in(dir: &Path) -> (PathBuf, PathBuf) {
-        (dir.join("onnx").join("model.onnx"), dir.join("tokenizer.json"))
+    pub fn model_paths_in(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        (
+            dir.join("model.safetensors"),
+            dir.join("tokenizer.json"),
+            dir.join("config.json"),
+        )
     }
 
-    pub fn model_paths() -> Option<(PathBuf, PathBuf)> {
+    #[cfg(feature = "wgpu-embeddings")]
+    pub fn model_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
         let dir = model_dir()?;
         Some(model_paths_in(&dir))
     }
 
-    pub fn is_model_downloaded() -> bool {
-        let Some((onnx_path, tok_path)) = model_paths() else {
-            return false;
-        };
-        let onnx_ok = std::fs::metadata(&onnx_path)
-            .map(|m| m.is_file() && m.len() > 1024)
+    pub fn is_model_downloaded_in(dir: &Path) -> bool {
+        let (weights_path, tok_path, _cfg_path) = model_paths_in(dir);
+        let weights_ok = std::fs::metadata(&weights_path)
+            .map(|m| m.is_file() && m.len() > 1024 * 1024)
             .unwrap_or(false);
         let tok_ok = std::fs::metadata(&tok_path)
             .map(|m| m.is_file() && m.len() > 256)
             .unwrap_or(false);
-        onnx_ok && tok_ok
+        weights_ok && tok_ok
     }
 
-    pub fn download_bekko_files_to(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
-        let (onnx_path, tok_path) = model_paths_in(dir);
+    pub fn is_model_downloaded() -> bool {
+        model_dir().is_some_and(|dir| is_model_downloaded_in(&dir))
+    }
+
+    /// Detects an earlier ONNX-format model download (`onnx/model.onnx` or `model.onnx`) when the
+    /// new SafeTensors weights file is not yet installed.
+    pub fn has_legacy_onnx_in(dir: &Path) -> bool {
+        if is_model_downloaded_in(dir) {
+            return false;
+        }
+        dir.join("onnx").join("model.onnx").is_file()
+            || dir.join("onnx").is_dir()
+            || dir.join("model.onnx").is_file()
+    }
+
+    pub fn has_legacy_onnx_model() -> bool {
+        model_dir().is_some_and(|dir| has_legacy_onnx_in(&dir))
+    }
+
+    /// Removes legacy ONNX model files (`onnx/` folder and stray `.onnx` files) once the new
+    /// `model.safetensors` weights are confirmed in place.
+    pub fn cleanup_legacy_onnx_in(dir: &Path) {
+        if !is_model_downloaded_in(dir) {
+            return;
+        }
+        let onnx_dir = dir.join("onnx");
+        if onnx_dir.is_dir() {
+            if let Err(err) = std::fs::remove_dir_all(&onnx_dir) {
+                eprintln!(
+                    "[zinc] Could not remove old AI search model folder {}: {err}",
+                    onnx_dir.display()
+                );
+            }
+        }
+        for name in ["model.onnx", "model.onnx_data", "model_quantized.onnx"] {
+            let p = dir.join(name);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    pub fn cleanup_legacy_onnx_default() {
+        if let Some(dir) = model_dir() {
+            cleanup_legacy_onnx_in(&dir);
+        }
+    }
+
+    pub fn download_bekko_files_to(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+        let (weights_path, tok_path, cfg_path) = model_paths_in(dir);
         let client = UreqHttpBackend::new(8, Duration::from_secs(300));
+        if !std::fs::metadata(&cfg_path)
+            .map(|m| m.is_file() && m.len() > 32)
+            .unwrap_or(false)
+        {
+            client
+                .download_to_path(
+                    BEKKO_CONFIG_URL,
+                    &cfg_path,
+                    MAX_CONFIG_DOWNLOAD_BYTES,
+                    32,
+                    Duration::from_secs(60),
+                )
+                .map_err(|e| format!("Model config download failed: {e}"))?;
+        }
         if !std::fs::metadata(&tok_path)
             .map(|m| m.is_file() && m.len() > 256)
             .unwrap_or(false)
@@ -169,86 +330,118 @@ mod bekko_model {
                 )
                 .map_err(|e| format!("Tokenizer download failed: {e}"))?;
         }
-        if !std::fs::metadata(&onnx_path)
-            .map(|m| m.is_file() && m.len() > 1024)
+        if !std::fs::metadata(&weights_path)
+            .map(|m| m.is_file() && m.len() > 1024 * 1024)
             .unwrap_or(false)
         {
             client
                 .download_to_path(
-                    BEKKO_ONNX_URL,
-                    &onnx_path,
+                    BEKKO_WEIGHTS_URL,
+                    &weights_path,
                     MAX_MODEL_DOWNLOAD_BYTES,
                     1024 * 1024,
                     Duration::from_secs(600),
                 )
-                .map_err(|e| format!("ONNX model download failed: {e}"))?;
+                .map_err(|e| format!("Embedding model download failed: {e}"))?;
         }
-        Ok((onnx_path, tok_path))
+        cleanup_legacy_onnx_in(dir);
+        Ok((weights_path, tok_path, cfg_path))
     }
 
-    pub fn download_bekko_files() -> Result<(PathBuf, PathBuf), String> {
+    pub fn download_bekko_files() -> Result<(PathBuf, PathBuf, PathBuf), String> {
         let dir = model_dir()
             .ok_or_else(|| "Could not resolve local model cache directory.".to_owned())?;
         download_bekko_files_to(&dir)
     }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "onnx-embeddings"))]
-mod onnx_local {
+#[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-embeddings"))]
+mod wgpu_local {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    use zn_onnx::embed::{OnnxEmbedderConfig, OnnxTextEmbedder};
     use zn_search::semantic::tokenizer::BekkoTokenizer;
     use zn_search::semantic::{BEKKO_LOCAL_MODEL, EMBED_DIM};
+    use zn_wgpu_embed::{WgpuEmbedderConfig, WgpuTextEmbedder};
 
     use super::bekko_model;
 
     struct LoadedBekko {
         tokenizer: BekkoTokenizer,
-        embedder: OnnxTextEmbedder,
+        embedder: WgpuTextEmbedder,
+        use_gpu: bool,
     }
 
     static BEKKO_ENGINE: OnceLock<Mutex<Option<LoadedBekko>>> = OnceLock::new();
+    /// Latched to true for the remainder of the session if GPU init, startup self-test,
+    /// or runtime execution fails and falls back to the processor.
+    static GPU_FAILED_FOR_SESSION: AtomicBool = AtomicBool::new(false);
 
-    pub fn embed_batch_onnx(texts: &[String]) -> Result<(Vec<[i8; EMBED_DIM]>, String), String> {
+    pub fn gpu_failed_for_session() -> bool {
+        GPU_FAILED_FOR_SESSION.load(Ordering::Acquire)
+    }
+
+    pub fn embed_batch_wgpu(texts: &[String]) -> Result<(Vec<[i8; EMBED_DIM]>, String), String> {
         if texts.is_empty() {
             return Ok((Vec::new(), String::new()));
         }
-        let (onnx_path, tok_path) = bekko_model::model_paths()
+        let (weights_path, tok_path, cfg_path) = bekko_model::model_paths()
             .ok_or_else(|| "Model cache path unavailable.".to_owned())?;
         let lock = BEKKO_ENGINE.get_or_init(|| Mutex::new(None));
-        let mut guard = lock
-            .lock()
-            .map_err(|_| "ONNX embedding engine lock poisoned.".to_owned())?;
-        if guard.is_none() {
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                eprintln!("[zinc] AI search engine lock was poisoned; resetting engine on processor");
+                GPU_FAILED_FOR_SESSION.store(true, Ordering::Release);
+                let mut g = poisoned.into_inner();
+                *g = None;
+                g
+            }
+        };
+        let desired_gpu = super::embeddings_gpu_enabled() && !gpu_failed_for_session();
+        if guard.as_ref().is_none_or(|loaded| loaded.use_gpu != desired_gpu) {
             let tok_json = std::fs::read_to_string(&tok_path)
                 .map_err(|e| format!("Failed to read tokenizer.json: {e}"))?;
             let tokenizer = BekkoTokenizer::from_json_str(&tok_json)
                 .map_err(|e| format!("Failed to parse tokenizer.json: {e}"))?;
-            let embedder = OnnxTextEmbedder::load(&OnnxEmbedderConfig {
-                model_path: onnx_path.to_string_lossy().into_owned(),
+            let config_path = cfg_path
+                .is_file()
+                .then(|| cfg_path.to_string_lossy().into_owned());
+            let embedder = WgpuTextEmbedder::load(&WgpuEmbedderConfig {
+                model_path: weights_path.to_string_lossy().into_owned(),
+                config_path,
                 dims: EMBED_DIM,
-                use_gpu: true,
+                use_gpu: desired_gpu,
             })
-            .map_err(|e| format!("Failed to load bekko ONNX model: {e}"))?;
+            .map_err(|e| format!("Failed to load local AI search model: {e}"))?;
+            let actual_gpu = embedder.is_gpu();
+            if desired_gpu && !actual_gpu {
+                GPU_FAILED_FOR_SESSION.store(true, Ordering::Release);
+            }
             *guard = Some(LoadedBekko {
                 tokenizer,
                 embedder,
+                use_gpu: actual_gpu,
             });
         }
         let loaded = guard
             .as_mut()
-            .ok_or_else(|| "ONNX embedding engine not initialized.".to_owned())?;
+            .ok_or_else(|| "Embedding engine not initialized.".to_owned())?;
         let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
         let (input_ids, attention_mask) = loaded.tokenizer.encode_batch(
             &text_refs,
             BEKKO_LOCAL_MODEL.max_tokens,
             BEKKO_LOCAL_MODEL.leading_space,
         );
+        let was_gpu = loaded.embedder.is_gpu();
         let vecs = loaded
             .embedder
             .embed_tokens_batch(&input_ids, &attention_mask)
-            .map_err(|e| format!("ONNX inference failed: {e}"))?;
+            .map_err(|e| format!("Embedding inference failed: {e}"))?;
+        if was_gpu && !loaded.embedder.is_gpu() {
+            GPU_FAILED_FOR_SESSION.store(true, Ordering::Release);
+            loaded.use_gpu = false;
+        }
         let provider = loaded.embedder.provider().to_owned();
         Ok((vecs, provider))
     }
@@ -412,7 +605,7 @@ fn active_model_spec(endpoint_url: &str) -> SemanticModelSpec {
     if !endpoint_url.trim().is_empty() {
         return BEKKO_REMOTE_MODEL;
     }
-    #[cfg(all(not(target_arch = "wasm32"), feature = "onnx-embeddings"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-embeddings"))]
     if bekko_model::is_model_downloaded() {
         return BEKKO_LOCAL_MODEL;
     }
@@ -696,7 +889,7 @@ fn embed_snapshots_configured(
     endpoint_url: &str,
     model_name: &str,
 ) -> Result<Vec<EmbeddedItem>, String> {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "onnx-embeddings"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-embeddings"))]
     if endpoint_url.trim().is_empty() && bekko_model::is_model_downloaded() {
         let mut all_texts: Vec<String> = Vec::new();
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(snapshots.len());
@@ -709,7 +902,7 @@ fn embed_snapshots_configured(
         }
         let mut all_vecs: Vec<[i8; EMBED_DIM]> = Vec::with_capacity(all_texts.len());
         for batch in all_texts.chunks(REMOTE_EMBED_BATCH_SIZE) {
-            let (vecs, _provider) = onnx_local::embed_batch_onnx(batch)?;
+            let (vecs, _provider) = wgpu_local::embed_batch_wgpu(batch)?;
             all_vecs.extend(vecs);
         }
         let mut out = Vec::with_capacity(snapshots.len());
@@ -826,45 +1019,43 @@ fn embed_query_vector_bg(
     query: &str,
     endpoint_url: &str,
     model: &SemanticModelSpec,
-) -> ([i8; EMBED_DIM], Option<String>, Option<String>) {
+) -> (Option<[i8; EMBED_DIM]>, Option<String>, Option<String>) {
     if !endpoint_url.trim().is_empty() {
         let inputs = [query.to_owned()];
         match remote::fetch_embeddings_i8(endpoint_url, model.name, &inputs, 5_000) {
             Ok(mut vecs) => {
                 if let Some(v) = vecs.pop() {
-                    return (v, None, None);
+                    return (Some(v), None, None);
                 }
             }
             Err(err) => {
-                let fallback = LexicalHashEmbedder::default()
-                    .embed_one(query)
-                    .unwrap_or([0i8; EMBED_DIM]);
-                return (fallback, None, Some(err));
+                // Never substitute hash vectors when querying a neural index.
+                return (None, None, Some(err));
             }
         }
     }
-    #[cfg(feature = "onnx-embeddings")]
+    #[cfg(feature = "wgpu-embeddings")]
     if bekko_model::is_model_downloaded() {
         let inputs = [query.to_owned()];
-        match onnx_local::embed_batch_onnx(&inputs) {
+        match wgpu_local::embed_batch_wgpu(&inputs) {
             Ok((mut vecs, provider)) => {
                 if let Some(v) = vecs.pop() {
-                    return (v, Some(provider), None);
+                    return (Some(v), Some(provider), None);
                 }
             }
             Err(err) => {
-                let fallback = LexicalHashEmbedder::default()
-                    .embed_one(query)
-                    .unwrap_or([0i8; EMBED_DIM]);
-                return (fallback, None, Some(err));
+                // Never substitute hash vectors when querying a neural index.
+                return (None, None, Some(err));
             }
         }
     }
     let _ = model;
     (
-        LexicalHashEmbedder::default()
-            .embed_one(query)
-            .unwrap_or([0i8; EMBED_DIM]),
+        Some(
+            LexicalHashEmbedder::default()
+                .embed_one(query)
+                .unwrap_or([0i8; EMBED_DIM]),
+        ),
         None,
         None,
     )
@@ -890,13 +1081,37 @@ impl AppState {
             self.semantic.index_bytes = stats.index_bytes;
         }
         self.semantic.total_items = self.items.len().max(self.total_items.max(0) as usize);
+        let stored_ver = zn_search::semantic::store::get_meta(&*self.db, "model_version")
+            .ok()
+            .flatten();
+        self.semantic.stored_model_version = stored_ver.clone();
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.is_demo && self.semantic.model_downloaded {
+            bekko_model::cleanup_legacy_onnx_default();
+        }
+        if !self.is_demo && !self.semantic.model_downloaded {
+            if bekko_legacy_onnx_present()
+                || stored_ver
+                    .as_deref()
+                    .is_some_and(is_neural_bekko_version)
+            {
+                self.semantic.legacy_model_needs_redownload = true;
+                self.refresh_semantic_backend_label();
+            }
+        }
+
+        if self.is_demo {
+            self.semantic.legacy_model_needs_redownload = false;
+            self.semantic.model_downloaded = false;
+            self.refresh_semantic_backend_label();
+        }
         if self.is_demo && self.semantic.arena.is_empty() {
             let snapshots = collect_library_snapshots(&*self.db, self.library_id, false);
             if !snapshots.is_empty() {
                 let embedded = embed_snapshots_local(&snapshots);
-                let model = BEKKO_LOCAL_MODEL;
-                let model_ver = model.model_version();
+                let model = LexicalHashEmbedder::default().model_spec();
+                let model_ver = format!("{}:hash", model.model_version());
                 for item in &embedded {
                     let _ = upsert_item_chunks(
                         &*self.db,
@@ -908,6 +1123,7 @@ impl AppState {
                 }
                 let _ = set_meta(&*self.db, "model_name", model.name);
                 let _ = set_meta(&*self.db, "model_version", &model_ver);
+                self.semantic.stored_model_version = Some(model_ver);
                 self.semantic.arena = Arc::new(build_arena_from_embedded(&embedded));
                 self.semantic.total_items = snapshots.len();
                 if let Ok(stats) = get_index_stats(&*self.db) {
@@ -921,6 +1137,76 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Returns the `model_version` string for the embedder that would currently run queries/indexing.
+    pub fn active_embedder_model_version(&self) -> String {
+        let endpoint = self.semantic.endpoint_url.trim();
+        if !endpoint.is_empty() {
+            return format!("{}:http", BEKKO_REMOTE_MODEL.model_version());
+        }
+        if !self.is_demo && self.semantic.local_model_compiled && self.semantic.model_downloaded {
+            return format!("{}:wgpu", BEKKO_LOCAL_MODEL.model_version());
+        }
+        format!(
+            "{}:hash",
+            LexicalHashEmbedder::default().model_spec().model_version()
+        )
+    }
+
+    /// Returns `true` when the vectors currently held in `semantic.arena` share the same vector
+    /// space as the active embedder and can safely be scored or compared.
+    pub fn semantic_arena_matches_active_embedder(&self) -> bool {
+        if self.semantic.legacy_model_needs_redownload {
+            return false;
+        }
+        if self.semantic.arena.is_empty() {
+            return false;
+        }
+        let stored = self.semantic.stored_model_version.as_deref();
+        match stored {
+            Some(ver) => model_versions_compatible(Some(ver), &self.active_embedder_model_version()),
+            // In-memory demo/unpersisted arena created by the current session's hash fallback.
+            None => true,
+        }
+    }
+
+    /// Shows the one-time notice at the first AI search after upgrading from the old ONNX model,
+    /// offering an explicit button to start the ~202 MB download (never starting it unasked) and
+    /// staying quiet permanently once dismissed.
+    fn maybe_notify_legacy_semantic_model(&mut self, cx: &mut Context<Self>) {
+        if self.is_demo
+            || !self.semantic.legacy_model_needs_redownload
+            || self.semantic.model_downloaded
+            || self.semantic.model_downloading
+            || self.semantic.legacy_notice_dismissed
+            || self.semantic.legacy_notice_shown_this_session
+            || !self.semantic.endpoint_url.trim().is_empty()
+        {
+            return;
+        }
+        self.semantic.legacy_notice_shown_this_session = true;
+        self.push_action_toast(
+            "AI search model update needed",
+            Some(
+                "Using word search for now. Your existing AI search index is kept; download the updated local model once (about 202 MB) to restore AI search."
+                    .to_owned(),
+            ),
+            ToastKind::Info,
+            ToastAction::DownloadSemanticModel,
+            cx,
+        );
+    }
+
+    /// Refreshes the displayed local AI search backend label without probing the GPU when CPU
+    /// mode is active.
+    pub fn refresh_semantic_backend_label(&mut self) {
+        self.semantic.active_backend_label = compute_backend_label(
+            &self.semantic.endpoint_url,
+            self.semantic.local_model_compiled,
+            self.semantic.model_downloaded,
+            self.semantic.legacy_model_needs_redownload,
+        );
     }
 
     /// Enables or disables semantic & hybrid search, persists the preference, and triggers
@@ -944,15 +1230,15 @@ impl AppState {
         cx.notify();
     }
 
-    /// Downloads `hotchpotch/bekko-embedding-v1-a8m` (`tokenizer.json` + `onnx/model.onnx`) into
-    /// the local model cache and automatically rebuilds the semantic index with hardware-accelerated
-    /// ONNX Runtime (DirectML / CoreML / WebGPU / CPU).
-    pub fn download_bekko_onnx_model(&mut self, cx: &mut Context<Self>) {
+    /// Downloads `hotchpotch/bekko-embedding-v1-a8m` (`config.json` + `tokenizer.json` +
+    /// `model.safetensors`) into the local model cache and automatically rebuilds the semantic
+    /// index using pure-Rust GPU/CPU ModernBERT inference (`zn-wgpu-embed`).
+    pub fn download_bekko_model(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_arch = "wasm32")]
         {
             self.toast(
                 "Desktop-only download",
-                Some("In-process ONNX embeddings run in the Zinc desktop app; browser mode uses built-in 256-dim vector search.".to_owned()),
+                Some("Local neural embeddings run in the Zinc desktop app; browser mode uses built-in 256-dim vector search.".to_owned()),
                 ToastKind::Info,
                 cx,
             );
@@ -966,8 +1252,8 @@ impl AppState {
             self.semantic.model_downloading = true;
             self.semantic.last_error = None;
             self.toast(
-                "Downloading bekko-embedding-v1-a8m…",
-                Some("Fetching Zotero-compatible 256-dim ONNX model from Hugging Face.".to_owned()),
+                "Downloading AI search model…",
+                Some("Fetching the local search model (about 202 MB). Your existing index will be kept.".to_owned()),
                 ToastKind::Info,
                 cx,
             );
@@ -980,14 +1266,16 @@ impl AppState {
                     match res {
                         Ok(_) => {
                             st.semantic.model_downloaded = true;
+                            st.semantic.legacy_model_needs_redownload = false;
                             st.semantic.active_backend_label = compute_backend_label(
                                 &st.semantic.endpoint_url,
-                                st.semantic.onnx_compiled,
+                                st.semantic.local_model_compiled,
                                 true,
+                                false,
                             );
                             st.toast(
-                                "ONNX model ready",
-                                Some("bekko-embedding-v1-a8m downloaded; updating semantic index…".to_owned()),
+                                "AI search model ready",
+                                Some("Local search model downloaded; checking your index…".to_owned()),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -1066,6 +1354,33 @@ impl AppState {
         };
 
         let _ = ensure_semantic_schema(&*self.db);
+        let stored_model_version = zn_search::semantic::store::get_meta(&*self.db, "model_version")
+            .ok()
+            .flatten();
+        let has_local_model = cfg!(all(not(target_arch = "wasm32"), feature = "wgpu-embeddings"))
+            && bekko_model_downloaded();
+        if endpoint_url.is_empty()
+            && !has_local_model
+            && (self.semantic.legacy_model_needs_redownload
+                || stored_model_version
+                    .as_deref()
+                    .is_some_and(is_neural_bekko_version))
+        {
+            self.semantic.legacy_model_needs_redownload = true;
+            self.refresh_semantic_backend_label();
+            self.toast(
+                "AI search model update needed",
+                Some(
+                    "Your existing AI search index has been kept. Download the updated local model once (about 202 MB) in Settings to update it."
+                        .to_owned(),
+                ),
+                ToastKind::Info,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
         let model = active_model_spec(&endpoint_url);
         let snapshots =
             collect_library_snapshots(&*self.db, self.library_id, self.semantic.index_pdf_chunks);
@@ -1073,18 +1388,14 @@ impl AppState {
 
         let backend_tag = if !endpoint_url.is_empty() {
             "http"
-        } else if cfg!(all(not(target_arch = "wasm32"), feature = "onnx-embeddings"))
-            && bekko_model_downloaded()
-        {
-            "onnx"
+        } else if has_local_model {
+            "wgpu"
         } else {
             "hash"
         };
         let model_version = format!("{}:{backend_tag}", model.model_version());
-        let stored_model_version = zn_search::semantic::store::get_meta(&*self.db, "model_version")
-            .ok()
-            .flatten();
-        let force_reembed = stored_model_version.as_deref() != Some(model_version.as_str());
+        let force_reembed =
+            !model_versions_compatible(stored_model_version.as_deref(), &model_version);
 
         let pending: Vec<ItemTextSnapshot> = snapshots
             .into_iter()
@@ -1117,6 +1428,20 @@ impl AppState {
                 state.semantic.indexing = false;
                 match result {
                     Ok(embedded) => {
+                        let current_stored =
+                            zn_search::semantic::store::get_meta(&*state.db, "model_version")
+                                .ok()
+                                .flatten();
+                        if model_version.ends_with(":hash")
+                            && current_stored
+                                .as_deref()
+                                .is_some_and(is_neural_bekko_version)
+                        {
+                            state.semantic.legacy_model_needs_redownload = true;
+                            state.refresh_semantic_backend_label();
+                            cx.notify();
+                            return;
+                        }
                         let updated_items = embedded.len();
                         let updated_chunks: usize =
                             embedded.iter().map(|i| i.chunks.len()).sum();
@@ -1131,6 +1456,7 @@ impl AppState {
                         }
                         let _ = set_meta(&*state.db, "model_name", &state.semantic.model_name);
                         let _ = set_meta(&*state.db, "model_version", &model_version);
+                        state.semantic.stored_model_version = Some(model_version.clone());
                         if let Ok(arena) = load_arena(&*state.db) {
                             state.semantic.arena = Arc::new(arena);
                         } else if !embedded.is_empty() {
@@ -1195,7 +1521,16 @@ impl AppState {
 
         if self.semantic.arena.is_empty() {
             self.init_semantic_index();
-            if self.semantic.arena.is_empty() && !self.items.is_empty() {
+            let stored_is_neural = self
+                .semantic
+                .stored_model_version
+                .as_deref()
+                .is_some_and(is_neural_bekko_version);
+            if self.semantic.arena.is_empty()
+                && !self.items.is_empty()
+                && !self.semantic.legacy_model_needs_redownload
+                && !stored_is_neural
+            {
                 let snapshots: Vec<ItemTextSnapshot> = self
                     .items
                     .iter()
@@ -1209,7 +1544,45 @@ impl AppState {
             }
         }
 
+        // Notify the user once at their first AI search if the local model needs a one-time
+        // update after switching away from ONNX. Never downloads unasked.
+        self.maybe_notify_legacy_semantic_model(cx);
+
         let model = active_model_spec(&self.semantic.endpoint_url);
+        let arena_compatible = self.semantic_arena_matches_active_embedder();
+
+        // If the stored index uses a different vector space (for example a kept neural ONNX index
+        // before the new model is downloaded), run word search only rather than scoring hash
+        // queries against incompatible vectors.
+        if !arena_compatible {
+            self.semantic.query_gen = self.semantic.query_gen.wrapping_add(1);
+            let lex_hits = search_items(
+                &*self.db,
+                trimmed,
+                SearchOpts {
+                    limit: Some(LEXICAL_QUERY_LIMIT),
+                    offset: Some(0),
+                    library: Some(self.library_id),
+                },
+            )
+            .map(|r| r.hits)
+            .unwrap_or_default();
+            let query_term_count = trimmed.split_whitespace().count();
+            let mut fused = fuse_rrf(
+                &lex_hits,
+                &[],
+                query_term_count,
+                model,
+                SEMANTIC_QUERY_LIMIT,
+            );
+            let _ = enrich_hybrid_hits(&*self.db, &mut fused);
+            self.hybrid_search_hits = fused;
+            self.search_pending = false;
+            self.bump_items_revision();
+            cx.notify();
+            return;
+        }
+
         let needs_async_embed = {
             #[cfg(target_arch = "wasm32")]
             {
@@ -1218,7 +1591,10 @@ impl AppState {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 !self.semantic.endpoint_url.trim().is_empty()
-                    || (cfg!(feature = "onnx-embeddings") && bekko_model::is_model_downloaded())
+                    || (!self.is_demo
+                        && cfg!(feature = "wgpu-embeddings")
+                        && self.semantic.model_downloaded
+                        && bekko_model::is_model_downloaded())
             }
         };
 
@@ -1234,10 +1610,11 @@ impl AppState {
                 let endpoint_url = self.semantic.endpoint_url.clone();
                 let arena = Arc::clone(&self.semantic.arena);
                 let job = cx.background_spawn(async move {
-                    let (qvec, provider_opt, err_opt) =
+                    let (qvec_opt, provider_opt, err_opt) =
                         embed_query_vector_bg(&query_owned, &endpoint_url, &model);
-                    let sem_hits =
-                        arena.score_query(&qvec, model.min_score, SEMANTIC_QUERY_LIMIT);
+                    let sem_hits = qvec_opt
+                        .map(|qvec| arena.score_query(&qvec, model.min_score, SEMANTIC_QUERY_LIMIT))
+                        .unwrap_or_default();
                     (sem_hits, provider_opt, err_opt)
                 });
                 let query_for_lex = trimmed.to_owned();
@@ -1252,7 +1629,7 @@ impl AppState {
                         }
                         if let Some(provider) = provider_opt {
                             st.semantic.active_backend_label =
-                                format!("ONNX Runtime ({provider})");
+                                format!("Local AI model ({provider})");
                         }
                         st.semantic.last_error = err_opt;
 
@@ -1335,7 +1712,7 @@ impl AppState {
         if !self.semantic.enabled
             || limit == 0
             || item_key.trim().is_empty()
-            || self.semantic.arena.is_empty()
+            || !self.semantic_arena_matches_active_embedder()
         {
             return Vec::new();
         }
@@ -1404,6 +1781,317 @@ mod tests {
         );
     }
 
+    #[test]
+    fn model_versions_compatible_keeps_onnx_index_without_reembedding() {
+        assert!(model_versions_compatible(
+            Some("bekko-embedding-v1-a8m/1:onnx"),
+            "bekko-embedding-v1-a8m/1:wgpu"
+        ));
+        assert!(model_versions_compatible(
+            Some("bekko-embedding-v1-a8m/1"),
+            "bekko-embedding-v1-a8m/1:wgpu"
+        ));
+        assert!(model_versions_compatible(
+            Some("bekko-embedding-v1-a8m/1:wgpu"),
+            "bekko-embedding-v1-a8m/1:wgpu"
+        ));
+        assert!(!model_versions_compatible(
+            Some("zinc-hash-256/1:hash"),
+            "bekko-embedding-v1-a8m/1:wgpu"
+        ));
+        assert!(!model_versions_compatible(
+            Some("bekko-embedding-v1-a8m/1:onnx"),
+            "zinc-hash-256/1:hash"
+        ));
+        assert!(!model_versions_compatible(
+            None,
+            "bekko-embedding-v1-a8m/1:wgpu"
+        ));
+    }
+
+    #[test]
+    fn legacy_onnx_model_detection_and_cleanup_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "zinc-legacy-onnx-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let onnx_dir = dir.join("onnx");
+        std::fs::create_dir_all(&onnx_dir).expect("create onnx dir");
+        std::fs::write(onnx_dir.join("model.onnx"), vec![0u8; 4096]).expect("write legacy onnx");
+        std::fs::write(dir.join("tokenizer.json"), vec![b'{'; 512]).expect("write tokenizer");
+
+        assert!(!bekko_model::is_model_downloaded_in(&dir));
+        assert!(bekko_model::has_legacy_onnx_in(&dir));
+
+        // Cleanup must not delete the old onnx folder until model.safetensors is in place.
+        bekko_model::cleanup_legacy_onnx_in(&dir);
+        assert!(onnx_dir.join("model.onnx").is_file());
+
+        // Once model.safetensors is installed, cleanup deletes the old onnx folder.
+        std::fs::write(dir.join("model.safetensors"), vec![1u8; 1024 * 1024 + 64])
+            .expect("write safetensors");
+        assert!(bekko_model::is_model_downloaded_in(&dir));
+        assert!(!bekko_model::has_legacy_onnx_in(&dir));
+
+        bekko_model::cleanup_legacy_onnx_in(&dir);
+        assert!(!onnx_dir.exists(), "legacy onnx folder should be removed");
+        assert!(dir.join("model.safetensors").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    fn rebuild_keeps_existing_onnx_index_instead_of_overwriting_with_hashes(
+        cx: &mut TestAppContext,
+    ) {
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            // Simulate a user upgrading from the old ONNX model: existing neural index in DB,
+            // no new model.safetensors yet.
+            let sentinel = [42i8; EMBED_DIM];
+            let chunk = StoredChunk {
+                chunk_index: 0,
+                embedding: sentinel,
+                attachment_key: None,
+                page_num: None,
+                zotero_item_id: None,
+            };
+                upsert_item_chunks(
+                    &*st.db,
+                    "ITEM0001",
+                    "sentinel-hash",
+                    "bekko-embedding-v1-a8m/1:onnx",
+                    &[chunk],
+                )
+                .expect("seed legacy onnx chunk");
+                set_meta(&*st.db, "model_version", "bekko-embedding-v1-a8m/1:onnx")
+                    .expect("seed legacy model_version");
+                st.is_demo = false;
+                st.persistence_rt.prefs_save_blocked = true;
+                st.semantic.model_downloaded = false;
+                st.semantic.legacy_model_needs_redownload = true;
+
+                st.rebuild_semantic_index(cx);
+                assert!(
+                    !st.semantic.indexing,
+                    "rebuild must not start hash indexing over an existing neural index"
+                );
+                assert!(st.semantic.legacy_model_needs_redownload);
+                assert_eq!(
+                    zn_search::semantic::store::get_meta(&*st.db, "model_version")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    Some("bekko-embedding-v1-a8m/1:onnx"),
+                    "stored neural model_version must be preserved"
+                );
+            assert_eq!(
+                get_item_content_hash(&*st.db, "ITEM0001")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some("sentinel-hash"),
+                "existing neural chunk must not be overwritten with hashes"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn legacy_neural_index_uses_word_search_only_hides_similar_and_notifies_once(
+        cx: &mut TestAppContext,
+    ) {
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            // Seed a neural-tagged index where ITEM0003 has a vector identical to the hash vector
+            // of "liver", even though ITEM0003 does NOT contain the word "liver". If hash vectors
+            // were mistakenly scored against the neural arena, ITEM0003 would appear as a hit.
+            let hash_liver = LexicalHashEmbedder::default()
+                .embed_one("liver")
+                .expect("hash embed");
+            let mut arena = VectorArena::default();
+            for key in ["ITEM0001", "ITEM0003"] {
+                let chunk = StoredChunk {
+                    chunk_index: 0,
+                    embedding: hash_liver,
+                    attachment_key: None,
+                    page_num: None,
+                    zotero_item_id: None,
+                };
+                upsert_item_chunks(
+                    &*st.db,
+                    key,
+                    "neural-hash",
+                    "bekko-embedding-v1-a8m/1:onnx",
+                    &[chunk],
+                )
+                .expect("seed neural chunk");
+                arena.push(
+                    ChunkMeta {
+                        item_key: key.to_owned(),
+                        chunk_index: 0,
+                        attachment_key: None,
+                        page_num: None,
+                    },
+                    &hash_liver,
+                );
+            }
+            set_meta(&*st.db, "model_version", "bekko-embedding-v1-a8m/1:onnx")
+                .expect("seed model_version");
+
+            st.is_demo = false;
+            st.persistence_rt.prefs_save_blocked = true;
+            st.semantic.arena = Arc::new(arena);
+            st.semantic.stored_model_version =
+                Some("bekko-embedding-v1-a8m/1:onnx".to_owned());
+            st.semantic.model_downloaded = false;
+            st.semantic.legacy_model_needs_redownload = true;
+            st.semantic.legacy_notice_dismissed = false;
+            st.semantic.legacy_notice_shown_this_session = false;
+            st.toasts.clear();
+
+            // 1. Similar items must not serve vectors while the stored index does not match.
+            assert!(
+                st.similar_items_in_library("ITEM0001", 5).is_empty(),
+                "similar_items_in_library must stay empty when stored model_version is incompatible"
+            );
+
+            // 2. First AI search uses word search only (ITEM0003 excluded despite identical hash
+            //    vector) AND shows the one-time notice with a Download action, without auto-downloading.
+            st.set_qmode(QuickSearchMode::Semantic, cx);
+            st.run_hybrid_semantic_search("liver", cx);
+            assert!(!st.semantic.model_downloading, "must never download 202 MB unasked");
+            assert!(
+                st.hybrid_search_hits.iter().all(|h| h.key != "ITEM0003"),
+                "incompatible neural arena must not be scored with hash queries"
+            );
+            assert!(
+                st.hybrid_search_hits.iter().any(|h| h.key == "ITEM0002"),
+                "word search must still return lexical matches"
+            );
+            let notice_toasts: Vec<_> = st
+                .visible_toasts()
+                .iter()
+                .filter(|t| t.action == Some(ToastAction::DownloadSemanticModel))
+                .collect();
+            assert_eq!(notice_toasts.len(), 1, "first AI search should show one action toast");
+            let notice_id = notice_toasts[0].id;
+
+            // 3. Second AI search does NOT duplicate the notice.
+            st.run_hybrid_semantic_search("transplantation", cx);
+            let notice_count = st
+                .visible_toasts()
+                .iter()
+                .filter(|t| t.action == Some(ToastAction::DownloadSemanticModel))
+                .count();
+            assert_eq!(notice_count, 1, "subsequent searches must not duplicate the notice");
+
+            // 4. Dismissing the notice marks it permanently dismissed so even a fresh session won't re-show it.
+            st.dismiss_toast(notice_id, cx);
+            assert!(st.semantic.legacy_notice_dismissed);
+            st.semantic.legacy_notice_shown_this_session = false;
+            st.run_hybrid_semantic_search("liver", cx);
+            assert!(
+                st.visible_toasts()
+                    .iter()
+                    .all(|t| t.action != Some(ToastAction::DownloadSemanticModel)),
+                "dismissed notice must not re-appear on later AI searches"
+            );
+
+            // 5. General incompatible stored model_version (even with legacy flag cleared) still
+            //    blocks semantic scoring and similar_items_in_library.
+            st.semantic.legacy_model_needs_redownload = false;
+            st.semantic.stored_model_version = Some("some-other-model:256:i8:wgpu".to_owned());
+            assert!(!st.semantic_arena_matches_active_embedder());
+            assert!(st.similar_items_in_library("ITEM0001", 5).is_empty());
+            st.run_hybrid_semantic_search("liver", cx);
+            assert!(st.hybrid_search_hits.iter().all(|h| h.key != "ITEM0003"));
+
+            // 6. Once the updated local model is present, a kept `:onnx` index becomes compatible
+            //    immediately for Similar-in-Library without re-indexing.
+            st.semantic.stored_model_version =
+                Some("bekko-embedding-v1-a8m/1:onnx".to_owned());
+            st.semantic.local_model_compiled = true;
+            st.semantic.model_downloaded = true;
+            assert!(st.semantic_arena_matches_active_embedder());
+            assert!(!st.similar_items_in_library("ITEM0001", 5).is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn adding_or_editing_items_with_legacy_index_never_writes_hash_vectors(
+        cx: &mut TestAppContext,
+    ) {
+        let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
+        state.update(cx, |st, cx| {
+            let sentinel = [42i8; EMBED_DIM];
+            let chunk = StoredChunk {
+                chunk_index: 0,
+                embedding: sentinel,
+                attachment_key: None,
+                page_num: None,
+                zotero_item_id: None,
+            };
+            upsert_item_chunks(
+                &*st.db,
+                "ITEM0001",
+                "sentinel-hash",
+                "bekko-embedding-v1-a8m/1:onnx",
+                &[chunk],
+            )
+            .expect("seed legacy onnx chunk");
+            set_meta(&*st.db, "model_version", "bekko-embedding-v1-a8m/1:onnx")
+                .expect("seed legacy model_version");
+            st.is_demo = false;
+            st.persistence_rt.prefs_save_blocked = true;
+            st.semantic.stored_model_version =
+                Some("bekko-embedding-v1-a8m/1:onnx".to_owned());
+            st.semantic.model_downloaded = false;
+            st.semantic.legacy_model_needs_redownload = true;
+
+            // Simulate adding a brand-new item to the library while the old model is awaiting update.
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "itemType".to_owned(),
+                serde_json::Value::String("journalArticle".to_owned()),
+            );
+            fields.insert(
+                "title".to_owned(),
+                serde_json::Value::String("New Paper Added Before Model Update".to_owned()),
+            );
+            let created = zn_db::db::items::create_item(
+                &*st.db,
+                &fields,
+                Some(st.library_id),
+                zn_db::db::items::CreateItemOptions::default(),
+            )
+            .expect("create new item");
+            let new_key = created
+                .data
+                .get("key")
+                .and_then(Value::as_str)
+                .expect("created item has key")
+                .to_owned();
+
+            st.rebuild_semantic_index(cx);
+            assert!(!st.semantic.indexing);
+            assert!(
+                get_item_content_hash(&*st.db, &new_key)
+                    .ok()
+                    .flatten()
+                    .is_none(),
+                "new item must not be indexed with hash vectors into a neural index"
+            );
+            assert_eq!(
+                get_item_content_hash(&*st.db, "ITEM0001")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                Some("sentinel-hash"),
+                "existing neural chunk must remain untouched"
+            );
+        });
+    }
+
     #[gpui::test]
     fn demo_init_hybrid_search_and_similar_items_work_offline(cx: &mut TestAppContext) {
         let state = cx.update(|cx| cx.new(|_| AppState::open(None, true).expect("demo state")));
@@ -1454,30 +2142,30 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "onnx-embeddings")]
-    #[ignore = "downloads ~124 MB bekko-embedding-v1-a8m ONNX model from Hugging Face"]
+    #[cfg(feature = "wgpu-embeddings")]
+    #[ignore = "downloads ~202 MB bekko-embedding-v1-a8m SafeTensors model from Hugging Face"]
     #[test]
-    fn real_bekko_onnx_download_and_embed_end_to_end() {
+    fn real_bekko_wgpu_download_and_embed_end_to_end() {
         use std::path::PathBuf;
         use std::time::Instant;
-        use zn_onnx::embed::{OnnxEmbedderConfig, OnnxTextEmbedder};
         use zn_search::semantic::simd::{ChunkMeta, VectorArena, cosine_i8_256};
         use zn_search::semantic::tokenizer::BekkoTokenizer;
         use zn_search::semantic::{BEKKO_LOCAL_MODEL, EMBED_DIM};
+        use zn_wgpu_embed::{WgpuEmbedderConfig, WgpuTextEmbedder};
 
         let cache_dir = std::env::var("ZN_BEKKO_TEST_CACHE")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir().join("zinc-bekko-onnx-cache"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("zinc-bekko-wgpu-cache"));
 
         let t_dl = Instant::now();
-        let (onnx_path, tok_path) = bekko_model::download_bekko_files_to(&cache_dir)
+        let (weights_path, tok_path, cfg_path) = bekko_model::download_bekko_files_to(&cache_dir)
             .expect("bekko-embedding-v1-a8m streaming download should succeed");
         let dl_ms = t_dl.elapsed().as_millis();
-        let onnx_bytes = std::fs::metadata(&onnx_path).expect("onnx file exists").len();
+        let weights_bytes = std::fs::metadata(&weights_path).expect("safetensors exists").len();
         let tok_bytes = std::fs::metadata(&tok_path).expect("tokenizer file exists").len();
         println!(
-            "BEKKO_DOWNLOAD ms={dl_ms} onnx_mb={:.2} tok_mb={:.2} dir={}",
-            onnx_bytes as f64 / (1024.0 * 1024.0),
+            "BEKKO_DOWNLOAD ms={dl_ms} weights_mb={:.2} tok_mb={:.2} dir={}",
+            weights_bytes as f64 / (1024.0 * 1024.0),
             tok_bytes as f64 / (1024.0 * 1024.0),
             cache_dir.display()
         );
@@ -1490,16 +2178,18 @@ mod tests {
         println!("BEKKO_TOKENIZER_LOAD ms={tok_load_ms}");
 
         let t_load = Instant::now();
-        let mut embedder = OnnxTextEmbedder::load(&OnnxEmbedderConfig {
-            model_path: onnx_path.to_string_lossy().into_owned(),
+        let mut embedder = WgpuTextEmbedder::load(&WgpuEmbedderConfig {
+            model_path: weights_path.to_string_lossy().into_owned(),
+            config_path: Some(cfg_path.to_string_lossy().into_owned()),
             dims: EMBED_DIM,
             use_gpu: true,
         })
-        .expect("load real bekko-embedding-v1-a8m ONNX session");
+        .expect("load real bekko-embedding-v1-a8m wgpu embedder");
         let session_load_ms = t_load.elapsed().as_millis();
         println!(
-            "BEKKO_ONNX_SESSION provider={} dims={} load_ms={session_load_ms}",
+            "BEKKO_WGPU_SESSION provider={} is_gpu={} dims={} load_ms={session_load_ms}",
             embedder.provider(),
+            embedder.is_gpu(),
             embedder.dims()
         );
 
@@ -1538,7 +2228,7 @@ mod tests {
         let t_inf = Instant::now();
         let doc_vecs = embedder
             .embed_tokens_batch(&doc_ids, &doc_mask)
-            .expect("real ONNX batch inference on corpus should succeed");
+            .expect("real wgpu batch inference on corpus should succeed");
         let batch_ms = t_inf.elapsed().as_secs_f64() * 1000.0;
         println!(
             "BEKKO_CORPUS_EMBED docs={} max_seq_len={} tokenize_us={enc_us} infer_ms={batch_ms:.2} ms_per_doc={:.2}",
@@ -1553,6 +2243,24 @@ mod tests {
                 "embedding vector {idx} must be non-zero"
             );
         }
+
+        // Cross-check real-model GPU output against pure-Rust CPU oracle on doc 0.
+        let mut cpu_ref = WgpuTextEmbedder::load(&WgpuEmbedderConfig {
+            model_path: weights_path.to_string_lossy().into_owned(),
+            config_path: Some(cfg_path.to_string_lossy().into_owned()),
+            dims: EMBED_DIM,
+            use_gpu: false,
+        })
+        .expect("load CPU ModernBERT reference");
+        let cpu_doc0 = cpu_ref
+            .embed_tokens_batch(&[doc_ids[0].clone()], &[doc_mask[0].clone()])
+            .expect("CPU reference doc0")[0];
+        let gpu_cpu_cos = cosine_i8_256(&doc_vecs[0], &cpu_doc0);
+        println!("BEKKO_GPU_VS_CPU_COSINE={gpu_cpu_cos:.6}");
+        assert!(
+            gpu_cpu_cos > 0.9999,
+            "GPU and CPU ModernBERT diverged on real model: cosine={gpu_cpu_cos}"
+        );
 
         let mut arena = VectorArena::with_capacity(corpus.len());
         for ((key, _), vec) in corpus.iter().zip(doc_vecs.iter()) {
@@ -1586,7 +2294,7 @@ mod tests {
             );
             let q_vec = embedder
                 .embed_tokens_batch(&q_ids, &q_mask)
-                .expect("query ONNX inference")
+                .expect("query wgpu inference")
                 .pop()
                 .expect("single query vector");
             let q_ms = t_q.elapsed().as_secs_f64() * 1000.0;

@@ -474,8 +474,14 @@ pub struct AppState {
     pub reader_scroll_mode: String,
     pub reader_spread_mode: String,
     pub reader_open_reading_view: bool,
+    /// Global policy for offscreen `wgpu` acceleration (`Settings > General > Graphics & Acceleration`).
+    pub graphics_mode: GraphicsMode,
     /// Render PDF vector paths and text on the GPU when available (`Settings > Reader`).
     pub pdf_gpu_rendering: bool,
+    /// Run local AI search embeddings on the GPU when available (`Settings > General > Graphics & Acceleration`).
+    pub embeddings_gpu: bool,
+    /// Run downloadable OCR and layout models on the GPU when available (`Settings > General > Graphics & Acceleration`).
+    pub onnx_gpu: bool,
     /// Settings > Read Aloud, with API keys loaded from the keychain.
     pub read_aloud: crate::read_aloud::ReadAloudPrefs,
     /// Goes up whenever `read_aloud` changes, so an open reader knows to re-read it.
@@ -1366,6 +1372,12 @@ impl AppState {
             ),
         );
 
+        semantic_search::set_embeddings_gpu_enabled(
+            prefs.graphics_mode != GraphicsMode::Cpu && prefs.embeddings_gpu,
+        );
+        text_recognition::set_ocr_gpu_enabled(
+            prefs.graphics_mode != GraphicsMode::Cpu && prefs.onnx_gpu,
+        );
         let mut state = Self {
             db,
             db_path,
@@ -1478,6 +1490,7 @@ impl AppState {
                     zn_search::semantic::BEKKO_REMOTE_MODEL.name.to_owned()
                 },
                 endpoint_url: prefs.semantic_endpoint_url,
+                legacy_notice_dismissed: prefs.semantic_model_update_dismissed,
                 ..SemanticRuntimeState::default()
             },
             hybrid_search_hits: Vec::new(),
@@ -1565,7 +1578,10 @@ impl AppState {
             reader_scroll_mode: prefs.reader_scroll_mode,
             reader_spread_mode: prefs.reader_spread_mode,
             reader_open_reading_view: prefs.reader_open_reading_view,
+            graphics_mode: prefs.graphics_mode,
             pdf_gpu_rendering: prefs.pdf_gpu_rendering,
+            embeddings_gpu: prefs.embeddings_gpu,
+            onnx_gpu: prefs.onnx_gpu,
             // API keys are loaded from the keychain when Read Aloud is first used.
             read_aloud: prefs.read_aloud.sanitized(),
             read_aloud_seq: 0,
@@ -10274,14 +10290,23 @@ mod tests {
         });
         let parsed: PersistedPrefs = serde_json::from_value(legacy).expect("legacy prefs");
         assert!(parsed.pdf_gpu_rendering);
+        assert_eq!(parsed.graphics_mode, GraphicsMode::Auto);
+        assert!(parsed.embeddings_gpu);
+        assert!(parsed.onnx_gpu);
 
         let custom = PersistedPrefs {
+            graphics_mode: GraphicsMode::Cpu,
             pdf_gpu_rendering: false,
+            embeddings_gpu: false,
+            onnx_gpu: false,
             ..PersistedPrefs::default()
         };
         let encoded = serde_json::to_string(&custom).expect("serialize prefs");
         let decoded: PersistedPrefs = serde_json::from_str(&encoded).expect("deserialize prefs");
+        assert_eq!(decoded.graphics_mode, GraphicsMode::Cpu);
         assert!(!decoded.pdf_gpu_rendering);
+        assert!(!decoded.embeddings_gpu);
+        assert!(!decoded.onnx_gpu);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
