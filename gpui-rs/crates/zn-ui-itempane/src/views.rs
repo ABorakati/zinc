@@ -5,7 +5,6 @@ use gpui::{
     Context, Div, EntityId, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, div,
     prelude::*, px,
 };
-use zn_db::db::tags::remove_tags;
 use zn_ui_state::{
     ActiveDialog, BulkFieldEditMode, CitationCopy, ItemDetail, ItemSummary, LibraryView,
     MenuAction, SharedFieldValue, ToastKind,
@@ -1579,17 +1578,7 @@ pub fn render_multi_select(
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.update(cx, |s, cx| {
                             if all_starred {
-                                for k in &keys_star {
-                                    let _ = remove_tags(s.db(), k, &["Starred".into()]);
-                                }
-                                s.reload_all_sync();
-                                s.load_selected_detail_sync();
-                                s.toast(
-                                    format!("Unstarred {} item(s)", keys_star.len()),
-                                    None,
-                                    ToastKind::Info,
-                                    cx,
-                                );
+                                s.remove_tag_from_items(&keys_star, "Starred", cx);
                             } else {
                                 s.add_tag_to_items(&keys_star, "Starred", cx);
                             }

@@ -26,7 +26,8 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_db::db::{
     attachments::get_attachment_with_base,
     collections::{
-        Collection, CreateCollectionOptions, UpdateCollectionPatch, create_collection,
+        Collection, CreateCollectionOptions, UpdateCollectionPatch,
+        add_items_to_collection as db_add_items_to_collection, create_collection,
         delete_collection, list_collections, update_collection,
     },
     items::{
@@ -35,7 +36,10 @@ use zn_db::db::{
         list_items_to_end, patch_item, set_items_deleted as db_set_items_deleted,
     },
     libraries::{Library, USER_LIBRARY, library_of_item, list_libraries},
-    tags::{TagColor, TagCount, add_tags, get_tag_colors, remove_tags, set_tag_colors},
+    tags::{
+        TagColor, TagCount, add_tag_to_items as db_add_tag_to_items, add_tags, get_tag_colors,
+        remove_tags, set_tag_colors,
+    },
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::collections::list_collections_without_counts;
@@ -6503,32 +6507,61 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        let mut added_keys = Vec::new();
+        let mut seen = HashSet::with_capacity(keys.len());
+        let unique_keys: Vec<&str> = keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| seen.insert(*k))
+            .collect();
+        let mut state_by_key = HashMap::with_capacity(unique_keys.len());
         let mut failure = None;
-        for k in keys {
-            if let Ok(Some(det)) = get_item_detail(&*self.db, k) {
-                let mut cols: Vec<String> = det
-                    .data
-                    .get("collections")
-                    .and_then(Value::as_array)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !cols.iter().any(|c| c == col_key) {
-                    cols.push(col_key.to_owned());
-                    let mut patch = Map::new();
-                    patch.insert("collections".into(), json!(cols));
-                    match patch_item(&*self.db, k, &patch) {
-                        Ok(_) => added_keys.push(k.clone()),
-                        Err(e) => failure = Some(e.to_string()),
+        for chunk in unique_keys.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT i.key,
+                        EXISTS(SELECT 1 FROM collection_items ci WHERE ci.collection_key = ? AND ci.item_key = i.key) AS has_col
+                 FROM items i
+                 WHERE i.key IN ({placeholders})"
+            );
+            let mut params = Vec::with_capacity(chunk.len() + 1);
+            params.push(zn_base::traits::SqlValue::Text(col_key.to_owned()));
+            for &k in chunk {
+                params.push(zn_base::traits::SqlValue::Text(k.to_owned()));
+            }
+            match self.db.query_rows(&sql, &params) {
+                Ok(rows) => {
+                    for r in rows {
+                        if let Some(k) = r.get_str("key") {
+                            let has_col = r.get_i64("has_col").unwrap_or(0) != 0;
+                            state_by_key.insert(k.to_owned(), has_col);
+                        }
                     }
+                }
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    break;
                 }
             }
         }
+        let mut to_add = Vec::new();
+        if failure.is_none() {
+            for k in unique_keys {
+                if state_by_key.get(k) == Some(&false) {
+                    to_add.push(k.to_owned());
+                }
+            }
+        }
+        let added_keys = if failure.is_none() && !to_add.is_empty() {
+            match db_add_items_to_collection(&*self.db, col_key, &to_add) {
+                Ok(()) => to_add,
+                Err(e) => {
+                    failure = Some(e.to_string());
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let added = added_keys.len();
         if !added_keys.is_empty() {
             self.undo_stack.push(
@@ -6543,8 +6576,10 @@ impl AppState {
         if added > 0 || self.collections.iter().any(|c| c.key == col_key) {
             self.record_recent_collection(col_key);
         }
-        self.services.acknowledge_db_self_write();
-        self.reload_after_write(cx);
+        if added > 0 {
+            self.services.acknowledge_db_self_write();
+            self.reload_after_write(cx);
+        }
         match failure {
             Some(e) => self.toast(
                 "Could not add every item to the collection",
@@ -6662,32 +6697,35 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        let mut added_keys = Vec::new();
-        for k in keys {
-            let had_tag = get_item_detail(&*self.db, k)
-                .ok()
-                .flatten()
-                .is_some_and(|d| d.tags.iter().any(|t| t.tag == tag));
-            if add_tags(&*self.db, k, &[tag.to_owned()]).is_ok() && !had_tag {
-                added_keys.push(k.clone());
+        let trimmed = tag.trim();
+        let added_keys = match db_add_tag_to_items(&*self.db, keys, trimmed) {
+            Ok(added) => added,
+            Err(err) => {
+                self.toast(
+                    "Could not add the tag to the selected items",
+                    Some(err.to_string()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
             }
-        }
+        };
         let count = added_keys.len();
         if !added_keys.is_empty() {
             self.undo_stack.push(
-                format!("Tag {count} item(s) with #{tag}"),
+                format!("Tag {count} item(s) with #{trimmed}"),
                 crate::undo::UndoAction::TagMembership {
-                    tag: tag.to_owned(),
-                    item_keys: added_keys,
+                    tag: trimmed.to_owned(),
+                    item_keys: added_keys.clone(),
                     added: true,
                 },
             );
+            self.reindex_items(&added_keys);
+            self.services.acknowledge_db_self_write();
+            self.reload_after_write(cx);
         }
-        self.reindex_items(keys);
-        self.services.acknowledge_db_self_write();
-        self.reload_after_write(cx);
         self.toast(
-            format!("Tagged {count} item(s) with #{tag}"),
+            format!("Tagged {count} item(s) with #{trimmed}"),
             None,
             ToastKind::Success,
             cx,

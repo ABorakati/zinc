@@ -11,7 +11,7 @@ use gpui::Context;
 use serde_json::{Map, Value, json};
 use zn_base::traits::SqlValue;
 use zn_db::db::items::{get_item_detail, patch_item};
-use zn_db::db::tags::remove_tags;
+use zn_db::db::tags::remove_tag_from_items as db_remove_tag_from_items;
 
 use super::AppState;
 use crate::types::{
@@ -152,16 +152,18 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        let mut removed_keys = Vec::new();
-        for k in keys {
-            let had_tag = get_item_detail(&*self.db, k)
-                .ok()
-                .flatten()
-                .is_some_and(|det| det.tags.iter().any(|t| t.tag == tag));
-            if had_tag && remove_tags(&*self.db, k, &[tag.to_owned()]).is_ok() {
-                removed_keys.push(k.clone());
+        let removed_keys = match db_remove_tag_from_items(&*self.db, keys, tag) {
+            Ok(removed) => removed,
+            Err(err) => {
+                self.toast(
+                    "Could not remove the tag from the selected items",
+                    Some(err.to_string()),
+                    ToastKind::Error,
+                    cx,
+                );
+                return;
             }
-        }
+        };
         let count = removed_keys.len();
         if !removed_keys.is_empty() {
             self.undo_stack.push(
@@ -172,10 +174,10 @@ impl AppState {
                     added: false,
                 },
             );
+            self.reindex_items(&removed_keys);
+            self.services.acknowledge_db_self_write();
+            self.reload_after_write(cx);
         }
-        self.reindex_items(keys);
-        self.services.acknowledge_db_self_write();
-        self.reload_after_write(cx);
         self.toast(
             format!("Removed tag \"{tag}\" from {count} item(s)"),
             None,

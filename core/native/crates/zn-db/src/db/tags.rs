@@ -1,12 +1,12 @@
 //! Tag listing, tag colors, and item tag mutations (`core/src/db.ts`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::db::keys::{in_tx, resolve_now_iso};
-use crate::db::libraries::assert_item_writable;
+use crate::db::libraries::{assert_item_writable, assert_writable, USER_LIBRARY};
 use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{SqlBackend, SqlValue};
 
@@ -61,6 +61,101 @@ fn sync_data_tags(db: &dyn SqlBackend, item_key: &str, now: &str) -> CoreResult<
     Ok(())
 }
 
+const KEY_CHUNK_SIZE: usize = 500;
+
+fn add_tags_inner(
+    db: &dyn SqlBackend,
+    item_key: &str,
+    tags: &[String],
+    now: &str,
+) -> CoreResult<()> {
+    for raw in tags {
+        let tag = raw.trim();
+        if !tag.is_empty() {
+            db.execute(
+                "INSERT OR IGNORE INTO item_tags(item_key, tag, type) VALUES(?, ?, 0)",
+                &[SqlValue::Text(item_key.to_owned()), SqlValue::Text(tag.to_owned())],
+            )?;
+        }
+    }
+    sync_data_tags(db, item_key, now)
+}
+
+fn remove_tags_inner(
+    db: &dyn SqlBackend,
+    item_key: &str,
+    tags: &[String],
+    now: &str,
+) -> CoreResult<()> {
+    for tag in tags {
+        db.execute(
+            "DELETE FROM item_tags WHERE item_key = ? AND tag = ?",
+            &[SqlValue::Text(item_key.to_owned()), SqlValue::Text(tag.clone())],
+        )?;
+    }
+    sync_data_tags(db, item_key, now)
+}
+
+/// Returns existing keys from `item_keys` (deduplicated, in input order) where the presence
+/// of `tag` differs from `want_present`. Refuses read-only libraries once per library id.
+fn collect_tag_targets(
+    db: &dyn SqlBackend,
+    item_keys: &[String],
+    tag: &str,
+    want_present: bool,
+) -> CoreResult<Vec<String>> {
+    let mut seen = HashSet::with_capacity(item_keys.len());
+    let mut unique_keys = Vec::with_capacity(item_keys.len());
+    for k in item_keys {
+        if seen.insert(k.as_str()) {
+            unique_keys.push(k.as_str());
+        }
+    }
+    if unique_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut checked_libs = BTreeSet::new();
+    let mut state_by_key = HashMap::with_capacity(unique_keys.len());
+    for chunk in unique_keys.chunks(KEY_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT i.key, i.library_id,
+                    EXISTS(SELECT 1 FROM item_tags t WHERE t.item_key = i.key AND t.tag = ?) AS has_tag
+             FROM items i
+             WHERE i.key IN ({placeholders})"
+        );
+        let mut params = Vec::with_capacity(chunk.len() + 1);
+        params.push(SqlValue::Text(tag.to_owned()));
+        for &k in chunk {
+            params.push(SqlValue::Text(k.to_owned()));
+        }
+        let rows = db.query_rows(&sql, &params)?;
+        for r in rows {
+            let Some(k) = r.get_str("key") else {
+                continue;
+            };
+            checked_libs.insert(r.get_i64("library_id").unwrap_or(USER_LIBRARY));
+            let has_tag = r.get_i64("has_tag").unwrap_or(0) != 0;
+            state_by_key.insert(k.to_owned(), has_tag);
+        }
+    }
+
+    for lib_id in checked_libs {
+        assert_writable(db, lib_id)?;
+    }
+
+    let mut changed = Vec::new();
+    for k in unique_keys {
+        if let Some(&has_tag) = state_by_key.get(k) {
+            if has_tag != want_present {
+                changed.push(k.to_owned());
+            }
+        }
+    }
+    Ok(changed)
+}
+
 pub fn add_tags_at(
     db: &dyn SqlBackend,
     item_key: &str,
@@ -72,22 +167,44 @@ pub fn add_tags_at(
     }
     assert_item_writable(db, item_key)?;
     let now = resolve_now_iso(db, now_iso);
-    in_tx(db, || {
-        for raw in tags {
-            let tag = raw.trim();
-            if !tag.is_empty() {
-                db.execute(
-                    "INSERT OR IGNORE INTO item_tags(item_key, tag, type) VALUES(?, ?, 0)",
-                    &[SqlValue::Text(item_key.to_owned()), SqlValue::Text(tag.to_owned())],
-                )?;
-            }
-        }
-        sync_data_tags(db, item_key, &now)
-    })
+    in_tx(db, || add_tags_inner(db, item_key, tags, &now))
 }
 
 pub fn add_tags(db: &dyn SqlBackend, item_key: &str, tags: &[String]) -> CoreResult<()> {
     add_tags_at(db, item_key, tags, None)
+}
+
+/// Adds `tag` to all existing items in `item_keys` that lack it, in a single transaction.
+/// Returns the keys that changed (deduplicated, in input order). Missing keys are skipped,
+/// items that already have `tag` are untouched (including `dateModified`), and read-only
+/// libraries are refused once per library id.
+pub fn add_tag_to_items_at(
+    db: &dyn SqlBackend,
+    item_keys: &[String],
+    tag: &str,
+    now_iso: Option<&str>,
+) -> CoreResult<Vec<String>> {
+    let tag = tag.trim();
+    if tag.is_empty() || item_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = resolve_now_iso(db, now_iso);
+    let tag_slice = [tag.to_owned()];
+    in_tx(db, || {
+        let changed = collect_tag_targets(db, item_keys, tag, true)?;
+        for key in &changed {
+            add_tags_inner(db, key, &tag_slice, &now)?;
+        }
+        Ok(changed)
+    })
+}
+
+pub fn add_tag_to_items(
+    db: &dyn SqlBackend,
+    item_keys: &[String],
+    tag: &str,
+) -> CoreResult<Vec<String>> {
+    add_tag_to_items_at(db, item_keys, tag, None)
 }
 
 pub fn remove_tags_at(
@@ -101,19 +218,43 @@ pub fn remove_tags_at(
     }
     assert_item_writable(db, item_key)?;
     let now = resolve_now_iso(db, now_iso);
-    in_tx(db, || {
-        for tag in tags {
-            db.execute(
-                "DELETE FROM item_tags WHERE item_key = ? AND tag = ?",
-                &[SqlValue::Text(item_key.to_owned()), SqlValue::Text(tag.clone())],
-            )?;
-        }
-        sync_data_tags(db, item_key, &now)
-    })
+    in_tx(db, || remove_tags_inner(db, item_key, tags, &now))
 }
 
 pub fn remove_tags(db: &dyn SqlBackend, item_key: &str, tags: &[String]) -> CoreResult<()> {
     remove_tags_at(db, item_key, tags, None)
+}
+
+/// Removes `tag` from all existing items in `item_keys` that have it, in a single transaction.
+/// Returns the keys that changed (deduplicated, in input order). Missing keys are skipped,
+/// items that lack `tag` are untouched (including `dateModified`), and read-only libraries
+/// are refused once per library id.
+pub fn remove_tag_from_items_at(
+    db: &dyn SqlBackend,
+    item_keys: &[String],
+    tag: &str,
+    now_iso: Option<&str>,
+) -> CoreResult<Vec<String>> {
+    if item_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = resolve_now_iso(db, now_iso);
+    let tag_slice = [tag.to_owned()];
+    in_tx(db, || {
+        let changed = collect_tag_targets(db, item_keys, tag, false)?;
+        for key in &changed {
+            remove_tags_inner(db, key, &tag_slice, &now)?;
+        }
+        Ok(changed)
+    })
+}
+
+pub fn remove_tag_from_items(
+    db: &dyn SqlBackend,
+    item_keys: &[String],
+    tag: &str,
+) -> CoreResult<Vec<String>> {
+    remove_tag_from_items_at(db, item_keys, tag, None)
 }
 
 pub fn list_tags(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<TagCount>> {
@@ -283,5 +424,282 @@ mod tests {
             vec![TagCount { tag: "imaging".into(), count: 1 }]
         );
         assert_eq!(http_status(add_tags(&db, "MISSING1", &["x".into()])), Some(404));
+    }
+
+    struct CountingBackend<'a> {
+        inner: &'a RusqliteBackend,
+        begins: std::cell::Cell<usize>,
+        commits: std::cell::Cell<usize>,
+        rollbacks: std::cell::Cell<usize>,
+        library_queries: std::cell::Cell<usize>,
+        fail_after_executes: Option<usize>,
+        executes: std::cell::Cell<usize>,
+    }
+
+    impl<'a> CountingBackend<'a> {
+        fn new(inner: &'a RusqliteBackend) -> Self {
+            Self {
+                inner,
+                begins: std::cell::Cell::new(0),
+                commits: std::cell::Cell::new(0),
+                rollbacks: std::cell::Cell::new(0),
+                library_queries: std::cell::Cell::new(0),
+                fail_after_executes: None,
+                executes: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl SqlBackend for CountingBackend<'_> {
+        fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<zn_base::traits::SqlRow>> {
+            if sql.contains("FROM libraries") {
+                self.library_queries.set(self.library_queries.get() + 1);
+            }
+            self.inner.query_rows(sql, params)
+        }
+
+        fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+            let n = self.executes.get() + 1;
+            self.executes.set(n);
+            if let Some(limit) = self.fail_after_executes
+                && n > limit
+            {
+                return Err(CoreError::Sql("injected write failure".into()));
+            }
+            self.inner.execute(sql, params)
+        }
+
+        fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+            self.inner.execute_batch(sql)
+        }
+
+        fn last_insert_rowid(&self) -> CoreResult<i64> {
+            self.inner.last_insert_rowid()
+        }
+
+        fn begin_transaction(&self) -> CoreResult<()> {
+            self.begins.set(self.begins.get() + 1);
+            self.inner.begin_transaction()
+        }
+
+        fn commit(&self) -> CoreResult<()> {
+            self.commits.set(self.commits.get() + 1);
+            self.inner.commit()
+        }
+
+        fn rollback(&self) -> CoreResult<()> {
+            self.rollbacks.set(self.rollbacks.get() + 1);
+            self.inner.rollback()
+        }
+    }
+
+    fn insert_test_item(db: &RusqliteBackend, key: &str, library_id: i64, modified: &str) {
+        let data = json!({
+            "key": key,
+            "itemType": "journalArticle",
+            "title": key,
+            "tags": [],
+            "dateModified": modified
+        });
+        db.execute(
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified, library_id)
+             VALUES(?, 'journalArticle', ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(data.to_string()),
+                SqlValue::Text(modified.to_owned()),
+                SqlValue::Text(modified.to_owned()),
+                SqlValue::Integer(library_id),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn item_data_and_modified(db: &RusqliteBackend, key: &str) -> (Value, String) {
+        let rows = db
+            .query_rows(
+                "SELECT data, date_modified FROM items WHERE key = ?",
+                &[SqlValue::Text(key.to_owned())],
+            )
+            .unwrap();
+        let data: Value = serde_json::from_str(rows[0].get_str("data").unwrap()).unwrap();
+        let modified = rows[0].get_str("date_modified").unwrap().to_owned();
+        (data, modified)
+    }
+
+    #[test]
+    fn bulk_add_and_remove_tag_single_tx_preserves_untouched_and_types() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let old_ts = "2024-01-01T00:00:00Z";
+        let new_ts = "2025-02-02T12:00:00Z";
+        let later_ts = "2025-03-03T12:00:00Z";
+
+        insert_test_item(&db, "ITEM0001", 1, old_ts);
+        insert_test_item(&db, "ITEM0002", 1, old_ts);
+        insert_test_item(&db, "ITEM0003", 1, old_ts);
+
+        // ITEM0001 has an automatic tag ("auto", type 1) and manual tag ("alpha", type 0).
+        db.execute(
+            "INSERT INTO item_tags(item_key, tag, type) VALUES('ITEM0001', 'auto', 1), ('ITEM0001', 'alpha', 0)",
+            &[],
+        )
+        .unwrap();
+        // ITEM0002 already has "Starred" (type 1 automatic).
+        db.execute(
+            "INSERT INTO item_tags(item_key, tag, type) VALUES('ITEM0002', 'Starred', 1)",
+            &[],
+        )
+        .unwrap();
+        sync_data_tags(&db, "ITEM0001", old_ts).unwrap();
+        sync_data_tags(&db, "ITEM0002", old_ts).unwrap();
+
+        let keys = vec![
+            "ITEM0001".to_owned(),
+            "MISSING1".to_owned(),
+            "ITEM0002".to_owned(),
+            "ITEM0001".to_owned(),
+            "ITEM0003".to_owned(),
+        ];
+
+        let counted = CountingBackend::new(&db);
+        let added = add_tag_to_items_at(&counted, &keys, " Starred ", Some(new_ts)).unwrap();
+        assert_eq!(added, vec!["ITEM0001", "ITEM0003"]);
+        assert_eq!(counted.begins.get(), 1);
+        assert_eq!(counted.commits.get(), 1);
+        assert_eq!(counted.rollbacks.get(), 0);
+
+        // ITEM0001 keeps existing tag types and alphabetical order.
+        let (d1, m1) = item_data_and_modified(&db, "ITEM0001");
+        assert_eq!(m1, new_ts);
+        assert_eq!(d1["dateModified"], new_ts);
+        assert_eq!(
+            d1["tags"],
+            json!([
+                { "tag": "Starred" },
+                { "tag": "alpha" },
+                { "tag": "auto", "type": 1 }
+            ])
+        );
+        // ITEM0002 already had the tag: completely untouched including dateModified and type.
+        let (d2, m2) = item_data_and_modified(&db, "ITEM0002");
+        assert_eq!(m2, old_ts);
+        assert_eq!(d2["dateModified"], old_ts);
+        assert_eq!(d2["tags"], json!([{ "tag": "Starred", "type": 1 }]));
+
+        let (d3, m3) = item_data_and_modified(&db, "ITEM0003");
+        assert_eq!(m3, new_ts);
+        assert_eq!(d3["tags"], json!([{ "tag": "Starred" }]));
+
+        // Blank tag is a no-op.
+        assert!(add_tag_to_items_at(&db, &keys, "   ", Some(later_ts)).unwrap().is_empty());
+
+        // Bulk remove: ITEM0001 and ITEM0002 have it, ITEM0004 lacks it.
+        insert_test_item(&db, "ITEM0004", 1, old_ts);
+        let rm_keys = vec![
+            "ITEM0004".to_owned(),
+            "MISSING2".to_owned(),
+            "ITEM0002".to_owned(),
+            "ITEM0001".to_owned(),
+            "ITEM0002".to_owned(),
+        ];
+        let counted_rm = CountingBackend::new(&db);
+        let removed = remove_tag_from_items_at(&counted_rm, &rm_keys, "Starred", Some(later_ts)).unwrap();
+        assert_eq!(removed, vec!["ITEM0002", "ITEM0001"]);
+        assert_eq!(counted_rm.begins.get(), 1);
+        assert_eq!(counted_rm.commits.get(), 1);
+        assert_eq!(counted_rm.rollbacks.get(), 0);
+
+        let (d1_after, _) = item_data_and_modified(&db, "ITEM0001");
+        assert_eq!(
+            d1_after["tags"],
+            json!([{ "tag": "alpha" }, { "tag": "auto", "type": 1 }])
+        );
+        let (d4, m4) = item_data_and_modified(&db, "ITEM0004");
+        assert_eq!(m4, old_ts);
+        assert_eq!(d4["dateModified"], old_ts);
+    }
+
+    #[test]
+    fn bulk_tag_chunking_over_parameter_limit_and_single_tx() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let mut keys = Vec::with_capacity(1100);
+        in_tx(&db, || {
+            for i in 0..1100 {
+                let k = format!("CH{i:06}");
+                insert_test_item(&db, &k, 1, "2024-01-01T00:00:00Z");
+                keys.push(k);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let counted = CountingBackend::new(&db);
+        let added = add_tag_to_items_at(&counted, &keys, "bulk", Some("2025-01-01T00:00:00Z")).unwrap();
+        assert_eq!(added.len(), 1100);
+        assert_eq!(counted.begins.get(), 1);
+        assert_eq!(counted.commits.get(), 1);
+        assert_eq!(counted.rollbacks.get(), 0);
+
+        let counted_rm = CountingBackend::new(&db);
+        let removed = remove_tag_from_items_at(&counted_rm, &keys, "bulk", Some("2025-01-02T00:00:00Z")).unwrap();
+        assert_eq!(removed.len(), 1100);
+        assert_eq!(counted_rm.begins.get(), 1);
+        assert_eq!(counted_rm.commits.get(), 1);
+        assert_eq!(counted_rm.rollbacks.get(), 0);
+    }
+
+    #[test]
+    fn bulk_tag_checks_read_only_library_once_and_rolls_back_on_error() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let ro = crate::db::libraries::upsert_group_library(
+            &db,
+            &crate::db::libraries::GroupInfo {
+                group_id: 777,
+                name: "ReadOnly Group".into(),
+                editable: false,
+                files_editable: false,
+                version: 1,
+            },
+        )
+        .unwrap();
+        insert_test_item(&db, "RO000001", ro.id, "2024-01-01T00:00:00Z");
+        insert_test_item(&db, "RO000002", ro.id, "2024-01-01T00:00:00Z");
+        insert_test_item(&db, "RO000003", ro.id, "2024-01-01T00:00:00Z");
+        let ro_keys = vec!["RO000001".into(), "RO000002".into(), "RO000003".into()];
+
+        let counted_ro = CountingBackend::new(&db);
+        assert_eq!(http_status(add_tag_to_items(&counted_ro, &ro_keys, "x")), Some(403));
+        assert_eq!(counted_ro.library_queries.get(), 1);
+        assert_eq!(counted_ro.commits.get(), 0);
+        assert_eq!(counted_ro.rollbacks.get(), 1);
+
+        let counted_ro_rm = CountingBackend::new(&db);
+        assert_eq!(http_status(remove_tag_from_items(&counted_ro_rm, &ro_keys, "x")), Some(403));
+        assert_eq!(counted_ro_rm.library_queries.get(), 1);
+        assert_eq!(counted_ro_rm.commits.get(), 0);
+        assert_eq!(counted_ro_rm.rollbacks.get(), 1);
+
+        // Error mid-batch rolls back earlier inserts and dateModified updates.
+        insert_test_item(&db, "TX000001", 1, "2024-01-01T00:00:00Z");
+        insert_test_item(&db, "TX000002", 1, "2024-01-01T00:00:00Z");
+        let mut failing = CountingBackend::new(&db);
+        failing.fail_after_executes = Some(2); // First item succeeds, second fails on INSERT.
+        assert!(
+            add_tag_to_items_at(
+                &failing,
+                &["TX000001".into(), "TX000002".into()],
+                "atomic",
+                Some("2025-05-05T00:00:00Z"),
+            )
+            .is_err()
+        );
+        assert_eq!(failing.begins.get(), 1);
+        assert_eq!(failing.commits.get(), 0);
+        assert_eq!(failing.rollbacks.get(), 1);
+        let (d1, m1) = item_data_and_modified(&db, "TX000001");
+        assert_eq!(m1, "2024-01-01T00:00:00Z");
+        assert_eq!(d1["tags"], json!([]));
+        assert!(list_tags(&db, 1).unwrap().is_empty());
     }
 }
