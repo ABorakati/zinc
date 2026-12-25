@@ -523,6 +523,69 @@ pub fn has_quick_all(db: &dyn SqlBackend) -> CoreResult<bool> {
     Ok(!rows.is_empty())
 }
 
+fn quick_all_blob_for(alias: &str) -> String {
+    QUICK_ALL_BLOB.replace("i.", &format!("{alias}."))
+}
+
+fn quick_all_update_trigger_def() -> String {
+    format!(
+        "AFTER UPDATE OF data, parent_key ON items WHEN old.parent_key IS NOT new.parent_key OR ({}) IS NOT ({}) BEGIN {} END",
+        quick_all_blob_for("old"),
+        quick_all_blob_for("new"),
+        quick_all_refresh_item("new.rowid"),
+    )
+}
+
+fn quick_all_update_trigger_sql() -> String {
+    format!(
+        "CREATE TRIGGER quick_all_items_au {}",
+        quick_all_update_trigger_def()
+    )
+}
+
+fn replace_quick_all_update_trigger(db: &dyn SqlBackend, create_sql: &str) -> CoreResult<()> {
+    db.execute_batch("SAVEPOINT quick_all_au;")?;
+    let res = (|| {
+        db.execute("DROP TRIGGER quick_all_items_au", &[])?;
+        db.execute_batch(create_sql)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            db.execute_batch("RELEASE SAVEPOINT quick_all_au;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = db.execute_batch(
+                "ROLLBACK TO SAVEPOINT quick_all_au; RELEASE SAVEPOINT quick_all_au;",
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Upgrades `quick_all_items_au` in place when it differs from the narrowed definition.
+/// Reads `sqlite_master` first so a normal open takes no write lock.
+fn ensure_quick_all_update_trigger(db: &dyn SqlBackend) {
+    let Ok(true) = has_quick_all(db) else {
+        return;
+    };
+    let Ok(rows) = db.query_rows(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'quick_all_items_au'",
+        &[],
+    ) else {
+        return;
+    };
+    let Some(existing_sql) = rows.first().and_then(|r| r.get_str("sql")) else {
+        return;
+    };
+    let create_sql = quick_all_update_trigger_sql();
+    if existing_sql == create_sql {
+        return;
+    }
+    let _ = replace_quick_all_update_trigger(db, &create_sql);
+}
+
 fn up_7_quick_all(db: &dyn SqlBackend) -> CoreResult<()> {
     let triggers = [
         (
@@ -532,13 +595,7 @@ fn up_7_quick_all(db: &dyn SqlBackend) -> CoreResult<()> {
                 quick_all_refresh_item("new.rowid")
             ),
         ),
-        (
-            "quick_all_items_au",
-            format!(
-                "AFTER UPDATE OF data, parent_key ON items BEGIN {} END",
-                quick_all_refresh_item("new.rowid")
-            ),
-        ),
+        ("quick_all_items_au", quick_all_update_trigger_def()),
         (
             "quick_all_items_ad",
             "AFTER DELETE ON items BEGIN DELETE FROM quick_all WHERE rowid = old.rowid; END"
@@ -918,10 +975,9 @@ fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str,
     Ok(out_str)
 }
 
-/// Indexes that need no schema version: an index adds no data and changes no format, so older
-/// Zinc builds (and any SQLite) open the file exactly as before and keep the index current.
-/// Created on every open when missing. Best effort: a read-only or busy file still opens, and
-/// only the searches that use the index are slower.
+/// Indexes and triggers that need no schema version: they add no data and change no format,
+/// so older Zinc builds (and any SQLite) open the file as before and keep the same rows.
+/// Checked on every open. Best effort: a read-only or busy file still opens with the old trigger.
 fn ensure_indexes(db: &dyn SqlBackend) {
     // (tag, item_key) answers "which items have this tag" without reading `item_tags` rows, as
     // Everything / All Fields search does for every tag matching a term. It serves every
@@ -930,6 +986,7 @@ fn ensure_indexes(db: &dyn SqlBackend) {
         "CREATE INDEX IF NOT EXISTS item_tags_tag_key ON item_tags(tag, item_key);
          DROP INDEX IF EXISTS item_tags_tag;",
     );
+    ensure_quick_all_update_trigger(db);
 }
 
 /// Brings the library database to `SCHEMA_HEAD`.
@@ -1264,6 +1321,191 @@ mod tests {
         )
         .unwrap();
         assert_eq!(matches(&db, "broken row"), 0);
+    }
+
+    fn quick_all_rows(db: &dyn SqlBackend) -> Vec<(i64, String)> {
+        db.query_rows("SELECT rowid, b FROM quick_all ORDER BY rowid", &[])
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get_i64("rowid").unwrap(), r.get_str("b").unwrap_or("").to_owned()))
+            .collect()
+    }
+
+    fn total_changes(db: &dyn SqlBackend) -> i64 {
+        db.query_rows("SELECT total_changes() AS n", &[]).unwrap()[0]
+            .get_i64("n")
+            .unwrap()
+    }
+
+    #[test]
+    fn quick_all_update_trigger_matches_full_rebuild_across_edits() {
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        insert_top_item(
+            &db,
+            "PAR11111",
+            "Parent",
+            r#"{"key":"PAR11111","itemType":"journalArticle","title":"Parent"}"#,
+        );
+        insert_top_item(
+            &db,
+            "EDIT1111",
+            "Alpha",
+            r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha","abstractNote":"oldabs","extra":"oldextra","unusualField":"quark","creators":[{"creatorType":"author","firstName":"Ann","lastName":"Smith"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#,
+        );
+
+        let edits: Vec<(&str, &str, Option<&str>)> = vec![
+            // Title
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"oldabs","extra":"oldextra","unusualField":"quark","creators":[{"creatorType":"author","firstName":"Ann","lastName":"Smith"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // Creator name
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"oldabs","extra":"oldextra","unusualField":"quark","creators":[{"creatorType":"author","firstName":"Ada","lastName":"Lovelace"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // Abstract
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"newabs","extra":"oldextra","unusualField":"quark","creators":[{"creatorType":"author","firstName":"Ada","lastName":"Lovelace"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // Unusual text field
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"newabs","extra":"oldextra","unusualField":"boson","creators":[{"creatorType":"author","firstName":"Ada","lastName":"Lovelace"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // Extra
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"newabs","extra":"newextra","unusualField":"boson","creators":[{"creatorType":"author","firstName":"Ada","lastName":"Lovelace"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // Field removed
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"newabs","creators":[{"creatorType":"author","firstName":"Ada","lastName":"Lovelace"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // parent_key set (removed from quick_all)
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"newabs","creators":[{"creatorType":"author","firstName":"Ada","lastName":"Lovelace"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, Some("PAR11111")),
+            // parent_key cleared (re-added to quick_all)
+            ("Alpha2", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Alpha2","abstractNote":"newabs","creators":[{"creatorType":"author","firstName":"Ada","lastName":"Lovelace"}],"tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // Valid -> invalid JSON (falls back to title)
+            ("FallbackTitle", "{not-json", None),
+            // Invalid -> valid JSON
+            ("FallbackTitle", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Recovered","tags":[],"collections":[],"relations":{},"dateModified":"2024-01-01T00:00:00Z","version":1}"#, None),
+            // Unindexed changes: tags, collections, relations, dateModified, version
+            ("FallbackTitle", r#"{"key":"EDIT1111","itemType":"journalArticle","title":"Recovered","tags":[{"tag":"Starred"}],"collections":["COL1"],"relations":{"dc:relation":["http://zotero.org/users/1/items/PAR11111"]},"dateModified":"2025-05-05T00:00:00Z","version":9}"#, None),
+        ];
+
+        for (i, (title, data, parent_key)) in edits.into_iter().enumerate() {
+            db.execute(
+                "UPDATE items SET title = ?, data = ?, parent_key = ? WHERE key = 'EDIT1111'",
+                &[
+                    SqlValue::Text(title.to_owned()),
+                    SqlValue::Text(data.to_owned()),
+                    parent_key.map(|p| SqlValue::Text(p.to_owned())).unwrap_or(SqlValue::Null),
+                ],
+            )
+            .unwrap();
+            let actual = quick_all_rows(&db);
+            rebuild_quick_all(&db).unwrap();
+            let expected = quick_all_rows(&db);
+            assert_eq!(actual, expected, "mismatch after edit {i}");
+        }
+    }
+
+    #[test]
+    fn quick_all_skips_writes_for_tags_collections_and_date_modified() {
+        let old_trigger = format!(
+            "CREATE TRIGGER quick_all_items_au AFTER UPDATE OF data, parent_key ON items BEGIN {} END",
+            quick_all_refresh_item("new.rowid")
+        );
+        let run_update = |setup_sql: Option<&str>| -> i64 {
+            let db = RusqliteBackend::open_in_memory().unwrap();
+            migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+            insert_top_item(
+                &db,
+                "SKIP1111",
+                "Title",
+                r#"{"key":"SKIP1111","itemType":"journalArticle","title":"Title","abstractNote":"Body","tags":[],"collections":[],"dateModified":"2024-01-01T00:00:00Z"}"#,
+            );
+            if let Some(sql) = setup_sql {
+                db.execute_batch("DROP TRIGGER quick_all_items_au;").unwrap();
+                if !sql.is_empty() {
+                    db.execute_batch(sql).unwrap();
+                }
+            }
+            let before = total_changes(&db);
+            db.execute(
+                "UPDATE items SET data = ?, date_modified = '2025-02-02T00:00:00Z' WHERE key = 'SKIP1111'",
+                &[SqlValue::Text(
+                    r#"{"key":"SKIP1111","itemType":"journalArticle","title":"Title","abstractNote":"Body","tags":[{"tag":"Starred"}],"collections":["COL00001"],"dateModified":"2025-02-02T00:00:00Z"}"#.to_owned(),
+                )],
+            )
+            .unwrap();
+            total_changes(&db) - before
+        };
+
+        let no_trigger_changes = run_update(Some(""));
+        let new_trigger_changes = run_update(None);
+        let old_trigger_changes = run_update(Some(&old_trigger));
+        assert_eq!(new_trigger_changes, no_trigger_changes);
+        assert!(old_trigger_changes > new_trigger_changes);
+    }
+
+    #[test]
+    fn ensure_quick_all_trigger_upgrades_idempotently_and_rolls_back_on_error() {
+        struct CountingBatchBackend<'a> {
+            inner: &'a RusqliteBackend,
+            writes: std::cell::Cell<usize>,
+            fail_create: bool,
+        }
+        impl SqlBackend for CountingBatchBackend<'_> {
+            fn query_rows(
+                &self,
+                sql: &str,
+                params: &[SqlValue],
+            ) -> CoreResult<Vec<zn_base::traits::SqlRow>> {
+                self.inner.query_rows(sql, params)
+            }
+            fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+                self.writes.set(self.writes.get() + 1);
+                self.inner.execute(sql, params)
+            }
+            fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+                self.writes.set(self.writes.get() + 1);
+                if self.fail_create && sql.starts_with("CREATE TRIGGER quick_all_items_au") {
+                    return Err(CoreError::Sql("injected create failure".into()));
+                }
+                self.inner.execute_batch(sql)
+            }
+            fn last_insert_rowid(&self) -> CoreResult<i64> {
+                self.inner.last_insert_rowid()
+            }
+        }
+
+        let db = RusqliteBackend::open_in_memory().unwrap();
+        migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        let old_create = format!(
+            "CREATE TRIGGER quick_all_items_au AFTER UPDATE OF data, parent_key ON items BEGIN {} END",
+            quick_all_refresh_item("new.rowid")
+        );
+        db.execute_batch(&format!("DROP TRIGGER quick_all_items_au; {old_create}"))
+            .unwrap();
+        let trigger_sql = || -> Option<String> {
+            db.query_rows(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'quick_all_items_au'",
+                &[],
+            )
+            .unwrap()
+            .first()
+            .and_then(|r| r.get_str("sql").map(str::to_owned))
+        };
+        assert_eq!(trigger_sql().as_deref(), Some(old_create.as_str()));
+
+        // Failure between DROP and CREATE rolls back and preserves the old trigger.
+        let failing = CountingBatchBackend {
+            inner: &db,
+            writes: std::cell::Cell::new(0),
+            fail_create: true,
+        };
+        ensure_quick_all_update_trigger(&failing);
+        assert_eq!(trigger_sql().as_deref(), Some(old_create.as_str()));
+
+        // Reopen via migrate upgrades the trigger to the narrowed definition.
+        migrate(&db, ":memory:", MigrateOptions::default()).unwrap();
+        assert_eq!(trigger_sql().as_deref(), Some(quick_all_update_trigger_sql().as_str()));
+
+        // Second open writes nothing.
+        let counting = CountingBatchBackend {
+            inner: &db,
+            writes: std::cell::Cell::new(0),
+            fail_create: false,
+        };
+        ensure_quick_all_update_trigger(&counting);
+        assert_eq!(counting.writes.get(), 0);
     }
 
     fn indexed_tags(db: &dyn SqlBackend) -> Vec<String> {

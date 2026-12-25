@@ -10,7 +10,75 @@
 use super::universal_cite::write_clipboard;
 use super::*;
 use gpui::AppContext as _;
+use std::collections::HashMap;
+use zn_base::traits::SqlValue;
 use zn_doc_cite::{UniversalCiteItem, wrap_citation_html_with_anchor};
+
+/// Selection size at which `copy_citations` shows an in-progress toast.
+const LARGE_COPY_THRESHOLD: usize = 200;
+
+/// Maximum characters shown in a copy confirmation toast; the clipboard keeps the full text.
+const TOAST_TEXT_MAX_CHARS: usize = 200;
+
+fn truncate_toast_text(text: &str) -> String {
+    match text.char_indices().nth(TOAST_TEXT_MAX_CHARS) {
+        Some((at, _)) => format!("{}\u{2026}", text[..at].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
+fn copied_toast_payload(text: Option<String>, fallback: bool) -> (Option<String>, ToastKind) {
+    if !fallback {
+        return (text, ToastKind::Success);
+    }
+    let detail = match text {
+        Some(text) => format!("{FALLBACK_NOTE}\n{text}"),
+        None => FALLBACK_NOTE.to_owned(),
+    };
+    (Some(detail), ToastKind::Info)
+}
+
+fn load_citekeys(db: &dyn SqlBackend, keys: &[String]) -> HashMap<String, String> {
+    zn_services::bbt_service::get_key_infos(db, keys)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k, v?.key)))
+        .collect()
+}
+
+/// Bulk-read `items.data` for `keys` in requested order (keeping duplicates, skipping missing rows).
+fn read_item_data_bulk(
+    db: &dyn SqlBackend,
+    keys: &[String],
+) -> Result<(Vec<String>, Vec<Value>), String> {
+    let keys_json =
+        serde_json::to_string(keys).map_err(|e| format!("Could not encode item keys: {e}"))?;
+    let rows = db
+        .query_rows(
+            "SELECT key, data FROM items WHERE key IN (SELECT value FROM json_each(?))",
+            &[SqlValue::Text(keys_json)],
+        )
+        .map_err(|e| format!("Could not read items: {e}"))?;
+    let mut by_key = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if let (Some(k), Some(raw)) = (row.get_str("key"), row.get_str("data")) {
+            let val = serde_json::from_str::<Value>(raw)
+                .map_err(|e| format!("Could not parse item {k}: {e}"))?;
+            if val.is_object() {
+                by_key.insert(k.to_owned(), val);
+            }
+        }
+    }
+    let (mut found, mut items) = (Vec::with_capacity(keys.len()), Vec::with_capacity(keys.len()));
+    for k in keys {
+        if let Some(val) = by_key.get(k) {
+            found.push(k.clone());
+            items.push(val.clone());
+        }
+    }
+    Ok((found, items))
+}
 
 /// Which reference type (or library item) the Settings > Citations live preview formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -408,24 +476,20 @@ const FALLBACK_NOTE: &str = "Zotero's formatter (citeproc-js) could not run, so 
 /// Title of the toast when a citation cannot be made.
 const COPY_FAILED: &str = "Could not format the citation";
 
-/// Format `details` for the clipboard (plain text, plus HTML when `want_html`). When the style
+/// Format `items` for the clipboard (plain text, plus HTML when `want_html`). When the style
 /// cannot produce the text, the error says why: nothing is made up in its place. Blocking; call it
 /// off the UI thread.
 fn format_copy_payload(
     runtime: &CiteRuntime,
     engine: CiteRuntimeEngine,
     style: &str,
-    details: &[ItemDetail],
+    items: &[Value],
     bibliography: bool,
     want_html: bool,
 ) -> Result<CopiedText, String> {
-    let items: Vec<Value> = details
-        .iter()
-        .map(|d| Value::Object(d.data.clone()))
-        .collect();
     let run = |engine, output| {
         runtime
-            .format_items(engine, style, &items, output)
+            .format_items(engine, style, items, output)
             .map_err(|e| format!("{e:#}"))
     };
     let pick = |f: zn_cite_runtime::FormattedCitation| {
@@ -435,18 +499,39 @@ fn format_copy_payload(
             f.citation
         }
     };
-    let mut text = run(engine, CiteOutputFormat::Text)?;
-    let mut html = String::new();
-    if want_html {
-        let rich = run(text.engine_used, CiteOutputFormat::Html)?;
-        // The formatter may have stopped between the two calls: both must come from one.
-        if rich.engine_used != text.engine_used {
-            text = run(rich.engine_used, CiteOutputFormat::Text)?;
+    let (plain, html, engine_used) = if want_html && !bibliography {
+        // citeproc-rs computes Text citations via `html_to_plain_text(raw_html)`, so one HTML run
+        // yields identical plain text and halves formatting time. Other engines format Text
+        // directly, so they still run twice when chosen.
+        let rich = run(engine, CiteOutputFormat::Html)?;
+        let rich_engine = rich.engine_used;
+        let mut html = pick(rich);
+        if rich_engine == CiteRuntimeEngine::CiteprocRs {
+            let plain = zn_cite_format::html_to_plain_text(&html);
+            (plain, html, rich_engine)
+        } else {
+            let text = run(rich_engine, CiteOutputFormat::Text)?;
+            let text_engine = text.engine_used;
+            if text_engine != rich_engine {
+                html = pick(run(text_engine, CiteOutputFormat::Html)?);
+            }
+            (pick(text), html, text_engine)
         }
-        html = pick(rich);
-    }
-    let fallback = text.engine_used != engine;
-    let plain = pick(text);
+    } else {
+        let mut text = run(engine, CiteOutputFormat::Text)?;
+        let mut html = String::new();
+        if want_html {
+            let rich = run(text.engine_used, CiteOutputFormat::Html)?;
+            // The formatter may have stopped between the two calls: both must come from one.
+            if rich.engine_used != text.engine_used {
+                text = run(rich.engine_used, CiteOutputFormat::Text)?;
+            }
+            html = pick(rich);
+        }
+        let used = text.engine_used;
+        (pick(text), html, used)
+    };
+    let fallback = engine_used != engine;
     if plain.trim().is_empty() {
         let no_reference_list = bibliography
             && runtime
@@ -653,11 +738,15 @@ impl AppState {
         if details.is_empty() {
             return;
         }
+        let items: Vec<Value> = details
+            .into_iter()
+            .map(|d| Value::Object(d.data))
+            .collect();
         match format_copy_payload(
             &self.cite_runtime,
             self.cite_runtime_engine(),
             &self.cite_style,
-            &details,
+            &items,
             true,
             true,
         ) {
@@ -672,45 +761,124 @@ impl AppState {
         }
     }
 
-    /// Format the requested items in the background, then put them on the clipboard as formatted
-    /// and plain text and show a toast. An in-text citation carries the link that Refresh
-    /// Clipboard updates it by, like one from the citation picker. Nothing is copied if no item
-    /// could be loaded or the style cannot format them.
+    /// Read and format the requested items in the background, then put them on the clipboard as
+    /// formatted and plain text and show a toast. An in-text citation carries the link that
+    /// Refresh Clipboard updates it by, like one from the citation picker. Nothing is copied if
+    /// no item could be loaded or the style cannot format them.
     pub fn copy_citations(&mut self, request: CitationCopy, cx: &mut Context<Self>) {
-        let (keys, details): (Vec<&String>, Vec<ItemDetail>) = request
-            .keys
-            .iter()
-            .filter_map(|k| Some((k, get_item_detail(&*self.db, k).ok().flatten()?)))
-            .unzip();
-        if details.is_empty() {
+        if request.keys.is_empty() {
             return;
         }
+        self.cite_rt.copy_generation = self.cite_rt.copy_generation.wrapping_add(1);
+        let generation = self.cite_rt.copy_generation;
+        if let Some(old) = self.cite_rt.copy_progress_toast.take() {
+            self.dismiss_notification(old, cx);
+        }
+        let progress_toast = (request.keys.len() >= LARGE_COPY_THRESHOLD).then(|| {
+            let title = if request.bibliography {
+                "Formatting bibliography…"
+            } else {
+                "Formatting citations…"
+            };
+            let id = self.upsert_toast(
+                None,
+                title,
+                Some(format!("{} items", request.keys.len())),
+                ToastKind::Info,
+                cx,
+            );
+            self.cite_rt.copy_progress_toast = Some(id);
+            id
+        });
         let want_html = request.start_drag || self.cite_rt.rich_clipboard_writer.is_some();
-        let linked: Vec<UniversalCiteItem> = if want_html && !request.bibliography {
-            keys.into_iter()
-                .map(|key| UniversalCiteItem {
-                    id: key.clone(),
-                    citekey: self.citation_key_or_make(key).unwrap_or_default(),
-                    ..Default::default()
-                })
-                .collect()
+        let need_links = want_html && !request.bibliography;
+        let db_guard = need_links.then(|| self.services.begin_db_self_write());
+        #[cfg(not(target_arch = "wasm32"))]
+        let read_source = if self.background_reads_ok() {
+            Ok(self.db_path.clone())
         } else {
-            Vec::new()
+            let citekeys = need_links.then(|| load_citekeys(&*self.db, &request.keys));
+            Err((read_item_data_bulk(&*self.db, &request.keys), citekeys))
         };
+        #[cfg(target_arch = "wasm32")]
+        let read_source: Result<
+            String,
+            (Result<(Vec<String>, Vec<Value>), String>, Option<HashMap<String, String>>),
+        > = {
+            let citekeys = need_links.then(|| load_citekeys(&*self.db, &request.keys));
+            Err((read_item_data_bulk(&*self.db, &request.keys), citekeys))
+        };
+        let keys = request.keys.clone();
         let runtime = Arc::clone(&self.cite_runtime);
         let engine = runtime_engine(self.cite_engine);
         let style = self.cite_style.clone();
         let bibliography = request.bibliography;
         let job = cx.background_spawn(async move {
+            let (found, items, citekeys) = match read_source {
+                #[cfg(not(target_arch = "wasm32"))]
+                Ok(db_path) => {
+                    let db = if need_links {
+                        RusqliteBackend::open_existing(&db_path)
+                    } else {
+                        RusqliteBackend::open_readonly(&db_path)
+                    }
+                    .map_err(|e| format!("Could not open library: {e}"))?;
+                    let (found, items) = read_item_data_bulk(&db, &keys)?;
+                    let citekeys = (need_links && !items.is_empty())
+                        .then(|| load_citekeys(&db, &found));
+                    (found, items, citekeys)
+                }
+                #[cfg(target_arch = "wasm32")]
+                Ok(_) => unreachable!(),
+                Err((res, citekeys)) => {
+                    let (found, items) = res?;
+                    (found, items, citekeys)
+                }
+            };
+            // Only making citation keys writes; other programs' changes count while formatting.
+            drop(db_guard);
+            if items.is_empty() {
+                return Ok(None);
+            }
             let mut copied =
-                format_copy_payload(&runtime, engine, &style, &details, bibliography, want_html)?;
+                format_copy_payload(&runtime, engine, &style, &items, bibliography, want_html)?;
+            let linked: Vec<UniversalCiteItem> = if let Some(citekeys) = citekeys {
+                found
+                    .into_iter()
+                    .map(|id| UniversalCiteItem {
+                        citekey: citekeys.get(&id).cloned().unwrap_or_default(),
+                        id,
+                        ..Default::default()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // Without items, as for a reference list, this leaves the HTML as it is.
             copied.html = wrap_citation_html_with_anchor(copied.html.trim(), &linked);
-            Ok(copied)
+            Ok(Some(copied))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = job.await;
-            let _ = this.update(cx, |st, cx| st.finish_citation_copy(request, result, cx));
+            let _ = this.update(cx, |st, cx| {
+                if st.cite_rt.copy_generation != generation {
+                    return;
+                }
+                st.cite_rt.copy_progress_toast = None;
+                match result {
+                    Ok(None) => {
+                        if let Some(id) = progress_toast {
+                            st.dismiss_notification(id, cx);
+                        }
+                    }
+                    Ok(Some(copied)) => {
+                        st.finish_citation_copy(request, progress_toast, Ok(copied), cx);
+                    }
+                    Err(err) => {
+                        st.finish_citation_copy(request, progress_toast, Err(err), cx);
+                    }
+                }
+            });
         })
         .detach();
     }
@@ -806,12 +974,13 @@ impl AppState {
         let engine = runtime_engine(self.cite_engine);
         let style = self.cite_style.clone();
         let quote = quote.to_owned();
+        let item = Value::Object(detail.data);
         let job = cx.background_spawn(async move {
             format_copy_payload(
                 &runtime,
                 engine,
                 &style,
-                std::slice::from_ref(&detail),
+                std::slice::from_ref(&item),
                 false,
                 false,
             )
@@ -837,13 +1006,18 @@ impl AppState {
     fn finish_citation_copy(
         &mut self,
         request: CitationCopy,
+        progress_toast: Option<u64>,
         result: Result<CopiedText, String>,
         cx: &mut Context<Self>,
     ) {
         let copied = match result {
             Ok(copied) => copied,
             Err(err) => {
-                self.toast(COPY_FAILED, Some(err), ToastKind::Error, cx);
+                if let Some(id) = progress_toast {
+                    self.upsert_toast(Some(id), COPY_FAILED, Some(err), ToastKind::Error, cx);
+                } else {
+                    self.toast(COPY_FAILED, Some(err), ToastKind::Error, cx);
+                }
                 return;
             }
         };
@@ -856,8 +1030,15 @@ impl AppState {
         if request.start_drag {
             self.pending_drag_out = Some((copied.plain.clone(), copied.html));
         }
-        let text = request.show_text.then_some(copied.plain);
-        self.toast_copied(request.toast_title, text, copied.fallback, cx);
+        let text = request
+            .show_text
+            .then(|| truncate_toast_text(&copied.plain));
+        if let Some(id) = progress_toast {
+            let (detail, kind) = copied_toast_payload(text, copied.fallback);
+            self.upsert_toast(Some(id), request.toast_title, detail, kind, cx);
+        } else {
+            self.toast_copied(request.toast_title, text, copied.fallback, cx);
+        }
     }
 
     /// The toast after a copy or drag; it also says when another formatter than the chosen one
@@ -869,15 +1050,8 @@ impl AppState {
         fallback: bool,
         cx: &mut Context<Self>,
     ) {
-        if !fallback {
-            self.toast(title, text, ToastKind::Success, cx);
-            return;
-        }
-        let detail = match text {
-            Some(text) => format!("{FALLBACK_NOTE}\n{text}"),
-            None => FALLBACK_NOTE.to_owned(),
-        };
-        self.toast(title, Some(detail), ToastKind::Info, cx);
+        let (detail, kind) = copied_toast_payload(text, fallback);
+        self.toast(title, detail, kind, cx);
     }
 }
 
@@ -1132,19 +1306,6 @@ mod tests {
         assert_eq!(fallback, vec![sample_preview_item()]);
     }
 
-    fn sample_detail() -> ItemDetail {
-        let Value::Object(data) = sample_preview_item() else {
-            unreachable!("the sample item is a JSON object")
-        };
-        ItemDetail {
-            data,
-            children: Vec::new(),
-            collections: Vec::new(),
-            tags: Vec::new(),
-            related: None,
-        }
-    }
-
     #[test]
     fn copy_reports_a_failure_instead_of_inventing_a_citation() {
         const NOTE_ONLY: &str = r#"<style xmlns="http://purl.org/net/xbiblio/csl" class="note" version="1.0">
@@ -1152,13 +1313,13 @@ mod tests {
   <citation><layout><text variable="title"/></layout></citation>
 </style>"#;
         let runtime = CiteRuntime::new();
-        let details = [sample_detail()];
+        let items = [sample_preview_item()];
         let copy = |style, bibliography| {
             format_copy_payload(
                 &runtime,
                 CiteRuntimeEngine::CiteprocRs,
                 style,
-                &details,
+                &items,
                 bibliography,
                 false,
             )
@@ -1175,9 +1336,9 @@ mod tests {
         runtime.set_citeproc_path(Some(
             std::env::temp_dir().join("zn-no-such-citeproc-worker"),
         ));
-        let details = [sample_detail()];
+        let items = [sample_preview_item()];
         let copy = |engine| {
-            format_copy_payload(&runtime, engine, "apa", &details, false, true)
+            format_copy_payload(&runtime, engine, "apa", &items, false, true)
                 .expect("APA formats the sample item")
         };
         let chosen_js = copy(CiteRuntimeEngine::CiteprocJs);
@@ -1253,5 +1414,213 @@ mod tests {
             "\u{201C}Only quote.\u{201D}"
         );
         assert_eq!(format_quote_with_citation("", "", None), "");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn seed_mixed_copy_library(db: &dyn SqlBackend) {
+        let items = [
+            (
+                "KEY_A1", "journalArticle", None,
+                json!({ "key": "KEY_A1", "itemType": "journalArticle", "title": "Alpha Outcomes in Clinical Trials", "creators": [{ "creatorType": "author", "firstName": "Alice", "lastName": "Adams" }], "publicationTitle": "Journal of Alpha", "volume": "10", "pages": "1-12", "date": "2024", "DOI": "10.1000/alpha" }),
+                Some("adams2024alpha"),
+            ),
+            (
+                "KEY_B2", "book", None,
+                json!({ "key": "KEY_B2", "itemType": "book", "title": "Beta Methods & Practice", "creators": [{ "creatorType": "author", "firstName": "Bob", "lastName": "Brown" }], "publisher": "Beta Press", "date": "2022" }),
+                None,
+            ),
+            (
+                "KEY_C3", "journalArticle", None,
+                json!({ "key": "KEY_C3", "itemType": "journalArticle", "title": "Gamma — Café Studies", "creators": [{ "creatorType": "author", "firstName": "Carol", "lastName": "Clark" }], "publicationTitle": "Gamma Review", "date": "2025" }),
+                Some("clark2025gamma"),
+            ),
+            (
+                "NOTE_1", "note", Some("KEY_A1"),
+                json!({ "key": "NOTE_1", "itemType": "note", "parentItem": "KEY_A1", "note": "<p>child note</p>" }),
+                None,
+            ),
+        ];
+        zn_db::db::keys::in_tx(db, || {
+            for (key, item_type, parent_key, data, citekey) in items {
+                db.execute(
+                    "INSERT INTO items (key, library_id, item_type, parent_key, title, date_added, date_modified, data, deleted)
+                     VALUES (?, 1, ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?, 0)",
+                    &[
+                        SqlValue::Text(key.to_owned()),
+                        SqlValue::Text(item_type.to_owned()),
+                        parent_key.map(|p| SqlValue::Text(p.to_owned())).unwrap_or(SqlValue::Null),
+                        SqlValue::Text(data.get("title").and_then(Value::as_str).unwrap_or("").to_owned()),
+                        SqlValue::Text(data.to_string()),
+                    ],
+                )?;
+                if let Some(ck) = citekey {
+                    db.execute(
+                        "INSERT INTO bbt_keys (item_key, key, pinned, formula, data_hash, updated)
+                         VALUES (?, ?, 0, 'f1', 'h1', '2026-01-01T00:00:00Z')",
+                        &[SqlValue::Text(key.to_owned()), SqlValue::Text(ck.to_owned())],
+                    )?;
+                }
+            }
+            db.execute("DELETE FROM bbt_dirty", &[])?;
+            Ok(())
+        }).expect("seed mixed library");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn old_copy_reference(db: &dyn SqlBackend, keys: &[String], bibliography: bool) -> (String, String) {
+        let (found, details): (Vec<&String>, Vec<ItemDetail>) = keys
+            .iter()
+            .filter_map(|k| Some((k, get_item_detail(db, k).ok().flatten()?)))
+            .unzip();
+        let linked: Vec<UniversalCiteItem> = if !bibliography {
+            found
+                .into_iter()
+                .map(|key| UniversalCiteItem {
+                    id: key.clone(),
+                    citekey: zn_services::bbt_service::key_info(db, key)
+                        .ok()
+                        .flatten()
+                        .map(|i| i.key)
+                        .unwrap_or_default(),
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let items: Vec<Value> = details.into_iter().map(|d| Value::Object(d.data)).collect();
+        let rt = CiteRuntime::new();
+        let text = rt.format_items(CiteRuntimeEngine::CiteprocRs, "apa", &items, CiteOutputFormat::Text).unwrap();
+        let html = rt.format_items(CiteRuntimeEngine::CiteprocRs, "apa", &items, CiteOutputFormat::Html).unwrap();
+        let (plain, raw_html) = if bibliography { (text.bibliography, html.bibliography) } else { (text.citation, html.citation) };
+        (plain, wrap_citation_html_with_anchor(raw_html.trim(), &linked))
+    }
+
+    #[test]
+    fn truncate_toast_text_preserves_short_and_slices_utf8_safely() {
+        assert_eq!(truncate_toast_text("Short (Smith, 2024)"), "Short (Smith, 2024)");
+        let exact = "a".repeat(TOAST_TEXT_MAX_CHARS);
+        assert_eq!(truncate_toast_text(&exact), exact);
+        let long = format!("{}é   trailing", "x".repeat(TOAST_TEXT_MAX_CHARS - 1));
+        let out = truncate_toast_text(&long);
+        assert!(out.ends_with('\u{2026}') && out.contains('é'));
+        assert_eq!(out.chars().count(), TOAST_TEXT_MAX_CHARS + 1);
+    }
+
+    #[test]
+    fn single_run_citeproc_rs_citations_match_two_run_output() {
+        let rt = CiteRuntime::new();
+        let items = vec![
+            json!({ "key": "A1", "itemType": "journalArticle", "title": "Alpha & Beta: \"Quoted\"", "creators": [{ "creatorType": "author", "firstName": "Jane", "lastName": "Smith" }], "date": "2024" }),
+            json!({ "key": "B2", "itemType": "book", "title": "Café & Résumé — Foundations", "creators": [{ "creatorType": "author", "firstName": "Jean", "lastName": "Dupont" }], "date": "2023" }),
+        ];
+        for style in ["apa", "vancouver"] {
+            let text_ref = rt.format_items(CiteRuntimeEngine::CiteprocRs, style, &items, CiteOutputFormat::Text).unwrap();
+            let html_ref = rt.format_items(CiteRuntimeEngine::CiteprocRs, style, &items, CiteOutputFormat::Html).unwrap();
+            let fast = format_copy_payload(&rt, CiteRuntimeEngine::CiteprocRs, style, &items, false, true).unwrap();
+            assert_eq!((fast.plain, fast.html), (text_ref.citation, html_ref.citation));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn copy_citations_matches_reference_in_memory_and_file_library(cx: &mut gpui::TestAppContext) {
+        use std::sync::Mutex;
+        use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+        let dir = std::env::temp_dir().join(format!("zn-bulk-copy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("library.sqlite").to_str().unwrap().to_owned();
+
+        let mixed = vec!["KEY_C3".into(), "GONE_999".into(), "KEY_B2".into(), "NOTE_1".into(), "KEY_A1".into()];
+        let ref_db = RusqliteBackend::open_library(":memory:").unwrap();
+        seed_mixed_copy_library(&ref_db);
+        let (exp_cit_p, exp_cit_h) = old_copy_reference(&ref_db, &mixed, false);
+        let (exp_bib_p, exp_bib_h) = old_copy_reference(&ref_db, &mixed, true);
+
+        for use_file in [false, true] {
+            let (db, path) = if use_file {
+                let p = format!("{file_path}.{use_file}");
+                (RusqliteBackend::open_library(&p).unwrap(), p)
+            } else {
+                (RusqliteBackend::open_library(":memory:").unwrap(), ":memory:".into())
+            };
+            seed_mixed_copy_library(&db);
+            let captured = Arc::new(Mutex::new(None));
+            let cap_cb = Arc::clone(&captured);
+            let state = cx.update(|cx| cx.new(|_| AppState::open_with_backend(Box::new(db), path, false, false).unwrap()));
+            state.update(cx, |st, _| {
+                assert_eq!(st.background_reads_ok(), use_file);
+                st.cite_engine = CiteEngine::CiteprocRs;
+                st.cite_style = "apa".to_owned();
+                st.set_rich_clipboard_writer(Arc::new(move |p, h| {
+                    *cap_cb.lock().unwrap() = Some((p.to_owned(), h.unwrap_or("").to_owned()));
+                    true
+                }));
+            });
+            state.update(cx, |st, cx| {
+                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: false, toast_title: "Copied".into(), show_text: true, start_drag: true }, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(captured.lock().unwrap().take(), Some((exp_cit_p.clone(), exp_cit_h.clone())));
+            state.read_with(cx, |st, _| {
+                assert_eq!(st.pending_drag_out, Some((exp_cit_p.clone(), exp_cit_h.clone())));
+                assert!(zn_services::bbt_service::key_info(&*st.db, "KEY_B2").unwrap().is_some());
+            });
+            state.update(cx, |st, cx| {
+                st.copy_citations(CitationCopy { keys: mixed.clone(), bibliography: true, toast_title: "Copied bib".into(), show_text: true, start_drag: false }, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(captured.lock().unwrap().take(), Some((exp_bib_p.clone(), exp_bib_h.clone())));
+            state.read_with(cx, |st, _| {
+                let desc = st.toasts.last().and_then(|t| t.description.as_deref()).unwrap();
+                assert!(exp_bib_p.chars().count() > TOAST_TEXT_MAX_CHARS && desc.ends_with('\u{2026}'));
+                assert_eq!(desc.chars().count(), TOAST_TEXT_MAX_CHARS + 1);
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[gpui::test]
+    fn copy_citations_reports_read_error_and_supersedes_older_job(cx: &mut gpui::TestAppContext) {
+        use zn_db::db::rusqlite_backend::RusqliteBackend;
+
+        // Corrupt JSON in items.data returns Err instead of silently dropping the item.
+        let bad_db = RusqliteBackend::open_library(":memory:").unwrap();
+        bad_db.execute("INSERT INTO items (key, library_id, item_type, title, date_added, date_modified, data, deleted) VALUES ('BAD1', 1, 'book', 'Bad', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '{bad', 0)", &[]).unwrap();
+        assert!(read_item_data_bulk(&bad_db, &["BAD1".into()]).is_err());
+
+        // Unopenable read-only file shows COPY_FAILED toast.
+        let missing = std::env::temp_dir().join(format!("zn-no-such-db-{}.sqlite", std::process::id())).to_str().unwrap().to_owned();
+        let mem = RusqliteBackend::open_library(":memory:").unwrap();
+        let state = cx.update(|cx| cx.new(|_| AppState::open_with_backend(Box::new(mem), missing, false, false).unwrap()));
+        state.update(cx, |st, cx| {
+            st.cite_engine = CiteEngine::CiteprocRs;
+            st.copy_citations(CitationCopy { keys: vec!["K1".into()], bibliography: false, toast_title: "Copied".into(), show_text: false, start_drag: false }, cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |st, _| {
+            assert!(st.toasts.iter().any(|t| t.title == COPY_FAILED && t.kind == ToastKind::Error));
+        });
+
+        // A second large click closes the older progress toast and bumps copy_generation.
+        let demo = cx.update(|cx| cx.new(|_| AppState::open(None, true).unwrap()));
+        let key = demo.read_with(cx, |st, _| st.items[0].key.clone());
+        let many = vec![key; LARGE_COPY_THRESHOLD];
+        demo.update(cx, |st, cx| {
+            st.cite_engine = CiteEngine::CiteprocRs;
+            st.copy_citations(CitationCopy { keys: many.clone(), bibliography: false, toast_title: "First".into(), show_text: false, start_drag: false }, cx);
+            let (g1, t1) = (st.cite_rt.copy_generation, st.cite_rt.copy_progress_toast.expect("toast 1"));
+            st.copy_citations(CitationCopy { keys: many, bibliography: false, toast_title: "Second".into(), show_text: false, start_drag: false }, cx);
+            assert!(st.cite_rt.copy_generation > g1);
+            assert!(!st.toasts.iter().any(|t| t.id == t1), "older progress toast must close");
+        });
+        cx.run_until_parked();
+        demo.read_with(cx, |st, _| {
+            assert!(st.toasts.iter().any(|t| t.title == "Second"));
+            assert!(!st.toasts.iter().any(|t| t.title == "First"));
+        });
     }
 }

@@ -13,6 +13,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Opening Zinc:** the window opens about a second sooner if you have downloaded the AI search model. Zinc waited for the graphics card first, and stopped answering for a few seconds when the download finished.
 - **Grouping by date added or modified:** the list no longer shows the same month many times while your library loads, in search results of several collections, or after you delete a paper.
 - **Selecting a large library:** Zinc stops answering for a shorter time when you select thousands of papers. The item pane lists the first 100 of them.
+- **Changing many papers at once:** starring, tagging, adding to a collection and editing a field are much faster for a large selection. Each change is saved for all the papers or, if something goes wrong, for none, and Zinc tells you. **Unstar All** can now be undone.
+- **Copy Citations and Copy Bibliography:** Zinc keeps answering while it prepares a large selection.
+- **Relate Selected:** relating thousands of papers could stop Zinc for good. It now works for up to 100 papers at a time and says so. Undo removes only the links that the action added.
+- **Small changes in a large library:** starring, tagging or filing a paper no longer rebuilds its search entry.
 - **AI search and long PDFs:** preparing long PDFs for AI search now stays on the graphics card. Before, it failed there, and AI search used the slower processor until you restarted Zinc.
 
 ## [0.9.2] - 2026-12-25

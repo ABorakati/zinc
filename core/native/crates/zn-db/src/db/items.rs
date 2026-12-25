@@ -1,6 +1,6 @@
 //! Item listing, grouping, index position, detail, CRUD, and relations (`core/src/db.ts`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -16,6 +16,7 @@ use crate::db::item_ident::{
 use crate::db::keys::{derive_columns, generate_key, in_tx, is_valid_key, resolve_now_iso};
 use crate::db::libraries::{
     USER_LIBRARY, assert_writable, item_uri, library_of_collection, library_of_item,
+    library_uri_base,
 };
 use crate::migrations::search_text::segment_cjk;
 use crate::migrations::{has_quick_all, has_tag_trigram};
@@ -1320,34 +1321,8 @@ fn set_relations(db: &dyn SqlBackend, key: &str, uris: &[String], now: &str) -> 
     let Some(raw) = rows.first().and_then(|r| r.get_str("data")) else {
         return Err(CoreError::http(404, "item not found"));
     };
-    let mut data: Map<String, Value> = serde_json::from_str(raw)?;
-    let mut relations = data
-        .get("relations")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    if uris.is_empty() {
-        relations.remove(RELATION);
-    } else if uris.len() == 1 {
-        relations.insert(RELATION.into(), Value::String(uris[0].clone()));
-    } else {
-        relations.insert(
-            RELATION.into(),
-            Value::Array(uris.iter().cloned().map(Value::String).collect()),
-        );
-    }
-    data.insert("relations".into(), Value::Object(relations));
-    data.insert("dateModified".into(), Value::String(now.to_owned()));
-    let encoded = serde_json::to_string(&data)?;
-    db.execute(
-        "UPDATE items SET data = ?, date_modified = ? WHERE key = ?",
-        &[
-            SqlValue::Text(encoded),
-            SqlValue::Text(now.to_owned()),
-            SqlValue::Text(key.to_owned()),
-        ],
-    )?;
-    Ok(())
+    let data: Map<String, Value> = serde_json::from_str(raw)?;
+    write_relations(db, key, data, uris, now)
 }
 
 fn change_related_at(
@@ -1462,6 +1437,204 @@ pub fn remove_related_at(
 
 pub fn remove_related(db: &dyn SqlBackend, key: &str, others: &[String]) -> CoreResult<ItemDetail> {
     remove_related_at(db, key, others, None)
+}
+
+fn write_relations(
+    db: &dyn SqlBackend,
+    key: &str,
+    mut data: Map<String, Value>,
+    uris: &[String],
+    now: &str,
+) -> CoreResult<()> {
+    let mut relations = data.get("relations").and_then(Value::as_object).cloned().unwrap_or_default();
+    match uris {
+        [] => {
+            relations.remove(RELATION);
+        }
+        [single] => {
+            relations.insert(RELATION.into(), Value::String(single.clone()));
+        }
+        many => {
+            relations.insert(
+                RELATION.into(),
+                Value::Array(many.iter().cloned().map(Value::String).collect()),
+            );
+        }
+    }
+    data.insert("relations".into(), Value::Object(relations));
+    data.insert("dateModified".into(), Value::String(now.to_owned()));
+    let encoded = serde_json::to_string(&data)?;
+    db.execute(
+        "UPDATE items SET data = ?, date_modified = ? WHERE key = ?",
+        &[SqlValue::Text(encoded), SqlValue::Text(now.to_owned()), SqlValue::Text(key.to_owned())],
+    )?;
+    Ok(())
+}
+
+fn load_item_rows(
+    db: &dyn SqlBackend,
+    keys: &[String],
+    filter_relations: bool,
+) -> CoreResult<HashMap<String, (i64, Option<String>)>> {
+    // When unrelating, avoid transferring and parsing JSON for items without `dc:relation`.
+    let sql = if filter_relations {
+        "SELECT i.key, i.library_id, CASE WHEN instr(i.data, 'dc:relation') > 0 THEN i.data ELSE NULL END AS data
+         FROM json_each(?) j CROSS JOIN items i ON i.key = j.value"
+    } else {
+        "SELECT i.key, i.library_id, i.data FROM json_each(?) j CROSS JOIN items i ON i.key = j.value"
+    };
+    let rows = db.query_rows(sql, &[SqlValue::Text(serde_json::to_string(keys)?)])?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let k = r.get_str("key")?.to_owned();
+            let lib = r.get_i64("library_id").unwrap_or(USER_LIBRARY);
+            Some((k, (lib, r.get_str("data").map(str::to_owned))))
+        })
+        .collect())
+}
+
+fn change_related_group_at(
+    db: &dyn SqlBackend,
+    keys: &[String],
+    add: bool,
+    now_iso: Option<&str>,
+) -> CoreResult<Vec<(String, String)>> {
+    let mut seen = HashSet::with_capacity(keys.len());
+    let dedup: Vec<String> = keys
+        .iter()
+        .filter(|k| !k.is_empty() && seen.insert(k.as_str()))
+        .cloned()
+        .collect();
+    if dedup.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let key_to_idx: HashMap<&str, usize> =
+        dedup.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+
+    in_tx(db, || {
+        let rows = load_item_rows(db, &dedup, !add)?;
+        let &(lib, _) = rows.get(&dedup[0]).ok_or_else(|| CoreError::http(404, "item not found"))?;
+        assert_writable(db, lib)?;
+        if add {
+            for k in &dedup[1..] {
+                let &(other_lib, _) =
+                    rows.get(k).ok_or_else(|| CoreError::http(404, format!("item not found: {k}")))?;
+                if other_lib != lib {
+                    return Err(CoreError::http(400, format!("item {k} is in another library")));
+                }
+            }
+        }
+        let mut changed: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for (i, key) in dedup.iter().enumerate() {
+            let Some((row_lib, Some(raw))) = rows.get(key) else { continue };
+            if !add && *row_lib != lib { continue; }
+            let data: Map<String, Value> = serde_json::from_str(raw)?;
+            let uris = relation_uris(&data);
+            if add {
+                let present: HashSet<&str> = uris.iter().filter_map(|u| uri_key(u)).collect();
+                for (j, other) in dedup.iter().enumerate() {
+                    if j != i && !present.contains(other.as_str()) {
+                        changed.insert((i.min(j), i.max(j)));
+                    }
+                }
+            } else {
+                for uk in uris.iter().filter_map(|u| uri_key(u)).filter(|uk| *uk != key.as_str()) {
+                    if let Some(&j) = key_to_idx.get(uk) {
+                        changed.insert((i.min(j), i.max(j)));
+                    }
+                }
+            }
+        }
+        let pairs: Vec<(String, String)> =
+            changed.into_iter().map(|(i, j)| (dedup[i].clone(), dedup[j].clone())).collect();
+        apply_related_pairs_in_tx(db, &pairs, add, now_iso)?;
+        Ok(pairs)
+    })
+}
+
+/// Symmetrically relate every pair in `keys` in one transaction; returns changed pairs.
+pub fn relate_items(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<(String, String)>> {
+    change_related_group_at(db, keys, true, None)
+}
+
+/// Symmetrically unrelate any linked pair in `keys` in one transaction; returns changed pairs.
+pub fn unrelate_items(db: &dyn SqlBackend, keys: &[String]) -> CoreResult<Vec<(String, String)>> {
+    change_related_group_at(db, keys, false, None)
+}
+
+fn apply_related_pairs_in_tx(
+    db: &dyn SqlBackend,
+    pairs: &[(String, String)],
+    add: bool,
+    now_iso: Option<&str>,
+) -> CoreResult<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    let mut seen = HashSet::new();
+    let mut unique_keys = Vec::new();
+    for (a, b) in pairs {
+        if a == b {
+            return Err(CoreError::http(400, "an item cannot be related to itself"));
+        }
+        if seen.insert(a.as_str()) { unique_keys.push(a.clone()); }
+        if seen.insert(b.as_str()) { unique_keys.push(b.clone()); }
+    }
+    let rows = load_item_rows(db, &unique_keys, false)?;
+    let mut checked_libs = HashSet::new();
+    let mut pending: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (a, b) in pairs {
+        let &(lib_a, _) = rows.get(a).ok_or_else(|| CoreError::http(404, "item not found"))?;
+        if checked_libs.insert(lib_a) { assert_writable(db, lib_a)?; }
+        let b_lib = rows.get(b).map(|(l, _)| *l);
+        if add {
+            let lib_b = b_lib.ok_or_else(|| CoreError::http(404, format!("item not found: {b}")))?;
+            if lib_b != lib_a {
+                return Err(CoreError::http(400, format!("item {b} is in another library")));
+            }
+        }
+        pending.entry(a.as_str()).or_default().push(b.as_str());
+        if b_lib == Some(lib_a) {
+            pending.entry(b.as_str()).or_default().push(a.as_str());
+        }
+    }
+    let now = resolve_now_iso(db, now_iso);
+    let mut bases: HashMap<i64, String> = HashMap::new();
+    for key in &unique_keys {
+        let (Some(targets), Some((lib, Some(raw)))) = (pending.get(key.as_str()), rows.get(key)) else {
+            continue;
+        };
+        let data: Map<String, Value> = serde_json::from_str(raw)?;
+        let mut uris = relation_uris(&data);
+        if add {
+            if !bases.contains_key(lib) {
+                bases.insert(*lib, library_uri_base(db, *lib)?);
+            }
+            let base = &bases[lib];
+            let mut present: HashSet<String> = uris.iter().filter_map(|u| uri_key(u).map(str::to_owned)).collect();
+            let mut changed = false;
+            for &t in targets {
+                if present.insert(t.to_owned()) {
+                    uris.push(format!("{base}/items/{t}"));
+                    changed = true;
+                }
+            }
+            if changed { write_relations(db, key, data, &uris, &now)?; }
+        } else {
+            let remove_set: HashSet<&str> = targets.iter().copied().collect();
+            let orig_len = uris.len();
+            uris.retain(|u| !uri_key(u).is_some_and(|uk| remove_set.contains(uk)));
+            if uris.len() != orig_len { write_relations(db, key, data, &uris, &now)?; }
+        }
+    }
+    Ok(())
+}
+
+/// Apply symmetric relation updates for explicit `pairs` in one transaction.
+pub fn apply_related_pairs(db: &dyn SqlBackend, pairs: &[(String, String)], add: bool) -> CoreResult<()> {
+    if pairs.is_empty() { return Ok(()); }
+    in_tx(db, || apply_related_pairs_in_tx(db, pairs, add, None))
 }
 
 // ---------------------------------------------------------------- create & patch item
@@ -4867,5 +5040,328 @@ mod tests {
             get_item_detail(&db, &k2).unwrap().unwrap().data["title"].as_str(),
             Some("Updated Second")
         );
+    }
+
+    fn raw_item_json(db: &RusqliteBackend, key: &str) -> (String, String) {
+        let rows = db
+            .query_rows(
+                "SELECT data, date_modified FROM items WHERE key = ?",
+                &[SqlValue::Text(key.to_owned())],
+            )
+            .unwrap();
+        let r = &rows[0];
+        (
+            r.get_str("data").unwrap().to_owned(),
+            r.get_str("date_modified").unwrap().to_owned(),
+        )
+    }
+
+    fn make_item(db: &RusqliteBackend, key: &str, lib: i64, data: Value) {
+        let raw = serde_json::to_string(&data).unwrap();
+        db.execute(
+            "INSERT INTO items (key, item_type, title, data, library_id, date_added, date_modified)
+             VALUES (?, 'journalArticle', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            &[
+                SqlValue::Text(key.to_owned()),
+                SqlValue::Text(data["title"].as_str().unwrap_or("").to_owned()),
+                SqlValue::Text(raw),
+                SqlValue::Integer(lib),
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn relate_and_unrelate_items_match_pairwise_json_and_preserve_outside_relations() {
+        let fixed_ts = "2026-05-01T12:00:00Z";
+        let setup = || -> (RusqliteBackend, Vec<String>, String) {
+            let db = open_mem();
+            // Fix library_key so both databases emit identical URIs.
+            db.execute(
+                "INSERT OR REPLACE INTO meta(name, value) VALUES('library_key', 'FIXEDKEY')",
+                &[],
+            )
+            .unwrap();
+            let base = "http://zotero.org/users/local/FIXEDKEY/items";
+            let keys: Vec<String> = ["AAAA0001", "BBBB0002", "CCCC0003", "DDDD0004"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            let outside = "XXXX9999".to_owned();
+            // A already links to outside + B (array). Keep an unrelated predicate dc:replaces.
+            make_item(
+                &db,
+                &keys[0],
+                USER_LIBRARY,
+                json!({
+                    "key": keys[0],
+                    "itemType": "journalArticle",
+                    "title": "A",
+                    "relations": {
+                        "dc:relation": [format!("{base}/{outside}"), format!("{base}/{}", keys[1])],
+                        "dc:replaces": "http://example.org/legacy"
+                    },
+                    "dateModified": "2026-01-01T00:00:00Z"
+                }),
+            );
+            // B links to A only (single string).
+            make_item(
+                &db,
+                &keys[1],
+                USER_LIBRARY,
+                json!({
+                    "key": keys[1],
+                    "itemType": "journalArticle",
+                    "title": "B",
+                    "relations": { "dc:relation": format!("{base}/{}", keys[0]) },
+                    "dateModified": "2026-01-01T00:00:00Z"
+                }),
+            );
+            // C has empty relations.
+            make_item(
+                &db,
+                &keys[2],
+                USER_LIBRARY,
+                json!({
+                    "key": keys[2],
+                    "itemType": "journalArticle",
+                    "title": "C",
+                    "relations": {},
+                    "dateModified": "2026-01-01T00:00:00Z"
+                }),
+            );
+            // D has one-way link to outside (single string).
+            make_item(
+                &db,
+                &keys[3],
+                USER_LIBRARY,
+                json!({
+                    "key": keys[3],
+                    "itemType": "journalArticle",
+                    "title": "D",
+                    "relations": { "dc:relation": format!("{base}/{outside}") },
+                    "dateModified": "2026-01-01T00:00:00Z"
+                }),
+            );
+            make_item(
+                &db,
+                &outside,
+                USER_LIBRARY,
+                json!({
+                    "key": outside,
+                    "itemType": "journalArticle",
+                    "title": "Outside",
+                    "relations": { "dc:relation": [format!("{base}/{}", keys[0]), format!("{base}/{}", keys[3])] },
+                    "dateModified": "2026-01-01T00:00:00Z"
+                }),
+            );
+            (db, keys, outside)
+        };
+
+        let (db_old, keys, outside) = setup();
+        let (db_new, _, _) = setup();
+
+        // Old pairwise relate
+        for i in 0..keys.len() - 1 {
+            add_related_at(&db_old, &keys[i], &keys[i + 1..], Some(fixed_ts)).unwrap();
+        }
+        // New batch relate
+        let changed = change_related_group_at(&db_new, &keys, true, Some(fixed_ts)).unwrap();
+        // A<->B already existed in both directions, so it must NOT be reported as changed.
+        assert!(!changed.contains(&(keys[0].clone(), keys[1].clone())));
+        assert_eq!(changed.len(), 5);
+
+        for k in keys.iter().chain(std::iter::once(&outside)) {
+            assert_eq!(
+                raw_item_json(&db_new, k),
+                raw_item_json(&db_old, k),
+                "stored JSON mismatch for {k} after relate"
+            );
+        }
+
+        // Calling relate again changes nothing and does not touch dateModified.
+        let later_ts = "2026-06-01T00:00:00Z";
+        assert!(change_related_group_at(&db_new, &keys, true, Some(later_ts)).unwrap().is_empty());
+        assert_eq!(raw_item_json(&db_new, &keys[0]).1, fixed_ts);
+
+        // Old pairwise unrelate vs new batch unrelate
+        let unrel_ts = "2026-07-01T00:00:00Z";
+        for i in 0..keys.len() - 1 {
+            remove_related_at(&db_old, &keys[i], &keys[i + 1..], Some(unrel_ts)).unwrap();
+        }
+        let removed = change_related_group_at(&db_new, &keys, false, Some(unrel_ts)).unwrap();
+        assert_eq!(removed.len(), 6);
+        for k in keys.iter().chain(std::iter::once(&outside)) {
+            assert_eq!(
+                raw_item_json(&db_new, k),
+                raw_item_json(&db_old, k),
+                "stored JSON mismatch for {k} after unrelate"
+            );
+        }
+        // Single remaining link to outside must collapse back to a string, and dc:replaces kept.
+        let a_data: Value = serde_json::from_str(&raw_item_json(&db_new, &keys[0]).0).unwrap();
+        assert!(a_data["relations"]["dc:relation"].is_string());
+        assert_eq!(a_data["relations"]["dc:replaces"], "http://example.org/legacy");
+        assert!(raw_item_json(&db_new, &keys[2]).0.contains("\"relations\":{}"));
+
+        // Unrelating again reports no changes and leaves dateModified alone.
+        assert!(change_related_group_at(&db_new, &keys, false, Some("2026-08-01T00:00:00Z")).unwrap().is_empty());
+        assert_eq!(raw_item_json(&db_new, &keys[0]).1, unrel_ts);
+    }
+
+    #[test]
+    fn relate_completes_one_directional_link_without_touching_existing_side() {
+        let db = open_mem();
+        db.execute(
+            "INSERT OR REPLACE INTO meta(name, value) VALUES('library_key', 'ONEWAY01')",
+            &[],
+        )
+        .unwrap();
+        let base = "http://zotero.org/users/local/ONEWAY01/items";
+        let a = "ONEWAY0A".to_owned();
+        let b = "ONEWAY0B".to_owned();
+        make_item(
+            &db,
+            &a,
+            USER_LIBRARY,
+            json!({
+                "key": a,
+                "itemType": "journalArticle",
+                "title": "A",
+                "relations": { "dc:relation": format!("{base}/{b}") },
+                "dateModified": "2026-01-01T00:00:00Z"
+            }),
+        );
+        make_item(
+            &db,
+            &b,
+            USER_LIBRARY,
+            json!({
+                "key": b,
+                "itemType": "journalArticle",
+                "title": "B",
+                "relations": {},
+                "dateModified": "2026-01-01T00:00:00Z"
+            }),
+        );
+
+        let changed = change_related_group_at(&db, &[a.clone(), b.clone()], true, Some("2026-02-02T00:00:00Z")).unwrap();
+        assert_eq!(changed, vec![(a.clone(), b.clone())]);
+        assert_eq!(raw_item_json(&db, &a).1, "2026-01-01T00:00:00Z", "existing side must not be rewritten");
+        assert_eq!(raw_item_json(&db, &b).1, "2026-02-02T00:00:00Z");
+        let b_data: Value = serde_json::from_str(&raw_item_json(&db, &b).0).unwrap();
+        assert_eq!(b_data["relations"]["dc:relation"], format!("{base}/{a}"));
+    }
+
+    #[test]
+    fn relate_and_unrelate_validate_library_missing_readonly_and_rollback() {
+        use crate::db::libraries::{GroupInfo, upsert_group_library};
+
+        let db = open_mem();
+        let u1 = "VALUSR01".to_owned();
+        let u2 = "VALUSR02".to_owned();
+        let g1 = "VALGRP01".to_owned();
+        make_item(&db, &u1, USER_LIBRARY, json!({"key": u1, "itemType": "book", "title": "U1", "relations": {}}));
+        make_item(&db, &u2, USER_LIBRARY, json!({"key": u2, "itemType": "book", "title": "U2", "relations": {}}));
+
+        let g = upsert_group_library(
+            &db,
+            &GroupInfo {
+                group_id: 777,
+                name: "RO Group".into(),
+                editable: false,
+                files_editable: false,
+                version: 1,
+            },
+        )
+        .unwrap();
+        let g2 = "VALGRP02".to_owned();
+        make_item(&db, &g1, g.id, json!({"key": g1, "itemType": "book", "title": "G1", "relations": {}}));
+        make_item(&db, &g2, g.id, json!({"key": g2, "itemType": "book", "title": "G2", "relations": {}}));
+
+        let http_status = |e: CoreError| match e {
+            CoreError::Http { status, .. } => status,
+            other => panic!("expected Http error, got {other:?}"),
+        };
+
+        // Missing item fails without modifying u1.
+        let err = relate_items(&db, &[u1.clone(), "NOPE0000".into()]).unwrap_err();
+        assert_eq!(http_status(err), 404);
+        assert_eq!(raw_item_json(&db, &u1).1, "2026-01-01T00:00:00Z");
+
+        // Cross-library relate fails without modifying either item.
+        let err = relate_items(&db, &[u1.clone(), g1.clone()]).unwrap_err();
+        assert_eq!(http_status(err), 400);
+        assert_eq!(raw_item_json(&db, &u1).1, "2026-01-01T00:00:00Z");
+
+        // Read-only library rejects both relate and unrelate.
+        assert_eq!(http_status(relate_items(&db, &[g1.clone(), g2.clone()]).unwrap_err()), 403);
+        assert_eq!(http_status(unrelate_items(&db, &[g1.clone(), g2.clone()]).unwrap_err()), 403);
+
+        // Mid-transaction failure rolls back the first item's update.
+        db.execute(
+            "CREATE TRIGGER fail_u2 BEFORE UPDATE ON items WHEN NEW.key = 'VALUSR02'
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            &[],
+        )
+        .unwrap();
+        assert!(relate_items(&db, &[u1.clone(), u2.clone()]).is_err());
+        assert_eq!(raw_item_json(&db, &u1).1, "2026-01-01T00:00:00Z", "u1 must roll back");
+        assert!(raw_item_json(&db, &u1).0.contains("\"relations\":{}"));
+        db.execute("DROP TRIGGER fail_u2", &[]).unwrap();
+
+        // apply_related_pairs rolls back cleanly too.
+        db.execute(
+            "CREATE TRIGGER fail_u2 BEFORE UPDATE ON items WHEN NEW.key = 'VALUSR02'
+             BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;",
+            &[],
+        )
+        .unwrap();
+        assert!(apply_related_pairs(&db, &[(u1.clone(), u2.clone())], true).is_err());
+        assert_eq!(raw_item_json(&db, &u1).1, "2026-01-01T00:00:00Z");
+        db.execute("DROP TRIGGER fail_u2", &[]).unwrap();
+
+        // apply_related_pairs add + remove works in one tx.
+        apply_related_pairs(&db, &[(u1.clone(), u2.clone())], true).unwrap();
+        assert_eq!(items_relating_to(&db, &u1).unwrap(), vec![u2.clone()]);
+        apply_related_pairs(&db, &[(u1.clone(), u2.clone())], false).unwrap();
+        assert!(items_relating_to(&db, &u1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unrelate_large_selection_with_few_links() {
+        let db = open_mem();
+        let n = 12_000usize;
+        let mut keys = Vec::with_capacity(n);
+        in_tx(&db, || {
+            for i in 0..n {
+                let k = format!("LG{i:06}");
+                let data = format!(r#"{{"key":"{k}","itemType":"book","title":"P{i}","relations":{{}}}}"#);
+                db.execute(
+                    "INSERT INTO items (key, item_type, title, data, library_id, date_added, date_modified)
+                     VALUES (?, 'book', ?, ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    &[
+                        SqlValue::Text(k.clone()),
+                        SqlValue::Text(format!("P{i}")),
+                        SqlValue::Text(data),
+                    ],
+                )?;
+                keys.push(k);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        for i in 0..5 {
+            add_related(&db, &keys[i], std::slice::from_ref(&keys[i + 5000])).unwrap();
+        }
+        let changed = unrelate_items(&db, &keys).unwrap();
+        assert_eq!(changed.len(), 5);
+        for i in 0..5 {
+            assert!(items_relating_to(&db, &keys[i]).unwrap().is_empty());
+            assert_eq!(changed[i], (keys[i].clone(), keys[i + 5000].clone()));
+        }
+        // Unlinked item must never be rewritten.
+        assert_eq!(raw_item_json(&db, &keys[100]).1, "2026-01-01T00:00:00Z");
     }
 }

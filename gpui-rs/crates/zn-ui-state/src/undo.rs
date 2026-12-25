@@ -11,9 +11,9 @@ use zn_db::db::collections::{
     CreateCollectionOptions, add_items_to_collection, create_collection, delete_collection,
     remove_items_from_collection,
 };
-use zn_db::db::items::{add_related, patch_item_in_tx, remove_related, set_items_deleted};
+use zn_db::db::items::{apply_related_pairs, patch_item_in_tx, set_items_deleted};
 use zn_db::db::keys::{in_tx, resolve_now_iso};
-use zn_db::db::tags::{add_tags, remove_tags};
+use zn_db::db::tags::{add_tag_to_items, remove_tag_from_items};
 
 /// Maximum number of undo entries retained in [`UndoStack`] before the oldest is dropped.
 pub const MAX_UNDO_ENTRIES: usize = 100;
@@ -274,33 +274,29 @@ pub fn apply_undo_action(
             item_keys,
             added,
         } => {
-            let should_add = if is_redo { *added } else { !*added };
-            for key in item_keys {
-                let res = if should_add {
-                    add_tags(db, key, std::slice::from_ref(tag))
+            if !item_keys.is_empty() {
+                let should_add = if is_redo { *added } else { !*added };
+                let changed = if should_add {
+                    add_tag_to_items(db, item_keys, tag)
                 } else {
-                    remove_tags(db, key, std::slice::from_ref(tag))
-                };
-                res.map_err(|e| e.to_string())?;
-                if !touched.contains(key) {
-                    touched.push(key.clone());
+                    remove_tag_from_items(db, item_keys, tag)
                 }
+                .map_err(|e| e.to_string())?;
+                touched.extend(changed);
             }
         }
         UndoAction::RelatedPairs { pairs, added } => {
-            let should_add = if is_redo { *added } else { !*added };
-            for (a, b) in pairs {
-                let res = if should_add {
-                    add_related(db, a, std::slice::from_ref(b))
-                } else {
-                    remove_related(db, a, std::slice::from_ref(b))
-                };
-                res.map_err(|e| e.to_string())?;
-                if !touched.contains(a) {
-                    touched.push(a.clone());
-                }
-                if !touched.contains(b) {
-                    touched.push(b.clone());
+            if !pairs.is_empty() {
+                let should_add = if is_redo { *added } else { !*added };
+                apply_related_pairs(db, pairs, should_add).map_err(|e| e.to_string())?;
+                let mut seen = HashSet::new();
+                for (a, b) in pairs {
+                    if seen.insert(a.as_str()) {
+                        touched.push(a.clone());
+                    }
+                    if seen.insert(b.as_str()) {
+                        touched.push(b.clone());
+                    }
                 }
             }
         }
@@ -384,6 +380,7 @@ mod tests {
     use zn_db::db::items::{create_item, get_item_detail, patch_item, CreateItemOptions};
     use zn_db::db::libraries::USER_LIBRARY;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
+    use zn_db::db::tags::add_tags;
 
     use super::*;
 
@@ -522,7 +519,7 @@ mod tests {
         );
 
         // 4. Related pairs undo/redo
-        add_related(&db, &ka, std::slice::from_ref(&kb)).unwrap();
+        zn_db::db::items::add_related(&db, &ka, std::slice::from_ref(&kb)).unwrap();
         let rel_action = UndoAction::RelatedPairs {
             pairs: vec![(ka.clone(), kb.clone())],
             added: true,

@@ -19,7 +19,7 @@ use zn_db::db::items::patch_item;
 use zn_db::db::keys::in_tx;
 use zn_zport::bbt_rpc::{
     BbtHost, Pick, check_export_target, ensure_keys, export_better_format, flush_dirty,
-    fnv1a_b36, formula_version, format_picks, gather_bbt_items, get_bbt_settings, get_key_infos,
+    fnv1a_b36, formula_version, format_picks, gather_bbt_items, get_bbt_settings,
     refresh_keys, refresh_keys_with_progress,
 };
 
@@ -156,6 +156,7 @@ impl BbtHost for AppBbtHost<'_> {
 
 /// The cite tools fill these in, so they use the same keys as the app and the exports.
 pub(crate) use zn_zport::bbt_rpc::fill_stored_citation_keys;
+pub use zn_zport::bbt_rpc::get_key_infos;
 
 const REGULAR_ITEM_FILTER: &str =
     "i.parent_key IS NULL AND i.item_type NOT IN ('note', 'attachment', 'annotation')";
