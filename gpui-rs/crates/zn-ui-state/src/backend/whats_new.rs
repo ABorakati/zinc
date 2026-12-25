@@ -403,6 +403,7 @@ mod tests {
         );
 
         let all_releases = parse_changelog_releases(CHANGELOG_MD, usize::MAX);
+        // Not from `releases`: every newer release pushes 0.7.0 further out of the recent ones.
         let v070 = all_releases
             .iter()
             .find(|r| r.version == "0.7.0")
