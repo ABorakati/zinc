@@ -6,6 +6,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-25
+
 ### Added
 - **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
 - **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB). Downloaded recognition models now use the graphics card when available and fall back to the processor automatically.
@@ -1018,7 +1020,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/ABorakati/zinc/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/ABorakati/zinc/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/ABorakati/zinc/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/ABorakati/zinc/compare/v0.8.0...v0.8.1
