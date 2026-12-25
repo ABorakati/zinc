@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui::{
     Context, Div, EntityId, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, div,
@@ -7,12 +7,12 @@ use gpui::{
 };
 use zn_db::db::tags::remove_tags;
 use zn_ui_state::{
-    ActiveDialog, BulkFieldEditMode, CitationCopy, ItemDetail, LibraryView, MenuAction,
-    SharedFieldValue, ToastKind,
+    ActiveDialog, BulkFieldEditMode, CitationCopy, ItemDetail, ItemSummary, LibraryView,
+    MenuAction, SharedFieldValue, ToastKind,
 };
 use zn_ui_theme::bidi::{auto_bidi, is_rtl};
 use zn_ui_theme::{
-    ButtonVariant, ThemeTokens, button, collection_folder_color, icon, icon_button,
+    ButtonVariant, ThemeTokens, button, collection_folder_color, format_number, icon, icon_button,
     item_type_icon, item_type_label, parse_hex_color, with_alpha,
 };
 
@@ -705,6 +705,9 @@ const BATCH_EDIT_FIELDS: &[(&str, &str)] = &[
     ("extra", "Extra"),
 ];
 
+/// Titles listed under **Selected items**: a row for each of thousands would be built at every redraw.
+const LISTED_ITEMS: usize = 100;
+
 /// Lightweight UI-only state for the inline batch editor, stored per `ItemPaneView` entity id.
 /// Holds only plain data (never GPUI `Entity` handles or subscriptions), so it is safe on
 /// single-threaded `wasm32-unknown-unknown` and across multiple test `App` lifetimes.
@@ -1160,6 +1163,9 @@ pub fn render_multi_select(
     ) = {
         let state = view.state.read(cx);
         let keys = state.selected_keys.clone();
+        // One lookup per selected key: searching the list for each froze Zinc after "select all".
+        let by_key: HashMap<&str, &ItemSummary> =
+            state.items.iter().map(|i| (i.key.as_str(), i)).collect();
         let mut type_map: BTreeMap<String, usize> = BTreeMap::new();
         let mut min_y: Option<i64> = None;
         let mut max_y: Option<i64> = None;
@@ -1168,11 +1174,13 @@ pub fn render_multi_select(
 
         let items: Vec<(String, String, String)> = keys
             .iter()
-            .map(|k| {
-                if !state.is_key_unread_in_list(k) {
+            .enumerate()
+            .filter_map(|(at, k)| {
+                let item = by_key.get(k.as_str());
+                if !state.key_is_unread(k, item.map_or("", |i| &i.date_added)) {
                     read_cnt += 1;
                 }
-                if let Some(item) = state.items.iter().find(|i| &i.key == k) {
+                if let Some(item) = item {
                     *type_map.entry(item.item_type.clone()).or_insert(0) += 1;
                     if let Some(y) = item.year {
                         min_y = Some(min_y.map_or(y, |m| m.min(y)));
@@ -1185,15 +1193,17 @@ pub fn render_multi_select(
                     {
                         starred_cnt += 1;
                     }
-                    let title = if item.title.trim().is_empty() {
-                        "Untitled".to_owned()
-                    } else {
-                        item.title.clone()
-                    };
-                    (k.clone(), item.item_type.clone(), title)
+                    (at < LISTED_ITEMS).then(|| {
+                        let title = if item.title.trim().is_empty() {
+                            "Untitled".to_owned()
+                        } else {
+                            item.title.clone()
+                        };
+                        (k.clone(), item.item_type.clone(), title)
+                    })
                 } else {
                     *type_map.entry("document".into()).or_insert(0) += 1;
-                    (k.clone(), "document".to_owned(), k.clone())
+                    (at < LISTED_ITEMS).then(|| (k.clone(), "document".to_owned(), k.clone()))
                 }
             })
             .collect();
@@ -1828,7 +1838,20 @@ pub fn render_multi_select(
                                         .when(rtl, |d| d.text_right())
                                         .child(display_title),
                                 )
-                        })),
+                        }))
+                        .when(count > LISTED_ITEMS, |d| {
+                            d.child(
+                                div()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .text_size(px(12. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(
+                                        "and {} more",
+                                        format_number((count - LISTED_ITEMS) as i64)
+                                    )),
+                            )
+                        }),
                 ),
         )
 }

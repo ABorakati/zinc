@@ -12,6 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 - **Opening Zinc:** the window opens about a second sooner if you have downloaded the AI search model. Zinc waited for the graphics card first, and stopped answering for a few seconds when the download finished.
 - **Grouping by date added or modified:** the list no longer shows the same month many times while your library loads, in search results of several collections, or after you delete a paper.
+- **Selecting a large library:** Zinc stops answering for a shorter time when you select thousands of papers. The item pane lists the first 100 of them.
 - **AI search and long PDFs:** preparing long PDFs for AI search now stays on the graphics card. Before, it failed there, and AI search used the slower processor until you restarted Zinc.
 
 ## [0.9.2] - 2026-12-25
