@@ -3,7 +3,9 @@
 //!
 //! Both views are pure GPUI + `ThemeTokens` and compile cleanly on desktop and `wasm32`.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 use gpui::{
     Anchor, AnyElement, AnyView, App, AppContext, AsyncApp, Context, CursorStyle, Entity,
@@ -78,11 +80,7 @@ pub struct EdgeCiteHandleView {
 }
 
 impl EdgeCiteHandleView {
-    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&state, |_this, _state, cx| {
-            zn_ui_theme::hot_call(|| cx.notify());
-        })
-        .detach();
+    pub fn new(state: Entity<AppState>, _cx: &mut Context<Self>) -> Self {
         Self { state }
     }
 }
@@ -1648,6 +1646,88 @@ pub struct EdgeCiteSidebarView {
     cached_matches: Vec<ItemSummary>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EdgeCiteSidebarObserveSnapshot {
+    is_open: bool,
+    focus_on_open: bool,
+    effective_format: UniversalCiteFormat,
+    sidebar_width_bits: u32,
+    pinned: bool,
+    cite_style: String,
+    latex_command: String,
+    items_rev: u64,
+    items_len: usize,
+    cite_engine: CiteEngine,
+    cite_preview_sample: CitePreviewSample,
+    cite_preview_pending: bool,
+    cite_preview_hash: u64,
+    default_format: UniversalCiteFormat,
+    hotkey_enabled: bool,
+    hotkey: String,
+    edge_tab_enabled: bool,
+    theme_sig: u64,
+}
+
+impl EdgeCiteSidebarObserveSnapshot {
+    fn from_state(st: &AppState, theme: Option<&ThemeTokens>) -> Self {
+        let is_open = st.edge_cite_sidebar_open;
+        let focus_on_open = st.edge_cite_sidebar_focus_on_open;
+        let effective_format = st.effective_universal_picker_format();
+        if !is_open {
+            return Self {
+                is_open: false,
+                focus_on_open,
+                effective_format,
+                sidebar_width_bits: 0,
+                pinned: false,
+                cite_style: String::new(),
+                latex_command: String::new(),
+                items_rev: 0,
+                items_len: 0,
+                cite_engine: CiteEngine::default(),
+                cite_preview_sample: CitePreviewSample::default(),
+                cite_preview_pending: false,
+                cite_preview_hash: 0,
+                default_format: UniversalCiteFormat::default(),
+                hotkey_enabled: false,
+                hotkey: String::new(),
+                edge_tab_enabled: false,
+                theme_sig: 0,
+            };
+        }
+        let cite_preview_hash = match st.cite_preview_active.as_ref() {
+            Some(out) => {
+                let mut h = DefaultHasher::new();
+                out.citation.hash(&mut h);
+                out.bibliography.hash(&mut h);
+                out.error.hash(&mut h);
+                h.finish()
+            }
+            None => 0,
+        };
+        Self {
+            is_open: true,
+            focus_on_open,
+            effective_format,
+            sidebar_width_bits: st.edge_cite_sidebar_width.to_bits(),
+            pinned: st.universal_picker_pinned,
+            cite_style: st.cite_style.clone(),
+            latex_command: st.universal_picker_latex_command.clone(),
+            items_rev: st.list_rows_revision(),
+            items_len: st.items.len(),
+            cite_engine: st.cite_engine,
+            cite_preview_sample: st.cite_preview_sample,
+            cite_preview_pending: st.cite_preview_pending,
+            cite_preview_hash,
+            default_format: st.universal_picker_default_format,
+            hotkey_enabled: st.universal_picker_hotkey_enabled,
+            hotkey: st.universal_picker_hotkey.clone(),
+            edge_tab_enabled: st.universal_picker_edge_tab_enabled,
+            theme_sig: crate::sidebar::hash_theme_sig(st, theme),
+        }
+    }
+}
+
 impl EdgeCiteSidebarView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -1668,25 +1748,31 @@ impl EdgeCiteSidebarView {
             )
         };
 
-        cx.observe(&state, |this, state_entity, cx| {
+        let mut last_snapshot = EdgeCiteSidebarObserveSnapshot::from_state(
+            state.read(cx),
+            cx.try_global::<ThemeTokens>(),
+        );
+        cx.observe(&state, move |this, state_entity, cx| {
             zn_ui_theme::hot_call(|| {
-                let (effective_fmt, is_open, focus_on_open) = {
-                    let st = state_entity.read(cx);
-                    (
-                        st.effective_universal_picker_format(),
-                        st.edge_cite_sidebar_open,
-                        st.edge_cite_sidebar_focus_on_open,
-                    )
-                };
-                if this.format != effective_fmt {
-                    this.format = effective_fmt;
+                let next = EdgeCiteSidebarObserveSnapshot::from_state(
+                    state_entity.read(cx),
+                    cx.try_global::<ThemeTokens>(),
+                );
+                if this.format != next.effective_format {
+                    this.format = next.effective_format;
                 }
-                if is_open && !this.was_open {
-                    this.needs_input_focus = focus_on_open;
+                if next.is_open && !this.was_open {
+                    this.needs_input_focus = next.focus_on_open;
                     this.copied_flash = None;
                 }
-                this.was_open = is_open;
-                cx.notify();
+                this.was_open = next.is_open;
+                if next != last_snapshot {
+                    let should_notify = next.is_open || last_snapshot.is_open;
+                    last_snapshot = next;
+                    if should_notify {
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();

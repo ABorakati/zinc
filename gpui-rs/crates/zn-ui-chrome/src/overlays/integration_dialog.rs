@@ -4,7 +4,9 @@
 //! - `"bibliography"`: Edit Bibliography summary and entry omit/include review.
 
 use std::cmp::Reverse;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
@@ -12,8 +14,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use zn_ui_state::{
-    ActiveDialog, AppState, ItemSummary, UNIVERSAL_CITE_DIALOG_KIND, UniversalCiteFormat,
-    UniversalCiteItem, format_latex_cluster, format_pandoc_cluster, format_scannable_cluster,
+    ActiveDialog, AppState, CiteEngine, CitePreviewSample, ItemSummary, UNIVERSAL_CITE_DIALOG_KIND,
+    UniversalCiteFormat, UniversalCiteItem, format_latex_cluster, format_pandoc_cluster,
+    format_scannable_cluster,
 };
 use zn_ui_theme::{
     ButtonVariant, TextInputEvent, ThemeTokens, WhenExt, WindowDragState, ZnTextInput, button,
@@ -330,6 +333,113 @@ pub struct IntegrationDialogView {
     window_drag: WindowDragState,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IntegrationDialogObserveSnapshot {
+    open_dialog_sig: Option<u64>,
+    cite_style: String,
+    effective_format: UniversalCiteFormat,
+    universal_pinned: bool,
+    universal_app_name_hash: u64,
+    universal_latex_command: String,
+    items_rev: u64,
+    items_len: usize,
+    library_id: i64,
+    cite_engine: CiteEngine,
+    cite_preview_sample: CitePreviewSample,
+    cite_preview_pending: bool,
+    cite_preview_hash: u64,
+    default_format: UniversalCiteFormat,
+    hotkey_enabled: bool,
+    hotkey: String,
+    edge_tab_enabled: bool,
+    last_toast_hash: u64,
+    theme_sig: u64,
+}
+
+impl IntegrationDialogObserveSnapshot {
+    fn from_state(st: &AppState, theme: Option<&ThemeTokens>) -> Self {
+        let open_dialog_sig = match st.open_dialog.as_ref() {
+            Some(ActiveDialog::IntegrationDialog(p)) => {
+                let mut h = DefaultHasher::new();
+                p.id.hash(&mut h);
+                p.secret.hash(&mut h);
+                p.kind.hash(&mut h);
+                p.payload.to_string().hash(&mut h);
+                Some(h.finish())
+            }
+            _ => None,
+        };
+        if open_dialog_sig.is_none() {
+            return Self {
+                open_dialog_sig: None,
+                cite_style: String::new(),
+                effective_format: UniversalCiteFormat::default(),
+                universal_pinned: false,
+                universal_app_name_hash: 0,
+                universal_latex_command: String::new(),
+                items_rev: 0,
+                items_len: 0,
+                library_id: 0,
+                cite_engine: CiteEngine::default(),
+                cite_preview_sample: CitePreviewSample::default(),
+                cite_preview_pending: false,
+                cite_preview_hash: 0,
+                default_format: UniversalCiteFormat::default(),
+                hotkey_enabled: false,
+                hotkey: String::new(),
+                edge_tab_enabled: false,
+                last_toast_hash: 0,
+                theme_sig: 0,
+            };
+        }
+        let cite_preview_hash = match st.cite_preview_active.as_ref() {
+            Some(out) => {
+                let mut h = DefaultHasher::new();
+                out.citation.hash(&mut h);
+                out.bibliography.hash(&mut h);
+                out.error.hash(&mut h);
+                h.finish()
+            }
+            None => 0,
+        };
+        let universal_app_name_hash = {
+            let mut h = DefaultHasher::new();
+            st.universal_picker_app_name().hash(&mut h);
+            h.finish()
+        };
+        let last_toast_hash = match st.visible_toasts().last() {
+            Some(t) => {
+                let mut h = DefaultHasher::new();
+                t.id.hash(&mut h);
+                t.title.hash(&mut h);
+                h.finish()
+            }
+            None => 0,
+        };
+        Self {
+            open_dialog_sig,
+            cite_style: st.cite_style.clone(),
+            effective_format: st.effective_universal_picker_format(),
+            universal_pinned: st.universal_picker_pinned,
+            universal_app_name_hash,
+            universal_latex_command: st.universal_picker_latex_command.clone(),
+            items_rev: st.list_rows_revision(),
+            items_len: st.items.len(),
+            library_id: st.library_id,
+            cite_engine: st.cite_engine,
+            cite_preview_sample: st.cite_preview_sample,
+            cite_preview_pending: st.cite_preview_pending,
+            cite_preview_hash,
+            default_format: st.universal_picker_default_format,
+            hotkey_enabled: st.universal_picker_hotkey_enabled,
+            hotkey: st.universal_picker_hotkey.clone(),
+            edge_tab_enabled: st.universal_picker_edge_tab_enabled,
+            last_toast_hash,
+            theme_sig: crate::sidebar::hash_theme_sig(st, theme),
+        }
+    }
+}
+
 impl IntegrationDialogView {
     pub fn new(state: Entity<AppState>, standalone: bool, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
@@ -337,8 +447,26 @@ impl IntegrationDialogView {
         let style_picker =
             StandaloneStylePickerState::new(|this: &mut Self, cx| this.handle_escape(cx), cx);
 
-        cx.observe(&state, |this, state_entity, cx| {
+        let mut last_snapshot = IntegrationDialogObserveSnapshot::from_state(
+            state.read(cx),
+            cx.try_global::<ThemeTokens>(),
+        );
+        cx.observe(&state, move |this, state_entity, cx| {
             zn_ui_theme::hot_call(|| {
+                let next = IntegrationDialogObserveSnapshot::from_state(
+                    state_entity.read(cx),
+                    cx.try_global::<ThemeTokens>(),
+                );
+                if next == last_snapshot {
+                    return;
+                }
+                let was_open = last_snapshot.open_dialog_sig.is_some();
+                let is_open = next.open_dialog_sig.is_some();
+                last_snapshot = next;
+                if !is_open && !was_open {
+                    return;
+                }
+
                 if let Some(ActiveDialog::IntegrationDialog(pending_dlg)) =
                     state_entity.read(cx).open_dialog.clone()
                 {
@@ -823,6 +951,24 @@ pub(crate) struct IntegrationDialogState {
     pub browser_items: Vec<ItemSummary>,
     pub browser_collection_members: HashMap<String, HashSet<String>>,
     pub browser_loaded_library_id: Option<i64>,
+    /// Monotonic revisions bumped whenever library rank or browser items change.
+    library_rank_rev: u64,
+    browser_items_rev: u64,
+    /// Cached filtered citation picker matches (`render_integration_citation`).
+    cached_cite_query: String,
+    cached_cite_items_rev: u64,
+    cached_cite_items_len: usize,
+    cached_cite_notes_only: bool,
+    cached_cite_rank_rev: u64,
+    cached_cite_matches: Vec<ItemSummary>,
+    /// Cached filtered library browser matches (`PickerMode::Library`).
+    cached_browser_query: String,
+    cached_browser_items_rev: u64,
+    cached_browser_items_len: usize,
+    cached_browser_library_id: Option<i64>,
+    cached_browser_col_key: Option<String>,
+    cached_browser_notes_only: bool,
+    cached_browser_matches: Vec<ItemSummary>,
     /// Cached live formatted citation preview (`#5916`).
     pub preview_signature: Option<String>,
     pub preview_text: Option<String>,
@@ -1104,6 +1250,21 @@ impl IntegrationDialogState {
             browser_items: Vec::new(),
             browser_collection_members: HashMap::new(),
             browser_loaded_library_id: None,
+            library_rank_rev: 0,
+            browser_items_rev: 0,
+            cached_cite_query: String::new(),
+            cached_cite_items_rev: u64::MAX,
+            cached_cite_items_len: usize::MAX,
+            cached_cite_notes_only: false,
+            cached_cite_rank_rev: u64::MAX,
+            cached_cite_matches: Vec::new(),
+            cached_browser_query: String::new(),
+            cached_browser_items_rev: u64::MAX,
+            cached_browser_items_len: usize::MAX,
+            cached_browser_library_id: None,
+            cached_browser_col_key: None,
+            cached_browser_notes_only: false,
+            cached_browser_matches: Vec::new(),
             preview_signature: None,
             preview_text: None,
             locator_input,
@@ -1220,6 +1381,14 @@ impl IntegrationDialogState {
                 self.browser_collection_members.clear();
                 self.browser_loaded_library_id = None;
                 self.selected_browser_collection_key = None;
+                self.library_rank_rev = self.library_rank_rev.wrapping_add(1);
+                self.browser_items_rev = self.browser_items_rev.wrapping_add(1);
+                self.cached_cite_items_rev = u64::MAX;
+                self.cached_cite_items_len = usize::MAX;
+                self.cached_cite_matches.clear();
+                self.cached_browser_items_rev = u64::MAX;
+                self.cached_browser_items_len = usize::MAX;
+                self.cached_browser_matches.clear();
                 self.preview_signature = None;
                 self.preview_text = None;
                 {
@@ -1541,6 +1710,7 @@ impl IntegrationDialogState {
             &self.cited_keys_from_doc,
             &self.cluster,
         );
+        self.library_rank_rev = self.library_rank_rev.wrapping_add(1);
     }
 
     fn refresh_library_rank_counts(&mut self, state: &Entity<AppState>, cx: &App) {
@@ -1555,6 +1725,7 @@ impl IntegrationDialogState {
             &self.cited_keys_from_doc,
             &self.cluster,
         );
+        self.library_rank_rev = self.library_rank_rev.wrapping_add(1);
     }
 
     fn ensure_library_browser_loaded(&mut self, state: &Entity<AppState>, cx: &App) {
@@ -1569,6 +1740,7 @@ impl IntegrationDialogState {
         self.browser_collections = collections;
         self.browser_collection_members = members;
         self.browser_items = items;
+        self.browser_items_rev = self.browser_items_rev.wrapping_add(1);
     }
 
     fn remove_cluster_item(&mut self, idx: usize, cx: &mut Context<IntegrationDialogView>) {
@@ -2131,20 +2303,33 @@ impl IntegrationDialogView {
             PickerMode::Citations => {}
         }
         let notes_only = self.integration_dialog.is_note;
-        let matches: Vec<ItemSummary> = if mode == PickerMode::Citations {
+        if mode == PickerMode::Citations {
             let st = self.state.read(cx);
-            let filtered = filter_library_items(&st.items, &query, notes_only);
-            prioritize_items_by_library_rank(
-                &filtered,
-                &self.integration_dialog.ranked_libraries,
-                &self.integration_dialog.item_library_map,
-            )
-            .into_iter()
-            .cloned()
-            .collect()
-        } else {
-            Vec::new()
-        };
+            let items_rev = st.list_rows_revision();
+            let items_len = st.items.len();
+            let rank_rev = self.integration_dialog.library_rank_rev;
+            if self.integration_dialog.cached_cite_items_rev != items_rev
+                || self.integration_dialog.cached_cite_items_len != items_len
+                || self.integration_dialog.cached_cite_notes_only != notes_only
+                || self.integration_dialog.cached_cite_rank_rev != rank_rev
+                || self.integration_dialog.cached_cite_query != query
+            {
+                let filtered = filter_library_items(&st.items, &query, notes_only);
+                self.integration_dialog.cached_cite_matches = prioritize_items_by_library_rank(
+                    &filtered,
+                    &self.integration_dialog.ranked_libraries,
+                    &self.integration_dialog.item_library_map,
+                )
+                .into_iter()
+                .cloned()
+                .collect();
+                self.integration_dialog.cached_cite_query.clone_from(&query);
+                self.integration_dialog.cached_cite_items_rev = items_rev;
+                self.integration_dialog.cached_cite_items_len = items_len;
+                self.integration_dialog.cached_cite_notes_only = notes_only;
+                self.integration_dialog.cached_cite_rank_rev = rank_rev;
+            }
+        }
 
         let subtitle = if is_universal {
             let style = if self.integration_dialog.citation_style_label.is_empty() {
@@ -2708,7 +2893,7 @@ impl IntegrationDialogView {
                     .p(px(4.))
                     .pr(px(10.));
 
-                if matches.is_empty() {
+                if self.integration_dialog.cached_cite_matches.is_empty() {
                     list = list.child(
                         div()
                             .px(px(10.))
@@ -2722,7 +2907,12 @@ impl IntegrationDialogView {
                             }),
                     );
                 } else {
-                    for (idx, item) in matches.iter().enumerate() {
+                    for (idx, item) in self
+                        .integration_dialog
+                        .cached_cite_matches
+                        .iter()
+                        .enumerate()
+                    {
                         let already_added = self
                             .integration_dialog
                             .cluster
@@ -3224,24 +3414,42 @@ impl IntegrationDialogView {
                     );
                 }
 
-                // Right column: items in the selected library / collection
-                let member_set = selected_col_key.as_deref().and_then(|k| {
-                    self.integration_dialog
-                        .browser_collection_members
-                        .get(k)
-                });
-                let scoped_items: Vec<ItemSummary> = self
-                    .integration_dialog
-                    .browser_items
-                    .iter()
-                    .filter(|item| member_set.is_none_or(|m| m.contains(&item.key)))
+                // Right column: items in the selected library / collection (cached across frames)
+                let browser_items_rev = self.integration_dialog.browser_items_rev;
+                let browser_items_len = self.integration_dialog.browser_items.len();
+                let browser_lib_id = self.integration_dialog.browser_loaded_library_id;
+                if self.integration_dialog.cached_browser_items_rev != browser_items_rev
+                    || self.integration_dialog.cached_browser_items_len != browser_items_len
+                    || self.integration_dialog.cached_browser_library_id != browser_lib_id
+                    || self.integration_dialog.cached_browser_col_key != selected_col_key
+                    || self.integration_dialog.cached_browser_notes_only != notes_only
+                    || self.integration_dialog.cached_browser_query != query
+                {
+                    let member_set = selected_col_key.as_deref().and_then(|k| {
+                        self.integration_dialog
+                            .browser_collection_members
+                            .get(k)
+                    });
+                    self.integration_dialog.cached_browser_matches = filter_library_items_scoped(
+                        &self.integration_dialog.browser_items,
+                        &query,
+                        notes_only,
+                        member_set,
+                    )
+                    .into_iter()
                     .cloned()
                     .collect();
-                let lib_matches: Vec<ItemSummary> =
-                    filter_library_items(&scoped_items, &query, notes_only)
-                        .into_iter()
-                        .cloned()
-                        .collect();
+                    self.integration_dialog
+                        .cached_browser_query
+                        .clone_from(&query);
+                    self.integration_dialog.cached_browser_items_rev = browser_items_rev;
+                    self.integration_dialog.cached_browser_items_len = browser_items_len;
+                    self.integration_dialog.cached_browser_library_id = browser_lib_id;
+                    self.integration_dialog
+                        .cached_browser_col_key
+                        .clone_from(&selected_col_key);
+                    self.integration_dialog.cached_browser_notes_only = notes_only;
+                }
 
                 let mut right_col = div()
                     .id("integration-library-browser-right")
@@ -3264,7 +3472,7 @@ impl IntegrationDialogView {
                     ))
                     .p(px(4.));
 
-                if lib_matches.is_empty() {
+                if self.integration_dialog.cached_browser_matches.is_empty() {
                     right_col = right_col.child(
                         div()
                             .px(px(10.))
@@ -3278,7 +3486,12 @@ impl IntegrationDialogView {
                             }),
                     );
                 } else {
-                    for (idx, item) in lib_matches.iter().enumerate() {
+                    for (idx, item) in self
+                        .integration_dialog
+                        .cached_browser_matches
+                        .iter()
+                        .enumerate()
+                    {
                         let already_added = self
                             .integration_dialog
                             .cluster
@@ -5116,6 +5329,15 @@ pub(crate) fn filter_library_items<'a>(
     query: &str,
     notes_only: bool,
 ) -> Vec<&'a ItemSummary> {
+    filter_library_items_scoped(items, query, notes_only, None)
+}
+
+fn filter_library_items_scoped<'a>(
+    items: &'a [ItemSummary],
+    query: &str,
+    notes_only: bool,
+    member_set: Option<&HashSet<String>>,
+) -> Vec<&'a ItemSummary> {
     let tokens: Vec<String> = query
         .split_whitespace()
         .map(|t| t.to_ascii_lowercase())
@@ -5124,6 +5346,11 @@ pub(crate) fn filter_library_items<'a>(
 
     let mut out = Vec::new();
     for item in items {
+        if let Some(m) = member_set
+            && !m.contains(&item.key)
+        {
+            continue;
+        }
         let ty = item.item_type.as_str();
         if notes_only {
             if ty != "note" {

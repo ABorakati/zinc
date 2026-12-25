@@ -44,6 +44,8 @@ pub struct SidebarView {
     searches_section_open: bool,
     groups_section_open: bool,
     split_drag: Option<(f32, f32)>,
+    /// Live collections/tags split fraction during a drag; committed to `AppState` on release.
+    drag_collections_fraction: Option<f32>,
     /// Scroll position, kinetic inertia, and rubber-band stretch of the top pane (Library, Collections, ...).
     scroll: ScrollHandle,
     elastic: ElasticScroll,
@@ -147,6 +149,7 @@ impl SidebarView {
             searches_section_open: true,
             groups_section_open: true,
             split_drag: None,
+            drag_collections_fraction: None,
             scroll: ScrollHandle::new(),
             elastic: ElasticScroll::new(),
             inertia: ScrollInertia::new(),
@@ -657,14 +660,28 @@ impl SidebarView {
         let avail_h = (f32::from(window.viewport_size().height) - 64.0).max(240.0);
         let dy = f32::from(ev.position.y) - start_y;
         let next = (start_frac + dy / avail_h).clamp(0.25, 0.80);
-        self.state.update(cx, |st, cx| {
-            st.collections_fraction = next;
-            cx.notify();
-        });
+        let prev = self
+            .drag_collections_fraction
+            .unwrap_or_else(|| self.state.read(cx).collections_fraction);
+        if (next - prev).abs() <= f32::EPSILON {
+            return;
+        }
+        self.drag_collections_fraction = Some(next);
+        cx.notify();
     }
 
     fn on_split_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.split_drag.take().is_some() {
+        let ended = self.split_drag.take().is_some();
+        if let Some(next) = self.drag_collections_fraction.take() {
+            let prev = self.state.read(cx).collections_fraction;
+            if (next - prev).abs() > f32::EPSILON {
+                self.state.update(cx, |st, cx| {
+                    st.collections_fraction = next;
+                    cx.notify();
+                });
+            }
+        }
+        if ended {
             cx.notify();
         }
     }
@@ -720,7 +737,9 @@ impl SidebarView {
                 collections_section_open: st.collections_section_open,
                 tags_section_open: st.tags_section_open,
                 tags_loading: st.tags_loading,
-                collections_fraction: st.collections_fraction,
+                collections_fraction: self
+                    .drag_collections_fraction
+                    .unwrap_or(st.collections_fraction),
                 show_auto_tags: st.show_auto_tags,
                 duplicate_count: st.duplicate_count,
                 saved_searches: st.saved_searches.clone(),
@@ -845,8 +864,11 @@ impl SidebarView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
-                            let cur_frac = this.state.read(cx).collections_fraction;
+                            let cur_frac = this
+                                .drag_collections_fraction
+                                .unwrap_or_else(|| this.state.read(cx).collections_fraction);
                             this.split_drag = Some((f32::from(ev.position.y), cur_frac));
+                            this.drag_collections_fraction = None;
                             cx.notify();
                         }),
                     )
@@ -3020,7 +3042,7 @@ fn hash_collection_styles(store: &CollectionStyleStore) -> u64 {
     h.finish()
 }
 
-fn hash_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 {
+pub(crate) fn hash_theme_sig(st: &AppState, theme: Option<&ThemeTokens>) -> u64 {
     let mut h = DefaultHasher::new();
     discriminant(&st.theme_mode).hash(&mut h);
     st.system_dark.hash(&mut h);

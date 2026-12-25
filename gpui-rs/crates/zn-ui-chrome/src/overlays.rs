@@ -1,5 +1,8 @@
 use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::mem::discriminant;
 
 use std::path::{Path, PathBuf};
 
@@ -218,31 +221,47 @@ impl OverlayHostView {
                 .with_font_size(13.)
         });
 
-        cx.observe(&state, |this, state_entity, cx| {
+        let (mut last_plugin_ui_rev, mut last_plugin_ui_has_dialog) =
+            read_plugin_ui_status(state.read(cx), u64::MAX, false);
+        let mut last_snapshot = OverlayObserveSnapshot::from_state(
+            state.read(cx),
+            cx.try_global::<ThemeTokens>(),
+            false,
+            last_plugin_ui_rev,
+            last_plugin_ui_has_dialog,
+        );
+        cx.observe(&state, move |this, state_entity, cx| {
             zn_ui_theme::hot_call(|| {
-                let (
-                    dialog,
-                    dup_first_master,
-                    zotero_user,
-                    webdav_url,
-                    tabs_switcher_open,
-                    group_att_open,
-                ) = {
+                let (next, next_plugin_rev, next_plugin_has_dialog, raw_tag, tabs_switcher_open, group_att_open) = {
                     let st = state_entity.read(cx);
+                    let (rev, has_dlg) = read_plugin_ui_status(
+                        st,
+                        last_plugin_ui_rev,
+                        last_plugin_ui_has_dialog,
+                    );
+                    let snap = OverlayObserveSnapshot::from_state(
+                        st,
+                        cx.try_global::<ThemeTokens>(),
+                        this.suppress_integration_dialog,
+                        rev,
+                        has_dlg,
+                    );
+                    let raw_tag = st.open_dialog.as_ref().map(dialog_identity_tag);
                     (
-                        st.open_dialog.clone(),
-                        st.duplicate_groups
-                            .first()
-                            .and_then(|g| g.keys.first().cloned()),
-                        st.service_status
-                            .zotero_username
-                            .clone()
-                            .unwrap_or_default(),
-                        st.service_status.webdav_url.clone().unwrap_or_default(),
+                        snap,
+                        rev,
+                        has_dlg,
+                        raw_tag,
                         st.tabs_switcher_open,
                         st.pending_group_attachment_confirm.is_some(),
                     )
                 };
+                last_plugin_ui_rev = next_plugin_rev;
+                last_plugin_ui_has_dialog = next_plugin_has_dialog;
+                let has_dynamic_dialog = next.dialog_tag.is_some() || next.tabs_switcher_open;
+                let changed = next != last_snapshot;
+                last_snapshot = next;
+
                 if group_att_open && !this.last_group_att_open {
                     this.needs_dialog_focus = true;
                 }
@@ -256,9 +275,22 @@ impl OverlayHostView {
                     this.needs_tabs_switcher_focus = false;
                 }
                 this.last_tabs_switcher_open = tabs_switcher_open;
-                let tag = dialog.as_ref().map(dialog_identity_tag);
-                if this.last_dialog_tag != tag {
-                    this.last_dialog_tag = tag;
+                if this.last_dialog_tag != raw_tag {
+                    let (dialog, dup_first_master, zotero_user, webdav_url) = {
+                        let st = state_entity.read(cx);
+                        (
+                            st.open_dialog.clone(),
+                            st.duplicate_groups
+                                .first()
+                                .and_then(|g| g.keys.first().cloned()),
+                            st.service_status
+                                .zotero_username
+                                .clone()
+                                .unwrap_or_default(),
+                            st.service_status.webdav_url.clone().unwrap_or_default(),
+                        )
+                    };
+                    this.last_dialog_tag = raw_tag;
                     this.sync_status_tick = matches!(dialog, Some(ActiveDialog::SyncStatus))
                         .then(|| redraw_every(std::time::Duration::from_secs(15), cx));
                     match dialog {
@@ -485,6 +517,9 @@ impl OverlayHostView {
                             cx.notify();
                         });
                     }
+                }
+                if !changed && !has_dynamic_dialog {
+                    return;
                 }
                 cx.notify();
             });
@@ -8048,6 +8083,233 @@ fn redraw_every(
             }
         }
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OverlayObserveSnapshot {
+    open_menu_hash: Option<u64>,
+    dialog_tag: Option<String>,
+    tabs_switcher_open: bool,
+    group_att_hash: Option<u64>,
+    visible_toasts_hash: u64,
+    tray_open: bool,
+    notifications_hash: u64,
+    connector_notice_hash: Option<u64>,
+    integrations_busy: Option<String>,
+    plugin_ui_rev: u64,
+    theme_sig: u64,
+}
+
+impl OverlayObserveSnapshot {
+    fn from_state(
+        st: &AppState,
+        theme: Option<&ThemeTokens>,
+        suppress_integration_dialog: bool,
+        plugin_ui_rev: u64,
+        plugin_ui_has_dialog: bool,
+    ) -> Self {
+        let open_menu_hash = st.open_menu.as_ref().map(hash_open_menu);
+        let dialog_tag = match st.open_dialog.as_ref() {
+            Some(ActiveDialog::IntegrationDialog(_)) if suppress_integration_dialog => None,
+            Some(dlg) => Some(dialog_identity_tag(dlg)),
+            None => None,
+        };
+        let tabs_switcher_open = st.tabs_switcher_open;
+        let group_att_hash = st
+            .pending_group_attachment_confirm
+            .as_ref()
+            .map(hash_group_att_confirm);
+        let visible_toasts = st.visible_toasts();
+        let visible_toasts_hash = if visible_toasts.is_empty() {
+            0
+        } else {
+            hash_visible_toasts(visible_toasts)
+        };
+        let tray_open = st.notification_tray_open;
+        let notifications_hash = if tray_open {
+            hash_notifications(&st.notifications)
+        } else {
+            0
+        };
+        let connector_notice_hash = st
+            .connector_setup_notice
+            .as_ref()
+            .map(hash_connector_notice);
+        let integrations_busy = if connector_notice_hash.is_some() || dialog_tag.is_some() {
+            st.integrations_busy.clone()
+        } else {
+            None
+        };
+        let any_visible = open_menu_hash.is_some()
+            || dialog_tag.is_some()
+            || tabs_switcher_open
+            || group_att_hash.is_some()
+            || visible_toasts_hash != 0
+            || tray_open
+            || connector_notice_hash.is_some()
+            || plugin_ui_has_dialog;
+        let theme_sig = if any_visible {
+            crate::sidebar::hash_theme_sig(st, theme)
+        } else {
+            0
+        };
+        Self {
+            open_menu_hash,
+            dialog_tag,
+            tabs_switcher_open,
+            group_att_hash,
+            visible_toasts_hash,
+            tray_open,
+            notifications_hash,
+            connector_notice_hash,
+            integrations_busy,
+            plugin_ui_rev,
+            theme_sig,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_plugin_ui_status(st: &AppState, prev_rev: u64, prev_has_dialog: bool) -> (u64, bool) {
+    let Some(host) = st.try_plugin_ui_host() else {
+        return (prev_rev, prev_has_dialog);
+    };
+    match host.surface_since(prev_rev) {
+        Some(surface) => (
+            surface.revision,
+            surface.request.is_some() || !surface.dialogs.is_empty(),
+        ),
+        None => (prev_rev, prev_has_dialog),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_plugin_ui_status(_st: &AppState, _prev_rev: u64, _prev_has_dialog: bool) -> (u64, bool) {
+    (0, false)
+}
+
+fn hash_menu_items(items: &[PopupMenuItem], h: &mut DefaultHasher) {
+    items.len().hash(h);
+    for it in items {
+        discriminant(it).hash(h);
+        match it {
+            PopupMenuItem::Action {
+                label,
+                icon,
+                shortcut,
+                checked,
+                danger,
+                disabled,
+                action,
+            } => {
+                label.hash(h);
+                icon.hash(h);
+                shortcut.hash(h);
+                checked.hash(h);
+                danger.hash(h);
+                disabled.hash(h);
+                discriminant(action).hash(h);
+            }
+            PopupMenuItem::Heading(text) => text.hash(h),
+            PopupMenuItem::Separator => {}
+        }
+    }
+}
+
+fn hash_open_menu(menu: &OpenMenu) -> u64 {
+    let mut h = DefaultHasher::new();
+    f32::from(menu.position.x).to_bits().hash(&mut h);
+    f32::from(menu.position.y).to_bits().hash(&mut h);
+    menu.width.to_bits().hash(&mut h);
+    menu.highlight.hash(&mut h);
+    hash_menu_items(&menu.items, &mut h);
+    menu.submenus.len().hash(&mut h);
+    for sub in &menu.submenus {
+        sub.parent_index.hash(&mut h);
+        sub.width.to_bits().hash(&mut h);
+        sub.highlight.hash(&mut h);
+        hash_menu_items(&sub.items, &mut h);
+    }
+    h.finish()
+}
+
+fn hash_group_att_confirm(pending: &PendingExternalAttachment) -> u64 {
+    let mut h = DefaultHasher::new();
+    pending.path.hash(&mut h);
+    pending.filename.hash(&mut h);
+    pending.library_name.hash(&mut h);
+    h.finish()
+}
+
+fn hash_update_phase(phase: &UpdateNotificationPhase, h: &mut DefaultHasher) {
+    discriminant(phase).hash(h);
+    match phase {
+        UpdateNotificationPhase::Available {
+            version,
+            manual_only,
+        }
+        | UpdateNotificationPhase::ReadyToRestart {
+            version,
+            manual_only,
+        } => {
+            version.hash(h);
+            manual_only.hash(h);
+        }
+        UpdateNotificationPhase::Downloading {
+            version,
+            received,
+            total,
+        } => {
+            version.hash(h);
+            received.hash(h);
+            total.hash(h);
+        }
+    }
+}
+
+fn hash_visible_toasts(toasts: &[ToastMessage]) -> u64 {
+    let mut h = DefaultHasher::new();
+    toasts.len().hash(&mut h);
+    for t in toasts {
+        t.id.hash(&mut h);
+        t.title.hash(&mut h);
+        t.description.hash(&mut h);
+        discriminant(&t.kind).hash(&mut h);
+        t.update_phase.is_some().hash(&mut h);
+        if let Some(ref phase) = t.update_phase {
+            hash_update_phase(phase, &mut h);
+        }
+        t.action.map(|a| discriminant(&a)).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_notifications(entries: &[NotificationEntry]) -> u64 {
+    let mut h = DefaultHasher::new();
+    entries.len().hash(&mut h);
+    for n in entries {
+        n.id.hash(&mut h);
+        n.is_update.hash(&mut h);
+        n.title.hash(&mut h);
+        n.description.hash(&mut h);
+        discriminant(&n.kind).hash(&mut h);
+        n.update_phase.is_some().hash(&mut h);
+        if let Some(ref phase) = n.update_phase {
+            hash_update_phase(phase, &mut h);
+        }
+        n.created_at_ms.hash(&mut h);
+        n.unread.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn hash_connector_notice(notice: &zn_ui_state::ConnectorSetupNotice) -> u64 {
+    let mut h = DefaultHasher::new();
+    notice.word_missing.hash(&mut h);
+    notice.browser_missing.hash(&mut h);
+    notice.word_available.hash(&mut h);
+    notice.browser_available.hash(&mut h);
+    h.finish()
 }
 
 fn dialog_identity_tag(dialog: &ActiveDialog) -> String {

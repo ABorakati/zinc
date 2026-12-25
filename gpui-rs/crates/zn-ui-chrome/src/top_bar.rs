@@ -77,7 +77,17 @@ pub struct TopBarView {
 
 impl TopBarView {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        let mut last_snapshot =
+            TopBarObserveSnapshot::from_state(state.read(cx), cx.try_global::<ThemeTokens>());
+        cx.observe(&state, move |_, st, cx| {
+            let next =
+                TopBarObserveSnapshot::from_state(st.read(cx), cx.try_global::<ThemeTokens>());
+            if next != last_snapshot {
+                last_snapshot = next;
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             state,
             window_drag: WindowDragState::default(),
@@ -1666,6 +1676,56 @@ impl TopBarView {
 impl Render for TopBarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         hot_call(|| self.render_inner(window, cx))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TopBarObserveSnapshot {
+    show_menubar: bool,
+    active_tab: ActiveTab,
+    all_tabs: Vec<ActiveTab>,
+    pinned_tabs: HashSet<ActiveTab>,
+    extra_library_tabs: Vec<LibraryTabInfo>,
+    active_library_tab_id: Option<String>,
+    tab_split: Option<(SplitTabOrientation, ActiveTab, ActiveTab)>,
+    library_visible: bool,
+    reader_tabs: Vec<ReaderTabInfo>,
+    note_tabs: Vec<NoteTabInfo>,
+    left_open: bool,
+    right_open: bool,
+    active_custom_titlebar: bool,
+    top_chrome_override: Option<TopChromePlatform>,
+    library_read_only: bool,
+    library_read_only_reason: Option<String>,
+    first_run_open: bool,
+    theme_sig: u64,
+}
+
+impl TopBarObserveSnapshot {
+    fn from_state(st: &AppState, theme: Option<&ThemeTokens>) -> Self {
+        Self {
+            show_menubar: st.show_menubar,
+            active_tab: st.active_tab.clone(),
+            all_tabs: st.all_tabs_in_order(),
+            pinned_tabs: st.pinned_tabs.clone(),
+            extra_library_tabs: st.extra_library_tabs.clone(),
+            active_library_tab_id: st.active_library_tab_id.clone(),
+            tab_split: st
+                .tab_split
+                .as_ref()
+                .map(|s| (s.orientation, s.primary.clone(), s.secondary.clone())),
+            library_visible: st.is_tab_visible(&ActiveTab::Library),
+            reader_tabs: st.reader_tabs.clone(),
+            note_tabs: st.note_tabs.clone(),
+            left_open: st.left_open,
+            right_open: st.right_open,
+            active_custom_titlebar: st.active_custom_titlebar,
+            top_chrome_override: st.top_chrome_override,
+            library_read_only: st.library_read_only,
+            library_read_only_reason: st.library_read_only_reason.clone(),
+            first_run_open: matches!(st.open_dialog, Some(ActiveDialog::FirstRun)),
+            theme_sig: crate::sidebar::hash_theme_sig(st, theme),
+        }
     }
 }
 
