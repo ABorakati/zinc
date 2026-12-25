@@ -25,6 +25,7 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 	let h: HarnessHost;
 	let app: App;
 	let tmp: string;
+	let citeProc: Bun.Subprocess | null = null;
 	const picks: Pick[] = [];
 
 	beforeAll(async () => {
@@ -42,6 +43,31 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 				publicationTitle: "Journal of Hepatology",
 			})),
 		});
+		// Start a private zinc-cite-api backed by this test library so doc.addCitation resolves ITEM0001..ITEM0012.
+		const roots = [process.env.CARGO_TARGET_DIR, join(import.meta.dir, "..", "..", "..", "gpui-rs", "target")].filter((x): x is string => !!x);
+		const apiExe = roots.flatMap((r) => ["debug", "release"].map((p) => join(r, p, "zinc-cite-api.exe"))).find((p) => existsSync(p));
+		if (apiExe) {
+			const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("hex");
+			citeProc = Bun.spawn([apiExe, "--port", "0", "--db", dbPath], {
+				env: { ...process.env, ZN_API_TOKEN: token },
+				stdout: "pipe",
+				stderr: "inherit",
+				stdin: "ignore",
+			});
+			const rd = (citeProc.stdout as ReadableStream<Uint8Array>).getReader();
+			let seen = "", url = "";
+			while (!url) {
+				const { value, done } = await rd.read();
+				if (done) break;
+				seen += new TextDecoder().decode(value);
+				url = /listening on (http:\/\/\S+)/.exec(seen)?.[1] ?? "";
+			}
+			rd.releaseLock();
+			if (url) {
+				process.env.ZN_CITE_API = url;
+				process.env.ZN_API_TOKEN = token;
+			}
+		}
 		const cache = join(tmp, "cache");
 		mkdirSync(join(cache, "styles"), { recursive: true });
 		mkdirSync(join(cache, "locales"), { recursive: true });
@@ -57,6 +83,10 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 
 	afterAll(async () => {
 		await h?.stop();
+		if (citeProc) {
+			try { citeProc.kill(); } catch { }
+			await citeProc.exited.catch(() => { });
+		}
 	}, 60_000);
 
 	/** A new document "Alpha (1) and beta (2) and gamma (3) end." + bibliography, Track Changes off. */
@@ -591,8 +621,10 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 			"  $e.Delete(); $ne = $z.CreateEntry('word/document.xml');",
 			"  $sw = New-Object System.IO.StreamWriter($ne.Open()); $sw.Write($xml); $sw.Dispose();",
 			"} finally { $z.Dispose() }",
-		].join(" ");
-		expect(Bun.spawnSync(["pwsh", "-NoProfile", "-Command", ps]).exitCode).toBe(0);
+		].join("\n");
+		const patch30 = Bun.spawnSync(["pwsh", "-NoProfile", "-Command", ps]);
+		if (patch30.exitCode !== 0) throw new Error(new TextDecoder().decode(patch30.stderr));
+		expect(patch30.exitCode).toBe(0);
 
 		await h.call("h.open", { path });
 		const f2 = (await app.readFields())[1]!;
@@ -615,6 +647,265 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 		expect(insBlocks[0]).toContain("(3)");
 		await h.call("h.close");
 	}, 120_000);
+
+	test("30 citations with tracking on, two reviewers, deleted citation, suggested citation and deleted sentence: fast, equal to old route, one undo", async () => {
+		const basePath = join(tmp, "tracked-30-base.docx");
+		await h.call("h.newDoc");
+		for (let i = 0; i < 30; i++) {
+			await h.call("h.type", { text: `Para ${i + 1} claim ` });
+			await app.insertCitation([picks[i % picks.length]!]);
+			await h.call("h.type", { text: " end." });
+			await h.call("h.para");
+		}
+		await app.insertBibliography();
+		await h.call("h.saveAs", { path: basePath });
+		await h.call("h.close");
+
+		// Patch two reviewers' tracked changes directly into word/document.xml:
+		// Alice deletes citation #10 as a whole and deletes a sentence in Para 3;
+		// Bob suggests citation #20 as a whole and inserts a tracked note in Para 15.
+		const ps = [
+			"Add-Type -AssemblyName System.IO.Compression.FileSystem;",
+			`$z = [System.IO.Compression.ZipFile]::Open('${basePath.replace(/'/g, "''")}', 'Update');`,
+			"try {",
+			"  $e = $z.GetEntry('word/document.xml');",
+			"  $sr = New-Object System.IO.StreamReader($e.Open()); $xml = $sr.ReadToEnd(); $sr.Dispose();",
+			"  $runRe = [regex]'<w:r\\b[^>]*>(?:(?!</w:r>)[\\s\\S])*?</w:r>';",
+			"  $matches = $runRe.Matches($xml);",
+			"  $fields = New-Object System.Collections.Generic.List[object];",
+			"  $depth = 0; $open = -1; $code = ''; $inRes = $false;",
+			"  foreach ($m in $matches) {",
+			"    $b = $m.Value;",
+			"    if ($b -match 'w:fldCharType=\"begin\"') { if ($depth -eq 0) { $open = $m.Index; $code = ''; $inRes = $false }; $depth++ }",
+			"    elseif ($b -match 'w:fldCharType=\"separate\"') { if ($depth -eq 1) { $inRes = $true } }",
+			"    elseif ($b -match 'w:fldCharType=\"end\"') { $depth--; if ($depth -eq 0 -and $open -ge 0) { if ($code -match 'ZOTERO_ITEM') { $fields.Add(@{s=$open; e=($m.Index + $m.Length)}) }; $open = -1 } }",
+			"    elseif ($depth -eq 1 -and -not $inRes) { foreach ($im in [regex]::Matches($b, '<w:instrText[^>]*>([\\s\\S]*?)</w:instrText>')) { $code += $im.Groups[1].Value } }",
+			"  }",
+			"  if ($fields.Count -ne 30) { throw ('expected 30 item fields, got ' + $fields.Count) }",
+			"  # Wrap field #20 (index 19) as Bob's tracked insertion first (higher offset)",
+			"  $f20 = $fields[19]; $seg20 = $xml.Substring($f20.s, $f20.e - $f20.s);",
+			"  $ins20 = '<w:ins w:id=\"920\" w:author=\"Bob\" w:date=\"2026-01-12T10:30:00Z\">' + $seg20 + '</w:ins>';",
+			"  $xml = $xml.Substring(0, $f20.s) + $ins20 + $xml.Substring($f20.e);",
+			"  # Wrap field #10 (index 9) as Alice's tracked deletion",
+			"  $f10 = $fields[9]; $seg10 = $xml.Substring($f10.s, $f10.e - $f10.s);",
+			"  $seg10 = $seg10 -replace '<w:instrText\\b','<w:delInstrText' -replace '</w:instrText>','</w:delInstrText>' -replace '<w:t\\b','<w:delText' -replace '</w:t>','</w:delText>';",
+			"  $del10 = '<w:del w:id=\"910\" w:author=\"Alice\" w:date=\"2026-01-11T09:00:00Z\">' + $seg10 + '</w:del>';",
+			"  $xml = $xml.Substring(0, $f10.s) + $del10 + $xml.Substring($f10.e);",
+			"  # Alice's deleted sentence and Bob's inserted note (inserted before the paragraph's run, outside <w:r>)",
+			"  $xml = ([regex]'(<w:r\\b[^>]*>(?:(?!</w:r>)[\\s\\S])*?Para 3 claim (?:(?!</w:r>)[\\s\\S])*?</w:r>)').Replace($xml, '<w:del w:id=\"911\" w:author=\"Alice\" w:date=\"2026-01-11T09:05:00Z\"><w:r><w:delText xml:space=\"preserve\">Deleted sentence. </w:delText></w:r></w:del>$1', 1);",
+			"  $xml = ([regex]'(<w:r\\b[^>]*>(?:(?!</w:r>)[\\s\\S])*?Para 15 claim (?:(?!</w:r>)[\\s\\S])*?</w:r>)').Replace($xml, '<w:ins w:id=\"921\" w:author=\"Bob\" w:date=\"2026-01-12T10:35:00Z\"><w:r><w:t xml:space=\"preserve\">Bob note. </w:t></w:r></w:ins>$1', 1);",
+			"  $e.Delete(); $ne = $z.CreateEntry('word/document.xml');",
+			"  $sw = New-Object System.IO.StreamWriter($ne.Open(), (New-Object Text.UTF8Encoding($false))); $sw.Write($xml); $sw.Dispose();",
+			"} finally { $z.Dispose() }",
+		].join("\n");
+		const patch30 = Bun.spawnSync(["pwsh", "-NoProfile", "-Command", ps]);
+		if (patch30.exitCode !== 0) throw new Error(new TextDecoder().decode(patch30.stderr));
+		expect(patch30.exitCode).toBe(0);
+
+		const copy1 = join(tmp, "tracked-30-fast.docx");
+		const copy2 = join(tmp, "tracked-30-old.docx");
+		const copy3 = join(tmp, "tracked-30-undo.docx");
+		cpSync(basePath, copy1);
+		cpSync(basePath, copy2);
+		cpSync(basePath, copy3);
+
+		// 1. Fast route with tracking ON
+		await h.call("h.open", { path: copy1 });
+		await h.call("h.track", { on: true });
+		const { pos: pos1 } = await h.call<{ pos: number }>("doc.locate", { afterText: "Para 5 claim " });
+		await h.call("h.cursor", { start: pos1 });
+		let addRes: { ok?: boolean; reason?: string } | undefined;
+		const fastHost = {
+			call: async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+				const r = await h.call<T>(m, p);
+				if (m === "doc.addCitation") addRes = r as { ok?: boolean; reason?: string };
+				return r;
+			},
+			on: h.on.bind(h),
+		};
+		const fastApp = new App(fastHost);
+		await fastApp.init();
+		await fastApp.insertCitation([picks[11]!]);
+		expect(addRes).toMatchObject({ ok: true });
+		const fastFields = await app.readFields({ checkTracked: true });
+		const fastTexts = fastFields.map((f) => `${f.kind}:${f.text}`);
+		const fastXml = (await h.call<{ xml: string }>("h.docXml")).xml;
+		expect(fastFields.filter((f) => f.kind === "item").length).toBe(30); // 30 - 1 deleted + 1 inserted = 30
+		expect((await app.refreshAll()).updated).toBe(0);
+		// Bob's suggested citation kept its author & date and was renumbered cleanly; Alice's deleted citation & sentence stayed.
+		const bobIns = [...fastXml.matchAll(/<w:ins\b[^>]*w:author="Bob"[^>]*>[\s\S]*?<\/w:ins>/g)].map((m) => m[0]);
+		expect(bobIns.some((b) => b.includes('w:date="2026-01-12T10:30:00Z"') && b.includes("ZOTERO_ITEM"))).toBe(true);
+		expect(fastXml).toContain("Deleted sentence.");
+		expect((await revisions()).every((r) => !/CSL_CITATION|ZOTERO_ITEM|ZOTERO_BIBL|citationID/.test(r.text))).toBe(true);
+		await h.call("h.close");
+
+		// 2. Old route on identical copy: texts and field count must match
+		await h.call("h.open", { path: copy2 });
+		await h.call("h.track", { on: true });
+		const { pos: pos2 } = await h.call<{ pos: number }>("doc.locate", { afterText: "Para 5 claim " });
+		await h.call("h.cursor", { start: pos2 });
+		const oldHost = {
+			call: async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+				if (m === "doc.addCitation" || m === "doc.prepare" || m === "doc.cancelPrepare") throw new Error("unknown method: " + m);
+				return h.call<T>(m, p);
+			},
+			on: h.on.bind(h),
+		};
+		const oldApp = new App(oldHost);
+		await oldApp.init();
+		await oldApp.insertCitation([picks[11]!]);
+		const oldFields = await app.readFields({ checkTracked: true });
+		expect(fastTexts).toEqual(oldFields.map((f) => `${f.kind}:${f.text}`));
+		await h.call("h.close");
+
+		// 3. Single undo restores exact pre-insert state
+		await h.call("h.open", { path: copy3 });
+		await h.call("h.track", { on: true });
+		const { pos: pos3 } = await h.call<{ pos: number }>("doc.locate", { afterText: "Para 5 claim " });
+		await h.call("h.cursor", { start: pos3 });
+		const beforeUndoFields = (await app.readFields({ checkTracked: true })).map((f) => `${f.kind}:${f.text}`);
+		const beforeUndoRevs = await revisions();
+		const undoApp = new App(h);
+		await undoApp.init();
+		await undoApp.insertCitation([picks[11]!]);
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		expect((await app.readFields({ checkTracked: true })).map((f) => `${f.kind}:${f.text}`)).toEqual(beforeUndoFields);
+		expect(await revisions()).toEqual(beforeUndoRevs);
+		await h.call("h.close");
+	}, 240_000);
+
+	test("deleted citation in a footnote and deleted citation in body before cursor: fast, equal to old route, one undo", async () => {
+		const basePath = join(tmp, "tracked-fn-body-del.docx");
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Alpha " });
+		await app.insertCitation([picks[0]!]);
+		await h.call("h.type", { text: " beta " });
+		await app.insertCitation([picks[1]!]);
+		await h.call("h.type", { text: " noteAnchor" });
+		await h.call("h.noteAdd", { story: "fn" });
+		await h.call("h.noteSelect", { story: "fn", n: 1, at: "end" });
+		await h.call("h.type", { text: "FnA " });
+		await app.insertCitation([picks[2]!]);
+		await h.call("h.noteSelect", { story: "fn", n: 1, at: "end" });
+		await h.call("h.type", { text: " FnB " });
+		await app.insertCitation([picks[3]!]);
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " gamma " });
+		await app.insertCitation([picks[4]!]);
+		await h.call("h.para");
+		await app.insertBibliography();
+
+		// Delete body citation #2 and footnote citation #1 with Track Changes on.
+		const init = await app.readFields();
+		const bodyDel = init.filter((f) => f.story === "main" && f.kind === "item")[1]!;
+		const fnDel = init.filter((f) => f.story === "fn" && f.kind === "item")[0]!;
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		await h.call("doc.delete", { ref: { story: "main", idx: bodyDel.idx, kind: "item" } });
+		await h.call("doc.delete", { ref: { story: "fn", idx: fnDel.idx, kind: "item" } });
+		await h.call("h.track", { on: false });
+		await h.call("h.saveAs", { path: basePath });
+		await h.call("h.close");
+
+		const cFast = join(tmp, "tracked-fn-body-fast.docx");
+		const cOld = join(tmp, "tracked-fn-body-old.docx");
+		const cUndo = join(tmp, "tracked-fn-body-undo.docx");
+		cpSync(basePath, cFast);
+		cpSync(basePath, cOld);
+		cpSync(basePath, cUndo);
+
+		// 1. Fast route (cursor after the deleted body citation)
+		await h.call("h.open", { path: cFast });
+		await h.call("h.track", { on: true });
+		const { pos: pos1 } = await h.call<{ pos: number }>("doc.locate", { afterText: " gamma " });
+		await h.call("h.cursor", { start: pos1 });
+		let addRes: { ok?: boolean; reason?: string } | undefined;
+		const fastHost = {
+			call: async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+				const r = await h.call<T>(m, p);
+				if (m === "doc.addCitation") addRes = r as { ok?: boolean; reason?: string };
+				return r;
+			},
+			on: h.on.bind(h),
+		};
+		const fastApp = new App(fastHost);
+		await fastApp.init();
+		await fastApp.insertCitation([picks[5]!]);
+		expect(addRes).toMatchObject({ ok: true });
+		const fastFields = (await app.readFields({ checkTracked: true })).map((f) => `${f.story}:${f.kind}:${f.text}`);
+		expect((await app.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+
+		// 2. Old route parity
+		await h.call("h.open", { path: cOld });
+		await h.call("h.track", { on: true });
+		const { pos: pos2 } = await h.call<{ pos: number }>("doc.locate", { afterText: " gamma " });
+		await h.call("h.cursor", { start: pos2 });
+		const oldHost = {
+			call: async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+				if (m === "doc.addCitation" || m === "doc.prepare" || m === "doc.cancelPrepare") throw new Error("unknown method: " + m);
+				return h.call<T>(m, p);
+			},
+			on: h.on.bind(h),
+		};
+		const oldApp = new App(oldHost);
+		await oldApp.init();
+		await oldApp.insertCitation([picks[5]!]);
+		const oldFields = (await app.readFields({ checkTracked: true })).map((f) => `${f.story}:${f.kind}:${f.text}`);
+		expect(fastFields).toEqual(oldFields);
+		await h.call("h.close");
+
+		// 3. One undo restores exact state
+		await h.call("h.open", { path: cUndo });
+		await h.call("h.track", { on: true });
+		const { pos: pos3 } = await h.call<{ pos: number }>("doc.locate", { afterText: " gamma " });
+		await h.call("h.cursor", { start: pos3 });
+		const beforeUndo = (await app.readFields({ checkTracked: true })).map((f) => `${f.story}:${f.kind}:${f.text}`);
+		const undoApp = new App(h);
+		await undoApp.init();
+		await undoApp.insertCitation([picks[5]!]);
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		expect((await app.readFields({ checkTracked: true })).map((f) => `${f.story}:${f.kind}:${f.text}`)).toEqual(beforeUndo);
+		await h.call("h.close");
+	}, 180_000);
+
+	test("revisions view (Markup 0, 1, 2 and ShowRevisions) is preserved after fast insert and after mid-command Stop", async () => {
+		await threeCitations();
+		await h.call("h.track", { on: true, author: "Reviewer" });
+		for (const markup of [0, 1, 2] as const) {
+			const before = await h.call<{ show: boolean; view: number; markup: number }>("h.revView", { view: 0, markup });
+			expect(before.markup).toBe(markup);
+			await h.call("h.cursor", { start: 5 });
+			let addRes: { ok?: boolean } | undefined;
+			const fastHost = {
+				call: async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+					const r = await h.call<T>(m, p);
+					if (m === "doc.addCitation") addRes = r as { ok?: boolean };
+					return r;
+				},
+				on: h.on.bind(h),
+			};
+			const fastApp = new App(fastHost);
+			await fastApp.init();
+			await fastApp.insertCitation([picks[4 + markup]!]);
+			expect(addRes).toMatchObject({ ok: true });
+			expect(await h.call("h.revView")).toEqual(before);
+
+			// Mid-command Stop (h.meanwhile edits a citation that WriteBatch will renumber so WriteBatch aborts):
+			// view must still be restored (inserting at start:5 shifts existing citations by +1).
+			const fLast = (await app.readFields()).filter((f) => f.kind === "item").at(-1)!;
+			await h.call("h.cursor", { start: 5 });
+			await h.call("h.meanwhile", {
+				actions: [{ method: "h.rawSetCode", params: { idx: fLast.idx + 1, code: 'ADDIN ZOTERO_ITEM CSL_CITATION {"changed":true}' } }],
+			});
+			const stopRes = await h.call<{ ok?: boolean; reason?: string }>("doc.addCitation", {
+				name: "Insert citation",
+				citation: { items: [{ key: key(8) }] },
+			});
+			expect(stopRes?.ok).toBe(false);
+			expect(await h.call("h.revView")).toEqual(before);
+		}
+		await h.call("h.close");
+	}, 180_000);
 
 	test("one undo after inserting in the body restores renumbered footnote and endnote citations too", async () => {
 		const path = join(tmp, "item9-fn-en-undo.docx");

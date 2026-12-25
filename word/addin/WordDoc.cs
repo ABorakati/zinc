@@ -837,7 +837,9 @@ namespace ZoteroNext.Word
             // the bibliography is looked at on every refresh, even in a document already found clean: the marker covers
             // damage in field codes, and a document marked before this check existed can still hold the formatting changes
             _checkBibliography = checkTracked;
-            if (checkTracked && IsTrackChecked(d)) checkTracked = false;
+            // In Draft view (_layoutPaused), Word exposes deleted fields' Code.Text instead of returning empty, so keep
+            // checkTracked on to filter out whole-deleted citations even when the document was previously marked clean.
+            if (checkTracked && !_layoutPaused && IsTrackChecked(d)) checkTracked = false;
             _scanCheckedTracked = false;
             int cut = RevisionReadsCut;
             var all = ScanStory((object)d.Content, (object)d.Fields, "main", p => p, checkTracked);
@@ -2134,6 +2136,10 @@ namespace ZoteroNext.Word
         bool _restoreFieldCodes;
         bool _layoutPaused;
         int _restoreViewType;
+        bool _restoreRevisionsView;
+        bool _origShowRevisions;
+        int _origRevFilterView, _origRevFilterMarkup;
+        dynamic _revsDoc;
         int _depth;
 
         /// <summary>Above this many fields in one write, pausing layout saves more than switching the view and back costs.</summary>
@@ -2205,6 +2211,35 @@ namespace ZoteroNext.Word
             }
         }
 
+        /// <summary>Switch to Final view with tracked markup hidden so CodesText reads accepted field codes. End() restores.</summary>
+        void HideRevisions(dynamic d)
+        {
+            if (_depth == 0 || _restoreRevisionsView) return;
+            _revsDoc = d;
+            _origShowRevisions = (bool)d.ShowRevisions;
+            _origRevFilterView = -1;
+            dynamic view = _batchView;
+            dynamic filter = null;
+            if (view != null)
+            {
+                try
+                {
+                    filter = view.RevisionsFilter;
+                    _origRevFilterView = (int)filter.View;
+                    _origRevFilterMarkup = (int)filter.Markup;
+                }
+                catch { filter = null; _origRevFilterView = -1; }
+            }
+            // Mark for restore before the first mutation so a mid-switch error still puts the user's view back.
+            _restoreRevisionsView = true;
+            if (filter != null)
+            {
+                try { filter.View = 0; filter.Markup = 0; } catch { } // wdRevisionsViewFinal, wdRevisionsMarkupNone
+            }
+            else if (view != null) { try { view.RevisionsView = 0; } catch { } }
+            d.ShowRevisions = false;
+        }
+
         public object End()
         {
             if (_depth > 0 && --_depth == 0)
@@ -2217,6 +2252,16 @@ namespace ZoteroNext.Word
                     _layoutPaused = false;
                     _batchStory = null;
                     dynamic view = _batchView; _batchView = null;
+                    if (_restoreRevisionsView)
+                    {
+                        _restoreRevisionsView = false;
+                        dynamic rd = _revsDoc; _revsDoc = null;
+                        // Restore ShowRevisions first, then RevisionsFilter.View/Markup: setting ShowRevisions=true
+                        // afterwards can turn Simple Markup (1) into All Markup (2).
+                        if (rd != null) try { rd.ShowRevisions = _origShowRevisions; } catch { }
+                        if (view != null && _origRevFilterView >= 0)
+                            try { dynamic f = view.RevisionsFilter; f.View = _origRevFilterView; f.Markup = _origRevFilterMarkup; } catch { }
+                    }
                     int rViewType = _restoreViewType; _restoreViewType = 0;
                     bool rCodes = _restoreFieldCodes; _restoreFieldCodes = false;
                     if (view != null)

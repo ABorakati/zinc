@@ -473,6 +473,15 @@ internal static class Program
                     dynamic opts = _app.Options;
                     return Json.Map("pagination", (bool)opts.Pagination, "spell", (bool)opts.CheckSpellingAsYouType, "grammar", (bool)opts.CheckGrammarAsYouType);
                 }
+            case "h.revView":
+                {
+                    dynamic doc = _app.ActiveDocument;
+                    dynamic filter = _app.ActiveWindow.View.RevisionsFilter;
+                    if (p.ContainsKey("markup")) filter.Markup = Json.Int(p, "markup");
+                    if (p.ContainsKey("view")) filter.View = Json.Int(p, "view");
+                    if (p.ContainsKey("show")) doc.ShowRevisions = Json.Bool(p, "show");
+                    return Json.Map("show", (bool)doc.ShowRevisions, "view", (int)filter.View, "markup", (int)filter.Markup);
+                }
             case "h.lockTracking":
                 {
                     // Review > Track Changes > Lock Tracking: protection wdAllowOnlyRevisions (0) with a password; on:false unlocks
