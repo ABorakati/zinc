@@ -8845,11 +8845,7 @@ mod tests {
         let parsed = ExtraSettings::parse(&orig.serialize());
         assert_eq!(parsed, orig);
 
-        let data_dir = user_data_dir();
-        assert_eq!(
-            data_dir.file_name().and_then(|s| s.to_str()),
-            Some("zotero-next-gpui")
-        );
+        assert_eq!(user_data_dir(), zn_ui_theme::platform::app_config_dir());
     }
 
     #[test]

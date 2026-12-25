@@ -448,14 +448,27 @@ internal static class Program
             case "h.setFont":
                 {
                     dynamic r = _app.ActiveDocument.Range(Json.Int(p, "start"), Json.Int(p, "end"));
+                    if (p.ContainsKey("newAllCapsStyle"))
+                    {
+                        string name = Json.Str(p, "newAllCapsStyle");
+                        dynamic st;
+                        try { st = _app.ActiveDocument.Styles.Item(name); }
+                        catch { st = _app.ActiveDocument.Styles.Add(name, 1); } // wdStyleTypeParagraph
+                        st.Font.AllCaps = -1;
+                        r.Style = st;
+                    }
                     if (p.ContainsKey("style")) r.Style = _app.ActiveDocument.Styles.Item(Json.Str(p, "style"));
                     if (p.ContainsKey("bold")) r.Font.Bold = Json.Int(p, "bold");
                     if (p.ContainsKey("italic")) r.Font.Italic = Json.Int(p, "italic");
                     if (p.ContainsKey("color")) r.Font.Color = Json.Int(p, "color");
                     if (p.ContainsKey("highlight")) r.HighlightColorIndex = Json.Int(p, "highlight");
+                    if (p.ContainsKey("allCaps")) r.Font.AllCaps = Json.Int(p, "allCaps");
+                    if (p.ContainsKey("smallCaps")) r.Font.SmallCaps = Json.Int(p, "smallCaps");
                     return Json.Map("ok", true);
                 }
             case "h.undo": return Json.Map("ok", (bool)_app.ActiveDocument.Undo(Json.Int(p, "times", 1)));
+            case "h.redo": return Json.Map("ok", (bool)_app.ActiveDocument.Redo(Json.Int(p, "times", 1)));
+            case "h.saved": return Json.Map("saved", (bool)_app.ActiveDocument.Saved);
             case "h.fieldCount": return Json.Map("count", (int)_app.ActiveDocument.Fields.Count);
             // ---- Track Changes probes
             case "h.track":
@@ -472,6 +485,15 @@ internal static class Program
                 {
                     dynamic opts = _app.Options;
                     return Json.Map("pagination", (bool)opts.Pagination, "spell", (bool)opts.CheckSpellingAsYouType, "grammar", (bool)opts.CheckGrammarAsYouType);
+                }
+            case "h.revView":
+                {
+                    dynamic doc = _app.ActiveDocument;
+                    dynamic filter = _app.ActiveWindow.View.RevisionsFilter;
+                    if (p.ContainsKey("markup")) filter.Markup = Json.Int(p, "markup");
+                    if (p.ContainsKey("view")) filter.View = Json.Int(p, "view");
+                    if (p.ContainsKey("show")) doc.ShowRevisions = Json.Bool(p, "show");
+                    return Json.Map("show", (bool)doc.ShowRevisions, "view", (int)filter.View, "markup", (int)filter.Markup);
                 }
             case "h.lockTracking":
                 {
@@ -557,8 +579,12 @@ internal static class Program
                         try { rc = (int)f.Code.Revisions.Count; } catch { }
                         try { rr = (int)f.Result.Revisions.Count; res = (string)f.Result.Text ?? ""; } catch { }
                         string code = (string)f.Code.Text ?? "";
-                        int ty = -1; try { ty = (int)f.Type; } catch { }
+                        int ty = -1, codeAC = 0, resAC = 0, resSC = 0;
+                        try { ty = (int)f.Type; } catch { }
+                        try { codeAC = (int)f.Code.Font.AllCaps; } catch { }
+                        try { resAC = (int)f.Result.Font.AllCaps; resSC = (int)f.Result.Font.SmallCaps; } catch { }
                         list.Add(Json.Map("idx", i, "type", ty, "showCodes", (bool)f.ShowCodes, "codeRevisions", rc, "resultRevisions", rr,
+                            "codeAllCaps", codeAC, "resAllCaps", resAC, "resSmallCaps", resSC,
                             "code", code.Length > 200 ? code.Substring(0, 200) : code, "codeLength", code.Length, "result", res));
                     }
                     return list;

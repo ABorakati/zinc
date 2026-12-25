@@ -14,6 +14,7 @@ interface Step {
 	env?: Record<string, string>;
 }
 interface Job {
+	"runs-on"?: unknown;
 	needs?: string | string[];
 	permissions?: Record<string, string>;
 	steps?: Step[];
@@ -186,12 +187,21 @@ describe("workflows", () => {
 		expect(checkouts[0]!.with?.repository).toBeUndefined();
 	});
 
-	test("ci.yml core/native matrix covers Windows, macOS, and Linux", () => {
-		const ci = parse("ci.yml");
-		const osList = ci.jobs.core!.strategy?.matrix?.os ?? [];
-		expect(osList).toContain("windows-latest");
-		expect(osList).toContain("macos-latest");
-		expect(osList).toContain("ubuntu-latest");
+	test("core/native is tested on Windows, Linux and macOS, and only one job asks for a Mac", () => {
+		expect(parse("ci.yml").jobs.core!.strategy?.matrix?.os).toEqual(["windows-latest", "ubuntu-latest"]);
+		const steps = parse("gpui-rs.yml").jobs.macos!.steps ?? [];
+		const core = steps.findIndex((s) => s.run?.includes("core/native/Cargo.toml --workspace"));
+		expect(core).toBeGreaterThanOrEqual(0);
+		expect(steps[core]!.if).toContain("needs.gate.outputs.macos_test == 'true'");
+		// A release reuses the job only when this step passed too.
+		expect(steps.findIndex((s) => s.name === "Full citation and fuzz suites passed")).toBeGreaterThan(core);
+
+		const macs = files.flatMap((file) =>
+			Object.entries(parse(file).jobs)
+				.filter(([, job]) => /macos/.test(JSON.stringify([job["runs-on"], job.strategy])))
+				.map(([id]) => `${file} ${id}`),
+		);
+		expect(macs).toEqual(["gpui-rs.yml macos"]);
 	});
 
 	test("verify.yml is read-only and configures miri, verus, mutants-pr, and mutants-nightly", () => {

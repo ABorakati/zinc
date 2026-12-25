@@ -6,13 +6,18 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Searching a large library:** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.
+
+## [0.9.2] - 2026-12-25
+
 ### Added
 - **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
 - **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB). Downloaded recognition models now use the graphics card when available and fall back to the processor automatically.
 - **Graphics & Acceleration settings:** choose whether PDF rendering, local AI search, and scanned PDF text recognition use the graphics card or **CPU only** in **Settings > General > Graphics & Acceleration**.
 
 ### Changed
-- **Adding a citation in Word is much faster:** in a 200-citation document, adding a citation that does not renumber the others (such as APA, or Vancouver near the end) now finishes in about a second after you pick it instead of 4 to 10 seconds. Adding one at the very start of a 200-citation numbered document, where all 200 numbers change, now takes about 5 to 6 seconds instead of 9 to 11.
+- **Adding a citation in Word is much faster:** in a 200-citation document, adding a citation that does not renumber the others (such as APA, or Vancouver near the end) now finishes in about a second after you pick it instead of 4 to 10 seconds, or about 2 to 3 seconds instead of 12 to 25 with Track Changes on and 50 tracked edits. Adding one at the very start of a 200-citation numbered document, where all 200 numbers change, now takes about 5 to 6 seconds instead of 9 to 11.
 - **Local AI search on Windows, macOS, and Linux:** Zinc now runs the local AI search model directly on your graphics card (and falls back to your processor automatically) without bundling separate AI runtime libraries, reducing the app size. If you already downloaded the AI search model in an earlier version, your existing AI search index is kept; Zinc lets you know on your first AI search and asks for one updated model download (about 202 MB), then deletes the old model files automatically.
 - **Pointer glow:** the soft glow that follows the pointer over items and sidebar rows is now off, because it redrew the window for every movement of the mouse. Turn it on in **Settings > Appearance > Pointer glow**.
 - **Less work while you move the mouse, scroll and click:** the sidebar, the item list and the item pane are now drawn again only when they change, not whenever anything in the window does.
@@ -20,20 +25,21 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
 - **Faster selecting:** items, and most entries in the sidebars and in Settings react when you press the mouse button, not when you release it. Buttons, menus, tabs and collections still wait for the release.
 - **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
-- **Searching a large library:** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.
+- **Holding an arrow key in the item list:** the selection moves more smoothly. The item pane shows the new item as soon as you stop.
 
 ### Fixed
+- **Citations in All Caps text in Word:** adding, editing or refreshing citations inside All Caps text or an All Caps heading style no longer breaks their hidden citation data, while keeping their All Caps look.
 - **Word proofing and layout settings:** Zinc no longer switches off Word's spelling, grammar and background page layout settings while it updates many citations; if Word was closed during an update, they could stay off; you can switch spelling check back on under File > Options > Proofing.
 - **Hand-edited citations in LibreOffice, WordCraft and Google Docs:** adding a citation or a reference list no longer overwrites a citation you edited by hand without asking.
 - **Hand-edited reference lists in Word:** if you edit or delete an entry in the reference list by hand — or a reviewer adds a tracked insertion inside it — Zinc now asks once whether to keep your changes instead of replacing them without warning.
 - **Tracked citations and undo in Word:** renumbering a citation that someone else inserted with Track Changes on now keeps their tracked insertion, author and date instead of turning it into ordinary text, and pressing Undo once after inserting a citation in the main text now also restores renumbered citations in footnotes and endnotes.
+- **Deleted citations with Track Changes in Word:** a citation deleted with Track Changes on could be counted again and put back into the reference list when you later added or updated a citation in the same document. Deleted citations now stay excluded.
 - **Saving from PubMed:** the browser button now saves the whole abstract, the page numbers and the authors' full names. Before, the abstract was cut short and names could be the wrong way round.
 - **Keyboard focus:** a button without a background, such as the tools button beside the search box, turned solid blue when you reached it with `Tab`, and the search box could do so after `Backspace`. Buttons now get an outline.
 - **Saving from the browser:** Zinc no longer also says "Library updated externally" when the browser adds the PDF or a snapshot to a paper it has just saved.
 - **Starting on older processors:** Zinc now starts on 64-bit Intel and AMD processors without AVX2, on Windows and Linux. AI search works there too, more slowly.
 - **Installing on slow Windows computers:** the Word add-in and browser connector are now set up in the background when Zinc first opens. Before, this could take longer than the installer waits, and it then said "Install Partially Succeeded".
 - **PDF pages on some laptops with Intel graphics:** with **Hardware-accelerated PDF rendering** on, a page could take half a second or more to appear. It now takes about a tenth of that.
-- **Firefox add-on:** releases are now signed, so Firefox can install it.
 - **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
 - **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.
 - **Choosing a reference for Google Docs:** you can now take up to 15 minutes to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
@@ -1016,7 +1022,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.1...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/ABorakati/zinc/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/ABorakati/zinc/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/ABorakati/zinc/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/ABorakati/zinc/compare/v0.8.0...v0.8.1

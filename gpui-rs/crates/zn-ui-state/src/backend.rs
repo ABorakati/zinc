@@ -8536,15 +8536,10 @@ mod tests {
 
     #[test]
     fn prefs_path_resolves_zotero_next_gpui_directory() {
-        if let Some(p) = prefs_path() {
-            assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("prefs.json"));
-            assert_eq!(
-                p.parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|n| n.to_str()),
-                Some("zotero-next-gpui")
-            );
-        }
+        assert_eq!(
+            prefs_path(),
+            Some(zn_ui_theme::platform::app_config_dir().join("prefs.json"))
+        );
     }
 
     #[test]
@@ -9620,12 +9615,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp_cfg).expect("create isolated config dir");
 
-        #[cfg(target_os = "windows")]
-        let env_key = "APPDATA";
-        #[cfg(target_os = "macos")]
-        let env_key = "HOME";
-        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        let env_key = "XDG_CONFIG_HOME";
+        let env_key = "ZN_CONFIG_DIR";
 
         struct EnvRestore {
             key: &'static str,

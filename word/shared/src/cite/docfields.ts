@@ -165,7 +165,17 @@ const normText = (s: string): string => s.split("\r\n").join("\n").split("\r").j
 
 /** The text of a citation field in the document no longer matches what was written there: the user typed into it. */
 export function isHandEdited(props: CitationData["properties"], fieldText: string): boolean {
-	return !!props.plainCitation && normText(fieldText) !== normText(props.plainCitation);
+	return !!props.plainCitation && !showsText(fieldText, props.plainCitation);
+}
+
+/**
+ * Whether a field that reads `shown` still holds the text `written` to it. Word returns text formatted as All Caps in
+ * capitals, so that is not a change.
+ */
+export function showsText(shown: string, written: string): boolean {
+	const s = normText(shown);
+	const w = normText(written);
+	return s === w || (!/\p{Ll}/u.test(s.replaceAll("ß", "")) && s.toUpperCase() === w.toUpperCase());
 }
 
 // ---------------------------------------------------------------- item URIs <-> keys

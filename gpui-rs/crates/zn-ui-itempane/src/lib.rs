@@ -73,6 +73,12 @@ const NOTE_CACHE_CAP: usize = 256;
 #[cfg(not(target_arch = "wasm32"))]
 const SITE_ICON_CHECKS: [u64; 8] = [900, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000];
 
+/// No other item was selected for this time: draw the pane. Longer than a held key takes to repeat,
+/// which is up to about 90 ms with the usual settings.
+const SELECTION_STOPPED: std::time::Duration = std::time::Duration::from_millis(120);
+/// And none for this much longer: draw the pane at once for the next item.
+const NEXT_IS_A_NEW_MOVE: std::time::Duration = std::time::Duration::from_millis(60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NoteViewMode {
     Rich,
@@ -213,6 +219,12 @@ pub struct ItemPaneView {
     /// File path and web address of the selected item's attachments, looked up once per change.
     pub(crate) attachment_targets: RefCell<sections::AttachmentTargets>,
     last_item_key: Option<String>,
+    /// Runs while the selection may still be moving, see [`Self::draw_new_item`].
+    selection_moves: Option<gpui::Task<()>>,
+    /// The pane still shows an item that was selected earlier.
+    behind_selection: bool,
+    /// The left mouse button went down on the pane and is not released yet.
+    pressed: bool,
     last_observe_snapshot: ItemPaneObserveSnapshot,
     _subscriptions: Vec<Subscription>,
 }
@@ -412,6 +424,9 @@ impl ItemPaneView {
             note_preview_cache: RefCell::new(HashMap::new()),
             attachment_targets: RefCell::default(),
             last_item_key: initial_key,
+            selection_moves: None,
+            behind_selection: false,
+            pressed: false,
             last_observe_snapshot: initial_observe_snapshot,
             _subscriptions: vec![
                 sub_creator_first,
@@ -447,7 +462,8 @@ impl ItemPaneView {
             )
         };
 
-        let switching_item = cur_key != self.last_item_key || multi_select;
+        let new_item = cur_key != self.last_item_key;
+        let switching_item = new_item || multi_select;
         let mut should_notify = switching_item;
         if switching_item {
             let prev_key = self.last_item_key.clone();
@@ -591,10 +607,42 @@ impl ItemPaneView {
             }
         }
 
-        // Not only while `right_open` is set: a narrow window shows the pane without it.
-        if should_notify || snapshot_changed {
+        if new_item && !multi_select {
+            self.draw_new_item(cx);
+        } else if (should_notify || snapshot_changed) && !self.behind_selection {
+            // Not only while `right_open` is set: a narrow window shows the pane without it.
             cx.notify();
         }
+    }
+
+    /// Draw the pane for the item that was just selected. While the selection moves on quickly, as
+    /// with an arrow key held down, wait until it stops: drawing the pane takes longer than drawing
+    /// the list, and nobody can read it in between.
+    ///
+    /// Never wait after an empty selection: opening a collection clears it and then selects the first
+    /// item. Nor during a mouse press on the pane: its release must not click a button of an earlier
+    /// item.
+    fn draw_new_item(&mut self, cx: &mut Context<Self>) {
+        if self.last_item_key.is_none() || self.pressed {
+            self.selection_moves = None;
+            cx.notify();
+            return;
+        }
+        if self.selection_moves.is_some() {
+            self.behind_selection = true;
+        } else {
+            cx.notify();
+        }
+        self.selection_moves = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SELECTION_STOPPED).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.behind_selection {
+                    cx.notify();
+                }
+            });
+            cx.background_executor().timer(NEXT_IS_A_NEW_MOVE).await;
+            let _ = this.update(cx, |view, _| view.selection_moves = None);
+        }));
     }
 
     fn on_field_input_event(
@@ -2325,6 +2373,7 @@ impl ItemPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        self.behind_selection = false;
         self.ensure_native_editor(window, cx);
         self.attachment_previews.drain_pending_gpu_drops(window);
         self.attachment_previews.clear_visible_pages();
@@ -2539,6 +2588,20 @@ impl ItemPaneView {
             .overflow_hidden()
             .font_family(theme.font_sans.clone())
             .text_color(theme.foreground)
+            // A press on an earlier item's pane only draws the pane for the item selected now.
+            .capture_any_mouse_down(cx.listener(|this, ev: &gpui::MouseDownEvent, _window, cx| {
+                if this.behind_selection {
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if ev.button == MouseButton::Left {
+                    this.pressed = true;
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(|this, _ev, _window, _cx| this.pressed = false))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, _cx| this.pressed = false),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, _window, cx| {

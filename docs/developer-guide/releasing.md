@@ -50,6 +50,8 @@ gh workflow run extension.yml --ref v<version> -f release_tag=v<version>
 
 `gpui-rs.yml` also accepts `-f promote_run_id=<run id>` with `release_tag`: it attaches the packages of that finished run instead of building them again. The run must have succeeded on the same commit, with the release's version.
 
+To publish finished packages without building them again, create the tag, keep the release a draft, and run both workflows from the tag as above, with `promote_run_id` for `gpui-rs.yml`. Publish the draft when all files are attached, then cancel the two runs that publishing starts: they would replace the tested packages. The `homebrew` job cannot read a draft, so run that job again after publishing.
+
 The release job also points the Homebrew cask in [`ABorakati/homebrew-tap`](https://github.com/ABorakati/homebrew-tap) at the new version. It needs the `HOMEBREW_TAP_TOKEN` secret: a fine-grained token with Contents read and write on that repository only. Without it the job warns and leaves the cask as it is.
 
 ## Release notes

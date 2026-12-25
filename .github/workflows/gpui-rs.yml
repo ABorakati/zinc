@@ -400,7 +400,10 @@ jobs:
           FORGE_VERSION: v0.2.3
         run: |
           # The install script is pinned to the v0.2.3 commit SHA and checks the archive's SHA-256.
-          curl --proto '=https' --tlsv1.2 -fsSL "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_INSTALL_SHA/install.sh" | sh
+          # The script retries its own downloads.
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/forge-install.sh" \
+            "https://raw.githubusercontent.com/0xtlt/forge/$FORGE_INSTALL_SHA/install.sh"
+          sh "$RUNNER_TEMP/forge-install.sh"
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           {
             echo "RUSTUP_TOOLCHAIN=1.100.1" # Forge's backend plugin must match rustc exactly
@@ -416,7 +419,7 @@ jobs:
           FORGE_INSTALL_SHA: 1a743bd24ca2e8a974fd0e7007f985ef19d27873 # v0.2.3
           FORGE_VERSION: v0.2.3
         run: |
-          $script = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/0xtlt/forge/$env:FORGE_INSTALL_SHA/install.ps1"
+          $script = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/0xtlt/forge/$env:FORGE_INSTALL_SHA/install.ps1" -MaximumRetryCount 5 -RetryIntervalSec 3
           & ([scriptblock]::Create($script)) -Version $env:FORGE_VERSION
           $forgeBin = Join-Path $HOME ".forge\bin"
           $forgeBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -953,6 +956,15 @@ jobs:
           if [ "${RUN_FUZZ_RUST:-true}" = "false" ]; then
             forge test --fast --no-fail-fast --slow 60 --manifest-path gpui-rs/Cargo.toml -p zn-ui-tests --test ui --locked --target-dir "$TARGET_DIR"
           fi
+
+      # Windows and Linux run these in ci.yml. Here they share the one Mac, also after a failure of the app's tests.
+      - name: Run core/native workspace tests
+        if: ${{ !cancelled() && needs.gate.outputs.macos_test == 'true' }}
+        shell: bash
+        env: *forge-test-env
+        run: |
+          source gpui-rs/scripts/ci-forge-store.sh
+          forge test --fast --no-fail-fast --slow 60 --manifest-path core/native/Cargo.toml --workspace --locked --target-dir core/native/target
 
       - *full-suites-marker
 

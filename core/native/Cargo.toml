@@ -70,9 +70,9 @@ incremental = true
 opt-level = 2
 debug = 0
 
+# As in gpui-rs. The Windows packages build the browser helper (`zinc-host`) with it.
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = "symbols"
 opt-level = 3
 

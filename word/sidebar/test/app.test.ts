@@ -816,6 +816,12 @@ describe("manual edits, custom text and unsorted items", () => {
 		expect(host.fields[0].text).toBe("see everything");
 		expect(isHandEdited(citeData(host.fields[0].code).properties, host.fields[0].text)).toBe(false);
 		expect(isHandEdited(citeData(host.fields[0].code).properties, "other")).toBe(true);
+		// Word returns All Caps text in capitals; that is no edit, and Refresh has nothing to write
+		expect(isHandEdited(citeData(host.fields[0].code).properties, "SEE EVERYTHING")).toBe(false);
+		expect(isHandEdited(citeData(host.fields[0].code).properties, "SEE NOTHING")).toBe(true);
+		host.fields[0].text = "SEE EVERYTHING";
+		expect(await app.refreshAll({ onModified: () => "keep" })).toMatchObject({ updated: 0, kept: 0 });
+		host.fields[0].text = "see everything";
 		// updateCitation refuses a stale reference
 		await expect(app.updateCitation({ story: "main", idx: 1 }, "nope", picks)).rejects.toThrow();
 	});

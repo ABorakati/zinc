@@ -48,6 +48,7 @@ import {
 	newCitationID,
 	normFieldText,
 	numericId,
+	showsText,
 	parseFieldCode,
 	parsePrefsXml,
 	prepareForEditing,
@@ -1769,7 +1770,7 @@ export class App {
 					const shown = custom ? richToRuns(custom) : o.runs;
 					const wantRtf = custom ? runsToRtf(shown) : o.rtf;
 					const wantPlain = custom ? runsToPlain(shown) : o.plain;
-					const textChanged = !frozen && (origProps.formattedCitation !== wantRtf || normFieldText(f.text) !== normFieldText(wantPlain));
+					const textChanged = !frozen && (origProps.formattedCitation !== wantRtf || !showsText(f.text, wantPlain));
 					const wasFrozen = !!origProps.dontUpdate;
 
 					// Cold-session Stage 1 (FORCE_CITATIONS_FALSE when no prior formatter session existed, e.g. first

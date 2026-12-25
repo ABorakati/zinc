@@ -44,6 +44,7 @@ namespace ZoteroNext.Word
             public readonly Dictionary<string, object> ResultRanges = new Dictionary<string, object>();
             /// <summary>The code Zinc was told each id holds: a field found by its place must still hold it.</summary>
             public readonly Dictionary<string, string> Codes = new Dictionary<string, string>();
+            public bool TrackedMode;
             public object Inserted;
             public string InsertedStory;
             public bool Changed;
@@ -264,8 +265,11 @@ namespace ZoteroNext.Word
                 NeedWord();
                 EnsureTrackingUnlocked();
                 c.Doc = Doc;
-                string why = CannotUseZinc(c.Doc);
+                bool trackedMode;
+                string why = CannotUseZinc(c.Doc, out trackedMode);
                 if (why != null) return Json.Map("ok", false, "reason", why);
+                c.TrackedMode = trackedMode;
+
                 if (!ZnClient.Listening())
                 {
                     var err = ZincProcess.StartEngine();
@@ -288,6 +292,7 @@ namespace ZoteroNext.Word
                 try
                 {
                     if (!undoable) throw new Stop("Word could not start an undo step");
+                    if (c.TrackedMode) { HideRevisions(c.Doc); c.Step("hideRevs"); }
                     while (Json.Str(command, "command") != "Document.complete")
                     {
                         object answer = Carry(c, Json.Str(command, "command"), Json.Arr(Json.Get(command, "arguments")));
@@ -318,20 +323,71 @@ namespace ZoteroNext.Word
             }
         }
 
+        const int MaxDeletedFields = 5;
+        const int MaxTrackedFieldChecks = 30;
+
         /// <summary>
-        /// Why the fast route cannot vouch for this document, or null: tracked changes (in body or notes), protection,
-        /// no document data yet (Zinc would open a dialog), or a cursor outside body/footnotes/endnotes.
+        /// Why the fast route cannot vouch for this document, or null: protection, no document data yet (Zinc would open
+        /// a dialog), or a cursor outside body/footnotes/endnotes. trackedMode is true when Track Changes is on or any
+        /// story holds revisions (handled via Final/No-Markup view + CodesText + per-write Revisions checks).
         /// </summary>
-        string CannotUseZinc(dynamic d)
+        string CannotUseZinc(dynamic d, out bool trackedMode)
         {
+            trackedMode = false;
             if ((bool)d.ReadOnly || (int)d.ProtectionType != wdNoProtection) return "the document is protected or read-only";
-            if ((bool)d.TrackRevisions || (int)d.Content.Revisions.Count > 0) return "tracked changes";
-            if ((int)d.Footnotes.Count > 0 && (int)d.StoryRanges.Item(wdFootnotesStory).Revisions.Count > 0) return "tracked changes";
-            if ((int)d.Endnotes.Count > 0 && (int)d.StoryRanges.Item(wdEndnotesStory).Revisions.Count > 0) return "tracked changes";
             if (ReadPrefsXml(d) == null) return "no document preferences yet";
             int st = (int)Sel.StoryType;
             if (st != wdMainTextStory && st != wdFootnotesStory && st != wdEndnotesStory) return "the cursor is not in the body text or a note";
+            trackedMode = (bool)d.TrackRevisions
+                || (int)d.Content.Revisions.Count > 0
+                || ((int)d.Footnotes.Count > 0 && (int)d.StoryRanges.Item(wdFootnotesStory).Revisions.Count > 0)
+                || ((int)d.Endnotes.Count > 0 && (int)d.StoryRanges.Item(wdEndnotesStory).Revisions.Count > 0);
             return null;
+        }
+
+        /// <summary>
+        /// Locate k = fieldCount - rawCodes.Count wholly-deleted fields via binary search (~log2(n) Item calls each).
+        /// Every located ordinal must hold an empty code; k distinct empty ordinals uniquely identify all deleted fields.
+        /// </summary>
+        static List<int> FindDeletedOrdinals(dynamic fieldsObj, int fieldCount, List<string> rawCodes)
+        {
+            int m = rawCodes.Count, k = fieldCount - m;
+            if (k == 0) return null;
+            if (k < 0 || k > MaxDeletedFields) throw new Stop(k < 0 ? "field count smaller than text" : "too many deleted fields (" + k + ")");
+            var deleted = new List<int>(k);
+            var cache = new Dictionary<int, string>();
+            Func<int, string> codeAt = idx =>
+            {
+                string v;
+                if (!cache.TryGetValue(idx, out v))
+                {
+                    try { v = ((string)fieldsObj.Item(idx).Code.Text ?? "").Trim(); } catch { v = ""; }
+                    cache[idx] = v;
+                }
+                return v;
+            };
+            for (int d = 0, loBase = 1; d < k; d++)
+            {
+                int lo = loBase, hi = fieldCount - (k - 1 - d);
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2, ci = mid - 1 - d;
+                    string actual = codeAt(mid);
+                    if (actual.Length > 0 && ci < m && string.Equals(actual, rawCodes[ci], StringComparison.Ordinal)) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (codeAt(lo).Length != 0) throw new Stop("could not locate deleted field");
+                deleted.Add(lo);
+                loBase = lo + 1;
+            }
+            return deleted;
+        }
+
+        static int ShiftOrdinal(int codesIdx, List<int> deleted)
+        {
+            int ord = codesIdx;
+            if (deleted != null) foreach (int d in deleted) { if (d <= ord) ord++; else break; }
+            return ord;
         }
 
         /// <summary>A story's whole text with each field as \x13 code \x15 (no result): one call for every code in it.</summary>
@@ -355,6 +411,7 @@ namespace ZoteroNext.Word
             public string Id;
             public string Story;
             public string Wire;
+            public int RawIndex;
             public int Offset;
             public int NoteIndex;
             public long Pos;
@@ -363,14 +420,15 @@ namespace ZoteroNext.Word
 
         /// <summary>
         /// Parse one story's CodesText into its Zotero fields and \u0002 note reference mark positions.
-        /// Verifies fieldCount (and noteCount when expectNotes >= 0) so hidden/nested fields or unexpected marks
-        /// fall back cleanly to the old route.
+        /// When fieldsObj is given (tracked mode) and fieldCount > codes count, locates the deleted fields by binary search
+        /// and shifts field ids accordingly; otherwise any count mismatch falls back cleanly.
         /// </summary>
-        static List<RawBulkField> ParseStoryCodes(string text, int fieldCount, string prefix, string storyName, int expectNotes, out List<int> markOffsets)
+        static List<RawBulkField> ParseStoryCodes(dynamic storyRange, string text, dynamic fieldsObj, bool trackedMode, int fieldCount, string prefix, string storyName, int expectNotes, out List<int> markOffsets, bool canRepair = true)
         {
             markOffsets = new List<int>();
             var zotero = new List<RawBulkField>();
-            int totalFields = 0;
+            var rawCodes = new List<string>();
+            List<int> capsOrds = null;
             int len = text.Length;
             for (int i = 0; i < len; i++)
             {
@@ -384,18 +442,44 @@ namespace ZoteroNext.Word
                 int end = text.IndexOf((char)FieldEnd, i + 1);
                 int inner = text.IndexOf((char)FieldBegin, i + 1);
                 if (end < 0 || (inner >= 0 && inner < end)) throw new Stop("a field holds another field");
-                totalFields++;
-                string wire = WireCode(text.Substring(i + 1, end - i - 1));
+                string raw = text.Substring(i + 1, end - i - 1).Trim();
+                rawCodes.Add(raw);
+                string wire = WireCode(raw);
                 if (wire != null)
                 {
+                    if (IsAllCapsCode(raw)) { if (capsOrds == null) capsOrds = new List<int>(); capsOrds.Add(rawCodes.Count); }
                     int noteIdx = expectNotes >= 0 ? markOffsets.Count : 0;
                     if (expectNotes >= 0 && noteIdx < 1) throw new Stop("a note field has no reference mark");
-                    zotero.Add(new RawBulkField { Id = prefix + totalFields, Story = storyName, Wire = wire, Offset = i, NoteIndex = noteIdx });
+                    zotero.Add(new RawBulkField { Id = prefix + rawCodes.Count, Story = storyName, Wire = wire, RawIndex = rawCodes.Count, Offset = i, NoteIndex = noteIdx });
                 }
                 i = end;
             }
-            // a field inside another field's result does not show in the text: then ordinals mean nothing
-            if (totalFields != fieldCount) throw new Stop("not every field shows in the text");
+            if (capsOrds != null)
+            {
+                // Repair in place inside the open undo record when ordinals are exact; fall back if deleted fields shift them.
+                if (!canRepair || rawCodes.Count != fieldCount) throw new Stop("all-caps field code");
+                Untracked((object)storyRange.Document, () =>
+                {
+                    foreach (int ord in capsOrds)
+                    {
+                        dynamic cr = fieldsObj.Item(ord).Code;
+                        if (((string)cr.Text ?? "").Trim() != rawCodes[ord - 1]) throw new Stop("all-caps field mismatch");
+                        cr.Font.AllCaps = 0;
+                    }
+                });
+                return ParseStoryCodes(storyRange, CodesText(storyRange), fieldsObj, trackedMode, fieldCount, prefix, storyName, expectNotes, out markOffsets, canRepair: false);
+            }
+            if (rawCodes.Count != fieldCount)
+            {
+                if (!trackedMode) throw new Stop("not every field shows in the text");
+                var deleted = FindDeletedOrdinals(fieldsObj, fieldCount, rawCodes);
+                for (int j = 0; j < zotero.Count; j++)
+                {
+                    var z = zotero[j];
+                    z.Id = prefix + ShiftOrdinal(z.RawIndex, deleted);
+                    zotero[j] = z;
+                }
+            }
             if (expectNotes >= 0 && markOffsets.Count != expectNotes) throw new Stop("note marks do not match note count");
             return zotero;
         }
@@ -403,14 +487,30 @@ namespace ZoteroNext.Word
         /// <summary>Document.getFields from the bulk text of each non-empty story: every Zotero field's code, no visible text.</summary>
         object ReadCodes(Command c)
         {
-            return ReadAllStoryCodes(c, CodesText(c.Doc.Content));
+            var fields = ReadAllStoryCodes(c, CodesText(c.Doc.Content));
+            // Any revision inside or on the reference list's paragraphs falls back before Zinc can ask about it.
+            if (c.TrackedMode && c.Bibliographies > 0)
+            {
+                var bibIds = c.Codes.Where(kv => kv.Value.StartsWith("BIBL", StringComparison.Ordinal)).Select(kv => kv.Key).ToList();
+                Find(c, bibIds, verifyCodes: false);
+                foreach (var id in bibIds)
+                {
+                    dynamic bf = FieldOf(c, id);
+                    var span = FieldParagraphs(bf);
+                    dynamic rng = bf.Result.Duplicate;
+                    if (span != null) rng.SetRange(span[0], span[1]);
+                    else rng.SetRange((int)bf.Code.Start - 1, (int)bf.Result.End + 1);
+                    if ((int)rng.Revisions.Count > 0) throw new Stop("tracked changes in reference list");
+                }
+            }
+            return fields;
         }
 
         static List<object> ReadAllStoryCodes(Command c, string mainText)
         {
             dynamic d = c.Doc;
             List<int> mainMarks;
-            var mainFields = ParseStoryCodes(mainText, (int)d.Fields.Count, "m", "main", expectNotes: -1, out mainMarks);
+            var mainFields = ParseStoryCodes((object)d.Content, mainText, (object)d.Fields, c.TrackedMode, (int)d.Fields.Count, "m", "main", expectNotes: -1, out mainMarks);
 
             int fnCount = (int)d.Footnotes.Count;
             int enCount = (int)d.Endnotes.Count;
@@ -423,7 +523,7 @@ namespace ZoteroNext.Word
                 {
                     List<int> _;
                     string fnText = CodesText(sr);
-                    fnFields = ParseStoryCodes(fnText, fc, "f", "fn", fnCount, out _);
+                    fnFields = ParseStoryCodes((object)sr, fnText, (object)sr.Fields, c.TrackedMode, fc, "f", "fn", fnCount, out _);
                 }
             }
             if (enCount > 0)
@@ -434,7 +534,7 @@ namespace ZoteroNext.Word
                 {
                     List<int> _;
                     string enText = CodesText(sr);
-                    enFields = ParseStoryCodes(enText, fc, "e", "en", enCount, out _);
+                    enFields = ParseStoryCodes((object)sr, enText, (object)sr.Fields, c.TrackedMode, fc, "e", "en", enCount, out _);
                 }
             }
 
@@ -718,11 +818,54 @@ namespace ZoteroNext.Word
             public string Story;
             public object Field;
             public object CodeRange;
+            public object ResultRange;
+            public string ExistingCode;
             public string WrappedCode;
             public Dictionary<string, object> Spec;
+            public TrackedInsert? TrackedIns;
             /// <summary>Pre-verified Result range and plain text when only res.Text needs to change (same bulk path as SetFields).</summary>
             public object FastResult;
             public string FastText;
+        }
+
+        /// <summary>
+        /// In tracked mode, inspect only citation fields about to be written: a whole-field insertion keeps author/date via
+        /// TryWriteTrackedInsertXml; any other text revision stops to the old route. Over MaxTrackedFieldChecks citations in
+        /// one story checks the encompassing span once first.
+        /// </summary>
+        static void CheckTrackedWrites(List<BatchWrite> todo)
+        {
+            foreach (var grp in todo.Where(t => !Json.Bool(t.Spec, "bibliography")).GroupBy(t => t.Story))
+            {
+                var list = grp.ToList();
+                if (list.Count > MaxTrackedFieldChecks)
+                {
+                    dynamic span = ((dynamic)list[0].ResultRange).Duplicate;
+                    span.SetRange(list.Min(t => (int)((dynamic)t.CodeRange).Start - 1), list.Max(t => (int)((dynamic)t.ResultRange).End + 1));
+                    if ((int)span.Revisions.Count == 0) continue;
+                    throw new Stop("many tracked writes with revisions");
+                }
+                foreach (var t in list)
+                {
+                    int cs = (int)((dynamic)t.CodeRange).Start, ce = (int)((dynamic)t.CodeRange).End, re = (int)((dynamic)t.ResultRange).End;
+                    dynamic whole = ((dynamic)t.ResultRange).Duplicate;
+                    whole.SetRange(cs - 1, re + 1);
+                    if ((int)whole.Revisions.Count == 0) continue;
+                    var ins = FindTrackedInsertion(t.ResultRange, t.CodeRange);
+                    if (ins.HasValue && ins.Value.WholeField)
+                    {
+                        var codeRevs = RangeRevisions(t.CodeRange);
+                        if (codeRevs != null && codeRevs.Any(r => r[0] >= cs && r[1] <= ce && IsTextRevision(r[2])))
+                            throw new Stop("damaged field code");
+                        t.TrackedIns = ins; t.FastResult = null;
+                    }
+                    else
+                    {
+                        var revs = RangeRevisions((object)whole);
+                        if (revs == null || revs.Any(r => IsTextRevision(r[2]))) throw new Stop("tracked change inside citation");
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -759,7 +902,7 @@ namespace ZoteroNext.Word
                 bool bibliography = Json.Bool(w, "bibliography");
                 bool hasText = Json.Str(w, "text") != null;
                 object rrObj = null;
-                if (expected != null || (hasText && !bibliography))
+                if (expected != null || (!bibliography && (hasText || c.TrackedMode)))
                 {
                     if (!c.ResultRanges.TryGetValue(id, out rrObj))
                     {
@@ -799,12 +942,15 @@ namespace ZoteroNext.Word
                     Story = StoryOfId(c, id),
                     Field = (object)f,
                     CodeRange = crObj,
+                    ResultRange = rrObj,
+                    ExistingCode = existingCode,
                     WrappedCode = wrapped,
                     Spec = w,
                     FastResult = fastResult,
                     FastText = fastText,
                 });
             }
+            if (c.TrackedMode) CheckTrackedWrites(todo);
             c.Step("wb:prep");
             // Keep each story contiguous within the UndoRecord so Word's single Undo restores footnote/endnote edits too.
             var ordered = todo.OrderBy(t => StoryWriteRank(t.Story, _batchStory)).ToList();
@@ -821,8 +967,18 @@ namespace ZoteroNext.Word
                         c.Written++;
                         continue;
                     }
-                    if (t.WrappedCode != null) ((dynamic)t.CodeRange).Text = t.WrappedCode;
                     var runs = Json.Arr(Json.Get(w, "runs"));
+                    if (t.TrackedIns.HasValue && Json.Str(w, "text") != null)
+                    {
+                        if (runs.Length == 0) runs = new object[] { Json.Map("t", "") };
+                        List<RunSpan> spans; int styled; bool oneStyle; byte flags;
+                        ParseRuns(runs, out spans, out styled, out oneStyle, out flags);
+                        if (!TryWriteTrackedInsertXml(t.Field, t.CodeRange, t.ResultRange, t.TrackedIns.Value, t.WrappedCode, t.ExistingCode, spans))
+                            throw new Stop("could not preserve tracked insertion");
+                        c.Written++;
+                        continue;
+                    }
+                    if (t.WrappedCode != null) ((dynamic)t.CodeRange).Text = t.WrappedCode;
                     bool bibliography = Json.Bool(w, "bibliography");
                     if (Json.Str(w, "text") != null)
                     {

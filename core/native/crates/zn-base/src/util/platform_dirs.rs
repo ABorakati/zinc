@@ -104,14 +104,55 @@ fn trimmed_env(o: &DirInput, key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// `ZN_CONFIG_DIR` from the process environment, when set and not blank.
-pub fn config_dir_override() -> Option<PathBuf> {
-    trimmed_env(&DirInput::default(), CONFIG_DIR_ENV).map(PathBuf::from)
+/// The folder `key` names, else the throwaway folder of a test program that did not say where to look.
+fn override_dir(o: &DirInput, key: &str) -> Option<String> {
+    trimmed_env(o, key).or_else(|| {
+        (o.env.is_none() && o.home.is_none())
+            .then(|| test_program_dir(key))
+            .flatten()
+    })
 }
 
-/// `ZN_DATA_DIR` from the process environment, when set and not blank.
+/// A folder for this run of a test program, so that a test that sets no folder never reads or changes
+/// the settings of the person who runs it. `None` in every other program and in release builds.
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+fn test_program_dir(key: &str) -> Option<String> {
+    static ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let stem = exe.file_stem().unwrap_or_default().to_string_lossy();
+        // cargo-nextest sets NEXTEST, also for the programs that a test starts. Miri runs only tests here, under a
+        // name without a hash.
+        (is_test_program(&stem) || cfg!(miri) || std::env::var_os("NEXTEST").is_some()).then(|| {
+            let started = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            std::env::temp_dir().join(format!("zinc-test-{}-{started}", std::process::id()))
+        })
+    });
+    ROOT.as_ref()
+        .map(|root| root.join(key).to_string_lossy().into_owned())
+}
+
+#[cfg(not(all(debug_assertions, not(target_arch = "wasm32"))))]
+fn test_program_dir(_key: &str) -> Option<String> {
+    None
+}
+
+/// Cargo ends the names of test programs, and of no program it installs or runs, with a hash.
+#[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+fn is_test_program(stem: &str) -> bool {
+    stem.rsplit_once('-')
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// `ZN_CONFIG_DIR` from the process environment, when set and not blank (tests: a throwaway folder).
+pub fn config_dir_override() -> Option<PathBuf> {
+    override_dir(&DirInput::default(), CONFIG_DIR_ENV).map(PathBuf::from)
+}
+
+/// `ZN_DATA_DIR` from the process environment, when set and not blank (tests: a throwaway folder).
 pub fn data_dir_override() -> Option<PathBuf> {
-    trimmed_env(&DirInput::default(), DATA_DIR_ENV).map(PathBuf::from)
+    override_dir(&DirInput::default(), DATA_DIR_ENV).map(PathBuf::from)
 }
 
 fn os_homedir() -> String {
@@ -153,7 +194,7 @@ pub fn home_dir(o: &DirInput) -> String {
 /// Where small settings and state files go.
 pub fn config_dir(o: &DirInput) -> String {
     if let Some(explicit) = non_empty(o.app_data.as_deref())
-        .or_else(|| trimmed_env(o, CONFIG_DIR_ENV))
+        .or_else(|| override_dir(o, CONFIG_DIR_ENV))
         .or_else(|| env_get(o, "APPDATA"))
     {
         return explicit;
@@ -170,7 +211,7 @@ fn data_dir_inner(o: &DirInput, allow_appdata: bool) -> String {
     let input_override = if allow_appdata { non_empty(o.app_data.as_deref()) } else { None };
     let appdata = if allow_appdata { env_get(o, "APPDATA") } else { None };
     if let Some(explicit) = input_override
-        .or_else(|| trimmed_env(o, DATA_DIR_ENV))
+        .or_else(|| override_dir(o, DATA_DIR_ENV))
         .or(appdata)
     {
         return explicit;
@@ -190,7 +231,7 @@ pub fn data_dir(o: &DirInput) -> String {
 
 /// Machine-local data that must not roam (updates, helper binaries).
 pub fn local_data_dir(o: &DirInput) -> String {
-    if let Some(explicit) = trimmed_env(o, DATA_DIR_ENV).or_else(|| env_get(o, "LOCALAPPDATA")) {
+    if let Some(explicit) = override_dir(o, DATA_DIR_ENV).or_else(|| env_get(o, "LOCALAPPDATA")) {
         return explicit;
     }
     if platform_of(o) == "win32" {
@@ -203,7 +244,7 @@ pub fn local_data_dir(o: &DirInput) -> String {
 pub fn zotero_profiles_dir(o: &DirInput) -> String {
     let platform = platform_of(o);
     let explicit = non_empty(o.app_data.as_deref())
-        .or_else(|| trimmed_env(o, CONFIG_DIR_ENV))
+        .or_else(|| override_dir(o, CONFIG_DIR_ENV))
         .or_else(|| env_get(o, "APPDATA"));
     if platform == "win32" {
         let base = explicit.unwrap_or_else(|| join_path(&home_dir(o), &["AppData", "Roaming"]));
@@ -225,7 +266,7 @@ pub fn zotero_profiles_dir(o: &DirInput) -> String {
 pub fn mendeley_data_dirs(o: &DirInput) -> Vec<String> {
     let platform = platform_of(o);
     let mut dirs = Vec::new();
-    let sandbox = trimmed_env(o, DATA_DIR_ENV);
+    let sandbox = override_dir(o, DATA_DIR_ENV);
     let local = sandbox.clone().or_else(|| env_get(o, "LOCALAPPDATA")).or_else(|| {
         if platform == "win32" {
             Some(join_path(&home_dir(o), &["AppData", "Local"]))
@@ -336,6 +377,21 @@ mod tests {
             )),
             "A"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_test_that_names_no_folder_never_gets_the_real_one() {
+        let temp = std::env::temp_dir();
+        let o = DirInput::default();
+        for dir in [config_dir(&o), data_dir(&o), local_data_dir(&o), zotero_profiles_dir(&o)] {
+            assert!(PathBuf::from(&dir).starts_with(&temp), "{dir}");
+        }
+        assert_ne!(config_dir_override(), data_dir_override());
+        assert!(is_test_program("zn_ui_state-b1a3262aa721d63e"));
+        for real in ["zinc-gpui", "zinc-cite-api", "zinc-host", "zinc"] {
+            assert!(!is_test_program(real), "{real}");
+        }
     }
 
     #[test]
