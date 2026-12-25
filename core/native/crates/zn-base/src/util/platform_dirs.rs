@@ -120,8 +120,9 @@ fn test_program_dir(key: &str) -> Option<String> {
     static ROOT: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
         let exe = std::env::current_exe().unwrap_or_default();
         let stem = exe.file_stem().unwrap_or_default().to_string_lossy();
-        // cargo-nextest sets NEXTEST, also for the programs that a test starts.
-        (is_test_program(&stem) || std::env::var_os("NEXTEST").is_some()).then(|| {
+        // cargo-nextest sets NEXTEST, also for the programs that a test starts. Miri runs only tests here, under a
+        // name without a hash.
+        (is_test_program(&stem) || cfg!(miri) || std::env::var_os("NEXTEST").is_some()).then(|| {
             let started = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
