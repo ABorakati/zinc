@@ -64,16 +64,18 @@ use zn_db::db::rusqlite_backend::RusqliteBackend;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_db::files::storage::NativeFs;
 #[cfg(not(target_arch = "wasm32"))]
-use zn_mcp::mcp::http::handle_mcp_with;
+use zn_mcp::mcp::http::{check_request_origin, handle_mcp_with};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_mcp::mcp::plugin_tools::{
     PluginTool, PluginToolAnnotations, PluginToolProvider, PluginToolSource,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_mcp::mcp::tools::{
-    BibliographyFormatter, BibliographyRequest, CiteClusterFormatted, CiteClusterRequest,
-    DocumentBibliographyEntry, DocumentCitation, DocumentFormatted, DocumentRequest, McpOptions,
-    RefreshRichFormatted, RefreshRichRequest, ScanDocumentRequest, ScanDocumentToolResult,
+    ADD_ITEMS_DEADLINE_MS, ADD_PDF_DEADLINE_MS, BibliographyFormatter, BibliographyRequest,
+    CiteClusterFormatted, CiteClusterRequest, DocumentBibliographyEntry, DocumentCitation,
+    DocumentFormatted, DocumentRequest, ItemAdder, McpOptions, RefreshRichFormatted,
+    RefreshRichRequest, ScanDocumentRequest, ScanDocumentToolResult, ToolResult,
+    check_add_items_target, parse_add_items_args, run_add_pdf_phase, save_add_items,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::eval::{compile_search_now, normalize_search};
@@ -1049,6 +1051,8 @@ pub struct UiSelectionState {
     inner: Mutex<UiSelectionSnapshot>,
     connector_state: ConnectorState,
     plugin_mcp_bridge: Mutex<Option<Arc<dyn PluginMcpBridge>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    page_resolver: Mutex<Option<Arc<dyn crate::mcp_add::PageResolver>>>,
     translator_status: Mutex<TranslatorStatusSnapshot>,
     /// Live resolved Desktop theme JSON exposed via `GET /api/ui/theme` so browser UIs match.
     ui_theme: Mutex<Option<Value>>,
@@ -1112,6 +1116,8 @@ impl Default for UiSelectionState {
             inner: Mutex::new(UiSelectionSnapshot::default()),
             connector_state: ConnectorState::default(),
             plugin_mcp_bridge: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            page_resolver: Mutex::new(None),
             translator_status: Mutex::new(TranslatorStatusSnapshot::default()),
             ui_theme: Mutex::new(None),
             bbt_hints: Mutex::new(crate::bbt_service::BbtUiHints::default()),
@@ -1329,6 +1335,24 @@ impl UiSelectionState {
     /// Returns the currently registered plugin MCP bridge, if any.
     pub fn plugin_mcp_bridge(&self) -> Option<Arc<dyn PluginMcpBridge>> {
         self.plugin_mcp_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Registers or clears the decoupled site-translator page resolver used by MCP `add_items`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_page_resolver(&self, resolver: Option<Arc<dyn crate::mcp_add::PageResolver>>) {
+        *self
+            .page_resolver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = resolver;
+    }
+
+    /// Returns the currently registered site-translator page resolver, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn page_resolver(&self) -> Option<Arc<dyn crate::mcp_add::PageResolver>> {
+        self.page_resolver
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -2144,6 +2168,12 @@ impl crate::ServicesManager {
         self.ui_selection.plugin_mcp_bridge()
     }
 
+    /// Registers or clears the site-translator page resolver used by MCP `add_items`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_page_resolver(&self, resolver: Option<Arc<dyn crate::mcp_add::PageResolver>>) {
+        self.ui_selection.set_page_resolver(resolver);
+    }
+
     /// Updates Desktop's live theme snapshot exposed via `GET /api/ui/theme`.
     pub fn set_ui_theme(&self, theme: Value) {
         self.ui_selection.set_ui_theme(theme);
@@ -2325,6 +2355,8 @@ struct ServerShared {
     /// File path the workers open their readers on; `None` for in-memory libraries, where reads
     /// share the writer connection.
     reader_path: Option<String>,
+    /// Ensures at most one `add_items` lookup runs at a time per server (no unbounded threads).
+    mcp_add_busy: AtomicBool,
 }
 
 /// A request on its way to a worker, checked and with its body.
@@ -2401,6 +2433,13 @@ impl Front {
 
     /// Hands the request to its lane and waits, or answers `503` when the lane is full.
     fn enqueue(&self, api: ApiRequest, raw_query: Option<String>) -> Response {
+        // `add_items` runs phase 1 network lookups (and phase 3 PDF downloads) off the writer
+        // lane so a slow lookup never stalls browser saves, Word calls, or app writes.
+        if let Some(mcp_add_call) = parse_mcp_add_items_call(&api) {
+            let adder = crate::mcp_add::ServiceItemAdder::public_web(self.shared.db_path.clone())
+                .with_page_resolver(self.shared.ui_selection.page_resolver());
+            return serve_mcp_add(&self.shared, &api, mcp_add_call, &adder);
+        }
         let lane = classify_lane(&api.method, &api.path);
         let queue = match lane {
             Lane::Write => &self.queues.write,
@@ -2422,6 +2461,158 @@ impl Front {
             .recv()
             .unwrap_or_else(|_| Response::new(500, Vec::new()))
     }
+}
+
+struct McpAddCall {
+    id: Value,
+    args: Map<String, Value>,
+}
+
+fn parse_mcp_add_items_call(api: &ApiRequest) -> Option<McpAddCall> {
+    if !api.method.eq_ignore_ascii_case("POST") || api.path != "/mcp" {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(api.body.as_deref()?).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || obj.get("method").and_then(Value::as_str) != Some("tools/call")
+    {
+        return None;
+    }
+    let id = obj.get("id")?.clone();
+    let params = obj.get("params")?.as_object()?;
+    if params.get("name").and_then(Value::as_str) != Some("add_items") {
+        return None;
+    }
+    let args = match params.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => return None,
+    };
+    Some(McpAddCall { id, args })
+}
+
+fn mcp_add_jsonrpc_response(id: Value, result: ToolResult) -> ApiResponse {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "result": result,
+        "id": id
+    });
+    json_resp(200, &body)
+}
+
+struct McpAddBusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for McpAddBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn serve_mcp_add(
+    shared: &ServerShared,
+    api: &ApiRequest,
+    call: McpAddCall,
+    adder: &dyn ItemAdder,
+) -> Response {
+    http_response(api, serve_mcp_add_api(shared, api, call, adder))
+}
+
+fn serve_mcp_add_api(
+    shared: &ServerShared,
+    api: &ApiRequest,
+    call: McpAddCall,
+    adder: &dyn ItemAdder,
+) -> ApiResponse {
+    if let Some(denied) = check_request_origin(api) {
+        return denied;
+    }
+    if shared
+        .mcp_add_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return mcp_add_jsonrpc_response(
+            call.id,
+            ToolResult::fail("busy, another add_items lookup is already running; try again"),
+        );
+    }
+    let _busy_guard = McpAddBusyGuard(&shared.mcp_add_busy);
+    let parsed = match parse_add_items_args(&call.args) {
+        Ok(p) => p,
+        Err(e) => return mcp_add_jsonrpc_response(call.id, ToolResult::fail(e.to_string())),
+    };
+
+    // Phase 0: check library/collection writability without holding the writer lock on WAL files.
+    let target_check = match shared.selection_reader.as_ref() {
+        Some(reader) => {
+            let db = lock_ignoring_poison(reader);
+            check_add_items_target(&*db, &parsed)
+        }
+        None => {
+            let db = lock_ignoring_poison(&shared.writer);
+            check_add_items_target(&*db, &parsed)
+        }
+    };
+    let library_id = match target_check {
+        Ok(lib) => lib,
+        Err(e) => {
+            let msg = match e {
+                CoreError::Http { message, .. } => message,
+                other => other.to_string(),
+            };
+            return mcp_add_jsonrpc_response(call.id, ToolResult::fail(msg));
+        }
+    };
+
+    // Phase 1: parallel network lookup with zero database connection, lock, or transaction held.
+    let lookups = if parsed.identifiers.is_empty() {
+        Vec::new()
+    } else {
+        adder.lookup_batch(&parsed.identifiers, ADD_ITEMS_DEADLINE_MS)
+    };
+
+    // Phase 2: single transaction + single FTS index update under a brief writer lock.
+    let mut outcome = {
+        let db = lock_ignoring_poison(&shared.writer);
+        let outcome = match save_add_items(&*db, &parsed, library_id, lookups) {
+            Ok(o) => o,
+            Err(e) => return mcp_add_jsonrpc_response(call.id, ToolResult::fail(e.to_string())),
+        };
+        if !outcome.added_items.is_empty() {
+            shared.ui_selection.bump_rev();
+            let (keys, titles): (Vec<String>, Vec<String>) =
+                outcome.added_items.iter().cloned().unzip();
+            if let Ok(mut queue) = shared.events.lock() {
+                queue.push(ConnectorEvent::ItemsSaved {
+                    keys,
+                    titles,
+                    raw_items: Vec::new(),
+                });
+            }
+        }
+        outcome
+    };
+
+    // Phase 3: download PDFs in parallel with a 45 s budget outside the writer lock, then lock
+    // briefly only to store each downloaded PDF.
+    if parsed.attach_pdf {
+        run_add_pdf_phase(adder, &mut outcome, ADD_PDF_DEADLINE_MS, |parent_key, name, bytes| {
+            let db = lock_ignoring_poison(&shared.writer);
+            let att_key = adder.store_pdf(&*db, parent_key, name, bytes)?;
+            if let Ok(mut queue) = shared.events.lock() {
+                queue.push(ConnectorEvent::PdfThumbPrewarm {
+                    att_keys: vec![att_key.clone()],
+                });
+            }
+            Ok(att_key)
+        });
+    }
+
+    mcp_add_jsonrpc_response(
+        call.id,
+        ToolResult::json_value(&serde_json::to_value(&outcome.response).unwrap_or(Value::Null)),
+    )
 }
 
 /// One of the [`MAX_UPLOADS`].
@@ -2667,6 +2858,7 @@ pub(super) fn run_server_loop(
         writer: Mutex::new(writer),
         selection_reader,
         reader_path,
+        mcp_add_busy: AtomicBool::new(false),
     });
     // What a request or a web page asks to be fetched must be public. The server's own tests
     // serve their fixtures from this computer.
@@ -3292,11 +3484,14 @@ fn route_request(
             Arc::clone(ui_selection.cite_runtime()),
             default_style,
         );
+        let adder = crate::mcp_add::ServiceItemAdder::public_web(db_path.map(str::to_owned))
+            .with_page_resolver(ui_selection.page_resolver());
         let adapter = ui_selection
             .plugin_mcp_bridge()
             .map(|bridge| PluginMcpProviderAdapter { bridge });
         let opts = McpOptions {
             cite: Some(&cite),
+            add: Some(&adder),
             plugin_tools: adapter.as_ref().map(|a| a as &dyn PluginToolProvider),
             use_global_plugin_tools: false,
             ..Default::default()
@@ -8581,6 +8776,189 @@ mod worker_pool_tests {
 
         server.stop();
         remove_library(&db_path);
+    }
+
+    #[test]
+    fn parse_mcp_add_items_call_matches_only_single_add_items() {
+        let mk = |method: &str, path: &str, body: Value| ApiRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: Some(serde_json::to_vec(&body).unwrap()),
+        };
+        let add_req = mk(
+            "POST",
+            "/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": { "name": "add_items", "arguments": { "identifiers": ["10.1000/x"] } }
+            }),
+        );
+        let parsed = parse_mcp_add_items_call(&add_req).expect("should match add_items");
+        assert_eq!(parsed.id, json!(42));
+        assert_eq!(parsed.args["identifiers"], json!(["10.1000/x"]));
+
+        let other_tool = mk(
+            "POST",
+            "/mcp",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_items", "arguments": {} }
+            }),
+        );
+        assert!(parse_mcp_add_items_call(&other_tool).is_none());
+        let get_req = mk("GET", "/mcp", json!({}));
+        assert!(parse_mcp_add_items_call(&get_req).is_none());
+    }
+
+    #[test]
+    fn mcp_add_items_does_not_hold_writer_lock_during_lookup_and_emits_saved_event() {
+        struct BlockingAdder {
+            started: mpsc::SyncSender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl ItemAdder for BlockingAdder {
+            fn lookup_batch(
+                &self,
+                _inputs: &[String],
+                _deadline_ms: u64,
+            ) -> Vec<zn_mcp::mcp::tools::AddLookupResult> {
+                let _ = self.started.send(());
+                let _ = self.release.lock().unwrap().recv();
+                vec![zn_mcp::mcp::tools::AddLookupResult::Found(
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": "Async Added Paper",
+                        "DOI": "10.1000/async-add"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                )]
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zn-mcp-add-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite").to_string_lossy().into_owned();
+        let writer = RusqliteBackend::open_library(&db_path).unwrap();
+        let selection_reader = open_reader(&db_path).map(Mutex::new);
+        let ui_selection = Arc::new(UiSelectionState::default());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let shared = Arc::new(ServerShared {
+            ui_selection: Arc::clone(&ui_selection),
+            sessions: Arc::new(SessionManager::default()),
+            events: Arc::clone(&events),
+            db_path: Some(db_path.clone()),
+            writer: Mutex::new(writer),
+            selection_reader,
+            reader_path: Some(db_path.clone()),
+            mcp_add_busy: AtomicBool::new(false),
+        });
+        let rev_before = ui_selection.snapshot().rev;
+
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let adder = BlockingAdder {
+            started: started_tx,
+            release: Mutex::new(release_rx),
+        };
+        let api = ApiRequest {
+            method: "POST".to_owned(),
+            path: "/mcp".to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::from([("host".to_owned(), "127.0.0.1:23120".to_owned())]),
+            body: Some(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": { "name": "add_items", "arguments": { "identifiers": ["10.1000/async-add"] } }
+                }))
+                .unwrap(),
+            ),
+        };
+        let call = parse_mcp_add_items_call(&api).unwrap();
+
+        let shared_bg = Arc::clone(&shared);
+        let bg = std::thread::spawn(move || serve_mcp_add_api(&shared_bg, &api, call, &adder));
+
+        // Wait until phase 1 lookup is actively blocked.
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // A second concurrent add_items call must immediately report busy without blocking.
+        let busy_api = ApiRequest {
+            method: "POST".to_owned(),
+            path: "/mcp".to_owned(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::from([("host".to_owned(), "127.0.0.1:23120".to_owned())]),
+            body: Some(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": { "name": "add_items", "arguments": { "identifiers": ["10.1000/second"] } }
+                }))
+                .unwrap(),
+            ),
+        };
+        let busy_call = parse_mcp_add_items_call(&busy_api).unwrap();
+        let busy_resp = serve_mcp_add_api(&shared, &busy_api, busy_call, &BlockingAdder {
+            started: mpsc::sync_channel(1).0,
+            release: Mutex::new(mpsc::sync_channel(1).1),
+        });
+        let busy_json: Value = serde_json::from_slice(&busy_resp.body).unwrap();
+        assert_eq!(busy_json["result"]["isError"], true);
+        assert!(
+            busy_json["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("busy"),
+            "{busy_json}"
+        );
+
+        // While the lookup is waiting, another thread must be able to write to the DB immediately.
+        let shared_w = Arc::clone(&shared);
+        let writer_res = std::thread::spawn(move || {
+            let db = shared_w.writer.try_lock().expect("writer lock must NOT be held during lookup");
+            zn_db::db::items::create_item(
+                &*db,
+                json!({ "itemType": "book", "title": "Concurrent Write" })
+                    .as_object()
+                    .unwrap(),
+                None,
+                zn_db::db::items::CreateItemOptions::default(),
+            )
+            .unwrap();
+        })
+        .join();
+        assert!(writer_res.is_ok(), "concurrent write failed during lookup");
+
+        release_tx.send(()).unwrap();
+        let resp = bg.join().unwrap();
+        assert_eq!(resp.status, 200);
+        let resp_json: Value = serde_json::from_slice(&resp.body).unwrap();
+        let inner: Value = serde_json::from_str(
+            resp_json["result"]["content"][0]["text"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inner["added"], 1);
+        let added_key = inner["results"][0]["key"].as_str().unwrap().to_owned();
+
+        assert!(ui_selection.snapshot().rev > rev_before);
+        let evs = events.lock().unwrap();
+        assert!(
+            evs.iter().any(|e| matches!(e, ConnectorEvent::ItemsSaved { keys, .. } if keys == &vec![added_key.clone()])),
+            "expected ItemsSaved for {added_key}, got {evs:?}"
+        );
+        drop(evs);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 } // mod native_impl

@@ -4,7 +4,7 @@ Zinc has two separate [Model Context Protocol](https://modelcontextprotocol.io) 
 
 | Server | What an agent can do | Where it runs |
 | --- | --- | --- |
-| **Library MCP** (core) | Search and read items, full text and annotations; organise collections and tags; format bibliographies and documents; inspect, render, annotate, OCR and edit PDFs | `http://127.0.0.1:23120/mcp` while the app is running, or over stdio with the app closed |
+| **Library MCP** (core) | Search and read items, full text and annotations; add papers in bulk; organise collections and tags; format bibliographies and documents; inspect, render, annotate, OCR and edit PDFs | `http://127.0.0.1:23120/mcp` while the app is running, or over stdio with the app closed |
 | **Word MCP** (add-in, Windows only) | Read and edit citations and the bibliography in a document open in Word | `http://127.0.0.1:23125/mcp` while Word is running with the add-in |
 
 The library server works on Windows, Linux and macOS. The Word server is Windows only. Both listen on the loopback address only. Neither is reachable from other computers, and both refuse requests that come from a web page.
@@ -33,7 +33,7 @@ The HTTP endpoint is stateless (JSON responses, POST only; a GET answers 405). I
 
 ### Tools
 
-Zinc ships **25 built-in MCP tools** covering library search and organisation, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
+Zinc ships **26 built-in MCP tools** covering library search and organisation, bulk adding, citation and document formatting, and PDF inspection, rendering, annotation, and editing.
 
 Read-only (library):
 
@@ -69,6 +69,7 @@ Write (library):
 
 | Tool | Purpose |
 | --- | --- |
+| `add_items` | Add up to 100 papers in one call from `identifiers` (DOI, ISBN, PMID, PMCID, arXiv ID, or `http(s)` paper URL) and/or manual `items` objects (`itemType` and `title` required). Lookups run in parallel without blocking other saves (PubMed and arXiv are batched; local and private addresses are refused; `ZN_OFFLINE=1` makes no requests). Zinc fetches pages itself without your browser session, so pages behind a login return only public metadata; a page listing several papers returns `choose` (up to 50 titles and addresses) without saving anything. Duplicates are skipped (and added to `collectionKey` if given), and new items are saved in one transaction. Set `attachPdf` to try attaching a PDF (a failed download is noted on that entry, never failing the paper). Over HTTP, the open window shows new papers right away. |
 | `create_collection` | Create a collection, optionally under a parent |
 | `add_to_collection`, `remove_from_collection` | Change collection membership (items are never deleted by this) |
 | `add_tags`, `remove_tags` | Add or remove tags on an item |

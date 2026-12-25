@@ -128,6 +128,8 @@ pub use cite_jobs::{
 };
 use cite_jobs::is_cite_section;
 mod add_identifier;
+#[cfg(not(target_arch = "wasm32"))]
+pub use add_identifier::AppPageResolver;
 pub(crate) mod add_items_full;
 mod bulk_edit;
 mod tag_visibility;
@@ -1334,6 +1336,14 @@ impl AppState {
                 let mut svcs = ServicesManager::new();
                 svcs.set_plugin_mcp_bridge(Some(make_plugin_mcp_bridge(Arc::clone(&ph_arc))));
                 #[cfg(not(target_arch = "wasm32"))]
+                svcs.set_page_resolver(Some(Arc::new(
+                    crate::backend::add_identifier::AppPageResolver::new(
+                        Some(Arc::clone(&ph_arc)),
+                        translators.clone(),
+                        prefs.prefer_site_translators,
+                    ),
+                )));
+                #[cfg(not(target_arch = "wasm32"))]
                 svcs.set_cite_runtime(Arc::clone(&cite_runtime));
                 let connector_db = if is_demo { None } else { Some(db_path.clone()) };
                 let _ = svcs.start_default(connector_db);
@@ -2246,6 +2256,14 @@ impl AppState {
         self.prefer_site_translators = prefer;
         self.save_prefs_now();
         self.sync_translator_status_bridge();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.services.set_page_resolver(Some(Arc::new(
+            crate::backend::add_identifier::AppPageResolver::new(
+                Some(Arc::clone(&self.plugin_host)),
+                self.translators.clone(),
+                self.prefer_site_translators,
+            ),
+        )));
         cx.notify();
     }
 
@@ -2533,6 +2551,13 @@ impl AppState {
                             &self.plugin_host,
                         ))));
                 }
+                self.services.set_page_resolver(Some(Arc::new(
+                    crate::backend::add_identifier::AppPageResolver::new(
+                        Some(Arc::clone(&self.plugin_host)),
+                        self.translators.clone(),
+                        self.prefer_site_translators,
+                    ),
+                )));
                 self.sync_services_selection();
                 self.sync_translator_status_bridge();
                 self.sync_watched_folders_service();

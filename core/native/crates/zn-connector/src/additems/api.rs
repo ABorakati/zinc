@@ -829,19 +829,14 @@ fn pdf_name_from_url(url: &str) -> String {
     }
 }
 
-/// Download `pdf_url` through `http` and store it as an imported PDF attachment of `parent_key`.
-/// Errors are user-facing messages: the parent item is already saved when this runs.
-fn attach_pdf_from_url(
-    db: &dyn SqlBackend,
+/// Download `pdf_url` through `http` and verify its `%PDF-` signature without touching SQLite.
+pub fn download_pdf_bytes(
     http: &dyn HttpBackend,
-    fs: &dyn FsBackend,
-    env: &AddFileEnv,
     net_opts: &NetOptions,
-    parent_key: &str,
     pdf_url: &str,
-) -> Result<ItemDetail, String> {
+) -> Result<(String, Vec<u8>), String> {
     let url = validate_fetch_url(pdf_url).map_err(core_error_message)?;
-    // Fail fast on publisher 403/503/Cloudflare blocks so the browser-session fallback runs promptly.
+    // Fail fast on publisher 403/503/Cloudflare blocks so fallback sources run promptly.
     let fast_net = NetOptions {
         retries: 0,
         ..net_opts.clone()
@@ -852,15 +847,64 @@ fn attach_pdf_from_url(
     if !bytes.starts_with(b"%PDF-") {
         return Err("The PDF link did not return a PDF file".to_owned());
     }
+    Ok((pdf_name_from_url(&url), bytes))
+}
+
+/// Download `pdf_url` through `http` and store it as an imported PDF attachment of `parent_key`.
+/// Errors are user-facing messages: the parent item is already saved when this runs.
+fn store_pdf_bytes(
+    db: &dyn SqlBackend,
+    fs: &dyn FsBackend,
+    env: &AddFileEnv,
+    parent_key: &str,
+    name: String,
+    bytes: &[u8],
+) -> Result<ItemDetail, String> {
     let req = AddFileRequest {
         mode: Some("imported_file".into()),
-        name: Some(pdf_name_from_url(&url)),
+        name: Some(name),
         content_type: Some("application/pdf".into()),
         parent_key: Some(parent_key.to_owned()),
         ..Default::default()
     };
-    add_file_with(db, fs, &req, Some(&bytes), env)
+    add_file_with(db, fs, &req, Some(bytes), env)
         .map_err(|e| format!("Could not store the PDF: {}", core_error_message(e)))
+}
+
+#[cfg(test)]
+struct PdfAttempts<'a> {
+    db: &'a dyn SqlBackend,
+    http: &'a dyn HttpBackend,
+    fs: &'a dyn FsBackend,
+    env: &'a AddFileEnv,
+    parent_key: &'a str,
+}
+
+#[cfg(test)]
+impl<'a> PdfAttempts<'a> {
+    fn new(
+        db: &'a dyn SqlBackend,
+        http: &'a dyn HttpBackend,
+        fs: &'a dyn FsBackend,
+        env: &'a AddFileEnv,
+        parent_key: &'a str,
+    ) -> Self {
+        Self { db, http, fs, env, parent_key }
+    }
+
+    fn attach(
+        self,
+        net_opts: &NetOptions,
+        email: Option<&str>,
+        direct_url: Option<&str>,
+        ids: &OaIdentifiers,
+    ) -> Result<ItemDetail, Option<String>> {
+        fetch_pdf_bytes_with_ids(self.http, net_opts, email, direct_url, ids)
+            .and_then(|(name, bytes)| {
+                store_pdf_bytes(self.db, self.fs, self.env, self.parent_key, name, &bytes)
+                    .map_err(Some)
+            })
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1074,59 +1118,6 @@ fn crossref_pdf_urls(
     Ok(urls)
 }
 
-/// PDF downloads for one parent item. Remembers every URL tried so no source repeats one.
-struct PdfAttempts<'a> {
-    db: &'a dyn SqlBackend,
-    http: &'a dyn HttpBackend,
-    fs: &'a dyn FsBackend,
-    env: &'a AddFileEnv,
-    parent_key: &'a str,
-    tried: HashSet<String>,
-}
-
-impl<'a> PdfAttempts<'a> {
-    fn new(
-        db: &'a dyn SqlBackend,
-        http: &'a dyn HttpBackend,
-        fs: &'a dyn FsBackend,
-        env: &'a AddFileEnv,
-        parent_key: &'a str,
-    ) -> Self {
-        Self {
-            db,
-            http,
-            fs,
-            env,
-            parent_key,
-            tried: HashSet::new(),
-        }
-    }
-
-    /// Download candidates in order until one is a stored PDF. Failed candidates are skipped.
-    fn first_stored(&mut self, urls: Vec<String>, net: &NetOptions) -> Option<ItemDetail> {
-        for url in urls {
-            if self.tried.len() >= MAX_PDF_ATTEMPTS {
-                return None;
-            }
-            if !self.tried.insert(url.clone()) {
-                continue;
-            }
-            if let Ok(att) = attach_pdf_from_url(
-                self.db,
-                self.http,
-                self.fs,
-                self.env,
-                net,
-                self.parent_key,
-                &url,
-            ) {
-                return Some(att);
-            }
-        }
-        None
-    }
-}
-
 #[derive(Clone, Copy)]
 enum OaLookup {
     EuropePmc,
@@ -1134,80 +1125,96 @@ enum OaLookup {
     Crossref,
 }
 
-impl PdfAttempts<'_> {
-    /// Store the page's own PDF link, else an open-access copy found by identifier, as a child
-    /// attachment of the parent item.
-    ///
-    /// Sources, in order: arXiv, the PMC render link, Europe PMC, Unpaywall (needs `email`), and
-    /// Crossref. Every PDF must start with `%PDF-`. `Err` carries the page-link failure when
-    /// there was one, else a notice that no open-access copy exists, else `None` when nothing
-    /// was tried.
-    fn attach(
-        mut self,
-        net_opts: &NetOptions,
-        email: Option<&str>,
-        direct_url: Option<&str>,
-        ids: &OaIdentifiers,
-    ) -> Result<ItemDetail, Option<String>> {
-        let mut direct_error = None;
-        if let Some(url) = direct_url {
-            self.tried.insert(url.to_owned());
-            match attach_pdf_from_url(
-                self.db,
-                self.http,
-                self.fs,
-                self.env,
-                net_opts,
-                self.parent_key,
-                url,
-            ) {
-                Ok(att) => return Ok(att),
-                Err(msg) => direct_error = Some(msg),
-            }
+/// Download the page's own PDF link, else an open-access copy found by identifier, without
+/// touching SQLite.
+///
+/// Sources, in order: arXiv, the PMC render link, Europe PMC, Unpaywall (needs `email`), and
+/// Crossref. Every PDF must start with `%PDF-`. `Err` carries the page-link failure when there
+/// was one, else a notice that no open-access copy exists, else `None` when nothing was tried.
+fn fetch_pdf_bytes_with_ids(
+    http: &dyn HttpBackend,
+    net_opts: &NetOptions,
+    email: Option<&str>,
+    direct_url: Option<&str>,
+    ids: &OaIdentifiers,
+) -> Result<(String, Vec<u8>), Option<String>> {
+    let mut tried = HashSet::new();
+    let mut direct_error = None;
+    if let Some(url) = direct_url {
+        tried.insert(url.to_owned());
+        match download_pdf_bytes(http, net_opts, url) {
+            Ok(pdf) => return Ok(pdf),
+            Err(msg) => direct_error = Some(msg),
         }
-        if ids.is_empty() {
-            return Err(direct_error);
-        }
-
-        // Best-effort sources fail fast: no retries or back-off sleeps.
-        let oa_net = NetOptions {
-            retries: 0,
-            ..net_opts.clone()
-        };
-        if let Some(id) = &ids.arxiv
-            && let Some(att) = self.first_stored(vec![arxiv_pdf_url(id)], &oa_net)
-        {
-            return Ok(att);
-        }
-        if let Some(pmcid) = &ids.pmcid
-            && let Some(att) = self.first_stored(vec![pmc_render_url(pmcid)], &oa_net)
-        {
-            return Ok(att);
-        }
-        for lookup in [OaLookup::EuropePmc, OaLookup::Unpaywall, OaLookup::Crossref] {
-            let found = match (lookup, ids.doi.as_deref(), email) {
-                (OaLookup::EuropePmc, _, _) => europe_pmc_pdf_urls(self.http, &oa_net, ids),
-                (OaLookup::Unpaywall, Some(doi), Some(email)) => {
-                    unpaywall_pdf_urls(self.http, &oa_net, doi, email)
-                }
-                (OaLookup::Crossref, Some(doi), _) => {
-                    crossref_pdf_urls(self.http, &oa_net, email, doi)
-                }
-                _ => Ok(Vec::new()),
-            };
-            match found {
-                Ok(urls) => {
-                    if let Some(att) = self.first_stored(urls, &oa_net) {
-                        return Ok(att);
-                    }
-                }
-                // No outbound network: the remaining sources cannot answer either.
-                Err(CoreError::Unsupported(_)) => break,
-                Err(_) => {}
-            }
-        }
-        Err(Some(direct_error.unwrap_or_else(|| NO_OPEN_ACCESS_PDF.to_owned())))
     }
+    if ids.is_empty() {
+        return Err(direct_error);
+    }
+
+    // Best-effort sources fail fast: no retries or back-off sleeps.
+    let oa_net = NetOptions {
+        retries: 0,
+        ..net_opts.clone()
+    };
+    let mut try_urls = |urls: Vec<String>| -> Option<(String, Vec<u8>)> {
+        for url in urls {
+            if tried.len() >= MAX_PDF_ATTEMPTS {
+                return None;
+            }
+            if !tried.insert(url.clone()) {
+                continue;
+            }
+            if let Ok(pdf) = download_pdf_bytes(http, &oa_net, &url) {
+                return Some(pdf);
+            }
+        }
+        None
+    };
+    if let Some(id) = &ids.arxiv
+        && let Some(pdf) = try_urls(vec![arxiv_pdf_url(id)])
+    {
+        return Ok(pdf);
+    }
+    if let Some(pmcid) = &ids.pmcid
+        && let Some(pdf) = try_urls(vec![pmc_render_url(pmcid)])
+    {
+        return Ok(pdf);
+    }
+    for lookup in [OaLookup::EuropePmc, OaLookup::Unpaywall, OaLookup::Crossref] {
+        let found = match (lookup, ids.doi.as_deref(), email) {
+            (OaLookup::EuropePmc, _, _) => europe_pmc_pdf_urls(http, &oa_net, ids),
+            (OaLookup::Unpaywall, Some(doi), Some(email)) => {
+                unpaywall_pdf_urls(http, &oa_net, doi, email)
+            }
+            (OaLookup::Crossref, Some(doi), _) => crossref_pdf_urls(http, &oa_net, email, doi),
+            _ => Ok(Vec::new()),
+        };
+        match found {
+            Ok(urls) => {
+                if let Some(pdf) = try_urls(urls) {
+                    return Ok(pdf);
+                }
+            }
+            // No outbound network: the remaining sources cannot answer either.
+            Err(CoreError::Unsupported(_)) => break,
+            Err(_) => {}
+        }
+    }
+    Err(Some(direct_error.unwrap_or_else(|| NO_OPEN_ACCESS_PDF.to_owned())))
+}
+
+/// Find and download a PDF for `data` without touching SQLite, reusing the same source order
+/// as `POST /api/add/url` (direct URL, arXiv, PMC render, Europe PMC, Unpaywall, Crossref).
+pub fn fetch_pdf_bytes_for_item(
+    http: &dyn HttpBackend,
+    net_opts: &NetOptions,
+    email: Option<&str>,
+    direct_url: Option<&str>,
+    data: &Map<String, Value>,
+) -> Result<(String, Vec<u8>), String> {
+    let ids = oa_identifiers(data);
+    fetch_pdf_bytes_with_ids(http, net_opts, email, direct_url, &ids)
+        .map_err(|opt| opt.unwrap_or_else(|| NO_OPEN_ACCESS_PDF.to_owned()))
 }
 
 /// The item a requested PDF belongs to, with its identifiers: the new item, or the existing
@@ -1320,12 +1327,16 @@ pub fn handle_add_items_api(
                 if parsed.attach_pdf == Some(true)
                     && let Some((parent_key, ids)) = pdf_attach_target(db, fs, env, &r)?
                 {
-                    let attached = PdfAttempts::new(db, http, fs, env, &parent_key).attach(
+                    let attached = fetch_pdf_bytes_with_ids(
+                        http,
                         net_opts,
                         mailto.as_deref(),
                         r.pdf_url.as_deref(),
                         &ids,
-                    );
+                    )
+                    .and_then(|(name, bytes)| {
+                        store_pdf_bytes(db, fs, env, &parent_key, name, &bytes).map_err(Some)
+                    });
                     match attached {
                         Ok(att) => {
                             r.pdf_attached = Some(true);

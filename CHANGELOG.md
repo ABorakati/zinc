@@ -8,6 +8,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **Zinc on the command line:** `zinc-cli`, installed next to Zinc, searches and edits your library from a terminal or a script, also while Zinc is closed. It has the same tools that AI assistants get, including those of your plugins.
+- **Adding papers through AI assistants:** an assistant can add up to 100 papers at once, from DOIs, ISBNs, PubMed and arXiv numbers, or links to article pages. Papers you already have are not added again, and Zinc can attach the free PDFs it finds.
 
 ### Changed
 - **Searching a large library:** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.

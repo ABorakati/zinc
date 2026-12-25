@@ -470,11 +470,40 @@ fn resolve_web_url_with(
         net_opts,
         allow_translator_network,
         prefer_site_translators,
+        None,
     )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn resolve_web_url_with_registry(
+    registry: WebExtractorRegistry,
+    matched_plugins: usize,
+    catalog: &TranslatorCatalog,
+    http: Arc<dyn HttpBackend + Send + Sync>,
+    url: &str,
+    net_opts: &NetOptions,
+    allow_translator_network: bool,
+    prefer_site_translators: bool,
+    choices_sink: Option<zn_wasm_runtime::web_extractor::TranslatorChoicesSink>,
+) -> Lookup {
+    resolve_web_url_with_error(
+        registry,
+        matched_plugins,
+        catalog,
+        http,
+        url,
+        net_opts,
+        allow_translator_network,
+        prefer_site_translators,
+        choices_sink,
+    )
+    .0
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_web_url_with_error(
     mut registry: WebExtractorRegistry,
     matched_plugins: usize,
     catalog: &TranslatorCatalog,
@@ -483,14 +512,18 @@ fn resolve_web_url_with_registry(
     net_opts: &NetOptions,
     allow_translator_network: bool,
     prefer_site_translators: bool,
-) -> Lookup {
+    choices_sink: Option<zn_wasm_runtime::web_extractor::TranslatorChoicesSink>,
+) -> (Lookup, Option<String>) {
     let zotero_priority_offset = if prefer_site_translators {
         0
     } else {
         ZOTERO_TRANSLATOR_PRIORITY_OFFSET
     };
-    let catalog_adapter = CatalogWebExtractorAdapter::new(catalog.clone(), allow_translator_network)
+    let mut catalog_adapter = CatalogWebExtractorAdapter::new(catalog.clone(), allow_translator_network)
         .with_priority_offset(zotero_priority_offset);
+    if let Some(sink) = choices_sink.clone() {
+        catalog_adapter = catalog_adapter.with_choices_sink(sink);
+    }
     let has_site_translators = catalog_adapter.has_matching_translators(url);
 
     // Default fast path: no installed WASM web-extractor plugin and no optional user-installed
@@ -498,10 +531,10 @@ fn resolve_web_url_with_registry(
     if matched_plugins == 0 && !has_site_translators {
         return match fetch_url_metadata(&*http, url, None, net_opts, true) {
             Ok(resolved) => match normalize_native_item(resolved) {
-                Some(item) => Lookup::Found(vec![item]),
-                None => Lookup::UnsupportedUrl,
+                Some(item) => (Lookup::Found(vec![item]), None),
+                None => (Lookup::UnsupportedUrl, None),
             },
-            Err(_) => Lookup::NotFound,
+            Err(e) => (Lookup::NotFound, Some(e.to_string())),
         };
     }
 
@@ -535,28 +568,41 @@ fn resolve_web_url_with_registry(
             if let Some(outcome) = report.outcome {
                 let items = extracted_items_to_item_data(outcome.items);
                 if !items.is_empty() {
-                    return Lookup::Found(items);
+                    return (Lookup::Found(items), None);
                 }
             }
-            Lookup::UnsupportedUrl
+            (Lookup::UnsupportedUrl, None)
         }
-        Ok(None) | Err(_) => {
-            // Native fetch failed (e.g. 403/cookies/custom site API): let an optional
+        other => {
+            // Native fetch failed (e.g. 403/503/cookies/custom site API): let an optional
             // user-installed site translator try via its own guarded HTTP session.
+            let native_err = match other {
+                Err(e) => Some(e.to_string()),
+                Ok(None) => Some("page not found (HTTP 404)".to_owned()),
+                Ok(Some(_)) => None,
+            };
             if has_site_translators && allow_translator_network {
                 match translate_public_page(catalog, url) {
                     Ok(result) => {
                         let items = extract_translator_items(result.items);
-                        if items.is_empty() {
-                            Lookup::UnsupportedUrl
+                        if !items.is_empty() {
+                            (Lookup::Found(items), None)
+                        } else if !result.choices.is_empty() {
+                            if let Some(sink) = choices_sink {
+                                let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                                for c in result.choices {
+                                    guard.push((c.title, c.key));
+                                }
+                            }
+                            (Lookup::UnsupportedUrl, None)
                         } else {
-                            Lookup::Found(items)
+                            (Lookup::UnsupportedUrl, native_err)
                         }
                     }
-                    Err(_) => Lookup::NotFound,
+                    Err(e) => (Lookup::NotFound, Some(native_err.unwrap_or_else(|| e.to_string()))),
                 }
             } else {
-                Lookup::NotFound
+                (Lookup::NotFound, native_err)
             }
         }
     }
@@ -586,6 +632,261 @@ fn resolve_online(
             allow_translator_network,
             prefer_site_translators,
         ),
+    }
+}
+
+/// MCP `add_items` page resolver reusing the app's exact web-connector pipeline
+/// (installed plugins, site translators, built-in HTML metadata, and identifier enrichment)
+/// while always refusing local and private addresses (including after redirects).
+#[cfg(not(target_arch = "wasm32"))]
+pub struct AppPageResolver {
+    plugin_host: Option<Arc<Mutex<PluginHostRuntime>>>,
+    catalog: TranslatorCatalog,
+    prefer_site_translators: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AppPageResolver {
+    pub fn new(
+        plugin_host: Option<Arc<Mutex<PluginHostRuntime>>>,
+        catalog: TranslatorCatalog,
+        prefer_site_translators: bool,
+    ) -> Self {
+        Self {
+            plugin_host,
+            catalog,
+            prefer_site_translators,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn promote_first_pdf_url(item: &mut ItemData) {
+    if item.contains_key("pdf_url") {
+        return;
+    }
+    let pdf = item
+        .get("attachments")
+        .and_then(Value::as_array)
+        .and_then(|atts| {
+            atts.iter().find_map(|att| {
+                let is_pdf = att
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"));
+                if !is_pdf {
+                    return None;
+                }
+                att.get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+        });
+    if let Some(url) = pdf {
+        item.insert("pdf_url".to_owned(), Value::String(url));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn items_to_choices(items: Vec<ItemData>) -> Vec<zn_services::mcp_add::AddChoice> {
+    items
+        .into_iter()
+        .map(|item| {
+            let title = item_title_str(&item).unwrap_or("Untitled").to_owned();
+            let url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    item.get("DOI")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|d| format!("https://doi.org/{d}"))
+                })
+                .unwrap_or_default();
+            zn_services::mcp_add::AddChoice { title, url }
+        })
+        .collect()
+}
+
+/// Extract a DOI only from unambiguous publisher URL patterns (e.g. Nature articles, `/doi/`
+/// paths, or PLOS `?id=10.xxxx/...` query parameters) when the publisher page itself fails to load.
+#[cfg(not(target_arch = "wasm32"))]
+fn doi_from_publisher_url(url: &str) -> Option<String> {
+    let parsed = zn_base::util::netguard::ParsedUrl::parse(url).ok()?;
+    let host = parsed.hostname.to_ascii_lowercase();
+    let path = parsed.path.trim_end_matches('/');
+    if (host == "nature.com" || host.ends_with(".nature.com"))
+        && let Some(suffix) = path.strip_prefix("/articles/")
+    {
+        let suffix = suffix.split('/').next().unwrap_or("");
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            return zn_connector::references::ids::normalize_doi(&format!("10.1038/{suffix}"));
+        }
+    }
+    if (host == "bmj.com" || host == "www.bmj.com")
+        && let Some(suffix) = path.strip_prefix("/content/").and_then(|p| p.split('/').nth(1))
+        && suffix.starts_with("bmj.")
+    {
+        return zn_connector::references::ids::normalize_doi(&format!("10.1136/{suffix}"));
+    }
+    if let Some((_, after)) = path.split_once("/doi/") {
+        let mut rest = after;
+        for prefix in ["abs/", "full/", "pdf/", "epdf/", "citation/", "metadata/", "epub/"] {
+            if let Some(stripped) = rest.strip_prefix(prefix) {
+                rest = stripped;
+                break;
+            }
+        }
+        if rest.starts_with("10.")
+            && let Some(doi) = zn_connector::references::ids::normalize_doi(rest)
+        {
+            return Some(doi);
+        }
+    }
+    if let Some(query) = parsed.query.as_deref() {
+        for pair in query.trim_start_matches('?').split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.eq_ignore_ascii_case("id")
+                && let Some(doi) = zn_connector::references::ids::normalize_doi(v)
+            {
+                return Some(doi);
+            }
+        }
+    }
+    None
+}
+
+/// The article number (PII) in a ScienceDirect address, which refuses programs other than browsers.
+#[cfg(not(target_arch = "wasm32"))]
+fn sciencedirect_pii(url: &str) -> Option<String> {
+    let parsed = zn_base::util::netguard::ParsedUrl::parse(url).ok()?;
+    let host = parsed.hostname.to_ascii_lowercase();
+    if host != "sciencedirect.com" && !host.ends_with(".sciencedirect.com") {
+        return None;
+    }
+    let pii = parsed.path.split_once("/pii/")?.1.split('/').next()?;
+    (pii.len() >= 16 && pii.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| pii.to_owned())
+}
+
+/// The DOI that Crossref has for a ScienceDirect article number, when it has exactly one.
+#[cfg(not(target_arch = "wasm32"))]
+fn doi_from_pii(http: &dyn HttpBackend, pii: &str, net_opts: &NetOptions) -> Option<String> {
+    let url = format!(
+        "https://api.crossref.org/works?filter=alternative-id:{pii}&rows=2&select=DOI"
+    );
+    let bytes = http_get_bytes(http, &url, "application/json", net_opts).ok()??;
+    let found: Value = serde_json::from_slice(&bytes).ok()?;
+    match found.pointer("/message/items")?.as_array()?.as_slice() {
+        [only] => only.get("DOI")?.as_str().map(str::to_owned),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl zn_services::mcp_add::PageResolver for AppPageResolver {
+    fn resolve_page(&self, url: &str, timeout_ms: u64) -> zn_services::mcp_add::PageLookupOutcome {
+        use zn_services::mcp_add::{AddChoice, PageLookupOutcome};
+        if timeout_ms == 0 {
+            return PageLookupOutcome::Error("not tried, call again with these".to_owned());
+        }
+        let Ok(parsed) = zn_base::util::netguard::ParsedUrl::parse(url) else {
+            return PageLookupOutcome::Error("invalid url".to_owned());
+        };
+        if !matches!(parsed.scheme.as_str(), "http" | "https") || parsed.hostname.is_empty() {
+            return PageLookupOutcome::Error("url must use http or https".to_owned());
+        }
+        // Strict public-web check for untrusted assistant URLs (never allows configured local hosts).
+        if zn_base::util::netguard::is_private_host(&parsed.hostname) {
+            return PageLookupOutcome::Error(format!(
+                "refused local or private address: {}",
+                parsed.hostname
+            ));
+        }
+
+        let http: Arc<dyn HttpBackend + Send + Sync> = Arc::new(UreqHttpBackend::public_web());
+        let choices_sink = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let mut registry = WebExtractorRegistry::new();
+        let matched_plugins = self.plugin_host.as_ref().map_or(0, |host| {
+            register_plugin_host_extractors(&mut registry, Arc::clone(host), url)
+        });
+        let net_opts = NetOptions {
+            timeout_ms: timeout_ms.min(15_000),
+            retries: if timeout_ms >= 3_000 { 1 } else { 0 },
+            backoff_ms: 400,
+        };
+        let (lookup, page_err) = resolve_web_url_with_error(
+            registry,
+            matched_plugins,
+            &self.catalog,
+            Arc::clone(&http),
+            url,
+            &net_opts,
+            true,
+            self.prefer_site_translators,
+            Some(Arc::clone(&choices_sink)),
+        );
+        let choices = choices_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .map(|(title, key)| AddChoice { title, url: key })
+            .collect::<Vec<_>>();
+        if !choices.is_empty() {
+            return PageLookupOutcome::Choose(choices);
+        }
+
+        let try_doi_fallback = || -> Option<ItemData> {
+            let doi = doi_from_publisher_url(url).or_else(|| {
+                doi_from_pii(&*http, &sciencedirect_pii(url)?, &net_opts)
+            })?;
+            let pid = ParsedId {
+                kind: zn_connector::additems::identifiers::IdKind::Doi,
+                id: doi.clone(),
+                raw: doi,
+            };
+            zn_connector::additems::sources::fetch_by_identifier(&*http, &pid, None, &net_opts)
+                .ok()
+                .flatten()
+        };
+
+        match lookup {
+            Lookup::Found(mut items) if items.len() == 1 => {
+                let mut item = items.remove(0);
+                if is_sparse_webpage_item(&item) {
+                    if let Some(mut fallback) = try_doi_fallback() {
+                        promote_first_pdf_url(&mut fallback);
+                        return PageLookupOutcome::Found(fallback);
+                    }
+                    return PageLookupOutcome::NotFoundNote(
+                        "no paper found on this page".to_owned(),
+                    );
+                }
+                promote_first_pdf_url(&mut item);
+                PageLookupOutcome::Found(item)
+            }
+            Lookup::Found(items) if items.len() > 1 => {
+                PageLookupOutcome::Choose(items_to_choices(items))
+            }
+            Lookup::Found(_) | Lookup::NotFound | Lookup::UnsupportedUrl => {
+                if let Some(mut fallback) = try_doi_fallback() {
+                    promote_first_pdf_url(&mut fallback);
+                    return PageLookupOutcome::Found(fallback);
+                }
+                if let Some(err) = page_err {
+                    PageLookupOutcome::Error(format!(
+                        "the site refused or failed the request ({err})"
+                    ))
+                } else {
+                    PageLookupOutcome::NotFoundNote("no paper found on this page".to_owned())
+                }
+            }
+        }
     }
 }
 
@@ -1762,5 +2063,89 @@ mod tests {
             "DOI": ""
         }));
         assert!(is_sparse_webpage_item(&empty_fields));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn app_page_resolver_refuses_local_addresses_promotes_pdf_and_maps_choices() {
+        use zn_services::mcp_add::{PageLookupOutcome, PageResolver};
+
+        let resolver = AppPageResolver::new(None, TranslatorCatalog::empty(), false);
+        for local in [
+            "http://127.0.0.1:23120/api/items",
+            "http://localhost:23120/api/items",
+            "http://[::1]:23120/",
+        ] {
+            let out = resolver.resolve_page(local, 5_000);
+            assert!(
+                matches!(out, PageLookupOutcome::Error(ref m) if m.contains("refused")),
+                "expected local refusal for {local}, got something else"
+            );
+        }
+        assert!(matches!(
+            resolver.resolve_page("https://example.org/paper", 0),
+            PageLookupOutcome::Error(ref m) if m.contains("not tried")
+        ));
+
+        let mut item = json!({
+            "itemType": "journalArticle",
+            "title": "PDF Paper",
+            "attachments": [
+                { "title": "HTML", "url": "https://example.org/p.html", "mimeType": "text/html" },
+                { "title": "Full Text PDF", "url": "https://example.org/p.pdf", "mimeType": "application/pdf" }
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        promote_first_pdf_url(&mut item);
+        assert_eq!(item["pdf_url"], "https://example.org/p.pdf");
+
+        let many: Vec<ItemData> = (0..3)
+            .map(|i| {
+                json!({
+                    "itemType": "journalArticle",
+                    "title": format!("Item {i}"),
+                    "url": format!("https://example.org/{i}")
+                })
+                .as_object()
+                .unwrap()
+                .clone()
+            })
+            .collect();
+        let choices = items_to_choices(many);
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0].title, "Item 0");
+        assert_eq!(choices[0].url, "https://example.org/0");
+
+        assert_eq!(
+            doi_from_publisher_url("https://www.nature.com/articles/s41586-021-03819-2").as_deref(),
+            Some("10.1038/s41586-021-03819-2")
+        );
+        assert_eq!(
+            doi_from_publisher_url("https://www.nejm.org/doi/full/10.1056/NEJMoa2034577").as_deref(),
+            Some("10.1056/nejmoa2034577")
+        );
+        assert_eq!(
+            doi_from_publisher_url("https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0111919").as_deref(),
+            Some("10.1371/journal.pone.0111919")
+        );
+        assert_eq!(
+            doi_from_publisher_url("https://www.bmj.com/content/372/bmj.n71").as_deref(),
+            Some("10.1136/bmj.n71")
+        );
+        for no_doi in [
+            "https://pubmed.ncbi.nlm.nih.gov/?term=transformer",
+            "https://www.bmj.com/content/372",
+            "https://www.bmj.com/content/372/8278",
+        ] {
+            assert_eq!(doi_from_publisher_url(no_doi), None, "{no_doi}");
+        }
+        assert_eq!(
+            sciencedirect_pii("https://www.sciencedirect.com/science/article/pii/S0140673620301835?via%3Dihub").as_deref(),
+            Some("S0140673620301835")
+        );
+        assert_eq!(sciencedirect_pii("https://www.sciencedirect.com/journal/the-lancet"), None);
+        assert_eq!(sciencedirect_pii("https://example.org/pii/S0140673620301835"), None);
     }
 }

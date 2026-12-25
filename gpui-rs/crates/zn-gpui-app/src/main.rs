@@ -578,6 +578,19 @@ fn engine_has_work(services: &zn_services::ServicesManager) -> bool {
 /// Exit codes: 0 also when another Zinc already serves the ports, 2 only for bad arguments or
 /// no library (the Word add-in relies on both), 1 for any other failure.
 #[cfg(not(target_arch = "wasm32"))]
+fn mcp_page_resolver() -> std::sync::Arc<dyn zn_services::mcp_add::PageResolver> {
+    let prefer_site_translators = zn_ui_state::backend::prefs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<zn_ui_state::PersistedPrefs>(&s).ok())
+        .is_some_and(|p| p.prefer_site_translators);
+    std::sync::Arc::new(zn_ui_state::backend::AppPageResolver::new(
+        None,
+        zn_wasm_runtime::TranslatorCatalog::discover_lazy(),
+        prefer_site_translators,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_headless_daemon(args: ServeArgs) -> ! {
     // Running from the folder the updater is about to rename would make the update fail. The
     // updated app answers in a moment.
@@ -625,6 +638,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
 
     let cite_runtime = std::sync::Arc::new(zn_cite_runtime::CiteRuntime::new());
     let _ = services.set_cite_runtime(cite_runtime);
+    services.set_page_resolver(Some(mcp_page_resolver()));
 
     let wake_db = db_path.clone();
     services.set_on_dialog_wake(Box::new(move || {
@@ -2952,9 +2966,12 @@ fn main() {
             };
             // stdout carries the protocol, so nothing else may print there.
             let formatter = zn_gpui_app::mcp_cite::CiteBibliographyFormatter::new();
+            let adder = zn_services::mcp_add::ServiceItemAdder::public_web(Some(path.clone()))
+                .with_page_resolver(Some(mcp_page_resolver()));
             let plugin_provider = StdioPluginToolProvider::discover(&path);
             let opts = zn_mcp::mcp::tools::McpOptions {
                 cite: Some(&formatter),
+                add: Some(&adder),
                 plugin_tools: Some(&plugin_provider),
                 use_global_plugin_tools: false,
                 ..Default::default()

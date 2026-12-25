@@ -17,6 +17,7 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
     let mut names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
     names.sort();
     let mut expected: Vec<String> = [
+        "add_items",
         "add_tags",
         "add_to_collection",
         "cite_cluster",
@@ -76,6 +77,10 @@ fn tool_list_is_exactly_the_documented_names_with_the_right_annotations() {
     assert!(!by["pdf_annotate"].annotations.destructive_hint);
     assert!(!by["pdf_edit"].annotations.read_only_hint);
     assert!(by["pdf_edit"].annotations.destructive_hint);
+    assert!(!by["add_items"].annotations.read_only_hint);
+    assert!(!by["add_items"].annotations.destructive_hint);
+    assert!(by["add_items"].annotations.idempotent_hint);
+    assert!(by["add_items"].annotations.open_world_hint);
 }
 
 #[test]

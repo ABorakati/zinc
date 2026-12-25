@@ -79,7 +79,7 @@ Start-up is **5.4× faster** to a window (0.34 s warm median, 0.32 to 0.37 s) an
 
 ### Built-in MCP for AI agents
 
-Zinc has a built-in connection for AI assistants (an MCP server with **25 built-in tools**), so there is nothing extra to install. Connect Claude Code or another assistant and ask it to find papers, read your notes, highlights and PDFs, inspect, render, annotate, or edit PDF pages (`pdf_inspect`, `pdf_render_page`, `pdf_annotate`, `pdf_edit`), sort items into collections, add tags, or format a reference list in any style. The Word add-in has its own connection, so an assistant can also check and fix the citations in the document you have open. Both accept connections only from your own computer. Setup is in [MCP for AI agents](#mcp-for-ai-agents). Zotero 10 has nothing like it built in.
+Zinc has a built-in connection for AI assistants (an MCP server with **26 built-in tools**), so there is nothing extra to install. Connect Claude Code or another assistant and ask it to add papers in bulk (`add_items`), find papers, read your notes, highlights and PDFs, inspect, render, annotate, or edit PDF pages (`pdf_inspect`, `pdf_render_page`, `pdf_annotate`, `pdf_edit`), sort items into collections, add tags, or format a reference list in any style. The Word add-in has its own connection, so an assistant can also check and fix the citations in the document you have open. Both accept connections only from your own computer. Setup is in [MCP for AI agents](#mcp-for-ai-agents). Zotero 10 has nothing like it built in.
 
 ### Still your Zotero library
 
@@ -345,7 +345,7 @@ Full benchmarks, API examples, and parity documentation live in **[ABorakati/cit
 | macOS and Linux | ✅ | ⚠️ | Linux x86-64 (AppImage and tarball) and macOS (Apple Silicon `.pkg`/`.zip`). Auto-update, `zinc-host` native messaging, LibreOffice/WordCraft, Zotero Connector, Local Web API v3 and background daemon / system tray work on all three platforms; the Microsoft Word COM add-in and built-in Find Full Text sign-in window are Windows only. |
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
 | Local API for other programs | ✅ | ✅ | Zotero 10: read-only Local Web API v3 on port 23119 (off by default). Zinc: serves the same Zotero 10 Local Web API v3 (`/api/users/0/...`, `/api/groups/...`) on port 23119 (on by default, toggle in Settings > Integrations) plus Zinc's own HTTP API on port 23120. |
-| MCP server for AI agents | ❌ | ✅ | 25 built-in tools in the core (including `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`), plus a server in the Word add-in. No MCP server was found in the Zotero 10 install. |
+| MCP server for AI agents | ❌ | ✅ | 26 built-in tools in the core (including `add_items`, `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`), plus a server in the Word add-in. No MCP server was found in the Zotero 10 install. |
 
 ## Install
 
@@ -424,7 +424,7 @@ Two routes put web pages and references into the library:
 
 ## MCP for AI agents
 
-The core has an MCP server with **25 built-in tools** (search, read items and full text, annotations, collections, tags, bibliographies, plus `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`):
+The core has an MCP server with **26 built-in tools** (bulk adding with `add_items`, search, read items and full text, annotations, collections, tags, bibliographies, plus `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`):
 
 - over HTTP at `/mcp` on the core's loopback address (port 23120) while the app runs, and
 - over stdio with the app closed: `zinc-gpui --mcp-stdio [path-to-library.sqlite]`. Zinc starts without a window, answers the assistant and quits when the assistant does. The formatting tools (`format_bibliography` and `format_document`) use the formatter chosen in Settings > Cite, which is citeproc-rs by default.

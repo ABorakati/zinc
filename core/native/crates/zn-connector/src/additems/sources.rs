@@ -714,6 +714,53 @@ pub fn fetch_pubmed(
     }
 }
 
+/// Fetch many PMIDs in one `efetch` request (PubMed allows ~3 req/s without a key).
+/// Returns found items keyed by their normalized PMID digits.
+pub fn fetch_pubmed_batch(
+    http: &dyn HttpBackend,
+    pmids: &[String],
+    mailto: Option<&str>,
+    opts: &NetOptions,
+) -> CoreResult<HashMap<String, Map<String, Value>>> {
+    let mut out = HashMap::new();
+    if pmids.is_empty() {
+        return Ok(out);
+    }
+    let joined = pmids.join(",");
+    let url = with_mailto(
+        &format!(
+            "{EUTILS}/efetch.fcgi?db=pubmed&id={}&retmode=xml",
+            encode_uri_component(&joined)
+        ),
+        mailto,
+    );
+    let Some(bytes) = http_get_bytes(http, &url, "application/xml, text/xml, */*", opts)? else {
+        return Ok(out);
+    };
+    let xml = String::from_utf8_lossy(&bytes);
+    for art in xml_blocks(&xml, "PubmedArticle")
+        .into_iter()
+        .chain(xml_blocks(&xml, "PubmedBookArticle"))
+    {
+        let med = xml_blocks(&art, "MedlineCitation")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| art.clone());
+        let Some(pmid) = xml_one(&med, "PMID").map(|s| s.trim().to_owned()) else {
+            continue;
+        };
+        let item = pubmed_to_item(&art);
+        if item
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        {
+            out.insert(pmid, item);
+        }
+    }
+    Ok(out)
+}
+
 pub fn europe_pmc_to_item(r: &Value) -> Map<String, Value> {
     let creators: Vec<Value> = r
         .get("authorList")
@@ -1000,6 +1047,60 @@ pub fn fetch_arxiv(
         return Ok(None);
     }
     Ok(Some(arxiv_to_item(&entry, id)))
+}
+
+/// Fetch many arXiv IDs in one Atom query (arXiv asks for one request at a time).
+/// Returns found items keyed by the matching requested ID.
+pub fn fetch_arxiv_batch(
+    http: &dyn HttpBackend,
+    ids: &[String],
+    opts: &NetOptions,
+) -> CoreResult<HashMap<String, Map<String, Value>>> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let joined = ids.join(",");
+    let url = format!(
+        "https://export.arxiv.org/api/query?id_list={}&max_results={}",
+        encode_uri_component(&joined),
+        ids.len()
+    );
+    let Some(bytes) = http_get_bytes(http, &url, "application/atom+xml, application/xml", opts)? else {
+        return Ok(out);
+    };
+    let xml = String::from_utf8_lossy(&bytes);
+    let wanted: HashMap<String, &str> = ids
+        .iter()
+        .map(|id| (id.to_ascii_lowercase(), id.as_str()))
+        .collect();
+    for entry in xml_blocks(&xml, "entry") {
+        let Some(title) = xml_one(&entry, "title") else {
+            continue;
+        };
+        if title.eq_ignore_ascii_case("error") || entry.contains("api/errors") {
+            continue;
+        }
+        let raw_id = xml_one(&entry, "id").unwrap_or_default();
+        let tail = raw_id
+            .split_once("/abs/")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&raw_id);
+        let core = match tail.rfind('v') {
+            Some(pos) if pos > 0 && tail[pos + 1..].chars().all(|c| c.is_ascii_digit()) => {
+                &tail[..pos]
+            }
+            _ => tail,
+        };
+        if let Some(&req_id) = wanted.get(&core.to_ascii_lowercase()) {
+            out.insert(req_id.to_owned(), arxiv_to_item(&entry, req_id));
+        } else if let Some(found) = find_arxiv_id(&raw_id)
+            && let Some(&req_id) = wanted.get(&found.to_ascii_lowercase())
+        {
+            out.insert(req_id.to_owned(), arxiv_to_item(&entry, req_id));
+        }
+    }
+    Ok(out)
 }
 
 pub fn open_library_to_item(b: &Value, isbn: &str) -> Map<String, Value> {

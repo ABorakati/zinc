@@ -20,6 +20,8 @@ pub mod bbt_service;
 pub mod db_watcher;
 pub mod duplicates_service;
 pub mod live_bib_service;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mcp_add;
 pub mod oauth_and_mendeley;
 pub mod on_demand;
 pub mod sync_service;

@@ -1003,12 +1003,16 @@ pub fn register_plugin_host_extractors(
 ///   (`1000..=1499`), sitting cleanly between rich native metadata (`500`) and generic webpage
 ///   fallback (`1500`).
 #[cfg(not(target_arch = "wasm32"))]
+pub type TranslatorChoicesSink = Arc<Mutex<Vec<(String, String)>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct CatalogWebExtractorAdapter {
     catalog: TranslatorCatalog,
     allow_network: bool,
     skip_generic: bool,
     priority_offset: u16,
+    choices_sink: Option<TranslatorChoicesSink>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1019,7 +1023,14 @@ impl CatalogWebExtractorAdapter {
             allow_network,
             skip_generic: true,
             priority_offset: ZOTERO_TRANSLATOR_PRIORITY_OFFSET,
+            choices_sink: None,
         }
+    }
+
+    /// Record `(title, key)` pairs when a multi-item translator pauses on `Zotero.selectItems`.
+    pub fn with_choices_sink(mut self, sink: TranslatorChoicesSink) -> Self {
+        self.choices_sink = Some(sink);
+        self
     }
 
     pub fn with_skip_generic(mut self, skip_generic: bool) -> Self {
@@ -1142,6 +1153,15 @@ impl WebExtractorHandler for CatalogWebExtractorAdapter {
                     }
                     if !out.is_empty() {
                         return Ok(out);
+                    }
+                    if !result.choices.is_empty()
+                        && let Some(sink) = &self.choices_sink
+                    {
+                        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+                        for c in result.choices {
+                            guard.push((c.title, c.key));
+                        }
+                        return Ok(Vec::new());
                     }
                 }
                 Err(err) => {

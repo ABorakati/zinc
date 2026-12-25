@@ -14,24 +14,43 @@ use zn_db::db::attachments::{
     file_exists_with, get_attachment_with_base, pick_primary, resolve_stored_path_with_base,
 };
 use zn_db::db::collections::{
-    CreateCollectionOptions, add_items_to_collection, create_collection, list_collections,
-    remove_items_from_collection,
+    CreateCollectionOptions, add_items_to_collection, collection_exists, create_collection,
+    list_collections, remove_items_from_collection,
 };
-use zn_db::db::items::{ListOptions, get_item_detail_with, list_items, patch_item};
-use zn_db::db::libraries::{USER_LIBRARY, list_libraries, resolve_library};
+use zn_db::db::item_ident::item_ident_rows;
+use zn_db::db::items::{
+    CreateItemOptions, ListOptions, create_item, find_existing_by_identifiers,
+    get_item_detail_with, list_items, patch_item,
+};
+use zn_db::db::keys::in_tx;
+use zn_db::db::libraries::{
+    USER_LIBRARY, assert_writable, library_of_collection, list_libraries, resolve_library,
+};
 use zn_db::db::tags::{add_tags, remove_tags};
 use zn_base::error::{CoreError, CoreResult};
 use crate::mcp::plugin_tools::{
     PluginToolProvider, expose_tools, get_plugin_tool_provider, run_plugin_tool,
 };
-use zn_search::search::fts::{SearchOpts, index_item, search_items};
+use zn_search::search::fts::{SearchOpts, index_item, index_items, search_items};
 use zn_search::search::query::strip_html;
-use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
+use zn_base::traits::{FsBackend, SqlBackend, SqlRow, SqlValue};
 
 pub const MAX_LIMIT: i64 = 100;
 pub const DEFAULT_LIMIT: i64 = 20;
 pub const DEFAULT_TEXT_CHARS: usize = 20_000;
 pub const MAX_TEXT_CHARS: usize = 100_000;
+/// Maximum combined entries (`identifiers` + `items`) in a single `add_items` call.
+pub const MAX_ADD_ITEMS: usize = 100;
+/// Total wall-clock time budget for `add_items` online lookups (phase 1).
+pub const ADD_ITEMS_DEADLINE_MS: u64 = 50_000;
+/// Total wall-clock time budget for `add_items` PDF downloads (phase 3).
+pub const ADD_PDF_DEADLINE_MS: u64 = 45_000;
+/// Maximum concurrent PDF downloads during `add_items` phase 3.
+pub const MAX_ADD_PDF_CONCURRENT: usize = 4;
+/// Maximum candidate papers returned when a URL points to a multi-item listing page.
+pub const MAX_ADD_CHOICES: usize = 50;
+/// Message returned for entries not started before the phase 1 or phase 3 deadline.
+pub const NOT_TRIED_MESSAGE: &str = "not tried, call again with these";
 
 pub const SERVER_NAME: &str = "zotero-next";
 pub const SERVER_VERSION: &str = "0.1.0";
@@ -396,6 +415,131 @@ pub trait BibliographyFormatter {
     }
 }
 
+/// One selectable paper returned when a web page lists several papers (`status: "choose"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddChoice {
+    pub title: String,
+    pub url: String,
+}
+
+/// Result of looking up one entry from `identifiers` in `add_items`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AddLookupResult {
+    Found(Map<String, Value>),
+    /// A web page listed multiple papers; nothing is saved until the caller picks specific ones.
+    Choose(Vec<AddChoice>),
+    NotFound,
+    /// Nothing usable found on the page, with a short reason.
+    NotFoundNote(String),
+    Error(String),
+}
+
+/// Result of saving one entry from `add_items`, in input order.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddItemResult {
+    pub index: usize,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices: Option<Vec<AddChoice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_attached: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_attachment_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_note: Option<String>,
+}
+
+/// JSON payload returned by `add_items`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddItemsResponse {
+    pub added: usize,
+    pub already_in_library: usize,
+    pub not_found: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub choose: usize,
+    pub errors: usize,
+    pub results: Vec<AddItemResult>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Validated input for `add_items`, ready for phase 0 (target check), phase 1 (lookup),
+/// and phase 2 (single-transaction save).
+#[derive(Debug, Clone)]
+pub struct AddItemsParsed {
+    pub identifiers: Vec<String>,
+    pub items: Vec<Value>,
+    pub collection_key: Option<String>,
+    pub library: Option<Value>,
+    pub attach_pdf: bool,
+}
+
+/// Output of phase 2 (`save_add_items`), carrying event metadata and optional phase 3 PDF targets
+/// so callers like the HTTP server can download PDFs without holding the writer lock.
+#[derive(Debug, Clone)]
+pub struct AddItemsSaveOutcome {
+    pub response: AddItemsResponse,
+    /// `(key, title)` for each newly added item (used to emit UI refresh events).
+    pub added_items: Vec<(String, String)>,
+    /// `(result_index, parent_key, item_data, direct_pdf_url)` for `attachPdf` in phase 3.
+    pub pdf_targets: Vec<(usize, String, Map<String, Value>, Option<String>)>,
+}
+
+/// Optional host hook for `add_items` online lookups and PDF downloads/storage.
+///
+/// Implementations must run network access without holding any database connection, lock, or
+/// transaction, and must refuse private/loopback addresses.
+pub trait ItemAdder {
+    /// Look up `inputs` in parallel (respecting host concurrency, per-site limits, and
+    /// `deadline_ms`). Must return one [`AddLookupResult`] per input in the same order.
+    fn lookup_batch(&self, inputs: &[String], deadline_ms: u64) -> Vec<AddLookupResult>;
+
+    /// Download a PDF for an item without holding any database lock.
+    fn fetch_pdf(
+        &self,
+        _item: &Map<String, Value>,
+        _pdf_url: Option<&str>,
+    ) -> Result<(String, Vec<u8>), String> {
+        Err("PDF download is not available in this host".to_owned())
+    }
+
+    /// Download PDFs for multiple items with bounded concurrency and an overall `deadline_ms`
+    /// budget, without holding any database lock. Hosts override this to parallelize downloads.
+    fn fetch_pdfs_batch(
+        &self,
+        targets: &[(String, Map<String, Value>, Option<String>)],
+        _deadline_ms: u64,
+    ) -> Vec<Result<(String, Vec<u8>), String>> {
+        targets
+            .iter()
+            .map(|(_, item, pdf_url)| self.fetch_pdf(item, pdf_url.as_deref()))
+            .collect()
+    }
+
+    /// Store already-downloaded PDF bytes as a child attachment of `parent_key`.
+    fn store_pdf(
+        &self,
+        _db: &dyn SqlBackend,
+        _parent_key: &str,
+        _name: &str,
+        _bytes: &[u8],
+    ) -> Result<String, String> {
+        Err("PDF storage is not available in this host".to_owned())
+    }
+}
+
 /// Options injected when creating / invoking the MCP server tools.
 #[derive(Default)]
 pub struct McpOptions<'a> {
@@ -405,6 +549,8 @@ pub struct McpOptions<'a> {
     pub fs: Option<&'a dyn FsBackend>,
     /// Optional bibliography formatter (`format_bibliography`).
     pub cite: Option<&'a dyn BibliographyFormatter>,
+    /// Optional online lookup / PDF attachment hook for `add_items`.
+    pub add: Option<&'a dyn ItemAdder>,
     /// Optional explicit plugin tool provider. If `None`, `use_global_plugin_tools` controls
     /// whether the process-wide provider from `plugin_tools::get_plugin_tool_provider()` is consulted.
     pub plugin_tools: Option<&'a dyn PluginToolProvider>,
@@ -441,7 +587,7 @@ pub(crate) fn write_hints(destructive: bool, idempotent: bool) -> ToolAnnotation
     }
 }
 
-/// Names of all 25 built-in library tools.
+/// Names of all 26 built-in library tools.
 pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "list_libraries",
     "search_library",
@@ -451,6 +597,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "get_annotations",
     "list_collections",
     "create_collection",
+    "add_items",
     "add_to_collection",
     "remove_from_collection",
     "add_tags",
@@ -470,7 +617,7 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "pdf_edit",
 ];
 
-/// Return the 25 built-in MCP tool definitions with their exact JSON Schemas and annotations.
+/// Return the 26 built-in MCP tool definitions with their exact JSON Schemas and annotations.
 pub fn builtin_tool_defs() -> Vec<ToolDef> {
     let library_schema = json!({
         "type": "integer",
@@ -661,6 +808,51 @@ pub fn builtin_tool_defs() -> Vec<ToolDef> {
             }),
             output_schema: None,
             annotations: write_hints(false, false),
+        },
+        ToolDef {
+            name: "add_items".into(),
+            title: Some("Add items".into()),
+            description: concat!(
+                "Add one or more papers to the library from identifiers (DOI, ISBN, PMID, PMCID, arXiv ID, or http(s) URL of a paper's page) ",
+                "and/or metadata objects (itemType and title required; Zotero field names such as creators, date, tags, abstractNote). ",
+                "Send many papers in ONE call instead of one call per paper: lookups run in parallel, duplicates are skipped (and added to ",
+                "collectionKey if given), and all saved items are written in one transaction. Together at most 100 entries per call. ",
+                "Zinc fetches web pages itself without your browser session, so pages behind a login return only public metadata. ",
+                "A page that lists several papers returns status choose (up to 50 titles and addresses) without saving anything; call again with the ones you want."
+            ).into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "identifiers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "DOIs, ISBNs, PMIDs, PMCIDs, arXiv IDs, or http(s) paper URLs (free text around an identifier is accepted)"
+                    },
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "properties": {
+                                "itemType": { "type": "string" },
+                                "title": { "type": "string" }
+                            },
+                            "required": ["itemType", "title"]
+                        },
+                        "description": "Manual Zotero-shaped item objects for papers without an identifier"
+                    },
+                    "collectionKey": { "type": "string", "description": "Optional collection key to add both new and already-existing items to" },
+                    "library": library_schema,
+                    "attachPdf": { "type": "boolean", "description": "Try to download and attach a PDF for each paper (default false; failures are noted on the entry, never failing the paper)" }
+                }
+            }),
+            output_schema: None,
+            annotations: ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: true,
+            },
         },
         ToolDef {
             name: "add_to_collection".into(),
@@ -1075,7 +1267,7 @@ pub fn call_any_tool(
     ToolResult::fail(format!("Tool {name} not found"))
 }
 
-/// Call one of the 25 built-in library tools.
+/// Call one of the 26 built-in library tools.
 pub fn call_builtin_tool(
     db: &dyn SqlBackend,
     name: &str,
@@ -1688,6 +1880,496 @@ fn build_collection_tree(
     })
 }
 
+/// Delegates every `SqlBackend` call except transaction boundaries, which are owned by the
+/// outer `in_tx` call in [`save_add_items`] so existing `create_item` / `add_items_to_collection`
+/// helpers run inside one transaction without modifying `zn-db`.
+struct NoTxDb<'a>(&'a dyn SqlBackend);
+
+impl SqlBackend for NoTxDb<'_> {
+    fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+        self.0.query_rows(sql, params)
+    }
+    fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+        self.0.execute(sql, params)
+    }
+    fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+        self.0.execute_batch(sql)
+    }
+    fn last_insert_rowid(&self) -> CoreResult<i64> {
+        self.0.last_insert_rowid()
+    }
+    fn begin_transaction(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    fn commit(&self) -> CoreResult<()> {
+        Ok(())
+    }
+    fn rollback(&self) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
+/// Parse and validate `add_items` arguments before touching the database or network.
+pub fn parse_add_items_args(obj: &Map<String, Value>) -> CoreResult<AddItemsParsed> {
+    let identifiers = match obj.get("identifiers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| CoreError::InvalidInput("identifiers must be strings".into()))
+            })
+            .collect::<CoreResult<Vec<_>>>()?,
+        Some(_) => return Err(CoreError::InvalidInput("identifiers must be an array of strings".into())),
+    };
+    let items = match obj.get("items") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => return Err(CoreError::InvalidInput("items must be an array of objects".into())),
+    };
+    let total = identifiers.len() + items.len();
+    if total == 0 {
+        return Err(CoreError::InvalidInput(
+            "pass at least one entry in identifiers or items".into(),
+        ));
+    }
+    if total > MAX_ADD_ITEMS {
+        return Err(CoreError::InvalidInput(format!(
+            "at most {MAX_ADD_ITEMS} entries are allowed per add_items call (got {total})"
+        )));
+    }
+    let collection_key = opt_str(obj, "collectionKey")?.map(str::to_owned);
+    let library = match obj.get("library") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let _ = opt_int_range(obj, "library", 1, None)?;
+            Some(v.clone())
+        }
+    };
+    let attach_pdf = opt_bool(obj, "attachPdf")?.unwrap_or(false);
+    Ok(AddItemsParsed {
+        identifiers,
+        items,
+        collection_key,
+        library,
+        attach_pdf,
+    })
+}
+
+/// Phase 0: resolve the target library, validate `collectionKey`, and refuse read-only libraries
+/// before any network lookup runs.
+pub fn check_add_items_target(db: &dyn SqlBackend, parsed: &AddItemsParsed) -> CoreResult<i64> {
+    let explicit_lib = match parsed.library.as_ref() {
+        Some(v) => Some(resolve_library(db, Some(v))?),
+        None => None,
+    };
+    let lib = if let Some(ck) = parsed.collection_key.as_deref() {
+        if !collection_exists(db, ck)? {
+            return Err(CoreError::http(404, format!("collection not found: {ck}")));
+        }
+        let coll_lib = library_of_collection(db, ck)?
+            .ok_or_else(|| CoreError::http(404, format!("collection not found: {ck}")))?;
+        if explicit_lib.is_some_and(|l| l != coll_lib) {
+            return Err(CoreError::http(
+                400,
+                "collectionKey is in another library than library",
+            ));
+        }
+        coll_lib
+    } else {
+        explicit_lib.unwrap_or(USER_LIBRARY)
+    };
+    assert_writable(db, lib)?;
+    Ok(lib)
+}
+
+fn item_title_opt(data: &Map<String, Value>) -> Option<String> {
+    data.get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn find_duplicate_in_tx(
+    no_tx: &NoTxDb<'_>,
+    library_id: i64,
+    data: &Map<String, Value>,
+    in_call_seen: &HashMap<(String, String), (String, Option<String>)>,
+) -> CoreResult<Option<(String, Option<String>)>> {
+    let id_rows = item_ident_rows(data);
+    if id_rows.is_empty() {
+        return Ok(None);
+    }
+    for (kind, value) in &id_rows {
+        if let Some(hit) = in_call_seen.get(&((*kind).to_owned(), value.clone())) {
+            return Ok(Some(hit.clone()));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = id_rows
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let keys = find_existing_by_identifiers(no_tx, library_id, &pairs)?;
+    let Some(first_key) = keys.into_iter().next() else {
+        return Ok(None);
+    };
+    let rows = no_tx.query_rows(
+        "SELECT key, title FROM items WHERE key = ? AND parent_key IS NULL AND deleted = 0 AND library_id = ?",
+        &[SqlValue::Text(first_key.clone()), SqlValue::Integer(library_id)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let title = row
+        .get_str("title")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Some((first_key, title)))
+}
+
+fn has_stored_pdf_attachment(db: &dyn SqlBackend, parent_key: &str) -> CoreResult<bool> {
+    let rows = db.query_rows(
+        "SELECT 1 FROM attachments a JOIN items i ON i.key = a.item_key
+         WHERE i.parent_key = ? AND i.deleted = 0
+           AND LOWER(COALESCE(a.content_type, '')) = 'application/pdf'
+           AND a.path IS NOT NULL AND a.path <> ''
+         LIMIT 1",
+        &[SqlValue::Text(parent_key.to_owned())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
+/// Item types that `add_items` refuses so assistants cannot create local-file attachments or notes.
+const REFUSED_ADD_ITEM_TYPES: &[&str] = &["attachment", "note", "annotation"];
+/// Fields stripped from both looked-up and manual items before saving.
+const STRIPPED_ADD_FIELDS: &[&str] = &[
+    "key",
+    "parentItem",
+    "path",
+    "linkMode",
+    "deleted",
+    "version",
+    "attachments",
+    "notes",
+];
+
+fn sanitize_add_item_data(data: &mut Map<String, Value>) -> Result<(), &'static str> {
+    let item_type = data
+        .get("itemType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if REFUSED_ADD_ITEM_TYPES
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(item_type))
+    {
+        return Err("add_items adds papers, not attachments or notes");
+    }
+    for field in STRIPPED_ADD_FIELDS {
+        data.remove(*field);
+    }
+    Ok(())
+}
+
+fn save_entry_in_tx(
+    no_tx: &NoTxDb<'_>,
+    index: usize,
+    library_id: i64,
+    collection_key: Option<&str>,
+    attach_pdf: bool,
+    mut data: Map<String, Value>,
+    in_call_seen: &mut HashMap<(String, String), (String, Option<String>)>,
+) -> CoreResult<(
+    AddItemResult,
+    Option<(String, String)>,
+    Option<(usize, String, Map<String, Value>, Option<String>)>,
+)> {
+    if let Err(msg) = sanitize_add_item_data(&mut data) {
+        return Ok((error_result(index, msg), None, None));
+    }
+    let pdf_url = data
+        .remove("pdf_url")
+        .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned));
+
+    if let Some((existing_key, existing_title)) =
+        find_duplicate_in_tx(no_tx, library_id, &data, in_call_seen)?
+    {
+        if let Some(ck) = collection_key {
+            add_items_to_collection(no_tx, ck, std::slice::from_ref(&existing_key))?;
+        }
+        let pdf_target = if attach_pdf && !has_stored_pdf_attachment(no_tx, &existing_key)? {
+            Some((index, existing_key.clone(), data, pdf_url))
+        } else {
+            None
+        };
+        return Ok((
+            AddItemResult {
+                index,
+                status: "already_in_library".to_owned(),
+                key: Some(existing_key),
+                title: existing_title,
+                ..Default::default()
+            },
+            None,
+            pdf_target,
+        ));
+    }
+
+    if let Some(ck) = collection_key {
+        data.insert(
+            "collections".to_owned(),
+            Value::Array(vec![Value::String(ck.to_owned())]),
+        );
+    }
+    let detail = create_item(no_tx, &data, Some(library_id), CreateItemOptions::default())?;
+    let key = detail
+        .data
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let title = item_title_opt(&detail.data);
+    for (kind, value) in item_ident_rows(&detail.data) {
+        in_call_seen
+            .entry((kind.to_owned(), value))
+            .or_insert_with(|| (key.clone(), title.clone()));
+    }
+    let pdf_target = if attach_pdf {
+        Some((index, key.clone(), detail.data.clone(), pdf_url))
+    } else {
+        None
+    };
+    let added = (key.clone(), title.clone().unwrap_or_default());
+    Ok((
+        AddItemResult {
+            index,
+            status: "added".to_owned(),
+            key: Some(key),
+            title,
+            ..Default::default()
+        },
+        Some(added),
+        pdf_target,
+    ))
+}
+
+fn error_result(index: usize, message: impl Into<String>) -> AddItemResult {
+    AddItemResult {
+        index,
+        status: "error".to_owned(),
+        error: Some(message.into()),
+        ..Default::default()
+    }
+}
+
+/// Phase 2: save all found identifier items and manual `items` in ONE database transaction
+/// (re-checking library, collection, and writability inside the transaction, and isolating each
+/// entry with a savepoint so one bad entry never stops the others), then update the search index
+/// once for all added items.
+pub fn save_add_items(
+    db: &dyn SqlBackend,
+    parsed: &AddItemsParsed,
+    library_id: i64,
+    lookups: Vec<AddLookupResult>,
+) -> CoreResult<AddItemsSaveOutcome> {
+    let total = parsed.identifiers.len() + parsed.items.len();
+    let mut results = Vec::with_capacity(total);
+    let mut added_items: Vec<(String, String)> = Vec::new();
+    let mut pdf_targets: Vec<(usize, String, Map<String, Value>, Option<String>)> = Vec::new();
+    let mut in_call_seen: HashMap<(String, String), (String, Option<String>)> = HashMap::new();
+    let collection_key = parsed.collection_key.as_deref();
+    let no_tx = NoTxDb(db);
+
+    let mut entries: Vec<Result<Map<String, Value>, AddItemResult>> = Vec::with_capacity(total);
+    let mut lookup_iter = lookups.into_iter();
+    for i in 0..parsed.identifiers.len() {
+        let lookup = lookup_iter
+            .next()
+            .unwrap_or_else(|| AddLookupResult::Error(NOT_TRIED_MESSAGE.to_owned()));
+        match lookup {
+            AddLookupResult::Found(map) => entries.push(Ok(map)),
+            AddLookupResult::Choose(mut choices) => {
+                choices.truncate(MAX_ADD_CHOICES);
+                entries.push(Err(AddItemResult {
+                    index: i,
+                    status: "choose".to_owned(),
+                    choices: Some(choices),
+                    ..Default::default()
+                }));
+            }
+            AddLookupResult::NotFound => entries.push(Err(AddItemResult {
+                index: i,
+                status: "not_found".to_owned(),
+                ..Default::default()
+            })),
+            AddLookupResult::NotFoundNote(note) => entries.push(Err(AddItemResult {
+                index: i,
+                status: "not_found".to_owned(),
+                note: Some(note),
+                ..Default::default()
+            })),
+            AddLookupResult::Error(msg) => entries.push(Err(error_result(i, msg))),
+        }
+    }
+    let base = parsed.identifiers.len();
+    for (j, raw) in parsed.items.iter().enumerate() {
+        let idx = base + j;
+        let Some(obj) = raw.as_object() else {
+            entries.push(Err(error_result(idx, "item must be an object")));
+            continue;
+        };
+        let has_type = obj
+            .get("itemType")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_type {
+            entries.push(Err(error_result(idx, "itemType is required")));
+            continue;
+        }
+        let mut map = obj.clone();
+        if let Err(msg) = sanitize_add_item_data(&mut map) {
+            entries.push(Err(error_result(idx, msg)));
+            continue;
+        }
+        if item_title_opt(&map).is_none() {
+            entries.push(Err(error_result(idx, "title is required")));
+            continue;
+        }
+        entries.push(Ok(map));
+    }
+
+    in_tx(db, || {
+        // Re-check library, collection, and read-only state: they may have changed during phase 1.
+        let checked_lib = check_add_items_target(&no_tx, parsed)?;
+        if checked_lib != library_id {
+            return Err(CoreError::http(
+                409,
+                "target library or collection changed while looking up items; call again",
+            ));
+        }
+
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let data = match entry {
+                Ok(data) => data,
+                Err(res) => {
+                    results.push(res);
+                    continue;
+                }
+            };
+            no_tx.execute_batch("SAVEPOINT add_entry;")?;
+            match save_entry_in_tx(
+                &no_tx,
+                idx,
+                library_id,
+                collection_key,
+                parsed.attach_pdf,
+                data,
+                &mut in_call_seen,
+            ) {
+                Ok((res, added, pdf_target)) => {
+                    no_tx.execute_batch("RELEASE SAVEPOINT add_entry;")?;
+                    if let Some(a) = added {
+                        added_items.push(a);
+                    }
+                    if let Some(t) = pdf_target {
+                        pdf_targets.push(t);
+                    }
+                    results.push(res);
+                }
+                Err(e) => {
+                    let _ = no_tx.execute_batch(
+                        "ROLLBACK TO SAVEPOINT add_entry; RELEASE SAVEPOINT add_entry;",
+                    );
+                    results.push(error_result(idx, error_message(&e)));
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    if !added_items.is_empty() {
+        let keys: Vec<&str> = added_items.iter().map(|(k, _)| k.as_str()).collect();
+        // The transaction already committed; log instead of failing so callers keep the saved keys.
+        if let Err(e) = index_items(db, &keys) {
+            eprintln!("zn-mcp: search index update failed after saving items: {e}");
+        }
+    }
+
+    let mut added = 0usize;
+    let mut already_in_library = 0usize;
+    let mut not_found = 0usize;
+    let mut choose = 0usize;
+    let mut errors = 0usize;
+    for r in &results {
+        match r.status.as_str() {
+            "added" => added += 1,
+            "already_in_library" => already_in_library += 1,
+            "not_found" => not_found += 1,
+            "choose" => choose += 1,
+            _ => errors += 1,
+        }
+    }
+
+    Ok(AddItemsSaveOutcome {
+        response: AddItemsResponse {
+            added,
+            already_in_library,
+            not_found,
+            choose,
+            errors,
+            results,
+        },
+        added_items,
+        pdf_targets,
+    })
+}
+
+/// Shared phase 3 PDF download + store loop for both HTTP (`/mcp`) and `--mcp-stdio`.
+pub fn run_add_pdf_phase(
+    adder: &dyn ItemAdder,
+    outcome: &mut AddItemsSaveOutcome,
+    deadline_ms: u64,
+    mut store: impl FnMut(&str, &str, &[u8]) -> Result<String, String>,
+) {
+    let targets = std::mem::take(&mut outcome.pdf_targets);
+    if targets.is_empty() {
+        return;
+    }
+    let fetch_inputs: Vec<(String, Map<String, Value>, Option<String>)> = targets
+        .iter()
+        .map(|(_, key, data, url)| (key.clone(), data.clone(), url.clone()))
+        .collect();
+    let downloads = adder.fetch_pdfs_batch(&fetch_inputs, deadline_ms);
+    let mut dl_iter = downloads.into_iter();
+    for (idx, parent_key, _, _) in targets {
+        let downloaded = dl_iter
+            .next()
+            .unwrap_or_else(|| Err(NOT_TRIED_MESSAGE.to_owned()));
+        let attached = downloaded.and_then(|(name, bytes)| store(&parent_key, &name, &bytes));
+        if let Some(res) = outcome.response.results.get_mut(idx) {
+            record_pdf_outcome(res, attached);
+        }
+    }
+}
+
+/// Record the result of phase 3 PDF attachment on an entry without turning the paper into an error.
+pub fn record_pdf_outcome(res: &mut AddItemResult, outcome: Result<String, String>) {
+    match outcome {
+        Ok(att_key) => {
+            res.pdf_attached = Some(true);
+            res.pdf_attachment_key = Some(att_key);
+            res.pdf_note = None;
+        }
+        Err(reason) => {
+            res.pdf_attached = Some(false);
+            res.pdf_note = Some(reason);
+        }
+    }
+}
+
 fn dispatch_builtin(
     db: &dyn SqlBackend,
     name: &str,
@@ -1973,6 +2655,33 @@ fn dispatch_builtin(
                 CreateCollectionOptions::default(),
             )?;
             Ok(ToolResult::json_value(&serde_json::to_value(c)?))
+        }
+        "add_items" => {
+            let parsed = parse_add_items_args(obj)?;
+            let library_id = check_add_items_target(db, &parsed)?;
+            let lookups = if parsed.identifiers.is_empty() {
+                Vec::new()
+            } else if let Some(adder) = opts.add {
+                adder.lookup_batch(&parsed.identifiers, ADD_ITEMS_DEADLINE_MS)
+            } else {
+                vec![
+                    AddLookupResult::Error(
+                        "adding items by identifier is not available in this host".to_owned(),
+                    );
+                    parsed.identifiers.len()
+                ]
+            };
+            let mut outcome = save_add_items(db, &parsed, library_id, lookups)?;
+            if parsed.attach_pdf
+                && let Some(adder) = opts.add
+            {
+                run_add_pdf_phase(adder, &mut outcome, ADD_PDF_DEADLINE_MS, |k, n, b| {
+                    adder.store_pdf(db, k, n, b)
+                });
+            }
+            Ok(ToolResult::json_value(&serde_json::to_value(
+                &outcome.response,
+            )?))
         }
         "add_to_collection" => {
             let collection_key = req_nonempty_str(obj, "collectionKey")?;
@@ -2460,9 +3169,9 @@ mod tests {
     }
 
     #[test]
-    fn lists_all_25_tools_with_annotations() {
+    fn lists_all_26_tools_with_annotations() {
         let defs = builtin_tool_defs();
-        assert_eq!(defs.len(), 25);
+        assert_eq!(defs.len(), 26);
         let mut names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         names.sort();
         let mut expected = BUILTIN_TOOL_NAMES.to_vec();
@@ -2473,6 +3182,11 @@ mod tests {
         assert!(by["search_library"].annotations.read_only_hint);
         assert!(by["trash_item"].annotations.destructive_hint);
         assert!(!by["add_tags"].annotations.read_only_hint);
+        let add = by["add_items"];
+        assert!(!add.annotations.read_only_hint);
+        assert!(!add.annotations.destructive_hint);
+        assert!(add.annotations.idempotent_hint);
+        assert!(add.annotations.open_world_hint);
     }
 
     #[test]
@@ -3326,5 +4040,588 @@ mod tests {
             "unexpected error: {def_msg}"
         );
         Ok(())
+    }
+
+    struct FakeAdder {
+        calls: std::cell::Cell<usize>,
+        results: Vec<AddLookupResult>,
+        pdf_ok: bool,
+    }
+
+    impl FakeAdder {
+        fn new(results: Vec<AddLookupResult>) -> Self {
+            Self {
+                calls: std::cell::Cell::new(0),
+                results,
+                pdf_ok: false,
+            }
+        }
+    }
+
+    impl ItemAdder for FakeAdder {
+        fn lookup_batch(&self, _inputs: &[String], _deadline_ms: u64) -> Vec<AddLookupResult> {
+            self.calls.set(self.calls.get() + 1);
+            self.results.clone()
+        }
+
+        fn fetch_pdf(
+            &self,
+            item: &Map<String, Value>,
+            _pdf_url: Option<&str>,
+        ) -> Result<(String, Vec<u8>), String> {
+            if self.pdf_ok || item.get("title").and_then(Value::as_str) == Some("PDF OK") {
+                Ok(("paper.pdf".to_owned(), b"%PDF-1.4 test".to_vec()))
+            } else {
+                Err("No open-access PDF found".to_owned())
+            }
+        }
+
+        fn store_pdf(
+            &self,
+            _db: &dyn SqlBackend,
+            parent_key: &str,
+            _name: &str,
+            _bytes: &[u8],
+        ) -> Result<String, String> {
+            Ok(format!("PDF{parent_key}").chars().take(8).collect())
+        }
+    }
+
+    #[test]
+    fn add_items_bulk_order_dedup_collection_and_partial_failure() -> Result<(), String> {
+        let fx = build_fixture();
+        create_collection(
+            &fx.db,
+            "Batch Target",
+            None,
+            None,
+            CreateCollectionOptions {
+                key: Some("COLLADD1".into()),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        // Pre-insert an existing DOI paper that is NOT yet in COLLADD1.
+        let existing = create_item(
+            &fx.db,
+            json!({
+                "itemType": "journalArticle",
+                "title": "Existing Paper",
+                "DOI": "10.1000/existing"
+            })
+            .as_object()
+            .unwrap(),
+            None,
+            CreateItemOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+        let existing_key = existing.data["key"].as_str().unwrap().to_owned();
+
+        let mut results = Vec::new();
+        // 0..8: 8 unique papers, 1 failure (index 3), 1 duplicate DOI of index 0 (index 5), 1 existing (index 7), 1 not found (index 9)
+        for i in 0..10 {
+            let r = match i {
+                3 => AddLookupResult::Error("network error".to_owned()),
+                5 => AddLookupResult::Found(
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": "Paper 0 Duplicate",
+                        "DOI": "10.1000/paper0"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                7 => AddLookupResult::Found(
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": "Existing Paper",
+                        "DOI": "10.1000/existing"
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+                9 => AddLookupResult::NotFound,
+                _ => AddLookupResult::Found(
+                    json!({
+                        "itemType": "journalArticle",
+                        "title": format!("Paper {i}"),
+                        "DOI": format!("10.1000/paper{i}")
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                ),
+            };
+            results.push(r);
+        }
+        let adder = FakeAdder::new(results);
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        let ids: Vec<String> = (0..10).map(|i| format!("10.1000/paper{i}")).collect();
+        let res = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({
+                "identifiers": ids,
+                "items": [
+                    { "itemType": "book", "title": "Manual Book" },
+                    { "itemType": "book" }
+                ],
+                "collectionKey": "COLLADD1"
+            }),
+            &opts,
+        );
+        assert!(res.is_error.is_none(), "{}", res.content[0].text);
+        let out: Value = serde_json::from_str(&res.content[0].text).map_err(|e| e.to_string())?;
+        assert_eq!(out["added"], 7);
+        assert_eq!(out["alreadyInLibrary"], 2);
+        assert_eq!(out["notFound"], 1);
+        assert_eq!(out["errors"], 2);
+
+        let arr = out["results"].as_array().unwrap();
+        assert_eq!(arr.len(), 12);
+        for (i, entry) in arr.iter().enumerate() {
+            assert_eq!(entry["index"], i);
+        }
+        let first_key = arr[0]["key"].as_str().unwrap();
+        assert_eq!(arr[5]["status"], "already_in_library");
+        assert_eq!(arr[5]["key"], first_key);
+        assert_eq!(arr[7]["status"], "already_in_library");
+        assert_eq!(arr[7]["key"], existing_key);
+        assert_eq!(arr[9]["status"], "not_found");
+        assert_eq!(arr[10]["status"], "added");
+        assert_eq!(arr[10]["title"], "Manual Book");
+        assert_eq!(arr[11]["status"], "error");
+        assert!(arr[11]["error"].as_str().unwrap().contains("title"));
+
+        // Existing paper was added to COLLADD1.
+        let in_coll = fx
+            .db
+            .query_rows(
+                "SELECT 1 FROM collection_items WHERE collection_key = 'COLLADD1' AND item_key = ?",
+                &[SqlValue::Text(existing_key)],
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(in_coll.len(), 1);
+
+        // Search index was updated for newly added items.
+        let found = search_items(&fx.db, "Manual Book", SearchOpts::default())
+            .map_err(|e| e.to_string())?;
+        assert_eq!(found.total, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn add_items_rejects_empty_and_over_100_entries() {
+        let fx = build_fixture();
+        let adder = FakeAdder::new(Vec::new());
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        let empty = call_builtin_tool(&fx.db, "add_items", &json!({}), &opts);
+        assert_eq!(empty.is_error, Some(true));
+
+        let too_many: Vec<String> = (0..101).map(|i| format!("10.1000/{i}")).collect();
+        let over = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({ "identifiers": too_many }),
+            &opts,
+        );
+        assert_eq!(over.is_error, Some(true));
+        assert!(
+            over.content[0].text.contains("100"),
+            "error should name the limit: {}",
+            over.content[0].text
+        );
+        assert_eq!(adder.calls.get(), 0);
+    }
+
+    #[test]
+    fn add_items_read_only_group_refuses_before_any_lookup() {
+        let fx = build_fixture();
+        fx.db
+            .execute(
+                "INSERT INTO libraries(id, type, group_id, name, editable, files_editable) VALUES(2, 'group', 999, 'Read Only Group', 0, 0)",
+                &[],
+            )
+            .unwrap();
+        let adder = FakeAdder::new(vec![AddLookupResult::NotFound]);
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        let res = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({ "identifiers": ["10.1000/abc"], "library": 2 }),
+            &opts,
+        );
+        assert_eq!(res.is_error, Some(true));
+        assert_eq!(adder.calls.get(), 0, "lookup must not run for read-only group");
+    }
+
+    #[test]
+    fn add_items_uses_one_transaction_for_save() {
+        struct TxCountingDb<'a> {
+            inner: &'a dyn SqlBackend,
+            begins: std::cell::Cell<usize>,
+            commits: std::cell::Cell<usize>,
+        }
+        impl SqlBackend for TxCountingDb<'_> {
+            fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+                self.inner.query_rows(sql, params)
+            }
+            fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+                self.inner.execute(sql, params)
+            }
+            fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+                self.inner.execute_batch(sql)
+            }
+            fn last_insert_rowid(&self) -> CoreResult<i64> {
+                self.inner.last_insert_rowid()
+            }
+            fn begin_transaction(&self) -> CoreResult<()> {
+                self.begins.set(self.begins.get() + 1);
+                self.inner.begin_transaction()
+            }
+            fn commit(&self) -> CoreResult<()> {
+                self.commits.set(self.commits.get() + 1);
+                self.inner.commit()
+            }
+            fn rollback(&self) -> CoreResult<()> {
+                self.inner.rollback()
+            }
+        }
+
+        let fx = build_fixture();
+        let parsed = parse_add_items_args(
+            json!({
+                "items": (0..5)
+                    .map(|i| json!({ "itemType": "journalArticle", "title": format!("Tx Paper {i}") }))
+                    .collect::<Vec<_>>()
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let counting = TxCountingDb {
+            inner: &fx.db,
+            begins: std::cell::Cell::new(0),
+            commits: std::cell::Cell::new(0),
+        };
+        let outcome = save_add_items(&counting, &parsed, USER_LIBRARY, Vec::new()).unwrap();
+        assert_eq!(outcome.response.added, 5);
+        // 1 transaction for saving all 5 items + 1 transaction for batch FTS index_items.
+        assert_eq!(counting.begins.get(), 2, "expected 1 save tx + 1 fts tx");
+        assert_eq!(counting.commits.get(), 2);
+    }
+
+    #[test]
+    fn add_items_without_adder_keeps_manual_items_working() {
+        let fx = build_fixture();
+        let res = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({
+                "identifiers": ["10.1000/nohost"],
+                "items": [{ "itemType": "book", "title": "Offline Manual Book" }]
+            }),
+            &McpOptions::default(),
+        );
+        assert!(res.is_error.is_none());
+        let out: Value = serde_json::from_str(&res.content[0].text).unwrap();
+        assert_eq!(out["added"], 1);
+        assert_eq!(out["errors"], 1);
+        assert!(out["results"][0]["error"].as_str().unwrap().contains("not available"));
+        assert_eq!(out["results"][1]["status"], "added");
+    }
+
+    #[test]
+    fn add_items_attach_pdf_failure_is_note_and_untried_entries_keep_found_items() {
+        let fx = build_fixture();
+        let adder = FakeAdder::new(vec![
+            AddLookupResult::Found(
+                json!({ "itemType": "journalArticle", "title": "PDF Fail" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            AddLookupResult::Found(
+                json!({ "itemType": "journalArticle", "title": "PDF OK" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        ]);
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        let res = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({
+                "identifiers": ["10.1000/a", "10.1000/b", "10.1000/c"],
+                "attachPdf": true
+            }),
+            &opts,
+        );
+        assert!(res.is_error.is_none());
+        let out: Value = serde_json::from_str(&res.content[0].text).unwrap();
+        assert_eq!(out["added"], 2);
+        assert_eq!(out["errors"], 1);
+        assert_eq!(out["results"][0]["status"], "added");
+        assert_eq!(out["results"][0]["pdfAttached"], false);
+        assert!(out["results"][0]["pdfNote"].is_string());
+        assert_eq!(out["results"][1]["status"], "added");
+        assert_eq!(out["results"][1]["pdfAttached"], true);
+        assert!(out["results"][1]["pdfAttachmentKey"].is_string());
+        assert_eq!(out["results"][2]["status"], "error");
+        assert_eq!(out["results"][2]["error"], "not tried, call again with these");
+    }
+
+    #[test]
+    fn add_items_choose_caps_at_50_and_saves_nothing() {
+        let fx = build_fixture();
+        let choices: Vec<AddChoice> = (0..65)
+            .map(|i| AddChoice {
+                title: format!("Result {i}"),
+                url: format!("https://example.org/p/{i}"),
+            })
+            .collect();
+        let adder = FakeAdder::new(vec![AddLookupResult::Choose(choices)]);
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        let res = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({ "identifiers": ["https://example.org/issue/1"] }),
+            &opts,
+        );
+        assert!(res.is_error.is_none());
+        let out: Value = serde_json::from_str(&res.content[0].text).unwrap();
+        assert_eq!(out["added"], 0);
+        assert_eq!(out["choose"], 1);
+        assert_eq!(out["results"][0]["status"], "choose");
+        assert_eq!(out["results"][0]["choices"].as_array().unwrap().len(), MAX_ADD_CHOICES);
+    }
+
+    #[test]
+    fn add_items_rechecks_library_writability_inside_phase_2_tx() {
+        let fx = build_fixture();
+        fx.db
+            .execute(
+                "INSERT INTO libraries(id, type, group_id, name, editable, files_editable) VALUES(3, 'group', 777, 'Writable Then Locked', 1, 1)",
+                &[],
+            )
+            .unwrap();
+        let parsed = parse_add_items_args(
+            json!({
+                "identifiers": ["10.1000/race"],
+                "library": 3
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        // Phase 0 passed while editable = 1.
+        let lib = check_add_items_target(&fx.db, &parsed).unwrap();
+        assert_eq!(lib, 3);
+        // Library becomes read-only during phase 1 lookup.
+        fx.db
+            .execute("UPDATE libraries SET editable = 0 WHERE id = 3", &[])
+            .unwrap();
+        let err = save_add_items(
+            &fx.db,
+            &parsed,
+            lib,
+            vec![AddLookupResult::Found(
+                json!({ "itemType": "journalArticle", "title": "Should Not Save" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )],
+        )
+        .unwrap_err();
+        assert!(err.to_string().to_ascii_lowercase().contains("read-only"), "{err}");
+    }
+
+    #[test]
+    fn add_items_refuses_attachments_notes_and_strips_unsafe_fields() {
+        let fx = build_fixture();
+        let adder = FakeAdder::new(vec![AddLookupResult::Found(
+            json!({
+                "itemType": "journalArticle",
+                "title": "Sanitized Lookup",
+                "key": "EVILKEY1",
+                "parentItem": "OTHER001",
+                "path": "C:/secret.pdf",
+                "linkMode": "linked_file",
+                "deleted": 1,
+                "version": 99,
+                "attachments": [{ "path": "C:/secret.pdf" }],
+                "notes": [{ "note": "evil" }]
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )]);
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        let res = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({
+                "identifiers": ["10.1000/sanitize"],
+                "items": [
+                    { "itemType": "attachment", "title": "Evil", "path": "/etc/passwd", "linkMode": "linked_file" },
+                    { "itemType": "note", "title": "A note" },
+                    { "itemType": "annotation", "title": "An annotation" },
+                    {
+                        "itemType": "book",
+                        "title": "Sanitized Manual",
+                        "key": "EVILKEY2",
+                        "parentItem": "OTHER002",
+                        "path": "/etc/shadow",
+                        "linkMode": "linked_file",
+                        "deleted": 1,
+                        "version": 77,
+                        "attachments": [{ "path": "/etc/shadow" }],
+                        "notes": [{ "note": "x" }]
+                    }
+                ]
+            }),
+            &opts,
+        );
+        assert!(res.is_error.is_none());
+        let out: Value = serde_json::from_str(&res.content[0].text).unwrap();
+        assert_eq!(out["added"], 2);
+        assert_eq!(out["errors"], 3);
+        for i in [1, 2, 3] {
+            assert_eq!(out["results"][i]["status"], "error");
+            assert_eq!(
+                out["results"][i]["error"],
+                "add_items adds papers, not attachments or notes"
+            );
+        }
+        for i in [0, 4] {
+            let key = out["results"][i]["key"].as_str().unwrap();
+            assert_ne!(key, "EVILKEY1");
+            assert_ne!(key, "EVILKEY2");
+            let row = &fx
+                .db
+                .query_rows("SELECT data FROM items WHERE key = ?", &[SqlValue::Text(key.to_owned())])
+                .unwrap()[0];
+            let saved: Map<String, Value> = serde_json::from_str(row.get_str("data").unwrap()).unwrap();
+            for forbidden in ["parentItem", "path", "linkMode", "deleted", "version", "attachments", "notes"] {
+                assert!(!saved.contains_key(forbidden), "{forbidden} leaked into saved item: {saved:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn add_items_retry_with_attach_pdf_attaches_to_existing_item_without_pdf() {
+        let fx = build_fixture();
+        let adder = FakeAdder::new(vec![AddLookupResult::Found(
+            json!({
+                "itemType": "journalArticle",
+                "title": "PDF OK",
+                "DOI": "10.1000/retry-pdf"
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        )]);
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        // First call adds the item without a PDF.
+        let first = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({ "identifiers": ["10.1000/retry-pdf"], "attachPdf": false }),
+            &opts,
+        );
+        let first_out: Value = serde_json::from_str(&first.content[0].text).unwrap();
+        let key = first_out["results"][0]["key"].as_str().unwrap().to_owned();
+        assert_eq!(first_out["added"], 1);
+
+        // Second call with attachPdf=true finds it already_in_library and attaches the PDF.
+        let second = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({ "identifiers": ["10.1000/retry-pdf"], "attachPdf": true }),
+            &opts,
+        );
+        let second_out: Value = serde_json::from_str(&second.content[0].text).unwrap();
+        assert_eq!(second_out["added"], 0);
+        assert_eq!(second_out["alreadyInLibrary"], 1);
+        assert_eq!(second_out["results"][0]["key"], key);
+        assert_eq!(second_out["results"][0]["pdfAttached"], true);
+        assert!(second_out["results"][0]["pdfAttachmentKey"].is_string());
+    }
+
+    #[test]
+    fn add_items_deduplicates_webpage_by_url_and_reports_not_found_note() {
+        let fx = build_fixture();
+        let adder = FakeAdder::new(vec![
+            AddLookupResult::Found(
+                json!({
+                    "itemType": "webpage",
+                    "title": "Research Post",
+                    "date": "2025-02-01",
+                    "url": "https://blog.example.org/post?utm_source=x"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            AddLookupResult::Found(
+                json!({
+                    "itemType": "webpage",
+                    "title": "Research Post",
+                    "date": "2025-02-01",
+                    "url": "https://blog.example.org/post"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            AddLookupResult::NotFoundNote("no paper found on this page".to_owned()),
+        ]);
+        let opts = McpOptions {
+            add: Some(&adder),
+            ..Default::default()
+        };
+        let res = call_builtin_tool(
+            &fx.db,
+            "add_items",
+            &json!({
+                "identifiers": [
+                    "https://blog.example.org/post?utm_source=x",
+                    "https://blog.example.org/post",
+                    "https://example.org/search"
+                ]
+            }),
+            &opts,
+        );
+        let out: Value = serde_json::from_str(&res.content[0].text).unwrap();
+        assert_eq!(out["added"], 1);
+        assert_eq!(out["alreadyInLibrary"], 1);
+        assert_eq!(out["notFound"], 1);
+        assert_eq!(out["results"][1]["key"], out["results"][0]["key"]);
+        assert_eq!(out["results"][2]["status"], "not_found");
+        assert_eq!(out["results"][2]["note"], "no paper found on this page");
     }
 }
