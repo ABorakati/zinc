@@ -22,6 +22,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
 
 ### Fixed
+- **Citations in All Caps text in Word:** adding, editing or refreshing citations inside All Caps text or an All Caps heading style no longer breaks their hidden citation data, while keeping their All Caps look.
 - **Word proofing and layout settings:** Zinc no longer switches off Word's spelling, grammar and background page layout settings while it updates many citations; if Word was closed during an update, they could stay off; you can switch spelling check back on under File > Options > Proofing.
 - **Hand-edited citations in LibreOffice, WordCraft and Google Docs:** adding a citation or a reference list no longer overwrites a citation you edited by hand without asking.
 - **Hand-edited reference lists in Word:** if you edit or delete an entry in the reference list by hand — or a reviewer adds a tracked insertion inside it — Zinc now asks once whether to keep your changes instead of replacing them without warning.

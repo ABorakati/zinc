@@ -18,7 +18,17 @@ const FIX = join(import.meta.dir, "..", "..", "shared", "fixtures", "cite");
 const d = ENABLED ? describe : describe.skip;
 const key = (i: number) => "ITEM" + String(i).padStart(4, "0");
 
-type FieldInfo = { idx: number; codeRevisions: number; resultRevisions: number; codeLength: number; result: string; code: string };
+type FieldInfo = {
+	idx: number;
+	codeRevisions: number;
+	resultRevisions: number;
+	codeAllCaps: number;
+	resAllCaps: number;
+	resSmallCaps: number;
+	codeLength: number;
+	result: string;
+	code: string;
+};
 type Revision = { type: number; text: string };
 
 d("Track Changes and the cursor watcher in an invisible Word", () => {
@@ -939,6 +949,187 @@ d("Track Changes and the cursor watcher in an invisible Word", () => {
 		expect(undone.filter((f) => f.kind === "item").map((f) => `${f.story}:${f.text}`)).toEqual(["main:(1)", "fn:(2)", "en:(3)"]);
 		await h.call("h.close");
 	}, 120_000);
+
+	test("citations in All Caps (direct or style) and Small Caps keep valid JSON and visible formatting", async () => {
+		const adds: Array<{ ok?: boolean; reason?: string }> = [];
+		const spyHost = {
+			call: async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+				const r = await h.call<T>(m, p);
+				if (m === "doc.addCitation") adds.push(r as { ok?: boolean; reason?: string });
+				return r;
+			},
+			on: h.on.bind(h),
+		};
+		const spyApp = new App(spyHost);
+		await spyApp.init();
+
+		await h.call("h.newDoc");
+		// 1. Normal paragraph (establishes document preferences so subsequent inserts can use the fast route)
+		await h.call("h.type", { text: "Normal " });
+		await spyApp.insertCitation([picks[0]!]);
+		await h.call("h.para");
+
+		// 2. Direct All Caps paragraph: insert inside All Caps text (fast route)
+		const p2Start = (await h.call<{ pos: number }>("doc.locate", { end: true })).pos;
+		await h.call("h.type", { text: "Direct caps " });
+		const p2End = (await h.call<{ pos: number }>("doc.locate", { end: true })).pos;
+		await h.call("h.setFont", { start: p2Start, end: p2End, allCaps: -1 });
+		await h.call("h.cursorEnd");
+		await spyApp.insertCitation([picks[1]!]);
+		expect(adds.at(-1)).toMatchObject({ ok: true });
+		await h.call("h.para");
+
+		// 3. Paragraph whose style has All Caps: insert inside style All Caps (fast route)
+		const p3Start = (await h.call<{ pos: number }>("doc.locate", { end: true })).pos;
+		await h.call("h.type", { text: "Style caps " });
+		const p3End = (await h.call<{ pos: number }>("doc.locate", { end: true })).pos;
+		await h.call("h.setFont", { start: p3Start, end: p3End, newAllCapsStyle: "AllCapsHeading" });
+		await h.call("h.cursorEnd");
+		await spyApp.insertCitation([picks[2]!]);
+		expect(adds.at(-1)).toMatchObject({ ok: true });
+		await h.call("h.para");
+
+		// 4. Small Caps paragraph: insert inside Small Caps (fast route)
+		const p4Start = (await h.call<{ pos: number }>("doc.locate", { end: true })).pos;
+		await h.call("h.type", { text: "Small caps " });
+		const p4End = (await h.call<{ pos: number }>("doc.locate", { end: true })).pos;
+		await h.call("h.setFont", { start: p4Start, end: p4End, style: "Normal", smallCaps: -1 });
+		await h.call("h.cursorEnd");
+		await spyApp.insertCitation([picks[3]!]);
+		expect(adds.at(-1)).toMatchObject({ ok: true });
+
+		// Verify all 4 citations parse cleanly and keep their visible formatting
+		const info1 = await h.call<FieldInfo[]>("h.fieldInfo");
+		expect(info1.map((f) => f.result)).toEqual(["(1)", "(2)", "(3)", "(4)"]);
+		expect(info1[1]!.codeAllCaps).toBe(0);
+		expect(info1[1]!.resAllCaps).toBe(-1);
+		expect(info1[2]!.codeAllCaps).toBe(0);
+		expect(info1[2]!.resAllCaps).toBe(-1);
+		// Small Caps never uppercases the field code, even if applied directly across the whole field
+		const fields1 = await spyApp.readFields();
+		await h.call("h.setFont", { start: fields1[3]!.start, end: fields1[3]!.end, smallCaps: -1 });
+		expect(fields1.filter((f) => f.kind === "item").map((f) => parseFieldCode(f.code)?.kind)).toEqual(["item", "item", "item", "item"]);
+		expect((await spyApp.refreshAll()).updated).toBe(0);
+
+		// 5. Simulate an existing document whose citation (field 1) had All Caps applied AFTER insertion, with Track Changes ON
+		const f1 = fields1[0]!;
+		await h.call("h.setFont", { start: f1.start, end: f1.end, allCaps: -1 });
+		const broken = (await h.call<FieldInfo[]>("h.fieldInfo"))[0]!;
+		expect(broken.code).toBe(broken.code.toUpperCase());
+
+		await h.call("h.track", { on: true });
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " " });
+		// Adding next to the All-Caps code repairs in place inside the undo record on the fast route without creating tracked formatting revisions
+		await spyApp.insertCitation([picks[4]!]);
+		expect(adds.at(-1)).toMatchObject({ ok: true });
+
+		const infoAfterRepair = await h.call<FieldInfo[]>("h.fieldInfo");
+		expect(infoAfterRepair.map((f) => f.result)).toEqual(["(1)", "(2)", "(3)", "(4)", "(5)"]);
+		// Field 1's hidden code is repaired (AllCaps off) while its visible citation stays All Caps
+		expect(infoAfterRepair[0]!.codeAllCaps).toBe(0);
+		expect(infoAfterRepair[0]!.resAllCaps).toBe(-1);
+		// No tracked formatting revisions created on the repaired citation or anywhere in the document
+		const revs = await h.call<Revision[]>("h.revisions");
+		expect(revs.filter((r) => r.type !== 1)).toEqual([]);
+
+		// Refresh sees everything clean, edit works on an All Caps citation, and a later insert runs on the fast route with 1-undo
+		expect((await spyApp.refreshAll()).updated).toBe(0);
+		const fieldsNow = await spyApp.readFields();
+		const parsed3 = parseFieldCode(fieldsNow[2]!.code);
+		expect(parsed3?.kind).toBe("item");
+		await spyApp.updateCitation(fieldsNow[2]!, parsed3!.kind === "item" ? parsed3!.data.citationID : "", [picks[2]!, picks[5]!]);
+		const infoAfterEdit = await h.call<FieldInfo[]>("h.fieldInfo");
+		expect(infoAfterEdit[2]!.result).toBe("(3,4)");
+		expect(infoAfterEdit[2]!.codeAllCaps).toBe(0);
+		expect(infoAfterEdit[2]!.resAllCaps).toBe(-1);
+
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " " });
+		await spyApp.insertCitation([picks[6]!]);
+		expect(adds.at(-1)).toMatchObject({ ok: true });
+		expect((await spyApp.readFields()).filter((f) => f.kind === "item").map((f) => f.text)).toEqual(["(1)", "(2)", "(3,4)", "(5)", "(6)", "(7)"]);
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		expect((await spyApp.readFields()).filter((f) => f.kind === "item").map((f) => f.text)).toEqual(["(1)", "(2)", "(3,4)", "(5)", "(6)"]);
+		await h.call("h.close");
+	}, 180_000);
+
+	test("reading an old All Caps citation never dirties doc.Saved or alters Undo/Redo, and adding next to it stays fast", async () => {
+		const adds: Array<{ ok?: boolean; reason?: string }> = [];
+		const spyHost = {
+			call: async <T = any>(m: string, p?: Record<string, unknown>): Promise<T> => {
+				const r = await h.call<T>(m, p);
+				if (m === "doc.addCitation") adds.push(r as { ok?: boolean; reason?: string });
+				return r;
+			},
+			on: h.on.bind(h),
+		};
+		const spyApp = new App(spyHost);
+		await spyApp.init();
+
+		const path = join(tmp, "old-allcaps-readonly.docx");
+		await h.call("h.newDoc");
+		await h.call("h.type", { text: "Heading " });
+		await spyApp.insertCitation([picks[0]!]);
+		const initial = await spyApp.readFields();
+		const f1 = initial[0]!;
+		// Simulate an old document where the entire citation (code + result) has All Caps
+		await h.call("h.setFont", { start: f1.start, end: f1.end, allCaps: -1 });
+		await h.call("h.saveAs", { path });
+		await h.call("h.close");
+
+		await h.call("h.open", { path });
+		expect((await h.call<{ saved: boolean }>("h.saved")).saved).toBe(true);
+		const rawBefore = (await h.call<FieldInfo[]>("h.fieldInfo"))[0]!;
+		expect(rawBefore.code).toBe(rawBefore.code.toUpperCase());
+
+		// Reading via doc.cursor (several times) and doc.fields (with & without checkTracked) must return mixed-case JSON without dirtying doc.Saved
+		const insidePos = f1.end - 2;
+		await h.call("h.cursor", { start: insidePos });
+		for (let k = 0; k < 3; k++) {
+			const cur = await h.call<{ code?: string; kind?: string }>("doc.cursor");
+			expect(cur.kind).toBe("item");
+			expect(parseFieldCode(cur.code ?? "")?.kind).toBe("item");
+		}
+		for (const checkTracked of [false, true]) {
+			const flds = await h.call<{ kind: string; code: string }[]>("doc.fields", { checkTracked });
+			expect(flds.length).toBe(1);
+			expect(parseFieldCode(flds[0]!.code)?.kind).toBe("item");
+		}
+		expect((await h.call<{ saved: boolean }>("h.saved")).saved).toBe(true);
+
+		// Undo/Redo stack must be untouched by reads: type one word, read, one Undo removes the word, Redo brings it back
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " sentinel" });
+		expect((await h.call<{ text: string }>("h.text")).text.toLowerCase()).toContain("sentinel");
+		await h.call("h.cursor", { start: insidePos });
+		const curAfterType = await h.call<{ code?: string }>("doc.cursor");
+		expect(parseFieldCode(curAfterType.code ?? "")?.kind).toBe("item");
+		await h.call("doc.fields", { checkTracked: false });
+		await h.call("doc.fields", { checkTracked: true });
+
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		expect((await h.call<{ text: string }>("h.text")).text.toLowerCase()).not.toContain("sentinel");
+		expect((await h.call<{ ok: boolean }>("h.redo", { times: 1 })).ok).toBe(true);
+		expect((await h.call<{ text: string }>("h.text")).text.toLowerCase()).toContain("sentinel");
+
+		// Adding a citation next to the old All Caps citation stays fast, keeps All Caps look, one Undo restores, refresh writes 0
+		await h.call("h.cursorEnd");
+		await h.call("h.type", { text: " " });
+		await spyApp.insertCitation([picks[1]!]);
+		expect(adds.at(-1)).toMatchObject({ ok: true });
+		const afterAdd = await h.call<FieldInfo[]>("h.fieldInfo");
+		expect(afterAdd.map((f) => f.result)).toEqual(["(1)", "(2)"]);
+		expect(afterAdd[0]!.codeAllCaps).toBe(0);
+		expect(afterAdd[0]!.resAllCaps).toBe(-1);
+		expect((await spyApp.refreshAll()).updated).toBe(0);
+
+		expect((await h.call<{ ok: boolean }>("h.undo", { times: 1 })).ok).toBe(true);
+		const afterUndo = await spyApp.readFields();
+		expect(afterUndo.filter((f) => f.kind === "item").map((f) => f.text)).toEqual(["(1)"]);
+		expect((await spyApp.refreshAll()).updated).toBe(0);
+		await h.call("h.close");
+	}, 180_000);
 });
 
 d("Cursor inserts in Word stories", () => {

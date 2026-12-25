@@ -361,6 +361,7 @@ namespace ZoteroNext.Word
             public float FontSize;
             public string ColorHex;
             public string HighlightName;
+            public bool AllCaps;
         }
 
         static RunFormatBase ReadRunFormatBase(object resObj)
@@ -398,6 +399,7 @@ namespace ZoteroNext.Word
                     if (hl >= 1 && hl < HighlightNames.Length) fmt.HighlightName = HighlightNames[hl];
                 }
                 catch { }
+                try { fmt.AllCaps = (int)first.Font.AllCaps == -1; } catch { }
             }
             catch { }
             return fmt;
@@ -431,6 +433,7 @@ namespace ZoteroNext.Word
                 if (rFontsXml.Length > 0) rpr.Append(rFontsXml);
                 if ((sp.Flags & FlagBold) != 0) rpr.Append("<w:b/>");
                 if ((sp.Flags & FlagItalic) != 0) rpr.Append("<w:i/>");
+                if (fmt.AllCaps) rpr.Append("<w:caps/>");
                 if ((sp.Flags & FlagSmallCaps) != 0) rpr.Append("<w:smallCaps/>");
                 if (colorXml.Length > 0) rpr.Append(colorXml);
                 if (szXml.Length > 0) rpr.Append(szXml);
@@ -497,7 +500,7 @@ namespace ZoteroNext.Word
                     string codeText = wrappedCode ?? existingCode;
                     string fieldXml =
                         "<w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>"
-                        + "<w:r><w:instrText xml:space=\"preserve\">" + XmlEsc(codeText) + "</w:instrText></w:r>"
+                        + "<w:r><w:rPr><w:caps w:val=\"0\"/></w:rPr><w:instrText xml:space=\"preserve\">" + XmlEsc(codeText) + "</w:instrText></w:r>"
                         + "<w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>"
                         + runsXml
                         + "<w:r><w:fldChar w:fldCharType=\"end\"/></w:r>";
@@ -506,7 +509,7 @@ namespace ZoteroNext.Word
                     whole.InsertXML(WrapFlatOpcIns(ins, fieldXml, rStyleId, fmt.CharStyleName));
                     return true;
                 }
-                if (wrappedCode != null && codeRangeObj != null) ((dynamic)codeRangeObj).Text = wrappedCode;
+                if (wrappedCode != null && codeRangeObj != null) WriteCode((object)res.Document, codeRangeObj, wrappedCode, clearAllCaps: true);
                 res.InsertXML(WrapFlatOpcIns(ins, runsXml, rStyleId, fmt.CharStyleName));
                 return true;
             }
@@ -666,7 +669,7 @@ namespace ZoteroNext.Word
         /// </summary>
         void RebuildBibliography(dynamic f, string code, object[] runs)
         {
-            if (code != null) f.Code.Text = Wrap(code);
+            if (code != null) WriteCode((object)Doc, (object)f.Code, Wrap(code), clearAllCaps: true);
             SetResult((object)f, runs, isBibl: true);
             var span = FieldParagraphs(f);
             if (span == null) return;
@@ -687,6 +690,93 @@ namespace ZoteroNext.Word
         {
             int i = code.IndexOf("ZOTERO_", StringComparison.Ordinal);
             return i >= 0 && code.IndexOf("ZOTERO_", i + 7, StringComparison.Ordinal) >= 0;
+        }
+
+        /// <summary>True when Word returned a Zotero JSON field code in all capitals (Font.AllCaps on the code range).</summary>
+        static bool IsAllCapsCode(string code)
+        {
+            return !string.IsNullOrEmpty(code) && code.IndexOf('{') >= 0 && code.IndexOf('"') >= 0 && code == code.ToUpperInvariant();
+        }
+
+        /// <summary>
+        /// Extract a field code's true mixed-case text from its WordOpenXML without modifying the document.
+        /// Joins &lt;w:t&gt; and &lt;w:instrText&gt; inside &lt;w:body&gt; (skipping &lt;w:del&gt;). Returns null if unusable.
+        /// </summary>
+        static string ReadCodeFromXml(object codeRangeObj)
+        {
+            try
+            {
+                string xml = (string)((dynamic)codeRangeObj).WordOpenXML;
+                if (string.IsNullOrEmpty(xml)) return null;
+                var sb = new StringBuilder();
+                int delDepth = 0;
+                bool inBody = false, inText = false;
+                using (var r = System.Xml.XmlReader.Create(new StringReader(xml)))
+                {
+                    while (r.Read())
+                    {
+                        if (r.NodeType == System.Xml.XmlNodeType.Element)
+                        {
+                            if (r.LocalName == "body") inBody = true;
+                            else if (inBody && r.LocalName == "del" && !r.IsEmptyElement) delDepth++;
+                            else if (inBody && delDepth == 0 && (r.LocalName == "t" || r.LocalName == "instrText") && !r.IsEmptyElement) inText = true;
+                        }
+                        else if (r.NodeType == System.Xml.XmlNodeType.EndElement)
+                        {
+                            if (r.LocalName == "body") break;
+                            if (r.LocalName == "del" && delDepth > 0) delDepth--;
+                            if (r.LocalName == "t" || r.LocalName == "instrText") inText = false;
+                        }
+                        else if (inText && (r.NodeType == System.Xml.XmlNodeType.Text || r.NodeType == System.Xml.XmlNodeType.SignificantWhitespace || r.NodeType == System.Xml.XmlNodeType.Whitespace))
+                        {
+                            sb.Append(r.Value);
+                        }
+                    }
+                }
+                string text = sb.ToString();
+                return KindOf(text) != null ? text : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// Read a field's code. When Word returns Zotero JSON in all capitals: inside a command's undo record (allowRepair),
+        /// clear AllCaps on the code range untracked and re-read; outside one, read the true text from WordOpenXML without
+        /// modifying the document (keeps doc.Saved and Undo/Redo untouched).
+        /// </summary>
+        static string ReadCode(object codeRangeObj, bool allowRepair)
+        {
+            dynamic cr = codeRangeObj;
+            string code = (string)cr.Text;
+            if (IsAllCapsCode(code) && KindOf(code) != null)
+            {
+                if (allowRepair)
+                {
+                    try
+                    {
+                        Untracked((object)cr.Document, () => { cr.Font.AllCaps = 0; });
+                        code = (string)cr.Text;
+                    }
+                    catch { }
+                }
+                else
+                {
+                    string raw = ReadCodeFromXml(codeRangeObj);
+                    if (raw != null) code = raw;
+                }
+            }
+            return code;
+        }
+
+        /// <summary>Write a field's code; when clearAllCaps is set, turn Font.AllCaps off on the code range only (untracked) so JSON never reads in capitals.</summary>
+        static void WriteCode(object docObj, object codeRangeObj, string wrapped, bool clearAllCaps = false)
+        {
+            dynamic cr = codeRangeObj;
+            cr.Text = wrapped;
+            if (clearAllCaps)
+            {
+                try { if ((int)cr.Font.AllCaps != 0) Untracked(docObj, () => { cr.Font.AllCaps = 0; }); } catch { }
+            }
         }
 
         /// <summary>
@@ -717,7 +807,7 @@ namespace ZoteroNext.Word
                 try { int type = (int)f.Type; if (type != wdFieldAddin && type != wdFieldQuote) continue; } catch { }
                 string code;
                 dynamic cr;
-                try { cr = f.Code; code = (string)cr.Text; } catch { continue; }
+                try { cr = f.Code; code = ReadCode((object)cr, allowRepair: _depth > 0); } catch { continue; }
                 var kind = KindOf(code);
                 if (kind == null) continue;
                 bool tracked = false;
@@ -892,7 +982,7 @@ namespace ZoteroNext.Word
             // no Fields.Count first (Word walks the story to count): Item throws for an index past the end just as well
             object f = null;
             if (idx >= 1) { try { f = (object)fields.Item(idx); } catch { } }
-            return CheckField(f, r, out kind, out codeRange, out existingCode);
+            return CheckField(f, r, out kind, out codeRange, out existingCode, allowRepair: _depth > 0);
         }
 
         /// <summary>f is the field r names (same kind, same citationID), or the document changed under the sidebar: throw.</summary>
@@ -900,16 +990,16 @@ namespace ZoteroNext.Word
         {
             string kind, existingCode;
             object codeRange;
-            return CheckField(fObj, r, out kind, out codeRange, out existingCode);
+            return CheckField(fObj, r, out kind, out codeRange, out existingCode, allowRepair: false);
         }
 
-        static dynamic CheckField(object fObj, Dictionary<string, object> r, out string kind, out object codeRange, out string existingCode)
+        static dynamic CheckField(object fObj, Dictionary<string, object> r, out string kind, out object codeRange, out string existingCode, bool allowRepair = false)
         {
             if (fObj == null) throw new InvalidOperationException("The document changed: field " + Json.Int(r, "idx") + " no longer exists. Refresh and try again.");
             dynamic f = fObj;
             dynamic cr = f.Code;
             codeRange = (object)cr;
-            existingCode = (string)cr.Text;
+            existingCode = ReadCode(codeRange, allowRepair);
             kind = KindOf(existingCode);
             string expectKind = Json.Str(r, "kind");
             string cid = Json.Str(r, "cid");
@@ -1391,7 +1481,7 @@ namespace ZoteroNext.Word
         {
             dynamic range = rangeObj;
             dynamic f = range.Fields.Add(range, wdFieldEmpty, "QUOTE \"x\"", false);
-            f.Code.Text = Wrap(code);
+            WriteCode((object)Doc, (object)f.Code, Wrap(code), clearAllCaps: true);
             SetResult((object)f, runs, isBibl: isBibl);
             return f;
         }
@@ -1643,7 +1733,7 @@ namespace ZoteroNext.Word
                 if (code != null && KindOf(code) == null) throw new ArgumentException("not a Zotero field code");
                 string kind, existingCode;
                 object codeRange;
-                object checkedField = (object)CheckField(f, r, out kind, out codeRange, out existingCode);
+                object checkedField = (object)CheckField(f, r, out kind, out codeRange, out existingCode, allowRepair: _depth > 0);
                 bool hasRevs;
                 storyHasRevs.TryGetValue(story, out hasRevs);
                 todo.Add(new FieldWrite { Story = story, Field = checkedField, CodeRange = codeRange, ExistingCode = existingCode, Kind = kind, StoryHasRevs = hasRevs, Item = it });
@@ -1705,7 +1795,7 @@ namespace ZoteroNext.Word
                         catch (Exception e) { Log.Error("could not check the bibliography for tracked formatting; rewriting it in place", e); }
                     }
                     if (rebuild) RebuildBibliography(f, code, runs);
-                    else { if (writeCode) codeRange.Text = wrapped; SetResult(fObj, runs, isBibl: true); }
+                    else { if (writeCode) WriteCode(docObj, codeRangeObj, wrapped, clearAllCaps: true); SetResult(fObj, runs, isBibl: true); }
                     ApplyBibliographyFormat(docObj, fObj, Json.Obj(Json.Get(p, "format")), Json.Obj(Json.Get(p, "styleFormat")));
                     return;
                 }
@@ -2014,7 +2104,7 @@ namespace ZoteroNext.Word
                 }
                 if (idx > 0)
                 {
-                    string code = (string)hitCode.Text;
+                    string code = ReadCode((object)hitCode, allowRepair: false);
                     string kind = KindOf(code);
                     if (kind != null)
                     {

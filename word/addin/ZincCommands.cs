@@ -423,11 +423,12 @@ namespace ZoteroNext.Word
         /// When fieldsObj is given (tracked mode) and fieldCount > codes count, locates the deleted fields by binary search
         /// and shifts field ids accordingly; otherwise any count mismatch falls back cleanly.
         /// </summary>
-        static List<RawBulkField> ParseStoryCodes(string text, dynamic fieldsObj, int fieldCount, string prefix, string storyName, int expectNotes, out List<int> markOffsets)
+        static List<RawBulkField> ParseStoryCodes(dynamic storyRange, string text, dynamic fieldsObj, bool trackedMode, int fieldCount, string prefix, string storyName, int expectNotes, out List<int> markOffsets, bool canRepair = true)
         {
             markOffsets = new List<int>();
             var zotero = new List<RawBulkField>();
             var rawCodes = new List<string>();
+            List<int> capsOrds = null;
             int len = text.Length;
             for (int i = 0; i < len; i++)
             {
@@ -446,15 +447,31 @@ namespace ZoteroNext.Word
                 string wire = WireCode(raw);
                 if (wire != null)
                 {
+                    if (IsAllCapsCode(raw)) { if (capsOrds == null) capsOrds = new List<int>(); capsOrds.Add(rawCodes.Count); }
                     int noteIdx = expectNotes >= 0 ? markOffsets.Count : 0;
                     if (expectNotes >= 0 && noteIdx < 1) throw new Stop("a note field has no reference mark");
                     zotero.Add(new RawBulkField { Id = prefix + rawCodes.Count, Story = storyName, Wire = wire, RawIndex = rawCodes.Count, Offset = i, NoteIndex = noteIdx });
                 }
                 i = end;
             }
+            if (capsOrds != null)
+            {
+                // Repair in place inside the open undo record when ordinals are exact; fall back if deleted fields shift them.
+                if (!canRepair || rawCodes.Count != fieldCount) throw new Stop("all-caps field code");
+                Untracked((object)storyRange.Document, () =>
+                {
+                    foreach (int ord in capsOrds)
+                    {
+                        dynamic cr = fieldsObj.Item(ord).Code;
+                        if (((string)cr.Text ?? "").Trim() != rawCodes[ord - 1]) throw new Stop("all-caps field mismatch");
+                        cr.Font.AllCaps = 0;
+                    }
+                });
+                return ParseStoryCodes(storyRange, CodesText(storyRange), fieldsObj, trackedMode, fieldCount, prefix, storyName, expectNotes, out markOffsets, canRepair: false);
+            }
             if (rawCodes.Count != fieldCount)
             {
-                if (fieldsObj == null) throw new Stop("not every field shows in the text");
+                if (!trackedMode) throw new Stop("not every field shows in the text");
                 var deleted = FindDeletedOrdinals(fieldsObj, fieldCount, rawCodes);
                 for (int j = 0; j < zotero.Count; j++)
                 {
@@ -493,7 +510,7 @@ namespace ZoteroNext.Word
         {
             dynamic d = c.Doc;
             List<int> mainMarks;
-            var mainFields = ParseStoryCodes(mainText, c.TrackedMode ? (object)d.Fields : null, (int)d.Fields.Count, "m", "main", expectNotes: -1, out mainMarks);
+            var mainFields = ParseStoryCodes((object)d.Content, mainText, (object)d.Fields, c.TrackedMode, (int)d.Fields.Count, "m", "main", expectNotes: -1, out mainMarks);
 
             int fnCount = (int)d.Footnotes.Count;
             int enCount = (int)d.Endnotes.Count;
@@ -506,7 +523,7 @@ namespace ZoteroNext.Word
                 {
                     List<int> _;
                     string fnText = CodesText(sr);
-                    fnFields = ParseStoryCodes(fnText, c.TrackedMode ? (object)sr.Fields : null, fc, "f", "fn", fnCount, out _);
+                    fnFields = ParseStoryCodes((object)sr, fnText, (object)sr.Fields, c.TrackedMode, fc, "f", "fn", fnCount, out _);
                 }
             }
             if (enCount > 0)
@@ -517,7 +534,7 @@ namespace ZoteroNext.Word
                 {
                     List<int> _;
                     string enText = CodesText(sr);
-                    enFields = ParseStoryCodes(enText, c.TrackedMode ? (object)sr.Fields : null, fc, "e", "en", enCount, out _);
+                    enFields = ParseStoryCodes((object)sr, enText, (object)sr.Fields, c.TrackedMode, fc, "e", "en", enCount, out _);
                 }
             }
 
