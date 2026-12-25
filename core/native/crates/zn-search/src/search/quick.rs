@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::search::fold::fold_search_text;
 use crate::search::query::fts5_escape_trigram;
-use crate::searches::eval::{compile_condition_clause, like_esc};
+use crate::searches::eval::{compile_condition_clause_with, like_esc};
 use crate::searches::store::ensure_search_schema;
 use crate::searches::types::{
     ConditionGroup, ConditionNode, Operator, QuickSearchMode, SearchCondition, DEFAULT_OPTIONS,
@@ -1039,6 +1039,7 @@ pub fn compile_structured_quick_query(
     let trigram = has_quick_index(db)?;
     let quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
     let tag_trigram = zn_db::migrations::has_tag_trigram(db).unwrap_or(false);
+    let has_zn_funcs = db.query_rows("SELECT zn_icontains('', '')", &[]).is_ok();
 
     let mut params = Vec::new();
     let sql = compile_quick_expr(
@@ -1048,6 +1049,7 @@ pub fn compile_structured_quick_query(
         trigram,
         quick_all,
         tag_trigram,
+        has_zn_funcs,
         now_ms,
         &mut params,
     )?;
@@ -1062,6 +1064,7 @@ fn compile_quick_expr(
     trigram: bool,
     quick_all: bool,
     tag_trigram: bool,
+    has_zn_funcs: bool,
     now_ms: i64,
     params: &mut Vec<SqlValue>,
 ) -> CoreResult<String> {
@@ -1101,8 +1104,14 @@ fn compile_quick_expr(
                 operator: clause.operator,
                 value: clause.value.clone(),
             };
-            let (sql, cparams) =
-                compile_condition_clause(db, &cond, DEFAULT_OPTIONS, now_ms)?;
+            let (sql, cparams) = compile_condition_clause_with(
+                db,
+                &cond,
+                DEFAULT_OPTIONS,
+                now_ms,
+                quick_all,
+                has_zn_funcs,
+            )?;
             params.extend(cparams);
             Ok(sql)
         }
@@ -1114,6 +1123,7 @@ fn compile_quick_expr(
                 trigram,
                 quick_all,
                 tag_trigram,
+                has_zn_funcs,
                 now_ms,
                 params,
             )?;
@@ -1129,6 +1139,7 @@ fn compile_quick_expr(
                     trigram,
                     quick_all,
                     tag_trigram,
+                    has_zn_funcs,
                     now_ms,
                     params,
                 )?);
@@ -1149,6 +1160,7 @@ fn compile_quick_expr(
                     trigram,
                     quick_all,
                     tag_trigram,
+                    has_zn_funcs,
                     now_ms,
                     params,
                 )?);

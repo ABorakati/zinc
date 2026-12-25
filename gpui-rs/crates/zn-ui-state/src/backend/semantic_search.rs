@@ -23,11 +23,13 @@ use gpui::{AppContext as _, AsyncApp, Context, WeakEntity};
 use serde_json::Value;
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::items::{ItemDetail, ItemSummary, get_item_detail};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::rusqlite_backend::RusqliteBackend;
 use zn_search::search::fts::{SearchOpts, search_items};
-use zn_search::semantic::simd::{ChunkMeta, VectorArena};
+use zn_search::semantic::simd::{ChunkMeta, SemanticHit, VectorArena};
 use zn_search::semantic::store::{
-    StoredChunk, enrich_hybrid_hits, ensure_semantic_schema, fuse_rrf, get_index_stats,
-    get_item_content_hash, load_arena, set_meta, upsert_item_chunks,
+    HybridSearchHit, StoredChunk, enrich_hybrid_hits, ensure_semantic_schema, fuse_rrf,
+    get_index_stats, get_item_content_hash, load_arena, set_meta, upsert_item_chunks,
 };
 use zn_search::semantic::{
     BEKKO_LOCAL_MODEL, BEKKO_REMOTE_MODEL, EMBED_DIM, LexicalHashEmbedder, SemanticModelSpec,
@@ -1014,6 +1016,36 @@ fn similar_item_from_detail(detail: &ItemDetail, key: &str, score: f32) -> Simil
     }
 }
 
+fn run_hybrid_lexical_and_enrich(
+    db: &dyn SqlBackend,
+    query: &str,
+    library_id: i64,
+    sem_hits: &[SemanticHit],
+    model: SemanticModelSpec,
+) -> Vec<HybridSearchHit> {
+    let lex_hits = search_items(
+        db,
+        query,
+        SearchOpts {
+            limit: Some(LEXICAL_QUERY_LIMIT),
+            offset: Some(0),
+            library: Some(library_id),
+        },
+    )
+    .map(|r| r.hits)
+    .unwrap_or_default();
+    let query_term_count = query.split_whitespace().count();
+    let mut fused = fuse_rrf(
+        &lex_hits,
+        sem_hits,
+        query_term_count,
+        model,
+        SEMANTIC_QUERY_LIMIT,
+    );
+    let _ = enrich_hybrid_hits(db, &mut fused);
+    fused
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn embed_query_vector_bg(
     query: &str,
@@ -1556,26 +1588,55 @@ impl AppState {
         // queries against incompatible vectors.
         if !arena_compatible {
             self.semantic.query_gen = self.semantic.query_gen.wrapping_add(1);
-            let lex_hits = search_items(
-                &*self.db,
-                trimmed,
-                SearchOpts {
-                    limit: Some(LEXICAL_QUERY_LIMIT),
-                    offset: Some(0),
-                    library: Some(self.library_id),
-                },
-            )
-            .map(|r| r.hits)
-            .unwrap_or_default();
-            let query_term_count = trimmed.split_whitespace().count();
-            let mut fused = fuse_rrf(
-                &lex_hits,
-                &[],
-                query_term_count,
-                model,
-                SEMANTIC_QUERY_LIMIT,
-            );
-            let _ = enrich_hybrid_hits(&*self.db, &mut fused);
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.background_reads_ok() {
+                let my_gen = self.semantic.query_gen;
+                self.search_pending = true;
+                cx.notify();
+
+                let query_owned = trimmed.to_owned();
+                let query_for_fallback = query_owned.clone();
+                let db_path = self.db_path.clone();
+                let library_id = self.library_id;
+                let job = cx.background_spawn(async move {
+                    let db = RusqliteBackend::open_readonly(&db_path).ok()?;
+                    Some(run_hybrid_lexical_and_enrich(
+                        &db,
+                        &query_owned,
+                        library_id,
+                        &[],
+                        model,
+                    ))
+                });
+                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let fused_opt = job.await;
+                    let _ = this.update(cx, |st, cx| {
+                        if st.semantic.query_gen != my_gen
+                            || !st.semantic.enabled
+                            || st.qmode != QuickSearchMode::Semantic
+                        {
+                            return;
+                        }
+                        let fused = fused_opt.unwrap_or_else(|| {
+                            run_hybrid_lexical_and_enrich(
+                                &*st.db,
+                                &query_for_fallback,
+                                st.library_id,
+                                &[],
+                                model,
+                            )
+                        });
+                        st.hybrid_search_hits = fused;
+                        st.search_pending = false;
+                        st.bump_items_revision();
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+            let fused =
+                run_hybrid_lexical_and_enrich(&*self.db, trimmed, self.library_id, &[], model);
             self.hybrid_search_hits = fused;
             self.search_pending = false;
             self.bump_items_revision();
@@ -1607,19 +1668,32 @@ impl AppState {
                 cx.notify();
 
                 let query_owned = trimmed.to_owned();
+                let query_for_lex = query_owned.clone();
                 let endpoint_url = self.semantic.endpoint_url.clone();
                 let arena = Arc::clone(&self.semantic.arena);
+                let db_path = self.background_reads_ok().then(|| self.db_path.clone());
+                let library_id = self.library_id;
                 let job = cx.background_spawn(async move {
                     let (qvec_opt, provider_opt, err_opt) =
                         embed_query_vector_bg(&query_owned, &endpoint_url, &model);
                     let sem_hits = qvec_opt
                         .map(|qvec| arena.score_query(&qvec, model.min_score, SEMANTIC_QUERY_LIMIT))
                         .unwrap_or_default();
-                    (sem_hits, provider_opt, err_opt)
+                    let fused_opt = db_path
+                        .and_then(|path| RusqliteBackend::open_readonly(&path).ok())
+                        .map(|db| {
+                            run_hybrid_lexical_and_enrich(
+                                &db,
+                                &query_owned,
+                                library_id,
+                                &sem_hits,
+                                model,
+                            )
+                        });
+                    (sem_hits, fused_opt, provider_opt, err_opt)
                 });
-                let query_for_lex = trimmed.to_owned();
                 cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                    let (sem_hits, provider_opt, err_opt) = job.await;
+                    let (sem_hits, fused_opt, provider_opt, err_opt) = job.await;
                     let _ = this.update(cx, |st, cx| {
                         if st.semantic.query_gen != my_gen
                             || !st.semantic.enabled
@@ -1633,27 +1707,15 @@ impl AppState {
                         }
                         st.semantic.last_error = err_opt;
 
-                        let lex_hits = search_items(
-                            &*st.db,
-                            &query_for_lex,
-                            SearchOpts {
-                                limit: Some(LEXICAL_QUERY_LIMIT),
-                                offset: Some(0),
-                                library: Some(st.library_id),
-                            },
-                        )
-                        .map(|r| r.hits)
-                        .unwrap_or_default();
-
-                        let query_term_count = query_for_lex.split_whitespace().count();
-                        let mut fused = fuse_rrf(
-                            &lex_hits,
-                            &sem_hits,
-                            query_term_count,
-                            model,
-                            SEMANTIC_QUERY_LIMIT,
-                        );
-                        let _ = enrich_hybrid_hits(&*st.db, &mut fused);
+                        let fused = fused_opt.unwrap_or_else(|| {
+                            run_hybrid_lexical_and_enrich(
+                                &*st.db,
+                                &query_for_lex,
+                                st.library_id,
+                                &sem_hits,
+                                model,
+                            )
+                        });
                         st.hybrid_search_hits = fused;
                         st.search_pending = false;
                         st.bump_items_revision();
@@ -1665,8 +1727,58 @@ impl AppState {
             }
         }
 
-        // Fast built-in LexicalHashEmbedder path (~5 us): runs immediately without frame delay.
+        // Fast built-in LexicalHashEmbedder path (~5 us): runs immediately on in-memory / demo /
+        // wasm32 libraries, and off the UI thread on file-backed desktop libraries.
         self.semantic.query_gen = self.semantic.query_gen.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.background_reads_ok() {
+            let my_gen = self.semantic.query_gen;
+            self.search_pending = true;
+            cx.notify();
+
+            let query_owned = trimmed.to_owned();
+            let query_for_fallback = query_owned.clone();
+            let db_path = self.db_path.clone();
+            let library_id = self.library_id;
+            let arena = Arc::clone(&self.semantic.arena);
+            let job = cx.background_spawn(async move {
+                let qvec = LexicalHashEmbedder::default()
+                    .embed_one(&query_owned)
+                    .unwrap_or([0i8; EMBED_DIM]);
+                let sem_hits = arena.score_query(&qvec, model.min_score, SEMANTIC_QUERY_LIMIT);
+                let fused_opt = RusqliteBackend::open_readonly(&db_path).ok().map(|db| {
+                    run_hybrid_lexical_and_enrich(&db, &query_owned, library_id, &sem_hits, model)
+                });
+                (sem_hits, fused_opt)
+            });
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let (sem_hits, fused_opt) = job.await;
+                let _ = this.update(cx, |st, cx| {
+                    if st.semantic.query_gen != my_gen
+                        || !st.semantic.enabled
+                        || st.qmode != QuickSearchMode::Semantic
+                    {
+                        return;
+                    }
+                    let fused = fused_opt.unwrap_or_else(|| {
+                        run_hybrid_lexical_and_enrich(
+                            &*st.db,
+                            &query_for_fallback,
+                            st.library_id,
+                            &sem_hits,
+                            model,
+                        )
+                    });
+                    st.hybrid_search_hits = fused;
+                    st.search_pending = false;
+                    st.bump_items_revision();
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let qvec = LexicalHashEmbedder::default()
             .embed_one(trimmed)
             .unwrap_or([0i8; EMBED_DIM]);
@@ -1674,28 +1786,8 @@ impl AppState {
             self.semantic
                 .arena
                 .score_query(&qvec, model.min_score, SEMANTIC_QUERY_LIMIT);
-
-        let lex_hits = search_items(
-            &*self.db,
-            trimmed,
-            SearchOpts {
-                limit: Some(LEXICAL_QUERY_LIMIT),
-                offset: Some(0),
-                library: Some(self.library_id),
-            },
-        )
-        .map(|r| r.hits)
-        .unwrap_or_default();
-
-        let query_term_count = trimmed.split_whitespace().count();
-        let mut fused = fuse_rrf(
-            &lex_hits,
-            &sem_hits,
-            query_term_count,
-            model,
-            SEMANTIC_QUERY_LIMIT,
-        );
-        let _ = enrich_hybrid_hits(&*self.db, &mut fused);
+        let fused =
+            run_hybrid_lexical_and_enrich(&*self.db, trimmed, self.library_id, &sem_hits, model);
         self.hybrid_search_hits = fused;
         self.search_pending = false;
         self.bump_items_revision();

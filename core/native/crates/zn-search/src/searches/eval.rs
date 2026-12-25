@@ -2135,15 +2135,16 @@ fn compile_search_inner(
     })
 }
 
-/// Compile a single condition into a standalone SQL boolean expression over `items i`.
-pub fn compile_condition_clause(
+/// Compile a single condition into a standalone SQL boolean expression over `items i`,
+/// using pre-probed database capability flags.
+pub fn compile_condition_clause_with(
     db: &dyn SqlBackend,
     cond: &SearchCondition,
     opts: SearchOptions,
     now_ms: i64,
+    has_quick_all: bool,
+    has_zn_funcs: bool,
 ) -> CoreResult<(String, Vec<SqlValue>)> {
-    let has_quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
-    let has_zn_funcs = db.query_rows("SELECT zn_icontains('', '')", &[]).is_ok();
     let mut c = Ctx {
         db: Some(db),
         has_quick_all,
@@ -2155,6 +2156,18 @@ pub fn compile_condition_clause(
     };
     let sql = condition_clause(&mut c, cond)?;
     Ok((sql, c.ps))
+}
+
+/// Compile a single condition into a standalone SQL boolean expression over `items i`.
+pub fn compile_condition_clause(
+    db: &dyn SqlBackend,
+    cond: &SearchCondition,
+    opts: SearchOptions,
+    now_ms: i64,
+) -> CoreResult<(String, Vec<SqlValue>)> {
+    let has_quick_all = zn_db::migrations::has_quick_all(db).unwrap_or(false);
+    let has_zn_funcs = db.query_rows("SELECT zn_icontains('', '')", &[]).is_ok();
+    compile_condition_clause_with(db, cond, opts, now_ms, has_quick_all, has_zn_funcs)
 }
 
 /// Compile a `SavedSearchDef` (including nested `condition_tree`) over `items i`.

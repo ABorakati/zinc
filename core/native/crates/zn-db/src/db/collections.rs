@@ -22,9 +22,15 @@ pub struct Collection {
 }
 
 const COLLECTION_SQL: &str = "SELECT c.key, c.name, c.parent_key, c.library_id,
-    (SELECT count(*) FROM collection_items ci JOIN items i ON i.key = ci.item_key
-     WHERE ci.collection_key = c.key AND i.deleted = 0 AND i.parent_key IS NULL) AS item_count
-    FROM collections c";
+    COALESCE(cnt.n, 0) AS item_count
+    FROM collections c
+    LEFT JOIN (
+        SELECT ci.collection_key, COUNT(*) AS n
+        FROM collection_items ci
+        JOIN items i ON i.key = ci.item_key
+        WHERE i.deleted = 0 AND i.parent_key IS NULL AND i.library_id = ?1
+        GROUP BY ci.collection_key
+    ) cnt ON cnt.collection_key = c.key";
 
 fn row_to_collection(r: &SqlRow) -> CoreResult<Collection> {
     let key = r
@@ -45,7 +51,8 @@ fn row_to_collection(r: &SqlRow) -> CoreResult<Collection> {
 }
 
 pub fn list_collections(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<Collection>> {
-    let sql = format!("{COLLECTION_SQL} WHERE c.library_id = ? ORDER BY c.name COLLATE NOCASE, c.key");
+    let sql =
+        format!("{COLLECTION_SQL} WHERE c.library_id = ?1 ORDER BY c.name COLLATE NOCASE, c.key");
     let rows = db.query_rows(&sql, &[SqlValue::Integer(library_id)])?;
     rows.iter().map(row_to_collection).collect()
 }
@@ -63,8 +70,18 @@ pub fn list_collections_without_counts(
 }
 
 pub fn get_collection(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<Collection>> {
-    let sql = format!("{COLLECTION_SQL} WHERE c.key = ?");
-    let rows = db.query_rows(&sql, &[SqlValue::Text(key.to_owned())])?;
+    const SQL: &str = "SELECT c.key, c.name, c.parent_key, c.library_id, \
+        COALESCE(cnt.n, 0) AS item_count \
+        FROM collections c \
+        LEFT JOIN ( \
+            SELECT ci.collection_key, COUNT(*) AS n \
+            FROM collection_items ci \
+            JOIN items i ON i.key = ci.item_key \
+            WHERE ci.collection_key = ?1 AND i.deleted = 0 AND i.parent_key IS NULL \
+            GROUP BY ci.collection_key \
+        ) cnt ON cnt.collection_key = c.key \
+        WHERE c.key = ?1";
+    let rows = db.query_rows(SQL, &[SqlValue::Text(key.to_owned())])?;
     rows.first().map(row_to_collection).transpose()
 }
 
