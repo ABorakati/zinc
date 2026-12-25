@@ -47,5 +47,9 @@ path = "src/bin/pixel_kernels.rs"
 name = "zinc-upgrade-bench"
 path = "src/bin/upgrade_bench.rs"
 
+[[bin]]
+name = "zinc-perf-fixture"
+path = "src/bin/perf_fixture.rs"
+
 [lints]
 workspace = true
