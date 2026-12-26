@@ -220,3 +220,48 @@ fn a_word_processor_that_says_nothing_does_not_keep_the_server_running() {
     assert!(started.elapsed() < Duration::from_secs(10));
     drop(client);
 }
+
+/// How often the thread went to sleep so far.
+#[cfg(target_os = "linux")]
+fn sleeps_of(thread_name: &str) -> u64 {
+    std::fs::read_dir("/proc/self/task")
+        .expect("threads")
+        .filter_map(|task| std::fs::read_to_string(task.ok()?.path().join("status")).ok())
+        .find(|status| status.lines().next() == Some(&format!("Name:\t{thread_name}")))
+        .and_then(|status| {
+            let line = status.lines().find(|l| l.starts_with("voluntary_ctxt_switches"))?;
+            line.split_whitespace().last()?.parse().ok()
+        })
+        .expect("the thread's status")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_word_processor_port_does_not_keep_the_computer_awake() {
+    let ui = Arc::new(UiSelectionState::new());
+    let mut server = WordProcessorServerHandle::start_with_shared(
+        WordProcessorServerConfig {
+            port: offered_port(),
+            fallback_ephemeral: false,
+            retry_preferred: false,
+            db_path: None,
+        },
+        Arc::clone(&ui),
+    )
+    .expect("server on the offered socket");
+    let port = server.port();
+    // Once a client has been served, the thread is past its start.
+    let client = connect(port);
+    while ui.activity().idle_for() > Duration::ZERO {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(client);
+    std::thread::sleep(Duration::from_millis(500));
+
+    let thread = format!("zn-wp-tcp-{port}");
+    let before = sleeps_of(&thread);
+    std::thread::sleep(Duration::from_secs(1));
+    let woken = sleeps_of(&thread) - before;
+    assert!(woken <= 2, "woke up {woken} times in a second without a client");
+    server.stop();
+}

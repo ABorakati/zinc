@@ -11,6 +11,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Browser extension without the zip:** Zinc now comes with its extension for Chrome and Edge. **Settings > Integrations > Get Zinc Extension** puts it in a fixed folder that you load once. Zinc updates that folder, and the Zinc button in your browser shows **Reload** when a new version is ready. This makes the download about 22 MB larger.
 
 ### Changed
+- **Less battery use while Zinc is idle:** the connection for Word, LibreOffice and WordCraft no longer wakes the processor 50 times a second.
 - **Typing in the search box:** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
 - **The zinc command is now optional:** Zinc no longer adds it to your terminal by itself. Turn it on or off in **Settings > Integrations > AI Tools**, or on the first-run screen. If you already have it, it stays.
 
