@@ -59,11 +59,14 @@ const steps = [
 		<div class="wrap duo duo-flip">
 			<div>
 				<h2 class="h2">The same citations, sooner</h2>
-				<p>In 2,867 styles, 97.8% of test citations match Zotero's character for character. The rest are known mistakes in Zotero's formatter. <a href={`${base}user-guide/citations/#formatting-mode`}>How they differ</a></p>
+				<p class="match-inline"><strong class="match-pct-inline">97.8%</strong> of test citations across 2,867 styles match Zotero's character for character. The rest are known mistakes in Zotero's formatter—and you can still switch to Zotero's slower formatter as a fallback in Settings &gt; Cite. <a href={`${base}user-guide/citations/#formatting-mode`}>How they differ</a></p>
 			</div>
 			<div class="duo-wide" data-reveal>
-				<Race label="Citation task" races={citeRaces} names={["Zinc's formatter", "Zotero's formatter"]}>Measured inside Zinc, with its own formatter and with the one Zotero uses. Zotero's own Word plug-in was not timed. <a href={`${base}user-guide/word/#speed`}>All Word timings</a></Race>
+				<Race label="Citation task" races={citeRaces} names={["Zinc 0.9.3", "Zotero 10"]}>Measured in a visible Microsoft Word window on the same 200-citation document, comparing Zinc 0.9.3 with Zotero 10.0.11's own Word plug-in. <a href={`${base}user-guide/word/#speed`}>All Word timings</a></Race>
 			</div>
+		</div>
+		<div class="wrap word-films">
+			<SideBySide kind="word" />
 		</div>
 	</section>
 

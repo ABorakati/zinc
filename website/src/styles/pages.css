@@ -167,6 +167,9 @@
 .films {
 	margin-top: 1.8rem;
 }
+.word-films {
+	margin-top: clamp(2.25rem, 4vw, 3.25rem);
+}
 .films-top {
 	display: flex;
 	flex-wrap: wrap;
@@ -851,16 +854,36 @@ html:not(.js) .system + .system {
 	font-weight: 500;
 	font-size: 0.9375rem;
 }
-.match p:first-child {
-	max-width: 34em;
+.match-stat {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.5rem 1.25rem;
+}
+.match-pct {
+	font: 800 clamp(3rem, 6vw, 4.5rem)/0.95 var(--f-display);
+	letter-spacing: -0.04em;
+	font-variant-numeric: tabular-nums;
+	color: var(--primary);
+}
+.match-lead {
+	flex: 1 1 18rem;
+	max-width: 28em;
 	font-size: 1.25rem;
-	line-height: 1.5;
+	line-height: 1.45;
+	color: var(--ink);
 	text-wrap: pretty;
 }
-.match p + p {
-	margin-top: 0.9rem;
-	max-width: 40em;
+.match > p {
+	margin-top: 1rem;
+	max-width: 42em;
 	color: var(--ink-2);
+}
+.match-pct-inline {
+	font: 800 1.45em/1 var(--f-display);
+	letter-spacing: -0.03em;
+	font-variant-numeric: tabular-nums;
+	color: var(--primary);
 }
 
 /* ---------- footer ---------- */

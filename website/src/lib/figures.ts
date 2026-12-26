@@ -45,14 +45,20 @@ export const speedRaces: RaceData[] = [
 	{ id: "memory", label: "Memory", icon: "memory-stick", what: "Memory in use with the library open, counting every process.", kind: "memory", zotero: amount(memory[1]), zinc: amount(memory[2]) },
 ];
 
-const insert = word("APA: insert one citation at the start");
-const open = word("APA: open and refresh");
+const wordRefresh = word("APA: refresh all");
+const wordBib = word("APA: insert bibliography");
+const wordStyleVan = word("Change style: APA to Vancouver");
+const wordStyleApa = word("Change style: Vancouver to APA");
+const wordInsertVanStart = word("Vancouver: insert one citation at the start");
+const wordInsertApaWarm = word("APA: insert one citation (warm)");
 export const citeRaces: RaceData[] = [
-	// this pair is in the README's text, not its table: "Zinc's own formatting of APA open and refresh took 0.06 s ... and 5.9 s"
-	{ id: "refresh", label: "Refresh", icon: "refresh-cw", what: "Formatting 200 APA citations, before Word writes them.", kind: "time", zinc: 59, zotero: 5900 },
-	{ id: "insert", label: "Add one", icon: "plus", what: "Adding one APA citation at the start of a Word document that has 200.", kind: "time", zinc: amount(insert[1]), zotero: amount(insert[2]) },
-	{ id: "open", label: "Open in Word", icon: "file-text", what: "Opening and refreshing a Word document with 200 APA citations.", kind: "time", zinc: amount(open[1]), zotero: amount(open[2]) },
+	{ id: "style-apa", label: "Change style", icon: "palette", what: "Switching a 200-citation Word document from Vancouver to APA (APA to Vancouver: 1.6 s vs 15.6 s).", kind: "time", zotero: amount(wordStyleApa[1]), zinc: amount(wordStyleApa[2]) },
+	{ id: "refresh", label: "Refresh", icon: "refresh-cw", what: "Refreshing all 200 APA citations and the bibliography in visible Word.", kind: "time", zotero: amount(wordRefresh[1]), zinc: amount(wordRefresh[2]) },
+	{ id: "bib", label: "Bibliography", icon: "list", what: "Inserting a 120-reference APA bibliography into Word.", kind: "time", zotero: amount(wordBib[1]), zinc: amount(wordBib[2]) },
+	{ id: "insert-renum", label: "Insert (renumber)", icon: "plus", what: "Inserting a citation at the start of a 200-citation Vancouver document, renumbering every citation (warm APA insert: 1.3 s vs 2.3 s).", kind: "time", zotero: amount(wordInsertVanStart[1]), zinc: amount(wordInsertVanStart[2]) },
 ];
+void wordStyleVan;
+void wordInsertApaWarm;
 
 /** "1872 ms (1823 to 1890)" as "1,872 ms". */
 const shown = (cell: string) => cell.replace(/\s*\(.*$/, "").replace(/\d{4,}/, (n) => Number(n).toLocaleString("en-GB"));

@@ -93,10 +93,29 @@
 	display: block;
 	flex: none;
 }
-.zn-head :is(.theme, .masthead-nav .masthead-github) {
+.zn-head .theme {
 	justify-content: center;
 	width: 2.5rem;
 	padding: 0;
+}
+.zn-head .masthead-nav .masthead-github {
+	gap: 0.4rem;
+	padding: 0 0.65rem;
+}
+.zn-head .masthead-stars {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.2rem;
+	font-size: 0.84rem;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	color: var(--ink-2);
+}
+.zn-head .masthead-stars[hidden] {
+	display: none;
+}
+.zn-head .masthead-nav .masthead-github:hover .masthead-stars {
+	color: var(--ink);
 }
 .zn-head .theme {
 	font: inherit;

@@ -4,11 +4,13 @@
 // Styles: styles/masthead.css, scoped to .zn-head so they carry their own colours into the docs.
 import "../styles/app-tokens.css";
 import "../styles/masthead.css";
+import { formatStars, getGithubStars } from "../lib/github";
 import Icon from "./Icon.astro";
 
 interface Props { page?: "home" | "features" | "compare" | "docs" | "demo" | "download"; docs?: boolean }
 const { page, docs = false } = Astro.props;
 const base = import.meta.env.BASE_URL;
+const stars = await getGithubStars();
 const nav = [
 	{ id: "features", label: "Features", href: `${base}features/` },
 	{ id: "compare", label: "Compare", href: `${base}compare/` },
@@ -24,7 +26,10 @@ const nav = [
 	<div class="masthead-search"><slot name="search" /></div>
 	<nav class="masthead-nav" aria-label="Main">
 		{nav.map((n) => <a href={n.href} aria-current={page === n.id ? "page" : undefined}>{n.label}</a>)}
-		<a class="masthead-github" href="https://github.com/ABorakati/zinc" aria-label="Zinc on GitHub" title="Zinc on GitHub"><Icon name="github" size={20} /></a>
+		<a class="masthead-github" href="https://github.com/ABorakati/zinc" aria-label={stars != null ? `Zinc on GitHub (${stars} stars)` : "Zinc on GitHub"} title="Zinc on GitHub" data-gh-link>
+			<Icon name="github" size={19} />
+			<span class="masthead-stars" data-gh-stars hidden={stars == null}><Icon name="star" size={13} /><span data-gh-count>{stars != null ? formatStars(stars) : ""}</span></span>
+		</a>
 	</nav>
 	<button class="theme" type="button" title="Light or dark mode" data-zn-theme><span class="to-dark"><Icon name="moon" size={20} label="Switch to dark mode" /></span><span class="to-light"><Icon name="sun" size={20} label="Switch to light mode" /></span></button>
 	<a class="masthead-download" href={`${base}download/`} aria-current={page === "download" ? "page" : undefined}><Icon name="download" size={18} />Download</a>
@@ -42,5 +47,36 @@ const nav = [
 				try { localStorage.setItem("starlight-theme", next); } catch {}
 			});
 		}
+		if (window.__znStarsInit) return;
+		window.__znStarsInit = true;
+		const fmt = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k` : String(n));
+		const apply = (n) => {
+			if (typeof n !== "number" || !Number.isFinite(n)) return;
+			for (const wrap of document.querySelectorAll("[data-gh-stars]")) {
+				const count = wrap.querySelector("[data-gh-count]");
+				if (count) count.textContent = fmt(n);
+				wrap.hidden = false;
+			}
+			for (const link of document.querySelectorAll("[data-gh-link]")) {
+				link.setAttribute("aria-label", `Zinc on GitHub (${n} stars)`);
+			}
+		};
+		const KEY = "zn-gh-stars";
+		const TTL = 60 * 60 * 1000;
+		try {
+			const saved = JSON.parse(sessionStorage.getItem(KEY) || "null");
+			if (saved && typeof saved.n === "number" && Date.now() - saved.t < TTL) {
+				apply(saved.n);
+				return;
+			}
+		} catch {}
+		fetch("https://api.github.com/repos/ABorakati/zinc", { headers: { Accept: "application/vnd.github+json" } })
+			.then((r) => (r.ok ? r.json() : null))
+			.then((d) => {
+				if (!d || typeof d.stargazers_count !== "number") return;
+				apply(d.stargazers_count);
+				try { sessionStorage.setItem(KEY, JSON.stringify({ n: d.stargazers_count, t: Date.now() })); } catch {}
+			})
+			.catch(() => {});
 	})();
 </script>

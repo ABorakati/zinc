@@ -77,8 +77,11 @@ const same = [["tags", "Collections and tags"], ["notebook-pen", "Notes"], ["boo
 		<div class="wrap aside">
 			<h2 class="h2">Citations match</h2>
 			<div class="aside-body match">
-				<p>In 2,867 citation styles, 97.8% of 5,728 test citations and reference lists match Zotero's character for character.</p>
-				<p>The rest are known mistakes in Zotero's formatter that Zinc does not copy. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a></p>
+				<div class="match-stat">
+					<strong class="match-pct">97.8%</strong>
+					<p class="match-lead">of 5,728 test citations and reference lists across 2,867 styles match Zotero's character for character.</p>
+				</div>
+				<p>The rest are known mistakes in Zotero's formatter that Zinc does not copy. If you ever need exact bug-for-bug Zotero output, you can still switch to Zotero's slower formatter as a fallback in Settings &gt; Cite. <a href={`${base}user-guide/citations/#formatting-mode`}>How the formatters differ</a></p>
 			</div>
 		</div>
 	</section>

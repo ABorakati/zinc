@@ -402,18 +402,20 @@ An add-in for Word on Windows puts your library in a side panel. Search for a pa
 
 **It uses the formatter chosen in Settings > Citations** (`citeproc-rs` by default; with Hayagriva chosen, Word uses `citeproc-rs`). In real Word, with both `citeproc-rs` and `citeproc-js`, all 84 of 84 checked citations and reference-list entries came out exactly as Zotero's own formatter makes them, in six styles (APA, Vancouver, IEEE, Chicago notes, OSCOLA and Nature). Across all 2,867 official styles, 97.8% of 5,728 test citations and reference lists match Zotero's formatter exactly. The rest are known mistakes in Zotero's formatter that `citeproc-rs` does not copy.
 
-**Speed.** Total time in Word on a 200-citation document with 120 items, measured with the Zinc 0.9.1 add-in on one Windows machine with a hidden copy of Word (version 16.0.20625). Both columns are Zinc, with its own formatter and with Zotero's; Zotero's Word plugin was not measured. Most of the time is Word itself: Zinc's own formatting of APA open and refresh took 0.06 s with `citeproc-rs` and 5.9 s with `citeproc-js`.
+**Speed.** Total time in a **visible** Microsoft Word window (version 16.0.20625) on a 200-citation document with 120 items, comparing **Zotero 10.0.11's own Word plug-in** against **Zinc 0.9.3** (installed release builds, default `citeproc-rs` formatter) on one Windows 11 computer. Insert times count from confirming the chosen paper until both the citation and bibliography finish updating.
 
-| Action | `citeproc-rs` | `citeproc-js` |
+| Action | Zotero 10.0.11 | Zinc 0.9.3 |
 | --- | --- | --- |
-| APA: open and refresh | 5.7 s | 11.7 s |
-| APA: change style to Vancouver and back | 19.1 s | 26.5 s |
-| APA: insert one citation at the start | 3.8 s | 13.4 s |
-| Vancouver: open and refresh | 5.5 s | 7.3 s |
-| Vancouver: change style to APA and back | 21.3 s | 28.8 s |
-| Vancouver: insert one citation at the start | 8.0 s | 13.6 s |
+| APA: refresh all (200 citations) | 11.4 s (9.9 to 16.3) | 1.2 s (0.75 to 1.66) |
+| APA: insert bibliography (120 references) | 10.9 s (8.7 to 11.3) | 2.0 s (1.79 to 2.25) |
+| Change style: APA to Vancouver | 15.6 s | 1.6 s (1.28 to 1.97) |
+| Change style: Vancouver to APA | 31.5 s | 1.6 s (1.63 to 1.64) |
+| APA: insert one citation (first after opening) | 5.6 s | 1.7 s |
+| APA: insert one citation (warm) | 2.3 s (2.20 to 2.38) | 1.3 s (1.24 to 1.35) |
+| Vancouver: insert one citation at the start (renumbers all 200) | 28.7 s (29.8 s first) | 2.9 s (2.92 to 2.98) |
+| Vancouver: insert one citation at the end (warm) | 2.8 s (5.7 s first) | 0.8 s (0.99 s first) |
 
-Each figure is the middle of three runs. With 0.9.0 an insert took 7.0 s in APA and 10.0 s in Vancouver, because it read every citation twice; 0.9.1 reads them once. In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a document get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
+Most of Zinc's remaining time is Word COM itself: Zinc's own formatting of 200 APA citations takes 0.06 s with `citeproc-rs`, against 5.9 s with `citeproc-js` (which is why Zotero popped up its *"Updating citations in this document is taking a long time"* dialog during both style switches). In Vancouver an insert at the start renumbers, and so rewrites, every citation in Word. If updates in a very long document still get slow, the add-in offers to turn off **Automatically update citations** for it: new or edited citations then show a dashed underline until you click **Refresh all**, as in Zotero.
 
 **It works with the app closed.** The add-in reads your library file directly, in read-only mode. The app is only started on demand, when you click **Open in Zinc** on a cited item.
 

@@ -126,18 +126,20 @@ To make Word use one formatter whatever the app is set to, put `"citeEngine": "c
 
 ## Speed
 
-These times are the total time from the click to a finished document, measured with the Zinc 0.9.1 add-in on one computer with a hidden Word window, a document of 200 citations and 120 library items. Each is the middle of three runs. They include Word's own time, which is most of the total. Both columns are Zinc, with its own formatter and with Zotero's. Zotero's Word plug-in was not measured. Your times will differ with your computer and document.
+These times are the total wall-clock time in a **visible** Microsoft Word window (version 16.0.20625) on one Windows 11 computer, using a 200-citation document with 120 items and comparing **Zotero 10.0.11's own Word plug-in** against **Zinc 0.9.3** (installed release builds, default `citeproc-rs` formatter). Insert times count from confirming the chosen paper until both the citation and bibliography finish updating. Your times will differ with your computer and document.
 
-| Style | Action | citeproc-rs | citeproc-js |
+| Style | Action | Zotero 10.0.11 | Zinc 0.9.3 |
 | --- | --- | --- | --- |
-| APA | Open the document and refresh | 5.7 s | 11.7 s |
-| APA | Change the style to Vancouver and back | 19.1 s | 26.5 s |
-| APA | Insert one citation at the start | 3.8 s | 13.4 s |
-| Vancouver | Open the document and refresh | 5.5 s | 7.3 s |
-| Vancouver | Change the style to APA and back | 21.3 s | 28.8 s |
-| Vancouver | Insert one citation at the start | 8.0 s | 13.6 s |
+| APA | Refresh all (200 citations) | 11.4 s (9.9 to 16.3) | 1.2 s (0.75 to 1.66) |
+| APA | Insert bibliography (120 references) | 10.9 s (8.7 to 11.3) | 2.0 s (1.79 to 2.25) |
+| APA → Vancouver | Change style (all 200 citations) | 15.6 s | 1.6 s (1.28 to 1.97) |
+| Vancouver → APA | Change style (all 200 citations) | 31.5 s | 1.6 s (1.63 to 1.64) |
+| APA | Insert one citation (first after opening) | 5.6 s | 1.7 s |
+| APA | Insert one citation (warm) | 2.3 s (2.20 to 2.38) | 1.3 s (1.24 to 1.35) |
+| Vancouver | Insert one citation at the start (renumbers all 200) | 28.7 s (29.8 s first) | 2.9 s (2.92 to 2.98) |
+| Vancouver | Insert one citation at the end (warm) | 2.8 s (5.7 s first) | 0.8 s (0.99 s first) |
 
-With citeproc-rs, Zinc's own formatting is a small part of this: 0.06 seconds of the APA open and refresh, against 5.9 seconds with citeproc-js. Word spent the rest. Adding a citation in an existing document now reads the citations in bulk, prepares in short pauses while you search, and updates only the changed part of the reference list: in a visible Word window on a 200-citation document, a citation that does not renumber the others (APA, or Vancouver near the end) takes about 0.8 to 1.2 seconds after you pick it (down from 4 to 10 seconds before), and inserting at the very start of a 200-citation numbered document (renumbering all 200 citations) takes about 5 to 6 seconds (down from 9 to 11 seconds before). Documents with Track Changes on and 50 tracked edits take about 2 to 3 seconds (down from 12 to 25 seconds before), falling back to the slower per-citation check only when the reference list or a citation being rewritten holds tracked changes of its own (or many citations are deleted or renumbered across tracked text). If updates still get in your way on very long documents, turn off [automatic updates](#delayed-updates) while you write. A numbered style such as Vancouver is slowest when you insert a citation near the start, because every later citation is renumbered and Word rewrites each one.
+With `citeproc-rs`, Zinc's own formatting is a tiny fraction of this: 0.06 seconds for a 200-citation APA refresh, against 5.9 seconds with Zotero's `citeproc-js` formatter (during both style changes above, Zotero popped up its *"Updating citations in this document is taking a long time"* prompt). Zinc reads document citations in bulk, keeps the formatter session warm per document, and updates only the changed portion of the reference list. Documents with Track Changes on and 50 tracked edits take about 2 to 3 seconds (down from 12 to 25 seconds before), falling back to the slower per-citation check only when the reference list or a citation being rewritten holds tracked changes of its own (or many citations are deleted or renumbered across tracked text). If updates still get in your way on very long documents, turn off [automatic updates](#delayed-updates) while you write. A numbered style such as Vancouver is slowest when you insert a citation near the start, because every later citation is renumbered and Word rewrites each one.
 
 ## Delayed updates
 
