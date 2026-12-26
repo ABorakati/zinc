@@ -2626,6 +2626,7 @@ impl ReaderView {
                         view.page_rotations =
                             view.pending_saved_rotations.iter().copied().collect();
                         view.last_scroll_y = view.pending_saved_scroll_y.max(0.0);
+                        view.clear_selection(cx);
                         view.doc = Some(Arc::clone(&doc));
                         view.refresh_tile_doc_registration();
                         view.find_ui.index = find_results::FindIndex::default();
@@ -3206,6 +3207,7 @@ impl ReaderView {
 
     pub fn set_reading_view(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.reading_view != on {
+            self.clear_selection(cx);
             self.reset_all_elastic();
             self.close_popover(cx);
             self.reading_view = on;
@@ -4738,6 +4740,7 @@ impl ReaderView {
                             view.page_order = (0..doc.page_count()).collect();
                             view.page_rotations.clear();
                             view.current_page = view.current_page.min(view.page_order.len().saturating_sub(1));
+                            view.clear_selection(cx);
                             view.doc = Some(doc);
                             view.doc_generation = view.doc_generation.wrapping_add(1);
                             view.refresh_tile_doc_registration();
@@ -5046,6 +5049,7 @@ impl ReaderView {
         self.keep_popup_comment(cx);
         self.close_popover(cx);
         self.selection = None;
+        self.clear_plugin_pdf_selection(cx);
         self.selection_comment_open = false;
         self.popup_editing_comment = false;
         let is_area = id.as_ref().is_some_and(|id| {
@@ -5149,6 +5153,7 @@ impl ReaderView {
         if changes_annotations && self.refuse_locked_annotations(cx) {
             return;
         }
+        self.clear_plugin_pdf_selection(cx);
 
         if self.active_tool == Some(AnnotationTool::Eraser) {
             if self.erase_ink_with_undo(page_index, ux, uy, 0.022, cx) {
@@ -5380,6 +5385,7 @@ impl ReaderView {
             .unwrap_or(&[]);
 
         let (mut rects, mut text) = compute_word_selection(words, anchor, focus);
+        let mut synthetic_text = words.is_empty();
         let dist = ((focus.0 - anchor.0).powi(2) + (focus.1 - anchor.1).powi(2)).sqrt();
 
         // While Read Aloud is open, a click on a line (rather than a drag, which selects as
@@ -5389,6 +5395,7 @@ impl ReaderView {
             && self.read_aloud_from_click(page_index, focus, cx)
         {
             self.selection = None;
+            self.clear_plugin_pdf_selection(cx);
             self.selection_comment_open = false;
             cx.notify();
             return;
@@ -5421,11 +5428,13 @@ impl ReaderView {
                     h: 0.024,
                 }];
                 text = format!("Passage on page {}", page_index + 1);
+                synthetic_text = true;
             }
         }
 
         if rects.is_empty() {
             self.selection = None;
+            self.clear_plugin_pdf_selection(cx);
             self.selection_comment_open = false;
         } else if let Some(sel) = self.selection.as_mut() {
             sel.focus = focus;
@@ -5433,7 +5442,81 @@ impl ReaderView {
             sel.rects = rects;
             sel.text = text;
         }
+        if !synthetic_text {
+            self.publish_plugin_pdf_selection(cx);
+        }
         cx.notify();
+    }
+
+    /// Expose the same text and PDF-point geometry the native annotation bar would use. This
+    /// creates no annotation, and never sends the synthetic area fallback to plugins.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish_plugin_pdf_selection(&self, cx: &Context<Self>) {
+        let Some(sel) = self.selection.as_ref().filter(|sel| {
+            !sel.dragging
+                && !sel.is_note_pin
+                && !sel.rects.is_empty()
+                && !sel.text.trim().is_empty()
+        }) else {
+            return;
+        };
+        if self.reading_view || self.doc.as_ref().is_none_or(|doc| doc.is_plugin_document()) {
+            return;
+        }
+        let (_, color_hex) = ZOTERO_COLORS[self.tool_color_idx % ZOTERO_COLORS.len()];
+        let annotation = ReaderAnnotation {
+            id: String::new(),
+            annotation_type: "highlight".into(),
+            text: Some(sel.text.clone()),
+            comment: String::new(),
+            color: color_hex.to_owned(),
+            page_index: sel.page_index,
+            rects: sel.rects.clone(),
+            author_name: "You".into(),
+            tags: Vec::new(),
+            ink_paths: Vec::new(),
+        };
+        let row = self.annotation_store.row_for(&annotation);
+        let selection = serde_json::json!({
+            "text": sel.text,
+            "draft": {
+                "key": null,
+                "kind": "highlight",
+                "color": row["color"],
+                "text": sel.text,
+                "comment": null,
+                "pageLabel": row["pageLabel"],
+                "sortIndex": row["sortIndex"],
+                "position": {
+                    "pageIndex": row["position"]["pageIndex"],
+                    "rects": row["position"]["rects"],
+                    "nextPageRects": [],
+                    "paths": [],
+                    "width": null,
+                    "fontSize": null,
+                    "rotation": null,
+                    "selector": null,
+                },
+                "tags": [],
+                "authorName": null,
+                "isExternal": false,
+            },
+        });
+        self.state
+            .read(cx)
+            .set_plugin_pdf_selection(&self.attachment_key, Some(selection));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn publish_plugin_pdf_selection(&self, _cx: &Context<Self>) {}
+
+    fn clear_plugin_pdf_selection(&self, cx: &Context<Self>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.state
+            .read(cx)
+            .set_plugin_pdf_selection(&self.attachment_key, None);
+        #[cfg(target_arch = "wasm32")]
+        let _ = cx;
     }
 
     fn commit_selection_annotation(&mut self, color_idx: usize, cx: &mut Context<Self>) {
@@ -5477,6 +5560,7 @@ impl ReaderView {
         self.save_annotations(cx);
 
         self.selection = None;
+        self.clear_plugin_pdf_selection(cx);
         self.reading_selection = None;
         self.reading_floating_anchor = None;
         self.selection_comment_open = false;
@@ -5503,6 +5587,7 @@ impl ReaderView {
             s.toast("Copied selected text", Some(preview), ToastKind::Success, cx);
         });
         self.selection = None;
+        self.clear_plugin_pdf_selection(cx);
         self.reading_selection = None;
         self.reading_floating_anchor = None;
         self.selection_comment_open = false;
@@ -5520,6 +5605,7 @@ impl ReaderView {
             st.cite_quote_in_word(&item_key, trimmed, page_label, cx);
         });
         self.selection = None;
+        self.clear_plugin_pdf_selection(cx);
         self.reading_selection = None;
         self.reading_floating_anchor = None;
         self.selection_comment_open = false;
@@ -5528,6 +5614,7 @@ impl ReaderView {
 
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.selection = None;
+        self.clear_plugin_pdf_selection(cx);
         self.reading_selection = None;
         self.reading_floating_anchor = None;
         self.selection_comment_open = false;
@@ -6385,6 +6472,9 @@ impl ReaderView {
     fn restore_nav_location(&mut self, loc: NavLocation, cx: &mut Context<Self>) {
         self.reset_all_elastic();
         self.jump_highlight = None;
+        if self.reading_view != loc.reading_view {
+            self.clear_selection(cx);
+        }
         self.reading_view = loc.reading_view;
         self.current_page = loc.page.min(self.page_count().saturating_sub(1));
         self.sync_active_page_label(cx);
@@ -8331,6 +8421,7 @@ impl ReaderView {
                 self.active_tool == Some(AnnotationTool::Highlight),
                 theme,
             )
+            .debug_selector(|| "reader-tool-hl".into())
             .tooltip(toolbar_tooltip("Highlight text"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Highlight, cx)))
             .into_any_element(),
@@ -8343,6 +8434,7 @@ impl ReaderView {
                 self.active_tool == Some(AnnotationTool::Note),
                 theme,
             )
+            .debug_selector(|| "reader-tool-note".into())
             .tooltip(toolbar_tooltip("Add note"))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tool(AnnotationTool::Note, cx)))
             .into_any_element(),
@@ -8474,6 +8566,8 @@ impl ReaderView {
                         let pid = plugin_id.clone();
                         let aid = action_id.clone();
                         this.state.update(cx, |s, cx| {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            s.sync_plugin_reader_state();
                             s.run_menu_action(
                                 MenuAction::RunPluginAction {
                                     plugin_id: pid,

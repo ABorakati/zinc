@@ -395,13 +395,13 @@ impl PluginReaderHost {
     /// tool, outline, find state) for tabs that are already tracked.
     pub fn sync_readers(&self, incoming: Vec<ReaderSnapshot>) {
         let mut st = self.lock();
-        let existing: BTreeMap<String, ReaderSnapshot> = st
+        let mut existing: BTreeMap<String, ReaderSnapshot> = st
             .readers
             .drain(..)
             .map(|r| (r.id.clone(), r))
             .collect();
         for mut snap in incoming {
-            if let Some(prev) = existing.get(&snap.id) {
+            if let Some(prev) = existing.remove(&snap.id) {
                 if snap.pages_count.is_none() {
                     snap.pages_count = prev.pages_count;
                 }
@@ -440,8 +440,12 @@ impl PluginReaderHost {
                 snap.find_highlight_all = prev.find_highlight_all;
                 snap.find_total = prev.find_total;
                 snap.find_index = prev.find_index;
-                if snap.selection.is_none() {
-                    snap.selection = prev.selection.clone();
+                if snap.selection.is_none()
+                    && snap.kind == prev.kind
+                    && snap.attachment_key == prev.attachment_key
+                {
+                    // Move the selection rather than copying the selected page text every poll.
+                    snap.selection = prev.selection;
                 }
                 if snap.outline.is_empty() {
                     snap.outline = prev.outline.clone();
@@ -1317,6 +1321,43 @@ mod tests {
         assert_eq!(actions.len(), 2);
         assert!(matches!(actions[0], ReaderControlAction::Navigate { .. }));
         assert!(matches!(actions[1], ReaderControlAction::Find { .. }));
+    }
+
+    #[test]
+    fn refreshed_reader_keeps_only_its_own_current_selection() {
+        let host = PluginReaderHost::new();
+        let snapshot = |kind: &str, attachment: &str| {
+            ReaderSnapshot::basic("reader-a", kind, attachment, 1, None, "Demo", false, true)
+        };
+        let selected = || {
+            dispatch_reader_import(
+                &host,
+                "p",
+                "get-selection",
+                &[json!("reader-a")],
+                &allow_all,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let text = json!({"text": "a selection"});
+        host.sync_readers(vec![snapshot("pdf", "ATT1")]);
+        host.update_reader("reader-a", |r| r.selection = Some(text.clone()));
+        host.sync_readers(vec![snapshot("pdf", "ATT1")]);
+        assert_eq!(selected(), text);
+
+        host.update_reader("reader-a", |r| r.selection = None);
+        host.sync_readers(vec![snapshot("pdf", "ATT1")]);
+        assert_eq!(selected(), Value::Null);
+
+        host.update_reader("reader-a", |r| r.selection = Some(text.clone()));
+        host.sync_readers(vec![snapshot("epub", "ATT1")]);
+        assert_eq!(selected(), Value::Null);
+
+        host.sync_readers(vec![snapshot("pdf", "ATT1")]);
+        host.update_reader("reader-a", |r| r.selection = Some(text.clone()));
+        host.sync_readers(vec![snapshot("pdf", "ATT2")]);
+        assert_eq!(selected(), Value::Null);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use zn_ui_state::{ActiveTab, AppState, ReaderTabInfo};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
 /// Build a valid multi-page US Letter PDF (`612 x 792` pt) with `pages` blank pages.
-fn make_multi_page_pdf(pages: usize) -> Vec<u8> {
+pub(super) fn make_multi_page_pdf(pages: usize) -> Vec<u8> {
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
     let mut add = |out: &mut Vec<u8>, body: String| {
