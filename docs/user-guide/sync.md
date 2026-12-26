@@ -45,7 +45,7 @@ To sync straight with zotero.org:
 3. In the **zotero.org account** row, paste the key and click **Connect**. The key is checked with zotero.org, and the row then shows "Connected as <username> (user <id>)". The paste field masks what you type.
 4. The first sync starts. While it runs, point at **Syncing…** in the status bar to see how many items or files are done. Your items appear when all of them have arrived, which can take several minutes for a large library, so keep Zinc open until then. The attachment files follow. **Sync now** in the **zotero.org status** row runs one on demand.
 
-**Where the key is kept.** On Windows and macOS the API key is stored in the operating system's secret store: Windows Credential Manager or the macOS Keychain. On Linux it is a file in Zinc's settings folder that only your user account can read (mode 0600); the file is not encrypted. The key is never kept in the library database, logs or the app's API responses. After you click Connect the field is cleared and the key is never shown again. **Remove key** forgets it; **Replace key** swaps it for a different one. If the key is read-only the row says so (sending changes needs write access); if it has no file access, attachment files cannot be synced.
+**Where the key is kept.** On Windows and macOS the API key is stored in the operating system's secret store: Windows Credential Manager or the macOS Keychain. On Linux it is a file in Zinc's settings folder that only your user account can read (mode 0600); the file is not encrypted. The key is never kept in the library database, logs or the app's API responses. After you click Connect the field is cleared and the key is never shown again. **Remove key** forgets it; **Replace key** swaps it for a different one. If the key is read-only the row says so (sending changes needs write access); if it has no file access, attachment files cannot be synced with zotero.org.
 
 ### Reading and sending
 
@@ -63,6 +63,24 @@ The **Attachment files** row has three choices:
 | **Download and upload** | Files are downloaded, and files you add are uploaded. |
 
 Downloaded files go to Zinc's own storage folder (`storage/<KEY>/` next to the library file). The attachment metadata always syncs whatever you choose here.
+
+### Files on a WebDAV server
+
+The files of My Library can be kept on your own WebDAV server, such as Nextcloud, instead of zotero.org's storage. Zinc writes them in the same way as Zotero, so both programs can use the same server. Items, notes, tags and collections still sync through zotero.org, so you need an API key as well; it does not need file access.
+
+1. In the **Where attachment files are kept** row, choose **WebDAV server**.
+2. Enter the address, the user name and the password, and click **Save and test**. The files go into a folder named `zotero` below the address; use the same address as in Zotero. For Nextcloud it looks like `https://cloud.example.com/remote.php/dav/files/<user>`, and an app password is the safer choice.
+3. If the folder does not exist yet, click **Create folder**.
+4. Set **Attachment files** to **Download and upload** if files should also go to the server. With **Download only**, the default, files you add in Zinc stay on this computer.
+
+- **Password.** It is kept in the same place as the API key, not in the settings file. Zinc asks for it again when you change the address or the user name.
+- **Changes on two computers.** If a file changed on this computer and on the server, neither is replaced. The other version is saved beside yours when Zinc can download it.
+- **Switching from zotero.org.** Files on this computer that already synced with zotero.org are uploaded to the WebDAV server during the next sync.
+- **Switching back.** Files you added while using WebDAV are not uploaded to zotero.org.
+- **Deleted items.** Zinc does not delete files from the server.
+- **Group libraries** always keep their files on zotero.org.
+- **Login.** The server must accept Basic login; servers that offer only Digest login do not work.
+- The browser edition cannot use WebDAV.
 
 ### Online-only files check
 

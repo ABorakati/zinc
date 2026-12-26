@@ -8,14 +8,16 @@
 
 use gpui::prelude::*;
 use gpui::{div, px, Context, Div, Entity, IntoElement, ParentElement, Styled};
-use zn_ui_state::{key_storage_note, AppState, SyncFilesMode, ZOTERO_KEYS_URL};
+use zn_ui_state::{
+    key_storage_note, AppState, SyncFileStorage, SyncFilesMode, WebDavCheck, ZOTERO_KEYS_URL,
+};
 use zn_ui_theme::{button, toggle_switch, ButtonVariant, ThemeTokens};
 
 use crate::controls::{segmented, setting_row, setting_row_block, status_badge, BadgeTone};
 use crate::sections::SettingMeta;
 use crate::view::{SettingsSnapshot, SettingsView};
 
-/// Draws one of the Settings > Sync rows (`sync.account*`); any other row is left to `view.rs`.
+/// Draws one of the Settings > Sync rows (`sync.account*`, `sync.webdav`); any other row is left to `view.rs`.
 pub(crate) fn render_row(
     view: &SettingsView,
     state: &Entity<AppState>,
@@ -28,6 +30,7 @@ pub(crate) fn render_row(
     match meta.id {
         "sync.account" => account_row(view, state, meta, last, snap, theme, cx),
         "sync.account.files" => files_row(state, meta, last, snap, theme),
+        "sync.webdav" => file_storage_row(view, state, meta, last, snap, theme),
         "sync.account.push" => {
             let state = state.clone();
             let checked = snap.zotero_sync.settings.push;
@@ -289,6 +292,153 @@ fn files_row(
     )
     .into_any_element();
     setting_row(meta.label, meta.description, last, ctrl, theme)
+}
+
+/// Where attachment files are kept, and the WebDAV server when it is one.
+fn file_storage_row(
+    view: &SettingsView,
+    state: &Entity<AppState>,
+    meta: &'static SettingMeta,
+    last: bool,
+    snap: &SettingsSnapshot,
+    theme: &ThemeTokens,
+) -> Div {
+    let settings = &snap.zotero_sync.settings;
+    let choice = segmented(
+        "settings-sync-file-storage",
+        settings.file_storage,
+        &[
+            (SyncFileStorage::Zotero, "zotero.org"),
+            (SyncFileStorage::WebDav, "WebDAV server"),
+        ],
+        theme,
+        {
+            let state = state.clone();
+            move |storage, _window, cx| {
+                state.update(cx, |s, cx| s.set_zotero_sync_file_storage(storage, cx));
+            }
+        },
+    );
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .w_full()
+        .child(div().flex().child(choice));
+    if settings.file_storage == SyncFileStorage::WebDav {
+        col = webdav_server(col, view, state, snap, theme);
+    }
+    setting_row_block(
+        meta.label,
+        meta.description,
+        last,
+        col.into_any_element(),
+        theme,
+    )
+}
+
+fn webdav_server(
+    mut col: Div,
+    view: &SettingsView,
+    state: &Entity<AppState>,
+    snap: &SettingsSnapshot,
+    theme: &ThemeTokens,
+) -> Div {
+    let settings = &snap.zotero_sync.settings;
+    let address = view.webdav_address_input.clone();
+    let user = view.webdav_user_input.clone();
+    let password = view.webdav_password_input.clone();
+    col = col.child(address.clone()).child(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .child(div().flex_1().min_w(px(120.)).child(user.clone()))
+            .child(div().flex_1().min_w(px(120.)).child(password.clone()))
+            .child(
+                button(
+                    "settings-sync-webdav-save",
+                    "Save and test",
+                    Some("shield-check"),
+                    ButtonVariant::Primary,
+                    28.,
+                    theme,
+                )
+                .on_click({
+                    let state = state.clone();
+                    move |_ev, _window, cx| {
+                        let secret = password.read(cx).text().to_owned();
+                        // Like the API key, the password does not stay on screen.
+                        password.update(cx, |input, cx| input.set_text("", cx));
+                        let address = address.read(cx).text().to_owned();
+                        let user = user.read(cx).text().to_owned();
+                        state.update(cx, |s, cx| {
+                            s.save_webdav_server(&address, &user, &secret, cx);
+                        });
+                    }
+                }),
+            ),
+    );
+    let badge = |text: &str, tone| div().flex().child(status_badge(text.to_owned(), tone, theme));
+    col = match &snap.zotero_sync.webdav_check {
+        WebDavCheck::NotChecked if settings.webdav_url.is_empty() => {
+            col.child(badge("Not set up", BadgeTone::Muted))
+        }
+        WebDavCheck::NotChecked => col.child(note_line(
+            "Leave the password empty to test the saved one.".to_owned(),
+            theme,
+        )),
+        WebDavCheck::Checking => col.child(badge("Checking\u{2026}", BadgeTone::Primary)),
+        WebDavCheck::Works => col.child(badge("The server works", BadgeTone::Success)),
+        WebDavCheck::FolderMissing(folder) => col
+            .child(note_line(
+                format!("The server works, but the folder {folder} does not exist yet."),
+                theme,
+            ))
+            .child(
+                div().flex().child(
+                    button(
+                        "settings-sync-webdav-create",
+                        "Create folder",
+                        Some("folder-plus"),
+                        ButtonVariant::Outline,
+                        26.,
+                        theme,
+                    )
+                    .on_click({
+                        let state = state.clone();
+                        move |_ev, _window, cx| {
+                            state.update(cx, |s, cx| s.create_webdav_folder(cx));
+                        }
+                    }),
+                ),
+            ),
+        WebDavCheck::Failed(message) => {
+            col.child(error_line(format!("This did not work: {message}."), theme))
+        }
+    };
+    if settings.webdav_url.to_ascii_lowercase().starts_with("http://") {
+        col = col.child(note_line(
+            "This address starts with http://, so your password and files are sent unencrypted."
+                .to_owned(),
+            theme,
+        ));
+    }
+    match settings.files {
+        SyncFilesMode::Off => col.child(note_line(
+            "No files are synced now: Attachment files is set to Off.".to_owned(),
+            theme,
+        )),
+        SyncFilesMode::Download => col.child(note_line(
+            "Files you add here are not uploaded: Attachment files is set to Download only."
+                .to_owned(),
+            theme,
+        )),
+        SyncFilesMode::Sync => col,
+    }
 }
 
 fn toggle_row(

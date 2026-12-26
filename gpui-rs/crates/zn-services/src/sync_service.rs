@@ -39,6 +39,8 @@ use zn_sync::websync::state::FilesMode;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::state::{get_state, set_state};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_base::error::CoreError;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::webdav::{WebDavStorage, plain_message};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::webdav_files::WebDavFiles;
@@ -558,7 +560,8 @@ pub fn run_full_zotero_sync_with_progress(
     //    as far as the attachment files setting allows.
     let mut attachments = AttachmentSync::default();
     let mut files_too_large = 0;
-    let webdav_address = cfg.webdav_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    // An empty address is an unfinished setup: reported below, never a reason to use zotero.org.
+    let webdav_address = cfg.webdav_url.as_deref();
     // File access of the API key is about zotero.org's own file storage.
     let files_access = webdav_address.is_some() || status.account.files_access.unwrap_or(false);
     let can_upload = can_write && cfg.files == FilesMode::Sync;
@@ -567,10 +570,16 @@ pub fn run_full_zotero_sync_with_progress(
     let mut webdav_files = None;
     if let Some(address) = webdav_address.filter(|_| cfg.files != FilesMode::Off) {
         let user = cfg.webdav_user.as_deref().unwrap_or_default();
-        let password = cfg.webdav_pass.as_deref().unwrap_or_default();
-        let opened = WebDavStorage::new(address, user, password).and_then(|storage| {
-            WebDavFiles::open(http, webdav_storage.insert(storage))
-        });
+        let opened = cfg
+            .webdav_pass
+            .as_deref()
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "enter the password of your WebDAV server in Settings, under Sync".to_owned(),
+                )
+            })
+            .and_then(|password| WebDavStorage::new(address, user, password))
+            .and_then(|storage| WebDavFiles::open(http, webdav_storage.insert(storage)));
         match opened {
             Ok(files) => webdav_files = Some(files),
             Err(e) => webdav_error = Some(plain_message(&e)),

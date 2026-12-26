@@ -9,6 +9,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 - **Connect an AI assistant in one click:** in **Settings > Integrations > AI Tools**, add or remove Zinc in Claude Desktop, Claude Code, Cursor, Antigravity, and Pi without editing config files by hand. Zinc only changes its own entry and leaves the rest of your assistant settings untouched.
 - **Browser extension without the zip:** Zinc now comes with its extension for Chrome and Edge. **Settings > Integrations > Get Zinc Extension** puts it in a fixed folder that you load once. Zinc updates that folder, and the Zinc button in your browser shows **Reload** when a new version is ready. This makes the download about 22 MB larger.
+- **Attachment files on your own WebDAV server:** Zinc can keep the files of My Library on a WebDAV server such as Nextcloud, in the same way as Zotero, so both can use the same server. Set it up in **Settings > Sync > Where attachment files are kept**. Before, Zinc asked for a WebDAV address but never moved files there. Items still sync through zotero.org, and files of group libraries stay there.
 - **Sync progress:** while Zinc syncs with zotero.org, the status bar shows how much is done, and pointing at it shows the counts, such as "Getting your library from Zotero: 4,500 of 20,273". An empty library says so in place of "No items".
 
 ### Changed

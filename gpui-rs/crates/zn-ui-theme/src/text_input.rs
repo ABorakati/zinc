@@ -89,6 +89,7 @@ pub struct ZnTextInput {
     pub bordered: bool,
     aria_label: Option<SharedString>,
     search_role: bool,
+    password: bool,
 }
 
 impl EventEmitter<TextInputEvent> for ZnTextInput {}
@@ -115,6 +116,7 @@ impl ZnTextInput {
             bordered: false,
             aria_label: None,
             search_role: false,
+            password: false,
         }
     }
 
@@ -174,6 +176,21 @@ impl ZnTextInput {
     pub fn with_search_role(mut self) -> Self {
         self.search_role = true;
         self
+    }
+
+    /// Hides what is typed: on screen, from screen readers and from the clipboard.
+    pub fn with_password(mut self) -> Self {
+        self.password = true;
+        self
+    }
+
+    /// The text as it may be shown.
+    fn shown(&self) -> String {
+        if self.password {
+            mask(&self.content)
+        } else {
+            self.content.clone()
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -440,7 +457,7 @@ impl ZnTextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.password && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -448,7 +465,7 @@ impl ZnTextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.password && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -495,7 +512,7 @@ impl EntityInputHandler for ZnTextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        Some(self.shown()[range].to_string())
     }
 
     fn selected_text_range(
@@ -678,7 +695,7 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content: SharedString = input.content.clone().into();
+        let content: SharedString = input.shown().into();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
@@ -691,7 +708,7 @@ impl Element for TextElement {
 
         let font_size = style.font_size.to_pixels(window.rem_size());
         let lh = window.line_height();
-        let is_rtl = !input.multiline && !input.content.is_empty() && crate::bidi::is_rtl(&input.content);
+        let is_rtl = !input.multiline && !input.password && !input.content.is_empty() && crate::bidi::is_rtl(&input.content);
         let marked = input.marked_range.clone();
 
         let mut lines: Vec<(usize, ShapedLine)> = Vec::new();
@@ -901,7 +918,7 @@ impl Render for ZnTextInput {
                 cx.entity_id().as_non_zero_u64().get(),
             ))
             .role(a11y_role)
-            .aria_value(self.content.clone())
+            .aria_value(self.shown())
             .flex()
             .items_center()
             .w_full()
@@ -982,9 +999,21 @@ fn clamp_str_char_boundary(s: &str, offset: usize) -> usize {
     i
 }
 
+/// One star for each byte, so that every position in the text is also one in the stars. An accented
+/// letter therefore shows as two.
+fn mask(s: &str) -> String {
+    "*".repeat(s.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_is_shown_as_stars() {
+        assert_eq!(mask("a\u{e9}z"), "****");
+        assert_eq!(mask(""), "");
+    }
 
     #[test]
     fn clamp_char_boundary_handles_rtl_and_multibyte_utf8() {

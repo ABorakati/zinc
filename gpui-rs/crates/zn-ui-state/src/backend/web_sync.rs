@@ -25,6 +25,7 @@ use zn_services::{FullSyncSummary, ZoteroSyncConfig};
 use crate::types::{SyncState, ToastKind};
 
 use super::AppState;
+use super::sync_account::{SyncFileStorage, SyncFilesMode};
 
 /// Stand-in for the network while syncing (tests only).
 pub type WebSyncHttpHook = Arc<dyn HttpBackend + Send + Sync>;
@@ -276,17 +277,24 @@ fn precheck(config: &ZoteroSyncConfig, db_path: &str, is_demo: bool) -> Result<(
 }
 
 impl AppState {
-    /// Settings for a sync, built from the linked account, its sync settings and the WebDAV address.
+    /// Settings for a sync, built from the linked account, its sync settings and the WebDAV server.
     pub fn web_sync_config(&self, api_key: impl Into<String>) -> ZoteroSyncConfig {
         let account = self.zotero_sync_account();
+        let settings = account.settings;
+        let webdav = settings.file_storage == SyncFileStorage::WebDav;
+        // A password that cannot be read is reported by the sync as missing.
+        let webdav_pass = (webdav && settings.files != SyncFilesMode::Off)
+            .then(|| self.zotero_sync.webdav_password().ok().flatten())
+            .flatten();
         ZoteroSyncConfig {
             api_key: api_key.into(),
             user_id: account.user_id.to_string(),
             username: account.username,
-            push: account.settings.push,
-            files: account.settings.files.into(),
-            webdav_url: self.service_status.webdav_url.clone(),
-            ..Default::default()
+            push: settings.push,
+            files: settings.files.into(),
+            webdav_url: webdav.then_some(settings.webdav_url),
+            webdav_user: webdav.then_some(settings.webdav_user),
+            webdav_pass,
         }
     }
 

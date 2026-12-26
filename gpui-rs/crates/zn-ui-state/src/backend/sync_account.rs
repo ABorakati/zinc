@@ -8,7 +8,8 @@
 //! The key never goes into the library database, a log, a toast, or `sync-account.json`: it goes
 //! to the system keychain (Windows Credential Manager, macOS Keychain). A Linux build with no
 //! keychain library available offline keeps it in one file only this user can read, in the app's
-//! settings folder. The browser edition keeps it in memory for the session only.
+//! settings folder. The browser edition keeps it in memory for the session only. The password of a
+//! WebDAV server is kept the same way.
 //!
 //! `sync-account.json` holds the account name, what the key may do, and the sync settings; it
 //! lives beside `prefs.json`:
@@ -24,6 +25,7 @@ use gpui::Context;
 use gpui::{AsyncApp, WeakEntity};
 use serde::{Deserialize, Serialize};
 use zn_sync::websync::state::{FilesMode, SyncModeName, set_sync_mode, sync_mode};
+use zn_sync::websync::webdav::{folder_address, plain_message};
 
 use crate::types::{SyncState, ToastKind};
 
@@ -45,6 +47,11 @@ const KEYCHAIN_SERVICE: &str = "zotero-next";
     any(target_os = "windows", target_os = "macos")
 ))]
 const KEYCHAIN_USER: &str = "zotero-api-key";
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "windows", target_os = "macos")
+))]
+const KEYCHAIN_WEBDAV_USER: &str = "webdav-password";
 
 /// What happens to attachment files while the account is linked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -93,6 +100,28 @@ impl From<SyncFilesMode> for FilesMode {
             SyncFilesMode::Sync => Self::Sync,
         }
     }
+}
+
+/// Where the attachment files of My Library are kept. Group libraries always use zotero.org.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SyncFileStorage {
+    #[default]
+    Zotero,
+    WebDav,
+}
+
+/// What the last check of the WebDAV server found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WebDavCheck {
+    #[default]
+    NotChecked,
+    Checking,
+    Works,
+    /// Everything works, but the server has no folder for the files yet; this is its address.
+    FolderMissing(String),
+    /// What went wrong, in plain words.
+    Failed(String),
 }
 
 /// How an item changed on this computer and on zotero.org since the last sync is resolved.
@@ -148,6 +177,12 @@ pub struct ZoteroSyncSettings {
     pub push: bool,
     /// What happens to attachment files.
     pub files: SyncFilesMode,
+    /// Where those files are kept.
+    pub file_storage: SyncFileStorage,
+    /// The WebDAV server and the user name for it; the password is in the system keychain. They
+    /// stay when zotero.org is chosen again.
+    pub webdav_url: String,
+    pub webdav_user: String,
     /// Sync when Zinc starts and every few minutes while it runs.
     pub automatically: bool,
     /// Index and sync full text, so search finds words inside PDFs on every computer.
@@ -161,6 +196,9 @@ impl Default for ZoteroSyncSettings {
         Self {
             push: true,
             files: SyncFilesMode::Download,
+            file_storage: SyncFileStorage::Zotero,
+            webdav_url: String::new(),
+            webdav_user: String::new(),
             automatically: true,
             full_text: true,
             conflicts: SyncConflictChoice::Ask,
@@ -189,6 +227,7 @@ pub struct ZoteroSyncAccount {
     pub other_account: bool,
     /// What went wrong with the last attempt, in plain words.
     pub error: Option<String>,
+    pub webdav_check: WebDavCheck,
     pub settings: ZoteroSyncSettings,
 }
 
@@ -216,7 +255,11 @@ impl ZoteroSyncAccount {
                     .to_owned(),
             );
         }
-        if self.key_set && !self.files_access {
+        // Files on a WebDAV server do not need the key's file access.
+        if self.key_set
+            && !self.files_access
+            && self.settings.file_storage == SyncFileStorage::Zotero
+        {
             notes
                 .push("This key has no file access; attachment files cannot be synced.".to_owned());
         }
@@ -282,16 +325,19 @@ impl ZoteroKeyStore for MemoryZoteroKeyStore {
     not(target_arch = "wasm32"),
     any(target_os = "windows", target_os = "macos")
 ))]
-#[derive(Debug, Default)]
-struct KeychainZoteroKeyStore;
+#[derive(Debug)]
+struct KeychainZoteroKeyStore {
+    /// The name the secret is filed under.
+    user: &'static str,
+}
 
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(target_os = "windows", target_os = "macos")
 ))]
 impl KeychainZoteroKeyStore {
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER)
+    fn entry(&self) -> Result<keyring::Entry, String> {
+        keyring::Entry::new(KEYCHAIN_SERVICE, self.user)
             .map_err(|e| format!("the system keychain is not available: {e}"))
     }
 }
@@ -302,7 +348,7 @@ impl KeychainZoteroKeyStore {
 ))]
 impl ZoteroKeyStore for KeychainZoteroKeyStore {
     fn get(&self) -> Result<Option<String>, String> {
-        match Self::entry()?.get_password() {
+        match self.entry()?.get_password() {
             Ok(value) => Ok(Some(value)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(format!("the system keychain could not be read: {e}")),
@@ -310,13 +356,13 @@ impl ZoteroKeyStore for KeychainZoteroKeyStore {
     }
 
     fn set(&self, key: &str) -> Result<(), String> {
-        Self::entry()?
+        self.entry()?
             .set_password(key)
-            .map_err(|e| format!("the system keychain refused the key: {e}"))
+            .map_err(|e| format!("the system keychain refused to save it: {e}"))
     }
 
     fn delete(&self) -> Result<(), String> {
-        match Self::entry()?.delete_credential() {
+        match self.entry()?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(format!("the system keychain refused the change: {e}")),
         }
@@ -341,11 +387,12 @@ impl ZoteroKeyStore for FileZoteroKeyStore {
     fn get(&self) -> Result<Option<String>, String> {
         match std::fs::read_to_string(&self.path) {
             Ok(raw) => {
-                let key = raw.trim();
+                // Only a line break: a password can start or end with a space.
+                let key = raw.trim_end_matches(['\r', '\n']);
                 Ok((!key.is_empty()).then(|| key.to_owned()))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("the saved key could not be read: {e}")),
+            Err(e) => Err(format!("its file could not be read: {e}")),
         }
     }
 
@@ -379,12 +426,12 @@ impl ZoteroKeyStore for FileZoteroKeyStore {
         }
         let mut file = opts
             .open(&tmp_path)
-            .map_err(|e| format!("the key could not be saved: {e}"))?;
+            .map_err(|e| format!("its file could not be written: {e}"))?;
         let write_res = file.write_all(key.as_bytes()).and_then(|_| file.sync_all());
         drop(file);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("the key could not be saved: {e}"));
+            return Err(format!("its file could not be written: {e}"));
         }
         #[cfg(unix)]
         {
@@ -393,7 +440,7 @@ impl ZoteroKeyStore for FileZoteroKeyStore {
         }
         if let Err(e) = std::fs::rename(&tmp_path, &self.path) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("the key could not be saved: {e}"));
+            return Err(format!("its file could not be written: {e}"));
         }
         Ok(())
     }
@@ -402,7 +449,7 @@ impl ZoteroKeyStore for FileZoteroKeyStore {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("the saved key could not be removed: {e}")),
+            Err(e) => Err(format!("its file could not be removed: {e}")),
         }
     }
 }
@@ -413,7 +460,16 @@ impl ZoteroKeyStore for FileZoteroKeyStore {
     any(target_os = "windows", target_os = "macos")
 ))]
 fn default_key_store() -> Arc<dyn ZoteroKeyStore> {
-    Arc::new(KeychainZoteroKeyStore)
+    Arc::new(KeychainZoteroKeyStore { user: KEYCHAIN_USER })
+}
+
+/// The store this build keeps the WebDAV password in: the same as for the key.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(target_os = "windows", target_os = "macos")
+))]
+fn default_webdav_password_store() -> Arc<dyn ZoteroKeyStore> {
+    Arc::new(KeychainZoteroKeyStore { user: KEYCHAIN_WEBDAV_USER })
 }
 
 /// The store this build keeps the key in: a file only this user can read, because no keychain
@@ -428,9 +484,25 @@ fn default_key_store() -> Arc<dyn ZoteroKeyStore> {
     })
 }
 
+/// The store this build keeps the WebDAV password in: the same as for the key.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(target_os = "windows", target_os = "macos"))
+))]
+fn default_webdav_password_store() -> Arc<dyn ZoteroKeyStore> {
+    Arc::new(FileZoteroKeyStore {
+        path: zn_ui_theme::platform::app_config_dir().join("webdav-password"),
+    })
+}
+
 /// The store the browser edition keeps the key in: memory, for the session only.
 #[cfg(target_arch = "wasm32")]
 fn default_key_store() -> Arc<dyn ZoteroKeyStore> {
+    Arc::new(MemoryZoteroKeyStore::default())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_webdav_password_store() -> Arc<dyn ZoteroKeyStore> {
     Arc::new(MemoryZoteroKeyStore::default())
 }
 
@@ -513,6 +585,8 @@ fn load_saved_account(path: Option<&std::path::Path>) -> Option<SavedZoteroSyncA
 pub struct ZoteroSyncAccountState {
     account: ZoteroSyncAccount,
     key_store: Arc<dyn ZoteroKeyStore>,
+    /// Read only when a sync or a check needs the password, never while Zinc starts.
+    webdav_password_store: Arc<dyn ZoteroKeyStore>,
     /// Where the account and its settings are saved; `None` in the demo library, the browser
     /// edition, and when `ZN_SYNC_ACCOUNT=off`.
     path: Option<std::path::PathBuf>,
@@ -523,6 +597,8 @@ pub struct ZoteroSyncAccountState {
     pending_key: Option<String>,
     /// Bumped on every key check, so a slow answer never overwrites a newer one.
     pending: u64,
+    /// The same for the checks of the WebDAV server.
+    webdav_pending: u64,
 }
 
 impl ZoteroSyncAccountState {
@@ -546,13 +622,21 @@ impl ZoteroSyncAccountState {
             }
         }
         account.key_set = key_set;
+        // Without a file for the address, the password must not replace the one of another library.
+        let webdav_password_store = if path.is_some() {
+            default_webdav_password_store()
+        } else {
+            Arc::new(MemoryZoteroKeyStore::default())
+        };
         Self {
             account,
             key_store,
+            webdav_password_store,
             path,
             api_base: None,
             pending_key: None,
             pending: 0,
+            webdav_pending: 0,
         }
     }
 
@@ -587,6 +671,11 @@ impl ZoteroSyncAccountState {
             .ok()
             .flatten()
             .filter(|key| !key.trim().is_empty())
+    }
+
+    /// The saved password of the WebDAV server, or `None` when none is stored.
+    pub(crate) fn webdav_password(&self) -> Result<Option<String>, String> {
+        self.webdav_password_store.get()
     }
 
     /// Drop the account name and what the key may do; the settings stay.
@@ -803,6 +892,142 @@ impl AppState {
         self.zotero_sync.account.settings.files = mode;
         self.zotero_sync.save();
         cx.notify();
+    }
+
+    /// Choose where the attachment files of My Library are kept.
+    pub fn set_zotero_sync_file_storage(
+        &mut self,
+        storage: SyncFileStorage,
+        cx: &mut Context<Self>,
+    ) {
+        if self.zotero_sync.account.settings.file_storage == storage {
+            return;
+        }
+        self.zotero_sync.account.settings.file_storage = storage;
+        self.zotero_sync.save();
+        cx.notify();
+    }
+
+    /// Replaces the store of the WebDAV password (tests keep it in memory).
+    #[doc(hidden)]
+    pub fn set_webdav_password_store(&mut self, store: Arc<dyn ZoteroKeyStore>) {
+        self.zotero_sync.webdav_password_store = store;
+    }
+
+    /// Save the WebDAV server and check that files can be kept there. An empty `password` keeps the
+    /// saved one, but only for the same server and user: it is never sent anywhere else.
+    pub fn save_webdav_server(
+        &mut self,
+        address: &str,
+        user: &str,
+        password: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match self.store_webdav_server(address, user, password) {
+            Ok(()) => self.check_webdav_server(false, cx),
+            Err(message) => {
+                self.zotero_sync.webdav_pending += 1;
+                self.zotero_sync.account.webdav_check = WebDavCheck::Failed(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn store_webdav_server(
+        &mut self,
+        address: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let (address, user) = (address.trim(), user.trim());
+        let folder = folder_address(address).map_err(|e| plain_message(&e))?;
+        if user.is_empty() {
+            return Err("enter the user name for the WebDAV server".to_owned());
+        }
+        if password.is_empty() {
+            let settings = &self.zotero_sync.account.settings;
+            let same_server = folder_address(&settings.webdav_url).is_ok_and(|saved| saved == folder)
+                && settings.webdav_user == user;
+            if !same_server || self.zotero_sync.webdav_password()?.is_none() {
+                return Err("enter the password for the WebDAV server".to_owned());
+            }
+        } else {
+            self.zotero_sync
+                .webdav_password_store
+                .set(password)
+                .map_err(|e| format!("the password was not saved: {e}"))?;
+        }
+        let settings = &mut self.zotero_sync.account.settings;
+        settings.webdav_url = address.to_owned();
+        settings.webdav_user = user.to_owned();
+        self.zotero_sync.save();
+        Ok(())
+    }
+
+    /// Create the folder that the last check did not find, then check again.
+    pub fn create_webdav_folder(&mut self, cx: &mut Context<Self>) {
+        self.check_webdav_server(true, cx);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn check_webdav_server(&mut self, _create_folder: bool, cx: &mut Context<Self>) {
+        self.zotero_sync.account.webdav_check =
+            WebDavCheck::Failed("WebDAV is available in the desktop app".to_owned());
+        cx.notify();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_webdav_server(&mut self, create_folder: bool, cx: &mut Context<Self>) {
+        use zn_http_fetch::UreqHttpBackend;
+        use zn_sync::websync::webdav::{WebDavCheckError, WebDavStorage};
+
+        self.zotero_sync.webdav_pending += 1;
+        let token = self.zotero_sync.webdav_pending;
+        let settings = &self.zotero_sync.account.settings;
+        let storage = self.zotero_sync.webdav_password().and_then(|password| {
+            WebDavStorage::new(
+                &settings.webdav_url,
+                &settings.webdav_user,
+                &password.unwrap_or_default(),
+            )
+            .map_err(|e| plain_message(&e))
+        });
+        let storage = match storage {
+            Ok(storage) => storage,
+            Err(message) => {
+                self.zotero_sync.account.webdav_check = WebDavCheck::Failed(message);
+                cx.notify();
+                return;
+            }
+        };
+        self.zotero_sync.account.webdav_check = WebDavCheck::Checking;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let checked = cx
+                .background_executor()
+                .spawn(async move {
+                    let http = UreqHttpBackend::zotero_api();
+                    if create_folder {
+                        storage.create_folder(&http)?;
+                    }
+                    storage.check(&http)
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                if token != st.zotero_sync.webdav_pending {
+                    return;
+                }
+                st.zotero_sync.account.webdav_check = match checked {
+                    Ok(()) => WebDavCheck::Works,
+                    Err(WebDavCheckError::FolderMissing(folder)) => {
+                        WebDavCheck::FolderMissing(folder)
+                    }
+                    Err(WebDavCheckError::Failed(message)) => WebDavCheck::Failed(message),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Turn "Sync automatically" on or off.
@@ -1078,6 +1303,7 @@ mod tests {
             SyncFilesMode::Download,
             "files are downloaded as needed, as Zotero does"
         );
+        assert_eq!(settings.file_storage, SyncFileStorage::Zotero);
         assert!(settings.automatically);
         assert!(settings.full_text);
         assert_eq!(settings.conflicts, SyncConflictChoice::Ask);
@@ -1102,6 +1328,9 @@ mod tests {
             ]
         );
         account.can_write = true;
+        account.settings.file_storage = SyncFileStorage::WebDav;
+        assert!(account.permission_notes().is_empty(), "WebDAV needs no file access");
+        account.settings.file_storage = SyncFileStorage::Zotero;
         account.files_access = true;
         assert!(account.permission_notes().is_empty());
         account.username.clear();
@@ -1134,6 +1363,8 @@ mod tests {
         let store = FileZoteroKeyStore { path: path.clone() };
 
         assert_eq!(store.get().unwrap(), None);
+        store.set(" password ").unwrap();
+        assert_eq!(store.get().unwrap().as_deref(), Some(" password "));
         store.set("zotero-secret-key-1").unwrap();
         assert_eq!(store.get().unwrap().as_deref(), Some("zotero-secret-key-1"));
 

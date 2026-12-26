@@ -54,8 +54,8 @@ pub use backend::style_preview::{
     timing_sentence,
 };
 pub use backend::sync_account::{
-    MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZOTERO_KEYS_URL, ZoteroKeyStore,
-    ZoteroSyncAccount, ZoteroSyncSettings, key_storage_note,
+    MemoryZoteroKeyStore, SyncConflictChoice, SyncFileStorage, SyncFilesMode, WebDavCheck,
+    ZOTERO_KEYS_URL, ZoteroKeyStore, ZoteroSyncAccount, ZoteroSyncSettings, key_storage_note,
 };
 pub use backend::trash_files::{
     TrashConfirm, descendants_count, erase_items_with_storage, trash_counts_now,

@@ -137,7 +137,6 @@ pub struct OverlayHostView {
     pub(crate) dialog_input: Entity<ZnTextInput>,
     identifier_input: Entity<ZnTextInput>,
     secondary_input: Entity<ZnTextInput>,
-    tertiary_input: Entity<ZnTextInput>,
     tabs_switcher_input: Entity<ZnTextInput>,
     last_tabs_switcher_open: bool,
     needs_tabs_switcher_focus: bool,
@@ -213,8 +212,6 @@ impl OverlayHostView {
         });
         let secondary_input =
             cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
-        let tertiary_input =
-            cx.new(|cx| ZnTextInput::new("", cx).with_bordered().with_font_size(13.));
         let tabs_switcher_input = cx.new(|cx| {
             ZnTextInput::new("Switch to open tab or reopen closed tab…", cx)
                 .with_bordered()
@@ -276,7 +273,7 @@ impl OverlayHostView {
                 }
                 this.last_tabs_switcher_open = tabs_switcher_open;
                 if this.last_dialog_tag != raw_tag {
-                    let (dialog, dup_first_master, zotero_user, webdav_url) = {
+                    let (dialog, dup_first_master, zotero_user) = {
                         let st = state_entity.read(cx);
                         (
                             st.open_dialog.clone(),
@@ -287,7 +284,6 @@ impl OverlayHostView {
                                 .zotero_username
                                 .clone()
                                 .unwrap_or_default(),
-                            st.service_status.webdav_url.clone().unwrap_or_default(),
                         )
                     };
                     this.last_dialog_tag = raw_tag;
@@ -452,10 +448,6 @@ impl OverlayHostView {
                                 inp.set_placeholder("Zotero username or user ID", cx);
                                 inp.set_text(zotero_user, cx);
                             });
-                            this.tertiary_input.update(cx, |inp, cx| {
-                                inp.set_placeholder("https://webdav.example.com/zotero/ (optional)", cx);
-                                inp.set_text(webdav_url, cx);
-                            });
                             this.needs_input_focus = true;
                         }
                         Some(ActiveDialog::AddItems(add)) => {
@@ -563,18 +555,6 @@ impl OverlayHostView {
         .detach();
 
         cx.subscribe(
-            &tertiary_input,
-            |this, _input, event: &TextInputEvent, cx| {
-                zn_ui_theme::hot_call(|| match event {
-                    TextInputEvent::Submit(_) => this.submit_active_dialog(cx),
-                    TextInputEvent::Cancel => this.close_dialog(cx),
-                    TextInputEvent::Changed(_) => cx.notify(),
-                })
-            },
-        )
-        .detach();
-
-        cx.subscribe(
             &tabs_switcher_input,
             |this, _input, event: &TextInputEvent, cx| {
                 zn_ui_theme::hot_call(|| match event {
@@ -620,7 +600,6 @@ impl OverlayHostView {
             dialog_input,
             identifier_input,
             secondary_input,
-            tertiary_input,
             tabs_switcher_input,
             last_tabs_switcher_open: false,
             needs_tabs_switcher_focus: false,
@@ -1048,7 +1027,6 @@ impl OverlayHostView {
             }
             Some(ActiveDialog::ZoteroSignIn) => {
                 let api_key = text;
-                let webdav = self.tertiary_input.read(cx).text().trim().to_owned();
                 if api_key.is_empty() {
                     self.state.update(cx, |st, cx| {
                         st.toast(
@@ -1064,11 +1042,6 @@ impl OverlayHostView {
                 self.dialog_input.update(cx, |inp, cx| inp.set_text("", cx));
                 self.state.update(cx, |st, cx| {
                     st.open_dialog = None;
-                    st.service_status.webdav_url = if webdav.is_empty() {
-                        None
-                    } else {
-                        Some(webdav)
-                    };
                     st.connect_zotero_sync_account(api_key, false, cx);
                     cx.notify();
                 });
@@ -5238,12 +5211,12 @@ impl OverlayHostView {
         theme: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (sync_state, username, webdav, sync_conflicts, active_policy, progress, finished_at) = {
+        let (sync_state, username, file_storage, sync_conflicts, active_policy, progress, finished_at) = {
             let st = self.state.read(cx);
             (
                 st.sync_status.clone(),
                 st.service_status.zotero_username.clone(),
-                st.service_status.webdav_url.clone(),
+                file_storage_label(&st.zotero_sync_account().settings),
                 st.sync_conflicts.clone(),
                 st.zotero_sync_account().settings.conflicts,
                 st.web_sync.progress().map(|p| p.label.clone()),
@@ -5626,13 +5599,13 @@ impl OverlayHostView {
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.muted_foreground)
-                                    .child("WebDAV storage"),
+                                    .child("Attachment files"),
                             )
                             .child(
                                 div()
                                     .text_size(px(12. * theme.scale))
                                     .text_color(theme.foreground)
-                                    .child(webdav.unwrap_or_else(|| "Not configured".into())),
+                                    .child(file_storage),
                             ),
                     ),
             )
@@ -6651,7 +6624,7 @@ impl OverlayHostView {
                             .text_size(px(10. * theme.scale))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.muted_foreground)
-                            .child("API KEY & WEBDAV CREDENTIALS"),
+                            .child("API KEY"),
                     )
                     .child(div().flex_1().h(px(1.)).bg(theme.border_soft)),
             )
@@ -6664,11 +6637,6 @@ impl OverlayHostView {
                 "Zotero Username / User ID (optional, detected automatically)",
                 theme,
                 self.secondary_input.clone(),
-            ))
-            .child(dialog_field_label(
-                "WebDAV URL (optional)",
-                theme,
-                self.tertiary_input.clone(),
             ))
             .child(
                 div()
@@ -8030,6 +7998,17 @@ fn customize_toggle_row(
                 .debug_selector(move || id.into())
                 .on_click(on_toggle),
         )
+}
+
+/// Where the attachment files of My Library are kept, for the sync status.
+fn file_storage_label(settings: &zn_ui_state::ZoteroSyncSettings) -> String {
+    match settings.file_storage {
+        zn_ui_state::SyncFileStorage::Zotero => "zotero.org".to_owned(),
+        zn_ui_state::SyncFileStorage::WebDav if settings.webdav_url.is_empty() => {
+            "WebDAV server, not set up".to_owned()
+        }
+        zn_ui_state::SyncFileStorage::WebDav => settings.webdav_url.clone(),
+    }
 }
 
 /// When the sync in use last finished, as the UTC time it recorded: Zotero on this computer
