@@ -368,7 +368,7 @@ Updating is the same: run a newer installer over the top, or let the app's signe
 
 ### Linux
 
-Download `Zinc-linux-x64.AppImage` (or `Zinc-0.9.2-linux-x64.tar.gz`), make it executable (`chmod +x`) and run it. It runs natively on Wayland and X11, on Ubuntu 24.04, Debian 13, Fedora 40 or newer. Zinc needs WebKitGTK 4.1 and a few other system libraries to start: the [install guide](docs/user-guide/install.md#linux) has the command for your system. To update, replace the file with a newer one.
+Download `Zinc-linux-x64.AppImage` (or `Zinc-0.9.3-linux-x64.tar.gz`), make it executable (`chmod +x`) and run it. It runs natively on Wayland and X11, on Ubuntu 24.04, Debian 13, Fedora 40 or newer. Zinc needs WebKitGTK 4.1 and a few other system libraries to start: the [install guide](docs/user-guide/install.md#linux) has the command for your system. To update, replace the file with a newer one.
 
 ### macOS
 
