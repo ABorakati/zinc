@@ -219,3 +219,64 @@ fn first_run_import_reference_file_creates_library_and_imports_bibtex(cx: &mut T
         "expected imported BibTeX article in fresh library, got {titles:?}"
     );
 }
+
+#[gpui::test]
+fn first_run_connectors_ai_skill_button_adds_and_removes_in_temp_home(cx: &mut TestAppContext) {
+    use zn_engine_ctl::ai_skill::{AiSkill, SkillPlace};
+    use zn_engine_ctl::terminal_command::BundledCommand;
+
+    let fixture = TempLibraryFixture::empty("first-run-ai-skill").expect("fixture");
+    let temp_home = fixture.dir.join("fake-home");
+    fs::create_dir_all(&temp_home).expect("create fake home");
+    let fake_zinc = fixture.dir.join("bin").join("zinc.exe");
+
+    let (state, _env) = open_first_run_state(cx, &fixture);
+    let (overlay, vcx) = cx.add_window_view(|_, cx| OverlayHostView::new(state.clone(), cx));
+
+    // Step 1 → Step 2 (creates a new library, replacing AppState)
+    click_selector(vcx, &overlay, "first-run-create", 1200., 860.);
+    state.update(vcx, |st, _| {
+        st.ai_skill_test_place = Some(SkillPlace::new(
+            temp_home.clone(),
+            BundledCommand::Direct(fake_zinc.clone()),
+        ));
+    });
+    // Step 2 → Step 3 (Connectors, which probes integrations & AI skill status)
+    click_selector(vcx, &overlay, "first-run-next", 1200., 860.);
+    assert_eq!(
+        overlay.read_with(vcx, |o, _| o.first_run_step()),
+        FirstRunStep::Connectors
+    );
+    draw_view(vcx, &overlay, 1200., 960.);
+
+    // Off by default: neither skill file exists until clicked.
+    let claude_skill = temp_home
+        .join(".claude")
+        .join("skills")
+        .join("zinc")
+        .join("SKILL.md");
+    let agents_skill = temp_home
+        .join(".agents")
+        .join("skills")
+        .join("zinc")
+        .join("SKILL.md");
+    assert_eq!(state.read_with(vcx, |s, _| s.ai_skill), AiSkill::Off);
+    assert!(!claude_skill.exists());
+    assert!(!agents_skill.exists());
+
+    // Click "Add AI Skill" on Step 3 → installs both files in temp home.
+    click_selector(vcx, &overlay, "first-run-ai-skill", 1200., 960.);
+    assert_eq!(state.read_with(vcx, |s, _| s.ai_skill), AiSkill::On);
+    assert!(claude_skill.is_file());
+    assert!(agents_skill.is_file());
+    let installed = fs::read_to_string(&claude_skill).expect("read installed skill");
+    assert!(installed.contains(&fake_zinc.to_string_lossy().into_owned()));
+
+    // Click "Remove AI Skill" → removes both files and empty `zinc` folders.
+    click_selector(vcx, &overlay, "first-run-ai-skill", 1200., 960.);
+    assert_eq!(state.read_with(vcx, |s, _| s.ai_skill), AiSkill::Off);
+    assert!(!claude_skill.exists());
+    assert!(!agents_skill.exists());
+    assert!(!claude_skill.parent().unwrap().exists());
+    assert!(!agents_skill.parent().unwrap().exists());
+}

@@ -842,3 +842,92 @@ fn the_touchpad_scrolling_speed_applies_at_once_and_is_kept(cx: &mut TestAppCont
         .expect("reopen");
     assert_eq!(reopened.touchpad_scroll_scale, 8.0);
 }
+
+#[gpui::test]
+fn integrations_ai_skill_row_renders_states_and_toggles_in_temp_home(cx: &mut TestAppContext) {
+    use zn_engine_ctl::ai_skill::{AiSkill, SkillPlace};
+    use zn_engine_ctl::terminal_command::BundledCommand;
+
+    let mut rig = open_settings_rig(cx, "dec-integrations-ai-skill", "integrations", |_| {});
+    let temp_home = rig.fixture.dir.join("fake-home");
+    fs::create_dir_all(&temp_home).expect("create fake home");
+    let fake_zinc = rig.fixture.dir.join("bin").join("zinc.exe");
+
+    // 1. Unavailable state ("Not in this copy") hides the Add/Remove button.
+    rig.state.update(rig.cx, |st, cx| {
+        st.ai_skill = AiSkill::Unavailable;
+        cx.notify();
+    });
+    rig.set_query("ai assistant skill");
+    assert!(
+        rig.cx.debug_bounds("settings-ai-skill").is_none(),
+        "Unavailable state must not show the Add/Remove skill button"
+    );
+
+    // 2. Wire isolated temp home + bundled command, refresh → Off, button visible.
+    rig.state.update(rig.cx, |st, cx| {
+        st.ai_skill_test_place = Some(SkillPlace::new(
+            temp_home.clone(),
+            BundledCommand::Direct(fake_zinc.clone()),
+        ));
+        st.refresh_integrations_status(false, cx);
+    });
+    rig.draw();
+    assert_eq!(rig.cx.read(|cx| rig.state.read(cx).ai_skill), AiSkill::Off);
+
+    let claude_skill = temp_home
+        .join(".claude")
+        .join("skills")
+        .join("zinc")
+        .join("SKILL.md");
+    let agents_skill = temp_home
+        .join(".agents")
+        .join("skills")
+        .join("zinc")
+        .join("SKILL.md");
+    assert!(!claude_skill.exists());
+    assert!(!agents_skill.exists());
+
+    // 3. Click "Add skill" → writes both SKILL.md files into temp home.
+    let btn = rig
+        .cx
+        .debug_bounds("settings-ai-skill")
+        .expect("Add skill button must be rendered");
+    rig.cx
+        .simulate_click(btn.center(), gpui::Modifiers::default());
+    rig.draw();
+    assert_eq!(rig.cx.read(|cx| rig.state.read(cx).ai_skill), AiSkill::On);
+    assert!(claude_skill.is_file());
+    assert!(agents_skill.is_file());
+
+    // 4. Edit one file outside Zinc, click "Remove skill" → unedited sibling is removed,
+    //    edited file stays intact, and an error toast explains why.
+    let edited = format!(
+        "{}\nUser edit.\n",
+        fs::read_to_string(&claude_skill).expect("read skill")
+    );
+    fs::write(&claude_skill, &edited).expect("edit claude skill");
+
+    let btn = rig
+        .cx
+        .debug_bounds("settings-ai-skill")
+        .expect("Remove skill button must be rendered");
+    rig.cx
+        .simulate_click(btn.center(), gpui::Modifiers::default());
+    rig.draw();
+    assert_eq!(rig.cx.read(|cx| rig.state.read(cx).ai_skill), AiSkill::Off);
+    assert_eq!(fs::read_to_string(&claude_skill).unwrap(), edited);
+    assert!(!agents_skill.exists());
+    assert!(!agents_skill.parent().unwrap().exists());
+    let has_error_toast = rig.cx.read(|cx| {
+        rig.state
+            .read(cx)
+            .visible_toasts()
+            .iter()
+            .any(|t| t.description.as_deref().is_some_and(|d| d.contains("edited outside Zinc")))
+    });
+    assert!(
+        has_error_toast,
+        "expected plain-language error toast when leaving an edited skill file behind"
+    );
+}

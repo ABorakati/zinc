@@ -1448,6 +1448,17 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("The same tools as a zinc command, for you and for AI assistants that run commands. Works with Zinc open or closed."),
         keywords: &["terminal", "cli", "zinc command", "path", "script", "shell", "powershell"],
     },
+    SettingMeta {
+        id: "integrations.ai_skill",
+        section: SectionId::Integrations,
+        group: Some("AI Tools (MCP)"),
+        label: "AI assistant skill",
+        description: Some("Teaches Claude Code, Codex, and other assistants how to use the zinc command with your library. Saves a skill file in ~/.claude/skills/zinc and ~/.agents/skills/zinc."),
+        keywords: &[
+            "skill", "skills", "skill.md", "ai", "assistant", "agent", "claude",
+            "claude code", "codex", "cursor", "antigravity", "pi", "zinc command", "cli",
+        ],
+    },
     // ---- Shortcuts
     SettingMeta {
         id: "shortcuts.reference",

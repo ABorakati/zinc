@@ -9,11 +9,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [0.9.4] - 2026-12-27
 
 ### Added
+- **Zinc skill for AI assistants:** in **Settings > Integrations > AI Tools** or on the first-run screen, you can add a small instruction file that teaches Claude Code, Codex and other assistants to use the `zinc` command with your library. It is off until you add it, and Zinc never changes a file that you wrote or edited.
 - **Connect an AI assistant in one click:** in **Settings > Integrations > AI Tools**, add or remove Zinc in Claude Desktop, Claude Code, Cursor, Antigravity, and Pi without editing config files by hand. Zinc only changes its own entry and leaves the rest of your assistant settings untouched.
 - **Browser extension without the zip:** Zinc now comes with its extension for Chrome and Edge. **Settings > Integrations > Get Zinc Extension** puts it in a fixed folder that you load once. Zinc updates that folder, and the Zinc button in your browser shows **Reload** when a new version is ready. This makes the download about 22 MB larger.
 - **Attachment files on your own WebDAV server (#55, @alberti42):** Zinc can keep the files of My Library on a WebDAV server such as Nextcloud, in the same way as Zotero, so both can use the same server. Set it up in **Settings > Sync > Where attachment files are kept**. Before, Zinc asked for a WebDAV address but never moved files there. Items still sync through zotero.org, and files of group libraries stay there.
 - **Sync progress (#54, @alberti42):** while Zinc syncs with zotero.org, the status bar shows how much is done, and pointing at it shows the counts, such as "Getting your library from Zotero: 4,500 of 20,273". An empty library says so in place of "No items".
-- **Automatic sync with zotero.org (#62, @alberti42):** Zinc now syncs when it starts, about 10 seconds after your last change, and every 5 minutes. **Settings > Sync > Sync automatically** was on by default but did nothing. You start the first sync of a library yourself with **Sync Now**. If you want to sync only by hand, turn the setting off.
+- **Automatic sync with zotero.org (#63, @alberti42):** Zinc now syncs when it starts, about 10 seconds after your last change, and every 5 minutes. **Settings > Sync > Sync automatically** was on by default but did nothing. You start the first sync of a library yourself with **Sync Now**. If you want to sync only by hand, turn the setting off.
 
 ### Changed
 - **Opening Zinc on Windows:** when Windows takes a while to check Zinc for viruses before it can start, for example after an update, an "Opening Zinc" window now appears almost at once. Before, nothing happened on the screen until the check was over.
@@ -37,7 +38,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Syncing when the file server disappears (#55, @alberti42):** Zinc tried every remaining attachment file in turn and waited for each one. It now stops after three failed connections in a row, and the next sync continues with the missing files.
 
 ### Contributors
-- **Andrea Alberti (@alberti42):** WebDAV attachment storage (#55), sync progress (#54), zotero.org sync settings, large files, and import queue fixes (#53), and fixing debug PDF indexing crashes (#61).
+- **Andrea Alberti (@alberti42):** automatic zotero.org sync (#63), WebDAV attachment storage (#55), sync progress (#54), zotero.org sync settings, large files, and import queue fixes (#53), and fixing debug PDF indexing crashes (#61).
 - **Moritz Drüke (@MDrueke):** faster search typing (#51) and idle CPU reductions for Word (#57), web translators (#58), plugins (#59), and Linux background threads (#60).
 - **Long Sebastian W (@letrangerj):** PDF text selection API for plugins (#56).
 

@@ -21,6 +21,7 @@ use gpui::{
     ParentElement, PathPromptOptions, Role, SharedString, Stateful, StatefulInteractiveElement,
     Styled, WeakEntity, div, px,
 };
+use zn_engine_ctl::ai_skill::AiSkill;
 use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_ui_state::backend::first_run;
 #[cfg(not(target_arch = "wasm32"))]
@@ -857,12 +858,13 @@ fn render_step_connectors(
     cx: &mut Context<OverlayHostView>,
 ) -> Div {
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
-    let (int_status, busy, terminal, zotero_port, wp_port) = {
+    let (int_status, busy, terminal, skill, zotero_port, wp_port) = {
         let st = host.state.read(cx);
         (
             st.integrations_status.clone(),
             st.integrations_busy.clone(),
             st.terminal_command,
+            st.ai_skill,
             st.service_status.zotero_port_state,
             st.service_status.word_processor_port_state,
         )
@@ -1092,33 +1094,66 @@ fn render_step_connectors(
     #[cfg(target_arch = "wasm32")]
     let ai_actions: Option<Div> = None;
     #[cfg(not(target_arch = "wasm32"))]
-    let ai_actions = (terminal != TerminalCommand::Unavailable).then(|| {
-        let on = terminal == TerminalCommand::On;
-        div().flex().pl(px(44.)).child(
-            button(
-                "first-run-terminal-command",
-                if on {
-                    "Remove the zinc Command"
-                } else {
-                    "Add the zinc Command"
-                },
-                Some("terminal"),
-                ButtonVariant::Outline,
-                26.,
-                theme,
-            )
-            .debug_selector(|| "first-run-terminal-command".to_owned())
-            .when(any_busy, |d| d.opacity(0.55))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.state
-                    .update(cx, |st, cx| st.set_terminal_command(!on, cx));
-            })),
-        )
-    });
-    let (ai_badge, ai_tone) = if terminal == TerminalCommand::On {
-        ("Command Added", PillTone::Success)
-    } else {
-        ("Optional", PillTone::Neutral)
+    let ai_actions =
+        (terminal != TerminalCommand::Unavailable || skill != AiSkill::Unavailable).then(|| {
+            let mut row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .pl(px(44.));
+            if terminal != TerminalCommand::Unavailable {
+                let on = terminal == TerminalCommand::On;
+                row = row.child(
+                    button(
+                        "first-run-terminal-command",
+                        if on {
+                            "Remove the zinc Command"
+                        } else {
+                            "Add the zinc Command"
+                        },
+                        Some("terminal"),
+                        ButtonVariant::Outline,
+                        26.,
+                        theme,
+                    )
+                    .debug_selector(|| "first-run-terminal-command".to_owned())
+                    .when(any_busy, |d| d.opacity(0.55))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |st, cx| st.set_terminal_command(!on, cx));
+                    })),
+                );
+            }
+            if skill != AiSkill::Unavailable {
+                let on = skill == AiSkill::On;
+                row = row.child(
+                    button(
+                        "first-run-ai-skill",
+                        if on {
+                            "Remove AI Skill"
+                        } else {
+                            "Add AI Skill"
+                        },
+                        Some("sparkles"),
+                        ButtonVariant::Outline,
+                        26.,
+                        theme,
+                    )
+                    .debug_selector(|| "first-run-ai-skill".to_owned())
+                    .when(any_busy, |d| d.opacity(0.55))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.update(cx, |st, cx| st.set_ai_skill(!on, cx));
+                    })),
+                );
+            }
+            row
+        });
+    let (ai_badge, ai_tone) = match (terminal == TerminalCommand::On, skill == AiSkill::On) {
+        (true, true) => ("Command & Skill Added", PillTone::Success),
+        (true, false) => ("Command Added", PillTone::Success),
+        (false, true) => ("Skill Added", PillTone::Success),
+        (false, false) => ("Optional", PillTone::Neutral),
     };
 
     div()
@@ -1174,7 +1209,7 @@ fn render_step_connectors(
             "AI Assistants & Command Line",
             ai_badge,
             ai_tone,
-            "Let Claude, ChatGPT or another assistant work with your library: set it up in Settings > Integrations > AI Tools. The same tools also work as a zinc command, for you in a terminal or for an assistant that runs commands.",
+            "Let Claude, ChatGPT or another assistant work with your library in Settings > Integrations > AI Tools. You can also add the zinc command for a terminal, or add a skill that teaches assistants how to use it.",
             ai_actions,
             theme,
         ))

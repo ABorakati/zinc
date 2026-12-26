@@ -57,6 +57,7 @@ use zn_search::{
         types::MatchMode,
     },
 };
+use zn_engine_ctl::ai_skill::AiSkill;
 use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
@@ -531,6 +532,12 @@ pub struct AppState {
     pub integrations_busy: Option<String>,
     /// Whether the `zinc` command works in a terminal; known once `integrations_loaded` is true.
     pub terminal_command: TerminalCommand,
+    /// Whether the Zinc skill for AI assistants is installed; known once `integrations_loaded` is true.
+    pub ai_skill: AiSkill,
+    /// Overrides the home directory and bundled command for AI skill tests (never touches real `~/.claude` or `~/.agents`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub ai_skill_test_place: Option<zn_engine_ctl::ai_skill::SkillPlace>,
     /// Active startup reminder banner when Word add-in and/or Browser connector is not installed.
     pub connector_setup_notice: Option<zn_engine_ctl::integrations::ConnectorSetupNotice>,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
@@ -1666,6 +1673,9 @@ impl AppState {
             integrations_loaded: false,
             integrations_busy: None,
             terminal_command: TerminalCommand::default(),
+            ai_skill: AiSkill::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ai_skill_test_place: None,
             connector_setup_notice: None,
             duplicate_groups: Vec::new(),
             duplicates_loading: false,
@@ -5014,19 +5024,26 @@ impl AppState {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let skill_place = self.ai_skill_test_place.clone();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let (probed, terminal_command) = cx
+                let (probed, terminal_command, ai_skill) = cx
                     .background_executor()
                     .spawn(async move {
+                        let ai_skill = match skill_place {
+                            Some(place) => place.status(),
+                            None => zn_engine_ctl::ai_skill::status(),
+                        };
                         (
                             zn_engine_ctl::integrations::integrations_status(),
                             zn_engine_ctl::terminal_command::status(),
+                            ai_skill,
                         )
                     })
                     .await;
                 let _ = this.update(cx, |st, cx| {
                     st.integrations_status = probed;
                     st.terminal_command = terminal_command;
+                    st.ai_skill = ai_skill;
                     st.integrations_loaded = true;
                     let missing = zn_engine_ctl::integrations::detect_missing_connectors_for_host(
                         &st.integrations_status,
@@ -5084,6 +5101,58 @@ impl AppState {
                     }
                     (Err(error), false) => {
                         ("Could not remove the zinc command", error, ToastKind::Error)
+                    }
+                };
+                st.toast(title, Some(detail), kind, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Install or remove the Zinc skill for AI assistants on a background thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_ai_skill(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.integrations_busy.is_some() {
+            return;
+        }
+        self.integrations_busy = Some("ai-skill".to_owned());
+        let skill_place = self.ai_skill_test_place.clone();
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (done, now) = cx
+                .background_executor()
+                .spawn(async move {
+                    match skill_place {
+                        Some(place) => {
+                            let done = if on { place.add() } else { place.remove() };
+                            (done, place.status())
+                        }
+                        None => (
+                            zn_engine_ctl::ai_skill::set(on),
+                            zn_engine_ctl::ai_skill::status(),
+                        ),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                st.integrations_busy = None;
+                st.ai_skill = now;
+                let (title, detail, kind) = match (done, on) {
+                    (Ok(()), true) => (
+                        "Added the Zinc skill for AI assistants",
+                        "Saved in ~/.claude/skills/zinc and ~/.agents/skills/zinc.".to_owned(),
+                        ToastKind::Success,
+                    ),
+                    (Ok(()), false) => (
+                        "Removed the Zinc skill",
+                        "You can add it again at any time.".to_owned(),
+                        ToastKind::Success,
+                    ),
+                    (Err(error), true) => {
+                        ("Could not add the Zinc skill", error, ToastKind::Error)
+                    }
+                    (Err(error), false) => {
+                        ("Could not remove the Zinc skill", error, ToastKind::Error)
                     }
                 };
                 st.toast(title, Some(detail), kind, cx);

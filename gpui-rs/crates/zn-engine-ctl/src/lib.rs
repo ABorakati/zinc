@@ -2,6 +2,7 @@
 //! connector, Zotero's ports and settings, start at login and on request, the sockets the OS hands
 //! over, and the per-user access token.
 
+pub mod ai_skill;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod browser_extension;
 #[cfg(not(target_arch = "wasm32"))]

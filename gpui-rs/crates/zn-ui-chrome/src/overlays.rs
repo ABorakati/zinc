@@ -8078,6 +8078,7 @@ struct OverlayObserveSnapshot {
     connector_notice_hash: Option<u64>,
     integrations_busy: Option<String>,
     terminal_command: zn_engine_ctl::terminal_command::TerminalCommand,
+    ai_skill: zn_engine_ctl::ai_skill::AiSkill,
     plugin_ui_rev: u64,
     theme_sig: u64,
 }
@@ -8146,6 +8147,7 @@ impl OverlayObserveSnapshot {
             connector_notice_hash,
             integrations_busy,
             terminal_command: st.terminal_command,
+            ai_skill: st.ai_skill,
             plugin_ui_rev,
             theme_sig,
         }

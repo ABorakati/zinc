@@ -6,8 +6,32 @@
 //! A `PATH` that cannot be read exactly is never written, and another program's `zinc` is never
 //! replaced.
 
-#[cfg(windows)]
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+
+/// How this copy of Zinc provides the `zinc` command.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BundledCommand {
+    /// A `zinc` executable that can be invoked directly by its full path.
+    Direct(PathBuf),
+    /// A Linux AppImage whose `AppRun` dispatches to `zinc` when `argv[0]` is named `zinc`.
+    AppImage(PathBuf),
+}
+
+/// Locates the bundled `zinc` command for this copy of Zinc, or `None` for a build from source
+/// or an unstable launch location (such as macOS App Translocation or a mounted disk image).
+#[cfg(windows)]
+pub fn bundled_command() -> Option<BundledCommand> {
+    bin_folder().map(|bin| BundledCommand::Direct(bin.join("zinc.exe")))
+}
+
+/// Locates the bundled `zinc` command for this copy of Zinc, or `None` for a build from source
+/// or an unstable launch location (such as macOS App Translocation or a mounted disk image).
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub fn bundled_command() -> Option<BundledCommand> {
+    link::bundled_command()
+}
 
 /// Whether `zinc` works in a terminal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -630,7 +654,7 @@ mod link {
     }
 
     #[cfg(target_os = "macos")]
-    fn target_and_folders() -> Option<(PathBuf, Vec<PathBuf>)> {
+    pub(super) fn bundled_command() -> Option<super::BundledCommand> {
         let target = std::env::current_exe().ok()?.with_file_name("zinc");
         // Neither a disk image nor the random folder macOS runs a downloaded app from stays.
         let text = target.to_str()?;
@@ -641,8 +665,32 @@ mod link {
         {
             return None;
         }
+        Some(super::BundledCommand::Direct(target))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn target_and_folders() -> Option<(PathBuf, Vec<PathBuf>)> {
+        let super::BundledCommand::Direct(target) = bundled_command()? else {
+            return None;
+        };
         let folders = [ADMIN_FOLDER, "/opt/homebrew/bin"].map(PathBuf::from);
         Some((target, folders.into_iter().filter(|f| f.is_dir()).collect()))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn bundled_command() -> Option<super::BundledCommand> {
+        // The AppImage runs `zinc` when it is started under that name (its `AppRun`).
+        if let Some(path) = std::env::var_os("APPIMAGE").filter(|path| !path.is_empty()) {
+            let path = PathBuf::from(path);
+            return path.is_file().then_some(super::BundledCommand::AppImage(path));
+        }
+        let exe = std::env::current_exe().ok()?;
+        let unpacked = exe.with_file_name("version.txt").is_file();
+        if unpacked || exe.starts_with("/usr") {
+            let target = exe.with_file_name("zinc");
+            return target.is_file().then_some(super::BundledCommand::Direct(target));
+        }
+        None
     }
 
     #[cfg(not(target_os = "macos"))]

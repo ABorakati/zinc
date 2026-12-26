@@ -2,6 +2,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::BaseDirMode;
+use zn_engine_ctl::ai_skill::AiSkill;
 use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_ui_state::{CardDensity, CardTileMode, SyncConflictChoice};
 
@@ -93,6 +94,54 @@ fn terminal_command_control(
                 .when(busy, |d| d.opacity(0.55))
                 .on_click(move |_, _, cx| {
                     state.update(cx, |st, cx| st.set_terminal_command(!on, cx));
+                }),
+            )
+            .into_any_element();
+    }
+    let _ = (busy, state);
+    control.into_any_element()
+}
+
+/// Adds or removes the Zinc skill file for AI assistants. A copy of Zinc without a `zinc` command
+/// says so; the web edition shows "Desktop only".
+fn ai_skill_control(
+    skill: AiSkill,
+    busy: bool,
+    state: &Entity<AppState>,
+    theme: &ThemeTokens,
+) -> AnyElement {
+    let (badge, tone) = match skill {
+        AiSkill::On => ("On", BadgeTone::Success),
+        AiSkill::Off => ("Off", BadgeTone::Muted),
+        AiSkill::Unavailable if cfg!(target_arch = "wasm32") => {
+            ("Desktop only", BadgeTone::Muted)
+        }
+        AiSkill::Unavailable => ("Not in this copy", BadgeTone::Muted),
+    };
+    let control = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(status_badge(badge, tone, theme));
+    #[cfg(not(target_arch = "wasm32"))]
+    if skill != AiSkill::Unavailable {
+        let on = skill == AiSkill::On;
+        let state = state.clone();
+        return control
+            .child(
+                button(
+                    "settings-ai-skill",
+                    if on { "Remove skill" } else { "Add skill" },
+                    Some(if on { "trash-2" } else { "plus" }),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .debug_selector(|| "settings-ai-skill".into())
+                .when(busy, |d| d.opacity(0.55))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |st, cx| st.set_ai_skill(!on, cx));
                 }),
             )
             .into_any_element();
@@ -2849,6 +2898,15 @@ impl SettingsView {
             "integrations.terminal_command" => {
                 let ctrl = terminal_command_control(
                     snap.terminal_command,
+                    snap.integrations_busy.is_some(),
+                    &state,
+                    theme,
+                );
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
+            "integrations.ai_skill" => {
+                let ctrl = ai_skill_control(
+                    snap.ai_skill,
                     snap.integrations_busy.is_some(),
                     &state,
                     theme,

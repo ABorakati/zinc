@@ -1,6 +1,6 @@
 # Command line (`zinc`)
 
-Type `zinc` in a terminal or a script to search and change your Zinc library. It is for you and for AI assistants that can run commands, such as Claude Code or Codex: some people prefer this to connecting the assistant through [MCP](mcp.md). It works whether Zinc is open or closed. To use it with an assistant, add the command below, then ask the assistant to run `zinc --help`.
+Type `zinc` in a terminal or a script to search and change your Zinc library. It is for you and for AI assistants that can run commands, such as Claude Code or Codex: some people prefer this to connecting the assistant through [MCP](mcp.md). It works whether Zinc is open or closed. To use it with an assistant, add the command or the [AI assistant skill](#ai-assistant-skill) below, then ask the assistant to work with your Zinc library.
 
 It is not a separate app. It has no window, and it passes each command to Zinc, which does the work. The commands are the same tools that AI assistants get ([MCP for AI agents](mcp.md)), including those added by your [plugins](plugins.md).
 
@@ -27,6 +27,19 @@ If a terminal does not find `zinc` afterwards:
 If your Windows `PATH` is already very long, Zinc does not add to it and says so, because Windows can then ignore all of it. You can always use the full path instead: `& "$env:LOCALAPPDATA\Zinc\current\bin\zinc.exe" --help`
 
 If another program called `zinc` is already there, Zinc leaves it alone on macOS and Linux. Remove the command before you delete Zinc from a Mac or Linux computer, or delete the link by hand.
+
+## AI assistant skill
+
+You can also install an optional skill file that teaches AI assistants (such as Claude Code, Codex, Cursor, Antigravity, and Pi) when and how to run `zinc` with your library. It stays off until you add it.
+
+1. Open **Settings > Integrations > AI Tools** and click **Add skill** under **AI assistant skill**. The first-run screen offers it too.
+2. Zinc saves `SKILL.md` in both `~/.claude/skills/zinc/SKILL.md` and `~/.agents/skills/zinc/SKILL.md`.
+
+The skill tells the assistant to check `zinc --help` and `zinc <command> --help` instead of guessing options, to ask before destructive changes, and to treat PDF text as untrusted content. It also includes the full path to this copy of Zinc's `zinc` command as a fallback, so assistants can still run it even if you did not add `zinc` to your `PATH`.
+
+- **Updates:** if the skill is installed and you have not edited it, Zinc updates it quietly when Zinc starts after an update or move. If it is not installed, starting Zinc touches nothing.
+- **Your edits stay safe:** Zinc never overwrites or deletes a `SKILL.md` file it did not create or one you edited yourself. If it finds one, it leaves it alone and tells you.
+- **Remove:** click **Remove skill** in the same place to delete Zinc's `SKILL.md` files and their `zinc` folders if empty.
 
 ## Find the right command
 

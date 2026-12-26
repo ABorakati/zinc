@@ -3089,9 +3089,10 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
 
     if !is_automation {
         crate::linux_desktop::ensure_desktop_integration();
-        #[cfg(unix)]
         if zn_ui_theme::platform::config_dir_override().is_none() {
+            #[cfg(unix)]
             zn_engine_ctl::terminal_command::refresh_on_startup();
+            zn_engine_ctl::ai_skill::refresh_on_startup();
         }
         // Bind the Windows process AppUserModelID before GPUI creates any HWND so Windows 11's
         // taskbar matches Zinc's Start Menu shortcut (`velopack.Zinc`) and icon on first show.
