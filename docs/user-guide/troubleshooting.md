@@ -64,8 +64,8 @@ The Word add-in and the Word MCP server are Windows only.
 
 ## Sync
 
-- **Changes do not reach zotero.org.** Pushing is off until you turn on **Send changes to zotero.org**, and only one sync route runs at a time ([Sync](sync.md)).
-- **Attachment files are missing after switching to zotero.org.** The default is not to sync files. Use the **Online-only files** check before you clear zotero.org storage.
+- **Changes do not reach zotero.org.** Check that **Send changes to zotero.org** is on and that your API key allows writing. Only one sync route runs at a time ([Sync](sync.md)).
+- **Attachment files are missing after switching to zotero.org.** Check that **Attachment files** is not set to **Don't sync files**, and that your API key allows file access. The default is **Download only**, so files added in Zinc are not sent. Use the **Online-only files** check before you clear zotero.org storage.
 
 ## Updates are not offered
 

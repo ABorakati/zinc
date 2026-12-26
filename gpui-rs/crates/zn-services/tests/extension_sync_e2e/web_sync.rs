@@ -1032,6 +1032,7 @@ fn sync_config() -> ZoteroSyncConfig {
         api_key: API_KEY.to_owned(),
         user_id: USER_ID.to_string(),
         username: "tester".to_owned(),
+        files: FilesMode::Sync,
         ..Default::default()
     }
 }

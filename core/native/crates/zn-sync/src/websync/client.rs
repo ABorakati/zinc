@@ -487,7 +487,7 @@ impl ZoteroWebClient {
     }
 
     /// Outbound request to a non-API host (redirected file download / S3 upload). Never carries the API key.
-    /// A request to a file host, without the API key. Files can be large, so it may take long.
+    /// Files can be large, so it may take long.
     pub fn external(
         &self,
         http: &dyn HttpBackend,
@@ -685,6 +685,7 @@ mod tests {
             handler: Box::new(|req| {
                 assert!(!req.headers.contains_key("Zotero-API-Key"));
                 assert!(!req.headers.contains_key("Zotero-API-Version"));
+                assert_eq!(req.timeout_ms, Some(1_800_000), "30 minutes for a large file");
                 HttpResponse {
                     status: 200,
                     headers: BTreeMap::new(),

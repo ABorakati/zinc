@@ -81,11 +81,11 @@ fn default_push() -> bool {
 }
 
 fn default_files() -> FilesMode {
-    FilesMode::Sync
+    FilesMode::Download
 }
 
 impl Default for ZoteroSyncConfig {
-    /// Everything syncs both ways, as far as the API key allows.
+    /// The defaults of Settings > Sync: changes are sent, files are only downloaded.
     fn default() -> Self {
         Self {
             api_key: String::new(),
@@ -1669,6 +1669,7 @@ mod tests {
             api_key: "test-api-key".to_owned(),
             user_id: "42".to_owned(),
             username: "ada".to_owned(),
+            files: FilesMode::Sync,
             ..Default::default()
         };
 
@@ -1755,6 +1756,7 @@ mod tests {
     fn sync_attachments_for_test(db: &dyn SqlBackend) -> FullSyncSummary {
         let cfg = ZoteroSyncConfig {
             api_key: "test-api-key".to_owned(),
+            files: FilesMode::Sync,
             ..Default::default()
         };
         let summary = crate::ServicesManager::new()
@@ -1935,6 +1937,7 @@ mod tests {
             api_key: "test-api-key".to_owned(),
             user_id: "42".to_owned(),
             username: "ada".to_owned(),
+            files: FilesMode::Sync,
             ..Default::default()
         };
 

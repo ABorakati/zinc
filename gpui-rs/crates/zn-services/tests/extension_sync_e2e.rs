@@ -412,6 +412,7 @@ fn sync_cfg() -> ZoteroSyncConfig {
         api_key: API_KEY.to_owned(),
         user_id: USER_ID.to_string(),
         username: "e2e-tester".to_owned(),
+        files: zn_sync::websync::state::FilesMode::Sync,
         ..Default::default()
     }
 }
