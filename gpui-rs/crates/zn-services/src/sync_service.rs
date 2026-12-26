@@ -842,6 +842,7 @@ pub fn import_zotero_sqlite(
         &now_iso_utc(),
     );
 
+    let settled = SettledKeys::read(&src_db);
     drop(src_db);
     if let Some(tmp) = temp_copy {
         let _ = std::fs::remove_file(tmp);
@@ -858,7 +859,7 @@ pub fn import_zotero_sqlite(
         )
     })?;
 
-    merge_staged_into_target(&staging, dst_db)?;
+    merge_staged_into_target(&staging, dst_db, &settled)?;
     rebuild_search_index(dst_db)
         .map_err(|e| anyhow::anyhow!("failed rebuilding FTS search index after import: {e}"))?;
 
@@ -884,11 +885,69 @@ pub fn import_zotero_sqlite(
     })
 }
 
-fn merge_staged_into_target(staging: &dyn SqlBackend, dst: &dyn SqlBackend) -> Result<()> {
+/// What Zotero has nothing to send to zotero.org for: objects unchanged since its last sync, and
+/// annotations that are stored in the PDF itself.
+struct SettledKeys {
+    items: Vec<String>,
+    collections: Vec<String>,
+}
+
+impl SettledKeys {
+    /// A database without these columns gives no keys, and everything imported from it is queued.
+    fn read(zotero: &dyn SqlBackend) -> Self {
+        let keys = |sql: &str| -> Vec<String> {
+            let rows = zotero.query_rows(sql, &[]).unwrap_or_default();
+            rows.iter().filter_map(|r| r.get_str("key").map(str::to_owned)).collect()
+        };
+        let mut items = keys("SELECT key FROM items WHERE synced = 1 AND version > 0");
+        items.extend(keys(
+            "SELECT key FROM items JOIN itemAnnotations USING (itemID) WHERE isExternal = 1",
+        ));
+        Self {
+            items,
+            collections: keys("SELECT key FROM collections WHERE synced = 1 AND version > 0"),
+        }
+    }
+
+    /// Leaves out what `dst` holds already: it can have changes of its own waiting to be sent.
+    fn retain_new(&self, dst: &dyn SqlBackend) -> Result<Self> {
+        let new = |keys: &[String], sql: &str| -> Result<Vec<String>> {
+            let rows = dst.query_rows(sql, &[]).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let here: std::collections::HashSet<&str> =
+                rows.iter().filter_map(|r| r.get_str("key")).collect();
+            Ok(keys.iter().filter(|k| !here.contains(k.as_str())).cloned().collect())
+        };
+        Ok(Self {
+            items: new(&self.items, "SELECT key FROM items UNION SELECT key FROM annotations")?,
+            collections: new(&self.collections, "SELECT key FROM collections")?,
+        })
+    }
+
+    fn remove_from_queue(&self, dst: &dyn SqlBackend) -> Result<()> {
+        for (keys, sql) in [
+            (&self.items, "DELETE FROM sync_outbox WHERE type IN ('item', 'annotation') AND key = ?"),
+            (&self.collections, "DELETE FROM sync_outbox WHERE type = 'collection' AND key = ?"),
+        ] {
+            for key in keys {
+                dst.execute(sql, &[SqlValue::Text(key.clone())])
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn merge_staged_into_target(
+    staging: &dyn SqlBackend,
+    dst: &dyn SqlBackend,
+    settled: &SettledKeys,
+) -> Result<()> {
     dst.execute_batch("BEGIN; PRAGMA defer_foreign_keys = ON;")
         .map_err(|e| anyhow::anyhow!("failed to start merge transaction: {e}"))?;
 
     let res: Result<()> = (|| {
+        let settled = settled.retain_new(dst)?;
+
         // 1. Collections
         for r in staging
             .query_rows("SELECT key, name, parent_key, version FROM collections", &[])
@@ -1028,7 +1087,7 @@ fn merge_staged_into_target(staging: &dyn SqlBackend, dst: &dyn SqlBackend) -> R
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 
-        Ok(())
+        settled.remove_from_queue(dst)
     })();
 
     match res {
@@ -1078,6 +1137,136 @@ pub fn import_zotero_sqlite(_src_sqlite: &Path, _dst_db: &dyn SqlBackend) -> Res
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const ZOTERO_LIBRARY: &str = r#"
+        CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT);
+        CREATE TABLE feeds (libraryID INTEGER PRIMARY KEY);
+        CREATE TABLE itemTypesCombined (itemTypeID INT PRIMARY KEY, typeName TEXT);
+        CREATE TABLE fieldsCombined (fieldID INT PRIMARY KEY, fieldName TEXT);
+        CREATE TABLE creatorTypes (creatorTypeID INTEGER PRIMARY KEY, creatorType TEXT);
+        CREATE TABLE charsets (charsetID INTEGER PRIMARY KEY, charset TEXT);
+        CREATE TABLE items (itemID INTEGER PRIMARY KEY, itemTypeID INT, dateAdded TEXT, dateModified TEXT, libraryID INT, key TEXT, version INT, synced INT);
+        CREATE TABLE itemDataValues (valueID INTEGER PRIMARY KEY, value UNIQUE);
+        CREATE TABLE itemData (itemID INT, fieldID INT, valueID INT);
+        CREATE TABLE creators (creatorID INTEGER PRIMARY KEY, firstName TEXT, lastName TEXT, fieldMode INT);
+        CREATE TABLE itemCreators (itemID INT, creatorID INT, creatorTypeID INT, orderIndex INT);
+        CREATE TABLE tags (tagID INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE itemTags (itemID INT, tagID INT, type INT);
+        CREATE TABLE collections (collectionID INTEGER PRIMARY KEY, collectionName TEXT, parentCollectionID INT, libraryID INT, key TEXT, version INT, synced INT);
+        CREATE TABLE collectionItems (collectionID INT, itemID INT);
+        CREATE TABLE relationPredicates (predicateID INTEGER PRIMARY KEY, predicate TEXT);
+        CREATE TABLE itemRelations (itemID INT, predicateID INT, object TEXT);
+        CREATE TABLE itemNotes (itemID INTEGER PRIMARY KEY, parentItemID INT, note TEXT, title TEXT);
+        CREATE TABLE itemAttachments (itemID INTEGER PRIMARY KEY, parentItemID INT, linkMode INT, contentType TEXT, charsetID INT, path TEXT, storageModTime INT, storageHash TEXT);
+        CREATE TABLE itemAnnotations (itemID INTEGER PRIMARY KEY, parentItemID INT, type INT, authorName TEXT, text TEXT, comment TEXT, color TEXT, pageLabel TEXT, sortIndex TEXT, position TEXT, isExternal INT);
+        CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
+        CREATE TABLE publicationsItems (itemID INTEGER PRIMARY KEY);
+        CREATE TABLE syncedSettings (setting TEXT, libraryID INT, value, version INT, synced INT);
+        INSERT INTO libraries VALUES (1,'user');
+        INSERT INTO itemTypesCombined VALUES (1,'annotation'),(3,'attachment'),(22,'journalArticle');
+        INSERT INTO fieldsCombined VALUES (1,'title');
+        INSERT INTO items VALUES
+            (1,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'SYNCED22',7,1),
+            (2,3,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'FILE2345',7,1),
+            (3,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'EDITED22',7,0),
+            (4,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'NEWPAPER',0,0),
+            (5,1,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'INPDF234',0,0),
+            (6,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'MINE2345',7,1);
+        INSERT INTO itemDataValues VALUES (1,'A paper');
+        INSERT INTO itemData VALUES (1,1,1),(3,1,1),(4,1,1),(6,1,1);
+        INSERT INTO tags VALUES (1,'physics');
+        INSERT INTO itemTags VALUES (1,1,0);
+        INSERT INTO collections VALUES (1,'Old',NULL,1,'OLDCOLL2',7,1),(2,'Nested',1,1,'NESTED22',7,1),(3,'New',NULL,1,'NEWCOLL2',0,0);
+        INSERT INTO collectionItems VALUES (2,1);
+        INSERT INTO itemAttachments VALUES (2,1,0,'application/pdf',NULL,'storage:paper.pdf',1700000000000,'0123456789abcdef0123456789abcdef');
+        INSERT INTO itemAnnotations VALUES (5,2,1,'','words','','#ffd400','1','00000|000000|00000','{"pageIndex":0,"rects":[[1,2,3,4]]}',1);
+    "#;
+
+    fn queued(db: &dyn SqlBackend) -> Vec<String> {
+        let rows = db.query_rows("SELECT DISTINCT key FROM sync_outbox ORDER BY key", &[]).unwrap();
+        rows.iter().filter_map(|r| r.get_str("key").map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn import_queues_only_what_zotero_org_does_not_have() {
+        use zn_base::error::CoreResult;
+        use zn_base::traits::{HttpRequest, HttpResponse};
+
+        struct ZoteroOrg;
+        impl HttpBackend for ZoteroOrg {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                let body = if req.url.ends_with("/keys/current") {
+                    json!({ "userID": 42, "username": "ada", "access": {
+                        "user": { "library": true, "write": true, "files": true } } })
+                } else if req.url.contains("collectionKey=") {
+                    json!([{ "key": "NESTED22", "version": 7, "data": { "key": "NESTED22",
+                        "version": 7, "name": "Nested", "parentCollection": "OLDCOLL2" } }])
+                } else if req.url.contains("/collections") {
+                    json!({ "NESTED22": 7 })
+                } else if req.url.contains("format=versions") {
+                    json!({ "SYNCED22": 7, "FILE2345": 7 })
+                } else {
+                    // zotero.org also lists the empty fields.
+                    json!([
+                        { "key": "SYNCED22", "version": 7, "data": { "key": "SYNCED22", "version": 7,
+                            "itemType": "journalArticle", "title": "A paper", "volume": "",
+                            "tags": [{ "tag": "physics" }], "collections": ["NESTED22"],
+                            "dateModified": "2021-01-02T03:04:05Z" } },
+                        { "key": "FILE2345", "version": 7, "data": { "key": "FILE2345", "version": 7,
+                            "itemType": "attachment", "parentItem": "SYNCED22",
+                            "linkMode": "imported_file", "title": "", "filename": "paper.pdf",
+                            "contentType": "application/pdf", "charset": "", "note": "",
+                            "md5": "0123456789abcdef0123456789abcdef", "mtime": 1_700_000_000_000_i64,
+                            "dateModified": "2021-01-02T03:04:05Z" } },
+                    ])
+                };
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: [("Last-Modified-Version".to_owned(), "7".to_owned())].into(),
+                    body: body.to_string().into_bytes(),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zn-import-queue-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("storage/FILE2345")).unwrap();
+        std::fs::write(dir.join("storage/FILE2345/paper.pdf"), b"%PDF").unwrap();
+        let zotero = dir.join("zotero.sqlite");
+        RusqliteBackend::open_file(&zotero.to_string_lossy())
+            .unwrap()
+            .execute_batch(ZOTERO_LIBRARY)
+            .unwrap();
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        // Edited in Zinc and not sent yet.
+        db.execute(
+            "INSERT INTO items(key, item_type, title, data, date_added, date_modified)
+             VALUES('MINE2345', 'journalArticle', 'Mine', '{}', '2021-01-02T03:04:05Z', '2021-01-02T03:04:05Z')",
+            &[],
+        )
+        .unwrap();
+        import_zotero_sqlite(&zotero, &db).unwrap();
+        let waiting = ["EDITED22", "MINE2345", "NEWCOLL2", "NEWPAPER"];
+        assert_eq!(queued(&db), waiting);
+
+        let file_path = || {
+            db.query_rows("SELECT path FROM attachments WHERE item_key = 'FILE2345'", &[]).unwrap()[0]
+                .get_str("path")
+                .map(str::to_owned)
+        };
+        let path = file_path();
+        let cfg = ZoteroSyncConfig {
+            api_key: "key".to_owned(),
+            push: false,
+            files: FilesMode::Off,
+            ..Default::default()
+        };
+        let summary = run_full_zotero_sync_with_http(&db, None, &cfg, &ZoteroOrg).unwrap();
+        assert!(summary.conflicts.is_empty(), "{:?}", summary.conflicts);
+        assert_eq!(queued(&db), waiting);
+        assert_eq!(file_path(), path, "the attachment still points to Zotero's file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sync_conflict_detection_and_resolution_modes() {
