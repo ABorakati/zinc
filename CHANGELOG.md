@@ -6,6 +6,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-26
+
 ### Added
 - **Zinc on the command line:** `zinc-cli`, installed next to Zinc, searches and edits your library from a terminal or a script, also while Zinc is closed. It has the same tools that AI assistants get, including those of your plugins.
 - **Adding papers through AI assistants:** an assistant can add up to 100 papers at once, from DOIs, ISBNs, PubMed and arXiv numbers, or links to article pages. Papers you already have are not added again, and Zinc can attach the free PDFs it finds.
@@ -1039,7 +1041,8 @@ The first start upgrades the library database to schema v3 (it adds the search i
 - Institution sign-in window (OpenAthens, Shibboleth, library proxy) for Find Full Text; a sign-in from the earlier Electrobun build is carried over.
 - Browser connector (native messaging) included in the installer.
 
-[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.2...HEAD
+[unreleased]: https://github.com/ABorakati/zinc/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/ABorakati/zinc/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/ABorakati/zinc/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/ABorakati/zinc/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/ABorakati/zinc/compare/v0.8.1...v0.9.0
