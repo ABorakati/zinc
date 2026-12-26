@@ -36,7 +36,7 @@ use crate::websync::push::{PushContext, PushResult, pending_count, push_once};
 use crate::websync::state::{
     FilesMode, STORAGE_QUOTA_STATE_KEY, SyncModeName, files_mode, get_state, set_state, sync_mode,
 };
-use crate::websync::webdav_files::{WebDavFiles, download_from_webdav};
+use crate::websync::webdav_files::{WebDavFiles, download_from_webdav, upload_to_webdav};
 use crate::websync::zip::{entry_target, is_zip, read_zip};
 
 pub const BROWSER_DB_FILE: &str = "/opfs/zinc/library.sqlite";
@@ -330,6 +330,17 @@ pub(super) fn set_file_base(
 ) -> CoreResult<()> {
     let mtime = file_mtime_ms(path).unwrap_or(0);
     let size = fs.file_size(path).unwrap_or(0);
+    record_file_base(db, key, md5, mtime, size)
+}
+
+/// Records the file both sides agree on, as it was when it was read.
+pub(super) fn record_file_base(
+    db: &dyn SqlBackend,
+    key: &str,
+    md5: &str,
+    mtime: i64,
+    size: u64,
+) -> CoreResult<()> {
     let fb = FileBase {
         md5: md5.to_ascii_lowercase(),
         mtime,
@@ -556,6 +567,9 @@ fn upload_file(
     a: &ImportedAttachment,
     replaces: Option<&str>,
 ) -> CoreResult<()> {
+    if let Some(webdav) = ctx.webdav {
+        return upload_to_webdav(ctx, webdav, a, replaces);
+    }
     let path = a
         .path
         .as_deref()
@@ -663,6 +677,12 @@ fn upload_file(
     without_outbox(ctx.db, || set_item_file(ctx.db, &a.key, &md5, mtime))
 }
 
+/// Files saved from web pages are only uploaded to a WebDAV server, where every attachment is an
+/// archive that can hold a page and its images.
+fn uploadable(ctx: &FilesContext<'_>, a: &ImportedAttachment) -> bool {
+    ctx.webdav.is_some() || a.link_mode == "imported_file"
+}
+
 pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
     let rows = ctx
         .db
@@ -674,7 +694,7 @@ pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
     let todo: Vec<ImportedAttachment> = imported_attachments(ctx.db, ref_of(ctx).id)?
         .into_iter()
         .filter(|a| {
-            a.link_mode == "imported_file"
+            uploadable(ctx, a)
                 && a.md5.is_none()
                 && a.path.as_deref().is_some_and(|p| ctx.fs.exists(p))
                 && on_server_items.contains(&a.key)
@@ -753,7 +773,7 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
     let todo: Vec<ImportedAttachment> = imported_attachments(ctx.db, ref_of(ctx).id)?
         .into_iter()
         .filter(|a| {
-            a.link_mode == "imported_file"
+            uploadable(ctx, a)
                 && a.md5.is_some()
                 && a.path.as_deref().is_some_and(|p| ctx.fs.exists(p))
         })
@@ -763,6 +783,16 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
         let res: CoreResult<()> = (|| {
             let path = a.path.as_deref().unwrap();
             let remote = a.md5.as_deref().unwrap().to_ascii_lowercase();
+            // Synced before, but not to this server: the person switched to WebDAV.
+            let not_on_webdav = upload && ctx.webdav.is_some_and(|w| !w.has(&a.key));
+            // Snapshots are uploaded once and not compared again.
+            if a.snapshot {
+                if not_on_webdav && md5_bytes(&ctx.fs.read_bytes(path)?) == remote {
+                    upload_file(ctx, a, Some(&remote))?;
+                    out.uploaded += 1;
+                }
+                return Ok(());
+            }
             let base = get_file_base(ctx.db, &a.key)?;
             let mtime = file_mtime_ms(path).unwrap_or(0);
             let size = ctx.fs.file_size(path).unwrap_or(0);
@@ -790,6 +820,10 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
                 if base.as_ref().is_none_or(|b| b.md5 != local) {
                     set_file_base(ctx.db, ctx.fs, &a.key, path, &local)?;
                 }
+                if not_on_webdav {
+                    upload_file(ctx, a, Some(&remote))?;
+                    out.uploaded += 1;
+                }
                 return Ok(());
             }
 
@@ -799,7 +833,11 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
                     &a.key,
                     &local,
                     &remote,
-                    Some("the file here differs from the one on zotero.org; neither was replaced"),
+                    Some(if ctx.webdav.is_some() {
+                        "the file here differs from the synced one; neither was replaced"
+                    } else {
+                        "the file here differs from the one on zotero.org; neither was replaced"
+                    }),
                     None,
                 )? {
                     out.conflicts += 1;

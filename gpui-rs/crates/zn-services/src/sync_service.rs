@@ -488,7 +488,7 @@ pub fn run_full_zotero_sync_with_progress(
     let files_cfg = FilesConfig::default();
 
     // 1. Pull remote metadata updates.
-    let pull_res = pull_once(&PullContext {
+    let pull_ctx = PullContext {
         db,
         fs: &NativeFs,
         http,
@@ -499,7 +499,8 @@ pub fn run_full_zotero_sync_with_progress(
         files_config: Some(&files_cfg),
         zotero_base: None,
         now_iso: None,
-    })
+    };
+    let pull_res = pull_once(&pull_ctx)
     .map_err(|e| anyhow::anyhow!("Zotero Web API pull failed: {e}"))?;
 
     let mut pulled_items = pull_res.applied;
@@ -511,37 +512,26 @@ pub fn run_full_zotero_sync_with_progress(
     let mut first_write_error: Option<String> = None;
     let can_write = cfg.push && status.account.can_write.unwrap_or(false);
     let pending = pending_count(db, USER_LIBRARY).unwrap_or(0);
+    let own_storage = own_storage_dir(db_path);
+    let push_ctx = PushContext {
+        db,
+        fs: &NativeFs,
+        http,
+        client: &svc.client,
+        user_id: uid,
+        ref_lib: Some(user_ref(uid)),
+        data_dir: svc.data_dir(),
+        own_storage_dir: own_storage.as_deref(),
+        files_config: Some(&files_cfg),
+        zotero_base: None,
+        now_iso: None,
+    };
     if can_write && pending > 0 {
-        let own_storage = own_storage_dir(db_path);
-        let push_ctx = PushContext {
-            db,
-            fs: &NativeFs,
-            http,
-            client: &svc.client,
-            user_id: uid,
-            ref_lib: Some(user_ref(uid)),
-            data_dir: svc.data_dir(),
-            own_storage_dir: own_storage.as_deref(),
-            files_config: Some(&files_cfg),
-            zotero_base: None,
-            now_iso: None,
-        };
         let push_res = match push_once(&push_ctx) {
             Ok(res) => res,
             Err(e) if is_precondition_failed(&e) => {
                 // Server advanced concurrently: pull latest then retry push once.
-                let retry_pull = pull_once(&PullContext {
-                    db,
-                    fs: &NativeFs,
-                    http,
-                    client: &svc.client,
-                    user_id: uid,
-                    ref_lib: Some(user_ref(uid)),
-                    data_dir: svc.data_dir(),
-                    files_config: Some(&files_cfg),
-                    zotero_base: None,
-                    now_iso: None,
-                })
+                let retry_pull = pull_once(&pull_ctx)
                 .map_err(|pe| anyhow::anyhow!("Zotero Web API re-pull after 412 failed: {pe}"))?;
                 pulled_items += retry_pull.applied;
                 library_version = library_version.max(retry_pull.library_version);
@@ -554,18 +544,7 @@ pub fn run_full_zotero_sync_with_progress(
         rejected_writes = push_res.failed;
         first_write_error = push_res.error.clone();
         if push_res.conflicted {
-            if let Ok(post_pull) = pull_once(&PullContext {
-                db,
-                fs: &NativeFs,
-                http,
-                client: &svc.client,
-                user_id: uid,
-                ref_lib: Some(user_ref(uid)),
-                data_dir: svc.data_dir(),
-                files_config: Some(&files_cfg),
-                zotero_base: None,
-                now_iso: None,
-            }) {
+            if let Ok(post_pull) = pull_once(&pull_ctx) {
                 pulled_items += post_pull.applied;
                 library_version = library_version.max(post_pull.library_version);
             }
@@ -582,8 +561,7 @@ pub fn run_full_zotero_sync_with_progress(
     let webdav_address = cfg.webdav_url.as_deref().map(str::trim).filter(|s| !s.is_empty());
     // File access of the API key is about zotero.org's own file storage.
     let files_access = webdav_address.is_some() || status.account.files_access.unwrap_or(false);
-    // Uploading to WebDAV is not supported yet.
-    let can_upload = can_write && cfg.files == FilesMode::Sync && webdav_address.is_none();
+    let can_upload = can_write && cfg.files == FilesMode::Sync;
     let mut webdav_error = None;
     let mut webdav_storage = None;
     let mut webdav_files = None;
@@ -639,6 +617,26 @@ pub fn run_full_zotero_sync_with_progress(
             }),
         );
         files_too_large = job.too_large;
+    }
+
+    // Other computers learn about files on a WebDAV server from the items' new MD5 and time, which
+    // zotero.org would have recorded itself. Unsent ones stay queued for the next sync.
+    if webdav_files.is_some() && can_upload && pending_count(db, USER_LIBRARY).unwrap_or(0) > 0 {
+        let sent = push_once(&push_ctx).or_else(|e| {
+            if !is_precondition_failed(&e) {
+                return Err(e);
+            }
+            let pulled = pull_once(&pull_ctx)?;
+            pulled_items += pulled.applied;
+            library_version = library_version.max(pulled.library_version);
+            push_once(&push_ctx)
+        });
+        if let Err(e) = sent {
+            attachments.phase_errors.push(format!("Report uploaded files to zotero.org: {e}"));
+        }
+        if let Ok(versions) = web_versions(db, USER_LIBRARY) {
+            library_version = library_version.max(versions.pull).max(versions.write);
+        }
     }
 
     let webdav_note = webdav_error

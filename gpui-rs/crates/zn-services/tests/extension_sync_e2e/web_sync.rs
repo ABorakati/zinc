@@ -20,7 +20,9 @@
 //!   upload, read-only groups never receiving a write, rate-limit backoff/retry, partial batch
 //!   conflicts, annotation pull/push/delete, and snapshot ZIP extraction with traversal filtering.
 //!
-//! Not covered (out of scope for this file): WebDAV file storage and file conflict copies.
+//! The fake is also a WebDAV server (`/dav/`) for the tests that keep the files there.
+//!
+//! Not covered (out of scope for this file): file conflict copies.
 //!
 //! All libraries are throwaway temp libraries (`TempLibraryFixture::empty`); nothing leaves the
 //! machine: every API call is routed to the fake by path, whatever base URL the engine built.
@@ -234,6 +236,8 @@ struct State {
     inject_api_replies: Vec<(String, Reply)>,
     /// One-shot response headers `(path_substring, name, value)` added to matching 200 API replies.
     extra_api_headers: Vec<(String, String, String)>,
+    /// The WebDAV server: path to content. The folder `/dav/zotero/` always exists.
+    dav: BTreeMap<String, Vec<u8>>,
     log: Vec<Logged>,
 }
 
@@ -253,6 +257,7 @@ impl State {
             before_write: Vec::new(),
             inject_api_replies: Vec::new(),
             extra_api_headers: Vec::new(),
+            dav: BTreeMap::new(),
             log: Vec::new(),
         }
     }
@@ -471,6 +476,7 @@ fn route(st: &mut State, base: &str, req: &Req) -> Reply {
     match segs.as_slice() {
         ["blob", key] => blob(st, req, key),
         ["upload", upload_key] => upload(st, req, upload_key),
+        ["dav", "zotero", ..] => dav(st, req),
         _ => {
             if req.headers.get("zotero-api-key").map(String::as_str) != Some(API_KEY) {
                 return Reply::text(403, "Forbidden");
@@ -892,6 +898,43 @@ fn upload(st: &mut State, req: &Req, upload_key: &str) -> Reply {
     Reply::empty(201)
 }
 
+/// The WebDAV server. It must never see the API key.
+fn dav(st: &mut State, req: &Req) -> Reply {
+    if req.headers.contains_key("zotero-api-key") {
+        st.key_leaks.push(req.path.clone());
+    }
+    // ada:secret
+    if req.headers.get("authorization").map(String::as_str) != Some("Basic YWRhOnNlY3JldA==") {
+        return Reply::text(401, "Unauthorized");
+    }
+    match req.method.as_str() {
+        "PROPFIND" => {
+            let files: String = st
+                .dav
+                .keys()
+                .map(|path| format!("<d:response><d:href>{path}</d:href></d:response>"))
+                .collect();
+            Reply::text(207, &format!("<d:multistatus xmlns:d=\"DAV:\">{files}</d:multistatus>"))
+        }
+        "GET" => match st.dav.get(&req.path) {
+            Some(data) => Reply {
+                body: data.clone(),
+                ..Reply::empty(200)
+            },
+            None => Reply::text(404, "not found"),
+        },
+        "PUT" => {
+            st.dav.insert(req.path.clone(), req.body.clone());
+            Reply::empty(201)
+        }
+        "DELETE" => match st.dav.remove(&req.path) {
+            Some(_) => Reply::empty(204),
+            None => Reply::text(404, "not found"),
+        },
+        _ => Reply::text(405, "method not allowed"),
+    }
+}
+
 struct FakeZotero {
     base: String,
     state: Arc<Mutex<State>>,
@@ -1050,10 +1093,20 @@ struct Env {
 
 impl Env {
     fn new(label: &str) -> Self {
+        Self::on(label, FakeZotero::start())
+    }
+
+    /// Another computer: its own library, synced with the server at `base`.
+    fn second(label: &str, base: &str) -> Self {
+        let mut env = Self::new(label);
+        env.http = LocalHttp::new(base);
+        env
+    }
+
+    fn on(label: &str, fake: FakeZotero) -> Self {
         let fixture = TempLibraryFixture::empty(label).expect("create temp library");
         let db = fixture.open_db().expect("open temp library");
         let db_path = fixture.db_path_str().expect("db path").to_owned();
-        let fake = FakeZotero::start();
         let http = LocalHttp::new(&fake.base);
         Self {
             manager: ServicesManager::new(),
@@ -1983,6 +2036,85 @@ fn a_file_that_is_too_large_is_named_as_the_reason() {
     assert_eq!((summary.files_downloaded, summary.files_failed), (1, 1), "{summary:?}");
     assert_eq!(summary.files_too_large, 1);
     assert!(summary.message.contains("1 larger than 1 GB"), "{}", summary.message);
+}
+
+// =================================================================================================
+// My Library: files on a WebDAV server
+// =================================================================================================
+
+fn webdav_config(fake: &FakeZotero, password: &str) -> ZoteroSyncConfig {
+    ZoteroSyncConfig {
+        webdav_url: Some(format!("{}/dav", fake.base)),
+        webdav_user: Some("ada".to_owned()),
+        webdav_pass: Some(password.to_owned()),
+        ..sync_config()
+    }
+}
+
+#[test]
+fn two_computers_share_files_through_webdav() {
+    let one = Env::new("web-sync-webdav-one");
+    let two = Env::second("web-sync-webdav-two", &one.fake.base);
+    // WebDAV does not need the key's file access, which is about zotero.org's storage.
+    one.fake.with(|st| st.files_access = false);
+    let config = webdav_config(&one.fake, "secret");
+    let folder = one.fixture.dir.join("storage").join("ATTUP234");
+    fs::create_dir_all(&folder).expect("create the attachment folder");
+    let file_one = folder.join("draft.txt");
+    fs::write(&file_one, b"first draft").expect("write the draft");
+    create_local_item(
+        &one.db,
+        "PARENT01",
+        1,
+        json!({"itemType": "journalArticle", "title": "A paper with a draft"}),
+        "2026-05-01T09:00:00Z",
+    );
+    create_local_attachment(&one.db, "ATTUP234", "PARENT01", 1, "draft.txt", &file_one);
+
+    // One sync sends the items, the file, and what zotero.org has to know about the file.
+    let sent = one.sync_with(&config);
+    assert_eq!((sent.files_uploaded, sent.files_failed), (1, 0), "{sent:?}");
+    assert!(sent.attachment_errors.is_empty(), "{sent:?}");
+    let md5_on_server = |st: &mut State| st.user.items["ATTUP234"].1["md5"].clone();
+    assert_eq!(one.fake.with(md5_on_server), json!(md5_bytes(b"first draft")));
+    assert_eq!(count(&one.db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+
+    let received = two.sync_with(&config);
+    assert_eq!((received.files_downloaded, received.files_failed), (1, 0), "{received:?}");
+    let file_two = attachment_path(&two.db, "ATTUP234").expect("the downloaded file's path");
+    assert_eq!(fs::read(&file_two).expect("read it"), b"first draft");
+
+    // An edit on the second computer comes back to the first.
+    fs::write(&file_two, b"second draft").expect("edit the file");
+    assert_eq!(two.sync_with(&config).files_uploaded, 1);
+    assert_eq!(one.sync_with(&config).files_downloaded, 1);
+    assert_eq!(fs::read(&file_one).expect("read it"), b"second draft");
+
+    // Nothing is left to do, and zotero.org never got a file request or the server the key.
+    let mark = one.fake.log_len();
+    for env in [&one, &two] {
+        let idle = env.sync_with(&config);
+        assert_eq!((idle.files_uploaded, idle.files_downloaded, idle.pushed_items), (0, 0, 0), "{idle:?}");
+    }
+    assert!(one.fake.log_since(mark).iter().all(|l| !is_write(l) && l.req.method != "PUT"));
+    assert!(one.fake.log_since(0).iter().all(|l| !l.req.path.ends_with("/file")));
+    assert!(one.fake.with(|st| st.key_leaks.is_empty()));
+}
+
+#[test]
+fn a_webdav_server_that_refuses_the_login_is_named_and_items_still_sync() {
+    let env = Env::new("web-sync-webdav-login");
+    env.fake.with(|st| {
+        st.user.put_item("REM00001", json!({"title": "Remote"}));
+    });
+    let summary = env.sync_with(&webdav_config(&env.fake, "wrong"));
+    assert_eq!(summary.pulled_items, 1, "{summary:?}");
+    let error = summary.webdav_error.expect("the problem is reported");
+    assert!(error.contains("user name or password"), "{error}");
+    assert!(summary.message.contains(&error), "{}", summary.message);
+    let to_webdav = |l: &Logged| l.req.path.starts_with("/dav/");
+    assert_eq!(env.fake.log_since(0).iter().filter(|l| to_webdav(l)).count(), 1);
+    assert!(env.fake.log_since(0).iter().all(|l| !l.req.path.ends_with("/file")));
 }
 
 // =================================================================================================
