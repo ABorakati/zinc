@@ -17,5 +17,8 @@ zn-core-workspace-hack = { version = "0.1", path = "../zn-core-workspace-hack" }
 rusqlite.workspace = true
 memchr.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

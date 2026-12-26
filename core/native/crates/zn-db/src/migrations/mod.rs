@@ -1,6 +1,8 @@
 //! Versioned SQLite migrations (exact parity with `core/src/migrations/*`).
 //! Works over any `SqlBackend` (`RusqliteBackend` on desktop/connector-host and `WasmSqlBackend` on wasm32).
 
+#[cfg(not(target_arch = "wasm32"))]
+mod disk;
 pub mod search_text;
 
 use std::borrow::Cow;
@@ -1024,6 +1026,7 @@ pub fn migrate_with_progress(
     #[cfg(not(target_arch = "wasm32"))]
     {
         if (from > 0 || has_data(db)?) && !path.is_empty() && path != ":memory:" && std::path::Path::new(path).exists() {
+            disk::room_to_upgrade(db, path)?;
             on_progress(MigrationProgress::BackingUp {
                 from,
                 to: SCHEMA_HEAD,

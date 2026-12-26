@@ -2805,6 +2805,7 @@ dependencies = [
 name = "zn-db"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "memchr",
  "rusqlite",
  "serde",
