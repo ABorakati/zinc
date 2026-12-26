@@ -43,6 +43,14 @@ const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SYNC_BODY_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// How long a server may be silent while syncing before Zinc gives up on the connection.
+///
+/// This happened with a real library: a download stopped halfway, on a connection that stayed open
+/// but brought no more data. The server answered new requests in 0.2 s, but Zinc kept waiting for
+/// this one, because only the time for the whole file was limited (30 minutes).
+#[cfg(not(target_arch = "wasm32"))]
+const SYNC_SILENCE_LIMIT: Duration = Duration::from_secs(30);
+
 /// Synchronous `HttpBackend` powered by `ureq` 3.x.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
@@ -53,6 +61,8 @@ pub struct UreqHttpBackend {
     /// [`send_public_trusting`] with these hosts.
     public_only: Option<Trusted>,
     max_body_bytes: u64,
+    /// See [`UreqHttpBackend::with_silence_limit`].
+    silence_limit: Option<Duration>,
 }
 
 /// The local hosts a public-only backend still reaches: those the person named in Zinc.
@@ -208,6 +218,7 @@ impl UreqHttpBackend {
             user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
             public_only: None,
             max_body_bytes: MAX_RESPONSE_BODY_BYTES,
+            silence_limit: None,
         }
     }
 
@@ -234,6 +245,7 @@ impl UreqHttpBackend {
             user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
             public_only: Some(trusted),
             max_body_bytes: MAX_RESPONSE_BODY_BYTES,
+            silence_limit: None,
         }
     }
 
@@ -249,6 +261,39 @@ impl UreqHttpBackend {
             max_body_bytes: MAX_SYNC_BODY_BYTES,
             ..Self::new(0, Duration::from_secs(30))
         }
+        .with_silence_limit(SYNC_SILENCE_LIMIT)
+    }
+
+    /// Gives up on a request when the connection cannot be made in this time, or when no data moves
+    /// for this long. The time starts again whenever data moves, so a slow transfer is not cut off.
+    ///
+    /// Waiting for an answer is limited only for GET: after an upload, a server may be silent while
+    /// it stores the file.
+    pub fn with_silence_limit(mut self, limit: Duration) -> Self {
+        self.silence_limit = Some(limit);
+        self
+    }
+
+    /// The time limits of one request.
+    fn with_limits<B: ureq::AsSendBody>(
+        &self,
+        request: HttpCrateRequest<B>,
+        timeout_ms: Option<u64>,
+    ) -> HttpCrateRequest<B> {
+        let is_get = request.method() == Method::GET;
+        let mut config = self.agent.configure_request(request);
+        if let Some(ms) = timeout_ms {
+            config = config.timeout_global(Some(Duration::from_millis(ms)));
+        }
+        if let Some(limit) = self.silence_limit {
+            config = config
+                .timeout_connect(Some(limit))
+                .timeout_per_write(Some(limit));
+            if is_get {
+                config = config.timeout_per_read(Some(limit));
+            }
+        }
+        config.build()
     }
 
     /// Borrow the underlying `ureq::Agent`.
@@ -384,31 +429,15 @@ impl UreqHttpBackend {
             let http_req = builder
                 .body(body)
                 .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
-            let http_req = if let Some(ms) = req.timeout_ms {
-                self.agent
-                    .configure_request(http_req)
-                    .timeout_global(Some(Duration::from_millis(ms)))
-                    .build()
-            } else {
-                http_req
-            };
             self.agent
-                .run(http_req)
+                .run(self.with_limits(http_req, req.timeout_ms))
                 .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
         } else {
             let http_req = builder
                 .body(())
                 .map_err(|e| CoreError::Io(format!("failed to build HTTP request: {e}")))?;
-            let http_req = if let Some(ms) = req.timeout_ms {
-                self.agent
-                    .configure_request(http_req)
-                    .timeout_global(Some(Duration::from_millis(ms)))
-                    .build()
-            } else {
-                http_req
-            };
             self.agent
-                .run(http_req)
+                .run(self.with_limits(http_req, req.timeout_ms))
                 .map_err(|e| CoreError::Io(format!("HTTP request failed: {e}")))?
         };
 
@@ -526,6 +555,66 @@ mod tests {
         };
         assert_eq!(get(UreqHttpBackend::zotero_api()).expect("large file").body.len(), size);
         assert!(get(UreqHttpBackend::web()).is_err());
+    }
+
+    /// Answers one request with the head and `parts`, waiting `pause` before each part, and then
+    /// keeps the connection open for `silence` without sending anything.
+    fn serve_slowly(length: usize, parts: usize, pause: Duration, silence: Duration) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("connection");
+            let _ = socket.read(&mut [0; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+            for part in std::iter::once(head.into_bytes()).chain(vec![vec![0; 100]; parts]) {
+                std::thread::sleep(pause);
+                let _ = socket.write_all(&part);
+            }
+            std::thread::sleep(silence);
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    fn file_request(method: &str, url: String) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            url,
+            headers: BTreeMap::new(),
+            body: (method == "PUT").then(|| vec![0; 100]),
+            timeout_ms: Some(60_000),
+        }
+    }
+
+    /// What happened with a real library: the data stopped halfway through a file, the connection
+    /// stayed open, and Zinc waited for the 30 minutes that a whole file may take.
+    #[test]
+    fn a_download_that_stops_halfway_is_given_up_after_the_silence_limit() {
+        let backend = UreqHttpBackend::zotero_api().with_silence_limit(Duration::from_millis(500));
+        let url = serve_slowly(1000, 5, Duration::ZERO, Duration::from_secs(20));
+        let started = std::time::Instant::now();
+        assert!(backend.send(file_request("GET", url)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_slow_download_goes_on_while_data_arrives() {
+        let limit = Duration::from_millis(1000);
+        let backend = UreqHttpBackend::zotero_api().with_silence_limit(limit);
+        let url = serve_slowly(1000, 10, Duration::from_millis(200), Duration::ZERO);
+        let started = std::time::Instant::now();
+        let answer = backend.send(file_request("GET", url)).expect("the whole file");
+        assert_eq!(answer.body.len(), 1000);
+        assert!(started.elapsed() > limit, "it took longer than the limit");
+    }
+
+    #[test]
+    fn a_server_may_be_silent_while_it_stores_an_upload() {
+        let limit = Duration::from_millis(200);
+        let backend = UreqHttpBackend::zotero_api().with_silence_limit(limit);
+        let url = serve_slowly(0, 0, Duration::from_millis(1000), Duration::ZERO);
+        assert_eq!(backend.send(file_request("PUT", url)).expect("stored").status, 200);
     }
 
     #[test]

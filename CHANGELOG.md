@@ -18,6 +18,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **PDF text selection for plugins:** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.
 - **Sync settings are followed:** syncing with zotero.org ignored **Attachment files** and **Send changes to zotero.org** in Settings > Sync, and sent changes and files whenever the API key allowed it. It now does what the settings say. **Download only** is the default for attachment files, so choose **Download and upload** if you want Zinc to keep uploading files.
 - **Large attachment files sync:** syncing with zotero.org could not download files over 64 MB, and gave up on a file after 30 seconds.
+- **Downloads continue after a broken connection:** when an attachment file stopped arriving halfway while syncing, Zinc could wait a long time before it went on. It now goes on with the next file after 30 seconds without data.
 - **Connecting to zotero.org after importing from Zotero:** the first sync sent most imported items back to zotero.org and reported conflicts for items that were the same. Importing now queues only what Zotero had not sent yet.
 
 ## [0.9.3] - 2026-12-26
