@@ -2,7 +2,7 @@ use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use zn_base::error::CoreResult;
+use zn_base::error::{CoreError, CoreResult};
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 
 /// Connections that may fail in a row before the remaining files are left for the next sync.
@@ -28,6 +28,11 @@ impl<'a> ConnectionGuard<'a> {
     }
 }
 
+/// The server answered, with a file that is too large.
+fn is_answer(error: &CoreError) -> bool {
+    matches!(error, CoreError::Unsupported(_))
+}
+
 impl HttpBackend for ConnectionGuard<'_> {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let again = (req.method == "GET").then(|| req.clone());
@@ -37,7 +42,7 @@ impl HttpBackend for ConnectionGuard<'_> {
         match again {
             // A file that used up its whole time would not arrive in time the second time either.
             Some(req)
-                if result.is_err()
+                if result.as_ref().is_err_and(|e| !is_answer(e))
                     && !self.is_lost()
                     && time_for_file.is_none_or(|time| started.elapsed() < time) =>
             {
@@ -51,7 +56,7 @@ impl HttpBackend for ConnectionGuard<'_> {
 impl ConnectionGuard<'_> {
     fn send_once(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let result = self.inner.send(req);
-        if result.is_ok() {
+        if result.as_ref().map_or_else(is_answer, |_| true) {
             self.failed.store(0, Ordering::Relaxed);
         } else {
             self.failed.fetch_add(1, Ordering::Relaxed);
@@ -150,6 +155,24 @@ mod tests {
             .collect();
         assert_eq!(lost, [false, false, false, true]);
         assert!(http.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_is_not_a_failed_connection() {
+        struct TooLarge(AtomicUsize);
+        impl HttpBackend for TooLarge {
+            fn send(&self, _: HttpRequest) -> CoreResult<HttpResponse> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(CoreError::Unsupported("the file is larger than 1024 MB".to_owned()))
+            }
+        }
+        let http = TooLarge(AtomicUsize::new(0));
+        let guard = ConnectionGuard::new(&http);
+        for _ in 0..4 {
+            assert!(guard.send(download("https://dav.example.com/zotero/A.zip")).is_err());
+        }
+        assert!(!guard.is_lost());
+        assert_eq!(http.0.load(Ordering::Relaxed), 4, "no file is tried twice");
     }
 
     /// A server that stops halfway through the file on its first `dead` connections, without

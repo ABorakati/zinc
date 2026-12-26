@@ -241,9 +241,10 @@ pub(super) fn upload_to_webdav(
     // Not complete when the files were listed: either its archive is missing, or another computer
     // uploaded it since.
     if on_server.is_some() && !webdav.has(&a.key) {
-        on_server = match webdav.storage.download(ctx.http, &a.key)? {
-            Some(_) => webdav.storage.properties(ctx.http, &a.key)?,
-            None => None,
+        on_server = if webdav.storage.has_archive(ctx.http, &a.key)? {
+            webdav.storage.properties(ctx.http, &a.key)?
+        } else {
+            None
         };
     }
     match on_server {
@@ -589,8 +590,8 @@ mod tests {
             Some(FileProperties { mtime, md5: Some(md5.clone()) })
         );
         assert!(
-            !rig.dav.log.borrow().iter().any(|line| line.starts_with("GET") && line.ends_with(".zip")),
-            "nothing is downloaded to find out that the file is new"
+            !rig.dav.log.borrow().iter().any(|line| !line.starts_with("PUT") && line.ends_with(".zip")),
+            "the archive of a new file is not asked for"
         );
         assert_eq!(names_in(&rig.dav.file("PAPER234.zip").unwrap()), ["paper.txt"]);
         assert_eq!(rig.item_file("PAPER234"), (Some(md5), Some(mtime)));

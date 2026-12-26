@@ -21,6 +21,8 @@ const TEST_FILE: &str = "zotero-test-file.prop";
 const MISSING_TEST_FILE: &str = "nonexistent.prop";
 
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
+/// 5 minutes: the list of a large library has megabytes, and some servers take long to write it.
+const LISTING_TIMEOUT_MS: u64 = 300_000;
 /// 30 minutes.
 const DOWNLOAD_TIMEOUT_MS: u64 = 1_800_000;
 /// 10 minutes.
@@ -61,7 +63,9 @@ impl From<CoreError> for WebDavCheckError {
 pub fn plain_message(error: &CoreError) -> String {
     match error {
         CoreError::Http { message, .. } => message.clone(),
-        CoreError::Io(message) | CoreError::InvalidInput(message) => message.clone(),
+        CoreError::Io(message)
+        | CoreError::InvalidInput(message)
+        | CoreError::Unsupported(message) => message.clone(),
         other => other.to_string(),
     }
 }
@@ -83,8 +87,8 @@ impl fmt::Debug for WebDavStorage {
     }
 }
 
-/// The address of the `zotero` folder for what the person typed. Zotero always adds `zotero/` to
-/// the address in its settings; here an address that already ends in `/zotero` is kept.
+/// The address of the `zotero` folder for what the person typed. As in Zotero, `zotero/` is always
+/// added, so that the same address means the same folder in both programs.
 pub fn folder_address(address: &str) -> CoreResult<String> {
     let typed = address.trim();
     if typed.is_empty() {
@@ -127,10 +131,8 @@ pub fn folder_address(address: &str) -> CoreResult<String> {
         }
         folder.push('/');
     }
-    if path.rsplit('/').next() != Some(FOLDER) {
-        folder.push_str(FOLDER);
-        folder.push('/');
-    }
+    folder.push_str(FOLDER);
+    folder.push('/');
     Ok(folder)
 }
 
@@ -175,11 +177,13 @@ impl WebDavStorage {
             body,
             timeout_ms: Some(timeout_ms),
         })
-        .map_err(|e| {
-            CoreError::Io(format!(
+        .map_err(|e| match e {
+            // The server answered, but the file is too large.
+            CoreError::Unsupported(_) => e,
+            _ => CoreError::Io(format!(
                 "the WebDAV server could not be reached ({})",
                 plain_message(&e)
-            ))
+            )),
         })
     }
 
@@ -188,6 +192,7 @@ impl WebDavStorage {
         http: &dyn HttpBackend,
         url: &str,
         depth: &str,
+        timeout_ms: u64,
     ) -> CoreResult<HttpResponse> {
         self.send(
             http,
@@ -195,7 +200,7 @@ impl WebDavStorage {
             url,
             &[("Depth", depth), ("Content-Type", "text/xml; charset=utf-8")],
             Some(PROPFIND_BODY.to_vec()),
-            REQUEST_TIMEOUT_MS,
+            timeout_ms,
         )
     }
 
@@ -235,12 +240,12 @@ impl WebDavStorage {
     /// Checks that attachment files can be kept here: the login, the `zotero` folder, and writing,
     /// reading and deleting a small file in it. The same steps as Zotero's "Verify Server".
     pub fn check(&self, http: &dyn HttpBackend) -> Result<(), WebDavCheckError> {
-        let folder = self.propfind(http, &self.root, "0")?;
+        let folder = self.propfind(http, &self.root, "0", REQUEST_TIMEOUT_MS)?;
         match folder.status {
             207 => {}
             404 => {
                 let parent = parent_of(&self.root);
-                let res = self.propfind(http, parent, "0")?;
+                let res = self.propfind(http, parent, "0", REQUEST_TIMEOUT_MS)?;
                 return Err(match res.status {
                     207 => WebDavCheckError::FolderMissing(self.root.clone()),
                     404 => WebDavCheckError::Failed(format!("the folder {parent} does not exist")),
@@ -287,7 +292,7 @@ impl WebDavStorage {
 
     /// The attachments whose files are complete on the server: both `<KEY>.zip` and `<KEY>.prop`.
     pub fn stored_keys(&self, http: &dyn HttpBackend) -> CoreResult<HashSet<String>> {
-        let res = self.propfind(http, &self.root, "1")?;
+        let res = self.propfind(http, &self.root, "1", LISTING_TIMEOUT_MS)?;
         match res.status {
             207 => Ok(keys_in_listing(&res.body)),
             404 => Err(CoreError::http(
@@ -313,6 +318,17 @@ impl WebDavStorage {
             // Apache's mod_speling answers 300 for a missing file with a similar name.
             300 | 404 => Ok(None),
             _ => Err(refused("GET", &res)),
+        }
+    }
+
+    /// Whether the server has the zip archive of an attachment. Asks without downloading it.
+    pub fn has_archive(&self, http: &dyn HttpBackend, key: &str) -> CoreResult<bool> {
+        let url = format!("{}{key}.zip", self.root);
+        let res = self.propfind(http, &url, "0", REQUEST_TIMEOUT_MS)?;
+        match res.status {
+            207 => Ok(true),
+            300 | 404 => Ok(false),
+            _ => Err(refused("PROPFIND", &res)),
         }
     }
 
@@ -515,7 +531,10 @@ pub(crate) mod fake {
                 status
             } else {
                 match req.method.as_str() {
-                    "PROPFIND" if self.folders.borrow().contains(&path) => {
+                    "PROPFIND"
+                        if self.folders.borrow().contains(&path)
+                            || self.files.borrow().contains_key(&path) =>
+                    {
                         body = self.listing(&path, &req.headers["Depth"]);
                         207
                     }
@@ -562,8 +581,8 @@ mod tests {
         for (typed, folder) in [
             ("https://dav.example/files/ada", "https://dav.example/files/ada/zotero/"),
             (" https://dav.example/files/ada/ ", "https://dav.example/files/ada/zotero/"),
-            ("https://dav.example/files/ada/zotero/", "https://dav.example/files/ada/zotero/"),
-            ("https://dav.example/zotero/zotero", "https://dav.example/zotero/zotero/"),
+            ("https://dav.example/files/ada/zotero/", "https://dav.example/files/ada/zotero/zotero/"),
+            ("https://dav.example/zotero", "https://dav.example/zotero/zotero/"),
             ("https://dav.example/myzotero", "https://dav.example/myzotero/zotero/"),
             ("dav.example:8443", "https://dav.example:8443/zotero/"),
             ("HTTP://nas.local/dav", "http://nas.local/dav/zotero/"),
@@ -671,21 +690,48 @@ mod tests {
     }
 
     #[test]
-    fn a_large_upload_gets_more_time() {
+    fn a_large_upload_and_the_list_of_files_get_more_time() {
         struct Times(std::cell::RefCell<Vec<Option<u64>>>);
         impl HttpBackend for Times {
             fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
-                if req.method == "PUT" {
-                    self.0.borrow_mut().push(req.timeout_ms);
-                }
-                Ok(HttpResponse { status: 201, headers: BTreeMap::new(), body: Vec::new() })
+                self.0.borrow_mut().push(req.timeout_ms);
+                let status = if req.method == "PUT" { 201 } else { 207 };
+                Ok(HttpResponse { status, headers: BTreeMap::new(), body: Vec::new() })
             }
         }
         let http = Times(std::cell::RefCell::default());
         let storage = FakeDav::storage();
         storage.put(&http, "A.zip", "application/zip", vec![0; 1_000]).unwrap();
         storage.put(&http, "B.zip", "application/zip", vec![0; 20_000_000]).unwrap();
-        assert_eq!(*http.0.borrow(), [Some(600_000), Some(800_000)]);
+        storage.stored_keys(&http).unwrap();
+        assert_eq!(*http.0.borrow(), [Some(600_000), Some(800_000), Some(300_000)]);
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_is_not_an_unreachable_server() {
+        struct TooLarge;
+        impl HttpBackend for TooLarge {
+            fn send(&self, _: HttpRequest) -> CoreResult<HttpResponse> {
+                Err(CoreError::Unsupported("the file is larger than 1024 MB".to_owned()))
+            }
+        }
+        let error = FakeDav::storage().download(&TooLarge, "ABCD2345").unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)));
+        assert_eq!(plain_message(&error), "the file is larger than 1024 MB");
+    }
+
+    #[test]
+    fn asking_for_an_archive_does_not_download_it() {
+        let dav = FakeDav::new();
+        dav.put_file("ABCD2345.zip", b"zip");
+        let storage = FakeDav::storage();
+        assert!(storage.has_archive(&dav, "ABCD2345").unwrap());
+        assert!(!storage.has_archive(&dav, "MISSING1").unwrap());
+        assert!(dav.log.borrow().iter().all(|line| line.starts_with("PROPFIND")));
+        dav.refuse
+            .borrow_mut()
+            .insert("PROPFIND /files/ada/zotero/ABCD2345.zip".to_owned(), 500);
+        assert!(storage.has_archive(&dav, "ABCD2345").is_err());
     }
 
     #[test]

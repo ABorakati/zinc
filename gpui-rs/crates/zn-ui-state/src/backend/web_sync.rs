@@ -545,20 +545,17 @@ mod native {
     }
 
     /// The part of a URL after the host, without query or fragment.
-    fn request_path(url: &str) -> &str {
-        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        let path = rest.find('/').map_or("", |i| &rest[i..]);
-        path.split(['?', '#']).next().unwrap_or("")
-    }
-
     /// Which phase a request belongs to: account check, library data by method, attachment files
-    /// (the `/file` endpoints, any file host Zotero redirects to, and a WebDAV server), or the list
-    /// of the files a WebDAV server holds.
+    /// (the `/file` endpoints and every other server), or the list of the files a WebDAV server holds.
     pub(super) fn classify_request(method: &str, url: &str) -> WebSyncPhase {
-        if method.eq_ignore_ascii_case("PROPFIND") {
+        if method.eq_ignore_ascii_case("PROPFIND") && url.ends_with('/') {
             return WebSyncPhase::CheckingStorage;
         }
-        let path = request_path(url);
+        // A folder on another server can have any name, such as `users`.
+        let Some(path) = url.strip_prefix(&zn_sync::websync::client::api_base()).filter(|rest| rest.starts_with('/')) else {
+            return WebSyncPhase::Files;
+        };
+        let path = path.split(['?', '#']).next().unwrap_or("");
         let mut segments = path.split('/').filter(|s| !s.is_empty());
         match segments.next() {
             Some("keys") => WebSyncPhase::CheckingAccount,
@@ -1018,6 +1015,9 @@ mod native {
                 ("POST", format!("{api}/users/42/items/ABCD1234/file"), WebSyncPhase::Files),
                 ("POST", "https://files.example.com/upload".to_owned(), WebSyncPhase::Files),
                 ("PROPFIND", "https://dav.example.com/zotero/".to_owned(), WebSyncPhase::CheckingStorage),
+                ("PROPFIND", "https://dav.example.com/zotero/A.zip".to_owned(), WebSyncPhase::Files),
+                ("GET", "https://dav.example.com/users/ada/zotero/A.zip".to_owned(), WebSyncPhase::Files),
+                ("PUT", "https://dav.example.com/groups/zotero/A.zip".to_owned(), WebSyncPhase::Files),
             ];
             for (method, url, want) in cases {
                 assert_eq!(classify_request(method, &url), want, "{method} {url}");
