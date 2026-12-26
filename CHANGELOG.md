@@ -18,6 +18,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Relate Selected:** relating thousands of papers could stop Zinc for good. It now works for up to 100 papers at a time and says so. Undo removes only the links that the action added.
 - **Small changes in a large library:** starring, tagging or filing a paper no longer rebuilds its search entry.
 - **AI search and long PDFs:** preparing long PDFs for AI search now stays on the graphics card. Before, it failed there, and AI search used the slower processor until you restarted Zinc.
+- **Upgrade backups:** starting an unfinished library upgrade again no longer removes the backups from earlier upgrades.
 
 ## [0.9.2] - 2026-12-25
 

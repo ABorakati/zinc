@@ -954,10 +954,22 @@ fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str,
     }
 
     // Rotate backups matching `<stem>.backup-v<d>-to-v<d>-<stamp>.sqlite` (never `.partial`).
+    //
+    // One backup per upgrade: the new, complete copy replaces those that earlier, unfinished
+    // starts of the same upgrade left, so starting again never pushes out the backup of another
+    // upgrade. (Whether the library changed since an older copy cannot be told cheaply.)
+    let same_upgrade = format!("{prefix}{from}-to-v{to}-");
     if let Ok(entries) = std::fs::read_dir(dir) {
         let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with(&same_upgrade)
+                && fname.ends_with(".sqlite")
+                && entry.path() != out
+            {
+                let _ = std::fs::remove_file(entry.path());
+                continue;
+            }
             if let Some(rest) = fname.strip_prefix(&prefix)
                 && let Some(body) = rest.strip_suffix(".sqlite")
                 && let Some((_, after_to)) = body.split_once("-to-v")
@@ -1633,6 +1645,73 @@ mod tests {
         db.execute_batch("DELETE FROM item_tags WHERE tag = 'Shared'")
             .unwrap();
         assert_eq!(indexed_tags(&db), ["Solo"]);
+    }
+
+    #[test]
+    fn starting_the_same_upgrade_again_keeps_the_backups_of_other_upgrades() {
+        use zn_base::traits::SqlRow;
+
+        /// Fails where an upgrade records its new version: after the backup, so the start counts.
+        struct CutOff<'a>(&'a dyn SqlBackend);
+        impl SqlBackend for CutOff<'_> {
+            fn query_rows(&self, sql: &str, params: &[SqlValue]) -> CoreResult<Vec<SqlRow>> {
+                self.0.query_rows(sql, params)
+            }
+            fn execute(&self, sql: &str, params: &[SqlValue]) -> CoreResult<usize> {
+                if sql.starts_with("INSERT INTO meta(name, value) VALUES('schema_version'") {
+                    return Err(CoreError::Sql("cut off".to_owned()));
+                }
+                self.0.execute(sql, params)
+            }
+            fn execute_batch(&self, sql: &str) -> CoreResult<()> {
+                self.0.execute_batch(sql)
+            }
+            fn last_insert_rowid(&self) -> CoreResult<i64> {
+                self.0.last_insert_rowid()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("zn-backup-rotation-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.sqlite");
+        let path = path.to_str().unwrap();
+        let db = RusqliteBackend::open_file(path).unwrap();
+        for id in 1..=8 {
+            run_migration(id, &db).unwrap();
+        }
+        db.execute_batch("INSERT INTO meta(name, value) VALUES('schema_version', '8')")
+            .unwrap();
+        insert_top_item(&db, "BOOK0001", "A book", "{}");
+        // An earlier upgrade's backup, older than everything the retries write.
+        let older = "library.backup-v7-to-v8-20200101-000000-000.sqlite";
+        std::fs::write(dir.join(older), b"older upgrade").unwrap();
+
+        let at = |second: u32| MigrateOptions {
+            backup_stamp: Some(format!("20260101-00000{second}-000")),
+            ..Default::default()
+        };
+        for second in 1..=3 {
+            migrate(&CutOff(&db), path, at(second)).unwrap_err();
+        }
+        assert_eq!(read_schema_version(&db).unwrap(), 8);
+        migrate(&db, path, at(4)).unwrap();
+
+        let mut backups: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".backup-"))
+            .collect();
+        backups.sort();
+        assert_eq!(
+            backups,
+            [
+                older.to_owned(),
+                format!("library.backup-v8-to-v{SCHEMA_HEAD}-20260101-000004-000.sqlite"),
+            ]
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
