@@ -11,6 +11,7 @@ pub mod integrations;
 pub mod listen_sockets;
 pub mod local_auth;
 mod prompts;
+pub mod terminal_command;
 pub mod zotero_compat;
 
 #[cfg(not(target_arch = "wasm32"))]

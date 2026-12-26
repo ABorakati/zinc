@@ -1,30 +1,32 @@
 # Command line (`zinc`)
 
-Type `zinc` in a terminal or a script to search and change your Zinc library. The command comes with Zinc from version 0.9.3, and works whether Zinc is open or closed.
+Type `zinc` in a terminal or a script to search and change your Zinc library. It is an option, like the connection for AI assistants, and works whether Zinc is open or closed.
 
-It is not a separate app. It has no window or settings, and it passes each command to Zinc, which does the work. The commands are the same tools that AI assistants get ([MCP for AI agents](mcp.md)), including those added by your [plugins](plugins.md).
+It is not a separate app. It has no window, and it passes each command to Zinc, which does the work. The commands are the same tools that AI assistants get ([MCP for AI agents](mcp.md)), including those added by your [plugins](plugins.md).
 
 Commands such as `add-items`, `update-item` and `trash-item` change your library at once, without asking. Try them on a copy first if you are writing a script (see [Another library](#another-library)).
 
-## Getting the command
+## Add the command
 
-Zinc adds it for you. Open a new terminal afterwards, because terminals that are already open do not notice it.
+1. Open **Settings > Integrations > AI Tools** and click **Add command** under **Command line**. The first-run screen offers it too.
+2. Open a new terminal. Terminals that are already open do not notice the command.
 
-| How you installed Zinc | When `zinc` is added |
+**Remove command** in the same place takes it away. If you already have `zinc` from version 0.9.3, it keeps working. In version 0.9.3 there is no switch: that version adds the command by itself.
+
+| System | What Zinc changes |
 | --- | --- |
-| Windows installer | When you install or update Zinc. Uninstalling Zinc removes it |
-| macOS `.pkg` or Homebrew | When you install Zinc |
-| macOS `.zip`, or an update from inside Zinc | When Zinc starts, if macOS allows it without a password |
-| Linux AppImage or `.tar.gz` | When Zinc starts, as a link in `~/.local/bin` |
-| Windows portable ZIP | Not added. Use `current\bin\zinc.exe` in the unzipped folder |
+| Windows | Adds Zinc's `bin` folder to your `PATH` (the list of folders where Windows looks for commands). Uninstalling Zinc removes it |
+| macOS | Makes a link in `/usr/local/bin` or `/opt/homebrew/bin`. macOS may ask for your password. Homebrew adds the command itself when you install Zinc with it |
+| Linux AppImage or `.tar.gz` | Makes a link in `~/.local/bin` |
 
-If a terminal does not find `zinc`:
+If a terminal does not find `zinc` afterwards:
 
-- **Windows:** sign out of Windows and in again. Zinc does not add the command if your `PATH` (the list of folders where Windows looks for commands) is already very long, because Windows can then ignore all of it. You can run it with its full path instead: `& "$env:LOCALAPPDATA\Zinc\current\bin\zinc.exe" --help`
-- **macOS:** make the link yourself. This asks for your password: `sudo mkdir -p /usr/local/bin && sudo ln -s /Applications/Zinc.app/Contents/MacOS/zinc /usr/local/bin/zinc`
+- **Windows:** sign out of Windows and in again.
 - **Linux:** sign out and in again. Some systems use `~/.local/bin` only after that. If yours never does, add the folder to your `PATH`.
 
-If another program called `zinc` is already there, Zinc leaves it alone on macOS and Linux. When you remove Zinc from a Mac or Linux computer by hand, delete the link as well.
+If your Windows `PATH` is already very long, Zinc does not add to it and says so, because Windows can then ignore all of it. You can always use the full path instead: `& "$env:LOCALAPPDATA\Zinc\current\bin\zinc.exe" --help`
+
+If another program called `zinc` is already there, Zinc leaves it alone on macOS and Linux. Remove the command before you delete Zinc from a Mac or Linux computer, or delete the link by hand.
 
 ## Find the right command
 

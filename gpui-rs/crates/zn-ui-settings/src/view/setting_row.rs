@@ -2,6 +2,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::BaseDirMode;
+use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_ui_state::{CardDensity, CardTileMode, SyncConflictChoice};
 
 use crate::controls::{choice_dropdown, choice_dropdown_str, setting_row_block};
@@ -50,6 +51,54 @@ fn cite_picker_command_row(state: Entity<AppState>, theme: &ThemeTokens) -> Div 
                 });
             }),
         )
+}
+
+/// Adds or removes the `zinc` command. A copy of Zinc without one, such as a build from source,
+/// says so.
+fn terminal_command_control(
+    command: TerminalCommand,
+    busy: bool,
+    state: &Entity<AppState>,
+    theme: &ThemeTokens,
+) -> AnyElement {
+    let (badge, tone) = match command {
+        TerminalCommand::On => ("On", BadgeTone::Success),
+        TerminalCommand::Off => ("Off", BadgeTone::Muted),
+        TerminalCommand::Unavailable if cfg!(target_arch = "wasm32") => {
+            ("Desktop only", BadgeTone::Muted)
+        }
+        TerminalCommand::Unavailable => ("Not in this copy", BadgeTone::Muted),
+    };
+    let control = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(status_badge(badge, tone, theme));
+    #[cfg(not(target_arch = "wasm32"))]
+    if command != TerminalCommand::Unavailable {
+        let on = command == TerminalCommand::On;
+        let state = state.clone();
+        return control
+            .child(
+                button(
+                    "settings-terminal-command",
+                    if on { "Remove command" } else { "Add command" },
+                    Some(if on { "trash-2" } else { "plus" }),
+                    ButtonVariant::Outline,
+                    26.,
+                    theme,
+                )
+                .debug_selector(|| "settings-terminal-command".into())
+                .when(busy, |d| d.opacity(0.55))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |st, cx| st.set_terminal_command(!on, cx));
+                }),
+            )
+            .into_any_element();
+    }
+    let _ = (busy, state);
+    control.into_any_element()
 }
 
 fn empty_setting_row(meta: &'static SettingMeta, last: bool, theme: &ThemeTokens) -> Div {
@@ -2898,6 +2947,15 @@ impl SettingsView {
                 theme,
                 cx,
             ),
+            "integrations.terminal_command" => {
+                let ctrl = terminal_command_control(
+                    snap.terminal_command,
+                    snap.integrations_busy.is_some(),
+                    &state,
+                    theme,
+                );
+                setting_row(meta.label, meta.description, last, ctrl, theme)
+            }
 
             // ======================== SHORTCUTS ========================
             "shortcuts.reference" => {

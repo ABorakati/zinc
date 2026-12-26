@@ -143,7 +143,7 @@ cat > "$APPDIR/AppRun" <<'EOF'
 HERE="$(dirname "$(readlink -f "$0")")"
 export ZN_VENDOR_DIR="$HERE/usr/share/zinc/vendor"
 export LD_LIBRARY_PATH="$HERE/usr/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Started through a link called `zinc`: the command line (zn-gpui-app's command_link.rs).
+# Started through a link called `zinc`: the command line (zn-engine-ctl's terminal_command.rs).
 if [ "$(basename "${ARGV0:-}")" = zinc ] && [ "$(basename "${APPIMAGE:-}")" != zinc ]; then
   exec "$HERE/usr/bin/zinc" "$@"
 fi

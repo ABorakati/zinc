@@ -83,7 +83,7 @@ Zinc has a built-in connection for AI assistants (an MCP server with **26 built-
 
 ### Zinc on the command line
 
-From version 0.9.3, type `zinc` in a terminal or a script to use the same tools. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
+Prefer a terminal to an AI assistant? Add the `zinc` command in **Settings > Integrations > AI Tools** and use the same tools yourself, also in scripts. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
 
 ### Still your Zotero library
 
@@ -351,7 +351,7 @@ Full benchmarks, API examples, and parity documentation live in **[ABorakati/cit
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
 | Local API for other programs | ✅ | ✅ | Zotero 10: read-only Local Web API v3 on port 23119 (off by default). Zinc: serves the same Zotero 10 Local Web API v3 (`/api/users/0/...`, `/api/groups/...`) on port 23119 (on by default, toggle in Settings > Integrations) plus Zinc's own HTTP API on port 23120. |
 | MCP server for AI agents | ❌ | ✅ | 26 built-in tools in the core (including `add_items`, `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`), plus a server in the Word add-in. No MCP server was found in the Zotero 10 install. |
-| Command line | ❌ | ✅ | `zinc` (from 0.9.3) runs the same tools from a terminal, with Zinc open or closed. |
+| Command line | ❌ | ✅ | `zinc` (optional) runs the same tools from a terminal, with Zinc open or closed. |
 
 ## Install
 

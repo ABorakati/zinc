@@ -6,7 +6,8 @@
 //!    `citeproc-js` (with inline one-click Download / Remove), or `Hayagriva` quick preview.
 //! 3. **Browser & Word Processor Connectors** — set up the Zinc Browser Connector / official
 //!    Zotero Connector (`:23119`), Microsoft Word add-in (Windows), LibreOffice Writer &
-//!    WordCraft (`:23116`), and the Floating Citation Picker for LaTeX / Markdown / RTF.
+//!    WordCraft (`:23116`), the Floating Citation Picker for LaTeX / Markdown / RTF, and the
+//!    `zinc` terminal command.
 //! 4. **Sync & Sign In (Optional)** — connect a Zotero.org account (via browser OAuth or API
 //!    key) or stay 100% local and open the library.
 //!
@@ -20,6 +21,7 @@ use gpui::{
     ParentElement, PathPromptOptions, Role, SharedString, Stateful, StatefulInteractiveElement,
     Styled, WeakEntity, div, px,
 };
+use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_ui_state::backend::first_run;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_state::CiteprocJsSource;
@@ -854,11 +856,13 @@ fn render_step_connectors(
     theme: &ThemeTokens,
     cx: &mut Context<OverlayHostView>,
 ) -> Div {
-    let (int_status, busy, zotero_port, wp_port) = {
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+    let (int_status, busy, terminal, zotero_port, wp_port) = {
         let st = host.state.read(cx);
         (
             st.integrations_status.clone(),
             st.integrations_busy.clone(),
+            st.terminal_command,
             st.service_status.zotero_port_state,
             st.service_status.word_processor_port_state,
         )
@@ -1084,6 +1088,39 @@ fn render_step_connectors(
         );
     }
 
+    // 5. AI assistants, and the same tools in a terminal
+    #[cfg(target_arch = "wasm32")]
+    let ai_actions: Option<Div> = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ai_actions = (terminal != TerminalCommand::Unavailable).then(|| {
+        let on = terminal == TerminalCommand::On;
+        div().flex().pl(px(44.)).child(
+            button(
+                "first-run-terminal-command",
+                if on {
+                    "Remove the zinc Command"
+                } else {
+                    "Add the zinc Command"
+                },
+                Some("terminal"),
+                ButtonVariant::Outline,
+                26.,
+                theme,
+            )
+            .debug_selector(|| "first-run-terminal-command".to_owned())
+            .when(any_busy, |d| d.opacity(0.55))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.state
+                    .update(cx, |st, cx| st.set_terminal_command(!on, cx));
+            })),
+        )
+    });
+    let (ai_badge, ai_tone) = if terminal == TerminalCommand::On {
+        ("Command Added", PillTone::Success)
+    } else {
+        ("Optional", PillTone::Neutral)
+    };
+
     div()
         .flex()
         .flex_col()
@@ -1129,6 +1166,16 @@ fn render_step_connectors(
             lo_tone,
             "Connects automatically over port 23116 with the official Zotero LibreOffice plugin and WordCraft — or scan .docx/.odt files directly with Watch-on-Save.",
             None,
+            theme,
+        ))
+        .child(connector_card(
+            "first-run-connector-ai",
+            "terminal",
+            "AI Assistants & Command Line",
+            ai_badge,
+            ai_tone,
+            "Let Claude, ChatGPT or another assistant work with your library: set it up in Settings > Integrations > AI Tools. Or use the same tools yourself by typing zinc in a terminal.",
+            ai_actions,
             theme,
         ))
 }

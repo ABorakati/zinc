@@ -131,6 +131,7 @@ fn first_run_wizard_walks_through_all_four_steps_and_persists_engine(cx: &mut Te
         "first-run-connector-word",
         "first-run-connector-libreoffice",
         "first-run-connector-universal",
+        "first-run-connector-ai",
         "first-run-get-extension",
         "first-run-next",
     ] {

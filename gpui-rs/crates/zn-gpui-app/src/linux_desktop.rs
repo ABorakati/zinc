@@ -184,9 +184,8 @@ pub fn ensure_desktop_integration_in(
     })
 }
 
-/// Whether `ZN_SKIP_DESKTOP_INTEGRATION` asks to leave the user's desktop and `PATH` alone.
-#[cfg(unix)]
-pub(crate) fn skipped_by_env() -> bool {
+/// Whether `ZN_SKIP_DESKTOP_INTEGRATION` asks to leave the user's desktop alone.
+fn skipped_by_env() -> bool {
     should_skip_for_env_value(std::env::var("ZN_SKIP_DESKTOP_INTEGRATION").ok().as_deref())
 }
 

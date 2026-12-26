@@ -1440,6 +1440,14 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
             "stdio", "http", "server", "integration",
         ],
     },
+    SettingMeta {
+        id: "integrations.terminal_command",
+        section: SectionId::Integrations,
+        group: Some("AI Tools (MCP)"),
+        label: "Command line",
+        description: Some("Use the same tools yourself, without an AI assistant: type zinc in a terminal, with Zinc open or closed."),
+        keywords: &["terminal", "cli", "zinc command", "path", "script", "shell", "powershell"],
+    },
     // ---- Shortcuts
     SettingMeta {
         id: "shortcuts.reference",

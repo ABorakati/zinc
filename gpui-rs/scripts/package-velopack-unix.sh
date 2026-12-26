@@ -303,35 +303,6 @@ EOF
   "$VPK_BIN" "${PACK_ARGS[@]}"
   rm -rf "$META_DIR"
 
-  # Let the installer, which runs as an administrator, make the `zinc` command. Another
-  # program's `zinc` stays; an install for one person only fails here and changes nothing.
-  for pkg in "$OUT_DIR"/*.pkg; do
-    if [ -n "$SIGN_IDENTITY" ] && pkgutil --check-signature "$pkg" >/dev/null 2>&1; then
-      echo "Error: $pkg is signed, and adding the zinc command would break that" >&2
-      exit 1
-    fi
-    PKG_TMP="$GPUI_RS_ROOT/dist/velopack-pkg-tmp"
-    rm -rf "$PKG_TMP"
-    pkgutil --expand "$pkg" "$PKG_TMP"
-    POSTINSTALL="$(ls "$PKG_TMP"/*.pkg/Scripts/postinstall)"
-    { head -n 1 "$POSTINSTALL"; cat <<'EOF'; tail -n +2 "$POSTINSTALL"; } > "$POSTINSTALL.new"
-link=/usr/local/bin/zinc
-case "$(readlink "$link" 2>/dev/null)" in
-  */Zinc.app/Contents/MacOS/zinc) rm -f "$link" ;;
-esac
-if [ ! -e "$link" ] && [ ! -L "$link" ]; then
-  mkdir -p /usr/local/bin && ln -s "$2/Zinc.app/Contents/MacOS/zinc" "$link"
-fi 2>/dev/null
-EOF
-    mv "$POSTINSTALL.new" "$POSTINSTALL"
-    chmod 755 "$POSTINSTALL"
-    sh -n "$POSTINSTALL"
-    rm -f "$pkg"
-    pkgutil --flatten "$PKG_TMP" "$pkg"
-    rm -rf "$PKG_TMP"
-    echo "[package-velopack] The installer adds the zinc command: $pkg"
-  done
-
   # Ensure any bundled .app inside portable zip archives carries an ad-hoc signature when unsigned
   # so macOS on Apple Silicon does not reject it on launch.
   if [ -z "$SIGN_IDENTITY" ] && command -v codesign >/dev/null 2>&1; then
@@ -502,7 +473,7 @@ EOF
 
   cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
-# Started through a link called `zinc`: the command line (zn-gpui-app's command_link.rs).
+# Started through a link called `zinc`: the command line (zn-engine-ctl's terminal_command.rs).
 if [ "$(basename "${ARGV0:-}")" = zinc ] && [ "$(basename "${APPIMAGE:-}")" != zinc ]; then
   HERE="$(dirname "$(readlink -f "$0")")"
   export LD_LIBRARY_PATH="${HERE}/usr/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

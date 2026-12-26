@@ -1,15 +1,54 @@
-//! Makes the `zinc` command (`zn-cli`) work in a terminal without its full path.
+//! The `zinc` command (`zn-cli`) in a terminal: an option, like the MCP server it uses.
 //!
-//! - **Windows**: the Velopack hooks put the `bin` folder of the installed Zinc on the user's
-//!   `PATH`, and take it off again when Zinc is uninstalled.
-//! - **macOS and Linux**: every start makes sure that a link to it is in a folder of the usual
-//!   `PATH`. The macOS installer package and Homebrew make that link themselves.
+//! - **Windows**: the `bin` folder of this Zinc on the user's `PATH`. Uninstalling Zinc takes it off.
+//! - **macOS and Linux**: a link in a folder of the usual `PATH`. Homebrew makes one itself.
 //!
 //! A `PATH` that cannot be read exactly is never written, and another program's `zinc` is never
 //! replaced.
 
 #[cfg(windows)]
-pub use user_path::{add_to_user_path, remove_from_user_path};
+use std::path::PathBuf;
+
+/// Whether `zinc` works in a terminal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TerminalCommand {
+    /// This copy of Zinc has none: a build from source, or the browser edition.
+    #[default]
+    Unavailable,
+    Off,
+    On,
+}
+
+#[cfg(windows)]
+pub use user_path::remove_from_user_path;
+
+/// The folder to put on the `PATH`: `bin` beside the program.
+#[cfg(windows)]
+fn bin_folder() -> Option<PathBuf> {
+    let bin = std::env::current_exe().ok()?.with_file_name("bin");
+    bin.join("zinc.exe").is_file().then_some(bin)
+}
+
+#[cfg(windows)]
+pub fn status() -> TerminalCommand {
+    match bin_folder().map(|bin| user_path::is_on_user_path(&bin)) {
+        None => TerminalCommand::Unavailable,
+        Some(Ok(true)) => TerminalCommand::On,
+        Some(_) => TerminalCommand::Off,
+    }
+}
+
+/// Adds the command, or takes it away.
+#[cfg(windows)]
+pub fn set(on: bool) -> Result<(), String> {
+    let bin = bin_folder().ok_or("This copy of Zinc has no zinc command.")?;
+    let done = if on {
+        user_path::add_to_user_path(&bin)
+    } else {
+        user_path::remove_from_user_path(&bin)
+    };
+    done.map(|_| ()).map_err(|e| e.to_string())
+}
 
 #[cfg(windows)]
 mod user_path {
@@ -38,7 +77,7 @@ mod user_path {
             let total = chars(&system) + 1 + chars(&new);
             if total > MAX_PATH_CHARS {
                 return Err(io::Error::other(format!(
-                    "PATH would be {total} characters long, and Windows may then ignore it"
+                    "Your PATH would be {total} characters long, and Windows may then ignore all of it. Remove entries you no longer need first."
                 )));
             }
             Ok(Some(new))
@@ -47,6 +86,11 @@ mod user_path {
             registry::tell_other_programs();
         }
         Ok(changed)
+    }
+
+    pub fn is_on_user_path(dir: &Path) -> io::Result<bool> {
+        let path = registry::read(registry::CURRENT_USER, USER_KEY)?;
+        Ok(path.is_some_and(|(path, _)| adding(&path, &dir.to_string_lossy()).is_none()))
     }
 
     /// Take `dir` off the user's `PATH`. `Ok(false)`: it was not there.
@@ -392,33 +436,197 @@ mod user_path {
     }
 }
 
-#[cfg(unix)]
-pub use link::ensure_command_link;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+pub use link::{refresh_on_startup, set, status};
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 mod link {
     use std::io;
     use std::path::{Path, PathBuf};
 
-    /// Put a link to this copy's `zinc` where a terminal finds it. Does nothing for a build from
-    /// source, a test run or a `.deb`, whose files are on the `PATH` already.
-    pub fn ensure_command_link() {
-        if crate::linux_desktop::skipped_by_env()
-            || zn_ui_theme::platform::config_dir_override().is_some()
-        {
-            return;
+    use zn_base::util::library_location::settings_dir;
+    use zn_base::util::platform_dirs::DirInput;
+
+    use super::TerminalCommand;
+
+    /// Where a link may be, and what it points at.
+    struct Place {
+        target: PathBuf,
+        folders: Vec<PathBuf>,
+        /// Holds the target of the last link made here, to know it again after Zinc moved.
+        record: PathBuf,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Found {
+        Nothing,
+        /// Zinc's link, and whether it points at this copy.
+        Ours {
+            current: bool,
+        },
+        /// Another program's command.
+        Theirs,
+    }
+
+    pub fn status() -> TerminalCommand {
+        Place::here().map_or(TerminalCommand::Unavailable, |place| place.status())
+    }
+
+    /// Adds the command, or takes it away.
+    pub fn set(on: bool) -> Result<(), String> {
+        let place = Place::here().ok_or("This copy of Zinc has no zinc command.")?;
+        if on { place.add() } else { place.remove() }
+    }
+
+    /// Corrects the link of a person who has one, after Zinc moved. An AppImage gets a new name
+    /// with every download.
+    pub fn refresh_on_startup() {
+        if let Some(place) = Place::here() {
+            place.refresh();
         }
-        let Some((target, folders)) = target_and_folders() else {
-            return;
-        };
-        let record = zn_ui_theme::platform::app_config_dir().join("command-link");
-        for folder in folders {
-            match ensure_in(&folder, &target, &record) {
-                Ok(true) => return,
-                Ok(false) => {}
-                Err(err) => log::debug!("no zinc command in {}: {err}", folder.display()),
+    }
+
+    impl Place {
+        fn here() -> Option<Self> {
+            let (target, folders) = target_and_folders()?;
+            let record = settings_dir(&DirInput::default());
+            Some(Self {
+                target,
+                folders,
+                record: Path::new(&record).join("command-link"),
+            })
+        }
+
+        fn found(&self, folder: &Path) -> Found {
+            let link = folder.join("zinc");
+            let Ok(now) = std::fs::read_link(&link) else {
+                return match std::fs::symlink_metadata(&link) {
+                    Ok(_) => Found::Theirs,
+                    Err(_) => Found::Nothing,
+                };
+            };
+            if now == self.target {
+                return Found::Ours { current: true };
+            }
+            let recorded = std::fs::read_to_string(&self.record).ok();
+            if is_bundled(&now) || recorded.is_some_and(|text| Path::new(&text) == now) {
+                Found::Ours { current: false }
+            } else {
+                Found::Theirs
             }
         }
+
+        fn status(&self) -> TerminalCommand {
+            let ours = |folder: &PathBuf| matches!(self.found(folder), Found::Ours { .. });
+            if self.folders.iter().any(ours) {
+                TerminalCommand::On
+            } else {
+                TerminalCommand::Off
+            }
+        }
+
+        fn add(&self) -> Result<(), String> {
+            if self.status() == TerminalCommand::On {
+                self.refresh();
+                return Ok(());
+            }
+            let mut problem = String::new();
+            for folder in &self.folders {
+                if self.found(folder) == Found::Theirs {
+                    problem = format!("Another program called zinc is in {}.", folder.display());
+                    continue;
+                }
+                match self.link(folder) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => problem = format!("{}: {e}", folder.display()),
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if self.found(Path::new(ADMIN_FOLDER)) == Found::Nothing {
+                let target = shell_quoted(&self.target);
+                return as_administrator(&format!(
+                    "mkdir -p {ADMIN_FOLDER} && ln -s {target} {ADMIN_FOLDER}/zinc"
+                ));
+            }
+            Err(problem)
+        }
+
+        fn remove(&self) -> Result<(), String> {
+            for folder in &self.folders {
+                if !matches!(self.found(folder), Found::Ours { .. }) {
+                    continue;
+                }
+                let link = folder.join("zinc");
+                match std::fs::remove_file(&link) {
+                    Ok(()) => {}
+                    #[cfg(target_os = "macos")]
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        as_administrator(&format!("rm {}", shell_quoted(&link)))?;
+                    }
+                    Err(e) => return Err(format!("{}: {e}", link.display())),
+                }
+            }
+            let _ = std::fs::remove_file(&self.record);
+            Ok(())
+        }
+
+        fn refresh(&self) {
+            for folder in &self.folders {
+                if self.found(folder) != (Found::Ours { current: false }) {
+                    continue;
+                }
+                let link = folder.join("zinc");
+                if let Err(e) = std::fs::remove_file(&link).and_then(|()| self.link(folder)) {
+                    log::info!(
+                        "the zinc command in {} is out of date: {e}",
+                        folder.display()
+                    );
+                }
+            }
+        }
+
+        fn link(&self, folder: &Path) -> io::Result<()> {
+            // Zinc makes only its own folder, `~/.local/bin`; the others belong to the system.
+            if cfg!(not(target_os = "macos")) {
+                std::fs::create_dir_all(folder)?;
+            }
+            std::os::unix::fs::symlink(&self.target, folder.join("zinc"))?;
+            if let Some(parent) = self.record.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&self.record, self.target.as_os_str().as_encoded_bytes())
+        }
+    }
+
+    /// On the `PATH` of every Mac, but missing on a new one and not writable without a password.
+    #[cfg(target_os = "macos")]
+    const ADMIN_FOLDER: &str = "/usr/local/bin";
+
+    /// Runs `script` after macOS has asked for an administrator's password.
+    #[cfg(target_os = "macos")]
+    fn as_administrator(script: &str) -> Result<(), String> {
+        let script = script.replace('\\', "\\\\").replace('"', "\\\"");
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(format!(
+                "do shell script \"{script}\" with administrator privileges"
+            ))
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let error = String::from_utf8_lossy(&out.stderr);
+        Err(if error.contains("-128") {
+            "Nothing was changed, because the password was not entered.".to_owned()
+        } else {
+            error.trim().to_owned()
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn shell_quoted(path: &Path) -> String {
+        format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
     }
 
     #[cfg(target_os = "macos")]
@@ -433,19 +641,8 @@ mod link {
         {
             return None;
         }
-        let mut folders = vec![PathBuf::from("/usr/local/bin")];
-        // Homebrew refuses to install over a link that it did not make.
-        if !Path::new("/opt/homebrew/Caskroom/zinc").exists() {
-            folders.push(PathBuf::from("/opt/homebrew/bin"));
-        }
-        let links_here = |f: &str| std::fs::read_link(Path::new(f).join("zinc")).is_ok_and(|t| t == target);
-        if ["/usr/local/bin", "/opt/homebrew/bin"].into_iter().any(links_here) {
-            return None;
-        }
-        // An earlier link stays the only one.
-        folders.sort_by_key(|f| !std::fs::read_link(f.join("zinc")).is_ok_and(|t| is_bundled(&t)));
-        folders.retain(|folder| folder.is_dir());
-        Some((target, folders))
+        let folders = [ADMIN_FOLDER, "/opt/homebrew/bin"].map(PathBuf::from);
+        Some((target, folders.into_iter().filter(|f| f.is_dir()).collect()))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -468,81 +665,62 @@ mod link {
         target.ends_with("Zinc.app/Contents/MacOS/zinc")
     }
 
-    /// Whether `folder/zinc` is settled. `record` holds the target of the last link made here:
-    /// a link that the person deleted is not made again, and one to a moved Zinc is corrected.
-    fn ensure_in(folder: &Path, target: &Path, record: &Path) -> io::Result<bool> {
-        let link = folder.join("zinc");
-        let recorded = std::fs::read_to_string(record).ok().map(PathBuf::from);
-        match std::fs::symlink_metadata(&link) {
-            Ok(meta) if meta.is_symlink() => {
-                let now = std::fs::read_link(&link)?;
-                if now == target {
-                    return Ok(true);
-                }
-                if recorded.as_deref() != Some(&now) && !is_bundled(&now) {
-                    return Ok(false);
-                }
-                std::fs::remove_file(&link)?;
-            }
-            Ok(_) => return Ok(false),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if recorded.as_deref() == Some(target) {
-                    return Ok(true);
-                }
-                std::fs::create_dir_all(folder)?;
-            }
-            Err(err) => return Err(err),
-        }
-        std::os::unix::fs::symlink(target, &link)?;
-        if let Some(parent) = record.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(record, target.as_os_str().as_encoded_bytes())?;
-        Ok(true)
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::os::unix::fs::symlink;
 
         #[test]
-        fn makes_corrects_and_respects_links() {
-            let dir =
-                std::env::temp_dir().join(format!("zinc-command-link-{}", std::process::id()));
+        fn adds_corrects_and_removes_only_its_own_link() {
+            let dir = std::env::temp_dir().join(format!("zinc-command-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let (bin, record) = (dir.join("home/.local/bin"), dir.join("cfg/command-link"));
-            let (old, new) = (dir.join("old.AppImage"), dir.join("new.AppImage"));
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
             let link = bin.join("zinc");
-            let ensure = |target: &Path| ensure_in(&bin, target, &record).unwrap();
+            let place = |target: &str| Place {
+                target: dir.join(target),
+                folders: vec![bin.clone()],
+                record: dir.join("cfg/command-link"),
+            };
+            let (old, new) = (place("old.AppImage"), place("new.AppImage"));
 
-            assert!(ensure(&old));
-            assert_eq!(std::fs::read_link(&link).unwrap(), old);
+            // A start alone adds nothing.
+            old.refresh();
+            assert_eq!((old.status(), link.exists()), (TerminalCommand::Off, false));
+
+            old.add().unwrap();
+            old.add().unwrap();
+            assert_eq!(std::fs::read_link(&link).unwrap(), old.target);
             // Zinc moved, or was replaced by a newer file.
-            assert!(ensure(&new));
-            assert_eq!(std::fs::read_link(&link).unwrap(), new);
-            // Deleted on purpose: it stays away.
-            std::fs::remove_file(&link).unwrap();
-            assert!(ensure(&new));
-            assert!(!link.exists());
+            assert_eq!(new.status(), TerminalCommand::On);
+            new.refresh();
+            assert_eq!(std::fs::read_link(&link).unwrap(), new.target);
+            new.remove().unwrap();
+            assert_eq!(new.status(), TerminalCommand::Off);
+            new.refresh();
+            assert!(std::fs::symlink_metadata(&link).is_err());
+
             // Another program's command, as a link and as a file.
             symlink("/usr/bin/scala-zinc", &link).unwrap();
-            assert!(!ensure(&old));
+            assert_eq!(new.found(&bin), Found::Theirs);
+            new.refresh();
+            new.remove().unwrap();
             assert_eq!(
                 std::fs::read_link(&link).unwrap(),
                 Path::new("/usr/bin/scala-zinc")
             );
             std::fs::remove_file(&link).unwrap();
             std::fs::write(&link, "theirs").unwrap();
-            assert!(!ensure(&old));
+            new.remove().unwrap();
+            assert_eq!(new.status(), TerminalCommand::Off);
             assert_eq!(std::fs::read_to_string(&link).unwrap(), "theirs");
-            // A link that the macOS package or Homebrew made for an app in another folder.
+
+            // A link that an older macOS package or Homebrew made.
             std::fs::remove_file(&link).unwrap();
             symlink("/old/Zinc.app/Contents/MacOS/zinc", &link).unwrap();
-            assert!(ensure(&old));
-            assert_eq!(std::fs::read_link(&link).unwrap(), old);
-
+            assert_eq!(new.status(), TerminalCommand::On);
+            new.remove().unwrap();
+            assert_eq!(new.status(), TerminalCommand::Off);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

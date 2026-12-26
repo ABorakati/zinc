@@ -57,6 +57,7 @@ use zn_search::{
         types::MatchMode,
     },
 };
+use zn_engine_ctl::terminal_command::TerminalCommand;
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
     ConflictResolution, OAuthCallbackHandle, OAuthCallbackPayload, ServiceEvent, ServicesManager,
@@ -524,6 +525,8 @@ pub struct AppState {
     pub integrations_loaded: bool,
     /// In-flight connector install/uninstall target (`"word"` or `"chrome"`).
     pub integrations_busy: Option<String>,
+    /// Whether the `zinc` command works in a terminal; known once `integrations_loaded` is true.
+    pub terminal_command: TerminalCommand,
     /// Active startup reminder banner when Word add-in and/or Browser connector is not installed.
     pub connector_setup_notice: Option<zn_engine_ctl::integrations::ConnectorSetupNotice>,
     /// Set when a word processor requests an interactive dialog so the desktop window raises itself.
@@ -1649,6 +1652,7 @@ impl AppState {
             integrations_status: zn_engine_ctl::integrations::IntegrationsStatus::default(),
             integrations_loaded: false,
             integrations_busy: None,
+            terminal_command: TerminalCommand::default(),
             connector_setup_notice: None,
             duplicate_groups: Vec::new(),
             duplicates_loading: false,
@@ -4992,12 +4996,18 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let probed = cx
+                let (probed, terminal_command) = cx
                     .background_executor()
-                    .spawn(async move { zn_engine_ctl::integrations::integrations_status() })
+                    .spawn(async move {
+                        (
+                            zn_engine_ctl::integrations::integrations_status(),
+                            zn_engine_ctl::terminal_command::status(),
+                        )
+                    })
                     .await;
                 let _ = this.update(cx, |st, cx| {
                     st.integrations_status = probed;
+                    st.terminal_command = terminal_command;
                     st.integrations_loaded = true;
                     let missing = zn_engine_ctl::integrations::detect_missing_connectors_for_host(
                         &st.integrations_status,
@@ -5017,6 +5027,50 @@ impl AppState {
             })
             .detach();
         }
+    }
+
+    /// Add the `zinc` command to the terminal, or take it away, on a background thread: a Mac may
+    /// ask for a password first.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_terminal_command(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.integrations_busy.is_some() {
+            return;
+        }
+        self.integrations_busy = Some("terminal".to_owned());
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (done, now) = cx
+                .background_executor()
+                .spawn(async move {
+                    use zn_engine_ctl::terminal_command::{set, status};
+                    (set(on), status())
+                })
+                .await;
+            let _ = this.update(cx, |st, cx| {
+                st.integrations_busy = None;
+                st.terminal_command = now;
+                let (title, detail, kind) = match (done, on) {
+                    (Ok(()), true) => (
+                        "The zinc command is ready",
+                        "Open a new terminal and type: zinc --help".to_owned(),
+                        ToastKind::Success,
+                    ),
+                    (Ok(()), false) => (
+                        "Removed the zinc command",
+                        "You can add it again at any time.".to_owned(),
+                        ToastKind::Success,
+                    ),
+                    (Err(error), true) => {
+                        ("Could not add the zinc command", error, ToastKind::Error)
+                    }
+                    (Err(error), false) => {
+                        ("Could not remove the zinc command", error, ToastKind::Error)
+                    }
+                };
+                st.toast(title, Some(detail), kind, cx);
+            });
+        })
+        .detach();
     }
 
     /// Install (or reinstall) or uninstall the Microsoft Word COM add-in on a background thread.
