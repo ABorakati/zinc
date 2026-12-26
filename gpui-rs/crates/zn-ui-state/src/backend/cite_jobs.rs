@@ -1595,8 +1595,11 @@ mod tests {
         // Unopenable read-only file shows COPY_FAILED toast.
         let missing = std::env::temp_dir().join(format!("zn-no-such-db-{}.sqlite", std::process::id())).to_str().unwrap().to_owned();
         let mem = RusqliteBackend::open_library(":memory:").unwrap();
-        let state = cx.update(|cx| cx.new(|_| AppState::open_with_backend(Box::new(mem), missing, false, false).unwrap()));
+        let state = cx.update(|cx| cx.new(|_| AppState::open_with_backend(Box::new(mem), ":memory:".into(), false, false).unwrap()));
         state.update(cx, |st, cx| {
+            // Not at open: the services started there would create the file.
+            st.db_path = missing;
+            assert!(st.background_reads_ok());
             st.cite_engine = CiteEngine::CiteprocRs;
             st.copy_citations(CitationCopy { keys: vec!["K1".into()], bibliography: false, toast_title: "Copied".into(), show_text: false, start_drag: false }, cx);
         });
