@@ -2170,6 +2170,83 @@ mod tests {
     }
 
     #[test]
+    fn progress_counts_items_and_collections_and_a_pull_that_only_deletes_is_reported() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let mut client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
+            Ok(Some("k".into()))
+        })));
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let steps_c = Arc::clone(&steps);
+        client.set_observer(Arc::new(move |step| steps_c.lock().unwrap().push(step)));
+        let version = Arc::new(Mutex::new(1u8));
+        let version_c = Arc::clone(&version);
+        let http = TestHttp {
+            handler: Box::new(move |req| {
+                let v = *version_c.lock().unwrap();
+                let listing = req.url.contains("format=versions");
+                let body = if req.url.contains("/deleted") {
+                    let items = if v == 2 { vec!["ITEM0001"] } else { Vec::new() };
+                    json!({"collections": [], "items": items})
+                } else if listing && v > 1 {
+                    json!({})
+                } else if req.url.contains("/collections") {
+                    if listing {
+                        json!({"COLL0001": 1})
+                    } else {
+                        json!([{"key": "COLL0001", "version": 1, "data": {
+                            "key": "COLL0001", "version": 1, "name": "C", "parentCollection": false
+                        }}])
+                    }
+                } else if listing {
+                    json!({"ITEM0001": 1})
+                } else {
+                    json!([{"key": "ITEM0001", "version": 1, "data": {
+                        "key": "ITEM0001", "version": 1, "itemType": "book", "title": "A"
+                    }}])
+                };
+                HttpResponse {
+                    status: 200,
+                    headers: BTreeMap::from([("Last-Modified-Version".into(), v.to_string())]),
+                    body: serde_json::to_vec(&body).unwrap(),
+                }
+            }),
+        };
+        let ctx = PullContext {
+            db: &db,
+            fs: &NativeFs,
+            http: &http,
+            client: &client,
+            user_id: 42,
+            ref_lib: None,
+            data_dir: "/tmp",
+            files_config: None,
+            zotero_base: None,
+            now_iso: Some("2026-06-01T00:00:00Z"),
+        };
+
+        pull_once(&ctx).unwrap();
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [
+                SyncStep::ReceivingLibrary { done: 0, total: 2 },
+                SyncStep::ReceivingLibrary { done: 1, total: 2 },
+                SyncStep::ReceivingLibrary { done: 2, total: 2 },
+                SyncStep::SavingLibrary { total: 2 },
+                SyncStep::LibrarySaved,
+            ]
+        );
+
+        // Nothing to receive, one item to delete.
+        steps.lock().unwrap().clear();
+        *version.lock().unwrap() = 2;
+        pull_once(&ctx).unwrap();
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [SyncStep::SavingLibrary { total: 0 }, SyncStep::LibrarySaved]
+        );
+    }
+
+    #[test]
     fn existing_item_reparented_to_missing_parent_is_retried_not_lost() {
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         let mut client = ZoteroWebClient::new(ClientOptions::with_key_getter(Arc::new(|| {
