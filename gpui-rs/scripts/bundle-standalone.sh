@@ -119,6 +119,13 @@ if [ ! -f "$BUNDLE_DIR/zinc-host" ]; then
   exit 1
 fi
 
+# The browser extension, when it was built (extension/build.ts; ZN_CONNECTOR_DIR names another folder).
+EXTENSION_SRC="${ZN_CONNECTOR_DIR:-$REPO_ROOT/extension/dist}"
+if [ -f "$EXTENSION_SRC/manifest.json" ]; then
+  mkdir -p "$BUNDLE_DIR/connector"
+  cp -R "$EXTENSION_SRC" "$BUNDLE_DIR/connector/extension"
+fi
+
 # 4. Copy Lucide SVG icons once at package time (no node_modules in dist)
 ICONS_SRC=""
 for candidate in \

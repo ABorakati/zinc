@@ -3,6 +3,8 @@
 //! over, and the per-user access token.
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod browser_extension;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod engine_activity;
 pub mod integrations;
 #[cfg(not(target_arch = "wasm32"))]

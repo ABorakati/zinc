@@ -12,9 +12,9 @@ use std::time::Duration;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui::{AsyncApp, ClipboardItem, Context, Pixels, Point, WeakEntity};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::Subscription;
+use gpui::{AsyncApp, ClipboardItem, Context, Pixels, Point, WeakEntity};
 use serde_json::{Map, Value, json};
 #[cfg(target_arch = "wasm32")]
 use zn_base::traits::Clock;
@@ -22,7 +22,11 @@ use zn_base::traits::SqlBackend;
 use zn_cite_format::{CiteOutputFormat, CiteRuntimeEngine};
 use zn_cite_runtime::{CiteRuntime, EnginePreviewOutput, ThreeEnginePreview};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::collections::list_collections_without_counts;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_db::db::rusqlite_backend::RusqliteBackend;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_db::db::tags::list_tags;
 use zn_db::db::{
     attachments::get_attachment_with_base,
     collections::{
@@ -32,8 +36,8 @@ use zn_db::db::{
     },
     items::{
         ChildSummary, CreateItemOptions, DeletedItemChange, ItemDetail, ItemGroup, ItemSummary,
-        ListOptions, create_item, get_item_detail, list_item_groups, list_items,
-        list_items_to_end, patch_item, set_items_deleted as db_set_items_deleted,
+        ListOptions, create_item, get_item_detail, list_item_groups, list_items, list_items_to_end,
+        patch_item, set_items_deleted as db_set_items_deleted,
     },
     libraries::{Library, USER_LIBRARY, library_of_item, list_libraries},
     tags::{
@@ -41,10 +45,7 @@ use zn_db::db::{
         remove_tags, set_tag_colors,
     },
 };
-#[cfg(not(target_arch = "wasm32"))]
-use zn_db::db::collections::list_collections_without_counts;
-#[cfg(not(target_arch = "wasm32"))]
-use zn_db::db::tags::list_tags;
+use zn_http_fetch::FullTextJobProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_search::searches::store::SystemClock;
 use zn_search::{
@@ -58,14 +59,9 @@ use zn_search::{
 };
 use zn_services::connector_server::{FnPluginMcpBridge, PluginMcpBridge, PluginMcpToolSpec};
 use zn_services::{
-    ConflictResolution,
-    OAuthCallbackHandle,
-    OAuthCallbackPayload,
-    ServiceEvent,
-    ServicesManager,
+    ConflictResolution, OAuthCallbackHandle, OAuthCallbackPayload, ServiceEvent, ServicesManager,
     SyncConflict,
 };
-use zn_http_fetch::FullTextJobProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::{TraceSpan, trace_mark};
 use zn_ui_theme::tokens::{
@@ -74,8 +70,7 @@ use zn_ui_theme::tokens::{
     ThemeTokens, TitleFontChoice, default_custom_journal,
 };
 use zn_wasm_runtime::{
-    ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiTree,
-    TranslatorCatalog,
+    ContributionKind, PluginHostContext, PluginHostRuntime, PluginUiTree, TranslatorCatalog,
 };
 
 use crate::collection_style::{
@@ -95,19 +90,19 @@ mod list_load;
 pub use list_load::load_children_for_parents;
 mod notifications;
 mod persistence;
-pub use persistence::{
-    load_read_keys_from, platform_config_dir, prefs_path, read_state_path, save_read_keys_atomic,
-};
-#[cfg(not(target_arch = "wasm32"))]
-pub use persistence::{default_user_db_path, saved_cite_watch_config, saved_prefs_watch_documents};
 #[cfg(not(target_arch = "wasm32"))]
 use persistence::bg_persist;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use persistence::read_prefs_file;
 use persistence::{LoadedPrefs, PrefsProblem, load_prefs};
+#[cfg(not(target_arch = "wasm32"))]
+pub use persistence::{default_user_db_path, saved_cite_watch_config, saved_prefs_watch_documents};
+pub use persistence::{
+    load_read_keys_from, platform_config_dir, prefs_path, read_state_path, save_read_keys_atomic,
+};
 use prefs_apply::set_theme;
-mod tabs;
 pub mod semantic_search;
+mod tabs;
 pub use semantic_search::SemanticRuntimeState;
 pub mod text_recognition;
 pub use text_recognition::TextRecognition;
@@ -117,41 +112,43 @@ mod export_full;
 pub use export_full::{ExportFullRequest, ExportFullResult, ExportScope};
 pub mod style_preview;
 pub mod universal_cite;
-pub use universal_cite::{
-    ForegroundAppFn, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
-    UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
-};
+use cite_jobs::is_cite_section;
 pub use cite_jobs::{
     CitationCopy, CitePreviewRequest, CitePreviewResult, CitePreviewSample, compute_cite_preview,
     compute_cite_preview_items, format_quote_with_citation, runtime_engine, sample_preview_item,
     sample_preview_items,
 };
-use cite_jobs::is_cite_section;
+pub use universal_cite::{
+    ForegroundAppFn, RichClipboardReader, RichClipboardWriter, SystemPasteFn,
+    UNIVERSAL_CITE_DIALOG_KIND, UNIVERSAL_CITE_DIALOG_PREFIX,
+};
 mod add_identifier;
 #[cfg(not(target_arch = "wasm32"))]
 pub use add_identifier::AppPageResolver;
 pub(crate) mod add_items_full;
-mod bulk_edit;
-mod tag_visibility;
 pub(crate) mod attachment_files;
+mod bulk_edit;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;
-mod fulltext_index;
 mod fulltext_attach;
+mod fulltext_index;
+mod import_full;
+pub mod item_fields;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugin_host_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugins_permissions;
-pub mod item_fields;
-mod import_full;
+mod tag_visibility;
 #[cfg(not(target_arch = "wasm32"))]
 pub use fulltext_attach::FullTextPdfFinder;
 mod pdf_metadata;
-pub use pdf_metadata::MetadataHttpHook;
 #[cfg(target_arch = "wasm32")]
 pub use add_identifier::register_web_add_by_identifier_hook;
+pub use pdf_metadata::MetadataHttpHook;
 #[cfg(target_arch = "wasm32")]
-pub use pdf_metadata::{register_web_retrieve_metadata_from_child_hook, register_web_retrieve_metadata_hook};
+pub use pdf_metadata::{
+    register_web_retrieve_metadata_from_child_hook, register_web_retrieve_metadata_hook,
+};
 mod reference_updates;
 pub use reference_updates::{ReferenceUpdateEntry, ReferenceUpdateSession};
 
@@ -163,36 +160,34 @@ pub use plugin_events::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_wasm_runtime::{EventOutcome, PluginEventReport};
-mod proxies;
-pub(crate) mod trash_files;
 pub mod menus_extra;
+mod proxies;
 mod read_state;
+pub(crate) mod trash_files;
 pub use read_state::parse_date_ms;
-pub mod sync_account;
-mod reader_annotations;
 mod duplicates_merge;
+mod reader_annotations;
+pub mod sync_account;
 pub use duplicates_merge::{
     DuplicateMergeField, DuplicateMergeItem, DuplicateMergeSession, DuplicateMergeUnion,
-    DuplicateMergeValue, core_error_message, field_label, open_duplicate_merge_session,
-    value_text,
+    DuplicateMergeValue, core_error_message, field_label, open_duplicate_merge_session, value_text,
 };
 mod prefs_apply;
 mod web_sync;
 pub use web_sync::{
-    WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase, WebSyncProgress,
-    WebSyncTracker,
+    WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase, WebSyncProgress, WebSyncTracker,
 };
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod zotero_local_sync;
 pub mod bbt_app;
-pub mod live_bib_app;
-pub mod saved_search_full;
+pub mod first_run;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod library_backup;
+pub mod live_bib_app;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod maintenance_extra;
-pub mod first_run;
+pub mod saved_search_full;
 pub mod watched_folders;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod zotero_local_sync;
 pub use watched_folders::{
     WATCHED_ACTIVITY_LIMIT, WatchedImportActivity, WatchedImportStatus, abbreviate_folder_path,
 };
@@ -970,8 +965,8 @@ impl AppState {
         // One backup before this app first writes to an existing library; no backup, no open
         // (`library_backup::backup_once`).
         {
-            let _span = TraceSpan::start("db_backup_open", "")
-                .with_slow_warn(Duration::from_millis(50));
+            let _span =
+                TraceSpan::start("db_backup_open", "").with_slow_warn(Duration::from_millis(50));
             if library_backup::needs_backup(path) {
                 on_progress(StartupUpgradeProgress {
                     phase: "Backing up your library…".to_owned(),
@@ -1251,9 +1246,15 @@ impl AppState {
         #[cfg(not(target_arch = "wasm32"))]
         maintenance_extra::register_library_styles(&db_path, is_demo);
 
-        let (prefs, had_existing_prefs_on_load, prefs_problem, fulltext_settings, collection_styles) = {
-            let _span = TraceSpan::start("prefs_styles_load", "")
-                .with_slow_warn(Duration::from_millis(50));
+        let (
+            prefs,
+            had_existing_prefs_on_load,
+            prefs_problem,
+            fulltext_settings,
+            collection_styles,
+        ) = {
+            let _span =
+                TraceSpan::start("prefs_styles_load", "").with_slow_warn(Duration::from_millis(50));
             let LoadedPrefs {
                 mut prefs,
                 existed: had_existing_prefs_on_load,
@@ -1286,8 +1287,8 @@ impl AppState {
             )
         };
         let (read_state_file, initial_read_keys, read_meta) = {
-            let _span = TraceSpan::start("read_state_open", "")
-                .with_slow_warn(Duration::from_millis(50));
+            let _span =
+                TraceSpan::start("read_state_open", "").with_slow_warn(Duration::from_millis(50));
             let read_state_file = read_state_path(is_demo);
             let (initial_read_keys, read_meta) =
                 read_state::open_read_state(read_state_file.as_deref(), is_demo);
@@ -1355,8 +1356,8 @@ impl AppState {
             (cite_runtime, translators, plugin_host, services)
         };
         let (extra_state, proxy_config) = {
-            let _span = TraceSpan::start("extra_proxy_load", "")
-                .with_slow_warn(Duration::from_millis(50));
+            let _span =
+                TraceSpan::start("extra_proxy_load", "").with_slow_warn(Duration::from_millis(50));
             let extra_state = menus_extra::ExtraState::open(is_demo);
             let proxy_config = if cfg!(test) {
                 Default::default()
@@ -1369,8 +1370,8 @@ impl AppState {
             (extra_state, proxy_config)
         };
         let zotero_sync = {
-            let _span = TraceSpan::start("sync_account_load", "")
-                .with_slow_warn(Duration::from_millis(50));
+            let _span =
+                TraceSpan::start("sync_account_load", "").with_slow_warn(Duration::from_millis(50));
             sync_account::ZoteroSyncAccountState::load(is_demo)
         };
         let svc_st = services.status();
@@ -1461,7 +1462,8 @@ impl AppState {
             filter_query: String::new(),
             active_advanced_search: None,
             active_advanced_search_tree: None,
-            active_advanced_search_level: zn_search::searches::types::SearchResultLevel::TopLevelItems,
+            active_advanced_search_level:
+                zn_search::searches::types::SearchResultLevel::TopLevelItems,
             saved_search_prompt_save: false,
             search_pending: false,
             list_load: list_load::ListLoadState::default(),
@@ -1765,8 +1767,8 @@ impl AppState {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _span = TraceSpan::start("local_sync_open", "")
-                .with_slow_warn(Duration::from_millis(50));
+            let _span =
+                TraceSpan::start("local_sync_open", "").with_slow_warn(Duration::from_millis(50));
             if with_services {
                 state.start_zotero_local_sync_on_open();
             }
@@ -1776,9 +1778,8 @@ impl AppState {
             let local_on = state.zotero_local_is_on();
             #[cfg(target_arch = "wasm32")]
             let local_on = false;
-            let saved_library = !state.is_demo
-                && !state.db_path.trim().is_empty()
-                && state.db_path != ":memory:";
+            let saved_library =
+                !state.is_demo && !state.db_path.trim().is_empty() && state.db_path != ":memory:";
             let account = state.zotero_sync.account().clone();
             if saved_library && !local_on && account.key_set && account.user_id > 0 {
                 if !account.username.trim().is_empty() {
@@ -1968,7 +1969,8 @@ impl AppState {
     /// LibreOffice, Google Docs), refresh the live preview, and persist the preference.
     pub fn set_cite_engine(&mut self, engine: CiteEngine, cx: &mut Context<Self>) {
         self.cite_engine = engine;
-        self.cite_runtime.set_document_engine(runtime_engine(engine));
+        self.cite_runtime
+            .set_document_engine(runtime_engine(engine));
         self.ensure_cite_preview(cx);
         self.save_prefs_now();
         cx.notify();
@@ -2027,8 +2029,7 @@ impl AppState {
                     match res {
                         Ok(installed) => {
                             let _ = st.cite_runtime.reload_citeproc_js();
-                            st.service_status.citeproc_ready =
-                                st.cite_runtime.citeproc_available();
+                            st.service_status.citeproc_ready = st.cite_runtime.citeproc_available();
                             st.citeproc_js_error = None;
                             if select_after_install {
                                 st.cite_engine = CiteEngine::Citeproc;
@@ -2040,9 +2041,7 @@ impl AppState {
                             st.refresh_cite_preview(cx);
                             st.toast(
                                 format!("Installed citeproc-js ({})", installed.version),
-                                Some(
-                                    "Ready to use immediately — no restart needed.".to_owned(),
-                                ),
+                                Some("Ready to use immediately — no restart needed.".to_owned()),
                                 ToastKind::Success,
                                 cx,
                             );
@@ -2169,37 +2168,43 @@ impl AppState {
             .map(|ph| ph.list_web_extractors())
             .unwrap_or_default();
 
-        let (translator_count, web_translator_count, translator_dir, translator_commit, translator_fetched_at, is_user_synced_dir) =
-            if self.translators.is_ready() {
-                let count = self.translators.count();
-                let web_count = self.translators.list_web().len();
-                #[cfg(not(target_arch = "wasm32"))]
-                let (dir_str, commit, fetched_at, is_user_dir) = {
-                    let user_dir = zn_wasm_runtime::default_user_translators_dir();
-                    if let Some(dir) = self.translators.source_dir() {
-                        let info = zn_wasm_runtime::read_translator_source_info(dir);
-                        let is_user = dir == user_dir.as_path();
-                        (
-                            Some(dir.display().to_string()),
-                            info.as_ref().and_then(|i| i.commit.clone()),
-                            info.as_ref().and_then(|i| i.fetched_at.clone()),
-                            is_user,
-                        )
-                    } else {
-                        (None, None, None, false)
-                    }
-                };
-                #[cfg(target_arch = "wasm32")]
-                let (dir_str, commit, fetched_at, is_user_dir): (
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    bool,
-                ) = (None, None, None, false);
-                (count, web_count, dir_str, commit, fetched_at, is_user_dir)
-            } else {
-                (self.translators.count(), 0, None, None, None, false)
+        let (
+            translator_count,
+            web_translator_count,
+            translator_dir,
+            translator_commit,
+            translator_fetched_at,
+            is_user_synced_dir,
+        ) = if self.translators.is_ready() {
+            let count = self.translators.count();
+            let web_count = self.translators.list_web().len();
+            #[cfg(not(target_arch = "wasm32"))]
+            let (dir_str, commit, fetched_at, is_user_dir) = {
+                let user_dir = zn_wasm_runtime::default_user_translators_dir();
+                if let Some(dir) = self.translators.source_dir() {
+                    let info = zn_wasm_runtime::read_translator_source_info(dir);
+                    let is_user = dir == user_dir.as_path();
+                    (
+                        Some(dir.display().to_string()),
+                        info.as_ref().and_then(|i| i.commit.clone()),
+                        info.as_ref().and_then(|i| i.fetched_at.clone()),
+                        is_user,
+                    )
+                } else {
+                    (None, None, None, false)
+                }
             };
+            #[cfg(target_arch = "wasm32")]
+            let (dir_str, commit, fetched_at, is_user_dir): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                bool,
+            ) = (None, None, None, false);
+            (count, web_count, dir_str, commit, fetched_at, is_user_dir)
+        } else {
+            (self.translators.count(), 0, None, None, None, false)
+        };
 
         #[cfg(not(target_arch = "wasm32"))]
         let default_translators_dir = Some(
@@ -2378,12 +2383,7 @@ impl AppState {
                         Err(err) => {
                             let msg = err.to_string();
                             st.translator_sync_error = Some(msg.clone());
-                            st.toast(
-                                "Translator sync failed",
-                                Some(msg),
-                                ToastKind::Error,
-                                cx,
-                            );
+                            st.toast("Translator sync failed", Some(msg), ToastKind::Error, cx);
                         }
                     }
                     st.sync_translator_status_bridge();
@@ -2431,7 +2431,12 @@ impl AppState {
                 Err(err) => {
                     let msg = err.to_string();
                     self.translator_sync_error = Some(msg.clone());
-                    self.toast("Could not remove translators", Some(msg), ToastKind::Error, cx);
+                    self.toast(
+                        "Could not remove translators",
+                        Some(msg),
+                        ToastKind::Error,
+                        cx,
+                    );
                     cx.notify();
                 }
             }
@@ -2798,7 +2803,8 @@ impl AppState {
             self.filter_query.clear();
             self.active_advanced_search = None;
             self.active_advanced_search_tree = None;
-            self.active_advanced_search_level = zn_search::searches::types::SearchResultLevel::TopLevelItems;
+            self.active_advanced_search_level =
+                zn_search::searches::types::SearchResultLevel::TopLevelItems;
             self.selected_views.clear();
             self.reload_items_sync();
             pos = self.items.iter().position(|i| i.key == key);
@@ -2813,9 +2819,7 @@ impl AppState {
                 let deleted = det.data.get("deleted").is_some_and(|v| {
                     v.as_bool() == Some(true) || v.as_i64().is_some_and(|n| n != 0)
                 });
-                if deleted
-                    && self.view != LibraryView::Trash
-                {
+                if deleted && self.view != LibraryView::Trash {
                     self.view = LibraryView::Trash;
                     self.reload_items_sync();
                     pos = self.items.iter().position(|i| i.key == key);
@@ -3007,13 +3011,18 @@ impl AppState {
         }
         if self.selected_keys.len() <= 16 {
             let selected: HashSet<&str> = self.selected_keys.iter().map(String::as_str).collect();
-            return self.items.iter().all(|it| selected.contains(it.key.as_str()));
+            return self
+                .items
+                .iter()
+                .all(|it| selected.contains(it.key.as_str()));
         }
         let mut cache = self.selection_set_cache.borrow_mut();
         if !cache.matches(&self.selected_keys) {
             cache.rebuild(&self.selected_keys);
         }
-        self.items.iter().all(|it| cache.keys.contains(it.key.as_str()))
+        self.items
+            .iter()
+            .all(|it| cache.keys.contains(it.key.as_str()))
     }
 
     pub fn is_unread(&self, item: &ItemSummary) -> bool {
@@ -3353,9 +3362,10 @@ impl AppState {
         if self.primary_selected.as_deref() == Some(key) {
             self.selected_detail = Some(detail);
         }
-        let affects_membership = matches!(field, "deleted" | "collections" | "inPublications" | "tags")
-            || matches!(self.view, LibraryView::SavedSearch(_))
-            || !self.filter_query.trim().is_empty();
+        let affects_membership =
+            matches!(field, "deleted" | "collections" | "inPublications" | "tags")
+                || matches!(self.view, LibraryView::SavedSearch(_))
+                || !self.filter_query.trim().is_empty();
         affects_membership || self.field_affects_sort_or_group(field)
     }
 
@@ -4255,7 +4265,6 @@ impl AppState {
         );
     }
 
-
     pub fn set_tag_color(&mut self, tag: &str, color: Option<&str>, cx: &mut Context<Self>) {
         self.set_tag_color_at_slot(tag, color, None, cx);
     }
@@ -4486,11 +4495,9 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .or(storage_prefix_name);
-                if let Some(found) = locate_stored_attachment_file(
-                    &self.db_path,
-                    att_key,
-                    filename_hint.as_deref(),
-                ) {
+                if let Some(found) =
+                    locate_stored_attachment_file(&self.db_path, att_key, filename_hint.as_deref())
+                {
                     path = Some(found);
                 }
             }
@@ -4552,8 +4559,8 @@ impl AppState {
         action: &crate::undo::UndoAction,
         cx: &mut Context<Self>,
     ) -> bool {
-        let any_read_only = self.library_read_only
-            || self.libraries.iter().any(|l| !l.editable || l.removed);
+        let any_read_only =
+            self.library_read_only || self.libraries.iter().any(|l| !l.editable || l.removed);
         let refused = any_read_only
             && (self.library_read_only
                 || action
@@ -4992,8 +4999,9 @@ impl AppState {
                 let _ = this.update(cx, |st, cx| {
                     st.integrations_status = probed;
                     st.integrations_loaded = true;
-                    let missing =
-                        zn_engine_ctl::integrations::detect_missing_connectors_for_host(&st.integrations_status);
+                    let missing = zn_engine_ctl::integrations::detect_missing_connectors_for_host(
+                        &st.integrations_status,
+                    );
                     if check_startup_notice {
                         if st.zotero_compat_settings().prompt_missing_connectors
                             && !matches!(st.open_dialog, Some(ActiveDialog::FirstRun))
@@ -5084,6 +5092,54 @@ impl AppState {
             })
             .detach();
         }
+    }
+
+    /// How to load the folder from [`Self::get_browser_extension`] in Chrome or Edge.
+    pub const BROWSER_EXTENSION_STEPS: &str = "In Chrome or Edge, open chrome://extensions, turn on Developer mode, choose Load unpacked and paste the folder's path. After a Zinc update, click Reload in the extension.";
+
+    /// Give the person the browser extension: the folder to load in the browser, its path on the
+    /// clipboard, or the download page when this copy of Zinc ships no extension.
+    pub fn get_browser_extension(&mut self, cx: &mut Context<Self>) {
+        const DOWNLOADS: &str = "https://github.com/ABorakati/zinc/releases/latest";
+        #[cfg(target_arch = "wasm32")]
+        cx.open_url(DOWNLOADS);
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let folder = cx
+                .background_executor()
+                .spawn(async { zn_engine_ctl::browser_extension::prepare() })
+                .await;
+            let _ = this.update(cx, |st, cx| match folder {
+                Ok(Some(folder)) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        folder.to_string_lossy().into_owned(),
+                    ));
+                    cx.open_with_system(&folder);
+                    st.toast(
+                        "Extension folder ready, path copied",
+                        Some(Self::BROWSER_EXTENSION_STEPS.to_owned()),
+                        ToastKind::Success,
+                        cx,
+                    );
+                }
+                Ok(None) => {
+                    cx.open_url(DOWNLOADS);
+                    st.toast(
+                        "Opened Zinc extension downloads",
+                        Some(DOWNLOADS.to_owned()),
+                        ToastKind::Info,
+                        cx,
+                    );
+                }
+                Err(error) => st.toast(
+                    "Could not prepare the extension folder",
+                    Some(error),
+                    ToastKind::Error,
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     /// Install (or reinstall) or uninstall the Browser Connector native messaging host in background.
@@ -5340,7 +5396,8 @@ impl AppState {
             let (remote_dlg, rebound) = cx
                 .background_executor()
                 .spawn(async move {
-                    let remote_dlg = zn_engine_ctl::zotero_compat::poll_remote_daemon_dialog(preferred_port);
+                    let remote_dlg =
+                        zn_engine_ctl::zotero_compat::poll_remote_daemon_dialog(preferred_port);
                     let rebound = if remote_dlg.is_none() {
                         rebind_req.and_then(zn_services::ApiRebindRequest::try_bind)
                     } else {
@@ -5961,7 +6018,8 @@ impl AppState {
             );
             return;
         }
-        self.services.start_fulltext_batch_configured(entries, self.fulltext_settings.clone());
+        self.services
+            .start_fulltext_batch_configured(entries, self.fulltext_settings.clone());
         self.fulltext_progress = self.services.fulltext_progress();
         self.toast(
             format!("Finding full text for {count} item(s)…"),
@@ -6167,7 +6225,9 @@ impl AppState {
             }
             MenuAction::ToggleStar(k) => self.toggle_star(&k, cx),
             MenuAction::MoveItemsToTrash(keys) => self.confirm_move_to_trash(keys, cx),
-            MenuAction::ConfirmDeletePermanently(keys) => self.confirm_delete_permanently(&keys, cx),
+            MenuAction::ConfirmDeletePermanently(keys) => {
+                self.confirm_delete_permanently(&keys, cx)
+            }
             MenuAction::ConfirmRemoveItemsFromCollection {
                 collection_key,
                 keys,
@@ -6495,8 +6555,7 @@ impl AppState {
                 self.request_new_window(cx);
             }
             MenuAction::NewLibraryTab(target) => {
-                let (lib_id, view) =
-                    target.unwrap_or_else(|| (self.library_id, self.view.clone()));
+                let (lib_id, view) = target.unwrap_or_else(|| (self.library_id, self.view.clone()));
                 let title = self.library_tab_title(lib_id, &view);
                 self.open_library_tab(lib_id, view, title, cx);
             }
@@ -6509,7 +6568,9 @@ impl AppState {
             MenuAction::OpenTabsSwitcher => {
                 self.open_tabs_switcher(cx);
             }
-            MenuAction::Extra(extra_action) => self.run_extra_action(extra_action, previous_menu, cx),
+            MenuAction::Extra(extra_action) => {
+                self.run_extra_action(extra_action, previous_menu, cx)
+            }
             MenuAction::PluginMenuCommand {
                 plugin_id,
                 menu_id,
@@ -6655,7 +6716,12 @@ impl AppState {
         }
         match zn_db::db::items::relate_items(&*self.db, &keys) {
             Ok(pairs) if pairs.is_empty() => {
-                self.toast("Those papers are already related", None, ToastKind::Info, cx);
+                self.toast(
+                    "Those papers are already related",
+                    None,
+                    ToastKind::Info,
+                    cx,
+                );
             }
             Ok(pairs) => {
                 self.undo_stack.push(
@@ -6964,8 +7030,9 @@ impl AppState {
                     .background_executor()
                     .spawn(async move {
                         let _db_guard = db_guard;
-                        let db = RusqliteBackend::open_existing(&db_path)
-                            .map_err(|e| ("Export failed", format!("Could not open library: {e}")))?;
+                        let db = RusqliteBackend::open_existing(&db_path).map_err(|e| {
+                            ("Export failed", format!("Could not open library: {e}"))
+                        })?;
                         let keys = scope
                             .keys(&db)
                             .ok_or_else(|| ("Export failed", UNREADABLE_EXPORT.to_owned()))?;
@@ -7478,10 +7545,7 @@ fn is_safe_storage_filename(name: &str) -> bool {
     if name.is_empty() || name == "." || name == ".." {
         return false;
     }
-    if name
-        .chars()
-        .any(|c| matches!(c, '/' | '\\' | '\0' | ':'))
-    {
+    if name.chars().any(|c| matches!(c, '/' | '\\' | '\0' | ':')) {
         return false;
     }
     let mut components = Path::new(name).components();
@@ -7572,8 +7636,8 @@ fn zotero_storage_dir_for(db_path: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(dir).join("storage"));
     }
     static AUTO_ZOTERO_DIR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let auto = AUTO_ZOTERO_DIR
-        .get_or_init(|| zn_sync::zotero_db::names::find_zotero_data_dir(None));
+    let auto =
+        AUTO_ZOTERO_DIR.get_or_init(|| zn_sync::zotero_db::names::find_zotero_data_dir(None));
     if auto.trim().is_empty() {
         return None;
     }
@@ -8828,7 +8892,10 @@ mod tests {
         std::fs::write(&fallback_pdf, b"%PDF-1.4\n").unwrap();
         let fallback_pdf_str = fallback_pdf.to_string_lossy().into_owned();
 
-        let absent_storage_pdf = absent_dir.join("storage").join("STORPDF2").join("paper.pdf");
+        let absent_storage_pdf = absent_dir
+            .join("storage")
+            .join("STORPDF2")
+            .join("paper.pdf");
         std::fs::write(&absent_storage_pdf, b"%PDF-1.4\n").unwrap();
         let absent_storage_str = absent_storage_pdf.to_string_lossy().into_owned();
 
@@ -8884,12 +8951,42 @@ mod tests {
 
         let listed_items = {
             let db = RusqliteBackend::open_library(&db_path).unwrap();
-            insert_parent_and_att(&db, "PARLOC22", "LOCALPDF", "linked_file", Some("/papers/local.pdf"));
-            insert_parent_and_att(&db, "PARREL22", "RELPDF22", "linked_file", Some("attachments:sub/rel.pdf"));
-            insert_parent_and_att(&db, "PARESC22", "ESCPDF22", "linked_file", Some("attachments:../escape.pdf"));
-            insert_parent_and_att(&db, "PARSTR22", "STORPDF2", "imported_file", Some("storage:paper.pdf"));
+            insert_parent_and_att(
+                &db,
+                "PARLOC22",
+                "LOCALPDF",
+                "linked_file",
+                Some("/papers/local.pdf"),
+            );
+            insert_parent_and_att(
+                &db,
+                "PARREL22",
+                "RELPDF22",
+                "linked_file",
+                Some("attachments:sub/rel.pdf"),
+            );
+            insert_parent_and_att(
+                &db,
+                "PARESC22",
+                "ESCPDF22",
+                "linked_file",
+                Some("attachments:../escape.pdf"),
+            );
+            insert_parent_and_att(
+                &db,
+                "PARSTR22",
+                "STORPDF2",
+                "imported_file",
+                Some("storage:paper.pdf"),
+            );
             insert_parent_and_att(&db, "PARFLB22", "NONEFLB2", "imported_file", None);
-            insert_parent_and_att(&db, "PARDBO22", "DBONLY22", "linked_file", Some("/papers/db_only.pdf"));
+            insert_parent_and_att(
+                &db,
+                "PARDBO22",
+                "DBONLY22",
+                "linked_file",
+                Some("/papers/db_only.pdf"),
+            );
             list_items(&db, &ListOptions::default()).unwrap().items
         };
         assert_eq!(listed_items.len(), 6);
@@ -8906,12 +9003,8 @@ mod tests {
                     .as_ref()
                     .expect("fixture item has primary attachment");
                 let via_db = resolve_attachment_path_from_db_file(&db_path, base_dir, &pa.key);
-                let via_hint = resolve_hinted_attachment_path(
-                    &db_path,
-                    base_dir,
-                    &pa.key,
-                    pa.path.as_deref(),
-                );
+                let via_hint =
+                    resolve_hinted_attachment_path(&db_path, base_dir, &pa.key, pa.path.as_deref());
                 assert_eq!(
                     via_hint, via_db,
                     "hinted resolution must equal DB resolution for {} (base_dir={base_dir:?})",
@@ -8922,12 +9015,37 @@ mod tests {
 
         // 2. Explicit mode-by-mode equivalence and exact expected values.
         let cases: [(&str, Option<&str>, Option<&str>, Option<&str>); 9] = [
-            ("LOCALPDF", None, Some("/papers/local.pdf"), Some("/papers/local.pdf")),
-            ("LOCALPDF", Some("/base"), Some("/papers/local.pdf"), Some("/papers/local.pdf")),
-            ("RELPDF22", Some("/base"), Some("attachments:sub/rel.pdf"), Some("/base/sub/rel.pdf")),
+            (
+                "LOCALPDF",
+                None,
+                Some("/papers/local.pdf"),
+                Some("/papers/local.pdf"),
+            ),
+            (
+                "LOCALPDF",
+                Some("/base"),
+                Some("/papers/local.pdf"),
+                Some("/papers/local.pdf"),
+            ),
+            (
+                "RELPDF22",
+                Some("/base"),
+                Some("attachments:sub/rel.pdf"),
+                Some("/base/sub/rel.pdf"),
+            ),
             ("RELPDF22", None, Some("attachments:sub/rel.pdf"), None),
-            ("ESCPDF22", Some("/base"), Some("attachments:../escape.pdf"), None),
-            ("STORPDF2", None, Some("storage:paper.pdf"), Some(storage_pdf_str.as_str())),
+            (
+                "ESCPDF22",
+                Some("/base"),
+                Some("attachments:../escape.pdf"),
+                None,
+            ),
+            (
+                "STORPDF2",
+                None,
+                Some("storage:paper.pdf"),
+                Some(storage_pdf_str.as_str()),
+            ),
             ("NONEFLB2", None, None, Some(fallback_pdf_str.as_str())),
             ("DBONLY22", None, None, Some("/papers/db_only.pdf")),
             ("MISSING1", None, None, None),
@@ -8947,10 +9065,22 @@ mod tests {
         }
 
         // 3. `:memory:` and empty-path guards never attempt to open a DB file.
-        assert_eq!(resolve_attachment_path_from_db_file(":memory:", None, "LOCALPDF"), None);
-        assert_eq!(resolve_attachment_path_from_db_file("", None, "LOCALPDF"), None);
-        assert_eq!(resolve_hinted_attachment_path(":memory:", None, "LOCALPDF", None), None);
-        assert_eq!(resolve_hinted_attachment_path("", None, "LOCALPDF", None), None);
+        assert_eq!(
+            resolve_attachment_path_from_db_file(":memory:", None, "LOCALPDF"),
+            None
+        );
+        assert_eq!(
+            resolve_attachment_path_from_db_file("", None, "LOCALPDF"),
+            None
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path(":memory:", None, "LOCALPDF", None),
+            None
+        );
+        assert_eq!(
+            resolve_hinted_attachment_path("", None, "LOCALPDF", None),
+            None
+        );
         assert_eq!(
             resolve_hinted_attachment_path(":memory:", None, "STORPDF2", Some("storage:paper.pdf")),
             None
@@ -9633,7 +9763,10 @@ mod tests {
         }
 
         // 1. Fresh AppState starts with auto_download_zotero_translators == false.
-        let db_path = tmp_cfg.join("library.sqlite").to_string_lossy().into_owned();
+        let db_path = tmp_cfg
+            .join("library.sqlite")
+            .to_string_lossy()
+            .into_owned();
         let mut st = AppState::open(Some(db_path.clone()), false).expect("open fresh state");
         assert!(!st.auto_download_zotero_translators);
         assert!(!st.web_extractors_status().auto_download_zotero_translators);
@@ -9652,7 +9785,11 @@ mod tests {
             reloaded.auto_download_zotero_translators,
             "auto_download_zotero_translators=true must persist across AppState reload"
         );
-        assert!(reloaded.web_extractors_status().auto_download_zotero_translators);
+        assert!(
+            reloaded
+                .web_extractors_status()
+                .auto_download_zotero_translators
+        );
         assert!(reloaded.services.translator_status().auto_download_enabled);
 
         // 3. Disabling & persisting survives reload back to false.
@@ -10287,17 +10424,12 @@ mod tests {
         assert!(is_safe_storage_key("ABCD1234"));
         assert!(is_safe_storage_key("key_1-2"));
         for bad_key in [
-            "",
-            ".",
-            "..",
-            "../other",
-            "a/b",
-            "a\\b",
-            "C:ABCD",
-            "key\0id",
-            "bad key",
+            "", ".", "..", "../other", "a/b", "a\\b", "C:ABCD", "key\0id", "bad key",
         ] {
-            assert!(!is_safe_storage_key(bad_key), "expected unsafe key {bad_key:?}");
+            assert!(
+                !is_safe_storage_key(bad_key),
+                "expected unsafe key {bad_key:?}"
+            );
             assert_eq!(
                 locate_file_in_storage_dir(&storage, bad_key, Some("paper.pdf")),
                 None,
@@ -10405,7 +10537,9 @@ mod tests {
             },
         ];
 
-        for k in ["ROOT1", "CHILD1", "GRAND1", "C4", "C5", "C6", "GRAND1", "  "] {
+        for k in [
+            "ROOT1", "CHILD1", "GRAND1", "C4", "C5", "C6", "GRAND1", "  ",
+        ] {
             st.record_recent_collection(k);
         }
         assert_eq!(
@@ -10482,9 +10616,24 @@ mod tests {
             CreateItemOptions::default(),
         )
         .unwrap();
-        let ka = a.data.get("key").and_then(Value::as_str).unwrap().to_owned();
-        let kb = b.data.get("key").and_then(Value::as_str).unwrap().to_owned();
-        let kc = c.data.get("key").and_then(Value::as_str).unwrap().to_owned();
+        let ka = a
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
+        let kb = b
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
+        let kc = c
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
         let keys = vec![ka.clone(), kb.clone(), kc.clone()];
 
         assert_eq!(zn_db::db::items::relate_items(&db, &keys).unwrap().len(), 3);
@@ -10497,10 +10646,16 @@ mod tests {
                 .map(|r| r.key)
                 .collect();
             let expected: HashSet<String> = keys.iter().filter(|x| *x != k).cloned().collect();
-            assert_eq!(rel, expected, "item {k} should relate to all other selected items");
+            assert_eq!(
+                rel, expected,
+                "item {k} should relate to all other selected items"
+            );
         }
 
-        assert_eq!(zn_db::db::items::unrelate_items(&db, &keys).unwrap().len(), 3);
+        assert_eq!(
+            zn_db::db::items::unrelate_items(&db, &keys).unwrap().len(),
+            3
+        );
         for k in &keys {
             let det = get_item_detail(&db, k).unwrap().unwrap();
             assert!(
@@ -10508,7 +10663,11 @@ mod tests {
                 "item {k} should have no remaining relations"
             );
         }
-        assert!(zn_db::db::items::relate_items(&db, std::slice::from_ref(&ka)).unwrap().is_empty());
+        assert!(
+            zn_db::db::items::relate_items(&db, std::slice::from_ref(&ka))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -10523,13 +10682,18 @@ mod tests {
             let mut map = Map::new();
             map.insert("itemType".into(), json!("journalArticle"));
             map.insert("title".into(), json!("Before Undo"));
-            let key = create_item(&*st.db, &map, Some(USER_LIBRARY), CreateItemOptions::default())
-                .unwrap()
-                .data
-                .get("key")
-                .and_then(Value::as_str)
-                .unwrap()
-                .to_owned();
+            let key = create_item(
+                &*st.db,
+                &map,
+                Some(USER_LIBRARY),
+                CreateItemOptions::default(),
+            )
+            .unwrap()
+            .data
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_owned();
             let col = create_collection(
                 &*st.db,
                 "Undo Reading",
@@ -10564,9 +10728,18 @@ mod tests {
 
             st.add_tag_to_item(&key, "review", cx);
             assert!(st.undo(cx));
-            assert!(get_item_detail(&*st.db, &key).unwrap().unwrap().tags.is_empty());
+            assert!(
+                get_item_detail(&*st.db, &key)
+                    .unwrap()
+                    .unwrap()
+                    .tags
+                    .is_empty()
+            );
             assert!(st.redo(cx));
-            assert_eq!(get_item_detail(&*st.db, &key).unwrap().unwrap().tags[0].tag, "review");
+            assert_eq!(
+                get_item_detail(&*st.db, &key).unwrap().unwrap().tags[0].tag,
+                "review"
+            );
 
             st.add_items_to_collection(std::slice::from_ref(&key), &col.key, cx);
             assert!(st.undo(cx));
@@ -10733,13 +10906,18 @@ mod tests {
                     json!([{ "creatorType": "author", "lastName": author, "firstName": "Ada" }]),
                 );
                 map.insert("collections".into(), json!(cols));
-                create_item(&*st.db, &map, Some(USER_LIBRARY), CreateItemOptions::default())
-                    .unwrap()
-                    .data
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .unwrap()
-                    .to_owned()
+                create_item(
+                    &*st.db,
+                    &map,
+                    Some(USER_LIBRARY),
+                    CreateItemOptions::default(),
+                )
+                .unwrap()
+                .data
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned()
             };
             let k_shared = make_item(
                 "Shared Paper",
@@ -10802,7 +10980,9 @@ mod tests {
                     }
                 ]
             }"#;
-            let count = st.load_plugin_blocklist_json(json, cx).expect("valid blocklist");
+            let count = st
+                .load_plugin_blocklist_json(json, cx)
+                .expect("valid blocklist");
             assert_eq!(count, 1);
             assert!(
                 !st.plugins

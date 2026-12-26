@@ -191,6 +191,7 @@ done
 cp "$BUNDLE_DIR/zinc-host" "$STAGE_DIR/zinc-host"
 chmod 755 "$STAGE_DIR/zinc-host"
 cp -R "$BUNDLE_DIR/vendor" "$STAGE_DIR/vendor"
+[ ! -d "$BUNDLE_DIR/connector" ] || cp -R "$BUNDLE_DIR/connector" "$STAGE_DIR/connector"
 printf '%s\n' "$BUILD_STAMP" > "$STAGE_DIR/version.txt"
 
 shopt -s nullglob
@@ -456,6 +457,7 @@ else
   cp "$BUNDLE_DIR/zinc-host" "$APPDIR/usr/bin/zinc-host"
   chmod 755 "$APPDIR/usr/bin/zinc-host"
   cp -R "$BUNDLE_DIR/vendor" "$APPDIR/usr/bin/vendor"
+  [ ! -d "$BUNDLE_DIR/connector" ] || cp -R "$BUNDLE_DIR/connector" "$APPDIR/usr/bin/connector"
   printf '%s\n' "$BUILD_STAMP" > "$APPDIR/usr/bin/version.txt"
 
   cat > "$APPDIR/org.zinc.app.desktop" <<EOF

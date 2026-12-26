@@ -629,14 +629,14 @@ pub fn stable_native_host_path(target_os: &str, bundled_exe: &Path, home: &Path)
     }
 }
 
-/// Copy `bundled_exe` to `stable_dst` unless `stable_dst` already holds the same bytes.
+/// Copy `bundled_exe` (or another file Zinc ships) to `stable_dst` unless `stable_dst` already holds the same bytes.
 ///
 /// The copy goes to a temp sibling first and is renamed over `stable_dst`, so a browser that
 /// runs the old host keeps its file and never starts a half-written one. Returns `Ok(true)`
 /// when a new copy was written and `Ok(false)` when `stable_dst` was already current.
 pub fn sync_bundled_host_binary(bundled_exe: &Path, stable_dst: &Path) -> Result<bool, String> {
     let src_len = std::fs::metadata(bundled_exe)
-        .map_err(|e| format!("cannot read connector host {}: {e}", bundled_exe.display()))?
+        .map_err(|e| format!("cannot read {}: {e}", bundled_exe.display()))?
         .len();
     if same_file(bundled_exe, stable_dst) {
         return Ok(false);
@@ -665,7 +665,7 @@ pub fn sync_bundled_host_binary(bundled_exe: &Path, stable_dst: &Path) -> Result
     if let Err(e) = copied {
         remove_file_if_present(&tmp);
         return Err(format!(
-            "failed to update connector host {}: {e}",
+            "failed to update {}: {e}",
             stable_dst.display()
         ));
     }
@@ -2228,19 +2228,24 @@ fn handle_chrome_open(req: &ApiRequest, p: &IntegrationPaths) -> Option<ApiRespo
             .spawn();
     }
 
-    if p.extension_dir.exists() {
+    let extension_dir = match crate::browser_extension::prepare() {
+        Ok(Some(folder)) => folder,
+        Ok(None) => p.extension_dir.clone(),
+        Err(e) => return Some(json_resp(500, &json!({ "error": e }))),
+    };
+    if extension_dir.exists() {
         #[cfg(target_os = "windows")]
         {
-            let win_path = p.extension_dir.to_string_lossy().replace('/', "\\");
+            let win_path = extension_dir.to_string_lossy().replace('/', "\\");
             let _ = Command::new("explorer.exe").arg(win_path).spawn();
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = Command::new("open").arg(&p.extension_dir).spawn();
+            let _ = Command::new("open").arg(&extension_dir).spawn();
         }
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
-            let _ = Command::new("xdg-open").arg(&p.extension_dir).spawn();
+            let _ = Command::new("xdg-open").arg(&extension_dir).spawn();
         }
     }
 
@@ -2252,7 +2257,7 @@ fn handle_chrome_open(req: &ApiRequest, p: &IntegrationPaths) -> Option<ApiRespo
             "browser": browser,
             "opened": opened,
             "chromeOpened": opened,
-            "extensionDir": p.extension_dir.to_string_lossy(),
+            "extensionDir": extension_dir.to_string_lossy(),
         }),
     ))
 }

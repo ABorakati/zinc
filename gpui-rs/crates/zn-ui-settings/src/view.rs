@@ -2601,58 +2601,6 @@ impl SettingsView {
         }
     }
 
-    fn open_zinc_extension_target(&mut self, cx: &mut Context<Self>) {
-        if let Some(dir) = discover_extensions_dir() {
-            match open_directory_in_file_manager(&dir) {
-                Ok(_) => {
-                    self.state.update(cx, |s, cx| {
-                        s.toast(
-                            "Opened Zinc extensions directory",
-                            Some(dir.display().to_string()),
-                            ToastKind::Info,
-                            cx,
-                        );
-                    });
-                }
-                Err(err) => {
-                    self.state.update(cx, |s, cx| {
-                        s.toast(
-                            "Could not open extensions folder",
-                            Some(err.to_string()),
-                            ToastKind::Error,
-                            cx,
-                        );
-                    });
-                }
-            }
-            return;
-        }
-
-        let url = "https://github.com/ABorakati/zinc/releases/latest";
-        match open_external_url(url, cx) {
-            Ok(_) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Opened Zinc extension downloads",
-                        Some(url.to_owned()),
-                        ToastKind::Info,
-                        cx,
-                    );
-                });
-            }
-            Err(err) => {
-                self.state.update(cx, |s, cx| {
-                    s.toast(
-                        "Could not open Zinc releases page",
-                        Some(err.to_string()),
-                        ToastKind::Error,
-                        cx,
-                    );
-                });
-            }
-        }
-    }
-
     fn open_official_zotero_connector_page(&mut self, cx: &mut Context<Self>) {
         let url = "https://www.zotero.org/download/connectors";
         match open_external_url(url, cx) {
@@ -7585,7 +7533,7 @@ impl SettingsView {
                     theme,
                 )
                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                    this.open_zinc_extension_target(cx);
+                    this.state.update(cx, |s, cx| s.get_browser_extension(cx));
                 })),
             )
             .child(
@@ -7646,7 +7594,15 @@ impl SettingsView {
                     )
                     .child(status_badge(chrome_badge, chrome_tone, theme)),
             )
-            .child(browser_actions);
+            .child(browser_actions)
+            .when(!cfg!(target_arch = "wasm32"), |card| {
+                card.child(
+                    div()
+                        .text_size(px(11. * theme.scale))
+                        .text_color(theme.muted_foreground)
+                        .child(AppState::BROWSER_EXTENSION_STEPS),
+                )
+            });
 
         #[allow(unused_mut)]
         let mut official_zotero_actions = div()
@@ -8343,45 +8299,6 @@ fn open_external_url(url: &str, cx: &mut App) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|e| e.to_string())
-    }
-}
-
-fn discover_extensions_dir() -> Option<PathBuf> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        None
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        if let Ok(exe) = env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
-                for rel in [
-                    "connector/extension",
-                    "../Resources/extensions",
-                    "../share/zinc/extensions",
-                    "../share/zinc-gpui/extensions",
-                    "../lib/zinc-gpui/extensions",
-                    "../lib/zinc/extensions",
-                    "extensions",
-                ] {
-                    let cand = exe_dir.join(rel);
-                    if cand.is_dir() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-        if let Ok(cwd) = env::current_dir() {
-            for ancestor in cwd.ancestors().take(6) {
-                for rel in ["browser-extension", "connector", "extensions"] {
-                    let cand = ancestor.join(rel);
-                    if cand.is_dir() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-        None
     }
 }
 

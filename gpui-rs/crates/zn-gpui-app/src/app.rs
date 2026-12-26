@@ -1306,7 +1306,10 @@ impl ZincApp {
                     .await;
                 let _ = std::thread::Builder::new()
                     .name("zinc-host-sync".into())
-                    .spawn(zn_engine_ctl::integrations::sync_native_host_on_startup);
+                    .spawn(|| {
+                        zn_engine_ctl::integrations::sync_native_host_on_startup();
+                        zn_engine_ctl::browser_extension::refresh_on_startup();
+                    });
             })
             .detach();
         }

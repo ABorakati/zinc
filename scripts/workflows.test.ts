@@ -266,7 +266,11 @@ describe("workflows", () => {
 		expect(wf.jobs["package-macos"]).toBeUndefined();
 		const macos = wf.jobs.macos!;
 		expect(macos).toBeDefined();
-		expect(needsOf(macos)).toEqual(["gate"]);
+		// It waits for the browser extension it packages, and still runs when a test-only run skips that job.
+		expect(needsOf(macos)).toEqual(["gate", "browser-extension"]);
+		expect(macos.if).toContain("!cancelled()");
+		expect(macos.if).toContain("needs.gate.outputs.macos_package != 'true'");
+		expect(needsOf(wf.jobs.package!)).toContain("browser-extension");
 		const macRuns = (macos.steps ?? []).map((s) => s.run ?? "").join("\n");
 		expect(macRuns).toContain("package-velopack-unix.sh");
 		expect(macRuns).toContain("citeproc_commonjs.js");

@@ -29,6 +29,7 @@ use zn_ui_theme::{ButtonVariant, ThemeTokens, button, focus_ring_shadows, icon, 
 use crate::overlays::{OverlayHostView, open_browser_url};
 
 /// Published Zinc releases URL for downloading the browser extension.
+#[cfg(target_arch = "wasm32")]
 const ZINC_RELEASES_URL: &str = "https://github.com/ABorakati/zinc/releases/latest";
 
 /// The 4 steps of the first-run onboarding wizard.
@@ -932,15 +933,7 @@ fn render_step_connectors(
         )
         .debug_selector(|| "first-run-get-extension".to_owned())
         .on_click(cx.listener(|this, _, _, cx| {
-            let _ = open_browser_url(ZINC_RELEASES_URL, cx);
-            this.state.update(cx, |st, cx| {
-                st.toast(
-                    "Opened Zinc extension downloads",
-                    Some(ZINC_RELEASES_URL.to_owned()),
-                    ToastKind::Info,
-                    cx,
-                );
-            });
+            this.state.update(cx, |st, cx| st.get_browser_extension(cx));
         })),
     );
 
