@@ -444,6 +444,8 @@ pub enum SyncStep {
     /// The fetched items and collections are in the library.
     LibrarySaved,
     UploadingFiles { done: usize, total: usize },
+    /// Comparing the files that are here and on the server, and moving those that changed.
+    CheckingFiles,
     DownloadingFiles { done: usize, total: usize },
 }
 

@@ -734,6 +734,7 @@ fn conflict_once(
 }
 
 pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<ReconcileResult> {
+    ctx.client.report(SyncStep::CheckingFiles);
     let mut out = ReconcileResult::default();
     let todo: Vec<ImportedAttachment> = imported_attachments(ctx.db, ref_of(ctx).id)?
         .into_iter()

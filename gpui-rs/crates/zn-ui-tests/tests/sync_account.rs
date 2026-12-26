@@ -9,9 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use gpui::{AppContext as _, Entity, TestAppContext};
+use gpui::{px, size, AppContext as _, Entity, TestAppContext};
 use serde_json::{json, Value};
 use zn_base::error::CoreResult;
+use zn_gpui_app::ZincApp;
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 use zn_services::ZoteroSyncConfig;
 use zn_ui_state::{
@@ -454,6 +455,51 @@ fn wait_for_sync(
     panic!("{what} did not happen; the sync says {label:?}");
 }
 
+/// A stopped first sync no longer promises that the items appear.
+#[gpui::test]
+fn a_stopped_first_sync_shows_an_empty_list(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-first-stopped").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(GatedZotero { stage: AtomicUsize::new(0) });
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open the throwaway library");
+    app.web_sync.http_hook = Some(zotero.clone());
+    let state = cx.update(|cx| cx.new(|_| app));
+    let config = ZoteroSyncConfig { api_key: "test-key".to_owned(), ..Default::default() };
+    assert!(state.update(cx, |st, cx| st.start_web_sync(config, cx)));
+    wait_for_sync(cx, &state, "the first message", |st| {
+        st.web_sync.first_items_message().is_some()
+    });
+
+    state.update(cx, |st, cx| st.cancel_web_sync(cx));
+    assert_eq!(cx.read(|cx| state.read(cx).web_sync.first_items_message()), None);
+    zotero.stage.store(2, Ordering::SeqCst);
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+}
+
+/// A search without results in a library with items is not a first sync.
+#[gpui::test]
+fn a_library_with_items_never_shows_the_first_sync_message(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-not-first").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(GatedZotero { stage: AtomicUsize::new(0) });
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open the throwaway library");
+    app.web_sync.http_hook = Some(zotero.clone());
+    app.items.clear();
+    app.collections.clear();
+    let state = cx.update(|cx| cx.new(|_| app));
+    let config =
+        ZoteroSyncConfig { api_key: "test-key".to_owned(), push: false, ..Default::default() };
+    assert!(state.update(cx, |st, cx| st.start_web_sync(config, cx)));
+    wait_for_sync(cx, &state, "receiving", |st| {
+        st.web_sync.progress().is_some_and(|p| p.phase == zn_ui_state::WebSyncPhase::Receiving)
+    });
+    assert_eq!(cx.read(|cx| state.read(cx).web_sync.first_items_message()), None);
+    zotero.stage.store(2, Ordering::SeqCst);
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+}
+
 /// The first sync says how far it is, and shows the items while the files are still on their way.
 #[gpui::test]
 fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestAppContext) {
@@ -463,7 +509,12 @@ fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestApp
     let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
         .expect("open the throwaway library");
     app.web_sync.http_hook = Some(zotero.clone());
+    app.suppress_startup_connector_prompt();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app));
+    let shown = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ZincApp::new(shown, cx));
+    cx.simulate_resize(size(px(1400.), px(900.)));
 
     let config = ZoteroSyncConfig {
         api_key: "test-key".to_owned(),
@@ -478,6 +529,10 @@ fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestApp
         })
     });
     assert!(cx.read(|cx| state.read(cx).items.is_empty()));
+    cx.run_until_parked();
+    let message = cx.read(|cx| state.read(cx).web_sync.first_items_message()).unwrap();
+    let drawn: &'static str = format!("empty-list: {message}").leak();
+    assert!(cx.debug_bounds(drawn).is_some(), "the list does not show {message:?}");
 
     zotero.stage.store(1, Ordering::SeqCst);
     wait_for_sync(cx, &state, "showing the items before the files", |st| {

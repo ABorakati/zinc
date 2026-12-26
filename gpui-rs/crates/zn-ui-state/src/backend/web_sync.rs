@@ -103,6 +103,9 @@ impl WebSyncProgress {
             SyncStep::SavingLibrary { .. } => {
                 (WebSyncPhase::Receiving, "Saving what Zotero sent…", None)
             }
+            SyncStep::CheckingFiles => {
+                (WebSyncPhase::Files, "Looking for changed attachment files…", None)
+            }
             SyncStep::LibrarySaved => return self,
         };
         if self.phase != phase || self.waiting {
@@ -188,6 +191,8 @@ pub struct WebSyncTracker {
     /// Goes up with every start, so a result from an older sync is never applied.
     generation: u64,
     progress: Option<WebSyncProgress>,
+    /// The library had no items when this sync started, and none have been saved since.
+    library_was_empty: bool,
     last_summary: Option<FullSyncSummary>,
     last_error: Option<WebSyncError>,
     /// UTC time (ISO 8601) the last successful sync finished.
@@ -213,7 +218,8 @@ impl WebSyncTracker {
     /// the end, so the list stays empty until then.
     pub fn first_items_message(&self) -> Option<String> {
         let progress = self.progress.as_ref()?;
-        (progress.phase == WebSyncPhase::Receiving).then(|| {
+        let stopping = self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+        (self.library_was_empty && !stopping && progress.phase == WebSyncPhase::Receiving).then(|| {
             format!(
                 "{}. Your items appear here when all of them have arrived. \
                  Keep Zinc open until then.",
@@ -746,6 +752,10 @@ mod native {
             let generation = self.web_sync.generation;
             self.web_sync.running = true;
             self.web_sync.progress = Some(WebSyncProgress::new(WebSyncPhase::Starting, 0));
+            self.web_sync.library_was_empty = self
+                .db
+                .query_rows("SELECT 1 FROM items LIMIT 1", &[])
+                .is_ok_and(|rows| rows.is_empty());
             self.web_sync.last_error = None;
             self.web_sync.cancel = Some(cancel);
             self.web_sync.status_before =
@@ -842,6 +852,7 @@ mod native {
         /// take hours.
         fn show_saved_library(&mut self, generation: u64, db_path: &str, cx: &mut Context<Self>) {
             if generation == self.web_sync.generation && self.db_path == db_path {
+                self.web_sync.library_was_empty = false;
                 self.reload_all_async(cx);
             }
         }
@@ -1103,7 +1114,9 @@ mod native {
             assert_eq!(waiting.clone().with_step(receiving), waiting);
 
             let none = SyncStep::DownloadingFiles { done: 0, total: 0 };
-            assert_eq!(files.with_step(none).percent, None);
+            assert_eq!(files.clone().with_step(none).percent, None);
+            let checking = files.with_step(SyncStep::CheckingFiles);
+            assert_eq!(checking.label, "Looking for changed attachment files…");
         }
 
         #[test]

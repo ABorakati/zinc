@@ -2008,6 +2008,10 @@ pub(crate) fn render_cards_view(
                     .text_center()
                     .text_size(px(13. * theme.scale))
                     .text_color(theme.muted_foreground)
+                    .debug_selector({
+                        let message = empty_msg.clone();
+                        move || format!("empty-list: {message}")
+                    })
                     .child(empty_msg),
             )
             .into_any_element();
