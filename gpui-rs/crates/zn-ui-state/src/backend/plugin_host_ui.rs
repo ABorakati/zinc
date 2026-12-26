@@ -69,12 +69,10 @@ impl AppState {
         let _ = self.apply_plugin_reader_actions(cx);
     }
 
-    /// Returns the shared `reader` host used by live plugin components.
+    /// Returns the shared `reader` host used by live plugin components. The host has its own
+    /// short-lived state lock, independent of the runtime lock held while plugin code executes.
     pub fn plugin_reader_host(&self) -> Option<PluginReaderHost> {
-        self.plugin_host
-            .lock()
-            .ok()
-            .map(|host| host.plugin_reader_host())
+        Some(self.plugin_reader_host.clone())
     }
 
     /// Non-blocking variant of [`Self::plugin_reader_host`] for render/poll paths.
@@ -82,15 +80,25 @@ impl AppState {
         self.plugin_host
             .try_lock()
             .ok()
-            .map(|host| host.plugin_reader_host())
+            .map(|_| self.plugin_reader_host.clone())
+    }
+
+    /// Publishes a completed PDF selection, or explicitly clears one, for the exact reader tab.
+    pub fn set_plugin_pdf_selection(&self, reader_id: &str, selection: Option<Value>) {
+        if selection.is_some() {
+            self.sync_plugin_reader_state();
+        }
+        self.plugin_reader_host.update_reader(reader_id, |reader| {
+            if selection.is_none() || reader.kind == "pdf" {
+                reader.selection = selection;
+            }
+        });
     }
 
     /// Pushes the current open reader tabs into [`PluginReaderHost`] so `reader.list-readers`,
     /// `reader.selected-reader`, and `reader.get-state` answer with live data.
     pub fn sync_plugin_reader_state(&self) {
-        let Some(reader_host) = self.try_plugin_reader_host() else {
-            return;
-        };
+        let reader_host = &self.plugin_reader_host;
         let lib_id = u32::try_from(self.library_id).unwrap_or(1);
         let read_only = self.is_active_library_readonly();
         let split_orient = self.tab_split.as_ref().map(|s| match s.orientation {

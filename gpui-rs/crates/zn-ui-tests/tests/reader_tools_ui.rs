@@ -21,13 +21,23 @@ struct Rig<'a> {
 }
 
 fn open<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
+    open_with_pdf(cx, label, None)
+}
+
+fn open_with_pdf<'a>(cx: &'a mut TestAppContext, label: &str, bytes: Option<&[u8]>) -> Rig<'a> {
     let fixture = TempLibraryFixture::seeded(label).expect("fixture");
     let env = EnvIsolationGuard::enter(Some(&fixture));
     cx.executor().allow_parking();
     let app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
     cx.update(|cx| cx.set_global(app.build_theme_tokens()));
     let state = cx.update(|cx| cx.new(|_| app));
-    let pdf = find_repo_demo_pdf().map(|p| p.to_string_lossy().into_owned());
+    let pdf = if let Some(bytes) = bytes {
+        let path = fixture.dir.join("test.pdf");
+        std::fs::write(&path, bytes).expect("write test PDF");
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        find_repo_demo_pdf().map(|p| p.to_string_lossy().into_owned())
+    };
     let st = state.clone();
     let (reader, vcx) = cx.add_window_view(move |_, cx| {
         ReaderView::new(ATT.into(), "Sample Article".into(), pdf, st, cx)
@@ -127,6 +137,193 @@ impl Rig<'_> {
     fn open_card(&self) -> Option<(String, bool)> {
         self.cx.read(|cx| self.reader.read(cx).annotation_card_for_test())
     }
+}
+
+#[gpui::test]
+fn plugin_reads_completed_pdf_selection_and_not_stale_text(cx: &mut TestAppContext) {
+    use serde_json::{Value, json};
+    use zn_wasm_runtime::dispatch_reader_import;
+
+    let mut rig = open(cx, "reader-plugin-selection");
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(ATT, "Sample Article", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+    });
+    let host = rig
+        .cx
+        .read(|cx| rig.state.read(cx).plugin_reader_host())
+        .expect("reader host");
+    let selection = |id: &str| {
+        dispatch_reader_import(
+            &host,
+            "reader-probe",
+            "get-selection",
+            &[json!(id)],
+            &|cap| cap == "reader.read",
+        )
+        .expect("reader selection")
+        .expect("reader import")
+    };
+    let original = rig.cx.read(|cx| rig.reader.read(cx).annotations_for_test());
+    assert_eq!(selection(ATT), Value::Null);
+
+    // A genuine drag across the first two words of the bundled demo article's title.
+    let (a, b) = (rig.on_page(0.145, 0.095), rig.on_page(0.255, 0.095));
+    rig.press(a, MouseButton::Left);
+    rig.cx
+        .simulate_mouse_move(b, MouseButton::Left, Modifiers::default());
+    rig.draw();
+    assert_eq!(
+        selection(ATT),
+        Value::Null,
+        "only a finished selection is published"
+    );
+    rig.release(b);
+    let selected = selection(ATT);
+    assert_eq!(selected["text"], "Deep learning");
+    assert_eq!(selected["draft"]["text"], selected["text"]);
+    assert_eq!(selected["draft"]["kind"], "highlight");
+    assert_eq!(selected["draft"]["position"]["pageIndex"], 0);
+    assert_eq!(selected["draft"]["pageLabel"], "1");
+    assert!(selected["draft"]["key"].is_null(), "not a saved annotation");
+    let rects = selected["draft"]["position"]["rects"]
+        .as_array()
+        .expect("PDF rectangles");
+    assert_eq!(rects.len(), 1);
+    let rect = rects[0].as_array().expect("rectangle");
+    assert_eq!(rect.len(), 4);
+    // Coordinates are PDF points with a bottom-left origin, not normalized UI fractions.
+    let x0 = rect[0].as_f64().unwrap();
+    let y0 = rect[1].as_f64().unwrap();
+    let x1 = rect[2].as_f64().unwrap();
+    let y1 = rect[3].as_f64().unwrap();
+    assert!(40.0 < x0 && x0 < x1 && x1 < 220.0, "{rect:?}");
+    assert!(700.0 < y0 && y0 < y1 && y1 < 810.0, "{rect:?}");
+    assert_eq!(
+        rig.cx
+            .read(|cx| rig.reader.read(cx).annotations_for_test())
+            .len(),
+        original.len(),
+        "reading a selection creates no annotation"
+    );
+    assert!(
+        dispatch_reader_import(
+            &host,
+            "reader-probe",
+            "get-selection",
+            &[json!(ATT)],
+            &|_| false
+        )
+        .is_err()
+    );
+
+    // Snapshot refresh and a second open tab cannot replace or inherit this selection.
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(
+            seed_keys::ATT_ARABIC_PDF,
+            "Other PDF",
+            seed_keys::ITEM_LANCET,
+            cx,
+        );
+        st.sync_plugin_reader_state();
+    });
+    assert_eq!(selection(ATT), selected);
+    assert_eq!(selection(seed_keys::ATT_ARABIC_PDF), Value::Null);
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(ATT, "Sample Article", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+    });
+
+    rig.cx.simulate_keystrokes("escape");
+    rig.draw();
+    assert_eq!(
+        selection(ATT),
+        Value::Null,
+        "Escape clears the plugin's view"
+    );
+    rig.drag(b, a);
+    assert_eq!(
+        selection(ATT),
+        selected,
+        "reverse drag selects the same words"
+    );
+    rig.reader
+        .update(rig.cx, |view, cx| view.set_reading_view(true, cx));
+    rig.reader
+        .update(rig.cx, |view, cx| view.set_reading_view(false, cx));
+    rig.draw();
+    assert_eq!(
+        selection(ATT),
+        Value::Null,
+        "switching reader mode clears the selection"
+    );
+    assert!(
+        !rig.cx
+            .read(|cx| rig.reader.read(cx).reading_probe_for_test().has_selection)
+    );
+    let (a, b) = (rig.on_page(0.145, 0.095), rig.on_page(0.255, 0.095));
+    rig.drag(a, b);
+    assert_eq!(selection(ATT), selected);
+
+    let note_tool = rig.bounds("reader-tool-note").center();
+    rig.click(note_tool);
+    let note = rig.on_page(0.04, 0.12);
+    rig.click(note);
+    assert_eq!(
+        selection(ATT),
+        Value::Null,
+        "a note pin is not selected text"
+    );
+    rig.cx.simulate_keystrokes("escape");
+    rig.draw();
+    rig.click(note_tool);
+    rig.drag(a, b);
+    assert_eq!(selection(ATT), selected);
+    rig.state.update(rig.cx, |st, cx| {
+        st.close_reader_tab(ATT, cx);
+        st.open_attachment_tab(ATT, "Sample Article", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+    });
+    assert_eq!(
+        selection(ATT),
+        Value::Null,
+        "close/reopen must not retain old text"
+    );
+}
+
+#[gpui::test]
+fn plugin_never_receives_synthetic_text_for_a_blank_pdf(cx: &mut TestAppContext) {
+    use serde_json::{Value, json};
+    use zn_wasm_runtime::dispatch_reader_import;
+
+    let blank = super::reader_zoom_and_thumbs_ui::make_multi_page_pdf(1);
+    let mut rig = open_with_pdf(cx, "reader-plugin-blank-selection", Some(&blank));
+    rig.state.update(rig.cx, |st, cx| {
+        st.open_attachment_tab(ATT, "Blank PDF", seed_keys::ITEM_LANCET, cx);
+        st.sync_plugin_reader_state();
+    });
+    let host = rig
+        .cx
+        .read(|cx| rig.state.read(cx).plugin_reader_host())
+        .expect("reader host");
+    let selection = || {
+        dispatch_reader_import(
+            &host,
+            "reader-probe",
+            "get-selection",
+            &[json!(ATT)],
+            &|cap| cap == "reader.read",
+        )
+        .expect("reader selection")
+        .expect("reader import")
+    };
+    let (a, b) = (rig.on_page(0.20, 0.30), rig.on_page(0.50, 0.50));
+    rig.drag(a, b);
+    assert_eq!(selection(), Value::Null, "Selected region is not PDF text");
+    let highlight = rig.bounds("reader-tool-hl").center();
+    rig.click(highlight);
+    rig.click(b);
+    assert_eq!(selection(), Value::Null, "Passage on page is not PDF text");
 }
 
 #[gpui::test]

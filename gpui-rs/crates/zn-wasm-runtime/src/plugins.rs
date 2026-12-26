@@ -1332,6 +1332,14 @@ impl PluginHostRuntime {
             .unwrap_or_default()
     }
 
+    /// Shares the live reader state with the replacement runtime during deferred startup.
+    pub fn set_plugin_reader_host(&mut self, host: PluginReaderHost) {
+        self.shared_imports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reader_host = host;
+    }
+
     /// Directly invokes an in-process `zinc:plugin@0.1.0` host-import handler (using the exact same
     /// [`ComponentImportDispatcher`] path as live Wasmtime components) for `plugin_id`.
     pub fn call_host_import(
@@ -6385,6 +6393,64 @@ mod tests {
             .expect("list-readers");
         assert_eq!(readers.as_array().map(Vec::len), Some(1));
         assert_eq!(readers[0]["id"], "PDF00001");
+
+        // The live component dispatcher reads the shared selection, not a separate cache.
+        let reader_host = host.plugin_reader_host();
+        let selection = json!({
+            "text": "Selected PDF words",
+            "draft": {
+                "key": null,
+                "kind": "highlight",
+                "color": "#ffd400",
+                "text": "Selected PDF words",
+                "comment": null,
+                "pageLabel": "1",
+                "sortIndex": "00000|000000|00100",
+                "position": {
+                    "pageIndex": 0, "rects": [[72.0, 600.0, 210.0, 614.0]],
+                    "nextPageRects": [], "paths": [], "width": null,
+                    "fontSize": null, "rotation": null, "selector": null,
+                },
+                "tags": [], "authorName": null, "isExternal": false,
+            },
+        });
+        reader_host.update_reader("PDF00001", |r| r.selection = Some(selection.clone()));
+        assert_eq!(
+            host.call_host_import(
+                "reader-demo@zinc.test",
+                "reader",
+                "get-selection",
+                &[json!("PDF00001")]
+            )
+            .expect("get-selection"),
+            selection
+        );
+        assert!(
+            host.call_host_import(
+                "ungranted@zinc.test",
+                "reader",
+                "get-selection",
+                &[json!("PDF00001")]
+            )
+            .is_err()
+        );
+        host.call_host_import(
+            "reader-demo@zinc.test",
+            "reader",
+            "clear-selection",
+            &[json!("PDF00001")],
+        )
+        .expect("clear-selection");
+        assert_eq!(
+            host.call_host_import(
+                "reader-demo@zinc.test",
+                "reader",
+                "get-selection",
+                &[json!("PDF00001")]
+            )
+            .expect("get-selection"),
+            Value::Null
+        );
 
         host.call_host_import(
             "reader-demo@zinc.test",

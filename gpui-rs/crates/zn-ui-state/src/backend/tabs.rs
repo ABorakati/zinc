@@ -254,6 +254,8 @@ impl AppState {
         if !self.reconcile_tab_split_after_close(&closed) && was_active {
             self.active_tab = ActiveTab::Library;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_plugin_reader_state();
         cx.notify();
     }
 

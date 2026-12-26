@@ -528,6 +528,7 @@ impl ReaderView {
 
     /// Show the document with its new text: same pages, same place.
     fn adopt_recognised(&mut self, doc: Arc<PdfDocumentData>, written: bool, cx: &mut Context<Self>) {
+        self.clear_selection(cx);
         self.doc = Some(doc);
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.analysis_ready = true;

@@ -1738,6 +1738,8 @@ impl ZincApp {
             if open_pdf_ids.contains(&id) {
                 kept_lru.push((id, rv));
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                state.read(cx).set_plugin_pdf_selection(&id, None);
                 self.retired_reader_views.push(rv);
             }
         }
@@ -1761,10 +1763,14 @@ impl ZincApp {
                     self.inactive_reader_lru.retain(|(id, _)| id != &retired_id);
                     self.inactive_reader_lru.push((retired_id, rv));
                     while self.inactive_reader_lru.len() > MAX_INACTIVE_PDF_LRU {
-                        let (_, oldest) = self.inactive_reader_lru.remove(0);
+                        let (_id, oldest) = self.inactive_reader_lru.remove(0);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        state.read(cx).set_plugin_pdf_selection(&_id, None);
                         self.retired_reader_views.push(oldest);
                     }
                 } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    state.read(cx).set_plugin_pdf_selection(&retired_id, None);
                     self.retired_reader_views.push(rv);
                 }
             }

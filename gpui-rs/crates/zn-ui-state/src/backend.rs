@@ -253,6 +253,8 @@ pub struct AppState {
     cite_runtime: Arc<CiteRuntime>,
     translators: TranslatorCatalog,
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_reader_host: zn_wasm_runtime::PluginReaderHost,
     /// The plugin list could not be read because a plugin was running; try again.
     plugins_ui_stale: bool,
     /// The item pane sections of plugins have to be rendered again.
@@ -1400,6 +1402,11 @@ impl AppState {
         text_recognition::set_ocr_gpu_enabled(
             prefs.graphics_mode != GraphicsMode::Cpu && prefs.onnx_gpu,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let plugin_reader_host = plugin_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .plugin_reader_host();
         let mut state = Self {
             db,
             db_path,
@@ -1413,6 +1420,8 @@ impl AppState {
             cite_runtime,
             translators,
             plugin_host,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_reader_host,
             plugins_ui_stale: false,
             plugin_sections_stale: false,
             plugin_sections_rendering: false,
@@ -2506,6 +2515,7 @@ impl AppState {
         let cite_runtime = Arc::clone(&self.cite_runtime);
         let initial_theme_json = self.build_theme_tokens().to_extension_theme_json();
         let db_self_write_state = self.services.share_db_self_write_state();
+        let reader_host = self.plugin_reader_host.clone();
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
@@ -2513,6 +2523,7 @@ impl AppState {
                 let _span = TraceSpan::start("bg_services", "");
                 cite_runtime.ensure_disk_styles_loaded();
                 let mut ph = PluginHostRuntime::discover();
+                ph.set_plugin_reader_host(reader_host);
                 ph.set_host_context(build_plugin_host_context(
                     &db_path,
                     is_demo,
