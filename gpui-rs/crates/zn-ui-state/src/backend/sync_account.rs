@@ -933,6 +933,15 @@ impl AppState {
         }
     }
 
+    /// True for the server and user that the saved password belongs to. A server is only ever saved
+    /// together with a password, so this does not open the system's secret store.
+    pub fn is_saved_webdav_server(&self, address: &str, user: &str) -> bool {
+        let settings = &self.zotero_sync.account.settings;
+        settings.webdav_user == user.trim()
+            && folder_address(&settings.webdav_url)
+                .is_ok_and(|saved| folder_address(address).is_ok_and(|folder| folder == saved))
+    }
+
     fn store_webdav_server(
         &mut self,
         address: &str,
@@ -940,15 +949,12 @@ impl AppState {
         password: &str,
     ) -> Result<(), String> {
         let (address, user) = (address.trim(), user.trim());
-        let folder = folder_address(address).map_err(|e| plain_message(&e))?;
+        folder_address(address).map_err(|e| plain_message(&e))?;
         if user.is_empty() {
             return Err("enter the user name for the WebDAV server".to_owned());
         }
         if password.is_empty() {
-            let settings = &self.zotero_sync.account.settings;
-            let same_server = folder_address(&settings.webdav_url).is_ok_and(|saved| saved == folder)
-                && settings.webdav_user == user;
-            if !same_server || self.zotero_sync.webdav_password()?.is_none() {
+            if !self.is_saved_webdav_server(address, user) || self.zotero_sync.webdav_password()?.is_none() {
                 return Err("enter the password for the WebDAV server".to_owned());
             }
         } else {

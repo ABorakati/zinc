@@ -476,6 +476,13 @@ fn webdav_server_is_checked_saved_and_used(cx: &mut TestAppContext) {
     assert_eq!(webdav_check(cx, &state), WebDavCheck::Works);
 
     // The saved password is used again for the same server, and for no other server or user.
+    let is_saved = |cx: &mut TestAppContext, address: &str, user: &str| {
+        cx.read(|cx| state.read(cx).is_saved_webdav_server(address, user))
+    };
+    assert!(is_saved(cx, &format!("{address}/"), " ada "));
+    assert!(!is_saved(cx, &address, "eve"));
+    assert!(!is_saved(cx, "https://other.invalid/dav", "ada"));
+    assert!(!is_saved(cx, "", ""));
     assert_eq!(save(cx, &format!("{address}/"), "ada", ""), WebDavCheck::Works);
     let requests = seen.lock().unwrap().len();
     assert!(failed(save(cx, &address, "eve", "")).contains("password"));

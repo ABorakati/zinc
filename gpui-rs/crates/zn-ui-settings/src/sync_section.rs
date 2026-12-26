@@ -7,10 +7,11 @@
 //! draws them.
 
 use gpui::prelude::*;
-use gpui::{div, px, Context, Div, Entity, IntoElement, ParentElement, Styled};
+use gpui::{div, px, App, Context, Div, Entity, IntoElement, ParentElement, Styled};
 use zn_ui_state::{
     key_storage_note, AppState, SyncFileStorage, SyncFilesMode, WebDavCheck, ZOTERO_KEYS_URL,
 };
+use zn_ui_theme::text_input::ZnTextInput;
 use zn_ui_theme::{button, toggle_switch, ButtonVariant, ThemeTokens};
 
 use crate::controls::{segmented, setting_row, setting_row_block, status_badge, BadgeTone};
@@ -337,6 +338,24 @@ fn file_storage_row(
     )
 }
 
+/// Shows stars in the empty password field while a password is saved for the address and user name
+/// in the fields. The password itself never comes back to the screen.
+pub(crate) fn update_password_hint(
+    state: &Entity<AppState>,
+    address: &Entity<ZnTextInput>,
+    user: &Entity<ZnTextInput>,
+    password: &Entity<ZnTextInput>,
+    cx: &mut App,
+) {
+    let saved = state
+        .read(cx)
+        .is_saved_webdav_server(address.read(cx).text(), user.read(cx).text());
+    let hint = if saved { "********" } else { "Password" };
+    if password.read(cx).placeholder() != hint {
+        password.update(cx, |input, cx| input.set_placeholder(hint, cx));
+    }
+}
+
 fn webdav_server(
     mut col: Div,
     view: &SettingsView,
@@ -388,7 +407,7 @@ fn webdav_server(
             col.child(badge("Not set up", BadgeTone::Muted))
         }
         WebDavCheck::NotChecked => col.child(note_line(
-            "Leave the password empty to test the saved one.".to_owned(),
+            "Your password is saved. Type a new one only to replace it.".to_owned(),
             theme,
         )),
         WebDavCheck::Checking => col.child(badge("Checking\u{2026}", BadgeTone::Primary)),
@@ -453,4 +472,36 @@ fn toggle_row(
         .on_click(move |_ev, _window, cx| on_toggle(!checked, cx))
         .into_any_element();
     setting_row(meta.label, meta.description, last, ctrl, theme)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::*;
+
+    #[gpui::test]
+    fn a_saved_password_shows_as_stars_only_for_its_server(cx: &mut TestAppContext) {
+        const SERVER: &str = "http://127.0.0.1:9/dav";
+        cx.update(|cx| {
+            // The demo library keeps the password in memory.
+            let state = cx.new(|_| AppState::open(None, true).expect("open the demo library"));
+            let [address, user, password] =
+                ["", "", "Password"].map(|hint| cx.new(|cx| ZnTextInput::new(hint, cx)));
+            let mut hint_for = |server: &str, name: &str, cx: &mut App| {
+                address.update(cx, |input, cx| input.set_text(server, cx));
+                user.update(cx, |input, cx| input.set_text(name, cx));
+                update_password_hint(&state, &address, &user, &password, cx);
+                let field = password.read(cx);
+                assert!(field.text().is_empty(), "the password is never put back");
+                field.placeholder().to_owned()
+            };
+            assert_eq!(hint_for(SERVER, "ada", cx), "Password");
+            state.update(cx, |st, cx| st.save_webdav_server(SERVER, "ada", "s3cret", cx));
+            assert_eq!(hint_for(SERVER, "ada", cx), "********");
+            assert_eq!(hint_for(SERVER, "eve", cx), "Password");
+            assert_eq!(hint_for("https://other.invalid", "ada", cx), "Password");
+            assert_eq!(hint_for(SERVER, "ada", cx), "********");
+        });
+    }
 }

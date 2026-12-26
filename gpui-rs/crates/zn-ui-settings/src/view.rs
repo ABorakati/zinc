@@ -947,6 +947,7 @@ pub struct SettingsView {
     pub(crate) webdav_address_input: Entity<ZnTextInput>,
     pub(crate) webdav_user_input: Entity<ZnTextInput>,
     pub(crate) webdav_password_input: Entity<ZnTextInput>,
+    _password_hint_subs: [Subscription; 3],
     csl_list_scroll: ScrollHandle,
     /// The page's own scroll position, and its rubber-band stretch past the ends.
     body_scroll: ScrollHandle,
@@ -1351,6 +1352,27 @@ impl SettingsView {
                 .with_bordered()
                 .with_font_size(12.5)
         });
+        let update_password_hint = {
+            let state = state.clone();
+            let address = webdav_address_input.clone();
+            let user = webdav_user_input.clone();
+            let password = webdav_password_input.clone();
+            move |cx: &mut App| {
+                crate::sync_section::update_password_hint(&state, &address, &user, &password, cx);
+            }
+        };
+        update_password_hint(cx);
+        let password_hint_subs = [
+            cx.observe(&state, {
+                let update = update_password_hint.clone();
+                move |_, _, cx| update(cx)
+            }),
+            cx.observe(&webdav_address_input, {
+                let update = update_password_hint.clone();
+                move |_, _, cx| update(cx)
+            }),
+            cx.observe(&webdav_user_input, move |_, _, cx| update_password_hint(cx)),
+        ];
         let bbt = crate::bbt_section::BbtSettingsUi::new(state.clone(), cx);
         let read_aloud = crate::read_aloud_section::ReadAloudUi::new(state.clone(), cx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1410,6 +1432,7 @@ impl SettingsView {
             webdav_address_input,
             webdav_user_input,
             webdav_password_input,
+            _password_hint_subs: password_hint_subs,
             #[cfg(not(target_arch = "wasm32"))]
             folder_pattern_input,
             #[cfg(not(target_arch = "wasm32"))]
