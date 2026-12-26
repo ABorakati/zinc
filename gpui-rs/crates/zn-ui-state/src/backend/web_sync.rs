@@ -893,7 +893,7 @@ mod native {
                     self.web_sync.last_summary = Some(summary);
                     let (title, details) = match &webdav_error {
                         Some(error) => (
-                            "Library synced without attachment files",
+                            "Library synced, but not all attachment files",
                             format!("{text}. Attachment files: {error}."),
                         ),
                         None => ("Library synced", text),

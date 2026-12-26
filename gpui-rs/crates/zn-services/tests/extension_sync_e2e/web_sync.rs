@@ -2117,6 +2117,55 @@ fn a_webdav_server_that_refuses_the_login_is_named_and_items_still_sync() {
     assert!(env.fake.log_since(0).iter().all(|l| !l.req.path.ends_with("/file")));
 }
 
+/// The server lists its files and then disappears: the sync ends soon and says why.
+#[test]
+fn a_webdav_server_that_disappears_is_not_asked_for_every_file() {
+    struct Vanished<'a> {
+        inner: &'a LocalHttp,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+    impl HttpBackend for Vanished<'_> {
+        fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+            if req.method == "GET" && req.url.contains("/dav/") {
+                self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(CoreError::Io("timed out".to_owned()));
+            }
+            self.inner.send(req)
+        }
+    }
+
+    let env = Env::new("web-sync-webdav-vanished");
+    env.fake.with(|st| {
+        for n in 2..=9 {
+            for file in ["prop", "zip"] {
+                st.dav.insert(format!("/dav/zotero/ATTDOWN{n}.{file}"), Vec::new());
+            }
+            st.user.put_item(
+                &format!("ATTDOWN{n}"),
+                json!({
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "text/plain",
+                    "filename": "remote.txt",
+                    "md5": md5_bytes(b"remote"),
+                }),
+            );
+        }
+    });
+    let local = LocalHttp::new(&env.fake.base);
+    let http = Vanished { inner: &local, asked: Default::default() };
+    let config = webdav_config(&env.fake, "secret");
+    let summary = env
+        .manager
+        .sync_zotero_with_http(&env.db, Some(env.db_path.as_str()), &config, &http)
+        .expect("items sync");
+    assert_eq!(summary.pulled_items, 8, "{summary:?}");
+    assert_eq!(http.asked.into_inner(), 3);
+    assert_eq!(summary.files_failed, 3, "{summary:?}");
+    let error = summary.webdav_error.expect("the problem is reported");
+    assert!(error.contains("stopped answering"), "{error}");
+}
+
 // =================================================================================================
 // Group libraries (through the engine below ServicesManager)
 // =================================================================================================

@@ -57,7 +57,7 @@ use zn_http_fetch::http_client::UreqHttpBackend;
 mod attachment_sync;
 
 #[cfg(not(target_arch = "wasm32"))]
-use attachment_sync::{AttachmentSync, FileCounts};
+use attachment_sync::{AttachmentSync, ConnectionGuard, FileCounts};
 
 /// Credentials, sync settings and optional WebDAV server for Zotero Cloud / WebDAV sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,16 +586,18 @@ pub fn run_full_zotero_sync_with_progress(
         }
     }
     if files_access && cfg.files != FilesMode::Off && webdav_error.is_none() {
+        let connection = ConnectionGuard::new(http);
+        let connection_lost = || connection.is_lost();
         let files_ctx = FilesContext {
             db,
             fs: &NativeFs,
-            http,
+            http: &connection,
             client: &svc.client,
             user_id: uid,
             ref_lib: Some(user_ref(uid)),
             storage_dir: svc.storage_dir(),
             file_redirect: FileRedirect::Manual,
-            should_stop: None,
+            should_stop: Some(&connection_lost),
             webdav: webdav_files.as_ref(),
         };
         if can_upload {
@@ -626,6 +628,19 @@ pub fn run_full_zotero_sync_with_progress(
             }),
         );
         files_too_large = job.too_large;
+        if connection.is_lost() {
+            if webdav_files.is_some() {
+                webdav_error = Some(
+                    "the WebDAV server stopped answering, so the remaining files were left for the next sync"
+                        .to_owned(),
+                );
+            } else {
+                attachments.phase_errors.push(
+                    "Attachment files: the server stopped answering, so the remaining files were left for the next sync"
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     // Other computers learn about files on a WebDAV server from the items' new MD5 and time, which
@@ -650,7 +665,7 @@ pub fn run_full_zotero_sync_with_progress(
 
     let webdav_note = webdav_error
         .as_ref()
-        .map(|e| format!("; attachment files were not synced: {e}"))
+        .map(|e| format!("; not all attachment files were synced: {e}"))
         .unwrap_or_default();
 
     // 4. Collect any conflicts recorded into `sync_conflicts` during this cycle.

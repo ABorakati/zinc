@@ -1,4 +1,40 @@
 use std::fmt::Display;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use zn_base::error::CoreResult;
+use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
+
+/// Connections that may fail in a row before the remaining files are left for the next sync.
+const MAX_FAILED_CONNECTIONS: usize = 3;
+
+/// Counts connections that failed in a row. Any answer, also an error status, starts again.
+pub(crate) struct ConnectionGuard<'a> {
+    inner: &'a dyn HttpBackend,
+    failed: AtomicUsize,
+}
+
+impl<'a> ConnectionGuard<'a> {
+    pub fn new(inner: &'a dyn HttpBackend) -> Self {
+        Self { inner, failed: AtomicUsize::new(0) }
+    }
+
+    /// The server does not answer any more.
+    pub fn is_lost(&self) -> bool {
+        self.failed.load(Ordering::Relaxed) >= MAX_FAILED_CONNECTIONS
+    }
+}
+
+impl HttpBackend for ConnectionGuard<'_> {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        let result = self.inner.send(req);
+        if result.is_ok() {
+            self.failed.store(0, Ordering::Relaxed);
+        } else {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct FileCounts {
@@ -56,6 +92,34 @@ impl AttachmentSync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_is_lost_after_three_failures_in_a_row() {
+        struct Scripted(std::sync::Mutex<Vec<bool>>);
+        impl HttpBackend for Scripted {
+            fn send(&self, _: HttpRequest) -> CoreResult<HttpResponse> {
+                if self.0.lock().unwrap().remove(0) {
+                    return Ok(HttpResponse { status: 404, headers: Default::default(), body: Vec::new() });
+                }
+                Err(zn_base::error::CoreError::Io("timeout".to_owned()))
+            }
+        }
+        let http = Scripted(std::sync::Mutex::new(vec![false, false, true, false, false, false]));
+        let guard = ConnectionGuard::new(&http);
+        let lost: Vec<bool> = (0..6)
+            .map(|_| {
+                let _ = guard.send(HttpRequest {
+                    method: "GET".to_owned(),
+                    url: "https://dav.example.com/zotero/A.prop".to_owned(),
+                    headers: Default::default(),
+                    body: None,
+                    timeout_ms: None,
+                });
+                guard.is_lost()
+            })
+            .collect();
+        assert_eq!(lost, [false, false, false, false, false, true]);
+    }
 
     #[test]
     fn aggregates_partial_results_from_all_steps() {

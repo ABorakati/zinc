@@ -23,6 +23,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Downloads continue after a broken connection:** when an attachment file stopped arriving halfway while syncing, Zinc could wait a long time before it went on. It now goes on with the next file after 30 seconds without data.
 - **Connecting to zotero.org after importing from Zotero:** the first sync sent most imported items back to zotero.org and reported conflicts for items that were the same. Importing now queues only what Zotero had not sent yet. If you connect another account than the one Zotero uses, everything is queued.
 - **Items appear before their files:** the first sync with zotero.org showed your items only after all attachment files had been downloaded, which can take hours. They now appear as soon as they are saved.
+- **Syncing when the file server disappears:** Zinc tried every remaining attachment file in turn and waited for each one. It now stops after three failed connections in a row, and the next sync continues with the missing files.
 
 ## [0.9.3] - 2026-12-26
 

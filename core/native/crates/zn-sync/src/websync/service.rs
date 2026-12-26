@@ -704,6 +704,9 @@ pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
     let mut failed = 0;
     let total = todo.len();
     for (done, a) in todo.iter().enumerate() {
+        if ctx.should_stop.is_some_and(|f| f()) {
+            break;
+        }
         ctx.client.report(SyncStep::UploadingFiles { done, total });
         match upload_file(ctx, a, None) {
             Ok(()) => uploaded += 1,
@@ -780,6 +783,9 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
         .collect();
 
     for a in &todo {
+        if ctx.should_stop.is_some_and(|f| f()) {
+            break;
+        }
         let res: CoreResult<()> = (|| {
             let path = a.path.as_deref().unwrap();
             let remote = a.md5.as_deref().unwrap().to_ascii_lowercase();
