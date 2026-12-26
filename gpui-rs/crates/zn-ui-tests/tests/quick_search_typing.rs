@@ -8,9 +8,10 @@
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, AppContext as _, Entity, IntoElement, TestAppContext, VisualTestContext,
+    point, px, size, AppContext as _, Entity, IntoElement, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext,
 };
-use zn_ui_list::ItemsPaneView;
+use zn_ui_list::{ItemsPaneView, NewTabView};
 use zn_ui_state::{AppState, QuickSearchMode, FILTER_QUERY_DEBOUNCE};
 use zn_test_fixtures::{seed_keys, EnvIsolationGuard, TempLibraryFixture};
 
@@ -97,6 +98,17 @@ impl Rig<'_> {
         self.cx.read(|cx| self.state.read(cx).search_pending)
     }
 
+    fn rows_revision(&self) -> u64 {
+        self.cx.read(|cx| self.state.read(cx).list_rows_revision())
+    }
+
+    /// How far down the list is scrolled, from 0 to 1.
+    fn scroll_fraction(&self) -> f32 {
+        self.cx
+            .read(|cx| self.view.read(cx).scroll_fraction())
+            .unwrap_or(0.)
+    }
+
     fn runs(&self) -> u32 {
         self.cx.read(|cx| self.state.read(cx).filter_query_runs)
     }
@@ -129,6 +141,7 @@ fn assert_search_results(r: &Rig<'_>) {
 fn quick_keystrokes_show_at_once_and_search_once_after_the_pause(cx: &mut TestAppContext) {
     let mut r = rig(cx, "quick-search-typing");
     let mut typed = String::new();
+    let rows = r.rows_revision();
     for ch in WORD.chars() {
         typed.push(ch);
         r.type_text(&ch.to_string());
@@ -140,6 +153,11 @@ fn quick_keystrokes_show_at_once_and_search_once_after_the_pause(cx: &mut TestAp
             r.all_items,
             "the list keeps its rows until the pause ends"
         );
+        assert_eq!(
+            r.rows_revision(),
+            rows,
+            "a letter must not make the list go through all its items again"
+        );
     }
 
     r.wait_for_results();
@@ -150,7 +168,42 @@ fn quick_keystrokes_show_at_once_and_search_once_after_the_pause(cx: &mut TestAp
         "the whole word searched once, not once per letter"
     );
     assert_eq!(r.box_text(), WORD);
+    assert_ne!(r.rows_revision(), rows, "the results are new rows");
     assert_search_results(&r);
+}
+
+#[gpui::test]
+fn the_list_stays_where_it_was_scrolled_to_until_the_results_are_in(cx: &mut TestAppContext) {
+    let mut r = rig(cx, "quick-search-scroll");
+    r.cx.simulate_event(ScrollEvent {
+        position: point(px(500.), px(200.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-150.))),
+        ..Default::default()
+    });
+    r.redraw();
+    let scrolled = r.scroll_fraction();
+    assert!(scrolled > 0.05, "the wheel scrolled the list: {scrolled}");
+
+    r.type_text(WORD);
+    assert!(r.pending());
+    // Not exactly the same: the row with the search text takes some height from the list.
+    assert!(
+        r.scroll_fraction() > scrolled / 2.,
+        "typing moved the list from {scrolled} to {}",
+        r.scroll_fraction()
+    );
+
+    // Opening an item meanwhile does not move the list either.
+    r.state.update(r.cx, |st, cx| {
+        st.toggle_item_children(seed_keys::ITEM_LANCET, cx)
+    });
+    r.redraw();
+    assert!(r.pending());
+    assert!(r.scroll_fraction() > 0.05, "opening an item moved the list to the top");
+
+    r.wait_for_results();
+    assert_search_results(&r);
+    assert!(r.scroll_fraction() < 0.01, "the results start at the top");
 }
 
 #[gpui::test]
@@ -176,4 +229,47 @@ fn enter_searches_at_once_and_clearing_resets_at_once(cx: &mut TestAppContext) {
         .update(r.cx, |st, cx| st.type_filter_query(String::new(), cx));
     assert!(!r.pending());
     assert_eq!(r.items().len(), r.all_items);
+}
+
+#[gpui::test]
+fn the_list_of_a_new_tab_also_stays_until_the_results_are_in(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("quick-search-new-tab").expect("seed temp library");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let app_state =
+        AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    cx.update(|cx| cx.set_global(app_state.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app_state));
+    let st = state.clone();
+    let (view, vcx) =
+        cx.add_window_view(move |window, cx| NewTabView::new("tab".to_owned(), st, window, cx));
+    state.update(vcx, |st, cx| {
+        st.set_qmode(QuickSearchMode::TitleCreatorYear, cx)
+    });
+    vcx.simulate_resize(size(px(1000.), px(600.)));
+    vcx.run_until_parked();
+    let bounds = vcx.debug_bounds("new-tab-page").expect("the page is drawn");
+    vcx.simulate_event(ScrollEvent {
+        position: point(bounds.center().x, bounds.bottom() - px(60.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
+        ..Default::default()
+    });
+    vcx.run_until_parked();
+    let first = vcx.read(|cx| view.read(cx).first_visible_row());
+    assert!(first > 0, "the wheel scrolled the list");
+
+    vcx.update(|window, cx| view.update(cx, |tab, cx| tab.focus_search(window, cx)));
+    vcx.simulate_input(WORD);
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| state.read(cx).search_pending));
+    assert_eq!(vcx.read(|cx| view.read(cx).first_visible_row()), first);
+
+    vcx.executor()
+        .advance_clock(FILTER_QUERY_DEBOUNCE + Duration::from_millis(20));
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| state.read(cx).search_pending));
+    assert_eq!(
+        vcx.read(|cx| view.read(cx).first_visible_row()),
+        0,
+        "the results start at the top"
+    );
 }

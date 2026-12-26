@@ -47,6 +47,9 @@ pub(super) struct ListLoadState {
     /// Single monotonic generation counter covering every list load (sync, async, search,
     /// view switch, and page hydration on both desktop and `wasm32`).
     pub(super) generation: u64,
+    /// Raised with every list load except a keystroke in the search box, which leaves the rows
+    /// alone until its results arrive.
+    rows_generation: u64,
     /// Monotonic generation counter for full sidebar snapshots (`reload_all_sync` /
     /// `reload_all_async` / fast first paint) so an older sidebar load never overwrites a newer one.
     #[cfg_attr(
@@ -78,6 +81,13 @@ pub(super) struct ListLoadState {
 impl ListLoadState {
     /// Advance the single list generation counter and cancel any running background hydration.
     pub(super) fn begin_list_load(&mut self) -> u64 {
+        self.rows_generation = self.rows_generation.wrapping_add(1);
+        self.begin_typed_search()
+    }
+
+    /// [`Self::begin_list_load`] for a search that starts when typing pauses: outdates every
+    /// running load, but the rows on screen stay as they are for now.
+    pub(super) fn begin_typed_search(&mut self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
         self.cancel_hydration();
         self.generation = self.generation.wrapping_add(1);
@@ -1297,11 +1307,12 @@ impl AppState {
         self.items_revision = self.items_revision.wrapping_add(1);
     }
 
-    /// Changes whenever the item list's rows may have changed. Adds the list load generation,
-    /// which every query raises, to [`AppState::items_revision`]; both only grow, so any change
-    /// to either changes the sum.
+    /// Changes whenever the item list's rows may have changed. Adds the number of list loads to
+    /// [`AppState::items_revision`]; both only grow, so any change to either changes the sum.
+    /// Typing in the search box does not change it, only the results do.
     pub fn list_rows_revision(&self) -> u64 {
-        self.items_revision.wrapping_add(self.list_load.generation)
+        self.items_revision
+            .wrapping_add(self.list_load.rows_generation)
     }
 
     pub(super) fn build_list_options(&self, limit: i64, offset: i64) -> ListOptions {
