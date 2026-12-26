@@ -12,6 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 - **Typing in the search box:** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
+- **Less battery use after saving from a website:** once Zinc had read a web page, it woke the processor 200 times a second until you quit. It now stops when the page is done.
 - **The zinc command is now optional:** Zinc no longer adds it to your terminal by itself. Turn it on or off in **Settings > Integrations > AI Tools**, or on the first-run screen. If you already have it, it stays.
 
 ### Fixed

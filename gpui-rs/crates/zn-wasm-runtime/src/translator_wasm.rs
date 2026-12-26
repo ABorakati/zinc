@@ -10,7 +10,7 @@
 //!   compilation RSS exits with the child process, then loads `.cwasm` via
 //!   `Module::deserialize_file`. Test binaries fall back cleanly to in-process AOT caching.
 //! - **Epoch interruption timeout**: a single lazily-spawned 5 ms ticker thread increments
-//!   the engine epoch so infinite JS loops trap cleanly with `Trap::Interrupt`.
+//!   the engine epoch while a store exists, so infinite JS loops trap cleanly with `Trap::Interrupt`.
 //! - **Host bridges (`zinc_host`)**: SSRF-guarded sync HTTP, native `html5ever` binary DOM
 //!   parsing, depth-guarded `Zotero.loadTranslator` chaining, COinS KEV parsing, optional
 //!   vendored Zotero utilities/RDF bundles, streaming item/choice/log/export hooks, and wall
@@ -34,6 +34,7 @@ use wasmtime::{
     Caller, Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
 };
 
+use crate::epoch_clock::{EpochClock, Running};
 use crate::translator_dom;
 use crate::translator_js::{
     HttpSessionState, TRANSLATOR_QJS_MEMORY_LIMIT_BYTES, TranslatorChoice, TranslatorRunOptions,
@@ -78,6 +79,8 @@ pub(crate) struct TranslatorHostContext {
 
 /// Store-local state owned by a single sandboxed translator execution.
 struct TranslatorHostState {
+    /// Time limits count while the store exists.
+    _running: Running,
     limits: StoreLimits,
     ctx: Option<TranslatorHostContext>,
     emitted_items: Vec<Value>,
@@ -91,12 +94,13 @@ struct TranslatorHostState {
 }
 
 impl TranslatorHostState {
-    fn new(ctx: Option<TranslatorHostContext>) -> Self {
+    fn new(ctx: Option<TranslatorHostContext>, running: Running) -> Self {
         let limits = StoreLimitsBuilder::new()
             .memory_size(TRANSLATOR_QJS_MEMORY_LIMIT_BYTES)
             .instances(4)
             .build();
         Self {
+            _running: running,
             limits,
             ctx,
             emitted_items: Vec::new(),
@@ -137,6 +141,7 @@ struct TranslatorWasmRuntime {
     engine: Engine,
     module: Module,
     linker: Linker<TranslatorHostState>,
+    clock: EpochClock,
 }
 
 static TRANSLATOR_RUNTIME: OnceLock<Result<TranslatorWasmRuntime, String>> = OnceLock::new();
@@ -760,23 +765,20 @@ fn init_translator_runtime() -> Result<TranslatorWasmRuntime> {
     let module = load_or_compile_translator_module(&engine)?;
     let linker = make_translator_linker(&engine)?;
 
-    // Lazily spawn one lightweight epoch ticker for the process lifetime so
-    // `Store::set_epoch_deadline` enforces wall-clock timeouts on every run.
-    let ticker_engine = engine.clone();
-    std::thread::Builder::new()
-        .name("zn-translator-epoch".to_owned())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
-                ticker_engine.increment_epoch();
-            }
-        })
-        .context("failed to spawn translator epoch ticker thread")?;
+    // Makes `Store::set_epoch_deadline` enforce wall-clock timeouts on every run.
+    let ticking = engine.clone();
+    let clock = EpochClock::start(
+        "zn-translator-epoch",
+        Duration::from_millis(EPOCH_TICK_MS),
+        move || ticking.increment_epoch(),
+    )
+    .context("failed to spawn translator epoch ticker thread")?;
 
     Ok(TranslatorWasmRuntime {
         engine,
         module,
         linker,
+        clock,
     })
 }
 
@@ -790,7 +792,7 @@ fn new_fresh_store(
     host_ctx: Option<TranslatorHostContext>,
     timeout: Duration,
 ) -> Result<(Store<TranslatorHostState>, Instance)> {
-    let mut store = Store::new(&rt.engine, TranslatorHostState::new(host_ctx));
+    let mut store = Store::new(&rt.engine, TranslatorHostState::new(host_ctx, rt.clock.running()));
     store.limiter(|s| &mut s.limits);
     store.set_epoch_deadline(timeout_to_epoch_ticks(timeout));
     let instance = rt
