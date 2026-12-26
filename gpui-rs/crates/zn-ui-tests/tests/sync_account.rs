@@ -298,6 +298,9 @@ fn settings_survive_a_restart_and_a_missing_key_unlinks(cx: &mut TestAppContext)
         st.set_zotero_sync_full_text(false, cx);
         st.set_zotero_sync_conflicts(SyncConflictChoice::Both, cx);
     });
+    let config = cx.read(|cx| state.read(cx).web_sync_config("kept-key"));
+    assert!(!config.push, "the sync follows the saved setting");
+    assert_eq!(config.files.as_str(), "sync");
 
     // Reopen the library with the same key store: the account and every setting come back.
     let reopened = open_state(cx, &fixture, &store, &server);

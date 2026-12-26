@@ -35,6 +35,7 @@ use zn_sync::websync::library::{user_ref, web_versions};
 use zn_sync::websync::pull::{PullContext, pull_once};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::push::{PushContext, pending_count, push_once};
+use zn_sync::websync::state::FilesMode;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::service::{
     FileJob, FileRedirect, FilesContext, WebSyncOptions, WebSyncService, download_missing,
@@ -52,19 +53,49 @@ mod attachment_sync;
 #[cfg(not(target_arch = "wasm32"))]
 use attachment_sync::{AttachmentSync, FileCounts};
 
-/// Credentials and optional WebDAV endpoint for Zotero Cloud / WebDAV sync.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Credentials, sync settings and optional WebDAV endpoint for Zotero Cloud / WebDAV sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZoteroSyncConfig {
     pub api_key: String,
     pub user_id: String,
     pub username: String,
+    /// Send changes made here to zotero.org. Off: nothing is sent, attachment files included.
+    #[serde(default = "default_push")]
+    pub push: bool,
+    /// What happens to attachment files.
+    #[serde(default = "default_files")]
+    pub files: FilesMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_pass: Option<String>,
+}
+
+fn default_push() -> bool {
+    true
+}
+
+fn default_files() -> FilesMode {
+    FilesMode::Sync
+}
+
+impl Default for ZoteroSyncConfig {
+    /// Everything syncs both ways, as far as the API key allows.
+    fn default() -> Self {
+        Self {
+            api_key: String::new(),
+            user_id: String::new(),
+            username: String::new(),
+            push: default_push(),
+            files: default_files(),
+            webdav_url: None,
+            webdav_user: None,
+            webdav_pass: None,
+        }
+    }
 }
 
 /// Summary returned by [`sync_library_once`].
@@ -448,11 +479,11 @@ pub fn run_full_zotero_sync_with_http(
     let mut pulled_items = pull_res.applied;
     let mut library_version = pull_res.library_version;
 
-    // 2. Push pending local outbox mutations when the API key allows writing.
+    // 2. Push pending local outbox mutations when the settings and the API key allow it.
     let mut pushed_items = 0usize;
     let mut rejected_writes = 0usize;
     let mut first_write_error: Option<String> = None;
-    let can_write = status.account.can_write.unwrap_or(false);
+    let can_write = cfg.push && status.account.can_write.unwrap_or(false);
     let pending = pending_count(db, USER_LIBRARY).unwrap_or(0);
     if can_write && pending > 0 {
         let own_storage = own_storage_dir(db_path);
@@ -518,10 +549,12 @@ pub fn run_full_zotero_sync_with_http(
         }
     }
 
-    // 3. Reconcile attachment files (upload new files, reconcile modified files, download missing).
+    // 3. Reconcile attachment files (upload new files, reconcile modified files, download missing),
+    //    as far as the attachment files setting allows.
     let mut attachments = AttachmentSync::default();
     let files_access = status.account.files_access.unwrap_or(false);
-    if files_access {
+    let can_upload = can_write && cfg.files == FilesMode::Sync;
+    if files_access && cfg.files != FilesMode::Off {
         let files_ctx = FilesContext {
             db,
             fs: &NativeFs,
@@ -533,7 +566,7 @@ pub fn run_full_zotero_sync_with_http(
             file_redirect: FileRedirect::Manual,
             should_stop: None,
         };
-        if can_write {
+        if can_upload {
             attachments.record(
                 "Upload missing attachments",
                 upload_missing(&files_ctx).map(|(uploaded, failed)| FileCounts {
@@ -545,7 +578,7 @@ pub fn run_full_zotero_sync_with_http(
         }
         attachments.record(
             "Reconcile attachments",
-            reconcile_files(&files_ctx, can_write).map(|result| FileCounts {
+            reconcile_files(&files_ctx, can_upload).map(|result| FileCounts {
                 downloaded: result.downloaded,
                 uploaded: result.uploaded,
                 failed: result.failed,

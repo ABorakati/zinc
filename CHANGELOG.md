@@ -16,6 +16,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **PDF text selection for plugins:** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.
+- **Sync settings are followed:** syncing with zotero.org ignored **Attachment files** and **Send changes to zotero.org** in Settings > Sync, and sent changes and files whenever the API key allowed it. It now does what the settings say. **Download only** is the default for attachment files, so choose **Download and upload** if you want Zinc to keep uploading files.
 
 ## [0.9.3] - 2026-12-26
 

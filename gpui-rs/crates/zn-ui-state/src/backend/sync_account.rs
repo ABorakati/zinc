@@ -23,7 +23,7 @@ use gpui::Context;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use serde::{Deserialize, Serialize};
-use zn_sync::websync::state::{SyncModeName, set_sync_mode, sync_mode};
+use zn_sync::websync::state::{FilesMode, SyncModeName, set_sync_mode, sync_mode};
 
 use crate::types::{SyncState, ToastKind};
 
@@ -81,6 +81,16 @@ impl SyncFilesMode {
             Self::Off => "Don't sync files",
             Self::Download => "Download only",
             Self::Sync => "Download and upload",
+        }
+    }
+}
+
+impl From<SyncFilesMode> for FilesMode {
+    fn from(mode: SyncFilesMode) -> Self {
+        match mode {
+            SyncFilesMode::Off => Self::Off,
+            SyncFilesMode::Download => Self::Download,
+            SyncFilesMode::Sync => Self::Sync,
         }
     }
 }

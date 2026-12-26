@@ -1076,6 +1076,12 @@ impl Env {
     fn sync(&self) -> FullSyncSummary {
         self.try_sync().expect("zotero sync should succeed")
     }
+
+    fn sync_with(&self, config: &ZoteroSyncConfig) -> FullSyncSummary {
+        self.manager
+            .sync_zotero_with_http(&self.db, Some(self.db_path.as_str()), config, &self.http)
+            .expect("zotero sync should succeed")
+    }
 }
 
 fn obj(value: Value) -> Map<String, Value> {
@@ -1859,6 +1865,87 @@ fn attachment_files_are_uploaded_once_and_replaced_when_they_change() {
         assert_eq!(auth.if_none_match, None);
         assert!(st.key_leaks.is_empty());
     });
+}
+
+/// The key allows everything in all three syncs; only the settings change.
+#[test]
+fn the_sync_settings_decide_what_is_sent_and_which_files_move() {
+    let env = Env::new("web-sync-settings");
+    let folder = env.fixture.dir.join("storage").join("ATTUP001");
+    fs::create_dir_all(&folder).expect("create the attachment folder");
+    let file_path = folder.join("draft.txt");
+    fs::write(&file_path, b"draft").expect("write the draft");
+    create_local_item(
+        &env.db,
+        "PARENT01",
+        1,
+        json!({"itemType": "journalArticle", "title": "A paper with a draft"}),
+        "2026-05-01T09:00:00Z",
+    );
+    create_local_attachment(&env.db, "ATTUP001", "PARENT01", 1, "draft.txt", &file_path);
+    env.fake.with(|st| {
+        st.user.put_item(
+            "ATTDOWN1",
+            json!({
+                "itemType": "attachment",
+                "linkMode": "imported_file",
+                "contentType": "text/plain",
+                "filename": "remote.txt",
+                "md5": md5_bytes(b"remote"),
+            }),
+        );
+        st.user.put_file("ATTDOWN1", b"remote");
+    });
+    let file_requests = |from: usize| {
+        env.fake
+            .log_since(from)
+            .iter()
+            .filter(|l| l.req.path.ends_with("/file"))
+            .count()
+    };
+
+    // "Send changes" off: even "Download and upload" sends nothing, and files still arrive.
+    let receive_only = env.sync_with(&ZoteroSyncConfig {
+        push: false,
+        files: FilesMode::Sync,
+        ..sync_config()
+    });
+    assert_eq!(receive_only.pushed_items, 0, "{receive_only:?}");
+    assert_eq!(receive_only.files_uploaded, 0, "{receive_only:?}");
+    assert_eq!(receive_only.files_downloaded, 1, "{receive_only:?}");
+    assert!(
+        env.fake.log_since(0).iter().all(|l| !is_write(l)),
+        "nothing is sent while sending changes is off"
+    );
+
+    // "Don't sync files": the items are sent, no file is asked for or sent.
+    let downloaded = attachment_path(&env.db, "ATTDOWN1").expect("the downloaded file's path");
+    fs::remove_file(&downloaded).expect("remove the downloaded file");
+    let mark = env.fake.log_len();
+    let no_files = env.sync_with(&ZoteroSyncConfig {
+        files: FilesMode::Off,
+        ..sync_config()
+    });
+    assert_eq!(no_files.pushed_items, 2, "{no_files:?}");
+    assert_eq!(file_requests(mark), 0, "no file request");
+
+    // "Download only": the missing file arrives, the new and the edited file stay here.
+    let download_only = env.sync_with(&ZoteroSyncConfig {
+        files: FilesMode::Download,
+        ..sync_config()
+    });
+    assert_eq!(download_only.files_downloaded, 1, "{download_only:?}");
+    fs::write(&downloaded, b"edited here").expect("edit the downloaded file");
+    let after_edit = env.sync_with(&ZoteroSyncConfig {
+        files: FilesMode::Download,
+        ..sync_config()
+    });
+    assert_eq!(after_edit.files_uploaded, 0, "{after_edit:?}");
+    assert_eq!(env.fake.with(|st| st.upload_auths.len()), 0);
+
+    // "Download and upload": both files are sent.
+    let both_ways = env.sync_with(&sync_config());
+    assert_eq!(both_ways.files_uploaded, 2, "{both_ways:?}");
 }
 
 // =================================================================================================
