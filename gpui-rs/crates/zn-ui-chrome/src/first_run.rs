@@ -1174,7 +1174,7 @@ fn render_step_connectors(
             "AI Assistants & Command Line",
             ai_badge,
             ai_tone,
-            "Let Claude, ChatGPT or another assistant work with your library: set it up in Settings > Integrations > AI Tools. Or use the same tools yourself by typing zinc in a terminal.",
+            "Let Claude, ChatGPT or another assistant work with your library: set it up in Settings > Integrations > AI Tools. The same tools also work as a zinc command, for you in a terminal or for an assistant that runs commands.",
             ai_actions,
             theme,
         ))

@@ -1445,7 +1445,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         section: SectionId::Integrations,
         group: Some("AI Tools (MCP)"),
         label: "Command line",
-        description: Some("Use the same tools yourself, without an AI assistant: type zinc in a terminal, with Zinc open or closed."),
+        description: Some("The same tools as a zinc command, for you and for AI assistants that run commands. Works with Zinc open or closed."),
         keywords: &["terminal", "cli", "zinc command", "path", "script", "shell", "powershell"],
     },
     // ---- Shortcuts

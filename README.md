@@ -83,7 +83,7 @@ Zinc has a built-in connection for AI assistants (an MCP server with **26 built-
 
 ### Zinc on the command line
 
-Prefer a terminal to an AI assistant? Add the `zinc` command in **Settings > Integrations > AI Tools** and use the same tools yourself, also in scripts. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
+The same tools also work as a `zinc` command, for you and for AI assistants that run commands, if you prefer that to MCP. Add it in **Settings > Integrations > AI Tools**. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
 
 ### Still your Zotero library
 
