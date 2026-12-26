@@ -39,6 +39,10 @@ use crate::proxies::{ProxyConfig, ProxyRule};
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Response body cap (1 GiB) for syncing: attachment files can be large.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SYNC_BODY_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Synchronous `HttpBackend` powered by `ureq` 3.x.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
@@ -48,6 +52,7 @@ pub struct UreqHttpBackend {
     /// Set for a public-only backend: every request and redirect goes through
     /// [`send_public_trusting`] with these hosts.
     public_only: Option<Trusted>,
+    max_body_bytes: u64,
 }
 
 /// The local hosts a public-only backend still reaches: those the person named in Zinc.
@@ -202,6 +207,7 @@ impl UreqHttpBackend {
             agent: Agent::new_with_config(config),
             user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
             public_only: None,
+            max_body_bytes: MAX_RESPONSE_BODY_BYTES,
         }
     }
 
@@ -227,6 +233,7 @@ impl UreqHttpBackend {
             ),
             user_agent: format!("Zinc/{}", env!("CARGO_PKG_VERSION")),
             public_only: Some(trusted),
+            max_body_bytes: MAX_RESPONSE_BODY_BYTES,
         }
     }
 
@@ -236,8 +243,12 @@ impl UreqHttpBackend {
     }
 
     /// Create a backend configured for Zotero Web API v3 (manual redirect handling).
+    /// Also used for the attachment files, so it accepts large answers.
     pub fn zotero_api() -> Self {
-        Self::new(0, Duration::from_secs(30))
+        Self {
+            max_body_bytes: MAX_SYNC_BODY_BYTES,
+            ..Self::new(0, Duration::from_secs(30))
+        }
     }
 
     /// Borrow the underlying `ureq::Agent`.
@@ -411,7 +422,7 @@ impl UreqHttpBackend {
         let body = resp
             .into_body()
             .with_config()
-            .limit(MAX_RESPONSE_BODY_BYTES)
+            .limit(self.max_body_bytes)
             .read_to_vec()
             .map_err(|e| CoreError::Io(format!("failed reading HTTP response body: {e}")))?;
 
@@ -483,6 +494,39 @@ pub fn percent_encode(input: &str) -> String {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    /// Answers one request with `size` zero bytes.
+    fn serve_zeros(size: usize) -> String {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("connection");
+            let _ = socket.read(&mut [0; 4096]);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes());
+            // The client may hang up as soon as the answer is too large for it.
+            let _ = socket.write_all(&vec![0; size]);
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn only_the_sync_backend_accepts_large_files() {
+        let size = usize::try_from(MAX_RESPONSE_BODY_BYTES).unwrap() + 1;
+        let get = |backend: UreqHttpBackend| {
+            backend.send(HttpRequest {
+                method: "GET".to_owned(),
+                url: serve_zeros(size),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            })
+        };
+        assert_eq!(get(UreqHttpBackend::zotero_api()).expect("large file").body.len(), size);
+        assert!(get(UreqHttpBackend::web()).is_err());
+    }
 
     #[test]
     fn the_public_backend_never_connects_to_this_computer() {
