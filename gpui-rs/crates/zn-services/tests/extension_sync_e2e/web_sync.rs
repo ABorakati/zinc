@@ -2161,7 +2161,8 @@ fn a_webdav_server_that_disappears_is_not_asked_for_every_file() {
         .expect("items sync");
     assert_eq!(summary.pulled_items, 8, "{summary:?}");
     assert_eq!(http.asked.into_inner(), 3);
-    assert_eq!(summary.files_failed, 3, "{summary:?}");
+    // The first file is tried twice, the second once.
+    assert_eq!(summary.files_failed, 2, "{summary:?}");
     let error = summary.webdav_error.expect("the problem is reported");
     assert!(error.contains("stopped answering"), "{error}");
 }
