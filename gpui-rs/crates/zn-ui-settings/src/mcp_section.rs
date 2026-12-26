@@ -2,10 +2,10 @@
 //!
 //! Explains Zinc's built-in Model Context Protocol (MCP) server (Streamable HTTP + stdio),
 //! shows live status and copyable connection details, and provides tailored setup instructions
-//! and safe config installers for Claude Desktop, Claude Code, ChatGPT, Codex, Antigravity,
-//! and Pi.
+//! and safe config installers/removers for Claude Desktop, Claude Code, Cursor, ChatGPT, Codex,
+//! Antigravity, and Pi.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder;
@@ -27,6 +27,7 @@ pub(crate) enum McpClient {
     #[default]
     ClaudeDesktop,
     ClaudeCode,
+    Cursor,
     ChatGpt,
     Codex,
     Antigravity,
@@ -37,6 +38,7 @@ impl McpClient {
     pub(crate) const ALL: &'static [McpClient] = &[
         Self::ClaudeDesktop,
         Self::ClaudeCode,
+        Self::Cursor,
         Self::ChatGpt,
         Self::Codex,
         Self::Antigravity,
@@ -47,6 +49,7 @@ impl McpClient {
         match self {
             Self::ClaudeDesktop => "claude-desktop",
             Self::ClaudeCode => "claude-code",
+            Self::Cursor => "cursor",
             Self::ChatGpt => "chatgpt",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
@@ -58,6 +61,7 @@ impl McpClient {
         match self {
             Self::ClaudeDesktop => "Claude Desktop",
             Self::ClaudeCode => "Claude Code",
+            Self::Cursor => "Cursor",
             Self::ChatGpt => "ChatGPT",
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
@@ -67,26 +71,34 @@ impl McpClient {
 
     pub(crate) fn transport_badge(self) -> &'static str {
         match self {
-            Self::ClaudeDesktop => "Local command (stdio)",
-            Self::ClaudeCode => "HTTP or stdio",
-            Self::ChatGpt => "HTTP URL",
-            Self::Codex => "HTTP or stdio",
-            Self::Antigravity => "HTTP or stdio",
-            Self::Pi => "stdio or HTTP",
+            Self::ClaudeDesktop | Self::ClaudeCode | Self::Cursor | Self::Pi => {
+                "Works while closed"
+            }
+            Self::ChatGpt | Self::Antigravity => "While Zinc is open",
+            Self::Codex => "Copy to set up",
         }
     }
 
     pub(crate) fn supports_json_install(self) -> bool {
-        matches!(self, Self::ClaudeDesktop | Self::Antigravity | Self::Pi)
+        matches!(
+            self,
+            Self::ClaudeDesktop
+                | Self::ClaudeCode
+                | Self::Cursor
+                | Self::Antigravity
+                | Self::Pi
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn install_button_label(self) -> Option<&'static str> {
         match self {
-            Self::ClaudeDesktop => Some("Install to Claude Desktop"),
-            Self::Antigravity => Some("Install to Antigravity"),
-            Self::Pi => Some("Install to Pi"),
-            Self::ClaudeCode | Self::ChatGpt | Self::Codex => None,
+            Self::ClaudeDesktop => Some("Add to Claude Desktop"),
+            Self::ClaudeCode => Some("Add to Claude Code"),
+            Self::Cursor => Some("Add to Cursor"),
+            Self::Antigravity => Some("Add to Antigravity"),
+            Self::Pi => Some("Add to Pi"),
+            Self::ChatGpt | Self::Codex => None,
         }
     }
 }
@@ -112,15 +124,41 @@ pub(crate) fn mcp_http_url() -> String {
     format!("http://127.0.0.1:{}/mcp", zn_engine_ctl::configured_api_port())
 }
 
-/// Resolve the current Zinc desktop executable path for `--mcp-stdio`, falling back to `"zinc-gpui"`.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn resolve_exe_path_with(
+    is_linux: bool,
+    appimage_env: Option<&str>,
+    current_exe: Option<PathBuf>,
+) -> String {
+    if is_linux
+        && let Some(appimage) = appimage_env.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return appimage.to_owned();
+    }
+    current_exe
+        .map(|p| p.to_string_lossy().into_owned())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "zinc-gpui".to_owned())
+}
+
+/// Resolve the current Zinc desktop executable path for `--mcp-stdio`, falling back to
+/// `"zinc-gpui"`. On Linux AppImage builds this uses `$APPIMAGE` because `current_exe()` points
+/// inside a temporary mount directory. Cached once per process so rendering does no I/O.
 pub(crate) fn resolved_exe_path() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "zinc-gpui".to_owned())
+        static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                let appimage = env_non_empty("APPIMAGE");
+                resolve_exe_path_with(
+                    cfg!(target_os = "linux"),
+                    appimage.as_deref(),
+                    std::env::current_exe().ok(),
+                )
+            })
+            .clone()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -163,6 +201,22 @@ fn claude_desktop_display_path() -> &'static str {
         "~/Library/Application Support/Claude/claude_desktop_config.json"
     } else {
         "~/.config/Claude/claude_desktop_config.json"
+    }
+}
+
+fn claude_code_display_path() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "%USERPROFILE%\\.claude.json"
+    } else {
+        "~/.claude.json"
+    }
+}
+
+fn cursor_display_path() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "%USERPROFILE%\\.cursor\\mcp.json"
+    } else {
+        "~/.cursor/mcp.json"
     }
 }
 
@@ -211,93 +265,121 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Connects over local stdio so Claude Desktop can search your library and read PDFs even when Zinc is closed.",
+                summary: "Lets Claude Desktop search your library, read PDFs, and format citations, even when Zinc is closed.",
                 steps: vec![
-                    "Use Install to Claude Desktop below, or paste the JSON entry into claude_desktop_config.json.".to_owned(),
-                    "Quit and reopen Claude Desktop so it loads Zinc's MCP tools.".to_owned(),
+                    "Click Add to Claude Desktop below, or paste the settings into claude_desktop_config.json.".to_owned(),
+                    "Quit and reopen Claude Desktop so it loads Zinc's tools.".to_owned(),
                 ],
                 command_label: None,
                 command: None,
                 alt_command_label: None,
                 alt_command: None,
                 config_path_display: Some(claude_desktop_display_path().to_owned()),
-                config_label: Some("Configuration (claude_desktop_config.json)"),
+                config_label: Some("Settings entry (claude_desktop_config.json)"),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy config",
-                note: Some("Installing merges only the \"zinc\" server entry and leaves your other MCP servers untouched."),
+                copy_config_label: "Copy settings",
+                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry and leaves your other tools untouched."),
             }
         }
         McpClient::ClaudeCode => {
-            let http_cmd = format!("claude mcp add --transport http zinc {mcp_url}");
             let stdio_cmd = format!(
-                "claude mcp add zinc -- \"{}\" --mcp-stdio",
+                "claude mcp add --scope user zinc -- \"{}\" --mcp-stdio",
                 escape_double_quoted(exe_path)
             );
-            let mcp_json = pretty_json(&json!({
+            let http_cmd = format!("claude mcp add --transport http zinc {mcp_url}");
+            let snippet = pretty_json(&json!({
                 "mcpServers": {
                     "zinc": {
-                        "type": "http",
-                        "url": mcp_url
+                        "type": "stdio",
+                        "command": exe_path,
+                        "args": ["--mcp-stdio"]
                     }
                 }
             }));
             ClientSetupSpec {
-                summary: "Register Zinc's local MCP server from the terminal or add it to a project's .mcp.json file.",
+                summary: "Lets Claude Code search your library, read PDFs, and format citations, even when Zinc is closed.",
                 steps: vec![
-                    "Run the HTTP command (while Zinc is open) or the stdio command (works when Zinc is closed).".to_owned(),
-                    "Inside Claude Code, run /mcp to confirm Zinc is connected.".to_owned(),
+                    "Click Add to Claude Code below, or run one of the terminal commands.".to_owned(),
+                    "Inside Claude Code, run /mcp to check that Zinc is connected.".to_owned(),
                 ],
-                command_label: Some("Local HTTP command (while Zinc is open)"),
-                command: Some(http_cmd),
-                alt_command_label: Some("Local stdio command (works when Zinc is closed)"),
-                alt_command: Some(stdio_cmd),
-                config_path_display: Some(".mcp.json (optional project config)".to_owned()),
-                config_label: Some("Project config (.mcp.json)"),
-                config_snippet: Some(mcp_json),
-                copy_config_label: "Copy .mcp.json",
-                note: None,
+                command_label: Some("Terminal command (works while Zinc is closed)"),
+                command: Some(stdio_cmd),
+                alt_command_label: Some("Terminal command (while Zinc is open)"),
+                alt_command: Some(http_cmd),
+                config_path_display: Some(claude_code_display_path().to_owned()),
+                config_label: Some("Settings entry (.claude.json)"),
+                config_snippet: Some(snippet),
+                copy_config_label: "Copy settings",
+                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in .claude.json and keeps the rest of your Claude Code settings intact."),
+            }
+        }
+        McpClient::Cursor => {
+            let display_path = cursor_display_path();
+            let snippet = pretty_json(&json!({
+                "mcpServers": {
+                    "zinc": {
+                        "command": exe_path,
+                        "args": ["--mcp-stdio"]
+                    }
+                }
+            }));
+            ClientSetupSpec {
+                summary: "Lets Cursor search your library, read PDFs, and format citations, even when Zinc is closed.",
+                steps: vec![
+                    format!("Click Add to Cursor below, or paste the settings into {display_path}."),
+                    "Restart Cursor (or reload MCP tools in Cursor Settings) to start using Zinc.".to_owned(),
+                ],
+                command_label: None,
+                command: None,
+                alt_command_label: None,
+                alt_command: None,
+                config_path_display: Some(display_path.to_owned()),
+                config_label: Some("Settings entry (mcp.json)"),
+                config_snippet: Some(snippet),
+                copy_config_label: "Copy settings",
+                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in mcp.json and leaves your other tools untouched."),
             }
         }
         McpClient::ChatGpt => ClientSetupSpec {
-            summary: "Add Zinc as a custom MCP server in ChatGPT using the local HTTP endpoint.",
+            summary: "Connect ChatGPT to Zinc while Zinc is open using the local server address.",
             steps: vec![
-                "Keep Zinc open so the local MCP HTTP server is running.".to_owned(),
+                "Keep Zinc open so the local server is running.".to_owned(),
                 "In ChatGPT, open Settings → Apps & Connectors (or Connectors) → Add MCP server.".to_owned(),
-                "Paste the MCP server URL below and name the connection Zinc.".to_owned(),
+                "Paste the address below and name the connection Zinc.".to_owned(),
             ],
             command_label: None,
             command: None,
             alt_command_label: None,
             alt_command: None,
             config_path_display: None,
-            config_label: Some("MCP Server URL"),
+            config_label: Some("Server address"),
             config_snippet: Some(mcp_url.to_owned()),
-            copy_config_label: "Copy MCP URL",
+            copy_config_label: "Copy address",
             note: Some(
-                "The local 127.0.0.1 URL works with ChatGPT desktop and local MCP clients. For ChatGPT on the web, expose this local server through a secure HTTPS tunnel first.",
+                "This local 127.0.0.1 address works with ChatGPT desktop and local apps. For ChatGPT on the web, expose the local server through a secure HTTPS tunnel first.",
             ),
         },
         McpClient::Codex => {
             let cli_cmd = format!("codex mcp add zinc --url {mcp_url}");
             let escaped_exe = toml_escape_basic_string(exe_path);
             let toml_snippet = format!(
-                "[mcp_servers.zinc]\nurl = \"{mcp_url}\"\n\n# Or run offline over stdio when Zinc is closed:\n# [mcp_servers.zinc]\n# command = \"{escaped_exe}\"\n# args = [\"--mcp-stdio\"]"
+                "[mcp_servers.zinc]\nurl = \"{mcp_url}\"\n\n# Or run offline while Zinc is closed:\n# [mcp_servers.zinc]\n# command = \"{escaped_exe}\"\n# args = [\"--mcp-stdio\"]"
             );
             ClientSetupSpec {
-                summary: "Add Zinc using the Codex CLI or by placing a [mcp_servers.zinc] section in config.toml.",
+                summary: "Add Zinc using the Codex command or by pasting the block below into config.toml.",
                 steps: vec![
-                    "Run the Codex CLI command below, or paste the TOML block into your Codex config.toml.".to_owned(),
-                    "Start a new Codex session to use Zinc's library search, annotations, and citation tools.".to_owned(),
+                    "Run the Codex command below, or paste the block into your Codex config.toml.".to_owned(),
+                    "Start a new Codex session to use Zinc's library, PDF, and citation tools.".to_owned(),
                 ],
-                command_label: Some("Codex CLI command"),
+                command_label: Some("Codex command"),
                 command: Some(cli_cmd),
                 alt_command_label: None,
                 alt_command: None,
                 config_path_display: Some(codex_display_path().to_owned()),
-                config_label: Some("Configuration (config.toml)"),
+                config_label: Some("Settings entry (config.toml)"),
                 config_snippet: Some(toml_snippet),
-                copy_config_label: "Copy config",
-                note: Some("Use the HTTP URL while Zinc is open, or switch to the commented stdio fields to query your library while Zinc is closed."),
+                copy_config_label: "Copy settings",
+                note: Some("Use the local address while Zinc is open, or uncomment the local command lines to use your library while Zinc is closed."),
             }
         }
         McpClient::Antigravity => {
@@ -309,23 +391,24 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Connect Antigravity to Zinc's local MCP server in mcp_config.json.",
+                summary: "Connects Antigravity to Zinc while Zinc is open.",
                 steps: vec![
-                    "Use Install to Antigravity below, or paste the JSON entry into mcp_config.json.".to_owned(),
+                    "Click Add to Antigravity below, or paste the settings into mcp_config.json.".to_owned(),
                     "Reload Antigravity's MCP servers so Zinc's tools appear.".to_owned(),
                 ],
                 command_label: None,
                 command: None,
-                alt_command_label: Some("Offline stdio command alternative"),
+                alt_command_label: Some("Local command alternative (works while Zinc is closed)"),
                 alt_command: Some(format_stdio_command(exe_path)),
                 config_path_display: Some(antigravity_display_path().to_owned()),
-                config_label: Some("Configuration (mcp_config.json)"),
+                config_label: Some("Settings entry (mcp_config.json)"),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy config",
-                note: Some("Installing merges only the \"zinc\" entry into mcp_config.json and preserves your other MCP servers. You can also use \"command\" + \"args\": [\"--mcp-stdio\"] for offline access."),
+                copy_config_label: "Copy settings",
+                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in mcp_config.json and leaves your other tools untouched."),
             }
         }
         McpClient::Pi => {
+            let display_path = pi_display_path();
             let snippet = pretty_json(&json!({
                 "mcpServers": {
                     "zinc": {
@@ -335,44 +418,203 @@ pub(crate) fn client_setup_spec(
                 }
             }));
             ClientSetupSpec {
-                summary: "Add Zinc to Pi's MCP configuration using the local stdio command or HTTP server URL.",
+                summary: "Lets Pi search your library, read PDFs, and format citations, even when Zinc is closed.",
                 steps: vec![
-                    "Use Install to Pi below, or add the JSON entry to ~/.pi/agent/mcp.json.".to_owned(),
-                    "Restart Pi (or reload MCP servers) to enable Zinc's library and citation tools.".to_owned(),
+                    format!("Click Add to Pi below, or paste the settings into {display_path}."),
+                    "Restart Pi (or reload MCP servers) to start using Zinc.".to_owned(),
                 ],
                 command_label: None,
                 command: None,
-                alt_command_label: Some("Local HTTP endpoint alternative (while Zinc is open)"),
+                alt_command_label: Some("Local address alternative (while Zinc is open)"),
                 alt_command: Some(mcp_url.to_owned()),
-                config_path_display: Some(pi_display_path().to_owned()),
-                config_label: Some("Configuration (mcp.json)"),
+                config_path_display: Some(display_path.to_owned()),
+                config_label: Some("Settings entry (mcp.json)"),
                 config_snippet: Some(snippet),
-                copy_config_label: "Copy config",
-                note: Some("Installing merges only the \"zinc\" entry into ~/.pi/agent/mcp.json and preserves your existing servers."),
+                copy_config_label: "Copy settings",
+                note: Some("Zinc only adds, updates, or removes its own \"zinc\" entry in mcp.json and leaves your other tools untouched."),
             }
         }
     }
 }
 
+/// Errors produced when inspecting or updating an AI assistant's JSON settings file.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum McpConfigError {
+    /// The existing file is not valid JSON or does not have the expected object structure.
+    InvalidJson(String),
+    /// An existing `"zinc"` entry does not match what Zinc writes (different command/URL or extra keys).
+    NotOwned,
+    /// Could not locate, read, or write the file.
+    Io(String),
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+impl std::fmt::Display for McpConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidJson(msg) => write!(f, "{msg}"),
+            Self::NotOwned => write!(
+                f,
+                "This file already has a \"zinc\" entry that Zinc did not add (or that has custom settings), so Zinc left it unchanged."
+            ),
+            Self::Io(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MergeAction {
+    Added,
+    Updated,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstallOutcome {
+    Added(PathBuf),
+    Updated(PathBuf),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoveOutcome {
+    Removed(PathBuf),
+    NotFound,
+}
+
+/// Returns `true` when `cmd` points to a Zinc executable (including older install paths and
+/// Linux AppImage filenames).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn is_zinc_executable_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    let lower = file_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "zinc-gpui" | "zinc-gpui.exe" | "zinc" | "zinc.exe"
+    ) {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("zinc")
+        && rest.ends_with(".appimage")
+        && (rest == ".appimage" || rest.starts_with('-') || rest.starts_with('_'))
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn parse_local_mcp_port(url: &str) -> Option<u16> {
+    let trimmed = url.trim();
+    let without_scheme = trimmed.strip_prefix("http://")?;
+    let host_port = without_scheme.strip_suffix("/mcp")?;
+    let port_str = if let Some(rest) = host_port.strip_prefix("127.0.0.1:") {
+        rest
+    } else if let Some(rest) = host_port.strip_prefix("localhost:") {
+        rest
+    } else if let Some(rest) = host_port.strip_prefix("[::1]:") {
+        rest
+    } else {
+        return None;
+    };
+    port_str.parse::<u16>().ok()
+}
+
+/// Returns `true` when `url` is Zinc's own local `/mcp` HTTP endpoint (the configured port or the
+/// standard Zinc port 23120 on loopback).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn is_zinc_local_mcp_url(url: &str, expected_mcp_url: &str) -> bool {
+    let Some(port) = parse_local_mcp_port(url) else {
+        return false;
+    };
+    if port == zn_engine_ctl::DEFAULT_API_PORT {
+        return true;
+    }
+    parse_local_mcp_port(expected_mcp_url).is_some_and(|expected_port| port == expected_port)
+}
+
+/// Returns `true` only when `entry` is an entry Zinc itself owns:
+/// - a Zinc executable with `args: ["--mcp-stdio"]` and no extra keys beyond what Zinc writes
+///   (`command`, `args`, plus optional `type: "stdio"` for Claude Code), or
+/// - for Antigravity, `{ "serverUrl": "<our local /mcp URL>" }` with no extra keys.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn is_zinc_owned_entry(
+    client: McpClient,
+    entry: &serde_json::Value,
+    mcp_url: &str,
+) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+
+    // 1. Stdio entry: command + args == ["--mcp-stdio"] (+ optional type == "stdio" for Claude Code).
+    let allow_type_stdio = matches!(client, McpClient::ClaudeCode);
+    let stdio_keys_ok = obj.keys().all(|k| {
+        k == "command" || k == "args" || (allow_type_stdio && k == "type")
+    });
+    if stdio_keys_ok {
+        let type_ok = match obj.get("type") {
+            None => true,
+            Some(v) => allow_type_stdio && v.as_str() == Some("stdio"),
+        };
+        let command_ok = obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .is_some_and(is_zinc_executable_command);
+        let args_ok = obj
+            .get("args")
+            .and_then(|v| v.as_array())
+            .is_some_and(|args| {
+                args.len() == 1 && args[0].as_str() == Some("--mcp-stdio")
+            });
+        if type_ok && command_ok && args_ok {
+            return true;
+        }
+    }
+
+    // 2. Antigravity HTTP entry: only "serverUrl" pointing to Zinc's local /mcp URL.
+    if client == McpClient::Antigravity
+        && obj.len() == 1
+        && obj
+            .get("serverUrl")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| is_zinc_local_mcp_url(u, mcp_url))
+    {
+        return true;
+    }
+
+    false
+}
+
 /// Merge or update `mcpServers.<server_name>` inside an existing JSON config string without
-/// clobbering sibling servers or unrelated top-level keys.
+/// clobbering sibling servers, unrelated top-level keys, or a `<server_name>` entry Zinc does not
+/// own.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn merge_mcp_server_json(
     existing_raw: &str,
     server_name: &str,
     server_entry: serde_json::Value,
-) -> Result<String, String> {
+    can_replace: impl FnOnce(&serde_json::Value) -> bool,
+) -> Result<(String, MergeAction), McpConfigError> {
     let mut root = if existing_raw.trim().is_empty() {
         serde_json::Map::new()
     } else {
-        let parsed: serde_json::Value = serde_json::from_str(existing_raw)
-            .map_err(|e| format!("Existing config file is not valid JSON: {e}"))?;
+        let parsed: serde_json::Value = serde_json::from_str(existing_raw).map_err(|e| {
+            McpConfigError::InvalidJson(format!("Existing settings file is not valid JSON: {e}"))
+        })?;
         match parsed {
             serde_json::Value::Object(map) => map,
             _ => {
-                return Err(
-                    "Existing config file must contain a JSON object at the top level.".to_owned(),
-                );
+                return Err(McpConfigError::InvalidJson(
+                    "Existing settings file must contain a JSON object at the top level."
+                        .to_owned(),
+                ));
             }
         }
     };
@@ -381,14 +623,69 @@ pub(crate) fn merge_mcp_server_json(
         .entry("mcpServers".to_owned())
         .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
     let Some(servers_map) = servers_val.as_object_mut() else {
-        return Err("Existing \"mcpServers\" field is not a JSON object.".to_owned());
+        return Err(McpConfigError::InvalidJson(
+            "Existing \"mcpServers\" field is not a JSON object.".to_owned(),
+        ));
+    };
+
+    let action = if let Some(existing_entry) = servers_map.get(server_name) {
+        if !can_replace(existing_entry) {
+            return Err(McpConfigError::NotOwned);
+        }
+        MergeAction::Updated
+    } else {
+        MergeAction::Added
     };
     servers_map.insert(server_name.to_owned(), server_entry);
 
     let mut formatted = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .map_err(|e| format!("Failed to format config JSON: {e}"))?;
+        .map_err(|e| McpConfigError::Io(format!("Could not format settings JSON: {e}")))?;
     formatted.push('\n');
-    Ok(formatted)
+    Ok((formatted, action))
+}
+
+/// Remove `mcpServers.<server_name>` from an existing JSON config string if and only if it parses
+/// cleanly and `can_remove` confirms Zinc owns the entry. Returns `Ok(None)` when the entry is not
+/// present so callers avoid unnecessary writes.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn remove_mcp_server_json(
+    existing_raw: &str,
+    server_name: &str,
+    can_remove: impl FnOnce(&serde_json::Value) -> bool,
+) -> Result<Option<String>, McpConfigError> {
+    let parsed: serde_json::Value = serde_json::from_str(existing_raw).map_err(|e| {
+        McpConfigError::InvalidJson(format!("Existing settings file is not valid JSON: {e}"))
+    })?;
+    let mut root = match parsed {
+        serde_json::Value::Object(map) => map,
+        _ => {
+            return Err(McpConfigError::InvalidJson(
+                "Existing settings file must contain a JSON object at the top level.".to_owned(),
+            ));
+        }
+    };
+
+    let Some(servers_val) = root.get_mut("mcpServers") else {
+        return Ok(None);
+    };
+    let Some(servers_map) = servers_val.as_object_mut() else {
+        return Err(McpConfigError::InvalidJson(
+            "Existing \"mcpServers\" field is not a JSON object.".to_owned(),
+        ));
+    };
+
+    let Some(existing_entry) = servers_map.get(server_name) else {
+        return Ok(None);
+    };
+    if !can_remove(existing_entry) {
+        return Err(McpConfigError::NotOwned);
+    }
+    servers_map.remove(server_name);
+
+    let mut formatted = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| McpConfigError::Io(format!("Could not format settings JSON: {e}")))?;
+    formatted.push('\n');
+    Ok(Some(formatted))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -413,25 +710,107 @@ fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
+/// Pick the newest candidate folder among `dirs`, preferring `claude_desktop_config.json` mtime
+/// when present (falling back to the directory's mtime), then presence of the config file, then
+/// name for deterministic tie-breaking.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn pick_newest_claude_desktop_dir(dirs: Vec<PathBuf>) -> Option<PathBuf> {
+    dirs.into_iter().max_by(|a, b| {
+        let key = |dir: &PathBuf| {
+            let cfg = dir.join("claude_desktop_config.json");
+            let has_cfg = cfg.is_file();
+            let mtime = cfg
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .or_else(|| dir.metadata().ok().and_then(|m| m.modified().ok()));
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            (mtime, has_cfg, name)
+        };
+        key(a).cmp(&key(b))
+    })
+}
+
+/// Resolve Claude Desktop's config path on Windows:
+/// 1. Newest `%LOCALAPPDATA%\Claude-Data\<install>\claude_desktop_config.json`
+/// 2. `%APPDATA%\Claude\claude_desktop_config.json` (if the classic folder or file exists)
+/// 3. Newest `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\claude_desktop_config.json`
+/// 4. Default to the classic `%APPDATA%\Claude\claude_desktop_config.json`.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn resolve_claude_desktop_windows_config_path(
+    local_appdata: Option<&Path>,
+    appdata: Option<&Path>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    const CONFIG_NAME: &str = "claude_desktop_config.json";
+
+    // 1. Newer installs under %LOCALAPPDATA%\Claude-Data\<install>
+    if let Some(local) = local_appdata {
+        let claude_data = local.join("Claude-Data");
+        if let Ok(entries) = std::fs::read_dir(&claude_data) {
+            let install_dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            if let Some(best) = pick_newest_claude_desktop_dir(install_dirs) {
+                return Some(best.join(CONFIG_NAME));
+            }
+        }
+    }
+
+    // 2. Classic %APPDATA%\Claude
+    let classic_dir = appdata.map(|a| a.join("Claude")).or_else(|| {
+        home.map(|h| h.join("AppData").join("Roaming").join("Claude"))
+    });
+    if let Some(ref dir) = classic_dir
+        && (dir.join(CONFIG_NAME).is_file() || dir.is_dir())
+    {
+        return Some(dir.join(CONFIG_NAME));
+    }
+
+    // 3. MSIX / Store package under %LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude
+    if let Some(local) = local_appdata {
+        let packages = local.join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&packages) {
+            let pkg_dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .starts_with("claude_")
+                })
+                .map(|e| e.path().join("LocalCache").join("Roaming").join("Claude"))
+                .filter(|p| p.is_dir())
+                .collect();
+            if let Some(best) = pick_newest_claude_desktop_dir(pkg_dirs) {
+                return Some(best.join(CONFIG_NAME));
+            }
+        }
+    }
+
+    // 4. Default to the classic location even if not created yet.
+    classic_dir.map(|dir| dir.join(CONFIG_NAME))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn client_json_config_path(client: McpClient) -> Option<PathBuf> {
     match client {
         McpClient::ClaudeDesktop => {
             #[cfg(target_os = "windows")]
             {
-                if let Some(appdata) = env_non_empty("APPDATA") {
-                    return Some(
-                        PathBuf::from(appdata)
-                            .join("Claude")
-                            .join("claude_desktop_config.json"),
-                    );
-                }
-                user_home_dir().map(|h| {
-                    h.join("AppData")
-                        .join("Roaming")
-                        .join("Claude")
-                        .join("claude_desktop_config.json")
-                })
+                let local_appdata = env_non_empty("LOCALAPPDATA").map(PathBuf::from);
+                let appdata = env_non_empty("APPDATA").map(PathBuf::from);
+                let home = user_home_dir();
+                resolve_claude_desktop_windows_config_path(
+                    local_appdata.as_deref(),
+                    appdata.as_deref(),
+                    home.as_deref(),
+                )
             }
             #[cfg(target_os = "macos")]
             {
@@ -458,13 +837,15 @@ fn client_json_config_path(client: McpClient) -> Option<PathBuf> {
                 })
             }
         }
+        McpClient::ClaudeCode => user_home_dir().map(|h| h.join(".claude.json")),
+        McpClient::Cursor => user_home_dir().map(|h| h.join(".cursor").join("mcp.json")),
         McpClient::Antigravity => user_home_dir().map(|h| {
             h.join(".gemini")
                 .join("antigravity")
                 .join("mcp_config.json")
         }),
         McpClient::Pi => user_home_dir().map(|h| h.join(".pi").join("agent").join("mcp.json")),
-        McpClient::ClaudeCode | McpClient::ChatGpt | McpClient::Codex => None,
+        McpClient::ChatGpt | McpClient::Codex => None,
     }
 }
 
@@ -475,40 +856,216 @@ fn client_json_server_entry(
     exe_path: &str,
 ) -> Option<serde_json::Value> {
     match client {
-        McpClient::ClaudeDesktop | McpClient::Pi => Some(json!({
+        McpClient::ClaudeDesktop | McpClient::Cursor | McpClient::Pi => Some(json!({
+            "command": exe_path,
+            "args": ["--mcp-stdio"]
+        })),
+        McpClient::ClaudeCode => Some(json!({
+            "type": "stdio",
             "command": exe_path,
             "args": ["--mcp-stdio"]
         })),
         McpClient::Antigravity => Some(json!({
             "serverUrl": mcp_url
         })),
-        McpClient::ClaudeCode | McpClient::ChatGpt | McpClient::Codex => None,
+        McpClient::ChatGpt | McpClient::Codex => None,
     }
 }
 
-/// Safely read, merge `mcpServers.<server_name>`, create parent folders if missing, and write.
+/// Follow symlinks so atomic writes update the link's target file in its own directory instead of
+/// replacing the symlink itself. Supports dangling symlinks (whose target does not exist yet).
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_write_target(path: &Path) -> Result<PathBuf, McpConfigError> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&current).map_err(|e| {
+                    McpConfigError::Io(format!(
+                        "Could not follow link {}: {e}",
+                        current.display()
+                    ))
+                })?;
+                current = if link.is_absolute() {
+                    link
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new(""))
+                        .join(link)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(e) => {
+                return Err(McpConfigError::Io(format!(
+                    "Could not inspect {}: {e}",
+                    current.display()
+                )));
+            }
+        }
+    }
+    Err(McpConfigError::Io(format!(
+        "Too many symbolic links while resolving {}",
+        path.display()
+    )))
+}
+
+/// Atomically write `bytes` to `path` via a unique temporary file in the target's own directory,
+/// syncing to disk before rename, preserving symlink targets and existing Unix file permissions.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<PathBuf, McpConfigError> {
+    let target = resolve_write_target(path)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| {
+        McpConfigError::Io(format!("Could not create folder {}: {e}", parent.display()))
+    })?;
+
+    #[cfg(unix)]
+    let existing_perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mcp-config.json");
+    let pid = std::process::id();
+
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..32 {
+        let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.zinc-tmp-{pid}-{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mode = existing_perms
+                .as_ref()
+                .map(|p| p.mode() & 0o7777)
+                .unwrap_or(0o600);
+            opts.mode(mode);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(McpConfigError::Io(format!(
+                    "Could not create a temporary file in {}: {e}",
+                    parent.display()
+                )));
+            }
+        }
+    }
+
+    let (tmp_path, mut file) = created.ok_or_else(|| {
+        McpConfigError::Io(format!(
+            "Could not create a unique temporary file in {}",
+            parent.display()
+        ))
+    })?;
+
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(perms) = existing_perms {
+            file.set_permissions(perms)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(McpConfigError::Io(format!(
+            "Could not write {}: {e}",
+            target.display()
+        )));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(McpConfigError::Io(format!(
+            "Could not update {}: {e}",
+            target.display()
+        )));
+    }
+
+    Ok(target)
+}
+
+/// Safely read, merge `mcpServers.<server_name>`, create parent folders if missing, and write
+/// atomically. Refuses to rewrite an unparsable file or overwrite an entry Zinc does not own.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn install_mcp_json_to_path(
     path: &Path,
     server_name: &str,
     server_entry: serde_json::Value,
-) -> Result<(), String> {
-    let existing = if path.exists() {
-        std::fs::read_to_string(path)
-            .map_err(|e| format!("Could not read {}: {e}", path.display()))?
-    } else {
-        String::new()
+    can_replace: impl FnOnce(&serde_json::Value) -> bool,
+) -> Result<InstallOutcome, McpConfigError> {
+    let target = resolve_write_target(path)?;
+    let existing = match std::fs::read_to_string(&target) {
+        Ok(raw) => {
+            if raw.trim().is_empty() {
+                return Err(McpConfigError::InvalidJson(format!(
+                    "{} is empty instead of valid JSON, so Zinc did not change it.",
+                    target.display()
+                )));
+            }
+            raw
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(McpConfigError::Io(format!(
+                "Could not read {}: {e}",
+                target.display()
+            )));
+        }
     };
-    let merged = merge_mcp_server_json(&existing, server_name, server_entry)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create folder {}: {e}", parent.display()))?;
-    }
-    std::fs::write(path, merged)
-        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-    Ok(())
+    let (merged, action) =
+        merge_mcp_server_json(&existing, server_name, server_entry, can_replace)?;
+    write_file_atomically(path, merged.as_bytes())?;
+    let outcome = match action {
+        MergeAction::Added => InstallOutcome::Added(path.to_path_buf()),
+        MergeAction::Updated => InstallOutcome::Updated(path.to_path_buf()),
+    };
+    Ok(outcome)
+}
+
+/// Safely read and remove `mcpServers.<server_name>` if Zinc owns it, writing atomically. Never
+/// rewrites an unparsable file or touches an entry Zinc does not own.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_mcp_json_from_path(
+    path: &Path,
+    server_name: &str,
+    can_remove: impl FnOnce(&serde_json::Value) -> bool,
+) -> Result<RemoveOutcome, McpConfigError> {
+    let target = resolve_write_target(path)?;
+    let existing = match std::fs::read_to_string(&target) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RemoveOutcome::NotFound);
+        }
+        Err(e) => {
+            return Err(McpConfigError::Io(format!(
+                "Could not read {}: {e}",
+                target.display()
+            )));
+        }
+    };
+    let Some(updated) = remove_mcp_server_json(&existing, server_name, can_remove)? else {
+        return Ok(RemoveOutcome::NotFound);
+    };
+    write_file_atomically(path, updated.as_bytes())?;
+    Ok(RemoveOutcome::Removed(path.to_path_buf()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -516,13 +1073,38 @@ fn install_client_config(
     client: McpClient,
     mcp_url: &str,
     exe_path: &str,
-) -> Result<PathBuf, String> {
-    let path = client_json_config_path(client)
-        .ok_or_else(|| format!("Could not locate the config folder for {}.", client.label()))?;
-    let entry = client_json_server_entry(client, mcp_url, exe_path)
-        .ok_or_else(|| format!("{} does not support automatic JSON installation.", client.label()))?;
-    install_mcp_json_to_path(&path, "zinc", entry)?;
-    Ok(path)
+) -> Result<InstallOutcome, McpConfigError> {
+    let path = client_json_config_path(client).ok_or_else(|| {
+        McpConfigError::Io(format!(
+            "Could not find the settings folder for {}.",
+            client.label()
+        ))
+    })?;
+    let entry = client_json_server_entry(client, mcp_url, exe_path).ok_or_else(|| {
+        McpConfigError::Io(format!(
+            "{} is set up by copying the settings below.",
+            client.label()
+        ))
+    })?;
+    install_mcp_json_to_path(&path, "zinc", entry, |existing| {
+        is_zinc_owned_entry(client, existing, mcp_url)
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_client_config(
+    client: McpClient,
+    mcp_url: &str,
+) -> Result<RemoveOutcome, McpConfigError> {
+    let path = client_json_config_path(client).ok_or_else(|| {
+        McpConfigError::Io(format!(
+            "Could not find the settings folder for {}.",
+            client.label()
+        ))
+    })?;
+    remove_mcp_json_from_path(&path, "zinc", |existing| {
+        is_zinc_owned_entry(client, existing, mcp_url)
+    })
 }
 
 fn render_code_block(text: &str, theme: &ThemeTokens) -> Div {
@@ -654,6 +1236,9 @@ fn render_endpoint_row(
 }
 
 /// Render Settings > Integrations > AI Tools (MCP Server).
+///
+/// Performs no file I/O per frame; assistant config files are only read or updated when the user
+/// clicks an Add or Remove button.
 pub(crate) fn render_mcp_row(
     selected_client: McpClient,
     state: &Entity<AppState>,
@@ -720,7 +1305,7 @@ pub(crate) fn render_mcp_row(
                                     div()
                                         .text_size(px(11.5 * theme.scale))
                                         .text_color(theme.muted_foreground)
-                                        .child("Connect any MCP-compatible assistant over local HTTP or stdio."),
+                                        .child("Let AI assistants search your library, read PDFs, and format citations."),
                                 ),
                         ),
                 )
@@ -730,11 +1315,11 @@ pub(crate) fn render_mcp_row(
         .child(render_endpoint_row(
             EndpointRowSpec {
                 id: "settings-mcp-copy-http-url",
-                title: "Local HTTP (Streamable HTTP)",
+                title: "Local HTTP address",
                 subtitle: "Active while Zinc is open",
                 value: mcp_url.clone(),
                 button_label: "Copy URL",
-                toast_title: "Copied MCP server URL",
+                toast_title: "Copied server address",
             },
             state,
             theme,
@@ -776,7 +1361,7 @@ pub(crate) fn render_mcp_row(
                                         div()
                                             .text_size(px(11. * theme.scale))
                                             .text_color(theme.muted_foreground)
-                                            .child("Required in the Authorization: Bearer header for local HTTP MCP clients"),
+                                            .child("Required in the Authorization: Bearer header for local HTTP connections"),
                                     ),
                             )
                             .child(
@@ -798,7 +1383,7 @@ pub(crate) fn render_mcp_row(
                                             st_tok.update(cx, |s, cx| {
                                                 s.toast(
                                                     "Copied Authorization header",
-                                                    Some("Paste into your HTTP MCP client headers.".to_owned()),
+                                                    Some("Paste into your HTTP client headers.".to_owned()),
                                                     ToastKind::Success,
                                                     cx,
                                                 );
@@ -844,7 +1429,7 @@ pub(crate) fn render_mcp_row(
                 subtitle: "Works even while Zinc is closed",
                 value: stdio_cmd,
                 button_label: "Copy command",
-                toast_title: "Copied stdio MCP command",
+                toast_title: "Copied local command",
             },
             state,
             theme,
@@ -863,7 +1448,7 @@ pub(crate) fn render_mcp_row(
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("The local MCP server runs in the Zinc desktop app. You can still inspect and copy setup configs below."),
+                        .child("Connecting AI assistants is available in the Zinc desktop app. You can still view and copy the setup below."),
                 ),
         );
     }
@@ -950,7 +1535,7 @@ pub(crate) fn render_mcp_row(
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Config file:"),
+                        .child("Settings file:"),
                 )
                 .child(
                     div()
@@ -970,6 +1555,12 @@ pub(crate) fn render_mcp_row(
         let cmd_copy = cmd.clone();
         let st = state.clone();
         let client_name = selected_client.label();
+        let copy_cmd_variant = if selected_client.supports_json_install() && !cfg!(target_arch = "wasm32")
+        {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Primary
+        };
         client_body = client_body.child(
             div()
                 .flex()
@@ -998,7 +1589,7 @@ pub(crate) fn render_mcp_row(
                                 )),
                                 "Copy command",
                                 Some("copy"),
-                                ButtonVariant::Primary,
+                                copy_cmd_variant,
                                 24.,
                                 theme,
                             )
@@ -1029,7 +1620,7 @@ pub(crate) fn render_mcp_row(
         let copy_btn_label = if alt_cmd.starts_with("http://") || alt_cmd.starts_with("https://") {
             "Copy URL"
         } else {
-            "Copy stdio command"
+            "Copy command"
         };
         client_body = client_body.child(
             div()
@@ -1096,13 +1687,13 @@ pub(crate) fn render_mcp_row(
                         .text_size(px(11.5 * theme.scale))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child(spec.config_label.unwrap_or("Configuration")),
+                        .child(spec.config_label.unwrap_or("Settings entry")),
                 )
                 .child(render_code_block(snippet, theme)),
         );
     }
 
-    // Action buttons row (Install on native + Copy config/URL)
+    // Action buttons row (Add + Remove on native for installable clients, plus Copy)
     let mut actions = div()
         .flex()
         .flex_row()
@@ -1113,7 +1704,7 @@ pub(crate) fn render_mcp_row(
 
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(install_label) = selected_client.install_button_label() {
-        let st = state.clone();
+        let st_add = state.clone();
         let url_for_install = mcp_url.clone();
         let exe_for_install = exe_path.clone();
         let client_name = selected_client.label();
@@ -1128,10 +1719,23 @@ pub(crate) fn render_mcp_row(
             )
             .on_click(cx.listener(move |_this, _ev, _window, cx| {
                 match install_client_config(selected_client, &url_for_install, &exe_for_install) {
-                    Ok(written_path) => {
-                        st.update(cx, |s, cx| {
+                    Ok(InstallOutcome::Added(written_path)) => {
+                        st_add.update(cx, |s, cx| {
                             s.toast(
-                                format!("Added Zinc MCP server to {client_name}"),
+                                format!("Added Zinc to {client_name}"),
+                                Some(format!(
+                                    "Saved to {}. Restart {client_name} to use Zinc.",
+                                    written_path.display()
+                                )),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(InstallOutcome::Updated(written_path)) => {
+                        st_add.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Updated Zinc in {client_name}"),
                                 Some(format!(
                                     "Updated {}. Restart {client_name} to apply.",
                                     written_path.display()
@@ -1141,11 +1745,109 @@ pub(crate) fn render_mcp_row(
                             );
                         });
                     }
-                    Err(err) => {
-                        st.update(cx, |s, cx| {
+                    Err(McpConfigError::NotOwned) => {
+                        st_add.update(cx, |s, cx| {
                             s.toast(
-                                format!("Could not update {client_name} config"),
-                                Some(err),
+                                format!("{client_name} already has a different \"zinc\" entry"),
+                                Some(
+                                    "Zinc left the file unchanged because that \"zinc\" entry was not added by Zinc or has custom settings."
+                                        .to_owned(),
+                                ),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(McpConfigError::InvalidJson(detail)) => {
+                        st_add.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Could not read {client_name}'s settings file"),
+                                Some(format!(
+                                    "{detail} Fix the file first and try again; Zinc did not change it."
+                                )),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        st_add.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Could not add Zinc to {client_name}"),
+                                Some(err.to_string()),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            })),
+        );
+
+        let st_remove = state.clone();
+        let url_for_remove = mcp_url.clone();
+        actions = actions.child(
+            button(
+                SharedString::from(format!("settings-mcp-remove-{}", selected_client.id())),
+                "Remove",
+                Some("trash-2"),
+                ButtonVariant::Outline,
+                26.,
+                theme,
+            )
+            .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                match remove_client_config(selected_client, &url_for_remove) {
+                    Ok(RemoveOutcome::Removed(written_path)) => {
+                        st_remove.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Removed Zinc from {client_name}"),
+                                Some(format!(
+                                    "Updated {}. Restart {client_name} to apply.",
+                                    written_path.display()
+                                )),
+                                ToastKind::Success,
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(RemoveOutcome::NotFound) => {
+                        st_remove.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Zinc is not set up in {client_name}"),
+                                Some("Nothing to remove.".to_owned()),
+                                ToastKind::Info,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(McpConfigError::NotOwned) => {
+                        st_remove.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Kept the existing \"zinc\" entry in {client_name}"),
+                                Some(
+                                    "Zinc left the file unchanged because that \"zinc\" entry was not added by Zinc or has custom settings."
+                                        .to_owned(),
+                                ),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(McpConfigError::InvalidJson(detail)) => {
+                        st_remove.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Could not read {client_name}'s settings file"),
+                                Some(format!("{detail} Zinc did not change the file.")),
+                                ToastKind::Error,
+                                cx,
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        st_remove.update(cx, |s, cx| {
+                            s.toast(
+                                format!("Could not remove Zinc from {client_name}"),
+                                Some(err.to_string()),
                                 ToastKind::Error,
                                 cx,
                             );
@@ -1181,7 +1883,7 @@ pub(crate) fn render_mcp_row(
                 cx.write_to_clipboard(ClipboardItem::new_string(snippet_copy.clone()));
                 st.update(cx, |s, cx| {
                     s.toast(
-                        format!("Copied {client_name} configuration"),
+                        format!("Copied {client_name} settings"),
                         None,
                         ToastKind::Success,
                         cx,
@@ -1201,7 +1903,7 @@ pub(crate) fn render_mcp_row(
             div()
                 .text_size(px(11. * theme.scale))
                 .text_color(theme.muted_foreground)
-                .child("Automatic config file installation is available in the Zinc desktop app."),
+                .child("One-click setup is available in the Zinc desktop app."),
         );
     }
 
@@ -1279,13 +1981,13 @@ pub(crate) fn render_mcp_row(
                         .text_size(px(12.5 * theme.scale))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.foreground)
-                        .child("Set up an AI client"),
+                        .child("Connect an AI assistant"),
                 )
                 .child(
                     div()
                         .text_size(px(11.5 * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .child("Select your AI tool for tailored MCP commands, config files, and one-click install where supported."),
+                        .child("Pick your assistant to add or remove Zinc in one click, or copy the setup details."),
                 ),
         )
         .child(pills_row)
@@ -1309,9 +2011,22 @@ mod tests {
     use super::*;
     use crate::sections::{SectionId, matching_settings_for_section, query_tokens};
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        static TEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "zn_ui_settings_mcp_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
     #[test]
-    fn all_six_clients_generate_non_empty_zinc_mcp_setup() {
-        assert_eq!(McpClient::ALL.len(), 6);
+    fn all_seven_clients_generate_non_empty_zinc_mcp_setup() {
+        assert_eq!(McpClient::ALL.len(), 7);
         let url = "http://127.0.0.1:23120/mcp";
         let exe = "/usr/local/bin/zinc-gpui";
 
@@ -1344,6 +2059,19 @@ mod tests {
                 "setup for {client:?} should include HTTP endpoint or --mcp-stdio: {combined}"
             );
         }
+
+        // Five clients support JSON install/remove; ChatGPT and Codex stay copy-only.
+        for c in [
+            McpClient::ClaudeDesktop,
+            McpClient::ClaudeCode,
+            McpClient::Cursor,
+            McpClient::Antigravity,
+            McpClient::Pi,
+        ] {
+            assert!(c.supports_json_install(), "{c:?} should support install");
+        }
+        assert!(!McpClient::ChatGpt.supports_json_install());
+        assert!(!McpClient::Codex.supports_json_install());
     }
 
     #[test]
@@ -1354,6 +2082,7 @@ mod tests {
         for client in [
             McpClient::ClaudeDesktop,
             McpClient::ClaudeCode,
+            McpClient::Cursor,
             McpClient::Antigravity,
             McpClient::Pi,
         ] {
@@ -1368,13 +2097,19 @@ mod tests {
                 zinc.is_object(),
                 "mcpServers.zinc should be an object for {client:?}: {raw}"
             );
+            assert!(
+                is_zinc_owned_entry(client, zinc, url),
+                "generated snippet for {client:?} must be recognised as owned by Zinc"
+            );
             match client {
-                McpClient::ClaudeDesktop | McpClient::Pi => {
+                McpClient::ClaudeDesktop | McpClient::Cursor | McpClient::Pi => {
                     assert_eq!(zinc["command"].as_str(), Some(win_exe));
                     assert_eq!(zinc["args"], json!(["--mcp-stdio"]));
                 }
                 McpClient::ClaudeCode => {
-                    assert_eq!(zinc["url"].as_str(), Some(url));
+                    assert_eq!(zinc["type"].as_str(), Some("stdio"));
+                    assert_eq!(zinc["command"].as_str(), Some(win_exe));
+                    assert_eq!(zinc["args"], json!(["--mcp-stdio"]));
                 }
                 McpClient::Antigravity => {
                     assert_eq!(zinc["serverUrl"].as_str(), Some(url));
@@ -1392,11 +2127,13 @@ mod tests {
         let cc = client_setup_spec(McpClient::ClaudeCode, url, win_exe);
         assert_eq!(
             cc.command.as_deref(),
-            Some("claude mcp add --transport http zinc http://127.0.0.1:23120/mcp")
+            Some(
+                r#"claude mcp add --scope user zinc -- "C:\Program Files\Zinc\zinc-gpui.exe" --mcp-stdio"#
+            )
         );
         assert_eq!(
             cc.alt_command.as_deref(),
-            Some(r#"claude mcp add zinc -- "C:\Program Files\Zinc\zinc-gpui.exe" --mcp-stdio"#)
+            Some("claude mcp add --transport http zinc http://127.0.0.1:23120/mcp")
         );
 
         let codex = client_setup_spec(McpClient::Codex, url, win_exe);
@@ -1412,8 +2149,124 @@ mod tests {
     }
 
     #[test]
-    fn merge_mcp_server_json_preserves_existing_servers_and_top_level_keys() {
-        let existing = r#"{
+    fn ownership_recognises_zinc_entries_and_rejects_foreign_or_customised_entries() {
+        let url = "http://127.0.0.1:23120/mcp";
+
+        // Older Zinc paths across Windows, macOS, Linux, and AppImage are all ours.
+        for old_exe in [
+            r"C:\Users\alice\AppData\Local\Zinc\app-0.9.0\zinc-gpui.exe",
+            r"C:\Program Files\Zinc\Zinc.exe",
+            "/Applications/Zinc.app/Contents/MacOS/zinc-gpui",
+            "/usr/local/bin/zinc",
+            "/home/alice/Applications/Zinc-0.9.2-x86_64.AppImage",
+            "/opt/zinc.appimage",
+            "zinc-gpui",
+        ] {
+            let entry = json!({ "command": old_exe, "args": ["--mcp-stdio"] });
+            assert!(
+                is_zinc_owned_entry(McpClient::ClaudeDesktop, &entry, url),
+                "should own {old_exe}"
+            );
+            assert!(is_zinc_owned_entry(McpClient::Cursor, &entry, url));
+            assert!(is_zinc_owned_entry(McpClient::Pi, &entry, url));
+            assert!(is_zinc_owned_entry(McpClient::ClaudeCode, &entry, url));
+        }
+
+        // Claude Code accepts optional "type": "stdio", but other clients do not write "type".
+        let cc_entry = json!({
+            "type": "stdio",
+            "command": "/opt/zinc/zinc-gpui",
+            "args": ["--mcp-stdio"]
+        });
+        assert!(is_zinc_owned_entry(McpClient::ClaudeCode, &cc_entry, url));
+        assert!(!is_zinc_owned_entry(McpClient::ClaudeDesktop, &cc_entry, url));
+        assert!(!is_zinc_owned_entry(McpClient::Cursor, &cc_entry, url));
+        assert!(!is_zinc_owned_entry(McpClient::Pi, &cc_entry, url));
+
+        // Reject extra keys beyond what we write.
+        let with_env = json!({
+            "type": "stdio",
+            "command": "/opt/zinc/zinc-gpui",
+            "args": ["--mcp-stdio"],
+            "env": { "ZN_DB": "/tmp/custom.sqlite" }
+        });
+        assert!(!is_zinc_owned_entry(McpClient::ClaudeCode, &with_env, url));
+
+        let with_custom_arg = json!({
+            "command": "/opt/zinc/zinc-gpui",
+            "args": ["--mcp-stdio", "/custom/library.sqlite"]
+        });
+        assert!(!is_zinc_owned_entry(
+            McpClient::ClaudeDesktop,
+            &with_custom_arg,
+            url
+        ));
+
+        let wrong_command = json!({
+            "command": "/usr/local/bin/other-zinc-mcp",
+            "args": ["--mcp-stdio"]
+        });
+        assert!(!is_zinc_owned_entry(
+            McpClient::ClaudeDesktop,
+            &wrong_command,
+            url
+        ));
+
+        let wrong_type = json!({
+            "type": "http",
+            "url": url
+        });
+        assert!(!is_zinc_owned_entry(McpClient::ClaudeCode, &wrong_type, url));
+
+        // Antigravity HTTP URL ownership.
+        assert!(is_zinc_owned_entry(
+            McpClient::Antigravity,
+            &json!({ "serverUrl": "http://127.0.0.1:23120/mcp" }),
+            url
+        ));
+        assert!(is_zinc_owned_entry(
+            McpClient::Antigravity,
+            &json!({ "serverUrl": "http://localhost:23120/mcp" }),
+            url
+        ));
+        assert!(is_zinc_owned_entry(
+            McpClient::Antigravity,
+            &json!({ "serverUrl": "http://127.0.0.1:24500/mcp" }),
+            "http://127.0.0.1:24500/mcp"
+        ));
+        // Foreign port, Word MCP port, remote URL, or extra headers are NOT ours.
+        assert!(!is_zinc_owned_entry(
+            McpClient::Antigravity,
+            &json!({ "serverUrl": "http://127.0.0.1:8080/mcp" }),
+            url
+        ));
+        assert!(!is_zinc_owned_entry(
+            McpClient::Antigravity,
+            &json!({ "serverUrl": "http://127.0.0.1:23125/mcp" }),
+            url
+        ));
+        assert!(!is_zinc_owned_entry(
+            McpClient::Antigravity,
+            &json!({ "serverUrl": "https://example.com/mcp" }),
+            url
+        ));
+        assert!(!is_zinc_owned_entry(
+            McpClient::Antigravity,
+            &json!({ "serverUrl": url, "headers": { "Authorization": "Bearer secret" } }),
+            url
+        ));
+        // Antigravity serverUrl is not treated as owned for non-Antigravity clients.
+        assert!(!is_zinc_owned_entry(
+            McpClient::Cursor,
+            &json!({ "serverUrl": url }),
+            url
+        ));
+    }
+
+    #[test]
+    fn merge_updates_owned_zinc_and_refuses_foreign_or_unparsable_json() {
+        let url = "http://127.0.0.1:23120/mcp";
+        let existing_owned = r#"{
   "globalShortcut": "Ctrl+Space",
   "theme": "dark",
   "mcpServers": {
@@ -1422,20 +2275,22 @@ mod tests {
       "args": ["-y", "@modelcontextprotocol/server-filesystem"]
     },
     "zinc": {
-      "command": "old-zinc",
-      "args": []
+      "command": "/old/install/zinc-gpui",
+      "args": ["--mcp-stdio"]
     }
   }
 }"#;
-        let merged = merge_mcp_server_json(
-            existing,
+        let (merged, action) = merge_mcp_server_json(
+            existing_owned,
             "zinc",
             json!({
                 "command": "/opt/zinc/zinc-gpui",
                 "args": ["--mcp-stdio"]
             }),
+            |e| is_zinc_owned_entry(McpClient::ClaudeDesktop, e, url),
         )
-        .expect("merge should succeed");
+        .expect("updating an older owned Zinc entry should succeed");
+        assert_eq!(action, MergeAction::Updated);
 
         let parsed: serde_json::Value = serde_json::from_str(&merged).expect("valid merged JSON");
         assert_eq!(parsed["globalShortcut"], "Ctrl+Space");
@@ -1444,58 +2299,441 @@ mod tests {
         assert_eq!(parsed["mcpServers"]["zinc"]["command"], "/opt/zinc/zinc-gpui");
         assert_eq!(parsed["mcpServers"]["zinc"]["args"], json!(["--mcp-stdio"]));
 
+        // Foreign "zinc" entry must not be overwritten.
+        let existing_foreign = r#"{
+  "mcpServers": {
+    "zinc": {
+      "command": "custom-zinc-server",
+      "args": ["--serve"]
+    }
+  }
+}"#;
+        let err = merge_mcp_server_json(
+            existing_foreign,
+            "zinc",
+            json!({ "command": "/opt/zinc/zinc-gpui", "args": ["--mcp-stdio"] }),
+            |e| is_zinc_owned_entry(McpClient::ClaudeDesktop, e, url),
+        )
+        .expect_err("foreign zinc entry must be refused");
+        assert_eq!(err, McpConfigError::NotOwned);
+
         // Empty input produces a clean config with mcpServers.zinc.
-        let fresh = merge_mcp_server_json(
+        let (fresh, fresh_action) = merge_mcp_server_json(
             "   ",
             "zinc",
-            json!({ "serverUrl": "http://127.0.0.1:23120/mcp" }),
+            json!({ "serverUrl": url }),
+            |e| is_zinc_owned_entry(McpClient::Antigravity, e, url),
         )
         .expect("fresh merge should succeed");
+        assert_eq!(fresh_action, MergeAction::Added);
         let fresh_val: serde_json::Value = serde_json::from_str(&fresh).expect("valid fresh JSON");
-        assert_eq!(
-            fresh_val["mcpServers"]["zinc"]["serverUrl"],
-            "http://127.0.0.1:23120/mcp"
-        );
+        assert_eq!(fresh_val["mcpServers"]["zinc"]["serverUrl"], url);
 
-        // Malformed JSON or non-object mcpServers returns an error rather than overwriting.
-        assert!(merge_mcp_server_json("{not json", "zinc", json!({})).is_err());
-        assert!(merge_mcp_server_json("[]", "zinc", json!({})).is_err());
-        assert!(
-            merge_mcp_server_json(r#"{"mcpServers": "bad"}"#, "zinc", json!({})).is_err()
-        );
+        // Malformed JSON or non-object mcpServers returns InvalidJson.
+        assert!(matches!(
+            merge_mcp_server_json("{not json", "zinc", json!({}), |_| true),
+            Err(McpConfigError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            merge_mcp_server_json("[]", "zinc", json!({}), |_| true),
+            Err(McpConfigError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            merge_mcp_server_json(r#"{"mcpServers": "bad"}"#, "zinc", json!({}), |_| true),
+            Err(McpConfigError::InvalidJson(_))
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn install_mcp_json_to_path_creates_parent_and_merges_safely() {
-        let base = std::env::temp_dir().join(format!(
-            "zn_ui_settings_mcp_install_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let cfg_path = base.join("nested").join("claude_desktop_config.json");
+    fn install_and_remove_preserve_claude_state_and_refuse_foreign_entries() {
+        let base = unique_temp_dir("install_remove");
+        let claude_json = base.join(".claude.json");
+        let url = "http://127.0.0.1:23120/mcp";
 
-        install_mcp_json_to_path(
-            &cfg_path,
-            "other",
-            json!({ "command": "other-mcp", "args": [] }),
+        // Seed realistic Claude Code state with unrelated keys and another MCP server.
+        let initial = json!({
+            "numStartups": 42,
+            "oauthAccount": { "emailAddress": "researcher@example.edu" },
+            "projects": { "/home/researcher/paper": { "allowedTools": ["Read"] } },
+            "mcpServers": {
+                "other": { "type": "stdio", "command": "other-mcp", "args": [] }
+            }
+        });
+        std::fs::write(
+            &claude_json,
+            serde_json::to_string_pretty(&initial).unwrap(),
         )
-        .expect("initial install should create parent dirs and file");
+        .unwrap();
+
+        // 1. Add Zinc to Claude Code.
+        let added = install_mcp_json_to_path(
+            &claude_json,
+            "zinc",
+            client_json_server_entry(McpClient::ClaudeCode, url, "/old/zinc-gpui").unwrap(),
+            |e| is_zinc_owned_entry(McpClient::ClaudeCode, e, url),
+        )
+        .expect("initial add should succeed");
+        assert_eq!(added, InstallOutcome::Added(claude_json.clone()));
+
+        // 2. Update older Zinc path to newer path.
+        let updated = install_mcp_json_to_path(
+            &claude_json,
+            "zinc",
+            client_json_server_entry(McpClient::ClaudeCode, url, "/new/zinc-gpui").unwrap(),
+            |e| is_zinc_owned_entry(McpClient::ClaudeCode, e, url),
+        )
+        .expect("updating owned entry should succeed");
+        assert_eq!(updated, InstallOutcome::Updated(claude_json.clone()));
+
+        let after_update: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+        assert_eq!(after_update["numStartups"], 42);
+        assert_eq!(
+            after_update["oauthAccount"]["emailAddress"],
+            "researcher@example.edu"
+        );
+        assert_eq!(after_update["mcpServers"]["other"]["command"], "other-mcp");
+        assert_eq!(after_update["mcpServers"]["zinc"]["type"], "stdio");
+        assert_eq!(
+            after_update["mcpServers"]["zinc"]["command"],
+            "/new/zinc-gpui"
+        );
+        assert_eq!(
+            after_update["mcpServers"]["zinc"]["args"],
+            json!(["--mcp-stdio"])
+        );
+
+        // 3. Remove Zinc; Claude Code state and sibling MCP server remain intact.
+        let removed = remove_mcp_json_from_path(&claude_json, "zinc", |e| {
+            is_zinc_owned_entry(McpClient::ClaudeCode, e, url)
+        })
+        .expect("remove owned entry should succeed");
+        assert_eq!(removed, RemoveOutcome::Removed(claude_json.clone()));
+
+        let after_remove: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_json).unwrap()).unwrap();
+        assert_eq!(after_remove["numStartups"], 42);
+        assert_eq!(
+            after_remove["oauthAccount"]["emailAddress"],
+            "researcher@example.edu"
+        );
+        assert_eq!(after_remove["mcpServers"]["other"]["command"], "other-mcp");
+        assert!(after_remove["mcpServers"].get("zinc").is_none());
+
+        // 4. Removing again returns NotFound.
+        let second_remove = remove_mcp_json_from_path(&claude_json, "zinc", |e| {
+            is_zinc_owned_entry(McpClient::ClaudeCode, e, url)
+        })
+        .expect("second remove should succeed with NotFound");
+        assert_eq!(second_remove, RemoveOutcome::NotFound);
+
+        // 5. Foreign "zinc" entry is neither overwritten nor removed, and file bytes stay exact.
+        let foreign_text = "{\n  \"mcpServers\": {\n    \"zinc\": { \"command\": \"my-zinc\", \"args\": [\"--mcp-stdio\"] }\n  }\n}\n";
+        std::fs::write(&claude_json, foreign_text).unwrap();
+
+        let err_install = install_mcp_json_to_path(
+            &claude_json,
+            "zinc",
+            client_json_server_entry(McpClient::ClaudeCode, url, "/new/zinc-gpui").unwrap(),
+            |e| is_zinc_owned_entry(McpClient::ClaudeCode, e, url),
+        )
+        .expect_err("install must not overwrite foreign zinc entry");
+        assert_eq!(err_install, McpConfigError::NotOwned);
+        assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), foreign_text);
+
+        let err_remove = remove_mcp_json_from_path(&claude_json, "zinc", |e| {
+            is_zinc_owned_entry(McpClient::ClaudeCode, e, url)
+        })
+        .expect_err("remove must not delete foreign zinc entry");
+        assert_eq!(err_remove, McpConfigError::NotOwned);
+        assert_eq!(std::fs::read_to_string(&claude_json).unwrap(), foreign_text);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unparsable_and_empty_existing_files_are_never_rewritten() {
+        let base = unique_temp_dir("unparsable");
+        let url = "http://127.0.0.1:23120/mcp";
+
+        for (name, broken_content) in [
+            ("malformed.json", "{ \"mcpServers\": { broken "),
+            ("empty.json", "   \n"),
+            ("array.json", "[1, 2, 3]"),
+            ("bad_servers.json", r#"{ "mcpServers": 123 }"#),
+        ] {
+            let path = base.join(name);
+            std::fs::write(&path, broken_content).unwrap();
+
+            let install_err = install_mcp_json_to_path(
+                &path,
+                "zinc",
+                json!({ "command": "zinc-gpui", "args": ["--mcp-stdio"] }),
+                |e| is_zinc_owned_entry(McpClient::Cursor, e, url),
+            )
+            .expect_err("install must fail on unparsable file");
+            assert!(
+                matches!(install_err, McpConfigError::InvalidJson(_)),
+                "expected InvalidJson for {name}, got {install_err:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                broken_content,
+                "install must leave {name} untouched"
+            );
+
+            let remove_err = remove_mcp_json_from_path(&path, "zinc", |e| {
+                is_zinc_owned_entry(McpClient::Cursor, e, url)
+            })
+            .expect_err("remove must fail on unparsable file");
+            assert!(
+                matches!(remove_err, McpConfigError::InvalidJson(_)),
+                "expected InvalidJson on remove for {name}, got {remove_err:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                broken_content,
+                "remove must leave {name} untouched"
+            );
+        }
+
+        // Removing from a missing file returns NotFound and does not create the file.
+        let missing = base.join("does-not-exist.json");
+        let res = remove_mcp_json_from_path(&missing, "zinc", |_| true)
+            .expect("missing file remove should return NotFound");
+        assert_eq!(res, RemoveOutcome::NotFound);
+        assert!(!missing.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn atomic_write_leaves_no_temp_files_and_preserves_symlinks_and_unix_mode() {
+        let base = unique_temp_dir("atomic");
+        let url = "http://127.0.0.1:23120/mcp";
+        let cfg_dir = base.join("nested");
+        let cfg_path = cfg_dir.join("mcp.json");
 
         install_mcp_json_to_path(
             &cfg_path,
             "zinc",
             json!({ "command": "zinc-gpui", "args": ["--mcp-stdio"] }),
+            |e| is_zinc_owned_entry(McpClient::Cursor, e, url),
         )
-        .expect("second install should merge without clobbering");
+        .expect("atomic create should succeed");
 
-        let raw = std::fs::read_to_string(&cfg_path).expect("read merged config");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse merged config");
-        assert_eq!(parsed["mcpServers"]["other"]["command"], "other-mcp");
-        assert_eq!(parsed["mcpServers"]["zinc"]["command"], "zinc-gpui");
-        assert_eq!(parsed["mcpServers"]["zinc"]["args"], json!(["--mcp-stdio"]));
+        install_mcp_json_to_path(
+            &cfg_path,
+            "zinc",
+            json!({ "command": "/opt/zinc/zinc-gpui", "args": ["--mcp-stdio"] }),
+            |e| is_zinc_owned_entry(McpClient::Cursor, e, url),
+        )
+        .expect("atomic replace should succeed");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&cfg_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".zinc-tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temporary files should remain after atomic write: {leftovers:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Preserve explicit Unix permissions (e.g. 0o600 on ~/.claude.json).
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            install_mcp_json_to_path(
+                &cfg_path,
+                "zinc",
+                json!({ "command": "/new/zinc-gpui", "args": ["--mcp-stdio"] }),
+                |e| is_zinc_owned_entry(McpClient::Cursor, e, url),
+            )
+            .expect("atomic update with 0600 mode should succeed");
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "existing Unix mode must be preserved");
+
+            // Preserve symlink target (dotfiles-managed config file).
+            let target_dir = base.join("dotfiles");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let real_target = target_dir.join("claude.json");
+            std::fs::write(&real_target, r#"{"keep": true}"#).unwrap();
+            std::fs::set_permissions(&real_target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+            let link_path = base.join(".claude.json");
+            std::os::unix::fs::symlink(&real_target, &link_path).unwrap();
+
+            install_mcp_json_to_path(
+                &link_path,
+                "zinc",
+                client_json_server_entry(McpClient::ClaudeCode, url, "/opt/zinc-gpui").unwrap(),
+                |e| is_zinc_owned_entry(McpClient::ClaudeCode, e, url),
+            )
+            .expect("atomic write through symlink should succeed");
+
+            assert!(
+                std::fs::symlink_metadata(&link_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink must remain a symlink"
+            );
+            assert_eq!(std::fs::read_link(&link_path).unwrap(), real_target);
+            let target_mode = std::fs::metadata(&real_target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(target_mode, 0o640, "symlink target Unix mode must be preserved");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&real_target).unwrap()).unwrap();
+            assert_eq!(parsed["keep"], true);
+            assert_eq!(parsed["mcpServers"]["zinc"]["command"], "/opt/zinc-gpui");
+        }
+
+        #[cfg(windows)]
+        {
+            // On Windows, symlinks require Developer Mode or elevation; test when permitted.
+            let target_dir = base.join("dotfiles");
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let real_target = target_dir.join("claude.json");
+            std::fs::write(&real_target, r#"{"keep": true}"#).unwrap();
+            let link_path = base.join(".claude.json");
+            if std::os::windows::fs::symlink_file(&real_target, &link_path).is_ok() {
+                install_mcp_json_to_path(
+                    &link_path,
+                    "zinc",
+                    client_json_server_entry(McpClient::ClaudeCode, url, r"C:\Zinc\zinc-gpui.exe")
+                        .unwrap(),
+                    |e| is_zinc_owned_entry(McpClient::ClaudeCode, e, url),
+                )
+                .expect("atomic write through Windows symlink should succeed");
+                assert!(
+                    std::fs::symlink_metadata(&link_path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "Windows symlink must remain a symlink"
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(&real_target).unwrap()).unwrap();
+                assert_eq!(parsed["keep"], true);
+                assert_eq!(
+                    parsed["mcpServers"]["zinc"]["command"],
+                    r"C:\Zinc\zinc-gpui.exe"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn windows_claude_desktop_path_prefers_newest_claude_data_then_classic_then_msix() {
+        use std::time::{Duration, SystemTime};
+
+        let base = unique_temp_dir("win_claude_paths");
+        let local = base.join("Local");
+        let roaming = base.join("Roaming");
+        let home = base.join("Home");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::create_dir_all(&roaming).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        // 1. Nothing exists yet -> default classic %APPDATA%\Claude\claude_desktop_config.json.
+        assert_eq!(
+            resolve_claude_desktop_windows_config_path(Some(&local), Some(&roaming), Some(&home)),
+            Some(roaming.join("Claude").join("claude_desktop_config.json"))
+        );
+        // Without APPDATA, defaults under USERPROFILE\AppData\Roaming\Claude.
+        assert_eq!(
+            resolve_claude_desktop_windows_config_path(Some(&local), None, Some(&home)),
+            Some(
+                home.join("AppData")
+                    .join("Roaming")
+                    .join("Claude")
+                    .join("claude_desktop_config.json")
+            )
+        );
+
+        // 2. MSIX package exists, classic does not -> chooses MSIX LocalCache\Roaming\Claude.
+        let msix_dir = local
+            .join("Packages")
+            .join("Claude_pzs8sxrjxfjjc")
+            .join("LocalCache")
+            .join("Roaming")
+            .join("Claude");
+        std::fs::create_dir_all(&msix_dir).unwrap();
+        assert_eq!(
+            resolve_claude_desktop_windows_config_path(Some(&local), Some(&roaming), Some(&home)),
+            Some(msix_dir.join("claude_desktop_config.json"))
+        );
+
+        // 3. Classic %APPDATA%\Claude exists -> preferred over MSIX.
+        let classic_dir = roaming.join("Claude");
+        std::fs::create_dir_all(&classic_dir).unwrap();
+        assert_eq!(
+            resolve_claude_desktop_windows_config_path(Some(&local), Some(&roaming), Some(&home)),
+            Some(classic_dir.join("claude_desktop_config.json"))
+        );
+
+        // 4. %LOCALAPPDATA%\Claude-Data\<install> exists -> newest install wins over classic & MSIX.
+        let old_install = local.join("Claude-Data").join("install-old");
+        let new_install = local.join("Claude-Data").join("install-new");
+        std::fs::create_dir_all(&old_install).unwrap();
+        std::fs::create_dir_all(&new_install).unwrap();
+
+        let now = SystemTime::now();
+        let old_cfg = old_install.join("claude_desktop_config.json");
+        let new_cfg = new_install.join("claude_desktop_config.json");
+        let f_old = std::fs::File::create(&old_cfg).unwrap();
+        f_old
+            .set_modified(now - Duration::from_secs(3600))
+            .unwrap();
+        let f_new = std::fs::File::create(&new_cfg).unwrap();
+        f_new.set_modified(now - Duration::from_secs(60)).unwrap();
+
+        assert_eq!(
+            resolve_claude_desktop_windows_config_path(Some(&local), Some(&roaming), Some(&home)),
+            Some(new_cfg)
+        );
+
+        // Flip timestamps so install-old is newer -> install-old wins.
+        f_old.set_modified(now).unwrap();
+        assert_eq!(
+            resolve_claude_desktop_windows_config_path(Some(&local), Some(&roaming), Some(&home)),
+            Some(old_cfg)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exe_path_uses_appimage_on_linux_and_current_exe_elsewhere() {
+        let mount_exe = PathBuf::from("/tmp/.mount_ZincAbc123/usr/bin/zinc-gpui");
+        let appimage = "  /home/alice/Applications/Zinc-0.9.4-x86_64.AppImage  ";
+
+        assert_eq!(
+            resolve_exe_path_with(true, Some(appimage), Some(mount_exe.clone())),
+            "/home/alice/Applications/Zinc-0.9.4-x86_64.AppImage"
+        );
+        // Blank APPIMAGE falls back to current_exe.
+        assert_eq!(
+            resolve_exe_path_with(true, Some("   "), Some(mount_exe.clone())),
+            "/tmp/.mount_ZincAbc123/usr/bin/zinc-gpui"
+        );
+        // Non-Linux ignores APPIMAGE.
+        let win_exe = PathBuf::from(r"C:\Program Files\Zinc\zinc-gpui.exe");
+        assert_eq!(
+            resolve_exe_path_with(false, Some(appimage), Some(win_exe)),
+            r"C:\Program Files\Zinc\zinc-gpui.exe"
+        );
+        // Missing both falls back to "zinc-gpui".
+        assert_eq!(resolve_exe_path_with(true, None, None), "zinc-gpui");
     }
 
     #[test]
@@ -1505,6 +2743,7 @@ mod tests {
             "model context protocol",
             "claude desktop",
             "claude code",
+            "cursor",
             "chatgpt",
             "codex",
             "antigravity",

@@ -208,7 +208,7 @@ pub const ALL_SECTIONS: &[SectionMeta] = &[
         description: "Connect your web browser, Word processor, and AI tools via MCP.",
         keywords: &[
             "word", "libreoffice", "chrome", "edge", "browser", "connector", "ai", "mcp",
-            "model context protocol", "claude", "chatgpt", "codex", "antigravity", "pi",
+            "model context protocol", "claude", "cursor", "chatgpt", "codex", "antigravity", "pi",
             "importers",
         ],
     },
@@ -1436,7 +1436,7 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("Zinc runs a local Model Context Protocol (MCP) server so AI assistants can search your library, read citations, and inspect PDFs and annotations."),
         keywords: &[
             "mcp", "model context protocol", "ai", "assistant", "agent", "claude",
-            "claude desktop", "claude code", "chatgpt", "codex", "antigravity", "pi",
+            "claude desktop", "claude code", "cursor", "chatgpt", "codex", "antigravity", "pi",
             "stdio", "http", "server", "integration",
         ],
     },
