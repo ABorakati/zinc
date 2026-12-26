@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_base::traits::HttpRequest;
+use zn_base::traits::{HttpRequest, SqlRow};
 use zn_base::traits::{HttpBackend, SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail, patch_item};
 use zn_db::db::libraries::USER_LIBRARY;
@@ -36,6 +36,8 @@ use zn_sync::websync::pull::{PullContext, pull_once};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::push::{PushContext, pending_count, push_once};
 use zn_sync::websync::state::FilesMode;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_sync::websync::state::{get_state, set_state};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::service::{
     FileJob, FileRedirect, FilesContext, WebSyncOptions, WebSyncService, download_missing,
@@ -461,6 +463,7 @@ pub fn run_full_zotero_sync_with_http(
         .user_id
         .or_else(|| cfg.user_id.trim().parse::<i64>().ok())
         .context("unable to determine Zotero userID from API key or config")?;
+    queue_for_account(db, uid)?;
 
     let files_cfg = FilesConfig::default();
 
@@ -868,6 +871,7 @@ pub fn import_zotero_sqlite(
         )
     })?;
 
+    let settled = settled.context("failed to read what Zotero has synced")?;
     merge_staged_into_target(&staging, dst_db, &settled)?;
     rebuild_search_index(dst_db)
         .map_err(|e| anyhow::anyhow!("failed rebuilding FTS search index after import: {e}"))?;
@@ -894,55 +898,184 @@ pub fn import_zotero_sqlite(
     })
 }
 
-/// What Zotero has nothing to send to zotero.org for: objects unchanged since its last sync, and
-/// annotations that are stored in the PDF itself.
-struct SettledKeys {
+/// The name in `sync_state` for imported objects that wait for the first sync: a map from Zotero's
+/// account to its [`Settled`] objects.
+const IMPORT_SETTLED: &str = "import_settled";
+
+/// Objects that are the same on zotero.org, in the account Zotero syncs with.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct Settled {
     items: Vec<String>,
     collections: Vec<String>,
 }
 
+/// What Zotero has nothing to send to zotero.org for.
+struct SettledKeys {
+    /// The zotero.org account Zotero syncs with, and what has not changed since the last sync.
+    synced: Option<(i64, Settled)>,
+    /// Annotations that are stored in the PDF itself. They belong on no account.
+    external: Vec<String>,
+}
+
+fn sql_err(e: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::anyhow!("{e}")
+}
+
+fn column_keys(rows: &[SqlRow]) -> Vec<String> {
+    rows.iter().filter_map(|r| r.get_str("key").map(str::to_owned)).collect()
+}
+
 impl SettledKeys {
-    /// A database without these columns gives no keys, and everything imported from it is queued.
-    fn read(zotero: &dyn SqlBackend) -> Self {
-        let keys = |sql: &str| -> Vec<String> {
-            let rows = zotero.query_rows(sql, &[]).unwrap_or_default();
-            rows.iter().filter_map(|r| r.get_str("key").map(str::to_owned)).collect()
+    /// A database without these columns or without an account gives no synced objects, and
+    /// everything imported from it is queued.
+    fn read(zotero: &dyn SqlBackend) -> Result<Self> {
+        let has = |table: &str, column: &str| -> Result<bool> {
+            let sql = "SELECT 1 FROM pragma_table_info(?) WHERE name = ?";
+            let args = [table, column].map(|s| SqlValue::Text(s.to_owned()));
+            Ok(!zotero.query_rows(sql, &args).map_err(sql_err)?.is_empty())
         };
-        let mut items = keys("SELECT key FROM items WHERE synced = 1 AND version > 0");
-        items.extend(keys(
-            "SELECT key FROM items JOIN itemAnnotations USING (itemID) WHERE isExternal = 1",
-        ));
-        Self {
-            items,
-            collections: keys("SELECT key FROM collections WHERE synced = 1 AND version > 0"),
-        }
+        let first = |sql: &str, column: &str| -> Result<Option<i64>> {
+            let rows = zotero.query_rows(sql, &[]).map_err(sql_err)?;
+            Ok(rows.first().and_then(|r| {
+                r.get_i64(column).or_else(|| r.get_str(column).and_then(|s| s.parse().ok()))
+            }))
+        };
+        // Only the user's own library is imported, and keys are unique only within a library.
+        let library = first(
+            "SELECT libraryID FROM libraries WHERE type = 'user' ORDER BY libraryID LIMIT 1",
+            "libraryID",
+        )?;
+        let keys = |sql: &str| -> Result<Vec<String>> {
+            let args = [library.map_or(SqlValue::Null, SqlValue::Integer)];
+            Ok(column_keys(&zotero.query_rows(sql, &args).map_err(sql_err)?))
+        };
+
+        let account = if has("settings", "setting")? {
+            first("SELECT value FROM settings WHERE setting = 'account' AND key = 'userID'", "value")?
+        } else {
+            None
+        };
+        let synced = match account {
+            Some(user) if has("items", "synced")? && has("collections", "synced")? => {
+                let of = |table: &str| {
+                    keys(&format!(
+                        "SELECT key FROM {table} WHERE synced = 1 AND version > 0 AND libraryID = ?"
+                    ))
+                };
+                Some((user, Settled { items: of("items")?, collections: of("collections")? }))
+            }
+            _ => None,
+        };
+        let external = if has("itemAnnotations", "isExternal")? {
+            keys(
+                "SELECT key FROM items JOIN itemAnnotations USING (itemID)
+                 WHERE isExternal = 1 AND libraryID = ?",
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(Self { synced, external })
     }
 
     /// Leaves out what `dst` holds already: it can have changes of its own waiting to be sent.
     fn retain_new(&self, dst: &dyn SqlBackend) -> Result<Self> {
         let new = |keys: &[String], sql: &str| -> Result<Vec<String>> {
-            let rows = dst.query_rows(sql, &[]).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let rows = dst.query_rows(sql, &[]).map_err(sql_err)?;
             let here: std::collections::HashSet<&str> =
                 rows.iter().filter_map(|r| r.get_str("key")).collect();
             Ok(keys.iter().filter(|k| !here.contains(k.as_str())).cloned().collect())
         };
-        Ok(Self {
-            items: new(&self.items, "SELECT key FROM items UNION SELECT key FROM annotations")?,
-            collections: new(&self.collections, "SELECT key FROM collections")?,
-        })
+        let new_items =
+            |keys: &[String]| new(keys, "SELECT key FROM items UNION SELECT key FROM annotations");
+        let synced = match &self.synced {
+            Some((user, settled)) => Some((
+                *user,
+                Settled {
+                    items: new_items(&settled.items)?,
+                    collections: new(&settled.collections, "SELECT key FROM collections")?,
+                },
+            )),
+            None => None,
+        };
+        Ok(Self { synced, external: new_items(&self.external)? })
     }
 
-    fn remove_from_queue(&self, dst: &dyn SqlBackend) -> Result<()> {
-        for (keys, sql) in [
-            (&self.items, "DELETE FROM sync_outbox WHERE type IN ('item', 'annotation') AND key = ?"),
-            (&self.collections, "DELETE FROM sync_outbox WHERE type = 'collection' AND key = ?"),
-        ] {
-            for key in keys {
-                dst.execute(sql, &[SqlValue::Text(key.clone())])
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
+    /// Takes these objects out of the queue. Synced ones stay in it if this library is linked to
+    /// another account than Zotero, and are remembered if it is not linked yet.
+    fn leave_out(&self, dst: &dyn SqlBackend) -> Result<()> {
+        remove_from_queue(dst, &Settled { items: self.external.clone(), ..Default::default() })?;
+        let Some((user, settled)) = &self.synced else {
+            return Ok(());
+        };
+        let linked = get_state(dst, "web_bound_user_id").map_err(sql_err)?;
+        if linked.as_ref().is_some_and(|linked| *linked != user.to_string()) {
+            return Ok(());
+        }
+        remove_from_queue(dst, settled)?;
+        if linked.is_none() {
+            let mut waiting = import_settled(dst)?;
+            let entry = waiting.entry(*user).or_default();
+            entry.items.extend_from_slice(&settled.items);
+            entry.collections.extend_from_slice(&settled.collections);
+            let json = serde_json::to_string(&waiting)?;
+            set_state(dst, IMPORT_SETTLED, Some(&json)).map_err(sql_err)?;
         }
         Ok(())
+    }
+}
+
+fn remove_from_queue(dst: &dyn SqlBackend, settled: &Settled) -> Result<()> {
+    for (keys, sql) in [
+        (&settled.items, "DELETE FROM sync_outbox WHERE type IN ('item', 'annotation') AND key = ?"),
+        (&settled.collections, "DELETE FROM sync_outbox WHERE type = 'collection' AND key = ?"),
+    ] {
+        for key in keys {
+            dst.execute(sql, &[SqlValue::Text(key.clone())]).map_err(sql_err)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn import_settled(db: &dyn SqlBackend) -> Result<BTreeMap<i64, Settled>> {
+    match get_state(db, IMPORT_SETTLED).map_err(sql_err)? {
+        Some(json) => Ok(serde_json::from_str(&json)?),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+/// At the first sync after an import: queues what Zotero had synced with another account than
+/// `user`, because this account does not have it.
+pub(super) fn queue_for_account(db: &dyn SqlBackend, user: i64) -> Result<()> {
+    let waiting = import_settled(db)?;
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    db.begin_transaction().map_err(sql_err)?;
+    let queued: Result<()> = (|| {
+        for settled in waiting.iter().filter(|(account, _)| **account != user).map(|(_, s)| s) {
+            for (keys, kind, table, library) in [
+                (&settled.items, "item", "items", "library_id"),
+                (&settled.items, "annotation", "annotations", "1"),
+                (&settled.collections, "collection", "collections", "library_id"),
+            ] {
+                let sql = format!(
+                    "INSERT INTO sync_outbox(type, key, op, library_id)
+                     SELECT '{kind}', key, 'upsert', {library} FROM {table} WHERE key = ?
+                     ON CONFLICT(type, key, op) DO NOTHING"
+                );
+                for key in keys {
+                    db.execute(&sql, &[SqlValue::Text(key.clone())]).map_err(sql_err)?;
+                }
+            }
+        }
+        set_state(db, IMPORT_SETTLED, None).map_err(sql_err)
+    })();
+    match queued {
+        Ok(()) => db.commit().map_err(sql_err),
+        Err(e) => {
+            let _ = db.rollback();
+            Err(e)
+        }
     }
 }
 
@@ -1096,7 +1229,7 @@ fn merge_staged_into_target(
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
 
-        settled.remove_from_queue(dst)
+        settled.leave_out(dst)
     })();
 
     match res {
@@ -1171,7 +1304,9 @@ mod tests {
         CREATE TABLE deletedItems (itemID INTEGER PRIMARY KEY);
         CREATE TABLE publicationsItems (itemID INTEGER PRIMARY KEY);
         CREATE TABLE syncedSettings (setting TEXT, libraryID INT, value, version INT, synced INT);
-        INSERT INTO libraries VALUES (1,'user');
+        CREATE TABLE settings (setting TEXT, key TEXT, value, PRIMARY KEY (setting, key));
+        INSERT INTO settings VALUES ('account','userID',42),('account','username','ada');
+        INSERT INTO libraries VALUES (1,'user'),(2,'group');
         INSERT INTO itemTypesCombined VALUES (1,'annotation'),(3,'attachment'),(22,'journalArticle');
         INSERT INTO fieldsCombined VALUES (1,'title');
         INSERT INTO items VALUES
@@ -1180,7 +1315,8 @@ mod tests {
             (3,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'EDITED22',7,0),
             (4,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'NEWPAPER',0,0),
             (5,1,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'INPDF234',0,0),
-            (6,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'MINE2345',7,1);
+            (6,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',1,'MINE2345',7,1),
+            (7,22,'2020-01-02 03:04:05','2021-01-02 03:04:05',2,'NEWPAPER',9,1);
         INSERT INTO itemDataValues VALUES (1,'A paper');
         INSERT INTO itemData VALUES (1,1,1),(3,1,1),(4,1,1),(6,1,1);
         INSERT INTO tags VALUES (1,'physics');
@@ -1198,6 +1334,7 @@ mod tests {
 
     #[test]
     fn import_queues_only_what_zotero_org_does_not_have() {
+        use super::native_impl::{import_settled, queue_for_account};
         use zn_base::error::CoreResult;
         use zn_base::traits::{HttpRequest, HttpResponse};
 
@@ -1246,6 +1383,24 @@ mod tests {
             .execute_batch(ZOTERO_LIBRARY)
             .unwrap();
 
+        // Another account has none of this.
+        let everything = [
+            "EDITED22", "FILE2345", "MINE2345", "NESTED22", "NEWCOLL2", "NEWPAPER", "OLDCOLL2",
+            "SYNCED22",
+        ];
+        let other = RusqliteBackend::open_library(":memory:").unwrap();
+        import_zotero_sqlite(&zotero, &other).unwrap();
+        assert_eq!(queued(&other), ["EDITED22", "NEWCOLL2", "NEWPAPER"]);
+        queue_for_account(&other, 7).unwrap();
+        assert_eq!(queued(&other), everything);
+        assert!(import_settled(&other).unwrap().is_empty());
+
+        // The same when the library was linked to the other account before the import.
+        let linked = RusqliteBackend::open_library(":memory:").unwrap();
+        set_state(&linked, "web_bound_user_id", Some("7")).unwrap();
+        import_zotero_sqlite(&zotero, &linked).unwrap();
+        assert_eq!(queued(&linked), everything);
+
         let db = RusqliteBackend::open_library(":memory:").unwrap();
         // Edited in Zinc and not sent yet.
         db.execute(
@@ -1273,6 +1428,7 @@ mod tests {
         let summary = run_full_zotero_sync_with_http(&db, None, &cfg, &ZoteroOrg).unwrap();
         assert!(summary.conflicts.is_empty(), "{:?}", summary.conflicts);
         assert_eq!(queued(&db), waiting);
+        assert!(import_settled(&db).unwrap().is_empty());
         assert_eq!(file_path(), path, "the attachment still points to Zotero's file");
         let _ = std::fs::remove_dir_all(&dir);
     }
