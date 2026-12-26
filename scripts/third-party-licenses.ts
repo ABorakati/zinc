@@ -1,4 +1,4 @@
-// Writes gpui-rs/assets/third-party/rust-crates.json: every crate the desktop app and zinc-cli
+// Writes gpui-rs/assets/third-party/rust-crates.json: every crate the desktop app and the zinc command
 // are built from (normal and build dependencies of zn-gpui-app and zn-cli, all platforms), with
 // its version, licence and repository, for Settings > About. Run after changing dependencies:
 //   bun scripts/third-party-licenses.ts

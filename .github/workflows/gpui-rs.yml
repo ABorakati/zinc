@@ -727,7 +727,9 @@ jobs:
             libasound2-dev \
             libfontconfig1-dev \
             libssl-dev \
-            file
+            file \
+            libfuse2t64 \
+            xvfb
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
@@ -821,6 +823,11 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         shell: bash
         run: bash gpui-rs/scripts/test-old-cpu.sh gpui-rs/dist/velopack-stage
+
+      - name: Check the zinc command (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        shell: bash
+        run: bash gpui-rs/scripts/test-zinc-command.sh gpui-rs/dist/release
 
       - name: Verify no AGPL Zotero translators or citeproc-js worker were bundled by default
         if: env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'
@@ -1007,6 +1014,11 @@ jobs:
             PACK_ARGS+=(--download-github "https://github.com/${{ github.repository }}")
           fi
           bash gpui-rs/scripts/package-velopack-unix.sh "${PACK_ARGS[@]}"
+
+      - name: Install the macOS package and check the zinc command
+        if: needs.gate.outputs.macos_package == 'true'
+        shell: bash
+        run: bash gpui-rs/scripts/test-zinc-command.sh gpui-rs/dist/release
 
       - name: Verify no AGPL Zotero translators or citeproc-js were bundled by default
         if: needs.gate.outputs.macos_package == 'true' && env.ZN_BUNDLE_ZOTERO_TRANSLATORS != '1'
@@ -1397,6 +1409,9 @@ jobs:
           fi
           cp zinc.rb zinc.rb.old
           sed -i -e "s/^  version \".*\"$/  version \"$version\"/" -e "s/^  sha256 \".*\"$/  sha256 \"$sha\"/" zinc.rb
+          # Homebrew makes and removes the `zinc` command.
+          grep -q '^  binary ' zinc.rb \
+            || sed -i '/^  app "Zinc.app"$/a \  binary "#{appdir}/Zinc.app/Contents/MacOS/zinc"' zinc.rb
           if cmp -s zinc.rb zinc.rb.old; then
             echo "The cask is already up to date."
             exit 0

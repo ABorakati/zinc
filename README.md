@@ -83,7 +83,7 @@ Zinc has a built-in connection for AI assistants (an MCP server with **26 built-
 
 ### Zinc on the command line
 
-From version 0.9.3, `zinc-cli` comes with Zinc and gives you the same tools in a terminal or a script. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
+From version 0.9.3, type `zinc` in a terminal or a script to use the same tools. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
 
 ### Still your Zotero library
 
@@ -188,7 +188,7 @@ Built in, no plugin to install:
 - **Word add-in** with a sidebar and its own MCP server.
 - **Browser connector & Zinc Web extension**: the official Zotero Connector works on port 23119, and the unified **Zinc Web** extension (Chrome, Edge, Brave, Vivaldi and Firefox on Windows, Linux and macOS) saves with the app closed via the bundled, auto-updating `zinc-host` native-messaging host, offers **Open in Zinc** and **Open in Web**, and runs a standalone offline WASM library in a browser tab.
 - **A connection for AI assistants** (MCP), so an assistant can search and organise your library and add papers to it.
-- **A command line** (`zinc-cli`) with the same tools, for terminals and scripts ([Command line](docs/user-guide/command-line.md)).
+- **A command line** (`zinc`) with the same tools, for terminals and scripts ([Command line](docs/user-guide/command-line.md)).
 - A per-user **Windows installer** with **signed auto-update**, **actionable update notifications** (**Download**, progress bar, **Restart to Update**, **Ignore for now**), and **external Word add-in staging** so Windows updates apply cleanly while Word is open; an **AppImage** and tarball for Linux; a **package and portable zip** for macOS; crash logging and versioned database migrations.
 
 ## Screenshots
@@ -351,7 +351,7 @@ Full benchmarks, API examples, and parity documentation live in **[ABorakati/cit
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
 | Local API for other programs | ✅ | ✅ | Zotero 10: read-only Local Web API v3 on port 23119 (off by default). Zinc: serves the same Zotero 10 Local Web API v3 (`/api/users/0/...`, `/api/groups/...`) on port 23119 (on by default, toggle in Settings > Integrations) plus Zinc's own HTTP API on port 23120. |
 | MCP server for AI agents | ❌ | ✅ | 26 built-in tools in the core (including `add_items`, `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`), plus a server in the Word add-in. No MCP server was found in the Zotero 10 install. |
-| Command line | ❌ | ✅ | `zinc-cli` (from 0.9.3) runs the same tools from a terminal, with Zinc open or closed. |
+| Command line | ❌ | ✅ | `zinc` (from 0.9.3) runs the same tools from a terminal, with Zinc open or closed. |
 
 ## Install
 

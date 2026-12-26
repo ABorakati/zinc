@@ -80,9 +80,9 @@ $BundleExe = Join-Path $BundleDir "zinc-gpui.exe"
 if (-not (Test-Path -LiteralPath $BundleExe -PathType Leaf)) {
     throw "Expected zinc-gpui.exe not found at: $BundleExe"
 }
-$BundleCliExe = Join-Path $BundleDir "zinc-cli.exe"
+$BundleCliExe = Join-Path $BundleDir "bin\zinc.exe"
 if (-not (Test-Path -LiteralPath $BundleCliExe -PathType Leaf)) {
-    throw "Expected zinc-cli.exe not found at: $BundleCliExe"
+    throw "Expected bin\zinc.exe not found at: $BundleCliExe"
 }
 
 # 4. Assemble clean Velopack staging directory (gpui-rs/dist/velopack-stage/)
@@ -142,7 +142,7 @@ Assert-VisualCppRuntime -Root $StageDir -Tag "package-velopack"
 # 5. Sign executables (staged Word DLL and connector host are signed by their helpers)
 $StagedExe = Join-Path $StageDir "zinc-gpui.exe"
 Invoke-OptionalCodeSign -TargetFile $StagedExe
-Invoke-OptionalCodeSign -TargetFile (Join-Path $StageDir "zinc-cli.exe")
+Invoke-OptionalCodeSign -TargetFile (Join-Path $StageDir "bin\zinc.exe")
 
 # 6. Prepare clean output directory and optionally download previous Velopack release for delta generation
 if (Test-Path -LiteralPath $OutDir) {

@@ -76,9 +76,9 @@ const groups = [
 	{ title: "AI assistants", id: "mcp-for-agents", lead: "**26 built-in MCP tools over HTTP and stdio.** Let AI assistants search your library, add papers in bulk (from version 0.9.3), organise collections and tags, format citations and documents, and inspect, render, annotate, OCR, and edit PDFs.", items: [paragraphs(section("### Built-in MCP for AI agents"))[0], "**Library, citation & PDF tools.** Includes `add_items`, `list_libraries`, `search_library`, `get_fulltext`, `format_bibliography`, `format_document`, `cite_cluster`, `scan_document_citations`, `refresh_rich_citations`, `pdf_inspect` (info, outline, pages, tables, ligature-aware search, annotations), `pdf_render_page`, `pdf_annotate`, and `pdf_edit` (extract, split, merge, rotate, crop, delete, and OCR). Extracted PDF content is wrapped in an untrusted-content notice."], more: `${base}user-guide/mcp/` },
 	{
 		title: "Command line", id: "command-line", more: `${base}user-guide/command-line/`,
-		lead: "**The same tools in a terminal, from version 0.9.3.** `zinc-cli` comes with Zinc and works with the app open or closed.",
+		lead: "**The same tools in a terminal, from version 0.9.3.** Installing Zinc adds the `zinc` command, which works with the app open or closed.",
 		items: [
-			"**Search from anywhere.** `zinc-cli search-library dopamine` returns the matching papers with their keys.",
+			"**Search from anywhere.** `zinc search-library dopamine` returns the matching papers with their keys.",
 			"**Add a list of papers.** Give it DOIs, ISBNs, PubMed or arXiv numbers, or links to article pages, up to 100 at a time. Papers you already have are not added again.",
 			"**Made for scripts.** Results are JSON, and lists can come from a file or another command.",
 		],

@@ -98,8 +98,8 @@ if [ ! -f "$BUNDLE_DIR/zinc-gpui" ]; then
   echo "Error: expected binary not found at $BUNDLE_DIR/zinc-gpui" >&2
   exit 1
 fi
-if [ ! -f "$BUNDLE_DIR/zinc-cli" ]; then
-  echo "Error: expected CLI binary not found at $BUNDLE_DIR/zinc-cli" >&2
+if [ ! -f "$BUNDLE_DIR/zinc" ]; then
+  echo "Error: expected CLI binary not found at $BUNDLE_DIR/zinc" >&2
   exit 1
 fi
 
@@ -130,8 +130,8 @@ mkdir -p \
 
 cp "$BUNDLE_DIR/zinc-gpui" "$APPDIR/usr/bin/zinc-gpui"
 chmod 755 "$APPDIR/usr/bin/zinc-gpui"
-cp "$BUNDLE_DIR/zinc-cli" "$APPDIR/usr/bin/zinc-cli"
-chmod 755 "$APPDIR/usr/bin/zinc-cli"
+cp "$BUNDLE_DIR/zinc" "$APPDIR/usr/bin/zinc"
+chmod 755 "$APPDIR/usr/bin/zinc"
 for rt_lib in "$BUNDLE_DIR"/*.so*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$APPDIR/usr/bin/"
 done
@@ -143,6 +143,10 @@ cat > "$APPDIR/AppRun" <<'EOF'
 HERE="$(dirname "$(readlink -f "$0")")"
 export ZN_VENDOR_DIR="$HERE/usr/share/zinc/vendor"
 export LD_LIBRARY_PATH="$HERE/usr/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Started through a link called `zinc`: the command line (zn-gpui-app's command_link.rs).
+if [ "$(basename "${ARGV0:-}")" = zinc ] && [ "$(basename "${APPIMAGE:-}")" != zinc ]; then
+  exec "$HERE/usr/bin/zinc" "$@"
+fi
 exec "$HERE/usr/bin/zinc-gpui" "$@"
 EOF
 chmod 755 "$APPDIR/AppRun"
@@ -200,8 +204,8 @@ rm -rf "$TAR_STAGE"
 mkdir -p "$TAR_STAGE"
 cp "$BUNDLE_DIR/zinc-gpui" "$TAR_STAGE/zinc-gpui"
 chmod 755 "$TAR_STAGE/zinc-gpui"
-cp "$BUNDLE_DIR/zinc-cli" "$TAR_STAGE/zinc-cli"
-chmod 755 "$TAR_STAGE/zinc-cli"
+cp "$BUNDLE_DIR/zinc" "$TAR_STAGE/zinc"
+chmod 755 "$TAR_STAGE/zinc"
 for rt_lib in "$BUNDLE_DIR"/*.so*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$TAR_STAGE/"
 done

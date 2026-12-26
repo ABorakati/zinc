@@ -41,7 +41,7 @@ fn sample_tools() -> Vec<Value> {
         json!({
             "name": "shadow_tool",
             "title": "Shadow",
-            "description": "Has options named like zinc-cli options.",
+            "description": "Has options named like zinc options.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -70,7 +70,7 @@ fn sample_tools() -> Vec<Value> {
 fn parse(tools: &[Value], argv: &[&str]) -> Result<(String, Map<String, Value>), clap::Error> {
     let mut cmd = build_cli(tools);
     let m =
-        cmd.try_get_matches_from_mut(std::iter::once("zinc-cli").chain(argv.iter().copied()))?;
+        cmd.try_get_matches_from_mut(std::iter::once("zinc").chain(argv.iter().copied()))?;
     let (sub, sm) = m.subcommand().expect("subcommand");
     let tool = tools
         .iter()
@@ -134,7 +134,7 @@ fn repeated_lists_json_array_and_stdin_lines() {
 
     let mut cmd = build_cli(&tools);
     let m = cmd
-        .try_get_matches_from_mut(["zinc-cli", "add-items", "--identifiers", "-"])
+        .try_get_matches_from_mut(["zinc", "add-items", "--identifiers", "-"])
         .unwrap();
     let sm = m.subcommand_matches("add-items").unwrap();
     let mut stdin = || Ok("\u{feff}10.1/one\r\n\n  \n10.1/two\n".to_owned());
@@ -143,7 +143,7 @@ fn repeated_lists_json_array_and_stdin_lines() {
 
     let mut cmd = build_cli(&tools);
     let m = cmd
-        .try_get_matches_from_mut(["zinc-cli", "update-item", "--json", "-"])
+        .try_get_matches_from_mut(["zinc", "update-item", "--json", "-"])
         .unwrap();
     let sm = m.subcommand_matches("update-item").unwrap();
     let mut json_stdin = || Ok(r#"{"key":"ABCD1234","fields":{"title":"多巴胺"}}"#.to_owned());
@@ -154,7 +154,7 @@ fn repeated_lists_json_array_and_stdin_lines() {
     // Reading stdin twice must fail.
     let mut cmd = build_cli(&tools);
     let m = cmd
-        .try_get_matches_from_mut(["zinc-cli", "add-items", "--json", "-", "--identifiers", "-"])
+        .try_get_matches_from_mut(["zinc", "add-items", "--json", "-", "--identifiers", "-"])
         .unwrap();
     let sm = m.subcommand_matches("add-items").unwrap();
     assert!(matches_to_args(&tools[2], sm, &mut || Ok("{}".into())).is_err());
@@ -176,7 +176,7 @@ fn tool_options_win_and_ours_rename_on_collision() {
     let mut cmd = build_cli(&tools);
     let m = cmd
         .try_get_matches_from_mut([
-            "zinc-cli",
+            "zinc",
             "--library-file",
             "outer.sqlite",
             "shadow-tool",
@@ -287,7 +287,7 @@ fn kebab_case_option_names_aliases_and_clashes() {
     let mut cmd = build_cli(&tools);
     let m = cmd
         .try_get_matches_from_mut([
-            "zinc-cli",
+            "zinc",
             "sample-opts",
             "--item-key",
             "A",
@@ -332,7 +332,7 @@ fn kebab_case_option_names_aliases_and_clashes() {
     // Error message uses kebab name for the non-clashing property.
     let mut cmd = build_cli(&clash);
     let m = cmd
-        .try_get_matches_from_mut(["zinc-cli", "clash-tool", "--bad-val", "xyz"])
+        .try_get_matches_from_mut(["zinc", "clash-tool", "--bad-val", "xyz"])
         .unwrap();
     let err = matches_to_args(
         &clash[0],

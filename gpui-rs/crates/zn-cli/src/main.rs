@@ -42,7 +42,7 @@ impl McpClient {
             stdout,
             next_id: 1,
         };
-        c.request("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "zinc-cli", "version": env!("CARGO_PKG_VERSION") } }))?;
+        c.request("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "zinc", "version": env!("CARGO_PKG_VERSION") } }))?;
         c.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
         Ok(c)
     }
@@ -108,7 +108,7 @@ fn find_zinc_exe() -> Result<PathBuf, String> {
     } else {
         "zinc-gpui"
     };
-    let me = std::env::current_exe().map_err(|e| format!("cannot locate zinc-cli: {e}"))?;
+    let me = std::env::current_exe().map_err(|e| format!("cannot locate this program: {e}"))?;
     let mut cands = Vec::new();
     for base in [
         me.parent().map(Path::to_path_buf),
@@ -118,6 +118,8 @@ fn find_zinc_exe() -> Result<PathBuf, String> {
     ] {
         if let Some(d) = base {
             cands.push(d.join(name));
+            // The Windows installer keeps the command in a folder of its own.
+            cands.push(d.join("..").join(name));
             cands.push(d.join("../MacOS").join(name));
         }
     }
@@ -247,7 +249,7 @@ fn make_arg(key: &str, flag: &str, schema: &Value) -> Arg {
 }
 
 fn build_cli(tools: &[Value]) -> ClapCmd {
-    let mut root = ClapCmd::new("zinc-cli")
+    let mut root = ClapCmd::new("zinc")
         .about("Run Zinc's MCP tools from the terminal")
         .disable_help_subcommand(true)
         .arg(
@@ -524,7 +526,7 @@ fn emit_result(result: &Value, out_file: Option<&Path>) -> u8 {
                 } else {
                     let _ = writeln!(
                         io::stderr(),
-                        "zinc-cli: {} image omitted (pass --out <file> to save it)",
+                        "zinc: {} image omitted (pass --out <file> to save it)",
                         str_at(b, "mimeType")
                     );
                 }
@@ -534,7 +536,7 @@ fn emit_result(result: &Value, out_file: Option<&Path>) -> u8 {
     }
     if is_err {
         if !saw_text {
-            let _ = writeln!(io::stderr(), "zinc-cli: tool failed");
+            let _ = writeln!(io::stderr(), "zinc: tool failed");
         }
         1
     } else {
@@ -543,7 +545,7 @@ fn emit_result(result: &Value, out_file: Option<&Path>) -> u8 {
 }
 
 fn fail(code: u8, msg: impl std::fmt::Display) -> u8 {
-    let _ = writeln!(io::stderr(), "zinc-cli: {msg}");
+    let _ = writeln!(io::stderr(), "zinc: {msg}");
     code
 }
 
@@ -570,7 +572,7 @@ fn run(raw: &[String]) -> u8 {
     };
     let mut cmd = build_cli(&tools);
     let matches = match cmd
-        .try_get_matches_from_mut(std::iter::once("zinc-cli".to_owned()).chain(raw.iter().cloned()))
+        .try_get_matches_from_mut(std::iter::once("zinc".to_owned()).chain(raw.iter().cloned()))
     {
         Ok(m) => m,
         Err(e) => {

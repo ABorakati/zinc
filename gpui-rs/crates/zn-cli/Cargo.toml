@@ -7,7 +7,7 @@ description = "Command-line interface for Zinc's MCP tools"
 publish = false
 
 [[bin]]
-name = "zinc-cli"
+name = "zinc"
 path = "src/main.rs"
 
 [dependencies]

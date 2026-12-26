@@ -61,14 +61,14 @@ VENDOR_DIR="$BUNDLE_DIR/vendor"
 
 echo "[bundle-standalone] Profile: $PROFILE_DIR"
 
-# 1. Build zinc-gpui, zinc-cli and zinc-host in one call so shared crates compile once.
+# 1. Build zinc-gpui, zinc and zinc-host in one call so shared crates compile once.
 if [ "$SKIP_BUILD" -eq 0 ]; then
   CARGO_ARGS=(
     build
     -p zn-gpui-app
     --bin zinc-gpui
     -p zn-cli
-    --bin zinc-cli
+    --bin zinc
     -p zn-connector-host
     --bin zinc-host
     --manifest-path "$MANIFEST_PATH"
@@ -91,7 +91,7 @@ if [ ! -f "$BINARY_SRC" ]; then
   exit 1
 fi
 
-CLI_BINARY_SRC="$TARGET_DIR/$PROFILE_DIR/zinc-cli"
+CLI_BINARY_SRC="$TARGET_DIR/$PROFILE_DIR/zinc"
 if [ ! -f "$CLI_BINARY_SRC" ]; then
   echo "Error: expected built CLI binary not found at: $CLI_BINARY_SRC" >&2
   exit 1
@@ -110,8 +110,8 @@ mkdir -p "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts"
 # 3. Copy standalone executables (local embeddings run in-process via pure-Rust wgpu 30; zero ONNX Runtime libraries)
 cp "$BINARY_SRC" "$BUNDLE_DIR/zinc-gpui"
 chmod +x "$BUNDLE_DIR/zinc-gpui"
-cp "$CLI_BINARY_SRC" "$BUNDLE_DIR/zinc-cli"
-chmod +x "$BUNDLE_DIR/zinc-cli"
+cp "$CLI_BINARY_SRC" "$BUNDLE_DIR/zinc"
+chmod +x "$BUNDLE_DIR/zinc"
 cp "$HOST_BINARY_SRC" "$BUNDLE_DIR/zinc-host"
 chmod +x "$BUNDLE_DIR/zinc-host"
 if [ ! -f "$BUNDLE_DIR/zinc-host" ]; then

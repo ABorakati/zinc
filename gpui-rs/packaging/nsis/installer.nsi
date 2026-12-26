@@ -500,7 +500,8 @@ Section "Uninstall"
 
   ; Program files only: nothing outside these folders is touched
   Delete "$INSTDIR\${EXENAME}"
-  Delete "$INSTDIR\zinc-cli.exe"
+  Delete "$INSTDIR\bin\zinc.exe"
+  RMDir "$INSTDIR\bin"
   Delete "$INSTDIR\DirectML.dll"
   Delete "$INSTDIR\msvcp140*.dll"
   Delete "$INSTDIR\vcruntime140*.dll"

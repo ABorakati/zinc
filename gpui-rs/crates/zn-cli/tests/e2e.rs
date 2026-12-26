@@ -10,7 +10,7 @@ fn find_sibling_zinc_gpui() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    let me = PathBuf::from(env!("CARGO_BIN_EXE_zinc-cli"));
+    let me = PathBuf::from(env!("CARGO_BIN_EXE_zinc"));
     let name = if cfg!(windows) {
         "zinc-gpui.exe"
     } else {
@@ -50,7 +50,7 @@ fn real_binary_lists_searches_and_reports_errors() {
         eprintln!("skipping e2e test: sample library not present");
         return;
     };
-    let cli = env!("CARGO_BIN_EXE_zinc-cli");
+    let cli = env!("CARGO_BIN_EXE_zinc");
     let run = |args: &[&str]| {
         Command::new(cli)
             .env("ZINC_EXE", &zinc_exe)
@@ -58,7 +58,7 @@ fn real_binary_lists_searches_and_reports_errors() {
             .env("ZN_DATA_DIR", dir.join("data"))
             .args(args)
             .output()
-            .expect("run zinc-cli")
+            .expect("run zinc")
     };
     let db_str = db.to_str().unwrap();
 

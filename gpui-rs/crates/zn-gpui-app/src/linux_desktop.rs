@@ -184,15 +184,19 @@ pub fn ensure_desktop_integration_in(
     })
 }
 
+/// Whether `ZN_SKIP_DESKTOP_INTEGRATION` asks to leave the user's desktop and `PATH` alone.
+#[cfg(unix)]
+pub(crate) fn skipped_by_env() -> bool {
+    should_skip_for_env_value(std::env::var("ZN_SKIP_DESKTOP_INTEGRATION").ok().as_deref())
+}
+
 /// Ensure Linux desktop integration (icon + `.desktop` entry) is present for the current user.
 ///
 /// Best-effort and idempotent: no-op on non-Linux targets, during tests, or when
 /// `ZN_SKIP_DESKTOP_INTEGRATION=1` is set.
 #[cfg(target_os = "linux")]
 pub fn ensure_desktop_integration() {
-    if cfg!(test)
-        || should_skip_for_env_value(std::env::var("ZN_SKIP_DESKTOP_INTEGRATION").ok().as_deref())
-    {
+    if cfg!(test) || skipped_by_env() {
         return;
     }
 

@@ -68,9 +68,9 @@ if ($RunningWindows) {
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
         throw "Expected zinc-gpui.exe not found at: $ExePath"
     }
-    $CliExePath = Join-Path $BundleDir "zinc-cli.exe"
+    $CliExePath = Join-Path $BundleDir "bin\zinc.exe"
     if (-not (Test-Path -LiteralPath $CliExePath -PathType Leaf)) {
-        throw "Expected zinc-cli.exe not found at: $CliExePath"
+        throw "Expected bin\zinc.exe not found at: $CliExePath"
     }
     Invoke-OptionalCodeSign -TargetFile $ExePath
     Invoke-OptionalCodeSign -TargetFile $CliExePath
@@ -87,9 +87,9 @@ if ($RunningWindows) {
     if (-not (Test-Path -LiteralPath $BinPath -PathType Leaf)) {
         throw "Expected zinc-gpui binary not found at: $BinPath"
     }
-    $CliBinPath = Join-Path $BundleDir "zinc-cli"
+    $CliBinPath = Join-Path $BundleDir "zinc"
     if (-not (Test-Path -LiteralPath $CliBinPath -PathType Leaf)) {
-        throw "Expected zinc-cli binary not found at: $CliBinPath"
+        throw "Expected zinc binary not found at: $CliBinPath"
     }
 }
 

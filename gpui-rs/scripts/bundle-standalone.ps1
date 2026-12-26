@@ -25,19 +25,19 @@ $ManifestPath = Join-Path $GpuiRsRoot "Cargo.toml"
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $GpuiRsRoot "target" }
 $ProfileDir = if ($Release) { "release" } else { "debug" }
 $DistRoot = Join-Path $GpuiRsRoot "dist"
+$CliTargetDir = Join-Path $TargetDir "cli"
 $BundleDir = Join-Path $DistRoot "zinc"
 $VendorDir = Join-Path $BundleDir "vendor"
 
 Write-Host "[bundle-standalone] Profile: $ProfileDir" -ForegroundColor Cyan
 
-# 1. Build zinc-gpui and zinc-cli binaries in one call so shared crates build once
+# 1. Build zinc-gpui, and the zinc command with the Visual C++ runtime linked in: its folder is on the PATH, where a DLL
+# would be offered to other programs.
 if (-not $SkipBuild) {
     $cargoArgs = @(
         "build",
         "-p", "zn-gpui-app",
         "--bin", "zinc-gpui",
-        "-p", "zn-cli",
-        "--bin", "zinc-cli",
         "--manifest-path", $ManifestPath,
         "--target-dir", $TargetDir
     )
@@ -49,13 +49,29 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
+
+    $cliArgs = @("build", "-p", "zn-cli", "--bin", "zinc", "--manifest-path", $ManifestPath, "--target-dir", $CliTargetDir)
+    if ($Release) { $cliArgs += "--release" }
+    if ($Offline) { $cliArgs += "--offline" }
+    $flagsVar = "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS"
+    $flagsBefore = [Environment]::GetEnvironmentVariable($flagsVar)
+    [Environment]::SetEnvironmentVariable($flagsVar, "$flagsBefore -C target-feature=+crt-static".Trim())
+    try {
+        Write-Host "[bundle-standalone] Running: cargo $($cliArgs -join ' ')"
+        & cargo @cliArgs
+    } finally {
+        [Environment]::SetEnvironmentVariable($flagsVar, $flagsBefore)
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build zn-cli failed with exit code $LASTEXITCODE"
+    }
 }
 
 $BinarySrc = Join-Path (Join-Path $TargetDir $ProfileDir) "zinc-gpui.exe"
 if (-not (Test-Path -LiteralPath $BinarySrc -PathType Leaf)) {
     throw "Expected built binary not found at: $BinarySrc"
 }
-$CliBinarySrc = Join-Path (Join-Path $TargetDir $ProfileDir) "zinc-cli.exe"
+$CliBinarySrc = Join-Path (Join-Path $CliTargetDir $ProfileDir) "zinc.exe"
 if (-not (Test-Path -LiteralPath $CliBinarySrc -PathType Leaf)) {
     throw "Expected built CLI binary not found at: $CliBinarySrc"
 }
@@ -68,7 +84,8 @@ New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
 
 # 3. Copy standalone executables (local embeddings run in-process via pure-Rust wgpu 30; zero ONNX/DirectML DLLs)
 Copy-Item -LiteralPath $BinarySrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
-Copy-Item -LiteralPath $CliBinarySrc -Destination (Join-Path $BundleDir "zinc-cli.exe") -Force
+New-Item -ItemType Directory -Path (Join-Path $BundleDir "bin") -Force | Out-Null
+Copy-Item -LiteralPath $CliBinarySrc -Destination (Join-Path $BundleDir "bin\zinc.exe") -Force
 
 Add-VisualCppRuntime -Dir $BundleDir -Tag "bundle-standalone"
 

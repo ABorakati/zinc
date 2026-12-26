@@ -1647,6 +1647,8 @@ mod velopack_hooks {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
+    use zn_gpui_app::command_link::{add_to_user_path, remove_from_user_path};
+
     /// Win32 `CREATE_NO_WINDOW`: prevents console windows from flashing during silent hooks.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const ZINC_PROTOCOL_KEY: &str = r"HKCU\Software\Classes\zinc";
@@ -1669,6 +1671,7 @@ mod velopack_hooks {
         // after this hook, and its uninstaller removes the `zinc:` handler registered below.
         migrate_legacy_nsis_install(exe_dir);
         register_zinc_url_protocol(&exe);
+        add_command_to_path(exe_dir);
         zn_gpui_app::win_native::notify_shell_icon_change();
         setup_log("install hook: finished");
     }
@@ -1679,6 +1682,9 @@ mod velopack_hooks {
             return;
         };
         register_zinc_url_protocol(&exe);
+        if let Some(exe_dir) = exe.parent() {
+            add_command_to_path(exe_dir);
+        }
         zn_gpui_app::win_native::notify_shell_icon_change();
         // The updated app itself can start much later.
         zn_updater::update_marker::clear();
@@ -1691,9 +1697,30 @@ mod velopack_hooks {
         if let Ok(exe) = std::env::current_exe()
             && let Some(exe_dir) = exe.parent()
         {
+            match remove_from_user_path(&exe_dir.join("bin")) {
+                Ok(true) => setup_log("took the zinc command off PATH"),
+                Ok(false) => {}
+                Err(err) => setup_log(&format!("could not take the zinc command off PATH: {err}")),
+            }
             run_installer_helper(exe_dir, "PreUninstall");
         }
         setup_log("uninstall hook: finished");
+    }
+
+    /// Make `zinc` work in a terminal. Not for a portable copy, which nothing uninstalls.
+    fn add_command_to_path(exe_dir: &Path) {
+        let bin = exe_dir.join("bin");
+        let portable = exe_dir
+            .parent()
+            .is_some_and(|root| root.join(".portable").exists());
+        if portable || !bin.join("zinc.exe").is_file() {
+            return;
+        }
+        match add_to_user_path(&bin) {
+            Ok(true) => setup_log("put the zinc command on PATH"),
+            Ok(false) => {}
+            Err(err) => setup_log(&format!("could not put the zinc command on PATH: {err}")),
+        }
     }
 
     /// Once per installed version, in the background: register the Word add-in and the browser
@@ -3107,6 +3134,8 @@ fn main() {
 
     if !is_automation {
         zn_gpui_app::linux_desktop::ensure_desktop_integration();
+        #[cfg(unix)]
+        zn_gpui_app::command_link::ensure_command_link();
         // Bind the Windows process AppUserModelID before GPUI creates any HWND so Windows 11's
         // taskbar matches Zinc's Start Menu shortcut (`velopack.Zinc`) and icon on first show.
         win_native::set_process_app_user_model_id(win_native::VELOPACK_AUMID);
