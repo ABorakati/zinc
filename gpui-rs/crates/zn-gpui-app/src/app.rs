@@ -32,8 +32,8 @@ use zn_ui_state::{
     SyncState, TabSplitState, ToastKind,
 };
 use zn_ui_theme::{
-    ButtonVariant, CloseWindow, ThemeTokens, button, format_number, hot_call, icon, mix_hsla,
-    window_frame, with_alpha,
+    ButtonVariant, CloseWindow, ThemeTokens, WorkStrip, button, format_number, hot_call, icon,
+    mix_hsla, window_frame, with_alpha,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_theme::telemetry::TraceSpan;
@@ -459,6 +459,9 @@ pub struct ZincApp {
     close_request: Option<CloseRequest>,
     /// Shown in place of the library until another one is chosen.
     startup_error: Option<StartupError>,
+    /// Fills under the top bar while the library is brought up to date in the background.
+    work_strip: WorkStrip,
+    work_strip_redraw: Option<gpui::Task<()>>,
     /// Standalone floating OS window hosting the active word-processor dialog (`Add Citation`,
     /// `Document Preferences`, `Edit Bibliography`) so the main library window stays hidden/behind.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1475,6 +1478,8 @@ impl ZincApp {
             explicit_quit: None,
             close_request: None,
             startup_error: None,
+            work_strip: WorkStrip::default(),
+            work_strip_redraw: None,
             #[cfg(not(target_arch = "wasm32"))]
             integration_dialog_window: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -3467,6 +3472,31 @@ impl ZincApp {
             );
         }
 
+        let update_pill = self
+            .work_strip
+            .percent()
+            .filter(|_| show_conn_label)
+            .map(|percent| {
+                div()
+                    .id("status-library-update")
+                    .debug_selector(|| "status-library-update".into())
+                    .px(px(7.))
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .whitespace_nowrap()
+                    .tooltip(|_window, cx| {
+                        cx.new(|_| {
+                            StatusTooltip(
+                                "Zinc is creating citation keys for new and changed items. \
+                                 You can keep working."
+                                    .into(),
+                            )
+                        })
+                        .into()
+                    })
+                    .child(format!("Updating library… {percent}%"))
+            });
+
         let sync_pill = match sync_status {
             SyncState::Syncing => Some(("Syncing…", theme.primary_deep)),
             SyncState::Error(_) => Some(("Sync error", theme.destructive)),
@@ -3604,6 +3634,7 @@ impl ZincApp {
                     .flex_none()
                     .items_center()
                     .gap(px(if tight { 4. } else { 6. }))
+                    .children(update_pill)
                     .child(conn_pill)
                     .when_some(sync_pill, |d, pill| d.child(pill))
                     .children(watch_pill)
@@ -4424,6 +4455,18 @@ impl ZincApp {
         });
 
         let theme = cx.global::<ThemeTokens>().clone();
+        let still = cx.reduce_motion();
+        let library_update = self.state.read(cx).library_update();
+        self.work_strip_redraw = self
+            .work_strip
+            .update(library_update, still)
+            .map(|wait| {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+            });
+        let work_strip = self.work_strip.render(still, &theme);
         let (
             active_tab,
             tab_split,
@@ -5026,7 +5069,8 @@ impl ZincApp {
             .when(tab_drag_possible && tab_split.is_none(), |area| {
                 area.child(self.render_unsplit_tab_drop_zones(&active_tab, &theme, cx))
             })
-            .when_some(startup_notice, |area, notice| area.child(notice));
+            .when_some(startup_notice, |area, notice| area.child(notice))
+            .children(work_strip);
 
         let close_request = self.close_request.clone();
         let root = div()

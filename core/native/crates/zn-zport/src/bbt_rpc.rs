@@ -455,6 +455,15 @@ fn sync_one(
 const FLUSH_CHUNK: usize = 200;
 
 pub fn flush_dirty(db: &dyn SqlBackend) -> CoreResult<usize> {
+    flush_dirty_with_progress(db, |_, _| {})
+}
+
+/// [`flush_dirty`] that calls `on_progress(done, total)` before the first chunk and after each
+/// one, outside its transaction. `done` stays below `total` when the formula cannot run.
+pub fn flush_dirty_with_progress<F>(db: &dyn SqlBackend, mut on_progress: F) -> CoreResult<usize>
+where
+    F: FnMut(usize, usize),
+{
     if cannot_write(db) {
         return Ok(0);
     }
@@ -470,6 +479,7 @@ pub fn flush_dirty(db: &dyn SqlBackend) -> CoreResult<usize> {
     let compiled = compile(&s.citekey_format).ok();
     let cfg = formula_config_from_settings(&s);
     let mut n = 0usize;
+    on_progress(0, dirty.len());
     for chunk in dirty.chunks(FLUSH_CHUNK) {
         let formula_runs = in_tx(db, || {
             for r in chunk {
@@ -487,6 +497,7 @@ pub fn flush_dirty(db: &dyn SqlBackend) -> CoreResult<usize> {
             }
             Ok(true)
         })?;
+        on_progress(n, dirty.len());
         if !formula_runs {
             break;
         }

@@ -6,10 +6,13 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
+use std::cell::Cell;
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Mutex, mpsc};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
@@ -35,6 +38,22 @@ use super::AppState;
 /// Items given a key per poll while the library is being filled in after opening.
 const BACKFILL_CHUNK: usize = 200;
 
+/// The most waiting items whose citation keys the window makes itself while it draws (about
+/// 0.3 ms each). More than that, as after opening, importing or syncing a library, is left to the
+/// background check, which reports how far it is ([`AppState::library_update`]).
+const KEYS_MADE_WHILE_DRAWING: usize = 50;
+
+/// Pause of the background check between two groups of keys, so an edit does not have to wait
+/// until all keys are made before it can be saved.
+#[cfg(not(target_arch = "wasm32"))]
+const KEY_WRITE_PAUSE: Duration = Duration::from_millis(15);
+
+/// Page cache of the background check while it makes many keys. Each key also changes the
+/// quick-search index; with the usual 4 MB that index does not fit, and the keys take ten times
+/// as long. Freed with the connection when the check ends.
+#[cfg(not(target_arch = "wasm32"))]
+const MANY_KEYS_CACHE: &str = "PRAGMA cache_size = -32768;";
+
 /// Minimum interval between idle background BBT checks when no auto-exports or auto-pin delay
 /// are configured and no items have changed, keeping steady-state scrolling at zero SQLite work.
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,6 +66,25 @@ struct ResetFlagGuard(Arc<AtomicBool>);
 impl Drop for ResetFlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+/// How far the background check is with a large number of citation keys; `total` is 0 when it is
+/// not making any.
+#[derive(Default)]
+struct KeyWork {
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+
+/// Ends the reported work however the check ends.
+#[cfg(not(target_arch = "wasm32"))]
+struct EndKeyWork(Arc<KeyWork>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for EndKeyWork {
+    fn drop(&mut self) {
+        self.0.total.store(0, Ordering::Release);
     }
 }
 
@@ -69,6 +107,12 @@ struct BbtRefreshJob {
 pub struct BbtAppState {
     backfill_done: bool,
     backfill_made: usize,
+    key_work: Arc<KeyWork>,
+    /// The last background check could not make the waiting keys (the formula does not run, or
+    /// the library cannot be opened or written), so the item pane must not promise them.
+    keys_stuck: bool,
+    /// The item pane shows that a key is still to come, and must be drawn again after the check.
+    key_wait_shown: Cell<bool>,
     #[cfg(not(target_arch = "wasm32"))]
     backfill_rx: Option<mpsc::Receiver<usize>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -159,14 +203,7 @@ impl AppState {
         }
         // Never touch SQLite on the UI thread while a background sync or bulk key refresh
         // holds the write lock; otherwise this 400 ms timer stalls the UI for busy_timeout.
-        #[cfg(not(target_arch = "wasm32"))]
-        let local_sync_busy = {
-            let status = self.zotero_local_view().status;
-            status.busy || status.state == super::zotero_local_sync::ZoteroLocalState::Starting
-        };
-        #[cfg(target_arch = "wasm32")]
-        let local_sync_busy = false;
-        if self.web_sync.is_running() || local_sync_busy || self.bbt.refreshing_keys {
+        if self.syncing_library() || self.bbt.refreshing_keys {
             return;
         }
 
@@ -182,16 +219,7 @@ impl AppState {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let use_bg = allow_bg
-            && !self.is_demo
-            && !self.db_path.trim().is_empty()
-            && self.db_path != ":memory:";
-        #[cfg(target_arch = "wasm32")]
-        let use_bg = {
-            let _ = allow_bg;
-            false
-        };
+        let use_bg = allow_bg && self.keys_made_in_background();
 
         #[cfg(not(target_arch = "wasm32"))]
         if use_bg {
@@ -219,7 +247,11 @@ impl AppState {
                         }
                         Err(mpsc::TryRecvError::Empty) => {}
                     }
-                } else if !self.bbt.backfill_started {
+                } else if !self.bbt.backfill_started
+                    // After the first check below: both would make the same keys side by side.
+                    && self.bbt.last_bg_tick.is_some()
+                    && !self.bbt.tick_in_flight.load(Ordering::Acquire)
+                {
                     self.bbt.backfill_started = true;
                     let db_path = self.db_path.clone();
                     let db_guard = self.services.begin_db_self_write();
@@ -284,18 +316,30 @@ impl AppState {
                 let in_flight_guard = ResetFlagGuard(Arc::clone(&self.bbt.tick_in_flight));
                 let db_guard = self.services.begin_db_self_write();
 
-                let job = cx.background_executor().spawn(async move {
+                let key_work = Arc::clone(&self.bbt.key_work);
+                let open = cx.background_executor().spawn(async move {
+                    let db = open_bbt_worker_db(&db_path).ok()?;
+                    let waiting = bbt_service::keys_waiting(&db, usize::MAX >> 1);
+                    if waiting > KEYS_MADE_WHILE_DRAWING {
+                        let _ = db.execute_batch(MANY_KEYS_CACHE);
+                    }
+                    Some((db, db_path, waiting))
+                });
+                let work = EndKeyWork(Arc::clone(&key_work));
+                let make_keys = move |db: RusqliteBackend, db_path: String| {
                     let _in_flight_guard = in_flight_guard;
                     let _db_guard = db_guard;
-                    let Ok(db) = open_bbt_worker_db(&db_path) else {
-                        return None;
-                    };
-                    let mut keys_changed = false;
-                    if let Ok(n) = bbt_service::flush_keys(&db)
-                        && n > 0
-                    {
-                        keys_changed = true;
-                    }
+                    let mut left = false;
+                    let flushed = bbt_service::flush_keys_with_progress(&db, |done, total| {
+                        left = done < total;
+                        work.0.done.store(done, Ordering::Release);
+                        if done > 0 && left {
+                            std::thread::sleep(KEY_WRITE_PAUSE);
+                        }
+                    });
+                    let keys_stuck = left || flushed.is_err();
+                    let mut keys_changed = flushed.is_ok_and(|n| n > 0);
+                    drop(work);
                     let auto_pin_enabled = bbt_service::settings_of(&db).auto_pin_delay > 0.0;
                     if auto_pin_enabled {
                         match bbt_service::auto_pin_due(&db) {
@@ -321,25 +365,35 @@ impl AppState {
                         Vec::new()
                     };
                     drop(db);
-                    Some((
+                    (
                         db_path,
                         keys_changed,
+                        keys_stuck,
                         has_auto_exports,
                         auto_pin_enabled,
                         ran,
-                    ))
-                });
+                    )
+                };
 
                 cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                    let Some((db_path, keys_changed, has_auto_exports, auto_pin_enabled, ran)) =
-                        job.await
-                    else {
+                    let Some((db, db_path, waiting)) = open.await else {
+                        let _ = this.update(cx, |st, cx| st.key_check_ended(true, cx));
                         return;
                     };
+                    if waiting > KEYS_MADE_WHILE_DRAWING {
+                        key_work.done.store(0, Ordering::Release);
+                        key_work.total.store(waiting, Ordering::Release);
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                    }
+                    let (db_path, keys_changed, keys_stuck, has_auto_exports, auto_pin_enabled, ran) =
+                        cx.background_executor()
+                            .spawn(async move { make_keys(db, db_path) })
+                            .await;
                     let _ = this.update(cx, |st, cx| {
                         if st.db_path != db_path {
                             return;
                         }
+                        st.key_check_ended(keys_stuck, cx);
                         st.bbt.cached_has_auto_exports = Some(has_auto_exports);
                         st.bbt.cached_auto_pin_enabled = Some(auto_pin_enabled);
                         if keys_changed {
@@ -448,9 +502,105 @@ impl AppState {
 
     // ----------------------------------------------------------------- keys
 
+    /// `(done, total)` while the background check makes a large number of citation keys.
+    pub fn library_update(&self) -> Option<(usize, usize)> {
+        let total = self.bbt.key_work.total.load(Ordering::Acquire);
+        let done = self.bbt.key_work.done.load(Ordering::Acquire);
+        (total > 0).then(|| (done.min(total), total))
+    }
+
+    /// Whether a sync is writing to the library. The background check waits for its end.
+    fn syncing_library(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_sync_busy = {
+            let status = self.zotero_local_view().status;
+            status.busy || status.state == super::zotero_local_sync::ZoteroLocalState::Starting
+        };
+        #[cfg(target_arch = "wasm32")]
+        let local_sync_busy = false;
+        self.web_sync.is_running() || local_sync_busy
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn key_check_ended(&mut self, stuck: bool, cx: &mut Context<Self>) {
+        self.bbt.keys_stuck = stuck;
+        // Whoever made the keys: the server or another window may have been first.
+        if self.bbt.key_wait_shown.take() {
+            self.item_pane_changed();
+            cx.notify();
+        }
+    }
+
+    /// Whether [`Self::bbt_tick`] makes the keys of this library away from the window.
+    fn keys_made_in_background(&self) -> bool {
+        !cfg!(target_arch = "wasm32")
+            && !self.is_demo
+            && !self.db_path.trim().is_empty()
+            && self.db_path != ":memory:"
+    }
+
+    /// Whether so many keys wait that drawing must leave them to the background check.
+    fn keys_left_to_background(&self) -> bool {
+        self.keys_made_in_background()
+            && (self.library_update().is_some()
+                || bbt_service::keys_waiting(&*self.db, KEYS_MADE_WHILE_DRAWING + 1)
+                    > KEYS_MADE_WHILE_DRAWING)
+    }
+
+    /// What to show in place of the citation key of `det` while the background check still has
+    /// to make it; `None` when there is a key to show.
+    pub fn bbt_key_wait(&self, det: &ItemDetail) -> Option<&'static str> {
+        let text = |field: &str| det.data.get(field).and_then(Value::as_str).unwrap_or("");
+        let waits = !self.bbt.keys_stuck
+            && !matches!(text("itemType"), "note" | "attachment" | "annotation")
+            && text("parentItem").is_empty()
+            && self.keys_left_to_background()
+            && bbt_service::stored_key_info(&*self.db, text("key")).is_none();
+        if !waits {
+            return None;
+        }
+        self.bbt.key_wait_shown.set(true);
+        Some(if self.syncing_library() {
+            "Created after the sync"
+        } else {
+            "Being created…"
+        })
+    }
+
+    /// Say that an action needs a citation key that is still being made.
+    pub fn explain_key_wait(&mut self, cx: &mut Context<Self>) {
+        self.toast(
+            "Zinc is still creating citation keys",
+            Some(
+                if self.syncing_library() {
+                    "Try again after the sync."
+                } else {
+                    "Try again in a few seconds."
+                }
+                .to_owned(),
+            ),
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    /// Whether the background check is making many keys right now, and the person was told so: an
+    /// action that also needs keys would make all of them in the window, or undo each other.
+    fn told_to_wait_for_keys(&mut self, cx: &mut Context<Self>) -> bool {
+        let busy = self.library_update().is_some();
+        if busy {
+            self.explain_key_wait(cx);
+        }
+        busy
+    }
+
     /// Key and pin state of one item. Brings the item's key up to date first (a key edit shows
-    /// at once); `None` for notes, attachments and annotations.
+    /// at once), unless many keys wait for the background check: then it is the key stored so
+    /// far. `None` for notes, attachments and annotations.
     pub fn bbt_key_info(&self, item_key: &str) -> Option<(String, bool)> {
+        if self.keys_left_to_background() {
+            return bbt_service::stored_key_info(&*self.db, item_key).map(|i| (i.key, i.pinned));
+        }
         let exists = |table: &str| -> bool {
             self.db
                 .query_rows(
@@ -474,11 +624,12 @@ impl AppState {
     }
 
     /// The citation key of `det`: the stored key (pinned or generated by the formula in the
-    /// settings), else one made from the default formula.
+    /// settings), else one made from the default formula. Empty while the key is still being made.
     pub fn bbt_citekey(&self, det: &ItemDetail) -> String {
         let item_key = det.data.get("key").and_then(Value::as_str).unwrap_or("");
         match self.bbt_key_info(item_key) {
             Some((key, _)) => key,
+            None if self.bbt_key_wait(det).is_some() => String::new(),
             None => self
                 .cite_runtime
                 .generate_citekey(&Value::Object(det.data.clone())),
@@ -498,7 +649,7 @@ impl AppState {
 
     /// Pin the item's citation key (to `value` when given, else the current key).
     pub fn bbt_pin_citekey(&mut self, item_key: &str, value: Option<&str>, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || self.told_to_wait_for_keys(cx) {
             return;
         }
         match bbt_service::pin_key(&*self.db, item_key, value) {
@@ -512,7 +663,7 @@ impl AppState {
 
     /// Unpin the item's citation key; a new key is made from the formula.
     pub fn bbt_unpin_citekey(&mut self, item_key: &str, cx: &mut Context<Self>) {
-        if !self.guard_writable(cx) {
+        if !self.guard_writable(cx) || self.told_to_wait_for_keys(cx) {
             return;
         }
         match bbt_service::unpin_key(&*self.db, item_key) {
@@ -553,7 +704,7 @@ impl AppState {
         if !self.guard_writable(cx) {
             return;
         }
-        if self.bbt.refreshing_keys {
+        if self.bbt.refreshing_keys || self.told_to_wait_for_keys(cx) {
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -784,7 +935,7 @@ impl AppState {
 
     /// Put the Quick Copy text of these items (`\cite{key}`, `[@key]`, ...) on the clipboard.
     pub fn copy_citation_keys(&mut self, item_keys: &[String], cx: &mut Context<Self>) {
-        if item_keys.is_empty() {
+        if item_keys.is_empty() || self.told_to_wait_for_keys(cx) {
             return;
         }
         match self.bbt_copy_text(item_keys) {

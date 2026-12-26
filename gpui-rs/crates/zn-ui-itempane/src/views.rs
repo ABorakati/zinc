@@ -124,7 +124,9 @@ pub fn render_note_editor_box(
         let st = view.state.read(cx);
         st.selected_detail
             .as_ref()
-            .map(|det| format!("[@{}]", st.compute_citekey(det)))
+            .map(|det| st.compute_citekey(det))
+            .filter(|key| !key.is_empty())
+            .map(|key| format!("[@{key}]"))
     };
 
     // Rich / Split / Source segmented switcher

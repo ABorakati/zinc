@@ -1727,6 +1727,18 @@ impl ItemPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(action, NoteFormatAction::Citation) && cite_token.is_none() {
+            let waits = {
+                let st = self.state.read(cx);
+                st.selected_detail
+                    .as_ref()
+                    .is_some_and(|det| st.bbt_key_wait(det).is_some())
+            };
+            if waits {
+                self.state.update(cx, |st, cx| st.explain_key_wait(cx));
+                return;
+            }
+        }
         let current = self.note_input.read(cx).text().to_owned();
         let updated = match action {
             NoteFormatAction::H1 => toggle_line_prefix(&current, "# ", "Heading"),

@@ -16,6 +16,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **Opening Zinc:** the window opens about a second sooner if you have downloaded the AI search model. Zinc waited for the graphics card first, and stopped answering for a few seconds when the download finished.
+- **Opening Zinc after a large import or sync:** the window could take seconds to appear, or freeze while it was open, because Zinc first created the citation keys of all new and changed papers. It now opens at once and creates them in the background. A thin strip under the top bar and the status bar show how far it is.
 - **Grouping by date added or modified:** the list no longer shows the same month many times while your library loads, in search results of several collections, or after you delete a paper.
 - **Selecting a large library:** Zinc stops answering for a shorter time when you select thousands of papers. The item pane lists the first 100 of them.
 - **Changing many papers at once:** starring, tagging, adding to a collection and editing a field are much faster for a large selection. Each change is saved for all the papers or, if something goes wrong, for none, and Zinc tells you. **Unstar All** can now be undone.

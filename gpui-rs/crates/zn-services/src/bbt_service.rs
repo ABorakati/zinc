@@ -19,7 +19,7 @@ use zn_db::db::items::patch_item;
 use zn_db::db::keys::in_tx;
 use zn_zport::bbt_rpc::{
     BbtHost, Pick, check_export_target, ensure_keys, export_better_format, flush_dirty,
-    fnv1a_b36, formula_version, format_picks, gather_bbt_items, get_bbt_settings,
+    flush_dirty_with_progress, fnv1a_b36, formula_version, format_picks, gather_bbt_items, get_bbt_settings,
     refresh_keys, refresh_keys_with_progress,
 };
 
@@ -171,6 +171,41 @@ pub fn key_info(db: &dyn SqlBackend, item_key: &str) -> CoreResult<Option<KeyInf
 /// Bring the keys of items written since the last look up to date. Returns how many were done.
 pub fn flush_keys(db: &dyn SqlBackend) -> CoreResult<usize> {
     flush_dirty(db)
+}
+
+/// [`flush_keys`] that calls `on_progress(done, total)` between its small transactions.
+pub fn flush_keys_with_progress<F>(db: &dyn SqlBackend, on_progress: F) -> CoreResult<usize>
+where
+    F: FnMut(usize, usize),
+{
+    flush_dirty_with_progress(db, on_progress)
+}
+
+/// How many items wait for [`flush_keys`], counted up to `limit`.
+pub fn keys_waiting(db: &dyn SqlBackend, limit: usize) -> usize {
+    db.query_rows(
+        "SELECT count(*) AS n FROM (SELECT 1 FROM bbt_dirty LIMIT ?)",
+        &[SqlValue::Integer(limit as i64)],
+    )
+    .ok()
+    .and_then(|rows| rows.first().and_then(|row| row.get_i64("n")))
+    .unwrap_or(0)
+    .max(0) as usize
+}
+
+/// Key and pin state of one item as stored, without making or changing any key.
+pub fn stored_key_info(db: &dyn SqlBackend, item_key: &str) -> Option<KeyInfo> {
+    let rows = db
+        .query_rows(
+            "SELECT key, pinned FROM bbt_keys WHERE item_key = ?",
+            &[SqlValue::Text(item_key.to_owned())],
+        )
+        .ok()?;
+    let row = rows.first()?;
+    Some(KeyInfo {
+        key: row.get_str("key")?.to_owned(),
+        pinned: row.get_i64("pinned").unwrap_or(0) != 0,
+    })
 }
 
 /// Pin generated keys after their items have remained unchanged for the configured delay.
