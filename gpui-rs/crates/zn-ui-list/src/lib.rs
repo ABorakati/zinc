@@ -192,6 +192,15 @@ struct ListObserveSnapshot {
     db_path: String,
 }
 
+/// "No items", or how far the first sync is while it fills an empty library.
+fn empty_list_message(st: &AppState) -> gpui::SharedString {
+    let library_empty = st.items.is_empty() && st.collections.is_empty();
+    library_empty
+        .then(|| st.web_sync.first_items_message())
+        .flatten()
+        .map_or_else(|| "No items".into(), Into::into)
+}
+
 fn hash_str_set_xor(set: &std::collections::HashSet<String>) -> u64 {
     let mut acc = 0u64;
     for s in set {

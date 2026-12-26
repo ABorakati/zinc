@@ -3506,9 +3506,16 @@ impl ZincApp {
                     .child(format!("Updating library… {percent}%"))
             });
 
+        let sync_progress = self.state.read(cx).web_sync.progress().cloned();
         let sync_pill = match sync_status {
-            SyncState::Syncing => Some(("Syncing…", theme.primary_deep)),
-            SyncState::Error(_) => Some(("Sync error", theme.destructive)),
+            SyncState::Syncing => {
+                let label = match sync_progress.as_ref().and_then(|p| p.percent) {
+                    Some(percent) => format!("Syncing… {percent}%"),
+                    None => "Syncing…".to_owned(),
+                };
+                Some((label, theme.primary_deep))
+            }
+            SyncState::Error(_) => Some(("Sync error".to_owned(), theme.destructive)),
             SyncState::Idle | SyncState::Synced(_) => None,
         }
         .map(|(sync_label, sync_color)| {
@@ -3530,6 +3537,11 @@ impl ZincApp {
                     });
                 }))
                 .child(icon("refresh-cw", 11., sync_color));
+            if let Some(progress) = sync_progress {
+                let line = SharedString::from(progress.label);
+                pill = pill
+                    .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(line.clone())).into());
+            }
             if show_sync_label {
                 pill = pill.child(
                     div()

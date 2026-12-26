@@ -1264,11 +1264,11 @@ pub(crate) fn render_table_view(
         let all_selected = st.show_list_checkboxes && st.all_items_selected();
         let some_selected =
             st.show_list_checkboxes && !st.selected_keys.is_empty() && !all_selected;
-        let empty_msg = match st.view {
-            LibraryView::Publications => "No items in My Publications",
-            LibraryView::Trash => "Trash is empty",
-            LibraryView::Duplicates => "No duplicate items",
-            _ => "No items",
+        let empty_msg: gpui::SharedString = match st.view {
+            LibraryView::Publications => "No items in My Publications".into(),
+            LibraryView::Trash => "Trash is empty".into(),
+            LibraryView::Duplicates => "No duplicate items".into(),
+            _ => crate::empty_list_message(st),
         };
         let footer_text = if st.selected_keys.len() > 1 {
             format!(
@@ -1355,6 +1355,9 @@ pub(crate) fn render_table_view(
             .pt(px(48.))
             .child(
                 div()
+                    .max_w(px(420.))
+                    .px(px(16.))
+                    .text_center()
                     .text_size(px(13. * theme.scale))
                     .text_color(theme.muted_foreground)
                     .child(empty_msg),

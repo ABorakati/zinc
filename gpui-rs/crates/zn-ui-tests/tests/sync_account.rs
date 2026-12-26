@@ -4,12 +4,16 @@
 //! Every key check talks to a loopback `tiny_http` server, so no test touches zotero.org, and the
 //! key is kept in memory, so no test touches the real system keychain.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use serde_json::{json, Value};
+use zn_base::error::CoreResult;
+use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
+use zn_services::ZoteroSyncConfig;
 use zn_ui_state::{
     AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZoteroKeyStore as _,
 };
@@ -377,4 +381,117 @@ fn another_account_needs_the_switch_step(cx: &mut TestAppContext) {
     assert!(!account.other_account);
     assert!(account.error.is_none());
     assert_eq!(store.value().as_deref(), Some("second-account-key"));
+}
+
+/// Stands in for zotero.org and holds back every answer from the items on until the test allows it.
+struct GatedZotero {
+    /// 0: hold the items back, 1: hold the file back, 2: answer everything.
+    stage: AtomicUsize,
+}
+
+impl GatedZotero {
+    fn wait_for(&self, stage: usize) {
+        // Bounded: the sync thread always ends, even when the test fails.
+        for _ in 0..3_000 {
+            if self.stage.load(Ordering::SeqCst) >= stage {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl HttpBackend for GatedZotero {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        let (status, body) = if req.url.ends_with("/keys/current") {
+            (200, key_of(42, false, true, None))
+        } else if req.url.contains("/file") {
+            self.wait_for(2);
+            (404, json!({}))
+        } else if req.url.contains("/collections") {
+            (200, json!({}))
+        } else if req.url.contains("format=versions") {
+            (200, json!({ "PAPER234": 1, "FILE2345": 2 }))
+        } else if req.url.contains("itemKey=") {
+            self.wait_for(1);
+            let paper = json!({ "key": "PAPER234", "version": 1,
+                "itemType": "journalArticle", "title": "Arrived" });
+            let file = json!({ "key": "FILE2345", "version": 2, "itemType": "attachment",
+                "parentItem": "PAPER234", "linkMode": "imported_file", "title": "PDF",
+                "filename": "paper.pdf", "contentType": "application/pdf",
+                "md5": "0123456789abcdef0123456789abcdef", "mtime": 1_700_000_000_000_i64 });
+            (200, json!([
+                { "key": "PAPER234", "version": 1, "data": paper },
+                { "key": "FILE2345", "version": 2, "data": file },
+            ]))
+        } else {
+            (404, json!({}))
+        };
+        Ok(HttpResponse {
+            status,
+            headers: [("Last-Modified-Version".to_owned(), "2".to_owned())].into(),
+            body: body.to_string().into_bytes(),
+        })
+    }
+}
+
+/// Let the sync thread and the app work until `ready`.
+fn wait_for_sync(
+    cx: &mut TestAppContext,
+    state: &Entity<AppState>,
+    what: &str,
+    ready: impl Fn(&AppState) -> bool,
+) {
+    for _ in 0..500 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        if cx.read(|cx| ready(state.read(cx))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let label = cx.read(|cx| state.read(cx).web_sync.progress().map(|p| p.label.clone()));
+    panic!("{what} did not happen; the sync says {label:?}");
+}
+
+/// The first sync says how far it is, and shows the items while the files are still on their way.
+#[gpui::test]
+fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-first-progress").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(GatedZotero { stage: AtomicUsize::new(0) });
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open the throwaway library");
+    app.web_sync.http_hook = Some(zotero.clone());
+    let state = cx.update(|cx| cx.new(|_| app));
+
+    let config = ZoteroSyncConfig {
+        api_key: "test-key".to_owned(),
+        files: SyncFilesMode::Download.into(),
+        ..Default::default()
+    };
+    assert!(state.update(cx, |st, cx| st.start_web_sync(config, cx)));
+
+    wait_for_sync(cx, &state, "the item count", |st| {
+        st.web_sync.first_items_message().is_some_and(|message| {
+            message.starts_with("Getting your library from Zotero: 0 of 2. Your items appear here")
+        })
+    });
+    assert!(cx.read(|cx| state.read(cx).items.is_empty()));
+
+    zotero.stage.store(1, Ordering::SeqCst);
+    wait_for_sync(cx, &state, "showing the items before the files", |st| {
+        st.items.len() == 1
+            && st.web_sync.progress().is_some_and(|p| {
+                p.label == "Downloading attachment files: 0 of 1" && p.percent == Some(0)
+            })
+    });
+    assert!(cx.read(|cx| {
+        let st = state.read(cx);
+        st.web_sync.is_running() && st.web_sync.first_items_message().is_none()
+    }));
+
+    zotero.stage.store(2, Ordering::SeqCst);
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+    assert_eq!(cx.read(|cx| state.read(cx).items.len()), 1);
 }

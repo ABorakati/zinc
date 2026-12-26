@@ -1949,7 +1949,10 @@ impl SettingsView {
             "sync.status" => {
                 let (badge_label, tone) = match &snap.sync_status {
                     SyncState::Idle => ("Ready".to_owned(), BadgeTone::Muted),
-                    SyncState::Syncing => ("Syncing…".to_owned(), BadgeTone::Primary),
+                    SyncState::Syncing => (
+                        snap.sync_progress.clone().unwrap_or_else(|| "Syncing…".to_owned()),
+                        BadgeTone::Primary,
+                    ),
                     SyncState::Synced(msg) => (msg.clone(), BadgeTone::Success),
                     SyncState::Error(err) => (err.clone(), BadgeTone::Error),
                 };
