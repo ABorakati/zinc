@@ -245,7 +245,10 @@ pub(super) fn upload_to_webdav(
     // uploaded then looks new to the next sync.
     let mtime = file_mtime_ms(path).unwrap_or_else(|| ctx.client.now_ms());
     let bytes = ctx.fs.read_bytes(path)?;
-    let mut uploaded = FileProperties { mtime, md5: Some(md5_bytes(&bytes)) };
+    let md5 = md5_bytes(&bytes);
+    // An unchanged file keeps the time its item has, so other computers see no change.
+    let recorded = a.mtime.filter(|_| a.md5.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&md5)));
+    let mut uploaded = FileProperties { mtime: recorded.unwrap_or(mtime), md5: Some(md5) };
 
     let mut on_server = webdav.storage.properties(ctx.http, &a.key)?;
     // Not complete when the files were listed: either its archive is missing, or another computer
@@ -640,6 +643,10 @@ mod tests {
         assert_eq!(rig.reconcile(false).uploaded, 0);
         let result = rig.reconcile(true);
         assert_eq!((result.uploaded, result.failed), (2, 0));
+        for key in ["PAPER234", "SNAP2345"] {
+            assert_eq!(rig.storage.properties(&rig.dav, key).unwrap().unwrap().mtime, MTIME);
+        }
+        assert!(rig.waiting_to_be_sent().is_empty(), "the items did not change");
         assert_eq!(rig.reconcile(true), ReconcileResult::default());
     }
 
