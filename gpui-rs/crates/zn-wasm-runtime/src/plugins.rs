@@ -2185,7 +2185,7 @@ impl PluginHostRuntime {
         drop(handle);
         if let Some(failure) = component_call_failure(&format!("ui-events.{fn_name}"), &res) {
             let report = self.record_plugin_failure(plugin_id, &failure);
-            self.deferred_reports.push(report);
+            self.defer_failures([report]);
             return None;
         }
         let rec = self.plugins.get_mut(plugin_id)?;
@@ -2229,7 +2229,7 @@ impl PluginHostRuntime {
         drop(handle);
         if let Some(failure) = component_call_failure("ui-events.on-event", &res) {
             let report = self.record_plugin_failure(&action.plugin_id, &failure);
-            self.deferred_reports.push(report);
+            self.defer_failures([report]);
             return None;
         }
         let rec = self.plugins.get_mut(&action.plugin_id)?;

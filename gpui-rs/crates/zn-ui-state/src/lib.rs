@@ -103,10 +103,7 @@ pub use zn_connector::additems::reference_updates::{
     PreprintUpgradeInfo, ReferenceUpdateProposal, UpdateCheckStatus,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use backend::{
-    EventOutcome, PLUGIN_EVENT_PUMP_BUSY_MS, PLUGIN_EVENT_PUMP_IDLE_MS, PLUGIN_TIMER_DEADLINE_MS,
-    PluginEventReport,
-};
+pub use backend::{EventOutcome, PLUGIN_TIMER_DEADLINE_MS, PluginEventReport};
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::{ExportFullRequest, ExportFullResult, ExportScope};
 pub use collection_style::*;

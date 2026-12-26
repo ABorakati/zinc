@@ -156,9 +156,7 @@ pub use reference_updates::{ReferenceUpdateEntry, ReferenceUpdateSession};
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_events;
 #[cfg(not(target_arch = "wasm32"))]
-pub use plugin_events::{
-    PLUGIN_EVENT_PUMP_BUSY_MS, PLUGIN_EVENT_PUMP_IDLE_MS, PLUGIN_TIMER_DEADLINE_MS,
-};
+pub use plugin_events::PLUGIN_TIMER_DEADLINE_MS;
 #[cfg(not(target_arch = "wasm32"))]
 pub use zn_wasm_runtime::{EventOutcome, PluginEventReport};
 pub mod menus_extra;
@@ -255,6 +253,9 @@ pub struct AppState {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
     #[cfg(not(target_arch = "wasm32"))]
     plugin_reader_host: zn_wasm_runtime::PluginReaderHost,
+    /// Wakes the event pump, whichever `plugin_host` raises it.
+    #[cfg(not(target_arch = "wasm32"))]
+    plugin_pump_signal: Arc<zn_wasm_runtime::PumpSignal>,
     /// The plugin list could not be read because a plugin was running; try again.
     plugins_ui_stale: bool,
     /// The item pane sections of plugins have to be rendered again.
@@ -1403,10 +1404,10 @@ impl AppState {
             prefs.graphics_mode != GraphicsMode::Cpu && prefs.onnx_gpu,
         );
         #[cfg(not(target_arch = "wasm32"))]
-        let plugin_reader_host = plugin_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .plugin_reader_host();
+        let (plugin_reader_host, plugin_pump_signal) = {
+            let host = plugin_host.lock().unwrap_or_else(|e| e.into_inner());
+            (host.plugin_reader_host(), host.pump_signal())
+        };
         let mut state = Self {
             db,
             db_path,
@@ -1422,6 +1423,8 @@ impl AppState {
             plugin_host,
             #[cfg(not(target_arch = "wasm32"))]
             plugin_reader_host,
+            #[cfg(not(target_arch = "wasm32"))]
+            plugin_pump_signal,
             plugins_ui_stale: false,
             plugin_sections_stale: false,
             plugin_sections_rendering: false,
@@ -2516,6 +2519,7 @@ impl AppState {
         let initial_theme_json = self.build_theme_tokens().to_extension_theme_json();
         let db_self_write_state = self.services.share_db_self_write_state();
         let reader_host = self.plugin_reader_host.clone();
+        let pump_signal = Arc::clone(&self.plugin_pump_signal);
         let (tx, rx) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("zn-bg-services".into())
@@ -2524,6 +2528,7 @@ impl AppState {
                 cite_runtime.ensure_disk_styles_loaded();
                 let mut ph = PluginHostRuntime::discover();
                 ph.set_plugin_reader_host(reader_host);
+                ph.set_pump_signal(pump_signal);
                 ph.set_host_context(build_plugin_host_context(
                     &db_path,
                     is_demo,
@@ -2564,6 +2569,8 @@ impl AppState {
             Ok(ready) => {
                 self.services_rt.bg_services_rx = None;
                 self.plugin_host = ready.plugin_host;
+                // Its plugins may have set timers while the pump still served the old host.
+                self.plugin_pump_signal.raise();
                 self.services = ready.services;
                 if self.services.plugin_mcp_bridge().is_none() {
                     self.services
