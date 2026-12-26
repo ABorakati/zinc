@@ -76,15 +76,22 @@ Zinc updates itself via Velopack ([Updates](updates.md)). Settings and logs stay
 - **Standalone browser-only mode** (zero desktop install or local server): saves into a library kept in the browser. **Open Zinc library** shows it in a tab with the PDF reader, reading view and citations. The tab is read-only.
 - **Desktop connector mode**: when Desktop Zinc is installed, saves straight into your Desktop library (over HTTP when open, or through `zinc-host` when closed) and adds **Open in Zinc** and **Open in Web** buttons right in the popup for pages already in your library.
 
-To install the extension:
+To install the extension with the desktop app (version 0.9.4 or later):
 
-1. Download the file for your browser from the **Releases** page. For Chrome, Edge, Brave or Vivaldi, extract the zip to a permanent folder (for example `~/Applications/Zinc-Extension` or `%LOCALAPPDATA%\Zinc\extension`). Do not delete this folder after loading it.
-2. Open your browser's extensions page:
-   - Chrome / Brave / Vivaldi: `chrome://extensions`
-   - Edge: `edge://extensions`
-   - Firefox: `about:addons`
-3. In Chromium browsers, enable **Developer mode** and click **Load unpacked**, then choose the extracted folder. In Firefox, open the gear menu, click **Install Add-on From File…** and choose the `.xpi`. If Firefox says the file is not verified, use `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** instead.
-4. Pin the **Zinc** toolbar button. Click it on any journal article, preprint, or PDF to save (or jump directly to the saved item via **Open in Zinc** / **Open in Web**); right-click it and choose **Open Zinc library** to open your library in a browser tab. The tab is read-only: make changes in the desktop app.
+1. Open Zinc and click **Get Zinc Extension** in **Settings > Integrations** (or on the first-run screen). Zinc creates the extension folder, opens it and copies its path. No zip is needed.
+   - Windows: `%LOCALAPPDATA%\zinc-browser-extension`
+   - macOS: `~/Library/Application Support/zinc-browser-extension`
+   - Linux: `~/.local/share/zinc-browser-extension`
+2. In Chrome, Edge, Brave or Vivaldi, type `chrome://extensions` (or `edge://extensions` in Edge) in the address bar. Turn on **Developer mode**, click **Load unpacked**, and paste that path. Keep **Developer mode** on.
+3. Pin the **Zinc** toolbar button. Click it on any journal article, preprint, or PDF to save, or jump to the saved item with **Open in Zinc** or **Open in Web**. Right-click it and choose **Open Zinc library** to view your library in a browser tab (read-only: make changes in the desktop app).
+
+After a Zinc update, Zinc updates that folder for you. Open the **Zinc** button in your browser and click **Reload** (or click the reload arrow on the extensions page).
+
+Already loaded an older copy from your own unzipped folder? Do not remove the old extension first. Just click **Load unpacked** and pick the new folder above. It takes over and keeps your settings and any browser-only library.
+
+Without the desktop app, download `Zinc-Web-Chrome-<version>.zip` from the **Releases** page, unzip it to a permanent folder, and load it with **Load unpacked**. For Firefox, open `about:addons`, open the gear menu, click **Install Add-on From File…**, and choose `Zinc-Web-Firefox-<version>.xpi`. If Firefox says the file is not verified, use `about:debugging#/runtime/this-firefox` and **Load Temporary Add-on** instead.
+
+If you uninstall Zinc, the extension folder stays on disk so the extension keeps working in browser-only mode. You can delete that folder after you remove the extension from your browser.
 
 #### Native messaging host (`zinc-host`) auto-update
 
@@ -144,11 +151,12 @@ The steps below are written for the agent.
 
      Do not strip quarantine flags or change Gatekeeper settings. Tell the user to open Zinc the first time with right-click → **Open** (or **System Settings → Privacy & Security → Open Anyway** on macOS 15+).
 
-5. **Extract the Browser Extension** (if selected — recommended on all platforms; for Firefox, keep the `.xpi` in a permanent folder instead):
-   - Extract `Zinc-Web-Chrome-*.zip` into a **permanent** directory (never leave it in `/tmp`, because Chrome/Edge reads unpacked extensions from disk on every launch):
-     - **Linux / macOS**: `~/Applications/Zinc-Extension` (or `~/.local/share/zinc-extension`)
-     - **Windows**: `%LOCALAPPDATA%\Zinc\extension`
-   - Verify `manifest.json` exists directly inside that folder:
+5. **Prepare the Browser Extension** (if selected):
+   - **With the Desktop app (0.9.4 or later) on Chrome, Edge, Brave or Vivaldi:** no download or unzip is needed. Tell the user to click **Get Zinc Extension** in **Settings > Integrations** (or on the first-run screen), which creates and updates the folder automatically:
+     - **Windows**: `%LOCALAPPDATA%\zinc-browser-extension`
+     - **macOS**: `~/Library/Application Support/zinc-browser-extension`
+     - **Linux**: `~/.local/share/zinc-browser-extension`
+   - **Browser-only (no Desktop app) on Chrome, Edge, Brave or Vivaldi:** extract `Zinc-Web-Chrome-*.zip` into a permanent folder (never `/tmp`, because the browser reads it from disk on every launch), such as `~/Applications/Zinc-Extension` on Linux/macOS or `%LOCALAPPDATA%\Zinc\extension` on Windows, and check that `manifest.json` is directly inside it:
 
      ```sh
      mkdir -p ~/Applications/Zinc-Extension
@@ -163,10 +171,12 @@ The steps below are written for the agent.
      Test-Path "$extDir\manifest.json"
      ```
 
+   - **Firefox:** keep `Zinc-Web-Firefox-*.xpi` in a permanent folder.
+
 6. **Never touch security settings.** Do not change SmartScreen, Gatekeeper, browser policies, or any OS security setting.
-7. **Hand over the final browser & first-run steps to the user.** Browsers do not allow external scripts to sideload unpacked extensions, so tell the user the exact path you extracted and these steps:
-   - **Load the Browser Extension:** open `chrome://extensions` or `edge://extensions`, turn on **Developer mode**, click **Load unpacked**, and select the permanent extension folder (for Firefox, open `about:addons` → gear menu → **Install Add-on From File…** and choose the `.xpi`). Pin the Zinc toolbar icon to save pages or right-click → **Open Zinc library** to browse the library in a browser tab (read-only) with zero server.
-   - **Start Desktop Zinc** (if installed) and complete the 4-step **First-Run Setup** wizard (choose or import a library, pick a citation engine, register Word / LibreOffice / browser native-messaging connectors, and optionally connect Zotero Sync). Do not copy, move, or edit the user's Zotero data folder or existing library files yourself.
+7. **Hand over the final browser & first-run steps to the user.** Browsers do not let external scripts load unpacked extensions, so give the user the folder path and these steps:
+   - **Start Desktop Zinc** (if installed) and complete the **First-Run Setup** wizard (choose or import a library, pick a citation engine, register connectors, and optionally connect Zotero Sync). Do not copy, move, or edit the user's Zotero data folder or existing library files yourself.
+   - **Load the Browser Extension:** open `chrome://extensions` or `edge://extensions`, turn on **Developer mode**, click **Load unpacked**, and pick the extension folder. Keep **Developer mode** on. If an older unpacked copy is already loaded from another folder, do not remove it first; just load the new folder so settings and any browser-only library are kept. For Firefox, open `about:addons` > gear menu > **Install Add-on From File…** and choose the `.xpi`. After a Zinc update, click **Reload** inside the Zinc popup (or the reload arrow on the extensions page).
 8. **Connect the agent to the library via MCP (optional).** Ask the user first. When Desktop Zinc is running, its MCP server listens on `http://127.0.0.1:23120/mcp` (and stdio is available via `--mcp-stdio`) on Windows, Linux, and macOS:
 
    ```sh

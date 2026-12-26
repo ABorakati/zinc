@@ -101,8 +101,8 @@ Zinc ships its own unified, clean-room Manifest V3 browser extension (**Zinc Web
 To register the native-messaging host or load an unpacked copy of the extension, open **Settings > Integrations** and use **Browser connector**:
 
 1. Click **Install browser connector** (one click on Windows, Linux or macOS). This installs `zinc-host` and writes the native-messaging manifests for your browsers.
-2. In Chrome/Edge/Brave/Vivaldi, unzip `Zinc-Web-Chrome-<version>.zip` and load the folder (`chrome://extensions` / `edge://extensions` → Developer mode → **Load unpacked**). In Firefox, add `Zinc-Web-Firefox-<version>.xpi`. See [Install](install.md#browser-extension-recommended-default).
-3. **Uninstall** removes the native-messaging host and manifests. Remove the extension in the browser as well.
+2. From desktop version 0.9.4, click **Get Zinc Extension** in **Settings > Integrations** (or on the first-run screen). No zip is needed. In Chrome or Edge, type `chrome://extensions` or `edge://extensions` in the address bar. Turn on **Developer mode**, choose **Load unpacked**, and paste the path. Keep **Developer mode** on. Without the desktop app, unzip `Zinc-Web-Chrome-<version>.zip` from the release page. In Firefox, add `Zinc-Web-Firefox-<version>.xpi`. See [Install](install.md#browser-extension-recommended-default).
+3. **Uninstall** removes the native-messaging host and manifests. Remove the extension in the browser as well. If you uninstall Zinc, the extension folder stays so the extension keeps working in browser-only mode. You can delete it after you remove the extension.
 
 #### Saving with the popup, Open in Zinc, and Open in Web
 
@@ -149,9 +149,15 @@ The native host's design, protocol and test setup are described in the repositor
 
 ### Updates
 
-If you installed the Zinc Connector from a browser store (Chrome Web Store, Edge Add-ons), the browser updates it by itself and you see no notice.
+If you installed Zinc Web from a browser store (Chrome Web Store, Edge Add-ons), the browser updates it by itself and you see no notice.
 
-If you loaded it unpacked from a folder, the browser cannot update it. To update, unzip the new release's zip over your folder, then reload the extension in `chrome://extensions` (or `edge://extensions`).
+If you set up Zinc Web from the desktop app (version 0.9.4 or later), Zinc updates the extension folder automatically when the app updates. Open the Zinc button in your browser and click **Reload** (or click the reload arrow on `chrome://extensions` or `edge://extensions`). Keep **Developer mode** on.
+
+To switch from your own unzipped folder to the folder Zinc manages, do not remove the old extension first. Just choose **Load unpacked** and pick the new folder. It takes over and keeps your settings and any browser-only library.
+
+If you loaded it unpacked without the desktop app, download the new zip from the release page, unzip it over your folder, and click **Reload** in the Zinc popup (or the reload arrow on the extensions page).
+
+If you uninstall Zinc, the extension folder stays so that the extension keeps working in browser-only mode. You can delete the folder after you remove the extension.
 
 ## After adding
 

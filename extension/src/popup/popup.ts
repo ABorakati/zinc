@@ -594,6 +594,22 @@ export function formatBatchSummary(res: Extract<BatchSaveResponse, { ok: true }>
   return { tone, message: parts.join(" · ") };
 }
 
+interface ManifestVersion {
+  version?: unknown;
+  version_name?: unknown;
+}
+
+/** The version in the extension's folder when it is not the one that runs, else `null`. */
+export function getAvailableUpdateVersion(
+  running: ManifestVersion | null | undefined,
+  onDisk: ManifestVersion | null | undefined,
+): string | null {
+  if (!running || typeof onDisk?.version !== "string" || !onDisk.version) return null;
+  const same =
+    running.version === onDisk.version && running.version_name === onDisk.version_name;
+  return same ? null : onDisk.version;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Browser Runtime Bridge & DOM Controller                                    */
 /* -------------------------------------------------------------------------- */
@@ -602,6 +618,8 @@ interface BrowserRuntimeLike {
   sendMessage: (message: unknown) => Promise<unknown>;
   openOptionsPage?: () => Promise<void> | void;
   getURL?: (path: string) => string;
+  getManifest?: () => ManifestVersion;
+  reload?: () => void;
 }
 
 interface BrowserTabsLike {
@@ -615,6 +633,8 @@ interface ExtensionGlobal {
       sendMessage?: (msg: unknown, cb?: (res: unknown) => void) => Promise<unknown> | void;
       openOptionsPage?: () => Promise<void> | void;
       getURL?: (path: string) => string;
+      getManifest?: () => ManifestVersion;
+      reload?: () => void;
       lastError?: { message?: string };
     };
     tabs?: {
@@ -629,6 +649,29 @@ interface ExtensionGlobal {
     runtime?: BrowserRuntimeLike;
     tabs?: BrowserTabsLike;
   };
+}
+
+function extensionRuntime() {
+  const g = globalThis as unknown as ExtensionGlobal;
+  return g.browser?.runtime ?? g.chrome?.runtime;
+}
+
+/**
+ * Zinc replaces the files of an unpacked extension; the browser runs the old version until a reload.
+ * Asked here and not in the background worker, which may be the old version.
+ */
+async function checkForDiskUpdate(): Promise<string | null> {
+  try {
+    const runtime = extensionRuntime();
+    if (!runtime?.getManifest || !runtime.getURL || !runtime.reload) return null;
+    const res = await fetch(runtime.getURL("manifest.json"), { cache: "no-store" });
+    return getAvailableUpdateVersion(
+      runtime.getManifest(),
+      (await res.json()) as ManifestVersion | null,
+    );
+  } catch {
+    return null; // The notice is a convenience: the popup works without it.
+  }
 }
 
 function sendRuntimeMessage<T>(message: Record<string, unknown>): Promise<T> {
@@ -718,6 +761,10 @@ export async function initPopup(): Promise<void> {
   const statusLabel = document.getElementById("status-label");
   const openLibraryBtn = document.getElementById("open-library-btn") as HTMLButtonElement | null;
   const openOptionsBtn = document.getElementById("open-options-btn") as HTMLButtonElement | null;
+
+  const updateNotice = document.getElementById("update-notice");
+  const updateNoticeText = document.getElementById("update-notice-text");
+  const updateReloadBtn = document.getElementById("update-reload-btn") as HTMLButtonElement | null;
 
   const pageTitleEl = document.getElementById("page-title");
   const pageHostEl = document.getElementById("page-host");
@@ -1055,11 +1102,18 @@ export async function initPopup(): Promise<void> {
     }
   };
 
+  const syncUpdateReloadButton = (): void => {
+    if (updateReloadBtn) {
+      updateReloadBtn.disabled = isSavingTab || isSavingIdentifier;
+    }
+  };
+
   const setSaveBusy = (busy: boolean): void => {
     isSavingTab = busy;
     saveBtnSpinner.classList.toggle("hidden", !busy);
     saveBtnIcon.classList.toggle("hidden", busy);
     refreshSaveControls();
+    syncUpdateReloadButton();
   };
 
   const setIdentifierBusy = (busy: boolean): void => {
@@ -1068,6 +1122,7 @@ export async function initPopup(): Promise<void> {
     identifierInput.disabled = busy;
     identifierSpinner.classList.toggle("hidden", !busy);
     identifierBtnLabel.textContent = busy ? "Adding…" : "Add";
+    syncUpdateReloadButton();
   };
 
   const refreshState = async (
@@ -1322,6 +1377,20 @@ export async function initPopup(): Promise<void> {
 
   openOptionsBtn?.addEventListener("click", () => {
     openOptionsPage();
+  });
+
+  updateReloadBtn?.addEventListener("click", () => {
+    extensionRuntime()?.reload?.();
+  });
+
+  // Check on disk for a newer unpacked extension without delaying popup load.
+  void checkForDiskUpdate().then((nextVersion) => {
+    if (!nextVersion || !updateNotice || !updateNoticeText) {
+      return;
+    }
+    updateNoticeText.textContent = `Zinc Web ${nextVersion} is ready.`;
+    syncUpdateReloadButton();
+    updateNotice.classList.remove("hidden");
   });
 
   openPdfBtn?.addEventListener("click", () => {

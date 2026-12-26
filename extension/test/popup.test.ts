@@ -12,6 +12,7 @@ import {
   formatItemType,
   formatMultiSaveLabel,
   formatRelativeTime,
+  getAvailableUpdateVersion,
   getStatusBadgeInfo,
   initPopup,
   isSavableUrl,
@@ -1069,5 +1070,175 @@ describe("popup.html multi-item picker markup and styles", () => {
       expect(picker).toContain(selector);
     }
     expect(css).toContain("@media (prefers-color-scheme: dark)");
+  });
+});
+
+describe("getAvailableUpdateVersion", () => {
+  test("returns null when version and version_name match", () => {
+    expect(getAvailableUpdateVersion({ version: "0.9.4" }, { version: "0.9.4" })).toBeNull();
+    expect(
+      getAvailableUpdateVersion(
+        { version: "0.9.4", version_name: "0.9.4-beta.1" },
+        { version: "0.9.4", version_name: "0.9.4-beta.1" },
+      ),
+    ).toBeNull();
+  });
+
+  test("returns the disk short version when version differs", () => {
+    expect(getAvailableUpdateVersion({ version: "0.9.3" }, { version: "0.9.4" })).toBe("0.9.4");
+    expect(
+      getAvailableUpdateVersion(
+        { version: "0.9.3" },
+        { version: "0.9.4.1", version_name: "0.9.4-beta.1" },
+      ),
+    ).toBe("0.9.4.1");
+  });
+
+  test("returns the disk short version when only version_name differs", () => {
+    expect(
+      getAvailableUpdateVersion(
+        { version: "0.9.4", version_name: "0.9.4-beta.1" },
+        { version: "0.9.4", version_name: "0.9.4-beta.2" },
+      ),
+    ).toBe("0.9.4");
+    expect(
+      getAvailableUpdateVersion(
+        { version: "0.9.4", version_name: "0.9.4-beta.1" },
+        { version: "0.9.4" },
+      ),
+    ).toBe("0.9.4");
+  });
+
+  test("returns null for malformed manifests", () => {
+    expect(getAvailableUpdateVersion(null, { version: "0.9.4" })).toBeNull();
+    expect(getAvailableUpdateVersion({ version: "0.9.4" }, null)).toBeNull();
+    expect(getAvailableUpdateVersion({ version: "0.9.4" }, {})).toBeNull();
+    expect(getAvailableUpdateVersion({ version: "0.9.4" }, { version: 123 })).toBeNull();
+  });
+});
+
+describe("popup update notice", () => {
+  type FakeNode = Record<string, any>;
+  const originalDocument = (globalThis as { document?: unknown }).document;
+  const originalChrome = (globalThis as { chrome?: unknown }).chrome;
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    (globalThis as { document?: unknown }).document = originalDocument;
+    (globalThis as { chrome?: unknown }).chrome = originalChrome;
+    globalThis.fetch = originalFetch;
+  });
+
+  async function mountWithManifest(
+    runningManifest: unknown,
+    fetchImpl: () => Promise<unknown>,
+  ) {
+    let reloads = 0;
+    const settings = { ...DEFAULT_SETTINGS };
+    globalThis.fetch = fetchImpl as typeof fetch;
+    (globalThis as { chrome?: unknown }).chrome = {
+      runtime: {
+        lastError: undefined,
+        getManifest: () => runningManifest,
+        getURL: (p: string) => `chrome-extension://test/${p}`,
+        reload: () => {
+          reloads += 1;
+        },
+        sendMessage: (msg: Record<string, unknown>, cb: (res: unknown) => void) => {
+          if (msg.type === "zinc:getSettings") return cb({ ok: true, settings });
+          if (msg.type === "zinc:getState") {
+            return cb({
+              ok: true,
+              mode: "desktop",
+              collections: [],
+              recentSaves: [],
+              activeTab: { id: 7, url: "https://journal.example/paper", title: "Paper" },
+              settings,
+            });
+          }
+          return cb({ ok: true });
+        },
+      },
+      tabs: { query: (_info: unknown, cb: (tabs: Array<{ id: number }>) => void) => cb([{ id: 7 }]) },
+    };
+
+    const nodes: Record<string, FakeNode> = {};
+    const makeNode = (id = ""): FakeNode => {
+      const classes = new Set<string>(id === "update-notice" ? ["update-notice", "hidden"] : []);
+      return {
+        value: "",
+        className: "",
+        textContent: "",
+        disabled: false,
+        classList: {
+          toggle(name: string, force?: boolean) {
+            const on = force ?? !classes.has(name);
+            if (on) classes.add(name);
+            else classes.delete(name);
+          },
+          add: (name: string) => classes.add(name),
+          remove: (name: string) => classes.delete(name),
+          contains: (name: string) => classes.has(name),
+        },
+        addEventListener(name: string, fn: unknown) {
+          this[name] = fn;
+        },
+        replaceChildren() { },
+        appendChild() { },
+        focus() { },
+      };
+    };
+    (globalThis as { document?: unknown }).document = {
+      getElementById: (id: string) => (nodes[id] ??= makeNode(id)),
+      createElement: () => makeNode(),
+      addEventListener() { },
+    };
+
+    await initPopup();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    const hidden = (id: string): boolean => nodes[id]!.classList.contains("hidden");
+    return { nodes, hidden, getReloads: () => reloads };
+  }
+
+  test("shows notice when disk manifest differs and Reload calls chrome.runtime.reload", async () => {
+    const { nodes, hidden, getReloads } = await mountWithManifest(
+      { version: "0.9.3" },
+      async () => ({ ok: true, json: async () => ({ version: "0.9.4" }) }),
+    );
+    expect(hidden("update-notice")).toBe(false);
+    expect(nodes["update-notice-text"]!.textContent).toBe("Zinc Web 0.9.4 is ready.");
+    expect(nodes["update-reload-btn"]!.disabled).toBe(false);
+
+    nodes["update-reload-btn"]!.click();
+    expect(getReloads()).toBe(1);
+  });
+
+  test("stays hidden when manifests match", async () => {
+    const { hidden } = await mountWithManifest(
+      { version: "0.9.4" },
+      async () => ({ ok: true, json: async () => ({ version: "0.9.4" }) }),
+    );
+    expect(hidden("update-notice")).toBe(true);
+  });
+
+  test("stays hidden when fetch fails or returns bad JSON", async () => {
+    const failed = await mountWithManifest(
+      { version: "0.9.3" },
+      async () => {
+        throw new Error("network error");
+      },
+    );
+    expect(failed.hidden("update-notice")).toBe(true);
+
+    const badJson = await mountWithManifest(
+      { version: "0.9.3" },
+      async () => ({
+        ok: true,
+        json: async () => {
+          throw new SyntaxError("invalid json");
+        },
+      }),
+    );
+    expect(badJson.hidden("update-notice")).toBe(true);
   });
 });

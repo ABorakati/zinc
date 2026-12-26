@@ -27,7 +27,8 @@ The `key` in `extension/manifest.json` gives every unpacked install the id `pakg
 ## Updates
 
 - **Firefox:** a signed add-on checks `firefox-updates.json` on the latest release.
-- **Unpacked Chrome/Edge:** the browser cannot update it. Unpack the new zip over the folder.
+- **Unpacked Chrome/Edge with the desktop app (0.9.4 or later):** the app keeps an unpacked copy in one fixed folder and updates it with the app. The popup checks `manifest.json` on disk and shows a **Reload** button when the files change. Keep **Developer mode** on. When switching from a manually unzipped folder, load the new folder without removing the old one first so browser storage is kept. Uninstalling Zinc leaves the folder in place for browser-only mode.
+- **Unpacked Chrome/Edge without the desktop app:** the browser cannot update it. Unpack the new zip over the folder, then click **Reload** in the popup or on the extensions page.
 - **Store installs:** the browser updates them after you upload a new version.
 
 ## Store uploads
