@@ -1948,6 +1948,42 @@ fn the_sync_settings_decide_what_is_sent_and_which_files_move() {
     assert_eq!(both_ways.files_uploaded, 2, "{both_ways:?}");
 }
 
+#[test]
+fn a_file_that_is_too_large_is_named_as_the_reason() {
+    struct Large<'a>(&'a LocalHttp);
+    impl HttpBackend for Large<'_> {
+        fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+            if req.url.contains("/ATTDOWN1/file") {
+                return Err(CoreError::Unsupported("the file is larger than 1024 MB".to_owned()));
+            }
+            self.0.send(req)
+        }
+    }
+    let env = Env::new("web-sync-large-file");
+    env.fake.with(|st| {
+        for key in ["ATTDOWN1", "ATTDOWN2"] {
+            st.user.put_item(
+                key,
+                json!({
+                    "itemType": "attachment",
+                    "linkMode": "imported_file",
+                    "contentType": "text/plain",
+                    "filename": "remote.txt",
+                    "md5": md5_bytes(b"remote"),
+                }),
+            );
+        }
+        st.user.put_file("ATTDOWN2", b"remote");
+    });
+    let summary = env
+        .manager
+        .sync_zotero_with_http(&env.db, Some(env.db_path.as_str()), &sync_config(), &Large(&env.http))
+        .expect("the rest syncs");
+    assert_eq!((summary.files_downloaded, summary.files_failed), (1, 1), "{summary:?}");
+    assert_eq!(summary.files_too_large, 1);
+    assert!(summary.message.contains("1 larger than 1 GB"), "{}", summary.message);
+}
+
 // =================================================================================================
 // Group libraries (through the engine below ServicesManager)
 // =================================================================================================

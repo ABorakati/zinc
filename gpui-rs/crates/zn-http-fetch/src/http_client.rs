@@ -408,6 +408,12 @@ impl HttpBackend for OneHop<'_> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UreqHttpBackend {
+    /// Not an I/O error: the connection is well, and trying again would not help.
+    fn too_large(&self) -> CoreError {
+        let megabytes = self.max_body_bytes / (1024 * 1024);
+        CoreError::Unsupported(format!("the file is larger than {megabytes} MB"))
+    }
+
     fn send_once(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
         let method = Method::from_bytes(req.method.as_bytes()).map_err(|e| {
             CoreError::InvalidInput(format!("invalid HTTP method {}: {e}", req.method))
@@ -448,12 +454,19 @@ impl UreqHttpBackend {
                 headers.insert(name.as_str().to_owned(), val_str.to_owned());
             }
         }
+        // Refused before it is transferred, where the server says how large it is.
+        if resp.body().content_length().is_some_and(|size| size > self.max_body_bytes) {
+            return Err(self.too_large());
+        }
         let body = resp
             .into_body()
             .with_config()
             .limit(self.max_body_bytes)
             .read_to_vec()
-            .map_err(|e| CoreError::Io(format!("failed reading HTTP response body: {e}")))?;
+            .map_err(|e| match e {
+                ureq::Error::BodyExceedsLimit(_) => self.too_large(),
+                e => CoreError::Io(format!("failed reading HTTP response body: {e}")),
+            })?;
 
         Ok(HttpResponse {
             status,
@@ -575,6 +588,18 @@ mod tests {
             std::thread::sleep(silence);
         });
         format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_is_refused_before_it_is_transferred() {
+        let size = usize::try_from(MAX_SYNC_BODY_BYTES).unwrap() + 1;
+        // Sends only the head and stays silent: waiting for the file would take 20 s.
+        let url = serve_slowly(size, 0, Duration::ZERO, Duration::from_secs(20));
+        let started = std::time::Instant::now();
+        let error = UreqHttpBackend::zotero_api().send(file_request("GET", url)).unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
+        assert!(error.to_string().contains("larger than 1024 MB"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
     fn file_request(method: &str, url: String) -> HttpRequest {

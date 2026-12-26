@@ -123,6 +123,9 @@ pub struct FullSyncSummary {
     /// Errors that prevented an attachment sync step from completing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_errors: Vec<String>,
+    /// How many of `files_failed` are too large to be downloaded.
+    #[serde(default)]
+    pub files_too_large: usize,
     /// Local metadata writes zotero.org rejected one by one; they stay queued for the next sync.
     #[serde(default)]
     pub rejected_writes: usize,
@@ -552,6 +555,7 @@ pub fn run_full_zotero_sync_with_http(
     // 3. Reconcile attachment files (upload new files, reconcile modified files, download missing),
     //    as far as the attachment files setting allows.
     let mut attachments = AttachmentSync::default();
+    let mut files_too_large = 0;
     let files_access = status.account.files_access.unwrap_or(false);
     let can_upload = can_write && cfg.files == FilesMode::Sync;
     if files_access && cfg.files != FilesMode::Off {
@@ -593,6 +597,7 @@ pub fn run_full_zotero_sync_with_http(
                 ..Default::default()
             }),
         );
+        files_too_large = job.too_large;
     }
 
     // 4. Optional WebDAV reachability probe when configured.
@@ -628,7 +633,10 @@ pub fn run_full_zotero_sync_with_http(
         })
         .unwrap_or("zotero");
 
-    let file_note = attachments.message_suffix();
+    let mut file_note = attachments.message_suffix();
+    if files_too_large > 0 {
+        file_note.push_str(&format!(" ({files_too_large} larger than 1 GB)"));
+    }
     let conflict_note = if conflicts.is_empty() {
         String::new()
     } else {
@@ -658,6 +666,7 @@ pub fn run_full_zotero_sync_with_http(
         files_uploaded: attachments.counts.uploaded,
         files_failed: attachments.counts.failed,
         attachment_errors: attachments.phase_errors,
+        files_too_large,
         rejected_writes,
         first_write_error,
         conflicts,

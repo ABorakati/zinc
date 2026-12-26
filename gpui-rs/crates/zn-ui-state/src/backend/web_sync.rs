@@ -555,6 +555,12 @@ mod native {
                 count(summary.files_failed, "attachment file", "attachment files")
             ));
         }
+        if summary.files_too_large > 0 {
+            parts.push(format!(
+                "{} larger than 1 GB",
+                count(summary.files_too_large, "of them is", "of them are")
+            ));
+        }
         if !summary.attachment_errors.is_empty() {
             parts.push("attachment syncing did not finish".to_owned());
         }
