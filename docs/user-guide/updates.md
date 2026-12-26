@@ -46,7 +46,7 @@ The browser extension updates separately: see [Releasing the browser extension](
 
 - Installed copies accept only releases whose list of update packages, `zinc-packages.json`, is signed with the release key. The download's size and SHA-256 must match that list, or Zinc does not install it.
 - Zinc downloads the full package each time, not only the changed parts.
-- Your library is migrated when the new version first opens it. A backup `library.backup-v<from>-to-v<to>-<time>.sqlite` is made next to the library first (the last 3 are kept). A library that is newer than the app understands is refused, unchanged.
+- Your library is migrated when the new version first opens it. A backup `library.backup-v<from>-to-v<to>-<time>.sqlite` is made next to the library first. Zinc keeps the backups of the last three upgrades, and starting an unfinished upgrade again replaces only its own backup. From version 0.9.3, Zinc first checks that the disk has about 1.25 times the size of your library free; if not, it changes nothing and says how much it needs. A library that is newer than the app understands is refused, unchanged.
 - Update events are logged under the `update` area ([Logs](logs-and-reports.md)).
 
 How releases are made: [Releasing](../developer-guide/releasing.md).

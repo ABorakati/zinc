@@ -5,11 +5,12 @@ Zinc is a pure-Rust, Zotero-compatible reference manager built on Zed's GPUI (`g
 Detailed Rust workspace rules live in [`.agents/rules/rust-policy.md`](.agents/rules/rust-policy.md) and [`core/native/AGENTS.md`](core/native/AGENTS.md).
 
 ## Repository Layout
-- `gpui-rs/` — Primary pure-Rust GPUI desktop & browser WebAssembly workspace (15 crates, self-contained assets in `gpui-rs/assets/`).
+- `gpui-rs/` — Primary pure-Rust GPUI desktop & browser WebAssembly workspace (self-contained assets in `gpui-rs/assets/`).
   - `crates/zn-gpui-app` — Native desktop executable (`zinc-gpui`, single OS process, zero Bun/Node runtime).
   - `crates/zn-gpui-web` — Browser & MV3 extension WASM edition (`gpui_web` + `gpui_wgpu` + `@sqlite.org/sqlite-wasm` + IndexedDB persistence).
   - `crates/zn-ui-{theme,state,chrome,list,itempane,reader,webview,settings}` — Modular UI crates (portable over `Box<dyn SqlBackend>`).
   - `crates/zn-cite-runtime`, `zn-wasm-runtime`, `zn-services` — In-process `hayagriva` + `rquickjs` CSL/translators, Wasmtime `zinc:plugin@0.1.0` host with Install/Uninstall, local HTTP/MCP/Connector/Sync services.
+  - `crates/zn-cli` — `zinc-cli`, the command line. It builds its commands from the MCP tool list at run time: never add a tool name to it.
   - `crates/zn-ui-tests`, `zn-bench` — Headless E2E tests, Word/connector tests, pure-Rust property fuzz suite (`fuzz_rust`), and `--release` benchmarks.
 - `core/native/` — Shared 21-crate pure-Rust core (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-pdf` on `hayro 0.10`, `zn-pdf-annot`, `zn-ocr`, `zn-cite`, `zn-notes`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-onnx`, `zn-core`, `zn-core-napi`, `zn-core-wasm`, `zn-connector-host`).
 - `word/` — Microsoft Word COM add-in (`word/addin`, `word/sidebar`, `word/harness`) and Office.js task-pane add-in (`word/officejs`).

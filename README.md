@@ -81,6 +81,10 @@ Start-up is **5.4× faster** to a window (0.34 s warm median, 0.32 to 0.37 s) an
 
 Zinc has a built-in connection for AI assistants (an MCP server with **26 built-in tools**), so there is nothing extra to install. Connect Claude Code or another assistant and ask it to add papers in bulk (`add_items`), find papers, read your notes, highlights and PDFs, inspect, render, annotate, or edit PDF pages (`pdf_inspect`, `pdf_render_page`, `pdf_annotate`, `pdf_edit`), sort items into collections, add tags, or format a reference list in any style. The Word add-in has its own connection, so an assistant can also check and fix the citations in the document you have open. Both accept connections only from your own computer. Setup is in [MCP for AI agents](#mcp-for-ai-agents). Zotero 10 has nothing like it built in.
 
+### Zinc on the command line
+
+From version 0.9.3, `zinc-cli` comes with Zinc and gives you the same tools in a terminal or a script. Search your library, add a list of DOIs, tag papers or export a reference list, also while Zinc is closed. See the [command-line guide](docs/user-guide/command-line.md).
+
 ### Still your Zotero library
 
 Zinc copies your Zotero data folder without changing it, then keeps in step with a local Zotero or with your zotero.org account. You can switch between the two apps, or use both. It saves from journal sites with Zotero's own translators and listens on Zotero 10's standard local ports (`23119` and `23116`), so existing Zotero ecosystem tools — the official **Zotero Connector**, the official **LibreOffice Zotero plugin**, **WordCraft**, **Obsidian** plugins, `pyzotero`, Raycast and **Better BibTeX** tools — work unchanged on Windows, Linux and macOS, including when the Zinc window is closed via the optional background daemon or system tray. Citation keys with automatic `.bib` export (as in Better BibTeX) and your own attachment folder (as in ZotMoov) come built in, so you need neither plugin.
@@ -183,7 +187,8 @@ Built in, no plugin to install:
 - **Plugins in a sandbox**: install a plugin from a file in Settings > Plugins, switch it on or off, or remove it. Each plugin runs in its own sandbox and can only do what you allowed when you installed it.
 - **Word add-in** with a sidebar and its own MCP server.
 - **Browser connector & Zinc Web extension**: the official Zotero Connector works on port 23119, and the unified **Zinc Web** extension (Chrome, Edge, Brave, Vivaldi and Firefox on Windows, Linux and macOS) saves with the app closed via the bundled, auto-updating `zinc-host` native-messaging host, offers **Open in Zinc** and **Open in Web**, and runs a standalone offline WASM library in a browser tab.
-- **A connection for AI assistants** (MCP), so an assistant can search and organise your library.
+- **A connection for AI assistants** (MCP), so an assistant can search and organise your library and add papers to it.
+- **A command line** (`zinc-cli`) with the same tools, for terminals and scripts ([Command line](docs/user-guide/command-line.md)).
 - A per-user **Windows installer** with **signed auto-update**, **actionable update notifications** (**Download**, progress bar, **Restart to Update**, **Ignore for now**), and **external Word add-in staging** so Windows updates apply cleanly while Word is open; an **AppImage** and tarball for Linux; a **package and portable zip** for macOS; crash logging and versioned database migrations.
 
 ## Screenshots
@@ -346,6 +351,7 @@ Full benchmarks, API examples, and parity documentation live in **[ABorakati/cit
 | Mobile apps | ✅ | ❌ | Unverified for Zotero 10 (a desktop install cannot show it). Sync through zotero.org and use Zotero's own mobile apps. |
 | Local API for other programs | ✅ | ✅ | Zotero 10: read-only Local Web API v3 on port 23119 (off by default). Zinc: serves the same Zotero 10 Local Web API v3 (`/api/users/0/...`, `/api/groups/...`) on port 23119 (on by default, toggle in Settings > Integrations) plus Zinc's own HTTP API on port 23120. |
 | MCP server for AI agents | ❌ | ✅ | 26 built-in tools in the core (including `add_items`, `pdf_inspect`, `pdf_render_page`, `pdf_annotate`, and `pdf_edit`), plus a server in the Word add-in. No MCP server was found in the Zotero 10 install. |
+| Command line | ❌ | ✅ | `zinc-cli` (from 0.9.3) runs the same tools from a terminal, with Zinc open or closed. |
 
 ## Install
 
@@ -476,7 +482,7 @@ If you also work on the legacy Bun/SolidJS frontend (`gpui-ui/`), the TypeScript
 
 | Path | What is in it |
 | --- | --- |
-| `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly app: `crates/` (UI, reader, settings, webview, `zn-services`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-gpui-app`, `zn-gpui-web`, `zn-ui-tests`, `zn-bench`), `assets/` (fonts, icons), and `scripts/` (standalone bundling, packaging, WASM builds) |
+| `gpui-rs/` | The pure-Rust GPUI desktop and WebAssembly app: `crates/` (UI, reader, settings, webview, `zn-services`, `zn-cite-runtime`, `zn-wasm-runtime`, `zn-gpui-app`, `zn-gpui-web`, `zn-cli`, `zn-ui-tests`, `zn-bench`), `assets/` (fonts, icons), and `scripts/` (standalone bundling, packaging, WASM builds) |
 | `core/native/` | Shared pure-Rust core crates (`zn-base`, `zn-db`, `zn-search`, `zn-ops`, `zn-notes`, `zn-pdf`, `zn-pdf-annot`, `zn-cite`, `zn-io`, `zn-bbt`, `zn-zport`, `zn-sync`, `zn-connector`, `zn-mcp`, `zn-plugin-sup`, `zn-core`, `zn-connector-host`) linked directly into `gpui-rs` |
 | `core/` | The earlier TypeScript core (reference code, migrations, the earlier `fetch-zotero-vendor.ts`, replaced by the Rust `zinc-vendor`, the MCP stdio script) and its fuzz and integration tests. The released app does not run it |
 | `gpui-ui/` | The earlier Bun/SolidJS/GPUIX interface and its historical benchmark and packaging scripts. The released app does not run it |

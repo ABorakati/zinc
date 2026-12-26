@@ -1,114 +1,111 @@
 # Command line (`zinc-cli`)
 
-`zinc-cli` exposes every Zinc MCP tool from a terminal, including tools added by enabled plugins. It works whether Zinc is open or closed.
+`zinc-cli` lets you search and change your Zinc library from a terminal or a script. It comes with Zinc from version 0.9.3, and works whether Zinc is open or closed.
+
+It is not a separate app. It has no window or settings, and it passes each command to Zinc, which does the work. The commands are the same tools that AI assistants get ([MCP for AI agents](mcp.md)), including those added by your [plugins](plugins.md).
+
+Commands such as `add-items`, `update-item` and `trash-item` change your library at once, without asking. Try them on a copy first if you are writing a script (see [Another library](#another-library)).
 
 ## Where it is
 
-`zinc-cli` ships next to `zinc-gpui` and is not added to `PATH`. Call it by its full path, or add its folder to your `PATH` yourself:
+| How you installed Zinc | Where `zinc-cli` is |
+| --- | --- |
+| Windows installer | `%LOCALAPPDATA%\Zinc\current\zinc-cli.exe` |
+| Windows portable ZIP | `zinc-cli.exe` in the unzipped folder |
+| macOS | `/Applications/Zinc.app/Contents/MacOS/zinc-cli` |
+| Linux `.tar.gz` | `zinc-cli` in the unpacked folder |
+| Linux AppImage | inside the AppImage, so use the `.tar.gz` if you need the command line |
 
-- **Windows installer:** `%LOCALAPPDATA%\Zinc\current\zinc-cli.exe` (or the folder where you installed Zinc)
-- **Windows portable ZIP:** `zinc-cli.exe` in the unzipped folder
-- **macOS:** `/Applications/Zinc.app/Contents/MacOS/zinc-cli`
-- **Linux:** `zinc-cli` next to `zinc-gpui` inside the extracted tarball or AppImage (`usr/bin/zinc-cli`)
-
-Set `ZINC_EXE` if you want `zinc-cli` to launch a different `zinc-gpui` binary. Pass `--library-file <path>` before the tool name to use a specific library instead of the default one.
-
-## Usage
-
-Tool and option names accept hyphens (`-`) or underscores (`_`). Option values are converted using each tool's schema; a boolean flag without a value means `true`. Repeat a list option to pass multiple items, pass a JSON array, or pass `-` to read one value per line from standard input.
-
-- `zinc-cli` or `zinc-cli --help` lists every available tool and its title.
-- `zinc-cli <tool> --help` shows the tool's description and options.
-- `--json '{...}'` (or `--json -` from standard input) passes the whole input as JSON.
-- `--out <file>` saves image output (such as `pdf_render_page`) to a file.
-- If a tool defines an option with the same name as one of `zinc-cli`'s own options, the tool's option wins after the tool name.
-
-## Examples
-
-Define `cli` once for your shell:
+It is not added to your `PATH`, so use its full path. The examples below store that path in a variable first.
 
 PowerShell:
+
 ```powershell
 $cli = "$env:LOCALAPPDATA\Zinc\current\zinc-cli.exe"
 ```
 
-Bash (macOS; on Linux, point `cli` at your extracted `zinc-cli`):
+macOS (on Linux, use the path of your own copy):
+
 ```bash
 cli="/Applications/Zinc.app/Contents/MacOS/zinc-cli"
 ```
 
-### 1. List all tools and their options
+In PowerShell, write `& $cli`. In Bash, write `"$cli"`. Everything after that is the same.
 
-PowerShell:
+## Find the right command
+
 ```powershell
 & $cli --help
 & $cli search-library --help
 ```
 
-Bash:
-```bash
-"$cli" --help
-"$cli" search-library --help
-```
+The first lists every command. The second explains one command and its options. If you mistype a name, `zinc-cli` suggests the right one.
 
-### 2. Search your library
+## Examples
 
-When a tool has one required option (or one main list), you can pass its value without the option name:
+### Search, and read one item
 
-PowerShell:
 ```powershell
 & $cli search-library dopamine --limit 5
-```
-
-Bash:
-```bash
-"$cli" search-library dopamine --limit 5
-```
-
-### 3. Inspect one item by key
-
-PowerShell:
-```powershell
 & $cli get-item ABCD1234
 ```
 
-Bash:
-```bash
-"$cli" get-item ABCD1234
+The search result gives each item's 8-character key, which the other commands use.
+
+### Add papers
+
+```powershell
+& $cli add-items --identifiers 10.1038/nature14539 --identifiers https://www.bmj.com/content/372/bmj.n71
+& $cli add-items --identifiers 10.1038/nature14539 --attach-pdf
 ```
 
-### 4. Save a rendered PDF page to a file
+You can use DOIs, ISBNs, PubMed and arXiv numbers, and links to article pages, up to 100 at a time. Papers you already have are not added again. To add a whole list, put one entry on each line of a file:
 
-PowerShell:
+```powershell
+Get-Content papers.txt | & $cli add-items --identifiers -
+```
+
+```bash
+"$cli" add-items --identifiers - < papers.txt
+```
+
+### Tag an item, or change its details
+
+```powershell
+& $cli add-tags --item-key ABCD1234 --tags methods --tags "to read"
+'{"key":"ABCD1234","fields":{"title":"Updated title"}}' | & $cli update-item --json -
+```
+
+### Save a PDF page as a picture
+
 ```powershell
 & $cli pdf-render-page --key ABCD1234 --page 1 --out page1.png
 ```
 
-Bash:
-```bash
-"$cli" pdf-render-page --key ABCD1234 --page 1 --out page1.png
-```
+## How options work
 
-### 5. Pass a list from standard input or a full JSON object
+- **Lists:** repeat the option, give a JSON list, or use `-` to read one entry per line from another command or a file.
+- **Yes or no:** the option on its own means yes. Add `false` to say no.
+- **Everything as JSON:** `--json '{...}'`, or `--json -` to read it from another command.
+- **The main value** of a command can go without its option name, as in `search-library dopamine`.
+- **Pictures:** `--out <file>` saves them. Without it, you only get a message that there was one.
 
-PowerShell:
+## Another library
+
+`zinc-cli` opens the library that Zinc normally opens. To use another one, name it before the command:
+
 ```powershell
-Get-Content tags.txt | & $cli add-tags --item-key ABCD1234 --tags -
-'{"key":"ABCD1234","fields":{"title":"Updated title"}}' | & $cli update-item --json -
+& $cli --library-file C:\papers\copy.sqlite search-library dopamine
 ```
 
-Bash:
-```bash
-"$cli" add-tags --item-key ABCD1234 --tags - < tags.txt
-"$cli" update-item --json - <<< '{"key":"ABCD1234","fields":{"title":"Updated title"}}'
-```
+If you have more than one copy of Zinc, set the environment variable `ZINC_EXE` to the `zinc-gpui` program that should do the work.
 
-## Exit codes
+## In scripts
+
+Results are written as JSON in UTF-8, and errors go to standard error. The exit code tells you what happened:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success |
-| `1` | The tool failed, or `zinc-cli` could not start or talk to `zinc-gpui` |
-| `2` | Wrong use (unknown tool or option, missing required option, invalid value or JSON) |
-
-Results are written to standard output as UTF-8 (JSON text verbatim). Errors go to standard error.
+| `0` | It worked. For `add-items`, read the `status` of each entry as well: some papers can fail while others are added |
+| `1` | The command failed, or `zinc-cli` could not start Zinc |
+| `2` | The command was written wrongly: an unknown name, a missing option or a value that does not fit |

@@ -82,7 +82,8 @@ What `migrate(db, path)` does:
 
 - Reads `schema_version` (0 means a new, empty file). If it is newer than `SCHEMA_HEAD`, it throws `LibraryTooNewError` and changes nothing; the app must be updated to open that library.
 - If the library is already current, it returns without touching the file.
-- Otherwise, for an existing library that has items, it first makes a backup with `VACUUM INTO library.backup-v<from>-to-v<to>-<time>.sqlite` next to the database and keeps the newest three such files. Other backups are never touched. If the backup cannot be made, nothing is upgraded.
+- Otherwise, for an existing library that has items, it first makes a backup with `VACUUM INTO library.backup-v<from>-to-v<to>-<time>.sqlite` next to the database and keeps one backup per upgrade, for the newest three upgrades: a new, complete copy replaces those that earlier, unfinished starts of the same upgrade left. Other backups are never touched. If the backup cannot be made, nothing is upgraded.
+- The desktop app checks the free disk space before it writes that backup (`zn-db/src/migrations/disk.rs`). It needs 1.25 times the library size: the backup is at most as large as the library, and the 8 to 9 step wrote 1% more. A step that builds large new indexes can need more (1.52 times from schema 6); it then fails and is rolled back.
 - Then, in one `BEGIN IMMEDIATE` transaction with foreign keys switched off, it runs every pending migration in order, recording `schema_version` after each, then runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check` (new violations count) and commits.
 - Any throw or failed check rolls everything back and raises `MigrationError`, whose message names the failing migration and the backup. The file is unchanged.
 

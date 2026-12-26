@@ -98,6 +98,24 @@ A plugin can offer its own tools to the same MCP server. They show up next to th
 - **Errors.** If a plugin fails, times out, or the agent sends arguments that do not match the tool's schema, the agent receives a tool error with the reason. Zinc checks the arguments before the plugin runs.
 - Tools marked read-only or non-destructive by the plugin are passed to the agent as hints; your agent's own confirmation prompts follow them.
 
+### Adding papers
+
+From version 0.9.3, an assistant can add papers with `add_items`. Ask for them in one go, for example "add these ten DOIs to my Methods collection and attach the PDFs". Each entry gets its own answer:
+
+| Answer | What it means |
+| --- | --- |
+| `added` | The paper is in your library |
+| `already_in_library` | You had it, so nothing was added. It still goes into the collection you named |
+| `choose` | The link lists several papers. Nothing was saved, and the assistant can add the ones you pick |
+| `not_found` | No paper was found for this entry |
+| `error` | The reason is given, for example that a website refused the request |
+
+- **Links:** Zinc reads the page as its own "add by link" does, but without your browser's sign-in. Some publishers refuse programs that are not browsers. Zinc then finds the paper from the link itself, which works for Nature, BMJ, PLOS and ScienceDirect, and for links that contain `/doi/`. If that fails too, use the DOI, or save the page with the [browser button](adding-items.md#the-browser-connector).
+- **PDFs:** only freely available ones. If there is none, or the download fails, the paper is still added.
+- **What it refuses:** addresses on your own computer or network, and attachments or notes, so an assistant cannot use it to copy a file from your disk into the library.
+
+The same command is available in a terminal: [Command line](command-line.md#add-papers).
+
 ## Word MCP
 
 The Word add-in (see [Word add-in](word.md)) runs its own MCP server so an agent can work on the document you have open in Word: find sources, insert and edit citations, build the bibliography and change the style. It exists only while Word is running with the add-in loaded, and is on by default. Citations are formatted as for any other document in Word, with the formatter chosen in Settings > Cite (see [Formatting mode](citations.md#formatting-mode)).

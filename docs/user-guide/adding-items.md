@@ -37,6 +37,8 @@ Choose **Add > Add Item by Identifier…**, or paste identifiers into the list (
 
 A summary appears when the lookup finishes: how many items were added, how many were already in the library, and how many failed (with the reason). If some identifiers fail, the box keeps only those so you can correct and retry. The first new item is selected afterwards.
 
+To add papers from a script, or to let an AI assistant do it, see [Command line](command-line.md#add-papers) and [MCP for AI agents](mcp.md#adding-papers).
+
 Two settings under **Settings > General > Adding items** affect this and the other add routes:
 
 - **Automatically attach associated PDFs when adding items**: after adding, runs [Find Full Text](find-full-text.md) on the new items.

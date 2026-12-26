@@ -37,6 +37,7 @@ export function volumes(base: string): Volume[] {
 		...groups.map((t) => ({ title: t, href: `${base}features/#${slug(t)}` })),
 		{ title: "Word add-in", href: `${base}user-guide/word/` },
 		{ title: "AI assistants", href: `${base}user-guide/mcp/` },
+		{ title: "Command line", href: `${base}user-guide/command-line/` },
 	];
 	return list.map((v, i) => ({
 		...v,

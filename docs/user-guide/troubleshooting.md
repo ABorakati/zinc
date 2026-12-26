@@ -6,6 +6,7 @@ First look at the [log](logs-and-reports.md). **Tools > Report a problem...** ga
 
 - **"This library was opened by a newer version of Zinc".** The library file was migrated by a newer build than the one you are running. Nothing was changed. Install the newer version ([Updates](updates.md)).
 - **A migration failed.** The library file is unchanged (the migration runs in one transaction that is rolled back). The message names the backup `library.backup-v<from>-to-v<to>-<time>.sqlite` that was made next to the library first. See [Database and migrations](../developer-guide/database.md).
+- **"The library was not upgraded".** The disk that holds the library is too full for the backup and the upgrade. The message says how many MB are needed. Your library has not been changed: free some space and start Zinc again.
 - **The first-run screen appears every time.** The saved library path points at a file that is not there, for example on an unplugged drive. The screen says so. Reconnect the drive, or open or import another library ([First run](first-run.md)).
 
 ## The browser connector or a Zotero plugin says Zotero is not running
