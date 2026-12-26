@@ -36,6 +36,7 @@ use crate::websync::push::{PushContext, PushResult, pending_count, push_once};
 use crate::websync::state::{
     FilesMode, STORAGE_QUOTA_STATE_KEY, SyncModeName, files_mode, get_state, set_state, sync_mode,
 };
+use crate::websync::webdav_files::{WebDavFiles, download_from_webdav};
 use crate::websync::zip::{entry_target, is_zip, read_zip};
 
 pub const BROWSER_DB_FILE: &str = "/opfs/zinc/library.sqlite";
@@ -109,6 +110,8 @@ pub struct ImportedAttachment {
     pub path: Option<String>,
     pub filename: String,
     pub md5: Option<String>,
+    /// Modification time of the synced file, in milliseconds.
+    pub mtime: Option<i64>,
     pub link_mode: String,
     pub snapshot: bool,
 }
@@ -123,6 +126,9 @@ pub struct FilesContext<'a> {
     pub storage_dir: &'a str,
     pub file_redirect: FileRedirect,
     pub should_stop: Option<&'a dyn Fn() -> bool>,
+    /// Keeps the files on a WebDAV server instead of zotero.org. Only for My Library: files of
+    /// group libraries are always on zotero.org.
+    pub webdav: Option<&'a WebDavFiles<'a>>,
 }
 
 fn ref_of(ctx: &FilesContext<'_>) -> LibraryRef {
@@ -196,6 +202,7 @@ pub fn imported_attachments(
             path,
             filename,
             md5,
+            mtime: data.get("mtime").and_then(Value::as_i64),
             link_mode,
             snapshot,
         });
@@ -298,7 +305,7 @@ fn get_file_base(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<FileBase>>
     Ok(Some(v))
 }
 
-fn file_mtime_ms(path: &str) -> Option<i64> {
+pub(super) fn file_mtime_ms(path: &str) -> Option<i64> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::time::UNIX_EPOCH;
@@ -314,7 +321,7 @@ fn file_mtime_ms(path: &str) -> Option<i64> {
     }
 }
 
-fn set_file_base(
+pub(super) fn set_file_base(
     db: &dyn SqlBackend,
     fs: &dyn FsBackend,
     key: &str,
@@ -332,7 +339,7 @@ fn set_file_base(
     set_state(db, &base_name(key), Some(&json))
 }
 
-fn percent_decode_lossy(input: &str) -> String {
+pub(super) fn percent_decode_lossy(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -359,7 +366,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn put_file(fs: &dyn FsBackend, path: &str, data: &[u8]) -> CoreResult<()> {
+pub(super) fn put_file(fs: &dyn FsBackend, path: &str, data: &[u8]) -> CoreResult<()> {
     let dir = path_dirname(path);
     if !dir.is_empty() {
         fs.create_dir_all(&dir)?;
@@ -372,6 +379,9 @@ pub fn download_one(
     a: &ImportedAttachment,
     conflict_copy: Option<&str>,
 ) -> CoreResult<u64> {
+    if let Some(webdav) = ctx.webdav {
+        return download_from_webdav(ctx, webdav, a, conflict_copy);
+    }
     let prefix = ref_of(ctx).prefix;
     let req_path = format!("{prefix}/items/{}/file", a.key);
     let res = ctx
@@ -445,27 +455,55 @@ pub fn download_one(
         return Ok(bytes.len() as u64);
     }
 
-    ctx.db.begin_transaction()?;
-    let tx_res: CoreResult<()> = (|| {
-        ctx.db
-            .execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
-        let r = ctx.db.execute(
-            "UPDATE attachments SET path = ? WHERE item_key = ?",
-            &[SqlValue::Text(target), SqlValue::Text(a.key.clone())],
-        );
-        let _ = ctx
-            .db
-            .execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        r.map(|_| ())
+    without_outbox(ctx.db, || set_attachment_path(ctx.db, &a.key, &target))?;
+    Ok(bytes.len() as u64)
+}
+
+pub(super) fn set_attachment_path(db: &dyn SqlBackend, key: &str, path: &str) -> CoreResult<()> {
+    db.execute(
+        "UPDATE attachments SET path = ? WHERE item_key = ?",
+        &[SqlValue::Text(path.to_owned()), SqlValue::Text(key.to_owned())],
+    )?;
+    Ok(())
+}
+
+/// Records which file (MD5 and modification time) the item stands for.
+pub(super) fn set_item_file(
+    db: &dyn SqlBackend,
+    key: &str,
+    md5: &str,
+    mtime: i64,
+) -> CoreResult<()> {
+    db.execute(
+        "UPDATE items SET data = json_set(data, '$.md5', ?, '$.mtime', ?) WHERE key = ?",
+        &[
+            SqlValue::Text(md5.to_owned()),
+            SqlValue::Integer(mtime),
+            SqlValue::Text(key.to_owned()),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Runs `write` in a transaction whose changes are not queued for zotero.org.
+pub(super) fn without_outbox(
+    db: &dyn SqlBackend,
+    write: impl FnOnce() -> CoreResult<()>,
+) -> CoreResult<()> {
+    db.begin_transaction()?;
+    let written = (|| {
+        db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
+        let result = write();
+        let _ = db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
+        result
     })();
-    match tx_res {
-        Ok(()) => ctx.db.commit()?,
+    match written {
+        Ok(()) => db.commit(),
         Err(e) => {
-            let _ = ctx.db.rollback();
-            return Err(e);
+            let _ = db.rollback();
+            Err(e)
         }
     }
-    Ok(bytes.len() as u64)
 }
 
 pub fn download_missing(ctx: &FilesContext<'_>, job: &mut FileJob) -> CoreResult<()> {
@@ -622,31 +660,7 @@ fn upload_file(
     }
 
     set_file_base(ctx.db, ctx.fs, &a.key, path, &md5)?;
-    ctx.db.begin_transaction()?;
-    let tx_res: CoreResult<()> = (|| {
-        ctx.db
-            .execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
-        let r = ctx.db.execute(
-            "UPDATE items SET data = json_set(data, '$.md5', ?, '$.mtime', ?) WHERE key = ?",
-            &[
-                SqlValue::Text(md5),
-                SqlValue::Integer(mtime),
-                SqlValue::Text(a.key.clone()),
-            ],
-        );
-        let _ = ctx
-            .db
-            .execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        r.map(|_| ())
-    })();
-    match tx_res {
-        Ok(()) => ctx.db.commit()?,
-        Err(e) => {
-            let _ = ctx.db.rollback();
-            return Err(e);
-        }
-    }
-    Ok(())
+    without_outbox(ctx.db, || set_item_file(ctx.db, &a.key, &md5, mtime))
 }
 
 pub fn upload_missing(ctx: &FilesContext<'_>) -> CoreResult<(usize, usize)> {
@@ -1795,6 +1809,7 @@ impl WebSyncService {
                     storage_dir: &self.storage_dir,
                     file_redirect: self.file_redirect,
                     should_stop: None,
+                    webdav: None,
                 };
                 if let Err(e) = upload_missing(&ctx) {
                     let _ = set_state(db, "web_error", Some(&e.to_string()));
@@ -1819,6 +1834,7 @@ impl WebSyncService {
                             storage_dir: &self.storage_dir,
                             file_redirect: self.file_redirect,
                             should_stop: None,
+                            webdav: None,
                         };
                         if let Err(e) = upload_missing(&ctx) {
                             let _ = set_state(
@@ -1842,6 +1858,7 @@ impl WebSyncService {
                 storage_dir: &self.storage_dir,
                 file_redirect: self.file_redirect,
                 should_stop: None,
+                webdav: None,
             };
             if let Err(e) = reconcile_files(&base_ctx, upload && can_write) {
                 let _ = set_state(db, "web_error", Some(&e.to_string()));
@@ -1861,6 +1878,7 @@ impl WebSyncService {
                         storage_dir: &self.storage_dir,
                         file_redirect: self.file_redirect,
                         should_stop: None,
+                        webdav: None,
                     };
                     if let Err(e) = reconcile_files(&gctx, upload && g.files_editable) {
                         let _ = set_state(
@@ -1915,6 +1933,7 @@ impl WebSyncService {
             storage_dir: &self.storage_dir,
             file_redirect: self.file_redirect,
             should_stop: None,
+            webdav: None,
         })
     }
 
@@ -1942,6 +1961,7 @@ impl WebSyncService {
             storage_dir: &self.storage_dir,
             file_redirect: self.file_redirect,
             should_stop: Some(&stop_check),
+            webdav: None,
         };
         if let Err(e) = download_missing(&ctx, &mut job) {
             let _ = set_state(db, "web_error", Some(&e.to_string()));
@@ -1965,6 +1985,7 @@ impl WebSyncService {
                     storage_dir: &self.storage_dir,
                     file_redirect: self.file_redirect,
                     should_stop: Some(&stop_check),
+                    webdav: None,
                 };
                 if let Err(e) = download_missing(&gctx, &mut sub) {
                     let _ = set_state(db, &self.state_name("web_error", g.id), Some(&e.to_string()));
@@ -2995,6 +3016,7 @@ mod tests {
                 storage_dir: svc.storage_dir(),
                 file_redirect: FileRedirect::Manual,
                 should_stop: None,
+                webdav: None,
             },
             &att,
             None,
@@ -3435,6 +3457,7 @@ mod tests {
                 storage_dir: svc.storage_dir(),
                 file_redirect: FileRedirect::Manual,
                 should_stop: None,
+                webdav: None,
             },
             true,
         )
