@@ -30,12 +30,14 @@ $VendorDir = Join-Path $BundleDir "vendor"
 
 Write-Host "[bundle-standalone] Profile: $ProfileDir" -ForegroundColor Cyan
 
-# 1. Build zinc-gpui binary
+# 1. Build zinc-gpui and zinc-cli binaries in one call so shared crates build once
 if (-not $SkipBuild) {
     $cargoArgs = @(
         "build",
         "-p", "zn-gpui-app",
         "--bin", "zinc-gpui",
+        "-p", "zn-cli",
+        "--bin", "zinc-cli",
         "--manifest-path", $ManifestPath,
         "--target-dir", $TargetDir
     )
@@ -53,6 +55,10 @@ $BinarySrc = Join-Path (Join-Path $TargetDir $ProfileDir) "zinc-gpui.exe"
 if (-not (Test-Path -LiteralPath $BinarySrc -PathType Leaf)) {
     throw "Expected built binary not found at: $BinarySrc"
 }
+$CliBinarySrc = Join-Path (Join-Path $TargetDir $ProfileDir) "zinc-cli.exe"
+if (-not (Test-Path -LiteralPath $CliBinarySrc -PathType Leaf)) {
+    throw "Expected built CLI binary not found at: $CliBinarySrc"
+}
 
 # 2. Prepare clean bundle directory
 if (Test-Path -LiteralPath $BundleDir) {
@@ -60,8 +66,9 @@ if (Test-Path -LiteralPath $BundleDir) {
 }
 New-Item -ItemType Directory -Path $VendorDir -Force | Out-Null
 
-# 3. Copy standalone executable (local embeddings run in-process via pure-Rust wgpu 30; zero ONNX/DirectML DLLs)
+# 3. Copy standalone executables (local embeddings run in-process via pure-Rust wgpu 30; zero ONNX/DirectML DLLs)
 Copy-Item -LiteralPath $BinarySrc -Destination (Join-Path $BundleDir "zinc-gpui.exe") -Force
+Copy-Item -LiteralPath $CliBinarySrc -Destination (Join-Path $BundleDir "zinc-cli.exe") -Force
 
 Add-VisualCppRuntime -Dir $BundleDir -Tag "bundle-standalone"
 

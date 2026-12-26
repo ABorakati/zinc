@@ -98,6 +98,10 @@ if [ ! -f "$BUNDLE_DIR/zinc-gpui" ]; then
   echo "Error: expected binary not found at $BUNDLE_DIR/zinc-gpui" >&2
   exit 1
 fi
+if [ ! -f "$BUNDLE_DIR/zinc-cli" ]; then
+  echo "Error: expected CLI binary not found at $BUNDLE_DIR/zinc-cli" >&2
+  exit 1
+fi
 
 write_metadata() {
   local artifact="$1"
@@ -126,6 +130,8 @@ mkdir -p \
 
 cp "$BUNDLE_DIR/zinc-gpui" "$APPDIR/usr/bin/zinc-gpui"
 chmod 755 "$APPDIR/usr/bin/zinc-gpui"
+cp "$BUNDLE_DIR/zinc-cli" "$APPDIR/usr/bin/zinc-cli"
+chmod 755 "$APPDIR/usr/bin/zinc-cli"
 for rt_lib in "$BUNDLE_DIR"/*.so*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$APPDIR/usr/bin/"
 done
@@ -194,6 +200,8 @@ rm -rf "$TAR_STAGE"
 mkdir -p "$TAR_STAGE"
 cp "$BUNDLE_DIR/zinc-gpui" "$TAR_STAGE/zinc-gpui"
 chmod 755 "$TAR_STAGE/zinc-gpui"
+cp "$BUNDLE_DIR/zinc-cli" "$TAR_STAGE/zinc-cli"
+chmod 755 "$TAR_STAGE/zinc-cli"
 for rt_lib in "$BUNDLE_DIR"/*.so*; do
   [ -f "$rt_lib" ] && cp -L "$rt_lib" "$TAR_STAGE/"
 done

@@ -9,6 +9,13 @@ all-features = false
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+  # `ttf-parser` is unmaintained; no vulnerability is reported. GPUI's renderer (gpui_renderer_wgpu
+  # 0.3.0) and cosmic-text 0.19 (through fontdb 0.23) both need it, so only copying two crates
+  # would remove it. Remove this entry when releases of both without it are out: fontdb 0.24
+  # already dropped it, and cosmic-text's main branch uses that.
+  { id = "RUSTSEC-2026-0192", reason = "unmaintained only; removed with the next cosmic-text and gpui_renderer_wgpu releases" },
+]
 
 [licenses]
 version = 2

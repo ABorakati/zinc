@@ -3283,12 +3283,6 @@
  },
  {
   "name": "quick-xml",
-  "version": "0.38.4",
-  "license": "MIT",
-  "repository": "https://github.com/tafia/quick-xml"
- },
- {
-  "name": "quick-xml",
   "version": "0.41.0",
   "license": "MIT",
   "repository": "https://github.com/tafia/quick-xml"
@@ -4018,6 +4012,12 @@
   "version": "0.11.2",
   "license": "MIT OR Apache-2.0",
   "repository": "https://github.com/servo/string-cache"
+ },
+ {
+  "name": "strsim",
+  "version": "0.11.1",
+  "license": "MIT",
+  "repository": "https://github.com/rapidfuzz/strsim-rs"
  },
  {
   "name": "strum",

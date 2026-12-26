@@ -6,8 +6,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **Zinc on the command line:** `zinc-cli`, installed next to Zinc, searches and edits your library from a terminal or a script, also while Zinc is closed. It has the same tools that AI assistants get, including those of your plugins.
+
 ### Changed
 - **Searching a large library:** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.
+- **Upgrading a library on a full disk:** before an upgrade, Zinc checks that there is room for the backup and the upgrade; if not, it changes nothing and says how much space it needs.
 
 ### Fixed
 - **Opening Zinc:** the window opens about a second sooner if you have downloaded the AI search model. Zinc waited for the graphics card first, and stopped answering for a few seconds when the download finished.
@@ -18,6 +22,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Relate Selected:** relating thousands of papers could stop Zinc for good. It now works for up to 100 papers at a time and says so. Undo removes only the links that the action added.
 - **Small changes in a large library:** starring, tagging or filing a paper no longer rebuilds its search entry.
 - **AI search and long PDFs:** preparing long PDFs for AI search now stays on the graphics card. Before, it failed there, and AI search used the slower processor until you restarted Zinc.
+- **Upgrade backups:** starting an unfinished library upgrade again no longer removes the backups from earlier upgrades.
 
 ## [0.9.2] - 2026-12-25
 

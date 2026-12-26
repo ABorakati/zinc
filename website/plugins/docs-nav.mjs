@@ -23,6 +23,7 @@ export const DOCS_NAV = [
 			"user-guide/word",
 			"user-guide/zotero-plugins",
 			"user-guide/mcp",
+			"user-guide/command-line",
 			"user-guide/plugins",
 			"user-guide/settings",
 			"user-guide/logs-and-reports",

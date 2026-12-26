@@ -1,0 +1,19 @@
+[package]
+name = "zn-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface for Zinc's MCP tools"
+publish = false
+
+[[bin]]
+name = "zinc-cli"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.23"
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "string"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

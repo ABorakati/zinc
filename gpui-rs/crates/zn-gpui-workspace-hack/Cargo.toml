@@ -40,7 +40,6 @@ moxcms = { version = "0.8", features = ["in_place"] }
 num-traits = { version = "0.2", features = ["libm"] }
 once_cell = { version = "1", default-features = false, features = ["std"] }
 peniko = { version = "0.6", features = ["bytemuck"] }
-percent-encoding = { version = "2" }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 profiling = { version = "1" }
 raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
@@ -57,7 +56,6 @@ typenum = { version = "1", default-features = false, features = ["const-generics
 url = { version = "2", features = ["serde"] }
 vello_encoding = { version = "0.12", default-features = false, features = ["bump_estimate"] }
 writeable = { version = "0.6", default-features = false, features = ["alloc"] }
-yoke = { version = "0.8", features = ["derive"] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive", "simd"] }
 zeroize = { version = "1", features = ["derive"] }
 zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
@@ -72,7 +70,6 @@ indexmap = { version = "2", features = ["serde"] }
 log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 num-traits = { version = "0.2", features = ["libm"] }
 once_cell = { version = "1", default-features = false, features = ["std"] }
-percent-encoding = { version = "2" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
 serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
@@ -182,6 +179,7 @@ once_cell = { version = "1" }
 phf = { version = "0.13", features = ["macros"] }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
 proc-macro2 = { version = "1" }
+quick-xml = { version = "0.41", features = ["overlapped-lists", "serialize"] }
 quote = { version = "1" }
 rand-274715c4dabd11b0 = { package = "rand", version = "0.9" }
 rand-93f6ce9d446188ac = { package = "rand", version = "0.10" }
@@ -213,6 +211,7 @@ memchr = { version = "2" }
 num-traits = { version = "0.2", default-features = false, features = ["i128"] }
 once_cell = { version = "1" }
 phf_shared = { version = "0.13", default-features = false, features = ["std"] }
+quick-xml = { version = "0.41", features = ["overlapped-lists", "serialize"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
