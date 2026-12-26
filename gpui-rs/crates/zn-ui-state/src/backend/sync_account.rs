@@ -970,6 +970,29 @@ impl AppState {
         Ok(())
     }
 
+    /// Forget the WebDAV server and its password. Nothing changes on the server, and WebDAV stays
+    /// chosen: otherwise the next sync would send the files to zotero.org.
+    pub fn remove_webdav_server(&mut self, cx: &mut Context<Self>) {
+        self.zotero_sync.webdav_pending += 1;
+        self.zotero_sync.account.webdav_check = match self.zotero_sync.webdav_password_store.delete() {
+            Ok(()) => {
+                let settings = &mut self.zotero_sync.account.settings;
+                settings.webdav_url.clear();
+                settings.webdav_user.clear();
+                self.zotero_sync.save();
+                self.toast(
+                    "The WebDAV server was removed",
+                    Some("Its password was deleted from this computer. The files on the server stay.".to_owned()),
+                    ToastKind::Success,
+                    cx,
+                );
+                WebDavCheck::NotChecked
+            }
+            Err(e) => WebDavCheck::Failed(format!("the password was not removed: {e}")),
+        };
+        cx.notify();
+    }
+
     /// Create the folder that the last check did not find, then check again.
     pub fn create_webdav_folder(&mut self, cx: &mut Context<Self>) {
         self.check_webdav_server(true, cx);

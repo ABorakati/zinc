@@ -69,11 +69,11 @@ Downloaded files go to Zinc's own storage folder (`storage/<KEY>/` next to the l
 The files of My Library can be kept on your own WebDAV server, such as Nextcloud, instead of zotero.org's storage. Zinc writes them in the same way as Zotero, so both programs can use the same server. Items, notes, tags and collections still sync through zotero.org, so you need an API key as well; it does not need file access.
 
 1. In the **Where attachment files are kept** row, choose **WebDAV server**.
-2. Enter the address, the user name and the password, and click **Save and test**. The files go into a folder named `zotero` below the address; use the same address as in Zotero. For Nextcloud it looks like `https://cloud.example.com/remote.php/dav/files/<user>`, and an app password is the safer choice.
+2. Enter the address, the user name and the password, and click **Save and test**. The files go into a folder named `zotero` below the address; use the same address as in Zotero, without `/zotero` at the end. For Nextcloud it looks like `https://cloud.example.com/remote.php/dav/files/<user>`, and an app password is the safer choice.
 3. If the folder does not exist yet, click **Create folder**.
 4. Set **Attachment files** to **Download and upload** if files should also go to the server. With **Download only**, the default, files you add in Zinc stay on this computer.
 
-- **Password.** It is kept in the same place as the API key, not in the settings file. Zinc asks for it again when you change the address or the user name.
+- **Password.** It is kept in the same place as the API key, not in the settings file. Zinc asks for it again when you change the address or the user name. **Remove server** deletes it from this computer; the files on the server stay.
 - **Changes on two computers.** If a file changed on this computer and on the server, neither is replaced. The other version is saved beside yours when Zinc can download it.
 - **Switching from zotero.org.** Files on this computer that already synced with zotero.org are uploaded to the WebDAV server during the next sync.
 - **Switching back.** Files you added while using WebDAV are not uploaded to zotero.org.

@@ -508,6 +508,14 @@ fn webdav_server_is_checked_saved_and_used(cx: &mut TestAppContext) {
     let settings = cx.read(|cx| again.read(cx).zotero_sync_account().settings);
     assert_eq!(settings.file_storage, SyncFileStorage::WebDav);
     assert_eq!(settings.webdav_url, format!("{address}/"));
+
+    // Removing the server forgets the password too, and does not fall back to zotero.org.
+    state.update(cx, |st, cx| st.remove_webdav_server(cx));
+    assert_eq!(passwords.value(), None);
+    assert!(!saved_account(&fixture).contains(&address));
+    assert!(!is_saved(cx, &address, "ada"));
+    assert_eq!(webdav_check(cx, &state), WebDavCheck::NotChecked);
+    assert_eq!(config(cx).webdav_url.as_deref(), Some(""));
 }
 
 /// Stands in for zotero.org and holds back every answer from the items on until the test allows it.

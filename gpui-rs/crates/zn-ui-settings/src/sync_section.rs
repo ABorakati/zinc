@@ -401,6 +401,34 @@ fn webdav_server(
                 }),
             ),
     );
+    if !settings.webdav_url.is_empty() {
+        let state = state.clone();
+        let fields = [
+            view.webdav_address_input.clone(),
+            view.webdav_user_input.clone(),
+            view.webdav_password_input.clone(),
+        ];
+        col = col.child(
+            div().flex().child(
+                button(
+                    "settings-sync-webdav-remove",
+                    "Remove server",
+                    Some("trash-2"),
+                    ButtonVariant::Ghost,
+                    26.,
+                    theme,
+                )
+                .on_click(move |_ev, _window, cx| {
+                    state.update(cx, |s, cx| s.remove_webdav_server(cx));
+                    if state.read(cx).zotero_sync_account().settings.webdav_url.is_empty() {
+                        for field in &fields {
+                            field.update(cx, |input, cx| input.set_text("", cx));
+                        }
+                    }
+                }),
+            ),
+        );
+    }
     let badge = |text: &str, tone| div().flex().child(status_badge(text.to_owned(), tone, theme));
     col = match &snap.zotero_sync.webdav_check {
         WebDavCheck::NotChecked if settings.webdav_url.is_empty() => {
@@ -414,7 +442,13 @@ fn webdav_server(
         WebDavCheck::Works => col.child(badge("The server works", BadgeTone::Success)),
         WebDavCheck::FolderMissing(folder) => col
             .child(note_line(
-                format!("The server works, but the folder {folder} does not exist yet."),
+                if folder.ends_with("/zotero/zotero/") {
+                    format!(
+                        "The server works, but the folder {folder} does not exist. Zinc adds /zotero to the address, as Zotero does, so leave it out."
+                    )
+                } else {
+                    format!("The server works, but the folder {folder} does not exist yet.")
+                },
                 theme,
             ))
             .child(
@@ -476,7 +510,7 @@ fn toggle_row(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
 
     use super::*;
 
