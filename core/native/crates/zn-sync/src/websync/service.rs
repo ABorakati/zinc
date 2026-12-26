@@ -288,7 +288,7 @@ struct FileBase {
     size: u64,
 }
 
-fn base_name(key: &str) -> String {
+pub(super) fn base_name(key: &str) -> String {
     format!("web_file_md5:{key}")
 }
 

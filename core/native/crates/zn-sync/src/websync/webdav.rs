@@ -21,8 +21,10 @@ const TEST_FILE: &str = "zotero-test-file.prop";
 const MISSING_TEST_FILE: &str = "nonexistent.prop";
 
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
-const DOWNLOAD_TIMEOUT_MS: u64 = 30 * 60 * 1000;
-const MIN_UPLOAD_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+/// 30 minutes.
+const DOWNLOAD_TIMEOUT_MS: u64 = 1_800_000;
+/// 10 minutes.
+const MIN_UPLOAD_TIMEOUT_MS: u64 = 600_000;
 /// The slowest connection an upload is given time for.
 const SLOWEST_UPLOAD_BYTES_PER_MS: u64 = 25;
 
@@ -587,6 +589,7 @@ mod tests {
         assert!(WebDavStorage::new(ADDRESS, "ada", "").is_err());
         let printed = format!("{:?}", FakeDav::storage());
         assert!(!printed.contains("Basic"), "{printed}");
+        assert!(printed.contains(ADDRESS), "{printed}");
     }
 
     #[test]
@@ -630,6 +633,7 @@ mod tests {
             ("GET /files/ada/zotero/nonexistent.prop", 200, "do not exist"),
             ("PUT /files/ada/zotero/zotero-test-file.prop", 403, "does not allow"),
             ("PUT /files/ada/zotero/zotero-test-file.prop", 507, "no space"),
+            ("PUT /files/ada/zotero/zotero-test-file.prop", 405, "answered 405 to PUT"),
             ("GET /files/ada/zotero/zotero-test-file.prop", 404, "read back"),
         ] {
             dav.refuse.borrow_mut().clear();
@@ -667,6 +671,24 @@ mod tests {
     }
 
     #[test]
+    fn a_large_upload_gets_more_time() {
+        struct Times(std::cell::RefCell<Vec<Option<u64>>>);
+        impl HttpBackend for Times {
+            fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+                if req.method == "PUT" {
+                    self.0.borrow_mut().push(req.timeout_ms);
+                }
+                Ok(HttpResponse { status: 201, headers: BTreeMap::new(), body: Vec::new() })
+            }
+        }
+        let http = Times(std::cell::RefCell::default());
+        let storage = FakeDav::storage();
+        storage.put(&http, "A.zip", "application/zip", vec![0; 1_000]).unwrap();
+        storage.put(&http, "B.zip", "application/zip", vec![0; 20_000_000]).unwrap();
+        assert_eq!(*http.0.borrow(), [Some(600_000), Some(800_000)]);
+    }
+
+    #[test]
     fn a_failed_upload_leaves_no_properties() {
         let dav = FakeDav::new();
         dav.put_file("ABCD2345.prop", b"<mtime>1</mtime>");
@@ -689,6 +711,10 @@ mod tests {
             parse_properties("<properties version=\"1\"><mtime>5</mtime><hash>null</hash></properties>"),
             time_only(5)
         );
+        for no_md5 in ["abc", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"] {
+            let text = format!("<mtime>5</mtime><hash>{no_md5}</hash>");
+            assert_eq!(parse_properties(&text), time_only(5), "{no_md5}");
+        }
         for broken in ["", "<html>", "<mtime>-5</mtime>", "<mtime>12345678901234</mtime>", "12345678901"] {
             assert_eq!(parse_properties(broken), None, "{broken}");
         }

@@ -81,7 +81,6 @@ fn main_entry(entries: &[ZipFile], filename: &str) -> Option<usize> {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn set_file_mtime(path: &str, ms: i64) -> CoreResult<()> {
     let ms = u64::try_from(ms).unwrap_or(0);
     let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms);
@@ -90,12 +89,6 @@ fn set_file_mtime(path: &str, ms: i64) -> CoreResult<()> {
         .open(path)
         .and_then(|file| file.set_modified(time))
         .map_err(|e| CoreError::Io(e.to_string()))
-}
-
-/// The browser's file storage keeps no modification times.
-#[cfg(target_arch = "wasm32")]
-fn set_file_mtime(_path: &str, _ms: i64) -> CoreResult<()> {
-    Ok(())
 }
 
 /// Downloads an attachment into the storage folder, or only its main file to `conflict_copy`.
@@ -160,7 +153,6 @@ pub(super) fn download_from_webdav(
 
 /// The other files in the attachment's own folder, such as a snapshot's images, with their paths
 /// below it. Hidden files, links and Zinc's conflict copies and partial downloads stay out.
-#[cfg(not(target_arch = "wasm32"))]
 fn files_beside(main: &str) -> CoreResult<Vec<(String, std::path::PathBuf)>> {
     fn walk(
         dir: &std::path::Path,
@@ -194,11 +186,6 @@ fn files_beside(main: &str) -> CoreResult<Vec<(String, std::path::PathBuf)>> {
     out.retain(|(_, path)| path != main);
     out.sort();
     Ok(out)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn files_beside(_main: &str) -> CoreResult<Vec<(String, std::path::PathBuf)>> {
-    Ok(Vec::new())
 }
 
 /// The archive Zotero expects: the attachment's file under the item's file name, and what else is
@@ -290,7 +277,8 @@ pub(super) fn upload_to_webdav(
     Ok(())
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -306,9 +294,10 @@ mod tests {
     use super::*;
     use crate::websync::client::{ClientOptions, ZoteroWebClient};
     use crate::websync::service::{
-        FileJob, FileRedirect, ReconcileResult, download_missing, reconcile_files,
-        upload_missing,
+        FileJob, FileRedirect, ReconcileResult, base_name, download_missing,
+        imported_attachments, reconcile_files, upload_missing,
     };
+    use crate::websync::state::get_state;
     use crate::websync::webdav::FileProperties;
     use crate::websync::webdav::fake::FakeDav;
     use crate::websync::zip::{ZipWriteEntry, write_zip};
@@ -344,6 +333,15 @@ mod tests {
 
         fn sync<R>(&self, run: impl FnOnce(&FilesContext<'_>) -> R) -> R {
             let webdav = WebDavFiles::open(&self.dav, &self.storage).unwrap();
+            self.sync_with(Some(&webdav), run)
+        }
+
+        /// Without a WebDAV server, the files belong on zotero.org.
+        fn sync_with<R>(
+            &self,
+            webdav: Option<&WebDavFiles<'_>>,
+            run: impl FnOnce(&FilesContext<'_>) -> R,
+        ) -> R {
             run(&FilesContext {
                 db: &self.db,
                 fs: &NativeFs,
@@ -354,7 +352,7 @@ mod tests {
                 storage_dir: self.dir.to_str().unwrap(),
                 file_redirect: FileRedirect::Manual,
                 should_stop: None,
-                webdav: Some(&webdav),
+                webdav,
             })
         }
 
@@ -430,6 +428,11 @@ mod tests {
                 .unwrap();
             let data: Value = serde_json::from_str(rows[0].get_str("data").unwrap()).unwrap();
             (data["md5"].as_str().map(str::to_owned), data["mtime"].as_i64())
+        }
+
+        /// Whether the library remembers which file was last the same here and on the server.
+        fn has_file_base(&self, key: &str) -> bool {
+            get_state(&self.db, &base_name(key)).unwrap().is_some()
         }
 
         fn waiting_to_be_sent(&self) -> Vec<String> {
@@ -560,6 +563,16 @@ mod tests {
     }
 
     #[test]
+    fn a_download_of_the_same_file_with_another_time_updates_the_item() {
+        let rig = Rig::new();
+        let md5 = md5_bytes(b"paper");
+        rig.item("PAPER234", "imported_file", "paper.txt", Some(&md5));
+        rig.on_server("PAPER234", &[("paper.txt", b"paper")], &md5, MTIME + 5000);
+        assert_eq!(rig.download().done, 1);
+        assert_eq!(rig.item_file("PAPER234"), (Some(md5), Some(MTIME + 5000)));
+    }
+
+    #[test]
     fn a_new_file_is_uploaded_once_and_its_item_is_sent() {
         let rig = Rig::new();
         rig.item("PAPER234", "imported_url", "paper.txt", None);
@@ -574,6 +587,10 @@ mod tests {
         assert_eq!(
             rig.storage.properties(&rig.dav, "PAPER234").unwrap(),
             Some(FileProperties { mtime, md5: Some(md5.clone()) })
+        );
+        assert!(
+            !rig.dav.log.borrow().iter().any(|line| line.starts_with("GET") && line.ends_with(".zip")),
+            "nothing is downloaded to find out that the file is new"
         );
         assert_eq!(names_in(&rig.dav.file("PAPER234.zip").unwrap()), ["paper.txt"]);
         assert_eq!(rig.item_file("PAPER234"), (Some(md5), Some(mtime)));
@@ -598,8 +615,11 @@ mod tests {
             std::fs::write(rig.path("SNAP2345").join(name), data).unwrap();
         }
         rig.local("SNAP2345", "SNAP2345/page.html");
+        // zotero.org gets no web pages, and the test fails if it is asked.
+        assert_eq!(rig.sync_with(None, upload_missing).unwrap(), (0, 0));
         assert_eq!(rig.sync(upload_missing).unwrap(), (1, 0));
         assert_eq!(names_in(&rig.dav.file("SNAP2345.zip").unwrap()), ["page.html", "images/a.png"]);
+        assert!(!rig.has_file_base("SNAP2345"), "a web page is not compared by its main file");
     }
 
     #[test]
@@ -626,6 +646,42 @@ mod tests {
         assert_eq!(md5_on_server("BOTH2345"), Some(other));
         assert_eq!(rig.read("BOTH2345/paper.txt").unwrap(), b"edited here");
         assert_eq!(rig.waiting_to_be_sent(), ["MINE2345"]);
+    }
+
+    /// Files written by very old versions of Zotero have no MD5: their time decides.
+    #[test]
+    fn an_edit_replaces_a_file_without_md5_only_if_its_time_is_the_same() {
+        let rig = Rig::new();
+        let old = md5_bytes(b"old");
+        for key in ["SAME2345", "LATER234"] {
+            rig.item(key, "imported_file", "paper.txt", Some(&old));
+            rig.on_server(key, &[("paper.txt", b"old")], &old, MTIME);
+        }
+        assert_eq!(rig.download().done, 2);
+        for (key, mtime) in [("SAME2345", MTIME), ("LATER234", MTIME + 5000)] {
+            rig.dav.put_file(&format!("{key}.prop"), format!("<mtime>{mtime}</mtime>").as_bytes());
+            std::fs::write(rig.path(key).join("paper.txt"), b"edited here").unwrap();
+        }
+        let result = rig.reconcile(true);
+        assert_eq!((result.uploaded, result.failed), (1, 1));
+        let md5_on_server = |key| rig.storage.properties(&rig.dav, key).unwrap().unwrap().md5;
+        assert_eq!(md5_on_server("SAME2345"), Some(md5_bytes(b"edited here")));
+        assert_eq!(md5_on_server("LATER234"), None);
+    }
+
+    #[test]
+    fn an_item_takes_the_time_of_the_same_file_on_the_server() {
+        let rig = Rig::new();
+        let md5 = md5_bytes(b"paper");
+        rig.item("PAPER234", "imported_file", "paper.txt", Some(&md5));
+        std::fs::write(rig.path("paper.txt"), b"paper").unwrap();
+        rig.local("PAPER234", "paper.txt");
+        rig.on_server("PAPER234", &[("paper.txt", b"paper")], &md5, MTIME + 5000);
+        rig.sync(|ctx| {
+            let all = imported_attachments(ctx.db, USER_LIBRARY).unwrap();
+            upload_to_webdav(ctx, ctx.webdav.unwrap(), &all[0], None).unwrap();
+        });
+        assert_eq!(rig.item_file("PAPER234"), (Some(md5), Some(MTIME + 5000)));
     }
 
     #[test]
@@ -662,6 +718,7 @@ mod tests {
 
         rig.sync(upload_missing).unwrap();
         assert!(!rig.dav.log.borrow().iter().any(|line| line.starts_with("PUT")));
+        assert!(rig.has_file_base("PAPER234"));
         assert_eq!(rig.item_file("PAPER234"), (Some(md5), Some(MTIME)));
         assert_eq!(rig.waiting_to_be_sent(), ["PAPER234"]);
     }
