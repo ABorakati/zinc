@@ -440,6 +440,8 @@ struct SnapshotCopy {
 
 struct Shared {
     snap: Mutex<Snapshot>,
+    revision: std::sync::atomic::AtomicU64,
+    busy: AtomicBool,
     stopped: AtomicBool,
     news: Arc<WakeSignal>,
 }
@@ -448,6 +450,8 @@ impl Shared {
     fn new(news: Arc<WakeSignal>) -> Self {
         Self {
             snap: Mutex::new(Snapshot::default()),
+            revision: std::sync::atomic::AtomicU64::new(0),
+            busy: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             news,
         }
@@ -461,16 +465,30 @@ impl Shared {
         self.snap.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn copy(&self) -> SnapshotCopy {
+    fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn copy_if_newer(&self, seen_rev: u64) -> Option<SnapshotCopy> {
+        if self.revision.load(Ordering::Acquire) == seen_rev {
+            return None;
+        }
         let s = self.lock();
-        SnapshotCopy {
+        if s.revision == seen_rev {
+            return None;
+        }
+        Some(SnapshotCopy {
             status: s.status.clone(),
             conflicts: s.conflicts.clone(),
             revision: s.revision,
             busy: s.busy,
             op_error: s.op_error.clone(),
             fatal: s.fatal.clone(),
-        }
+        })
     }
 
     fn set_busy(&self, busy: bool) {
@@ -478,6 +496,8 @@ impl Shared {
             let mut s = self.lock();
             s.busy = busy;
             s.revision += 1;
+            self.busy.store(busy, Ordering::Release);
+            self.revision.store(s.revision, Ordering::Release);
         }
         self.tell();
     }
@@ -487,6 +507,7 @@ impl Shared {
             let mut s = self.lock();
             s.op_error = error;
             s.revision += 1;
+            self.revision.store(s.revision, Ordering::Release);
         }
         self.tell();
     }
@@ -497,6 +518,8 @@ impl Shared {
             s.fatal = Some(message);
             s.busy = false;
             s.revision += 1;
+            self.busy.store(false, Ordering::Release);
+            self.revision.store(s.revision, Ordering::Release);
         }
         self.tell();
     }
@@ -520,6 +543,8 @@ impl Shared {
             s.conflicts = conflicts;
             s.busy = busy;
             s.revision += 1;
+            self.busy.store(busy, Ordering::Release);
+            self.revision.store(s.revision, Ordering::Release);
         }
         self.tell();
     }
@@ -913,8 +938,7 @@ impl LocalSyncUi {
         let Some(worker) = self.worker.as_ref() else {
             return false;
         };
-        let s = worker.shared.lock();
-        s.busy || s.revision != self.revision
+        worker.shared.is_busy() || worker.shared.revision() != self.revision
     }
 }
 
@@ -1368,14 +1392,16 @@ impl AppState {
         let Some(worker) = self.zotero_local.worker.as_ref() else {
             return;
         };
-        let snap = worker.shared.copy();
-        // The thread writes into the library file; that is not an outside change to reload for.
-        if snap.busy || snap.revision != self.zotero_local.revision {
-            self.services.acknowledge_db_self_write();
-        }
-        if snap.revision == self.zotero_local.revision {
+        let is_busy = worker.shared.is_busy();
+        let Some(snap) = worker.shared.copy_if_newer(self.zotero_local.revision) else {
+            // The thread writes into the library file; that is not an outside change to reload for.
+            if is_busy {
+                self.services.acknowledge_db_self_write();
+            }
             return;
-        }
+        };
+        // The thread writes into the library file; that is not an outside change to reload for.
+        self.services.acknowledge_db_self_write();
         self.zotero_local.revision = snap.revision;
 
         if let Some(fatal) = snap.fatal {
@@ -1663,7 +1689,7 @@ mod tests {
         assert_ne!(news.seen(), seen, "starting work wakes the window");
         assert!(ui.is_active());
 
-        ui.revision = shared.copy().revision;
+        ui.revision = shared.revision();
         assert!(
             ui.is_active(),
             "still active while busy even after the revision is seen"
@@ -1680,7 +1706,7 @@ mod tests {
             "unseen revision keeps the worker active until polled"
         );
 
-        ui.revision = shared.copy().revision;
+        ui.revision = shared.revision();
         assert!(
             !ui.is_active(),
             "idle again once busy is false and the revision is seen"

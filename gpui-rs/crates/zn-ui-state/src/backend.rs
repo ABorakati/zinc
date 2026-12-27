@@ -535,6 +535,7 @@ pub struct AppState {
     pub fulltext_settings: zn_http_fetch::fulltext_sources::FullTextSettings,
     pub sync_status: SyncState,
     pub sync_conflicts: Vec<SyncConflict>,
+    sync_conflicts_rev: u64,
     pub web_sync: WebSyncTracker,
     pub fulltext_progress: FullTextJobProgress,
     pub pdf_metadata_progress: PdfMetadataProgress,
@@ -1435,6 +1436,7 @@ impl AppState {
             sync_account::ZoteroSyncAccountState::load(is_demo)
         };
         let svc_st = services.status();
+        let sync_conflicts_rev = services.sync_conflicts_rev();
         let sync_conflicts = services.sync_conflicts();
         let fulltext_progress = services.fulltext_progress();
         let citeproc_ready = cite_runtime.citeproc_available();
@@ -1712,6 +1714,7 @@ impl AppState {
             fulltext_settings,
             sync_status: SyncState::Idle,
             sync_conflicts,
+            sync_conflicts_rev,
             web_sync: WebSyncTracker::default(),
             fulltext_progress,
             pdf_metadata_progress: PdfMetadataProgress::default(),
@@ -5027,33 +5030,45 @@ impl AppState {
 
     /// Refresh `self.service_status` from live `ServicesManager` handles (returns `true` if changed).
     pub fn refresh_service_status(&mut self) -> bool {
-        let svc_st = self.services.status();
+        let summary = self.services.port_summary();
         let live_translator_count = self.translators.count();
-        let next = ServiceStatus {
-            connector_running: svc_st.running,
-            connector_port: svc_st.port.unwrap_or(0),
-            api_port: svc_st.api_port.unwrap_or(0),
-            zotero_port_state: svc_st.zotero_port_state,
-            word_processor_running: svc_st.word_processor_running,
-            word_processor_port: svc_st.word_processor_port.unwrap_or(0),
-            word_processor_port_state: svc_st.word_processor_port_state,
-            zotero_compat: svc_st.compat_settings,
-            mcp_enabled: svc_st.running,
-            translator_count: live_translator_count,
-            citeproc_ready: self.service_status.citeproc_ready,
-            wasmtime_ready: self.service_status.wasmtime_ready,
-            zotero_username: self.service_status.zotero_username.clone(),
-        };
-        if next != self.service_status {
-            let translators_changed = next.translator_count != self.service_status.translator_count;
-            self.service_status = next;
-            if translators_changed {
-                self.sync_translator_status_bridge();
-            }
-            true
-        } else {
-            false
+        let connector_port = summary.port.unwrap_or(0);
+        let api_port = summary.api_port.unwrap_or(0);
+        let word_processor_port = summary.word_processor_port.unwrap_or(0);
+        let cur = &self.service_status;
+        if cur.connector_running == summary.running
+            && cur.connector_port == connector_port
+            && cur.api_port == api_port
+            && cur.zotero_port_state == summary.zotero_port_state
+            && cur.word_processor_running == summary.word_processor_running
+            && cur.word_processor_port == word_processor_port
+            && cur.word_processor_port_state == summary.word_processor_port_state
+            && cur.zotero_compat == *summary.compat_settings
+            && cur.mcp_enabled == summary.running
+            && cur.translator_count == live_translator_count
+        {
+            return false;
         }
+        let translators_changed = live_translator_count != cur.translator_count;
+        self.service_status = ServiceStatus {
+            connector_running: summary.running,
+            connector_port,
+            api_port,
+            zotero_port_state: summary.zotero_port_state,
+            word_processor_running: summary.word_processor_running,
+            word_processor_port,
+            word_processor_port_state: summary.word_processor_port_state,
+            zotero_compat: summary.compat_settings.clone(),
+            mcp_enabled: summary.running,
+            translator_count: live_translator_count,
+            citeproc_ready: cur.citeproc_ready,
+            wasmtime_ready: cur.wasmtime_ready,
+            zotero_username: cur.zotero_username.clone(),
+        };
+        if translators_changed {
+            self.sync_translator_status_bridge();
+        }
+        true
     }
 
     /// Current persisted/active Zotero port compatibility & background service settings.
@@ -6038,10 +6053,15 @@ impl AppState {
         }
 
         // 3. Sync interactive conflict queue.
-        let conflicts = self.services.sync_conflicts();
-        if conflicts != self.sync_conflicts {
-            self.sync_conflicts = conflicts;
-            should_notify = true;
+        if let Some((rev, conflicts)) = self
+            .services
+            .sync_conflicts_if_changed(self.sync_conflicts_rev)
+        {
+            self.sync_conflicts_rev = rev;
+            if conflicts != self.sync_conflicts {
+                self.sync_conflicts = conflicts;
+                should_notify = true;
+            }
         }
 
         // 4. Sync Find-Full-Text batch job progress.

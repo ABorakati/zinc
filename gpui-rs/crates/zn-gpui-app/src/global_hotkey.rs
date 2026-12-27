@@ -187,6 +187,7 @@ struct SharedHotkeyState {
     triggered: AtomicBool,
     stop: AtomicBool,
     detached_listener: AtomicBool,
+    status_rev: std::sync::atomic::AtomicU64,
     status: Mutex<GlobalHotkeyStatus>,
     /// Raised when the shortcut was pressed or the status changed.
     news: Arc<WakeSignal>,
@@ -201,6 +202,7 @@ impl SharedHotkeyState {
             triggered: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             detached_listener: AtomicBool::new(false),
+            status_rev: std::sync::atomic::AtomicU64::new(0),
             status: Mutex::new(initial),
             news,
             #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
@@ -210,6 +212,7 @@ impl SharedHotkeyState {
 
     fn set_status(&self, status: GlobalHotkeyStatus) {
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+        self.status_rev.fetch_add(1, Ordering::Release);
         self.news.raise();
     }
 
@@ -329,6 +332,11 @@ impl GlobalHotkeyHandle {
     /// Current live status (safe to poll from UI thread).
     pub fn status(&self) -> GlobalHotkeyStatus {
         self.shared.status()
+    }
+
+    /// Monotonic counter incremented whenever [`Self::status`] changes.
+    pub fn status_rev(&self) -> u64 {
+        self.shared.status_rev.load(Ordering::Acquire)
     }
 
     /// Returns `true` if the global hotkey fired since the last poll.

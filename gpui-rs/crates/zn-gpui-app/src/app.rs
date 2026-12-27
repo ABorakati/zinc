@@ -503,6 +503,8 @@ pub struct ZincApp {
     /// Active cross-platform global hotkey controller for Universal Quick Cite Anywhere.
     #[cfg(not(target_arch = "wasm32"))]
     global_hotkey: Option<crate::global_hotkey::GlobalHotkeyHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_hotkey_status_rev: Option<u64>,
 }
 
 /// Open a standalone compact OS window hosting `IntegrationDialogView` (Add Citation, Document
@@ -1514,6 +1516,8 @@ impl ZincApp {
             edge_cite_sidebar_last_width: None,
             #[cfg(not(target_arch = "wasm32"))]
             global_hotkey: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_hotkey_status_rev: None,
         };
         app.sync_reader_views(&state, cx);
         app.sync_section_state(cx);
@@ -5370,6 +5374,7 @@ impl ZincApp {
         if let Some(mut hk) = self.global_hotkey.take() {
             hk.stop();
         }
+        self.last_hotkey_status_rev = None;
     }
 
     /// Sync the system tray lifecycle, refresh its tooltip, drain pending tray commands, and
@@ -5787,10 +5792,14 @@ impl ZincApp {
                     ));
                 }
                 if let Some(ref hk) = self.global_hotkey {
-                    let status_text = hk.status().summary();
-                    if self.state.read(cx).universal_hotkey_status != status_text {
-                        self.state
-                            .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, cx));
+                    let rev = hk.status_rev();
+                    if self.last_hotkey_status_rev != Some(rev) {
+                        self.last_hotkey_status_rev = Some(rev);
+                        let status_text = hk.status().summary();
+                        if self.state.read(cx).universal_hotkey_status != status_text {
+                            self.state
+                                .update(cx, |s, cx| s.set_universal_hotkey_status(status_text, cx));
+                        }
                     }
                     if hk.take_triggered() {
                         // Open ONLY the floating citation picker without lifting the main library window.

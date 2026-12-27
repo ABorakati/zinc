@@ -39,6 +39,7 @@ mod zotero_compat {
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
 use std::thread;
@@ -157,6 +158,19 @@ impl From<ConnectorEvent> for ServiceEvent {
     }
 }
 
+/// Borrowed, allocation-free port and liveness snapshot returned by [`ServicesManager::port_summary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServicesPortSummary<'a> {
+    pub running: bool,
+    pub port: Option<u16>,
+    pub api_port: Option<u16>,
+    pub zotero_port_state: ZoteroPortState,
+    pub word_processor_running: bool,
+    pub word_processor_port: Option<u16>,
+    pub word_processor_port_state: ZoteroPortState,
+    pub compat_settings: &'a ZoteroCompatSettings,
+}
+
 /// Snapshot of background service runtime status for settings/status bar UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -203,6 +217,7 @@ pub struct ServicesManager {
     db_path: Option<String>,
     fulltext_progress: Arc<Mutex<FullTextJobProgress>>,
     sync_conflicts: Arc<Mutex<Vec<SyncConflict>>>,
+    sync_conflicts_rev: Arc<AtomicU64>,
     #[cfg(not(target_arch = "wasm32"))]
     db_self_write_state: DbSelfWriteState,
     db_watcher: Option<DbChangeWatcher>,
@@ -232,6 +247,7 @@ impl Default for ServicesManager {
             db_path: None,
             fulltext_progress: Arc::new(Mutex::new(FullTextJobProgress::default())),
             sync_conflicts: Arc::new(Mutex::new(Vec::new())),
+            sync_conflicts_rev: Arc::new(AtomicU64::new(0)),
             #[cfg(not(target_arch = "wasm32"))]
             db_self_write_state: DbSelfWriteState::new(),
             db_watcher: None,
@@ -1083,11 +1099,31 @@ impl ServicesManager {
             .unwrap_or_default()
     }
 
+    /// Returns the revision and a copy of pending sync conflicts only when `seen_rev` is stale.
+    pub fn sync_conflicts_if_changed(&self, seen_rev: u64) -> Option<(u64, Vec<SyncConflict>)> {
+        let rev = self.sync_conflicts_rev.load(Ordering::Acquire);
+        if rev == seen_rev {
+            return None;
+        }
+        let guard = self.sync_conflicts.lock().ok()?;
+        let rev = self.sync_conflicts_rev.load(Ordering::Acquire);
+        if rev == seen_rev {
+            return None;
+        }
+        Some((rev, guard.clone()))
+    }
+
+    /// Current revision of the pending sync-conflict list.
+    pub fn sync_conflicts_rev(&self) -> u64 {
+        self.sync_conflicts_rev.load(Ordering::Acquire)
+    }
+
     /// Records a detected sync conflict (replacing any prior entry with the same ID).
     pub fn push_sync_conflict(&self, conflict: SyncConflict) {
         if let Ok(mut guard) = self.sync_conflicts.lock() {
             guard.retain(|c| c.id != conflict.id);
             guard.push(conflict);
+            self.sync_conflicts_rev.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1151,7 +1187,9 @@ impl ServicesManager {
                 .iter()
                 .position(|c| c.id == conflict_id || c.item_key == conflict_id)
                 .ok_or_else(|| format!("unknown sync conflict: {conflict_id}"))?;
-            guard.remove(pos)
+            let removed = guard.remove(pos);
+            self.sync_conflicts_rev.fetch_add(1, Ordering::Release);
+            removed
         };
 
         if let Some(target_db) = db {
@@ -1200,6 +1238,60 @@ impl ServicesManager {
             .into_iter()
             .map(ServiceEvent::from)
             .collect()
+    }
+
+    /// Allocation-free snapshot of live port and running flags for periodic UI status checks.
+    pub fn port_summary(&self) -> ServicesPortSummary<'_> {
+        let api_port = self.api_port();
+        let connector_running = self
+            .connector
+            .as_ref()
+            .is_some_and(ConnectorServerHandle::is_running);
+        let api_running = self
+            .api_server
+            .as_ref()
+            .is_some_and(ConnectorServerHandle::is_running);
+        let connector_port = self.connector.as_ref().map(ConnectorServerHandle::port);
+        let zotero_port_state = classify_port_state(
+            self.compat_settings.zotero_port_enabled,
+            connector_running,
+            DEFAULT_CONNECTOR_PORT,
+            connector_port,
+        );
+        let word_processor_running = self
+            .word_processor
+            .as_ref()
+            .is_some_and(WordProcessorServerHandle::is_running);
+        let word_processor_port = self
+            .word_processor
+            .as_ref()
+            .map(WordProcessorServerHandle::port);
+        let word_processor_port_state = classify_port_state(
+            self.compat_settings.word_processor_port_enabled,
+            word_processor_running,
+            DEFAULT_WORD_PROCESSOR_PORT,
+            word_processor_port,
+        );
+        let running = if self.connector.is_some() {
+            connector_running || api_running
+        } else {
+            api_running
+        };
+        let port = if self.connector.is_some() {
+            connector_port
+        } else {
+            api_port
+        };
+        ServicesPortSummary {
+            running,
+            port,
+            api_port,
+            zotero_port_state,
+            word_processor_running,
+            word_processor_port,
+            word_processor_port_state,
+            compat_settings: &self.compat_settings,
+        }
     }
 
     /// Current status snapshot for the UI.
