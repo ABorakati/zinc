@@ -51,7 +51,7 @@ The bar under the toolbar controls both:
 - **Group**: None, Year, Item type or Publication. The default is Year. Each group gets a collapsible header with a count.
 - **Sort**: up to four levels. Click a level chip to pick its field, click the arrow or "A-Z" part to reverse it, and use **Add level** for a tie-breaker. When the list is grouped, the first level is the grouping field and cannot be removed.
 
-The right-hand end of the bar shows the item count, or "N selected" while items are selected.
+The status bar at the bottom of the window shows the item count and how many items are selected.
 
 When the list is narrow, the **Group**, **Sort**, **Add level** and **Customise** labels give way to their icons. A sort level chip with a long field name ends in "…" instead of running past the edge of the bar.
 

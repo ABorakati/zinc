@@ -685,7 +685,6 @@ pub fn render_sort_bar(
     let st = state.read(cx);
     let group_by = st.group_by;
     let sort_levels = st.sort_levels.clone();
-    let total = st.total_items;
     let loaded_count = st.items.len();
     let selected_count = st.selected_keys.len();
     let show_checkboxes = st.show_list_checkboxes;
@@ -1001,31 +1000,7 @@ pub fn render_sort_bar(
         left_controls = left_controls.child(pressable(add_lv_btn, theme, hover_accent, false));
     }
 
-    // Right cluster: Item / selection count + Customise button
-    let count_text: SharedString = if selected_count > 1 {
-        format!("{} selected", format_number(selected_count as i64)).into()
-    } else {
-        format!(
-            "{} {}",
-            format_number(total),
-            if total == 1 { "item" } else { "items" }
-        )
-        .into()
-    };
-
-    let mut right_controls = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            div()
-                .flex_none()
-                .text_size(px(12. * theme.scale))
-                .text_color(theme.muted_foreground)
-                .whitespace_nowrap()
-                .child(count_text),
-        );
+    let mut right_controls = div().flex().flex_none().items_center().gap(px(6.));
 
     if selected_count > 1 {
         let state_clr = state.clone();

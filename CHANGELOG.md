@@ -12,6 +12,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Your own height for the PDF preview (@alberti42):** the expand button on the preview in the item pane now shows the whole first page. A new button, **Fit height to page**, appears when a paper leaves too little or too much room for the page. Zinc keeps this height, or the one you drag the line below the preview to, when you click or edit below it, select other papers, or restart Zinc. A double-click on the line goes back to the standard height.
 - **The buttons no longer cover the PDF preview (@alberti42):** the buttons and page arrows on the preview appear when the mouse is over it, or after a tap on a touch screen.
 - **Double-click the preview to open it (@alberti42):** a PDF or an image in the item pane now opens in the reader with a double-click, as in the item list, and only the expand button makes the small preview large. Before, one click did this, also by accident.
+- **More room on small screens (@alberti42):** the number of items is shown once, in the status bar, instead of three times. The table no longer has a bar of its own at the bottom, and the sort levels have the whole width of their bar.
 - **Collapsed sections stay collapsed (@alberti42):** Zinc remembers which sections of the item pane you collapsed when you restart it. Before, all of them were open again.
 
 ### Fixed
