@@ -410,7 +410,12 @@ fn build_filter(db: &dyn SqlBackend, opts: &ListOptions) -> CoreResult<FilterSql
     }
 
     let mut where_parts: Vec<String> = vec![
-        "i.parent_key IS NULL".into(),
+        if opts.trash {
+            // Also an attachment or a note that was removed from an item that is not in the Trash.
+            "(i.parent_key IS NULL OR EXISTS (SELECT 1 FROM items p WHERE p.key = i.parent_key AND p.deleted = 0))".into()
+        } else {
+            "i.parent_key IS NULL".into()
+        },
         "i.item_type <> 'annotation'".into(),
         format!("i.deleted = {}", if opts.trash { 1 } else { 0 }),
         format!("i.library_id = {library}"),

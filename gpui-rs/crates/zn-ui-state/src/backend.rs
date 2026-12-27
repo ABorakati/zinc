@@ -4138,10 +4138,24 @@ impl AppState {
             }
         }
 
-        // 3. Remove top-level items leaving the current view immediately.
-        let leaving_view = any_top_level
-            && ((deleted && self.view != LibraryView::Trash)
-                || (!deleted && self.view == LibraryView::Trash));
+        // 3. Remove top-level items leaving the current view immediately. The Trash also lists single
+        // attachments and notes.
+        let restored_from_view = !deleted && self.view == LibraryView::Trash;
+        let mut trashed_children_appear = false;
+        if restored_from_view {
+            // The Trash lists the attachments that were removed before their item was.
+            trashed_children_appear = top_level_keys.iter().any(|key| {
+                self.db
+                    .query_rows(
+                        "SELECT 1 FROM items WHERE parent_key = ? AND deleted = 1 LIMIT 1",
+                        &[zn_base::traits::SqlValue::Text((*key).to_owned())],
+                    )
+                    .is_ok_and(|rows| !rows.is_empty())
+            });
+            top_level_keys.extend(&key_set);
+        }
+        let leaving_view = (any_top_level && deleted && self.view != LibraryView::Trash)
+            || (restored_from_view && !top_level_keys.is_empty());
         let entering_view = any_top_level
             && ((deleted && self.view == LibraryView::Trash)
                 || (!deleted && self.view != LibraryView::Trash));
@@ -4232,6 +4246,7 @@ impl AppState {
             });
 
         entering_view
+            || trashed_children_appear
             || filter_active
             || tags_dirty
             || groups_partial

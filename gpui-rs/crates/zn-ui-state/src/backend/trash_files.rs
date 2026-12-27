@@ -570,6 +570,9 @@ impl crate::AppState {
                     self.expanded_items.remove(k);
                     self.item_children.remove(k);
                 }
+                for children in self.item_children.values_mut() {
+                    children.retain(|c| !key_set.contains(c.key.as_str()));
+                }
                 if !self.fulltext_hits.is_empty() {
                     let before_ft = self.fulltext_hits.len();
                     self.fulltext_hits
