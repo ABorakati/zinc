@@ -27,6 +27,9 @@ use crate::types::{SyncState, ToastKind};
 use super::AppState;
 use super::sync_account::{SyncFileStorage, SyncFilesMode};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod automatic;
+
 /// Stand-in for the network while syncing (tests only).
 pub type WebSyncHttpHook = Arc<dyn HttpBackend + Send + Sync>;
 
@@ -214,6 +217,10 @@ pub struct WebSyncTracker {
     cancel: Option<Arc<AtomicBool>>,
     /// The sync status before this sync started, restored if the sync is stopped.
     status_before: Option<SyncState>,
+    /// The latest sync was started by Zinc itself, so its result is shown without a toast.
+    automatic: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    schedule: automatic::Schedule,
     /// Replaces the network (tests only).
     #[doc(hidden)]
     pub http_hook: Option<WebSyncHttpHook>,
@@ -257,6 +264,12 @@ impl WebSyncTracker {
 
     pub fn last_finished_at(&self) -> Option<&str> {
         self.last_finished_at.as_deref()
+    }
+
+    /// Plan automatic syncs from now on, as if Zinc had just started.
+    pub(super) fn restart_schedule(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.schedule.reset();
     }
 }
 
@@ -356,7 +369,8 @@ impl AppState {
                 let _ = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg);
             }
         }
-        self.begin_web_sync(config, cx)
+        self.web_sync.restart_schedule();
+        self.begin_web_sync(config, false, cx)
     }
 
     /// What an empty library says while its first sync fetches the items, scoped to the library
@@ -366,6 +380,17 @@ impl AppState {
             return None;
         }
         self.web_sync.first_items_message()
+    }
+
+    /// The last sync with zotero.org could not reach it, which is no fault of the library.
+    pub fn zotero_org_is_offline(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.zotero_local_is_on() {
+            return false;
+        }
+        self.web_sync
+            .last_error()
+            .is_some_and(|error| error.kind == WebSyncErrorKind::Offline)
     }
 
     /// Ask the running sync to stop at its next request. Changes already applied stay.
@@ -401,7 +426,12 @@ impl AppState {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn begin_web_sync(&mut self, _config: ZoteroSyncConfig, _cx: &mut Context<Self>) -> bool {
+    fn begin_web_sync(
+        &mut self,
+        _config: ZoteroSyncConfig,
+        _automatic: bool,
+        _cx: &mut Context<Self>,
+    ) -> bool {
         false
     }
 }
@@ -425,6 +455,7 @@ mod native {
         run_full_zotero_sync_with_progress,
     };
     use zn_http_fetch::UreqHttpBackend;
+    use zn_sync::websync::client::{default_now_ms, requested_wait_ms};
 
     use super::{
         Arc, AtomicBool, Ordering, WebSyncError, WebSyncErrorKind, WebSyncHttpHook, WebSyncPhase,
@@ -433,6 +464,7 @@ mod native {
     use crate::types::{SyncState, ToastKind};
 
     use super::super::AppState;
+    use super::automatic::Ending;
 
     /// How often the UI thread looks for news from the sync thread.
     const POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -457,6 +489,8 @@ mod native {
     enum Msg {
         Progress(WebSyncProgress),
         Step(SyncStep),
+        /// zotero.org asked for no requests during this time.
+        ServerWait(Duration),
         Done(Result<FullSyncSummary, WebSyncError>),
     }
 
@@ -552,10 +586,18 @@ mod native {
                 return Err(CoreError::Io("sync was stopped".to_owned()));
             }
             let phase = classify_request(&req.method, &req.url);
+            let to_zotero = req.url.starts_with(&zn_sync::websync::client::api_base());
             self.requests.fetch_add(1, Ordering::Relaxed);
             self.announce(phase, false);
 
             let result = self.inner.send(req);
+            if to_zotero
+                && let Ok(resp) = &result
+                && let Some(ms) = requested_wait_ms(resp, default_now_ms())
+                && let Ok(ms) = u64::try_from(ms)
+            {
+                let _ = self.tx.send(Msg::ServerWait(Duration::from_millis(ms)));
+            }
 
             let waiting = {
                 let mut seen = self.seen();
@@ -753,6 +795,7 @@ mod native {
         pub(super) fn begin_web_sync(
             &mut self,
             config: ZoteroSyncConfig,
+            automatic: bool,
             cx: &mut Context<Self>,
         ) -> bool {
             let cancel = Arc::new(AtomicBool::new(false));
@@ -765,12 +808,18 @@ mod native {
             let db_guard = self.services.begin_db_self_write();
             let rx = match spawn(job, self.web_sync.http_hook.clone(), db_guard) {
                 Ok(rx) => rx,
+                Err(error) if automatic => {
+                    self.web_sync.last_error = Some(error);
+                    return false;
+                }
                 Err(error) => {
                     self.report_web_sync_problem(error, cx);
                     return false;
                 }
             };
 
+            self.note_sync_start();
+            self.web_sync.automatic = automatic;
             self.web_sync.generation += 1;
             let generation = self.web_sync.generation;
             self.web_sync.running = true;
@@ -802,6 +851,12 @@ mod native {
                             Ok(Msg::Step(report)) => {
                                 library_saved |= record_step(&mut step, report);
                                 news = true;
+                            }
+                            Ok(Msg::ServerWait(wait)) => {
+                                let _ = this.update(cx, |st, cx| {
+                                    let now = cx.background_executor().now();
+                                    st.web_sync.schedule.wait_for_server(wait, now);
+                                });
                             }
                             Ok(Msg::Done(result)) => {
                                 done = Some(result);
@@ -899,6 +954,9 @@ mod native {
             self.web_sync.library_was_empty = false;
             // The person may have opened another library while this one synced.
             let same_library = self.db_path == db_path;
+            let automatic = self.web_sync.automatic;
+            let ending = result.as_ref().map_or_else(|e| Ending::from(e.kind), |_| Ending::Synced);
+            self.plan_next_sync(ending, cx);
 
             match result {
                 Ok(summary) => {
@@ -923,7 +981,10 @@ mod native {
                             self.storage_quota_exceeded = quota_msg;
                         }
                         self.services.acknowledge_db_self_write();
-                        self.reload_all_async(cx);
+                        // Most automatic syncs change nothing, and then the list is left alone.
+                        if !automatic || summary.changed_library() {
+                            self.reload_all_async(cx);
+                        }
                         self.sync_status = SyncState::Synced(text.clone());
                     } else {
                         self.sync_status = status_before.unwrap_or(SyncState::Idle);
@@ -937,6 +998,14 @@ mod native {
                         ),
                         None => ("Library synced", text),
                     };
+                    if automatic && same_library && webdav_error.is_some() {
+                        self.sync_status = SyncState::Error(format!("{title}. {details}"));
+                    }
+                    // New conflicts wait for the person's decision, so they are always announced.
+                    if automatic && !has_conflicts {
+                        cx.notify();
+                        return;
+                    }
                     self.toast(
                         title,
                         Some(details),
@@ -962,6 +1031,13 @@ mod native {
                 Err(error) if error.is_precondition() => {
                     self.sync_status = status_before.unwrap_or(SyncState::Idle);
                     self.report_web_sync_problem(error, cx);
+                }
+                Err(mut error) if automatic => {
+                    if error.kind == WebSyncErrorKind::Offline {
+                        error.detail = Some("Zinc will try again by itself.".to_owned());
+                    }
+                    self.sync_status = SyncState::Error(error.to_string());
+                    self.web_sync.last_error = Some(error);
                 }
                 Err(error) => {
                     self.sync_status = SyncState::Error(error.to_string());
@@ -1040,7 +1116,7 @@ mod native {
             rx.try_iter()
                 .filter_map(|msg| match msg {
                     Msg::Progress(p) => Some(p.phase),
-                    Msg::Step(_) | Msg::Done(_) => None,
+                    Msg::Step(_) | Msg::ServerWait(_) | Msg::Done(_) => None,
                 })
                 .collect()
         }

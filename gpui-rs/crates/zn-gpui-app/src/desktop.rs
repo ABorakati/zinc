@@ -2718,6 +2718,8 @@ fn finish_startup_with_state(
                 });
             })
             .detach();
+            // Tests that drive the real app must not sync by themselves.
+            let sync_automatically = std::env::var_os("ZN_AUTOMATION").is_none();
             cx.spawn(async move |cx| {
                 loop {
                     let fast = cx.update(|cx| {
@@ -2735,7 +2737,12 @@ fn finish_startup_with_state(
                     cx.background_executor().timer(delay).await;
                     let _ = cx.update(|cx| {
                         zn_ui_theme::hot_call(|| {
-                            state_poll.update(cx, |st, cx| st.poll_service_events(cx));
+                            state_poll.update(cx, |st, cx| {
+                                st.poll_service_events(cx);
+                                if sync_automatically {
+                                    st.poll_automatic_sync(cx);
+                                }
+                            });
                             let window_closed = window_poll
                                 .get()
                                 .update(cx, |view, window, cx| {

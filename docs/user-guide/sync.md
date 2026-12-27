@@ -43,7 +43,7 @@ To sync straight with zotero.org:
 1. Create an API key at `https://www.zotero.org/settings/keys` with library read/write access and file access.
 2. In **Settings > Sync**, set **Sync source** to **zotero.org**.
 3. In the **zotero.org account** row, paste the key and click **Connect**. The key is checked with zotero.org, and the row then shows "Connected as <username> (user <id>)". The paste field masks what you type.
-4. The first sync starts. While it runs, point at **Syncing…** in the status bar to see how many items or files are done. Your items appear when all of them have arrived, which can take several minutes for a large library, so keep Zinc open until then. The attachment files follow. **Sync now** in the **zotero.org status** row runs one on demand.
+4. Click **Sync now** to start the first sync. While it runs, point at **Syncing…** in the status bar to see how many items or files are done. Your items appear when all of them have arrived, which can take several minutes for a large library, so keep Zinc open until then. The attachment files follow. **Sync now** in the **zotero.org status** row runs one on demand.
 
 **Where the key is kept.** On Windows and macOS the API key is stored in the operating system's secret store: Windows Credential Manager or the macOS Keychain. On Linux it is a file in Zinc's settings folder that only your user account can read (mode 0600); the file is not encrypted. The key is never kept in the library database, logs or the app's API responses. After you click Connect the field is cleared and the key is never shown again. **Remove key** forgets it; **Replace key** swaps it for a different one. If the key is read-only the row says so (sending changes needs write access); if it has no file access, attachment files cannot be synced with zotero.org.
 
@@ -105,6 +105,18 @@ Zinc finds the groups you belong to and syncs each one next to your personal lib
 
 Keys are unique across the whole Zinc library. In the rare case that an item or collection in a group has the same key as one in another library here, Zinc skips that object and counts it in the sync result instead of overwriting anything.
 
+### Syncing automatically
+
+You start the first sync of a library yourself, with **Sync now**. After that, while **Settings > Sync > Sync automatically** is on (the default), Zinc syncs with zotero.org by itself:
+
+- a few seconds after it starts;
+- about 10 seconds after your last change, if **Send changes to zotero.org** is on;
+- every 5 minutes.
+
+Automatic syncs show no messages, except when a conflict needs your decision. While one runs, the status bar shows **Syncing…**. If Zinc cannot reach zotero.org, the status bar shows **Offline** and Zinc tries again after 1 minute, then after 2, 4 and so on, up to 30 minutes. **Sync now** tries at once. If a sync fails for another reason, the status bar shows **Sync error**; click it for the details.
+
+Zinc does not sync with zotero.org by itself while local Zotero sync is on. If you open another library, it syncs automatically only after you have synced it once with **Sync now**.
+
 ### Status, rate limits and errors
 
 The **zotero.org status** row shows the last sync time, the number of changes waiting to be sent, and the number of conflicts. zotero.org may ask clients to slow down; Zinc then pauses and shows "zotero.org asked us to wait; resuming at <time>". The last error, if any, is shown in red.
@@ -120,7 +132,6 @@ Conflicts are counted in the status rows. The sync indicator in the top bar list
 
 ## Not available yet
 
-- **Sync automatically** is listed in Settings as not yet available.
 - Group sync with a local Zotero data folder: only My Library is shared.
 - Trash, saved searches and drag-and-drop between libraries are not handled for group libraries yet.
 

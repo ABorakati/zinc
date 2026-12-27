@@ -1065,6 +1065,7 @@ impl AppState {
             return;
         }
         self.zotero_sync.account.settings.automatically = on;
+        self.web_sync.restart_schedule();
         self.zotero_sync.save();
         cx.notify();
     }
@@ -1156,6 +1157,7 @@ impl AppState {
         self.zotero_sync.account.other_account = false;
         self.zotero_sync.pending_key = None;
         self.zotero_sync.save();
+        self.web_sync.restart_schedule();
         let was_local = self.zotero_local_is_on();
         if was_local {
             self.stop_zotero_local_sync_silently();

@@ -148,6 +148,17 @@ pub struct FullSyncSummary {
     pub message: String,
 }
 
+impl FullSyncSummary {
+    /// Whether the sync moved anything the library shows. Items deleted on zotero.org are not
+    /// counted here; [`SyncStep::LibrarySaved`] reports them.
+    pub fn changed_library(&self) -> bool {
+        self.pulled_items > 0
+            || self.pushed_items > 0
+            || self.files_downloaded > 0
+            || !self.conflicts.is_empty()
+    }
+}
+
 /// Summary returned by [`import_zotero_sqlite`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -16,7 +16,7 @@ use zn_gpui_app::ZincApp;
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 use zn_services::ZoteroSyncConfig;
 use zn_ui_state::{
-    ActiveDialog, AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFileStorage,
+    ActiveDialog, AppState, MemoryZoteroKeyStore, MenuAction, SyncConflictChoice, SyncFileStorage,
     SyncFilesMode, WebDavCheck,
     ZoteroKeyStore as _,
 };
@@ -877,4 +877,271 @@ fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppCon
 
     zotero.zotero.stage.store(2, Ordering::SeqCst);
     wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+}
+
+/// Stands in for zotero.org with an account that has nothing new, and accepts every change.
+#[derive(Default)]
+struct CalmZotero {
+    offline: AtomicBool,
+    /// Seconds to ask for in the `Backoff` header of the answer to a change.
+    backoff: AtomicUsize,
+    /// Every sync starts with one look at the key.
+    syncs: AtomicUsize,
+    version: AtomicUsize,
+    sent: Mutex<Vec<String>>,
+}
+
+impl CalmZotero {
+    fn syncs(&self) -> usize {
+        self.syncs.load(Ordering::SeqCst)
+    }
+
+    fn sent(&self) -> String {
+        std::mem::take(&mut *self.sent.lock().unwrap()).concat()
+    }
+}
+
+impl HttpBackend for CalmZotero {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        let key_check = req.url.ends_with("/keys/current");
+        let sends = req.method == "POST";
+        if key_check {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(zn_base::error::CoreError::Io("dns error".to_owned()));
+        }
+        let body = if key_check {
+            key_of(42, true, false, None)
+        } else if sends {
+            self.version.fetch_add(1, Ordering::SeqCst);
+            let body = req.body.unwrap_or_default();
+            self.sent.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+            let written: Vec<Value> = serde_json::from_slice(&body).unwrap_or_default();
+            let version = self.version.load(Ordering::SeqCst);
+            let successful: serde_json::Map<String, Value> = written
+                .iter()
+                .enumerate()
+                .map(|(i, object)| {
+                    let object = json!({ "key": object["key"], "version": version, "data": object });
+                    (i.to_string(), object)
+                })
+                .collect();
+            json!({ "successful": successful, "unchanged": {}, "failed": {} })
+        } else {
+            json!({})
+        };
+        let version = self.version.load(Ordering::SeqCst).to_string();
+        let mut headers = std::collections::BTreeMap::from([("Last-Modified-Version".to_owned(), version)]);
+        let backoff = self.backoff.load(Ordering::SeqCst);
+        // Sending is the last request of a sync here. A later one would wait in real time.
+        if backoff > 0 && sends {
+            headers.insert("Backoff".to_owned(), backoff.to_string());
+        }
+        Ok(HttpResponse { status: 200, headers, body: body.to_string().into_bytes() })
+    }
+}
+
+/// Let `seconds` pass in the main window, which looks for a due sync all the time. Nothing that
+/// happens meanwhile may show a message.
+fn pass(cx: &mut TestAppContext, state: &Entity<AppState>, seconds: u64) {
+    for _ in 0..seconds {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        state.update(cx, |st, cx| st.poll_automatic_sync(cx));
+        cx.run_until_parked();
+        if cx.read(|cx| state.read(cx).web_sync.is_running()) {
+            wait_for_sync(cx, state, "the end of the sync", |st| !st.web_sync.is_running());
+        }
+        let shown = cx.read(|cx| state.read(cx).toasts.iter().map(|t| t.title.to_string()).collect::<Vec<_>>());
+        assert!(shown.is_empty(), "an automatic sync shows messages: {shown:?}");
+    }
+}
+
+fn sync_now(cx: &mut TestAppContext, state: &Entity<AppState>) {
+    state.update(cx, |st, cx| st.run_menu_action(MenuAction::SyncNow, cx));
+    wait_for_sync(cx, state, "the end of the sync", |st| !st.web_sync.is_running());
+    state.update(cx, |st, _| {
+        assert!(st.toasts.iter().any(|t| t.title.to_string() == "Library synced"));
+        st.toasts.clear();
+    });
+}
+
+fn retitle(cx: &mut TestAppContext, state: &Entity<AppState>, title: &str) {
+    state.update(cx, |st, _| {
+        let sql = format!(
+            "UPDATE items SET data = json_set(data, '$.title', '{title}')
+             WHERE key = (SELECT min(key) FROM items WHERE item_type = 'journalArticle')"
+        );
+        assert_eq!(st.db().execute(&sql, &[]).expect("change a title"), 1);
+    });
+}
+
+/// A library linked to account 42, whose syncs go to `zotero`.
+fn linked_library(
+    cx: &mut TestAppContext,
+    fixture: &TempLibraryFixture,
+    zotero: &Arc<CalmZotero>,
+) -> Entity<AppState> {
+    let server = KeysServer::start(vec![(200, key_of(42, true, false, None))]);
+    let state = open_state(cx, fixture, &Arc::default(), &server);
+    state.update(cx, |st, _| st.web_sync.http_hook = Some(zotero.clone()));
+    connect(cx, &state, "test-key", false);
+    state.update(cx, |st, _| st.toasts.clear());
+    state
+}
+
+/// After the first sync by hand, Zinc syncs every few minutes and after a change, without messages.
+#[gpui::test]
+fn a_library_that_was_synced_once_goes_on_by_itself(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-automatic").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+
+    pass(cx, &state, 400);
+    assert_eq!(zotero.syncs(), 0, "the first sync is started by hand");
+    sync_now(cx, &state);
+    assert_eq!(zotero.syncs(), 1);
+    assert!(!zotero.sent().is_empty());
+
+    pass(cx, &state, 280);
+    assert_eq!(zotero.syncs(), 1);
+    pass(cx, &state, 30);
+    assert_eq!(zotero.syncs(), 2, "five minutes later");
+    assert_eq!(zotero.sent(), "", "nothing changed");
+
+    // Changes in a row are sent together, once they stop.
+    for title in ["First", "Second", "Third"] {
+        retitle(cx, &state, title);
+        pass(cx, &state, 6);
+    }
+    assert_eq!(zotero.syncs(), 2);
+    pass(cx, &state, 10);
+    assert_eq!(zotero.syncs(), 3);
+    assert!(zotero.sent().contains("Third"));
+    pass(cx, &state, 60);
+    assert_eq!(zotero.syncs(), 3, "a change is sent once");
+
+    // A sync that sends a change reloads the library, and leaves a field that is being edited alone.
+    retitle(cx, &state, "Fourth");
+    state.update(cx, |st, _| st.editing_field = Some("abstractNote".to_owned()));
+    let selected = cx.read(|cx| state.read(cx).primary_selected.clone());
+    assert!(selected.is_some());
+    pass(cx, &state, 15);
+    assert_eq!(zotero.syncs(), 4);
+    cx.read(|cx| {
+        let st = state.read(cx);
+        assert_eq!(st.editing_field.as_deref(), Some("abstractNote"));
+        assert_eq!(st.primary_selected, selected);
+    });
+
+    // A change stays here while sending is off.
+    state.update(cx, |st, cx| st.set_zotero_sync_push(false, cx));
+    retitle(cx, &state, "Private");
+    pass(cx, &state, 60);
+    assert_eq!(zotero.syncs(), 4);
+
+    state.update(cx, |st, cx| st.set_zotero_sync_automatically(false, cx));
+    pass(cx, &state, 700);
+    assert_eq!(zotero.syncs(), 4, "turned off");
+    state.update(cx, |st, cx| st.set_zotero_sync_automatically(true, cx));
+    pass(cx, &state, 10);
+    assert_eq!(zotero.syncs(), 5, "turned on again");
+}
+
+/// Zinc syncs when it starts, but only a library that already belongs to the account.
+#[gpui::test]
+fn zinc_syncs_at_the_start_but_never_an_unrelated_library(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-automatic-start").expect("fixture");
+    let other = TempLibraryFixture::seeded("sync-automatic-other").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+    sync_now(cx, &state);
+    drop(state);
+
+    let open = |cx: &mut TestAppContext, library: &TempLibraryFixture| {
+        let mut app = AppState::open(Some(library.db_path_str().unwrap().to_owned()), false)
+            .expect("open the throwaway library");
+        app.set_zotero_key_store(Arc::new(MemoryZoteroKeyStore::new(Some("test-key".to_owned()))));
+        app.web_sync.http_hook = Some(zotero.clone());
+        assert_eq!(app.zotero_sync_account().user_id, 42, "the account is the computer's");
+        cx.update(|cx| cx.new(|_| app))
+    };
+    let again = open(cx, &fixture);
+    pass(cx, &again, 4);
+    assert_eq!(zotero.syncs(), 1, "the window comes first");
+    pass(cx, &again, 5);
+    assert_eq!(zotero.syncs(), 2);
+
+    let unrelated = open(cx, &other);
+    pass(cx, &unrelated, 700);
+    assert_eq!(zotero.syncs(), 2);
+}
+
+/// Without a connection the status bar says so, no message appears, and the tries get rarer.
+#[gpui::test]
+fn no_connection_is_shown_quietly_and_tried_less_and_less(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-automatic-offline").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+    sync_now(cx, &state);
+    cx.update(|cx| {
+        let tokens = state.read(cx).build_theme_tokens();
+        cx.set_global(tokens);
+    });
+    state.update(cx, |st, _| st.suppress_startup_connector_prompt());
+    let app = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ZincApp::new(app, cx));
+    cx.simulate_resize(size(px(1400.), px(900.)));
+
+    zotero.offline.store(true, Ordering::SeqCst);
+    pass(cx, &state, 310);
+    assert_eq!(zotero.syncs(), 2);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync: Offline").is_some());
+    assert!(cx.debug_bounds("status-sync: Sync error").is_none());
+
+    // The next tries come after 1, 2 and 4 minutes, and a change does not bring them forward.
+    retitle(cx, &state, "Written on a train");
+    pass(cx, &state, 40);
+    assert_eq!(zotero.syncs(), 2);
+    pass(cx, &state, 30);
+    assert_eq!(zotero.syncs(), 3);
+    pass(cx, &state, 100);
+    assert_eq!(zotero.syncs(), 3);
+    pass(cx, &state, 30);
+    assert_eq!(zotero.syncs(), 4);
+    pass(cx, &state, 200);
+    assert_eq!(zotero.syncs(), 4);
+
+    zotero.offline.store(false, Ordering::SeqCst);
+    pass(cx, &state, 50);
+    assert_eq!(zotero.syncs(), 5);
+    assert!(zotero.sent().contains("Written on a train"));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync-pill").is_none());
+}
+
+/// When zotero.org asks for a pause, the next automatic sync comes after it.
+#[gpui::test]
+fn a_pause_zotero_asked_for_is_kept_after_the_sync(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-automatic-pause").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+    sync_now(cx, &state);
+
+    zotero.backoff.store(1_200, Ordering::SeqCst);
+    retitle(cx, &state, "Sent before the pause");
+    pass(cx, &state, 15);
+    assert_eq!(zotero.syncs(), 2);
+    retitle(cx, &state, "Sent after the pause");
+    pass(cx, &state, 1_180);
+    assert_eq!(zotero.syncs(), 2);
+    zotero.sent();
+    pass(cx, &state, 30);
+    assert_eq!(zotero.syncs(), 3);
+    assert!(zotero.sent().contains("Sent after the pause"));
 }

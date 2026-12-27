@@ -404,6 +404,17 @@ fn retry_after_ms(res: &HttpResponse, now_ms: i64) -> i64 {
     10_000
 }
 
+/// How long zotero.org asks for no further requests: `Backoff` on any answer, and `Retry-After` on
+/// 429 and 503.
+pub fn requested_wait_ms(res: &HttpResponse, now_ms: i64) -> Option<i64> {
+    let backoff = header_ci(&res.headers, "backoff")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .map(|secs| (secs * 1000.0) as i64);
+    let retry = matches!(res.status, 429 | 503).then(|| retry_after_ms(res, now_ms));
+    backoff.max(retry).filter(|ms| *ms > 0)
+}
+
 #[derive(Clone, Default)]
 pub struct RequestInitEx {
     pub query: BTreeMap<String, String>,
@@ -567,18 +578,12 @@ impl ZoteroWebClient {
                 body: init.body.clone(),
                 timeout_ms: init.timeout_ms,
             })?;
-            if let Some(backoff_str) = header_ci(&res.headers, "backoff") {
-                if let Ok(secs) = backoff_str.trim().parse::<f64>() {
-                    if secs.is_finite() && secs > 0.0 {
-                        self.pause((secs * 1000.0) as i64);
-                    }
-                }
+            if let Some(wait) = requested_wait_ms(&res, self.now_ms()) {
+                self.pause(wait);
             }
             if res.status != 429 && res.status != 503 {
                 return Ok(res);
             }
-            let wait = retry_after_ms(&res, self.now_ms());
-            self.pause(wait);
             last_res = Some(res);
         }
         Ok(last_res.expect("MAX_ATTEMPTS >= 1"))
