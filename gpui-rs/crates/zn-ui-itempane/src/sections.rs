@@ -17,7 +17,6 @@ use zn_ui_state::locate::{
 use zn_ui_state::{
     AppState, ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView,
     MenuAction, PluginSectionDef, PopupMenuItem, RelatedItem, SectionDestination, SectionMove,
-    ToastKind,
 };
 use zn_ui_theme::bidi::{
     Dir, auto_bidi, bidi_isolate, field_direction, is_rtl, safe_truncate_chars,
@@ -32,9 +31,9 @@ use crate::note_session::extract_annotation_backlinks;
 use crate::plugin_view::render_plugin_section;
 use crate::related_discovery::{self, RelatedSubTab};
 use crate::util::{
-    attachment_icon_and_color, collection_path,
-    data_str, file_manager_button_label, file_manager_name, first_note_title, fmt_timestamp,
-    open_external_url_in_app, parse_css_color, reader_button_icon, reveal_in_file_manager,
+    collection_path,
+    data_str, first_note_title, fmt_timestamp,
+    parse_css_color,
 };
 use crate::schema_fields::{
     FieldEditor, InfoField, TypeChangePlan, date_parts_hint, field_link, info_fields,
@@ -2948,412 +2947,28 @@ pub fn render_attachments_section(
                 );
             }
 
-            // A preview of each file attachment (a page image for PDFs, the picture for images,
-            // a file card for everything else). Only the first few are drawn.
-            for att in atts
-                .iter()
-                .filter(|a| a.link_mode.as_deref() != Some("linked_url"))
-                .take(crate::previews::MAX_PREVIEWS)
-            {
-                body = body.child(crate::previews::render_preview_card(
-                    view,
-                    att,
-                    &parent_key,
-                    &parent_title,
-                    theme,
-                    cx,
-                ));
-            }
-
             if atts.is_empty() {
                 body = body.child(render_empty_hint("No attachments", theme));
                 return body;
             }
 
-            // Attachment Rows with compact action buttons
-            let mut list = div().flex().flex_col().w_full().gap(px(4.));
+            // One card for each attachment. The first few files are shown with a preview.
+            let mut files = 0;
             for att in &atts {
-                let (ic_name, ic_color) = attachment_icon_and_color(att, theme.muted_foreground);
-                let is_url = att.link_mode.as_deref() == Some("linked_url");
-                let is_linked_file = att.link_mode.as_deref() == Some("linked_file");
-                let (resolved_path, resolved_url) =
-                    resolve_attachment_path_and_url(view, &att.key, cx);
-                let has_local_target = att.has_file || resolved_path.is_some();
-                let missing = !is_url && !has_local_target;
-
-                let att_key = att.key.clone();
-                let att_title = if att.title.trim().is_empty() {
-                    "Attachment".to_owned()
-                } else {
-                    att.title.clone()
-                };
-                let tab_title = if !parent_title.is_empty() {
-                    parent_title.clone()
-                } else {
-                    att_title.clone()
-                };
-                let hover_bg = theme.accent;
-                let annot_count = att.annotation_count;
-
-                let open_key = att_key.clone();
-                let open_title = tab_title.clone();
-                let open_pk = parent_key.clone();
-                let open_url = resolved_url.clone();
-
-                let open_btn_key = att_key.clone();
-                let open_btn_title = tab_title.clone();
-                let open_btn_pk = parent_key.clone();
-                let open_btn_url = resolved_url.clone();
-
-                let rename_key = att_key.clone();
-
-                let reveal_path = resolved_path.clone();
-
-                let store_key = att_key.clone();
-                let is_snapshot = att.link_mode.as_deref() == Some("imported_url")
-                    && att
-                        .content_type
-                        .as_deref()
-                        .map(|ct| {
-                            let lower = ct.to_ascii_lowercase();
-                            lower.starts_with("text/html")
-                                || lower.starts_with("application/xhtml")
-                        })
-                        .unwrap_or(false);
-                let mode_badge = if is_url {
-                    "Web Link"
-                } else if is_linked_file {
-                    "Linked File"
-                } else if is_snapshot {
-                    "Snapshot"
-                } else {
-                    "Stored Copy"
-                };
-
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("ip-att-{att_key}")))
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .rounded(px(theme.radius_md))
-                        .border_1()
-                        .border_color(theme.border_soft)
-                        .bg(theme.background)
-                        .px(px(8.))
-                        .py(px(6.))
-                        .gap(px(4.))
-                        .hover(move |s| s.bg(hover_bg))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("ip-att-main-{att_key}")))
-                                .debug_selector(|| format!("ip-att-main-{att_key}"))
-                                .flex()
-                                .w_full()
-                                .items_center()
-                                .gap(px(6.))
-                                .cursor_pointer()
-                                .when(is_url || !missing, |row| {
-                                    row.tooltip(crate::header::text_tooltip("Double-click to open"))
-                                })
-                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
-                                    if ev.click_count() != 2 {
-                                        return;
-                                    }
-                                    if is_url {
-                                        if let Some(ref u) = open_url {
-                                            let _ = open_external_url_in_app(u, cx);
-                                            this.state.update(cx, |s, cx| {
-                                                s.toast(
-                                                    "Opened URL",
-                                                    Some(u.clone()),
-                                                    ToastKind::Info,
-                                                    cx,
-                                                );
-                                            });
-                                        }
-                                    } else if !missing {
-                                        this.state.update(cx, |s, cx| {
-                                            s.open_attachment_tab(
-                                                &open_key,
-                                                &open_title,
-                                                &open_pk,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .when(missing, |d| d.opacity(0.4))
-                                        .child(icon(ic_name, 15., ic_color)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(px(12.5 * theme.scale))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if missing {
-                                            theme.muted_foreground
-                                        } else {
-                                            theme.foreground
-                                        })
-                                        .when(missing, |d| d.line_through())
-                                        .child(att_title),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .rounded(px(theme.radius_sm))
-                                        .bg(theme.muted)
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .text_size(px(10. * theme.scale))
-                                        .text_color(theme.muted_foreground)
-                                        .whitespace_nowrap()
-                                        .child(mode_badge),
-                                )
-                                .when(missing, |row| {
-                                    row.child(
-                                        div()
-                                            .flex_none()
-                                            .rounded(px(theme.radius_sm))
-                                            .bg(theme.warning)
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .text_size(px(10. * theme.scale))
-                                            .text_color(theme.warning_foreground)
-                                            .whitespace_nowrap()
-                                            .child("Missing"),
-                                    )
-                                })
-                                .when(annot_count > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .flex()
-                                            .flex_none()
-                                            .items_center()
-                                            .gap(px(2.))
-                                            .child(icon(
-                                                "message-square-text",
-                                                11.,
-                                                theme.muted_foreground,
-                                            ))
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.5 * theme.scale))
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(annot_count.to_string()),
-                                            ),
-                                    )
-                                }),
-                        )
-                        .child(
-                            // Compact action strip: Open · Rename from Metadata · Show in Explorer · Stored Copy
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(4.))
-                                .pl(px(20.))
-                                .child(
-                                    render_compact_att_action(
-                                        SharedString::from(format!("ip-att-act-open-{att_key}")),
-                                        if is_url {
-                                            "external-link"
-                                        } else {
-                                            reader_button_icon(att)
-                                        },
-                                        "Open",
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _ev, _window, cx| {
-                                            cx.stop_propagation();
-                                            if is_url {
-                                                if let Some(ref u) = open_btn_url {
-                                                    match open_external_url_in_app(u, cx) {
-                                                        Ok(()) => {
-                                                            this.state.update(cx, |s, cx| {
-                                                                s.toast(
-                                                                    "Opened link in browser",
-                                                                    Some(u.clone()),
-                                                                    ToastKind::Info,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                        Err(e) => {
-                                                            this.state.update(cx, |s, cx| {
-                                                                s.toast(
-                                                                    "Could not open URL",
-                                                                    Some(e),
-                                                                    ToastKind::Error,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            } else {
-                                                this.state.update(cx, |s, cx| {
-                                                    s.open_attachment_tab(
-                                                        &open_btn_key,
-                                                        &open_btn_title,
-                                                        &open_btn_pk,
-                                                        cx,
-                                                    );
-                                                });
-                                            }
-                                        },
-                                    )),
-                                )
-                                .when(!is_url, |strip| {
-                                    strip
-                                        .child(
-                                            render_compact_att_action(
-                                                SharedString::from(format!("ip-att-act-rename-{att_key}")),
-                                                "file-pen",
-                                                "Rename from Metadata",
-                                                theme,
-                                            )
-                                            .on_click(cx.listener(
-                                                move |this, _ev, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.state.update(cx, |s, cx| {
-                                                        s.rename_attachments_from_metadata(
-                                                            vec![rename_key.clone()],
-                                                            cx,
-                                                        );
-                                                    });
-                                                },
-                                            )),
-                                        )
-                                        .child(
-                                            render_compact_att_action(
-                                                SharedString::from(format!(
-                                                    "ip-att-act-reveal-{att_key}"
-                                                )),
-                                                "folder-open",
-                                                file_manager_button_label(),
-                                                theme,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |this, _ev, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    let fm = file_manager_name();
-                                                    match reveal_path.as_deref() {
-                                                        Some(p) => {
-                                                            match reveal_in_file_manager(p) {
-                                                                Ok(()) => {
-                                                                    this.state.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.toast(
-                                                                    format!("Revealed in {fm}"),
-                                                                    Some(p.to_owned()),
-                                                                    ToastKind::Info,
-                                                                    cx,
-                                                                );
-                                                                        },
-                                                                    );
-                                                                }
-                                                                Err(e) => {
-                                                                    this.state.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.toast(
-                                                                    format!("Could not open {fm}"),
-                                                                    Some(e),
-                                                                    ToastKind::Error,
-                                                                    cx,
-                                                                );
-                                                                        },
-                                                                    );
-                                                                }
-                                                            }
-                                                        }
-                                                        None => {
-                                                            this.state.update(cx, |s, cx| {
-                                                                s.toast(
-                                                                    "No local file path on disk",
-                                                                    None,
-                                                                    ToastKind::Info,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                        }
-                                                    }
-                                                }),
-                                            ),
-                                        )
-                                        .when(is_linked_file, |strip| {
-                                            strip.child(
-                                                render_compact_att_action(
-                                                    SharedString::from(format!(
-                                                        "ip-att-act-mode-{att_key}"
-                                                    )),
-                                                    "arrow-left-right",
-                                                    "→ Stored Copy",
-                                                    theme,
-                                                )
-                                                .debug_selector(|| "ip-att-act-store".to_owned())
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, _window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.state.update(cx, |s, cx| {
-                                                            s.convert_attachments_to_stored(
-                                                                vec![store_key.clone()],
-                                                                cx,
-                                                            );
-                                                        });
-                                                    },
-                                                )),
-                                            )
-                                        })
-                                }),
-                        ),
-                );
+                let is_file = att.link_mode.as_deref() != Some("linked_url");
+                files += usize::from(is_file);
+                body = body.child(crate::previews::render_attachment_card(
+                    view,
+                    att,
+                    is_file && files <= crate::previews::MAX_PREVIEWS,
+                    (&parent_key, &parent_title),
+                    theme,
+                    cx,
+                ));
             }
-
-            body.child(list)
+            body
         },
     )
-}
-
-fn render_compact_att_action(
-    id: impl Into<ElementId>,
-    icon_name: &str,
-    label: &str,
-    theme: &ThemeTokens,
-) -> Stateful<Div> {
-    let hover_bg = with_alpha(theme.foreground, 0.07);
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .h(px(theme.fixed_height(20.)))
-        .items_center()
-        .gap(px(3.))
-        .rounded(px(theme.radius_sm))
-        .border_1()
-        .border_color(theme.border_soft)
-        .bg(theme.card)
-        .px(px(5.))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .child(icon(icon_name, 10.5, theme.muted_foreground))
-        .child(
-            div()
-                .text_size(px(10.5 * theme.scale))
-                .text_color(theme.secondary_foreground)
-                .whitespace_nowrap()
-                .child(label.to_owned()),
-        )
 }
 
 // ---------------------------------------------------------------------------

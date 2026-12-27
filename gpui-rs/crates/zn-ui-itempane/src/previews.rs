@@ -24,16 +24,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, DispatchPhase, HitboxBehavior, ImageSource, MouseButton, ObjectFit, RenderImage,
+    ClickEvent, Context, DispatchPhase, Div, FontWeight, HitboxBehavior, ImageSource, MouseButton, ObjectFit, RenderImage,
     ScrollEvent, ScrollHandle, SharedString, TouchPhase, canvas, div, img, prelude::*, px,
 };
 use web_time::Instant;
-use zn_ui_state::{AttachmentKind, ChildSummary, ItemDetail, classify_attachment};
-use zn_ui_theme::{ThemeTokens, icon, with_alpha};
+use zn_ui_state::{
+    AttachmentKind, ChildSummary, ItemDetail, MenuAction, PopupMenuItem, ToastKind, classify_attachment,
+};
+use zn_ui_state::backend::menus_extra::ExtraAction;
+use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
 use crate::header::{page_arrows, preview_pointer_probe, text_tooltip};
 use crate::sections::resolve_attachment_path_and_url;
+use crate::util::{file_manager_name, reveal_in_file_manager};
 
 /// How many of an item's attachments get a preview card.
 pub(crate) const MAX_PREVIEWS: usize = 6;
@@ -106,8 +110,8 @@ pub(crate) const HEADER_PREVIEW_PAGE_GAP: f32 = 10.0;
 pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_SINGLE: f32 = 10.0;
 pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_MULTI: f32 = 38.0;
 
-const THUMB_W: f32 = 96.0;
-const THUMB_H: f32 = 124.0;
+/// Height of the picture of an image attachment.
+const IMAGE_H: f32 = 180.0;
 
 /// What a preview card shows for one attachment.
 #[derive(Clone)]
@@ -1392,6 +1396,17 @@ impl ItemPaneView {
         .detach();
     }
 
+    /// Shows the file of an attachment in the Finder, the Explorer or the file manager.
+    pub(crate) fn reveal_file(&mut self, path: Option<&str>, cx: &mut Context<Self>) {
+        let fm = file_manager_name();
+        let (title, detail, kind) = match path.map(|p| (p, reveal_in_file_manager(p))) {
+            Some((p, Ok(()))) => (format!("Revealed in {fm}"), Some(p.to_owned()), ToastKind::Info),
+            Some((_, Err(e))) => (format!("Could not open {fm}"), Some(e), ToastKind::Error),
+            None => ("No local file path on disk".to_owned(), None, ToastKind::Info),
+        };
+        self.state.update(cx, |s, cx| s.toast(title, detail, kind, cx));
+    }
+
     /// Locks or unlocks scrolling in every PDF preview, and saves that. The arrows turn the pages in both cases.
     pub(crate) fn set_lock_preview_scrolling(&mut self, on: bool, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| {
@@ -1423,13 +1438,8 @@ fn type_label(kind: AttachmentKind, att: &ChildSummary) -> String {
             Some(&att.title),
         ),
         AttachmentKind::Image => "Image".to_owned(),
-        AttachmentKind::Web => {
-            if att.title.to_ascii_lowercase().ends_with(".epub") {
-                "E-book".to_owned()
-            } else {
-                "Saved web page".to_owned()
-            }
-        }
+        // The icon shows that it is a web page or an e-book.
+        AttachmentKind::Web => String::new(),
         AttachmentKind::External => {
             let ext = std::path::Path::new(&att.title)
                 .extension()
@@ -1457,198 +1467,240 @@ fn join_meta(kind: &str, size: &str, annotations: i64) -> String {
     parts.join(" · ")
 }
 
-/// One preview card.
-pub(crate) fn render_preview_card(
+/// The first line of an attachment's card: its name, `meta` (such as the size), a button that shows the file in the
+/// file manager, and a menu.
+fn attachment_heading(
     view: &ItemPaneView,
     att: &ChildSummary,
-    parent_key: &str,
-    parent_title: &str,
+    line_icon: bool,
+    meta: String,
+    (parent_key, parent_title): (&str, &str),
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
-    let state = view
-        .attachment_previews
-        .state(&att.key)
-        .cloned()
-        .unwrap_or(PreviewState::Loading);
-    let title = if att.title.trim().is_empty() {
-        "Attachment".to_owned()
-    } else {
-        att.title.clone()
-    };
-    let tab_title = if parent_title.is_empty() {
-        title.clone()
-    } else {
-        parent_title.to_owned()
-    };
-    let can_open = !matches!(state, PreviewState::Missing | PreviewState::Loading);
+    let title = attachment_title(att);
+    let is_url = att.link_mode.as_deref() == Some("linked_url");
+    let is_linked = att.link_mode.as_deref() == Some("linked_file");
+    let (path, url) = resolve_attachment_path_and_url(view, &att.key, cx);
+    let missing = is_missing(view, att, &path);
 
-    let open = |att_key: String, tab_title: String, parent_key: String| {
-        move |this: &mut ItemPaneView,
-              ev: &ClickEvent,
-              _w: &mut gpui::Window,
-              cx: &mut Context<ItemPaneView>| {
-            if ev.click_count() != 2 {
-                return;
-            }
-            this.state.update(cx, |s, cx| {
-                s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
-            });
+    let open = if is_url {
+        url.map_or(MenuAction::Noop, |url| MenuAction::Extra(ExtraAction::OpenUrl(url)))
+    } else {
+        MenuAction::Extra(ExtraAction::OpenAttachment {
+            key: att.key.clone(),
+            title: if parent_title.is_empty() { title.clone() } else { parent_title.to_owned() },
+            parent_key: parent_key.to_owned(),
+        })
+    };
+    let entry = |label: &str, icon: &str, disabled: bool, action: MenuAction| PopupMenuItem::Action {
+        label: label.to_owned(),
+        icon: Some(icon.to_owned()),
+        shortcut: None,
+        checked: false,
+        danger: false,
+        disabled,
+        action,
+    };
+    let mut menu = vec![entry(
+        "Open",
+        if is_url { "external-link" } else { crate::util::reader_button_icon(att) },
+        missing || matches!(open, MenuAction::Noop),
+        open,
+    )];
+    if !is_url {
+        let keys = vec![att.key.clone()];
+        menu.push(entry(
+            "Rename from Metadata",
+            "file-pen",
+            false,
+            MenuAction::RenameAttachmentFromMetadata(keys.clone()),
+        ));
+        if is_linked {
+            menu.push(entry("Copy into Zinc", "file-input", false, MenuAction::ConvertAttachmentToStored(keys)));
         }
-    };
-
-    if let PreviewState::Pdf { doc, size } = &state {
-        return render_pdf_card(
-            view,
-            att,
-            doc,
-            *size,
-            title,
-            (tab_title, parent_key.to_owned()),
-            theme,
-            cx,
-        );
     }
 
-    let note = |text: &'static str, color: gpui::Hsla| {
+    let badge = |text: &'static str, bg: gpui::Hsla, color: gpui::Hsla| {
         div()
-            .px(px(6.))
-            .text_size(px(10.5 * theme.scale))
+            .flex_none()
+            .rounded(px(theme.radius_sm))
+            .bg(bg)
+            .px(px(5.))
+            .py(px(1.))
+            .text_size(px(10. * theme.scale))
             .text_color(color)
-            .text_center()
+            .whitespace_nowrap()
             .child(text)
-            .into_any_element()
     };
-
-    let (thumb_content, meta): (AnyElement, String) =
-        match &state {
-            PreviewState::Loading => (
-                note("Loading preview…", theme.muted_foreground),
-                "Preparing a preview".to_owned(),
-            ),
-            PreviewState::Missing => (
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(icon("file", 22., with_alpha(theme.muted_foreground, 0.7)))
-                    .child(note("File not found", theme.destructive))
-                    .into_any_element(),
-                "File not found".to_owned(),
-            ),
-            // A PDF has its own card (below), drawn before this point.
-            PreviewState::Pdf { .. } => (div().into_any_element(), String::new()),
-            PreviewState::Image { path, size } => {
-                let muted = theme.muted_foreground;
-                let scale = theme.scale;
-                (
-                    img(path.clone())
-                        .w(px(THUMB_W - 2.))
-                        .h(px(THUMB_H - 2.))
-                        .object_fit(ObjectFit::Contain)
-                        .with_fallback(move || {
-                            div()
-                                .px(px(6.))
-                                .text_size(px(10.5 * scale))
-                                .text_color(muted)
-                                .child("Preview unavailable")
-                                .into_any_element()
-                        })
-                        .into_any_element(),
-                    join_meta("Image", &size_text(*size), 0),
-                )
-            }
-            PreviewState::Card { kind, size } => {
-                let label = type_label(*kind, att);
-                let (icon_name, _) =
-                    crate::util::attachment_icon_and_color(att, theme.muted_foreground);
-                (
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(icon(icon_name, 24., theme.muted_foreground))
-                        .child(
-                            div()
-                                .px(px(6.))
-                                .text_size(px(10.5 * theme.scale))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                                .text_center()
-                                .child(label.clone()),
-                        )
-                        .into_any_element(),
-                    join_meta(
-                        &label,
-                        &size.map(size_text).unwrap_or_default(),
-                        att.annotation_count,
-                    ),
-                )
-            }
-        };
-
-    let thumb = div()
-        .id(SharedString::from(format!("ip-att-preview-thumb-{}", att.key)))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .w(px(THUMB_W))
-        .h(px(THUMB_H))
-        .rounded(px(theme.radius_sm))
-        .overflow_hidden()
-        .border_1()
-        .border_color(theme.border_soft)
-        .bg(theme.muted)
-        .child(thumb_content)
-        .when(can_open, |d| {
-            d.cursor_pointer().tooltip(text_tooltip("Double-click to open")).on_click(cx.listener(open(
-                att.key.clone(),
-                tab_title.clone(),
-                parent_key.to_owned(),
-            )))
-        });
-
-    let info = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w_0()
-        .gap(px(4.))
-        .child(
-            div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.5 * theme.scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(11. * theme.scale))
-                .text_color(if matches!(state, PreviewState::Missing) {
-                    theme.destructive
-                } else {
-                    theme.muted_foreground
-                })
-                .child(meta),
-        );
-
+    let (icon_name, icon_color) = crate::util::attachment_icon_and_color(att, theme.muted_foreground);
+    let button = |name: &str, icon_name: &'static str| {
+        icon_button(SharedString::from(format!("ip-att-{name}-{}", att.key)), icon_name, 22., 13., false, false, theme)
+    };
     div()
         .flex()
-        .items_start()
         .w_full()
-        .gap(px(10.))
+        .min_w_0()
+        .items_center()
+        .gap(px(6.))
+        .when(line_icon, |d| {
+            d.child(div().flex_none().when(missing, |d| d.opacity(0.4)).child(icon(icon_name, 15., icon_color)))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.5 * theme.scale))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if missing { theme.muted_foreground } else { theme.foreground })
+                .when(missing, |d| d.line_through())
+                .child(title),
+        )
+        .when(is_linked, |d| d.child(badge("Linked File", theme.muted, theme.muted_foreground)))
+        .when(missing, |d| d.child(badge("Missing", theme.warning, theme.warning_foreground)))
+        .when(!meta.is_empty(), |d| {
+            d.child(
+                div()
+                    .debug_selector(|| format!("ip-att-size-{}", att.key))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(11. * theme.scale))
+                    .text_color(theme.muted_foreground)
+                    .child(meta),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(!is_url && !missing, |d| {
+                    d.child(
+                        button("reveal", "folder-open")
+                            .debug_selector(|| format!("ip-att-reveal-{}", att.key))
+                            .tooltip(text_tooltip(format!("Show in {}", file_manager_name())))
+                            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                this.reveal_file(path.as_deref(), cx);
+                            })),
+                    )
+                })
+                .child(
+                    button("more", "ellipsis")
+                        .debug_selector(|| format!("ip-att-more-{}", att.key))
+                        .tooltip(text_tooltip("More actions"))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                            cx.stop_propagation();
+                            let at = ev.position();
+                            let at = gpui::point((at.x - px(196.)).max(px(8.)), at.y + px(12.));
+                            let menu = menu.clone();
+                            this.state.update(cx, |s, cx| s.open_popup_menu(at, 220.0, menu, cx));
+                        })),
+                ),
+        )
+}
+
+fn attachment_title(att: &ChildSummary) -> String {
+    if att.title.trim().is_empty() { "Attachment".to_owned() } else { att.title.clone() }
+}
+
+/// Whether the file of an attachment is not on this computer.
+fn is_missing(view: &ItemPaneView, att: &ChildSummary, path: &Option<String>) -> bool {
+    att.link_mode.as_deref() != Some("linked_url")
+        && (matches!(view.attachment_previews.state(&att.key), Some(PreviewState::Missing))
+            || !(att.has_file || path.is_some()))
+}
+
+/// The card of one attachment: the pages of a PDF, a picture, or one line for anything else.
+pub(crate) fn render_attachment_card(
+    view: &ItemPaneView,
+    att: &ChildSummary,
+    with_preview: bool,
+    parent: (&str, &str),
+    theme: &ThemeTokens,
+    cx: &mut Context<ItemPaneView>,
+) -> Div {
+    let state = with_preview.then(|| view.attachment_previews.state(&att.key).cloned()).flatten();
+    if let Some(PreviewState::Pdf { doc, size }) = &state {
+        return render_pdf_card(view, att, doc, *size, parent, theme, cx);
+    }
+    let (path, url) = resolve_attachment_path_and_url(view, &att.key, cx);
+    let is_url = att.link_mode.as_deref() == Some("linked_url");
+    let missing = is_missing(view, att, &path);
+    let picture = match &state {
+        Some(PreviewState::Image { path, .. }) => Some(path.clone()),
+        _ => None,
+    };
+    let meta = match &state {
+        Some(PreviewState::Image { size, .. }) => join_meta("", &size_text(*size), 0),
+        Some(PreviewState::Card { kind, size }) => {
+            join_meta(&type_label(*kind, att), &size.map(size_text).unwrap_or_default(), att.annotation_count)
+        }
+        _ if is_url => "Web Link".to_owned(),
+        _ => join_meta("", "", att.annotation_count),
+    };
+    let heading = attachment_heading(view, att, true, meta, parent, theme, cx);
+
+    let (key, parent_key) = (att.key.clone(), parent.0.to_owned());
+    let tab_title = if parent.1.is_empty() { attachment_title(att) } else { parent.1.to_owned() };
+    let hover_bg = theme.accent;
+    let card = div()
+        .id(SharedString::from(format!("ip-att-main-{}", att.key)))
+        .debug_selector(|| format!("ip-att-main-{}", att.key))
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(8.))
         .rounded(px(theme.radius_md))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
-        .p(px(10.))
-        .child(thumb)
-        .child(info)
+        .px(px(10.))
+        .py(px(if picture.is_some() { 10. } else { 5. }))
+        .child(heading)
+        .when_some(picture, |d, path| {
+            let (muted, scale) = (theme.muted_foreground, theme.scale);
+            d.child(
+                div()
+                    .flex()
+                    .w_full()
+                    .justify_center()
+                    .rounded(px(theme.radius_md))
+                    .overflow_hidden()
+                    .bg(theme.muted)
+                    .child(
+                        img(path).max_w_full().h(px(IMAGE_H)).object_fit(ObjectFit::Contain).with_fallback(move || {
+                            div()
+                                .p(px(6.))
+                                .text_size(px(10.5 * scale))
+                                .text_color(muted)
+                                .child("Preview unavailable")
+                                .into_any_element()
+                        }),
+                    ),
+            )
+        })
+        .when(!missing, |d| {
+            d.cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .tooltip(text_tooltip("Double-click to open"))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                    if ev.click_count() != 2 {
+                        return;
+                    }
+                    this.state.update(cx, |s, cx| {
+                        if !is_url {
+                            s.open_attachment_tab(&key, &tab_title, &parent_key, cx);
+                        } else if let Some(url) = &url {
+                            s.open_link(url, cx);
+                        }
+                    });
+                }))
+        });
+    div().w_full().child(card)
 }
 
 /// One scroll movement: from the first turn of the wheel or touch until the fingers lift or it pauses.
@@ -1730,11 +1782,12 @@ fn render_pdf_card(
     att: &ChildSummary,
     doc: &Arc<PdfDoc>,
     size: u64,
-    title: String,
-    (tab_title, parent_key): (String, String),
+    parent: (&str, &str),
     theme: &ThemeTokens,
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
+    let parent_key = parent.0.to_owned();
+    let tab_title = if parent.1.is_empty() { attachment_title(att) } else { parent.1.to_owned() };
     let previews = &view.attachment_previews;
     let locked = view.state.read(cx).lock_preview_scrolling;
     let lay = pdf_layout(&doc.sizes, previews.avail());
@@ -1884,7 +1937,7 @@ fn render_pdf_card(
         cx,
     );
     let button_hover = theme.muted;
-    let pages_button = (show_controls && pages > 1).then(|| {
+    let lock_button = (show_controls && pages > 1).then(|| {
         div()
             .absolute()
             .top(px(8.))
@@ -1892,8 +1945,8 @@ fn render_pdf_card(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .id(SharedString::from(format!("ip-att-preview-pages-{}", att.key)))
-                    .debug_selector(|| format!("ip-att-preview-pages-{}", att.key))
+                    .id(SharedString::from(format!("ip-att-preview-lock-{}", att.key)))
+                    .debug_selector(|| format!("ip-att-preview-lock-{}", att.key))
                     .flex()
                     .size(px(24.))
                     .items_center()
@@ -1943,34 +1996,8 @@ fn render_pdf_card(
         .border_color(theme.border)
         .bg(theme.card)
         .p(px(10.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(12.5 * theme.scale))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| format!("ip-att-preview-size-{}", att.key))
-                        .flex_none()
-                        .whitespace_nowrap()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(meta),
-                ),
-        )
-        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(pages_button).children(arrows))
+        .child(attachment_heading(view, att, false, meta, parent, theme, cx))
+        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(lock_button).children(arrows))
 }
 
 #[cfg(test)]

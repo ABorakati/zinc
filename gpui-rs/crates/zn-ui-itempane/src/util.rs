@@ -660,17 +660,6 @@ pub fn open_external_url_in_app(url: &str, cx: &gpui::App) -> Result<(), String>
     zn_ui_theme::platform::open_external_url_in_app(url, cx)
 }
 
-/// Platform-appropriate compact button label for revealing an attachment on disk.
-pub fn file_manager_button_label() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "Explorer"
-    } else if cfg!(target_os = "macos") {
-        "Reveal"
-    } else {
-        "Show in Files"
-    }
-}
-
 /// Platform-appropriate file manager display name for user-facing status toasts.
 pub fn file_manager_name() -> &'static str {
     if cfg!(target_os = "windows") {

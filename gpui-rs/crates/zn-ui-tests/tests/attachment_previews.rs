@@ -15,7 +15,7 @@ use gpui::{
 use zn_base::traits::{SqlBackend, SqlValue};
 use zn_db::db::libraries::USER_LIBRARY;
 use zn_ui_itempane::ItemPaneView;
-use zn_ui_state::{AppState, MenuAction};
+use zn_ui_state::{AppState, MenuAction, PopupMenuItem};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture, find_repo_demo_pdf, seed_keys};
 
 const PARENT: &str = seed_keys::ITEM_LANCET;
@@ -210,6 +210,16 @@ impl Rig<'_> {
             self.cx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
         }
         self.settle();
+    }
+
+    /// Scrolls the pane to an element, and returns its middle.
+    fn show(&mut self, id: &'static str) -> gpui::Point<gpui::Pixels> {
+        let body = self.cx.debug_bounds("ip-scroll-body").expect("the pane");
+        let top = self.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).top();
+        let y = self.cx.read(|cx| self.view.read(cx).test_body_scroll_y());
+        self.cx.read(|cx| self.view.read(cx).test_scroll_body(y + f32::from(top - body.center().y)));
+        self.settle_n(3);
+        self.cx.debug_bounds(id).unwrap_or_else(|| panic!("{id}")).center()
     }
 
     fn lock_scrolling(&mut self, on: bool) {
@@ -419,10 +429,10 @@ fn the_size_of_a_pdf_stays_beside_a_long_name(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
     let bounds = |r: &mut Rig| {
-        ["ip-att-preview-size-ATTLONG1", "ip-att-preview-strip-ATTLONG1"].map(|id| r.cx.debug_bounds(id).expect(id))
+        ["ip-att-size-ATTLONG1", "ip-att-preview-strip-ATTLONG1"].map(|id| r.cx.debug_bounds(id).expect(id))
     };
     let [size, strip] = bounds(&mut r);
-    assert!(size.size.width > px(20.) && size.right() == strip.right(), "{size:?}, {strip:?}");
+    assert!(size.size.width > px(20.) && size.right() < strip.right(), "{size:?}, {strip:?}");
     assert!(strip.top() - size.bottom() < px(15.), "one line above the pages");
 
     let db = r._fixture.open_db().expect("open db");
@@ -453,37 +463,93 @@ fn a_file_opens_with_a_double_click(cx: &mut TestAppContext) {
     r.double_click(page);
     assert_eq!(tabs(&r), 1);
 
-    // The rows below the previews, here of the PDF and of a saved web page.
-    for (row, open) in [("ip-att-main-ATTLONG1", 1), ("ip-att-main-ATTWEB01", 2)] {
-        let body = r.cx.debug_bounds("ip-scroll-body").expect("the pane");
-        let top = r.cx.debug_bounds(row).expect("the row").top();
-        let y = r.cx.read(|cx| r.view.read(cx).test_body_scroll_y());
-        r.cx.read(|cx| r.view.read(cx).test_scroll_body(y + f32::from(top - body.center().y)));
-        r.settle_n(3);
-        let at = r.cx.debug_bounds(row).expect("the row").center();
-        let before = tabs(&r);
-        r.cx.simulate_click(at, Modifiers::default());
-        assert_eq!(tabs(&r), before, "{row}");
-        r.double_click(at);
-        assert_eq!(tabs(&r), open, "{row}");
+    // The line of a saved web page.
+    let row = r.show("ip-att-main-ATTWEB01");
+    r.cx.simulate_click(row, Modifiers::default());
+    assert_eq!(tabs(&r), 1);
+    r.double_click(row);
+    assert_eq!(tabs(&r), 2);
+}
+
+#[gpui::test]
+fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    // Eight files more, so that some get no preview.
+    for i in 0..8 {
+        let name = format!("more{i}.pdf");
+        let path = write_file(&r._fixture, &name, &make_pdf(1));
+        seed_attachment(&r._fixture, &format!("ATTMORE{i}"), "application/pdf", &name, &path);
     }
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    r.settle_n(8);
+    let keys: Vec<String> = r.cx.read(|cx| {
+        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
+        detail.children.iter().filter(|c| c.item_type == "attachment").map(|c| c.key.clone()).collect()
+    });
+    assert!(keys.len() >= 13, "{keys:?}");
+    let mut last = px(-1e6);
+    for key in &keys {
+        let id = |name: &str| -> &'static str { format!("ip-att-{name}-{key}").leak() };
+        let more = r.show(id("more"));
+        let missing = key == "ATTGONE1";
+        assert_eq!(r.cx.debug_bounds(id("reveal")).is_none(), missing, "{key}");
+        // The cards are below each other.
+        let y = more.y + px(r.cx.read(|cx| r.view.read(cx).test_body_scroll_y()));
+        assert!(y > last, "{key}");
+        last = y;
+
+        r.cx.simulate_click(more, Modifiers::default());
+        let menu = r.state.update(r.cx, |s, _| s.open_menu.take()).expect("the menu");
+        let entries: Vec<(String, bool, String)> = menu
+            .items
+            .iter()
+            .map(|item| match item {
+                PopupMenuItem::Action { label, disabled, action, .. } => (label.clone(), *disabled, format!("{action:?}")),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let labels: Vec<&str> = entries.iter().map(|e| e.0.as_str()).collect();
+        // The files of this test are linked, the one of the fixture is stored.
+        let linked = !key.starts_with("ATT0");
+        let expected = ["Open", "Rename from Metadata", "Copy into Zinc"];
+        assert_eq!(labels, expected[..if linked { 3 } else { 2 }], "{key}");
+        assert_eq!(entries[0].1, missing, "{key}");
+        assert!(entries.iter().all(|e| e.2.contains(key.as_str())), "{key}: {entries:?}");
+        r.settle();
+    }
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).reader_tabs.len()), 0, "the buttons do not open the file");
+
+    // "Open" in the menu opens this file.
+    let more = r.show("ip-att-more-ATTMORE7");
+    r.cx.simulate_click(more, Modifiers::default());
+    r.state.update(r.cx, |s, cx| {
+        let PopupMenuItem::Action { action, .. } = s.open_menu.take().expect("the menu").items.remove(0) else {
+            panic!("no entry")
+        };
+        s.run_menu_action(action, cx);
+        assert_eq!(s.reader_tabs.len(), 1);
+        assert!(s.reader_tabs[0].file_path.as_deref().unwrap().ends_with("more7.pdf"));
+    });
 }
 
 #[gpui::test]
 fn the_preview_under_the_pointer_has_a_button_to_lock_scrolling(cx: &mut TestAppContext) {
-    const PAGES: &str = "ip-att-preview-pages-ATTLONG1";
+    const LOCK: &str = "ip-att-preview-lock-ATTLONG1";
     let mut r = rig(cx);
     r.show_long_pdf();
     let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
     let above = point(strip.center().x, strip.top() - px(25.));
     r.cx.simulate_mouse_move(above, None, Modifiers::default());
     r.settle();
-    assert!(r.cx.debug_bounds(PAGES).is_none());
+    assert!(r.cx.debug_bounds(LOCK).is_none());
 
     r.cx.simulate_mouse_move(point(strip.center().x, strip.top() + px(40.)), None, Modifiers::default());
     r.settle();
     let all = r.strip();
-    let button = r.cx.debug_bounds(PAGES).expect("the button").center();
+    let button = r.cx.debug_bounds(LOCK).expect("the button").center();
     r.cx.simulate_click(button, Modifiers::default());
     r.settle_n(3);
     assert_eq!(r.strip(), all, "the same page at the same size");
@@ -491,7 +557,7 @@ fn the_preview_under_the_pointer_has_a_button_to_lock_scrolling(cx: &mut TestApp
         AppState::open(Some(r._fixture.db_path_str().unwrap().to_owned()), false).expect("open library").lock_preview_scrolling
     };
     assert!(saved(&r), "kept after a restart");
-    let button = r.cx.debug_bounds(PAGES).expect("the button").center();
+    let button = r.cx.debug_bounds(LOCK).expect("the button").center();
     r.cx.simulate_click(button, Modifiers::default());
     r.settle_n(3);
     assert_eq!(r.strip(), all);
@@ -500,7 +566,7 @@ fn the_preview_under_the_pointer_has_a_button_to_lock_scrolling(cx: &mut TestApp
 
     r.cx.simulate_mouse_move(above, None, Modifiers::default());
     r.settle();
-    assert!(r.cx.debug_bounds(PAGES).is_none());
+    assert!(r.cx.debug_bounds(LOCK).is_none());
 }
 
 #[gpui::test]

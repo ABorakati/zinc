@@ -3748,7 +3748,7 @@ mod pane_tests {
     }
 
     #[gpui::test]
-    fn stored_copy_button_runs_the_file_conversion_and_not_a_relabel(cx: &mut TestAppContext) {
+    fn copy_into_zinc_runs_the_file_conversion_and_not_a_relabel(cx: &mut TestAppContext) {
         let state = demo_state(cx);
         let parent = add_item(&state, cx, json!({"itemType": "book", "title": "Parent"}));
         let attachment = add_item(
@@ -3770,8 +3770,17 @@ mod pane_tests {
         select(&state, cx, &parent);
         cx.simulate_resize(size(px(700.), px(2000.)));
         cx.run_until_parked();
-        let button = cx.debug_bounds("ip-att-act-store").expect("stored copy button");
+        let more: &'static str = format!("ip-att-more-{attachment}").leak();
+        let button = cx.debug_bounds(more).expect("the menu button");
         cx.simulate_click(button.center(), Modifiers::default());
+        state.update(cx, |s, cx| {
+            let items = s.open_menu.take().expect("the menu").items;
+            let action = items.into_iter().find_map(|item| match item {
+                zn_ui_state::PopupMenuItem::Action { label, action, .. } if label == "Copy into Zinc" => Some(action),
+                _ => None,
+            });
+            s.run_menu_action(action.expect("the entry"), cx);
+        });
         cx.run_until_parked();
 
         assert_eq!(field(&state, cx, &attachment, "linkMode"), "linked_file");
