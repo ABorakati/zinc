@@ -525,6 +525,9 @@ pub fn load_children_for_parents(
             out.entry(parent_key.to_owned()).or_default().push(child);
         }
     }
+    for children in out.values_mut() {
+        crate::attachment_kind::put_main_file_first(children);
+    }
     out
 }
 

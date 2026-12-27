@@ -7,6 +7,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use zn_db::db::items::ChildSummary;
+
 pub use zn_wasm_runtime::document_format::DocumentFormatRegistration;
 
 /// How an attachment should be opened.
@@ -20,6 +22,58 @@ pub enum AttachmentKind {
     Image,
     /// Anything else (Word, Excel, text, archives, ...): the computer's default app.
     External,
+}
+
+fn is_reader_content_type(ct: Option<&str>) -> bool {
+    let raw = ct.unwrap_or("");
+    if zn_ui_theme::is_web_snapshot_content_type(raw) {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("pdf") || lower.contains("epub")
+}
+
+/// The main file of an item, which "Open PDF" opens: a PDF first, then a file type of a plugin, an e-book and a
+/// saved web page.
+pub fn primary_attachment(children: &[ChildSummary]) -> Option<&ChildSummary> {
+    let mut best: Option<(u8, &ChildSummary)> = None;
+    for c in children {
+        if c.item_type != "attachment" {
+            continue;
+        }
+        if c.link_mode.as_deref() == Some("linked_url") {
+            continue;
+        }
+        // A file type an installed extension opens in the reader (DjVu, ...).
+        let from_plugin =
+            plugin_document_format(c.content_type.as_deref().unwrap_or(""), Some(&c.title))
+                .is_some();
+        if !from_plugin && !is_reader_content_type(c.content_type.as_deref()) {
+            continue;
+        }
+        let ct = c.content_type.as_deref().unwrap_or("").to_ascii_lowercase();
+        let rank = if ct.contains("pdf") {
+            0
+        } else if from_plugin {
+            1
+        } else if ct.contains("epub") {
+            2
+        } else {
+            3
+        };
+        if best.map(|(r, _)| rank < r).unwrap_or(true) {
+            best = Some((rank, c));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// Puts the main file of an item before its other attachments and notes, which keep their order.
+pub fn put_main_file_first(children: &mut [ChildSummary]) {
+    let main = primary_attachment(children).map(|main| main.key.clone());
+    if let Some(at) = main.and_then(|main| children.iter().position(|c| c.key == main)) {
+        children[..=at].rotate_right(1);
+    }
 }
 
 fn main_mime(content_type: &str) -> String {

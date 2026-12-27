@@ -1197,13 +1197,16 @@ impl ItemPaneView {
         detail: &ItemDetail,
         cx: &mut Context<Self>,
     ) {
-        let atts: Vec<ChildSummary> = detail
+        let mut atts: Vec<ChildSummary> = detail
             .children
             .iter()
-            .filter(|c| c.item_type == "attachment" && c.link_mode.as_deref() != Some("linked_url"))
-            .take(MAX_PREVIEWS)
+            .filter(|c| c.item_type == "attachment")
             .cloned()
             .collect();
+        zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
+        // The same files as in `render_attachments_section`.
+        atts.retain(|c| c.link_mode.as_deref() != Some("linked_url"));
+        atts.truncate(MAX_PREVIEWS);
         let keys: Vec<String> = atts.iter().map(|a| a.key.clone()).collect();
         for att in atts {
             if self.attachment_previews.entries.contains_key(&att.key)

@@ -485,11 +485,18 @@ fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
         cx.notify();
     });
     r.settle_n(8);
-    let keys: Vec<String> = r.cx.read(|cx| {
+    let mut keys: Vec<String> = r.cx.read(|cx| {
         let detail = r.state.read(cx).selected_detail.clone().expect("the item");
         detail.children.iter().filter(|c| c.item_type == "attachment").map(|c| c.key.clone()).collect()
     });
     assert!(keys.len() >= 13, "{keys:?}");
+    // The main file comes first.
+    let main = r.cx.read(|cx| {
+        let detail = r.state.read(cx).selected_detail.clone().expect("the item");
+        zn_ui_state::attachment_kind::primary_attachment(&detail.children).expect("the main file").key.clone()
+    });
+    let main = keys.iter().position(|k| *k == main).expect("one of the attachments");
+    keys[..=main].rotate_right(1);
     let mut last = px(-1e6);
     for key in &keys {
         let id = |name: &str| -> &'static str { format!("ip-att-{name}-{key}").leak() };
@@ -652,4 +659,30 @@ fn the_arrows_turn_the_pages_of_the_preview(cx: &mut TestAppContext) {
     r.scroll_to(2.0 * page_h + 60.0);
     r.lock_scrolling(true);
     assert!((r.scrolled() - 2.0 * page_h).abs() < 1.0, "{}", r.scrolled());
+}
+
+#[gpui::test]
+fn the_main_file_comes_first(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    // As the browser extension saves them: the web page before the PDF. A second PDF comes last.
+    let db = r._fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[text(PARENT)]).expect("no attachments");
+    drop(db);
+    for (i, (key, kind)) in [("PAGE", "text/html"), ("PDFONE", "application/pdf"), ("PDFTWO", "application/pdf")].iter().enumerate() {
+        let path = write_file(&r._fixture, key, &make_pdf(1));
+        seed_attachment(&r._fixture, key, kind, key, &path);
+        let db = r._fixture.open_db().expect("open db");
+        db.execute("UPDATE items SET date_added = ?1 WHERE key = ?2", &[text(&format!("2026-01-0{}", i + 1)), text(key)]).expect("date");
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        s.item_children.clear();
+        s.expanded_items.clear();
+        s.toggle_item_children(PARENT, cx);
+        let list: Vec<&str> = s.item_children[PARENT].iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(list, ["PDFONE", "PAGE", "PDFTWO"]);
+    });
+    r.settle_n(8);
+    let tops = ["ip-att-more-PDFONE", "ip-att-more-PAGE", "ip-att-more-PDFTWO"].map(|id| r.cx.debug_bounds(id).expect(id).top());
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
 }

@@ -2666,12 +2666,13 @@ pub fn render_attachments_section(
     let parent_key = data_str(detail, "key").to_owned();
     let parent_title = data_str(detail, "title").to_owned();
     let is_standalone_att = data_str(detail, "itemType") == "attachment";
-    let atts: Vec<ChildSummary> = detail
+    let mut atts: Vec<ChildSummary> = detail
         .children
         .iter()
         .filter(|c| c.item_type == "attachment")
         .cloned()
         .collect();
+    zn_ui_state::attachment_kind::put_main_file_first(&mut atts);
     let count = atts.len() as i64;
     let attach_mode = view.attach_form_mode;
 
