@@ -227,14 +227,11 @@ impl ItemPaneView {
             .map_or(0.0, |h| f32::from(-h.offset().y))
     }
 
-    /// Choose "Fit to width" on or off, as clicking it does.
-    pub fn test_set_fit_width(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.set_fit_width(on, cx);
+    /// Lock or unlock scrolling in the PDF previews, as their button does.
+    pub fn test_set_lock_preview_scrolling(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.set_lock_preview_scrolling(on, cx);
     }
 
-    pub fn test_fit_width(&self) -> bool {
-        crate::previews::fit_width()
-    }
 }
 
 impl ItemPaneView {

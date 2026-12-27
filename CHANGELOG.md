@@ -16,9 +16,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The box at the top of the list deselects first (@alberti42):** when any item is selected, a click on it now deselects everything. Before, it selected all items first. This replaces the **Clear** button.
 - **Buttons and icons that stay in place (@alberti42):** beside the small preview, **Open PDF** and the other buttons no longer move down for papers with a long title or many authors, and the numbers on the section tabs no longer move their icons.
 - **Double-click to open files in the item pane (@alberti42):** snapshots, web addresses and the attachments under **Files** now open with a double-click, as in the item list.
+- **PDF preview under Files (@alberti42):** the preview is as high as one page, and arrows on it turn the pages. A padlock locks scrolling, so that scrolling over the preview moves only the item pane, and Zinc remembers it after a restart. The buttons **Fit to width** and **Open in Reader** are gone.
 - **Collapsed sections stay collapsed (@alberti42):** Zinc remembers which sections of the item pane you collapsed when you restart it. Before, all of them were open again.
 
 ### Fixed
+- **Scrolling a PDF preview (@alberti42):** scrolling over a PDF under **Files** moved the item pane at the same time. Each movement now scrolls only one of them.
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.
 - **Timers of plugins (#65, @MDrueke):** when two plugins wait for a timer at the same time, both now get it. Before, the second plugin could take the place of the first one's timer, which then never came.

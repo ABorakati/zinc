@@ -11153,6 +11153,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "serde_json",
+ "web-time",
  "zn-base",
  "zn-db",
  "zn-gpui-workspace-hack",

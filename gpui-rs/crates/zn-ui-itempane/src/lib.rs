@@ -2867,7 +2867,15 @@ impl ItemPaneView {
                         stretch,
                         {
                             let handle = self.body_scroll.clone();
-                            move || ScrollEdges::of_handle(&handle)
+                            let on_strip = Rc::clone(&self.attachment_previews.pointer_on_strip);
+                            // Over a PDF preview the pane does not stretch, which would keep the PDF from scrolling.
+                            move || {
+                                if on_strip.borrow().is_some() {
+                                    ScrollEdges::default()
+                                } else {
+                                    ScrollEdges::of_handle(&handle)
+                                }
+                            }
                         },
                         div()
                             .on_mouse_up(

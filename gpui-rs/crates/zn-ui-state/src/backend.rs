@@ -409,6 +409,8 @@ pub struct AppState {
     // Item pane UI state
     pub active_itempane_section: String,
     pub collapsed_itempane_sections: HashSet<String>,
+    /// Whether the PDF previews in the item pane's Files section ignore scrolling; the arrows still turn their pages.
+    pub lock_preview_scrolling: bool,
     /// Order of the item pane's movable sections, top to bottom (all sections, saved with prefs).
     pub item_section_order: Vec<ItemSection>,
     /// Which entries the item right-click menu shows at the top level, and their order (saved with prefs).
@@ -1595,6 +1597,7 @@ impl AppState {
             extra: extra_state,
             active_itempane_section: "info".into(),
             collapsed_itempane_sections: prefs.collapsed_itempane_sections.iter().cloned().collect(),
+            lock_preview_scrolling: prefs.lock_preview_scrolling,
             item_section_order: merge_section_order(&prefs.item_section_order),
             item_menu: crate::item_menu::ItemMenuLayout::from_prefs(
                 &prefs.item_menu_order,

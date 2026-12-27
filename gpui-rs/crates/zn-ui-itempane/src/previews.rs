@@ -18,19 +18,21 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, ImageSource, ObjectFit, RenderImage,
-    ScrollHandle, SharedString, canvas, div, img, prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, FontWeight, DispatchPhase, HitboxBehavior, ImageSource, MouseButton, ObjectFit, RenderImage,
+    ScrollEvent, ScrollHandle, SharedString, TouchPhase, canvas, div, img, prelude::*, px,
 };
+use web_time::Instant;
 use zn_ui_state::{AttachmentKind, ChildSummary, ItemDetail, classify_attachment};
 use zn_ui_theme::{ThemeTokens, icon, with_alpha};
 
 use crate::ItemPaneView;
-use crate::header::text_tooltip;
+use crate::header::{page_arrows, preview_pointer_probe, text_tooltip};
 use crate::sections::resolve_attachment_path_and_url;
 
 /// How many of an item's attachments get a preview card.
@@ -43,18 +45,14 @@ const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
 /// Pages are drawn this many times wider than they are shown, so they stay sharp on dense screens.
 #[cfg(not(target_arch = "wasm32"))]
 const RENDER_OVERSAMPLE: f32 = 1.5;
-/// Widest a page is when "Fit to width" is off (a small thumbnail strip).
-const THUMB_STRIP_W: f32 = 240.0;
 const MIN_PAGE_W: f32 = 96.0;
 /// Widest a page gets when fitted to the pane (a US Letter page at 100%).
 const MAX_FIT_W: f32 = 816.0;
 /// Tallest the scrolling strip gets.
-const MAX_STRIP_H: f32 = 460.0;
-const MAX_STRIP_H_FIT: f32 = 720.0;
+const MAX_STRIP_H: f32 = 720.0;
 const MIN_STRIP_H: f32 = 80.0;
 /// Space either side of a page.
 const GUTTER: f32 = 10.0;
-const LABEL_H: f32 = 16.0;
 const ROW_GAP: f32 = 10.0;
 /// Pages drawn beyond the visible part of the strip, as a fraction of its height on each side.
 const OVERSCAN: f32 = 0.75;
@@ -107,14 +105,6 @@ pub(crate) const HEADER_PREVIEW_PAGE_GAP: f32 = 10.0;
 /// Bottom padding below the last page (extra clearance when the floating pager pill is shown).
 pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_SINGLE: f32 = 10.0;
 pub(crate) const HEADER_PREVIEW_BOTTOM_PAD_MULTI: f32 = 38.0;
-
-/// "Fit to width", shared by every preview and remembered while the app runs (the earlier app
-/// kept it as a setting, on by default).
-static FIT_WIDTH: AtomicBool = AtomicBool::new(true);
-
-pub(crate) fn fit_width() -> bool {
-    FIT_WIDTH.load(Ordering::Relaxed)
-}
 
 const THUMB_W: f32 = 96.0;
 const THUMB_H: f32 = 124.0;
@@ -431,6 +421,10 @@ pub(crate) struct AttachmentPreviews {
     /// The strips that the last draw put in or near the visible part of the pane, by attachment
     /// key. Only their pages are made.
     strips_in_view: Rc<RefCell<HashSet<String>>>,
+    /// The PDF whose strip the pointer is over: it shows its button.
+    pub(crate) pointer_on_strip: Rc<RefCell<Option<String>>>,
+    /// The scroll movement that is going on, for each PDF's strip.
+    strip_scrolls: Rc<RefCell<HashMap<String, StripScroll>>>,
     /// Measured width of the top header preview stage (f32 bits).
     pub(crate) header_avail_bits: Arc<AtomicU32>,
     /// Measured height of the top header preview stage (f32 bits).
@@ -453,6 +447,8 @@ impl Default for AttachmentPreviews {
             avail_bits: Arc::new(AtomicU32::new(0)),
             layouts: RefCell::new(HashMap::new()),
             strips_in_view: Rc::default(),
+            pointer_on_strip: Rc::default(),
+            strip_scrolls: Rc::default(),
             header_avail_bits: Arc::new(AtomicU32::new(0)),
             header_avail_h_bits: Arc::new(AtomicU32::new(HEADER_PREVIEW_COLLAPSED_H.to_bits())),
             header_layout: RefCell::new(None),
@@ -468,10 +464,15 @@ pub(crate) struct PdfLayout {
     pub(crate) strip_h: f32,
 }
 
-pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32, fit: bool) -> PdfLayout {
+/// The strip of a PDF with pages of these sizes. It is as high as its first page.
+pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32) -> PdfLayout {
     // Steps of 8 pixels so resizing the pane redraws the pages only now and then.
     let stepped = ((avail - 2.0 * GUTTER) / 8.0).floor() * 8.0;
-    let page_w = stepped.clamp(MIN_PAGE_W, if fit { MAX_FIT_W } else { THUMB_STRIP_W });
+    let mut page_w = stepped.clamp(MIN_PAGE_W, MAX_FIT_W);
+    if let Some((w, h)) = sizes.first() {
+        let room = MAX_STRIP_H - 2.0 * ROW_GAP;
+        page_w = page_w.min((room * w / h.max(1.0)).floor()).max(1.0);
+    }
     let heights: Vec<f32> = sizes
         .iter()
         .map(|(w, h)| (page_w * h / w.max(1.0)).round().max(1.0))
@@ -480,13 +481,10 @@ pub(crate) fn pdf_layout(sizes: &[(f32, f32)], avail: f32, fit: bool) -> PdfLayo
     offsets.push(0.0);
     for h in &heights {
         let last = *offsets.last().unwrap_or(&0.0);
-        offsets.push(last + h + LABEL_H + ROW_GAP);
+        offsets.push(last + h + ROW_GAP);
     }
-    let total = *offsets.last().unwrap_or(&0.0);
     let first_h = heights.first().copied().unwrap_or(page_w * 1.294);
-    let strip_h = (first_h * 1.45)
-        .min((total + ROW_GAP).max(MIN_STRIP_H))
-        .min(if fit { MAX_STRIP_H_FIT } else { MAX_STRIP_H });
+    let strip_h = (first_h + 2.0 * ROW_GAP).clamp(MIN_STRIP_H, MAX_STRIP_H);
     PdfLayout { page_w, heights, offsets, strip_h: strip_h.round() }
 }
 
@@ -511,6 +509,23 @@ impl PdfLayout {
             }
         }
         lo
+    }
+
+    fn max_top(&self) -> f32 {
+        (self.total() + ROW_GAP - self.strip_h).max(0.0)
+    }
+
+    /// The page in the middle of the strip, or the last one at the end.
+    fn current_page(&self, top: f32) -> usize {
+        if top > 0.5 && top >= self.max_top() - 0.5 {
+            return self.heights.len().saturating_sub(1);
+        }
+        self.page_at(top + self.strip_h / 2.0)
+    }
+
+    /// Where the strip is when page `i` is in it.
+    fn page_top(&self, i: usize) -> f32 {
+        self.offsets.get(i).copied().unwrap_or(0.0).min(self.max_top())
     }
 
     /// Pages `first..last` are in or near the visible part of the strip.
@@ -1017,6 +1032,7 @@ impl AttachmentPreviews {
         }
         *self.header_layout.borrow_mut() = None;
         self.strips_in_view.borrow_mut().clear();
+        self.pointer_on_strip.borrow_mut().take();
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1240,7 +1256,6 @@ impl ItemPaneView {
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_pdf_pages(&mut self, keys: &[String], cx: &mut Context<Self>) {
         let avail = self.attachment_previews.avail();
-        let fit = fit_width();
         let mut visible_keys: HashSet<PageKey> = HashSet::new();
         let mut overscan_to_enqueue: Vec<PageKey> = Vec::new();
         let mut visible_to_enqueue: Vec<PageKey> = Vec::new();
@@ -1260,7 +1275,7 @@ impl ItemPaneView {
                 .entry(key.clone())
                 .or_insert_with(ScrollHandle::new)
                 .clone();
-            let lay = pdf_layout(&doc.sizes, avail, fit);
+            let lay = pdf_layout(&doc.sizes, avail);
             let top = scroll_top(&handle);
             let (first, last) = lay.visible(top);
             let (vis_first, vis_last) = lay.strict_visible(top);
@@ -1377,12 +1392,14 @@ impl ItemPaneView {
         .detach();
     }
 
-    /// Turn "Fit to width" on or off for every PDF preview; the strips go back to the top.
-    pub(crate) fn set_fit_width(&mut self, on: bool, cx: &mut Context<Self>) {
-        FIT_WIDTH.store(on, Ordering::Relaxed);
-        for h in self.attachment_previews.scrolls.values() {
-            h.set_offset(gpui::point(px(0.), px(0.)));
-        }
+    /// Locks or unlocks scrolling in every PDF preview, and saves that. The arrows turn the pages in both cases.
+    pub(crate) fn set_lock_preview_scrolling(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, _| {
+            if s.lock_preview_scrolling != on {
+                s.lock_preview_scrolling = on;
+                s.save_prefs_now();
+            }
+        });
         cx.notify();
     }
 }
@@ -1636,8 +1653,79 @@ pub(crate) fn render_preview_card(
         .child(info)
 }
 
-/// The card of a PDF: its title and size, "Fit to width", and a strip that
-/// scrolls through all of its pages. Only the pages in or near view are put in the strip.
+/// One scroll movement: from the first turn of the wheel or touch until the fingers lift or it pauses.
+#[derive(Default)]
+struct StripScroll {
+    last: Option<Instant>,
+    /// Whether the movement scrolls the strip. Unknown until it has a direction.
+    strip: Option<bool>,
+    /// Where the strip was before the current event.
+    from: gpui::Point<gpui::Pixels>,
+}
+
+/// A movement that pauses this long has ended.
+const SCROLL_PAUSE: Duration = Duration::from_millis(250);
+
+/// GPUI scrolls the strip and the pane around it with the same event. This lets each movement scroll only one of
+/// them: the strip if it starts over the strip and the strip can move that way, otherwise the pane. With `locked`
+/// it is always the pane.
+///
+/// Must come before the strip, so that it sees an event after the strip and before the pane.
+fn strip_scroll_owner(
+    key: String,
+    handle: &ScrollHandle,
+    locked: bool,
+    scrolls: Rc<RefCell<HashMap<String, StripScroll>>>,
+    pointer_on_strip: Rc<RefCell<Option<String>>>,
+) -> impl IntoElement + use<> {
+    let handle = handle.clone();
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let view = window.current_view();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                let over = hitbox.should_handle_scroll(window);
+                let mut scrolls = scrolls.borrow_mut();
+                let scroll = scrolls.entry(key.clone()).or_default();
+                if phase == DispatchPhase::Capture {
+                    let now = cx.background_executor().now();
+                    let paused = scroll.last.is_none_or(|last| now.saturating_duration_since(last) > SCROLL_PAUSE);
+                    if paused || event.touch_phase == TouchPhase::Started {
+                        scroll.strip = None;
+                    }
+                    scroll.last = Some(now);
+                    scroll.from = handle.offset();
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let dy = f32::from(if delta.y == px(0.) { delta.x } else { delta.y });
+                    if scroll.strip.is_none() && dy != 0.0 {
+                        let (top, max) = (scroll_top(&handle), f32::from(handle.max_offset().y));
+                        let can_move = if dy < 0.0 { top < max - 0.5 } else { top > 0.5 };
+                        scroll.strip = Some(over && can_move && !locked);
+                    }
+                    let mut on_strip = pointer_on_strip.borrow_mut();
+                    if over != (on_strip.as_deref() == Some(key.as_str())) {
+                        *on_strip = over.then(|| key.clone());
+                        cx.notify(view);
+                    }
+                } else if over {
+                    match scroll.strip {
+                        Some(true) => cx.stop_propagation(),
+                        Some(false) => handle.set_offset(scroll.from),
+                        None => {}
+                    }
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The card of a PDF: its title and size, and a strip that scrolls through all of its pages, with a
+/// button to lock scrolling, and page arrows, while the pointer is over it. Only the pages in or near view
+/// are put in the strip.
 #[allow(clippy::too_many_arguments)]
 fn render_pdf_card(
     view: &ItemPaneView,
@@ -1650,10 +1738,15 @@ fn render_pdf_card(
     cx: &mut Context<ItemPaneView>,
 ) -> Div {
     let previews = &view.attachment_previews;
-    let fit = fit_width();
-    let lay = pdf_layout(&doc.sizes, previews.avail(), fit);
+    let locked = view.state.read(cx).lock_preview_scrolling;
+    let lay = pdf_layout(&doc.sizes, previews.avail());
     let handle = previews.scroll_handle(&att.key).unwrap_or_else(ScrollHandle::new);
-    let top = scroll_top(&handle);
+    let mut top = scroll_top(&handle);
+    let current_idx = lay.current_page(top);
+    if locked && (top - lay.page_top(current_idx)).abs() > 0.5 {
+        top = lay.page_top(current_idx);
+        handle.set_offset(gpui::point(px(0.), px(-top)));
+    }
     let (first, last) = lay.visible(top);
     let pages = doc.sizes.len();
     previews.layouts.borrow_mut().insert(
@@ -1661,7 +1754,7 @@ fn render_pdf_card(
         LayoutNote { page_w: lay.page_w, first, last, pages },
     );
     let w_px = lay.page_w as u32;
-    let current = (lay.page_at(top + lay.strip_h / 2.0) + 1).min(pages.max(1));
+    let current = (current_idx + 1).min(pages.max(1));
 
     let open = |att_key: String, tab_title: String, parent_key: String| {
         move |this: &mut ItemPaneView,
@@ -1717,14 +1810,7 @@ fn render_pdf_card(
                 .flex_none()
                 .w_full()
                 .pb(px(ROW_GAP))
-                .child(page)
-                .child(
-                    div()
-                        .h(px(LABEL_H))
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{}", i + 1)),
-                ),
+                .child(page),
         );
     }
     column = column.child(
@@ -1744,6 +1830,14 @@ fn render_pdf_card(
         .overflow_y_scroll()
         .track_scroll(&handle)
         .child(column);
+
+    let scroll_owner = strip_scroll_owner(
+        att.key.clone(),
+        &handle,
+        locked,
+        Rc::clone(&previews.strip_scrolls),
+        Rc::clone(&previews.pointer_on_strip),
+    );
 
     // Measures the width the strip has; the pages are made as wide as that (when fitting).
     // Also notes whether the strip is in view: its pages are made only then.
@@ -1776,35 +1870,71 @@ fn render_pdf_card(
     .absolute()
     .size_full();
 
-    let hover_chip = with_alpha(theme.foreground, 0.06);
-    let (chip_border, chip_bg) = if fit {
-        (theme.primary, with_alpha(theme.primary, 0.12))
-    } else {
-        (theme.border, gpui::transparent_black())
-    };
-    let fit_chip = div()
-        .id(SharedString::from(format!("ip-att-preview-fit-{}", att.key)))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(px(theme.radius_sm))
-        .border_1()
-        .border_color(chip_border)
-        .bg(chip_bg)
-        .px(px(8.))
-        .h(px(theme.fixed_height(24.)))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_chip))
-        .on_click(cx.listener(move |this, _ev, _w, cx| this.set_fit_width(!fit_width(), cx)))
-        .when(fit, |d| d.child(icon("check", 11., theme.primary)))
-        .child(
-            div()
-                .text_size(px(11. * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.foreground)
-                .whitespace_nowrap()
-                .child("Fit to width"),
-        );
+    let on_strip = Rc::clone(&previews.pointer_on_strip);
+    let show_controls = on_strip.borrow().as_deref() == Some(att.key.as_str());
+    let probe_key = att.key.clone();
+    let probe = preview_pointer_probe(
+        move |over| {
+            let mut on_strip = on_strip.borrow_mut();
+            let was = on_strip.as_deref() == Some(probe_key.as_str());
+            if over {
+                *on_strip = Some(probe_key.clone());
+            } else if was {
+                *on_strip = None;
+            }
+            over != was
+        },
+        cx,
+    );
+    let button_hover = theme.muted;
+    let pages_button = (show_controls && pages > 1).then(|| {
+        div()
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id(SharedString::from(format!("ip-att-preview-pages-{}", att.key)))
+                    .debug_selector(|| format!("ip-att-preview-pages-{}", att.key))
+                    .flex()
+                    .size(px(24.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(theme.radius_md))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(with_alpha(theme.card, 0.94))
+                    .shadow(theme.sm_shadow())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(button_hover))
+                    .tooltip(text_tooltip(if locked { "Unlock scrolling" } else { "Lock scrolling" }))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        this.set_lock_preview_scrolling(!locked, cx);
+                    }))
+                    .child(icon(if locked { "lock" } else { "lock-open" }, 12., theme.foreground)),
+            )
+    });
+
+    let arrows = (show_controls && pages > 1).then(|| {
+        let page_tops = [current_idx.saturating_sub(1), (current_idx + 1).min(pages - 1)]
+            .map(|i| lay.page_top(i));
+        let handle = handle.clone();
+        page_arrows(
+            format!("ip-att-preview-{}", att.key),
+            current_idx,
+            pages,
+            false,
+            theme,
+            cx.listener(move |_, delta: &isize, _, cx| {
+                let top = page_tops[usize::from(*delta > 0)];
+                handle.set_offset(gpui::point(px(0.), px(-top)));
+                cx.notify();
+            }),
+        )
+    });
+
     let meta = join_meta("PDF", &size_text(size), att.annotation_count);
     div()
         .flex()
@@ -1849,8 +1979,7 @@ fn render_pdf_card(
                         }),
                 ),
         )
-        .child(div().flex().items_center().gap(px(6.)).child(fit_chip))
-        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(strip))
+        .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(pages_button).children(arrows))
 }
 
 #[cfg(test)]

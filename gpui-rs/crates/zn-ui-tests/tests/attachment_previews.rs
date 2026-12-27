@@ -9,7 +9,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext,
+    AppContext as _, Entity, IntoElement, Modifiers, TouchPhase, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, point, px, size,
 };
 use zn_base::traits::{SqlBackend, SqlValue};
@@ -212,8 +212,8 @@ impl Rig<'_> {
         self.settle();
     }
 
-    fn fit(&mut self, on: bool) {
-        self.view.update(self.cx, |v, cx| v.test_set_fit_width(on, cx));
+    fn lock_scrolling(&mut self, on: bool) {
+        self.view.update(self.cx, |v, cx| v.test_set_lock_preview_scrolling(on, cx));
         self.settle_n(8);
     }
 }
@@ -346,7 +346,6 @@ fn a_collapsed_attachments_section_loads_its_files_when_it_is_opened(cx: &mut Te
 fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
-    r.fit(true);
     assert_eq!(r.kind(LONG), Some("pdf"));
     let (_, first, last, pages) = r.strip();
     assert_eq!(pages, 6, "every page of the file is in the strip");
@@ -379,7 +378,6 @@ fn a_long_pdf_is_scrolled_through_and_only_nearby_pages_are_drawn(cx: &mut TestA
 fn the_pages_of_a_pdf_are_still_drawn_after_its_file_is_renamed(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
-    r.fit(true);
     assert!(r.cached().contains(&0) && !r.cached().contains(&5));
 
     r.state.update(r.cx, |s, cx| {
@@ -395,10 +393,9 @@ fn the_pages_of_a_pdf_are_still_drawn_after_its_file_is_renamed(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
+fn the_pages_are_as_wide_as_the_pane(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
-    r.fit(true);
     let pane = r.pane_width();
     let (fitted, ..) = r.strip();
     assert!(
@@ -411,18 +408,10 @@ fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
         "the drawn page ({bitmap}px) was made for the fitted width ({fitted}px)"
     );
 
-    // Off: small pages, drawn again at the smaller size.
-    r.fit(false);
-    let (small, ..) = r.strip();
-    assert_eq!(small, 240.0);
-    assert!(small < fitted);
-    let bitmap = r.bitmap_width(0).expect("first page drawn at the small width");
-    assert!((bitmap as f32 - small * 1.5).abs() <= 2.0, "got {bitmap}px for {small}px");
-
-    // On again: back to the pane's width. The choice is remembered while the app runs.
-    r.fit(true);
-    assert_eq!(r.strip().0, fitted);
-    assert!(r.cx.read(|cx| r.view.read(cx).test_fit_width()));
+    // The strip is as high as one page.
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip").size;
+    let room = f32::from(strip.height) - fitted * 792.0 / 612.0;
+    assert!((0.0..30.0).contains(&room), "{room} px more than the page");
 }
 
 #[gpui::test]
@@ -451,4 +440,123 @@ fn a_file_opens_with_a_double_click(cx: &mut TestAppContext) {
         r.double_click(at);
         assert_eq!(tabs(&r), open, "{row}");
     }
+}
+
+#[gpui::test]
+fn the_preview_under_the_pointer_has_a_button_to_lock_scrolling(cx: &mut TestAppContext) {
+    const PAGES: &str = "ip-att-preview-pages-ATTLONG1";
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let above = point(strip.center().x, strip.top() - px(25.));
+    r.cx.simulate_mouse_move(above, None, Modifiers::default());
+    r.settle();
+    assert!(r.cx.debug_bounds(PAGES).is_none());
+
+    r.cx.simulate_mouse_move(point(strip.center().x, strip.top() + px(40.)), None, Modifiers::default());
+    r.settle();
+    let all = r.strip();
+    let button = r.cx.debug_bounds(PAGES).expect("the button").center();
+    r.cx.simulate_click(button, Modifiers::default());
+    r.settle_n(3);
+    assert_eq!(r.strip(), all, "the same page at the same size");
+    let saved = |r: &Rig| {
+        AppState::open(Some(r._fixture.db_path_str().unwrap().to_owned()), false).expect("open library").lock_preview_scrolling
+    };
+    assert!(saved(&r), "kept after a restart");
+    let button = r.cx.debug_bounds(PAGES).expect("the button").center();
+    r.cx.simulate_click(button, Modifiers::default());
+    r.settle_n(3);
+    assert_eq!(r.strip(), all);
+    assert!(!saved(&r));
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).reader_tabs.len()), 0);
+
+    r.cx.simulate_mouse_move(above, None, Modifiers::default());
+    r.settle();
+    assert!(r.cx.debug_bounds(PAGES).is_none());
+}
+
+#[gpui::test]
+fn each_scroll_movement_moves_the_pdf_or_the_pane_but_not_both(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    r.cx.update(|window, _| window.refresh());
+    r.settle_untouched();
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let on_pdf = point(strip.center().x, strip.top() + px(60.));
+    // Beside the strip, in the pane.
+    let beside = point(strip.left() - px(8.), on_pdf.y);
+    let scroll = |r: &mut Rig, position, dy: f32, touch_phase| {
+        let delta = ScrollDelta::Pixels(point(px(0.), px(dy)));
+        r.cx.simulate_event(ScrollEvent { position, delta, touch_phase, ..Default::default() });
+        // Not `settle`, which draws the pane a second time in the same window: it would scroll twice.
+        r.cx.run_until_parked();
+    };
+    let at = |r: &Rig| (r.scrolled(), r.cx.read(|cx| r.view.read(cx).test_body_scroll_y()));
+    let (_, pane) = at(&r);
+
+    scroll(&mut r, on_pdf, -50., TouchPhase::Started);
+    scroll(&mut r, on_pdf, -50., TouchPhase::Moved);
+    assert_eq!(at(&r), (100., pane));
+
+    // The end of the PDF stops this movement, and the next one scrolls the pane.
+    for _ in 0..12 {
+        scroll(&mut r, on_pdf, -600., TouchPhase::Moved);
+    }
+    let (end, still) = at(&r);
+    assert!(end > 1000. && still == pane, "{end}, {still}");
+    scroll(&mut r, on_pdf, -10., TouchPhase::Started);
+    assert_eq!(at(&r), (end, pane + 10.));
+    // It keeps scrolling the pane, also back.
+    scroll(&mut r, on_pdf, 20., TouchPhase::Moved);
+    assert_eq!(at(&r), (end, pane - 10.));
+
+    // A mouse wheel has no phases: a pause ends the movement.
+    r.settle_untouched();
+    scroll(&mut r, on_pdf, 30., TouchPhase::Moved);
+    assert_eq!(at(&r), (end - 30., pane - 10.));
+
+    // A movement that starts beside the PDF does not scroll it when the PDF comes under the pointer.
+    scroll(&mut r, beside, -5., TouchPhase::Started);
+    scroll(&mut r, on_pdf, -5., TouchPhase::Moved);
+    assert_eq!(at(&r), (end - 30., pane));
+
+    // With scrolling locked, only the pane scrolls.
+    r.lock_scrolling(true);
+    r.cx.update(|window, _| window.refresh());
+    r.settle_untouched();
+    let pane = at(&r).1;
+    let page = r.scrolled();
+    scroll(&mut r, on_pdf, 5., TouchPhase::Started);
+    assert_eq!(at(&r), (page, pane - 5.));
+}
+
+#[gpui::test]
+fn the_arrows_turn_the_pages_of_the_preview(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let strip = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let page_h = f32::from(strip.size.height) - 10.;
+    for locked in [false, true] {
+        r.lock_scrolling(locked);
+        r.scroll_to(0.0);
+        r.cx.simulate_mouse_move(strip.center(), None, Modifiers::default());
+        r.settle();
+        // Six pages: at the first and the last page, one arrow does nothing.
+        for (arrow, page) in [("prev", 0), ("next", 1), ("next", 2), ("prev", 1), ("next", 2), ("next", 3), ("next", 4), ("next", 5), ("next", 5)] {
+            let selector = if arrow == "prev" { "ip-att-preview-ATTLONG1-prev" } else { "ip-att-preview-ATTLONG1-next" };
+            let at = r.cx.debug_bounds(selector).expect("the arrow").center();
+            r.cx.simulate_click(at, Modifiers::default());
+            r.settle_n(2);
+            let off = r.scrolled() - page as f32 * page_h;
+            assert!(off.abs() < 1.0, "{arrow} to page {page}: {off} px off");
+        }
+    }
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).reader_tabs.len()), 0);
+
+    // Locking keeps the page and puts it in place.
+    r.lock_scrolling(false);
+    r.scroll_to(2.0 * page_h + 60.0);
+    r.lock_scrolling(true);
+    assert!((r.scrolled() - 2.0 * page_h).abs() < 1.0, "{}", r.scrolled());
 }

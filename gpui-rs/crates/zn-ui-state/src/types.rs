@@ -1319,6 +1319,9 @@ pub struct PersistedPrefs {
     /// Ids of the item pane's collapsed sections, sorted. Older preference files have no such field.
     #[serde(default)]
     pub collapsed_itempane_sections: Vec<String>,
+    /// Whether the PDF previews in the item pane's Files section ignore scrolling; the arrows still turn their pages.
+    #[serde(default)]
+    pub lock_preview_scrolling: bool,
     /// Window and sidebar choices that used to reset on every start. Older preference files have
     /// none of these fields, so each one falls back to what the app did before.
     #[serde(default)]
@@ -1524,6 +1527,7 @@ impl Default for PersistedPrefs {
             shortcut_overrides: Default::default(),
             item_section_order: Vec::new(),
             collapsed_itempane_sections: Vec::new(),
+            lock_preview_scrolling: false,
             show_menubar: false,
             custom_titlebar: true,
             library_section_open: true,

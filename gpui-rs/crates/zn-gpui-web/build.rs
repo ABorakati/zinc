@@ -68,6 +68,7 @@ const BASELINE_ICONS: &[&str] = &[
     "list-ordered",
     "list-todo",
     "lock",
+    "lock-open",
     "mail",
     "maximize-2",
     "menu",

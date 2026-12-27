@@ -1067,16 +1067,129 @@ pub fn render_header(
         .child(header_scrollbar)
 }
 
-/// Keeps `pointer_on_preview`. A tap on a touch screen comes without a mouse move, so presses count too. The
-/// hitbox also counts below the scrollbar, so the buttons stay there, but not below a dialog.
-fn preview_pointer_probe(view: &ItemPaneView, cx: &mut Context<ItemPaneView>) -> impl IntoElement {
+/// The arrows and the page number at the bottom of a PDF preview. `on_step` gets -1 or 1.
+pub(crate) fn page_arrows(
+    id: impl Into<SharedString>,
+    page_idx: usize,
+    total_pages: usize,
+    is_compact: bool,
+    theme: &ThemeTokens,
+    on_step: impl Fn(&isize, &mut Window, &mut App) + 'static,
+) -> Div {
+    let id: SharedString = id.into();
+    let (prev_id, next_id) = (id.clone(), id.clone());
+    let on_prev = Rc::new(on_step);
+    let on_next = Rc::clone(&on_prev);
+    let pill_bg = with_alpha(theme.card, 0.95);
+    let hover_bg = theme.muted;
+    let can_prev = page_idx > 0;
+    let can_next = page_idx + 1 < total_pages;
+    let prev_color = if can_prev {
+        theme.foreground
+    } else {
+        with_alpha(theme.muted_foreground, 0.4)
+    };
+    let next_color = if can_next {
+        theme.foreground
+    } else {
+        with_alpha(theme.muted_foreground, 0.4)
+    };
+    let arrow_sz = if is_compact { 18.0 } else { 20.0 };
+    let arrow_ic = if is_compact { 11.0 } else { 12.0 };
+
+    div()
+        .absolute()
+        .bottom(px(if is_compact { 6. } else { 8. }))
+        .left_0()
+        .right(px(if is_compact { 12. } else { 14. }))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(if is_compact { 1. } else { 2. }))
+                .rounded_full()
+                .border_1()
+                .border_color(theme.border)
+                .bg(pill_bg)
+                .shadow(theme.sm_shadow())
+                .px(px(if is_compact { 3. } else { 4. }))
+                .py(px(if is_compact { 1. } else { 2. }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-prev")))
+                        .debug_selector(move || format!("{prev_id}-prev"))
+                        .flex()
+                        .size(px(arrow_sz))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .tooltip(text_tooltip("Previous page"))
+                        .when(can_prev, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_prev(&-1, window, cx);
+                        })
+                        .child(icon("chevron-left", arrow_ic, prev_color)),
+                )
+                .child(
+                    div()
+                        .px(px(if is_compact { 4. } else { 6. }))
+                        .text_size(px(
+                            (if is_compact { 10. } else { 11. })
+                                * theme.scale,
+                        ))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .child(format!("{} / {}", page_idx + 1, total_pages)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id}-next")))
+                        .debug_selector(move || format!("{next_id}-next"))
+                        .flex()
+                        .size(px(arrow_sz))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .tooltip(text_tooltip("Next page"))
+                        .when(can_next, |d| {
+                            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_next(&1, window, cx);
+                        })
+                        .child(icon("chevron-right", arrow_ic, next_color)),
+                ),
+        )
+}
+
+fn header_preview_probe(view: &ItemPaneView, cx: &mut Context<ItemPaneView>) -> impl IntoElement {
     let on_preview = Rc::clone(&view.pointer_on_preview);
+    preview_pointer_probe(move |over| on_preview.replace(over) != over, cx)
+}
+
+/// Tells `set` whether the pointer is over a preview; `set` says whether that is new. A tap on a touch screen comes without a mouse move, so presses count too. The
+/// hitbox also counts below the scrollbar, so the buttons stay there, but not below a dialog.
+pub(crate) fn preview_pointer_probe<F: Fn(bool) -> bool + 'static>(
+    set: F,
+    cx: &mut Context<ItemPaneView>,
+) -> impl IntoElement + use<F> {
+    let set = Rc::new(set);
     let weak = cx.entity().downgrade();
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, _| {
             let tell: Rc<dyn Fn(bool, &mut App)> = Rc::new(move |over, cx| {
-                if on_preview.replace(over) != over {
+                if set(over) {
                     let _ = weak.update(cx, |_, cx| cx.notify());
                 }
             });
@@ -1105,6 +1218,8 @@ fn preview_pointer_probe(view: &ItemPaneView, cx: &mut Context<ItemPaneView>) ->
         },
     )
     .absolute()
+    .top_0()
+    .left_0()
     .size_full()
 }
 
@@ -1408,96 +1523,14 @@ fn render_header_preview_stage(
                             ));
 
                         let pager = (total_pages > 1 && show_controls).then(|| {
-                            let pill_bg = with_alpha(theme.card, 0.95);
-                            let hover_bg = theme.muted;
-                            let can_prev = page_idx > 0;
-                            let can_next = page_idx + 1 < total_pages;
-                            let prev_color = if can_prev {
-                                theme.foreground
-                            } else {
-                                with_alpha(theme.muted_foreground, 0.4)
-                            };
-                            let next_color = if can_next {
-                                theme.foreground
-                            } else {
-                                with_alpha(theme.muted_foreground, 0.4)
-                            };
-                            let arrow_sz = if is_compact { 18.0 } else { 20.0 };
-                            let arrow_ic = if is_compact { 11.0 } else { 12.0 };
-
-                            div()
-                                .absolute()
-                                .bottom(px(if is_compact { 6. } else { 8. }))
-                                .left_0()
-                                .right(px(if is_compact { 12. } else { 14. }))
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(if is_compact { 1. } else { 2. }))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(pill_bg)
-                                        .shadow(theme.sm_shadow())
-                                        .px(px(if is_compact { 3. } else { 4. }))
-                                        .py(px(if is_compact { 1. } else { 2. }))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(
-                                            div()
-                                                .id("ip-header-preview-prev")
-                                                .debug_selector(|| "ip-header-preview-prev".into())
-                                                .flex()
-                                                .size(px(arrow_sz))
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .tooltip(text_tooltip("Previous page"))
-                                                .when(can_prev, |d| {
-                                                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.step_header_preview_page(-1, cx);
-                                                }))
-                                                .child(icon("chevron-left", arrow_ic, prev_color)),
-                                        )
-                                        .child(
-                                            div()
-                                                .px(px(if is_compact { 4. } else { 6. }))
-                                                .text_size(px(
-                                                    (if is_compact { 10. } else { 11. })
-                                                        * theme.scale,
-                                                ))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.foreground)
-                                                .whitespace_nowrap()
-                                                .child(format!("{} / {}", page_idx + 1, total_pages)),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("ip-header-preview-next")
-                                                .debug_selector(|| "ip-header-preview-next".into())
-                                                .flex()
-                                                .size(px(arrow_sz))
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .tooltip(text_tooltip("Next page"))
-                                                .when(can_next, |d| {
-                                                    d.cursor_pointer().hover(move |s| s.bg(hover_bg))
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.step_header_preview_page(1, cx);
-                                                }))
-                                                .child(icon("chevron-right", arrow_ic, next_color)),
-                                        ),
-                                )
+                            page_arrows(
+                                "ip-header-preview",
+                                page_idx,
+                                total_pages,
+                                is_compact,
+                                theme,
+                                cx.listener(|this, delta: &isize, _, cx| this.step_header_preview_page(*delta, cx)),
+                            )
                         });
 
                         let mut stage = div()
@@ -1523,7 +1556,7 @@ fn render_header_preview_stage(
                             stage
                                 .child(inertia_layer)
                                 .child(measure)
-                                .child(preview_pointer_probe(view, cx))
+                                .child(header_preview_probe(view, cx))
                                 .child(scroll_viewport)
                                 .child(scrollbar)
                                 .children(expand_btn)
@@ -1775,7 +1808,7 @@ fn render_header_preview_stage(
                     let show_controls = view.pointer_on_preview.get();
                     return Some(
                         box_el
-                            .child(preview_pointer_probe(view, cx))
+                            .child(header_preview_probe(view, cx))
                             .child(
                                 img(path)
                                     .size_full()
