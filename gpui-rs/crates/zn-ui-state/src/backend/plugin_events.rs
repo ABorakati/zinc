@@ -81,6 +81,7 @@ impl AppState {
             .map(|mut ph| ph.shutdown_plugins_for_app_quit(1))
             .unwrap_or_default();
         self.plugin_lifecycle_subs.clear();
+        self.plugin_pump_signal.raise();
         self.apply_plugin_event_reports(reports, cx);
     }
 
@@ -191,6 +192,7 @@ impl AppState {
             let signal = Arc::clone(&self.plugin_pump_signal);
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 loop {
+                    let seen = signal.seen();
                     // Read the current `plugin_host` Arc (deferred background services may have
                     // replaced it) and stop if app quit already cleared the wiring.
                     let Ok(Some(host)) = this.update(cx, |st, _| {
@@ -213,9 +215,15 @@ impl AppState {
                                 if let Some(reports) = reports.take() {
                                     st.apply_plugin_event_reports(reports, cx);
                                 }
-                            })
+                            });
+                            st.plugin_lifecycle_wired()
                         });
-                        if updated.is_err() {
+                        if !matches!(updated, Ok(true)) {
+                            break;
+                        }
+                    } else {
+                        let wired = this.update(cx, |st, _| st.plugin_lifecycle_wired());
+                        if !matches!(wired, Ok(true)) {
                             break;
                         }
                     }
@@ -228,7 +236,7 @@ impl AppState {
                         cx.background_executor().timer(Duration::from_millis(delay))
                     });
                     std::future::poll_fn(|cx| {
-                        let raised = signal.poll_raised(cx);
+                        let raised = signal.poll_since(seen, cx);
                         match due.as_mut().map(|timer| Pin::new(timer).poll(cx)) {
                             Some(Poll::Ready(())) => Poll::Ready(()),
                             _ => raised,

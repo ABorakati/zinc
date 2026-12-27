@@ -16,7 +16,7 @@ use super::*;
 
 use crate::events::{
     Delivery, LifecycleReason, PluginEvent, PluginEventBus, PluginHook, PumpSignal,
-    lifecycle_args,
+    lifecycle_args, monotonic_now_ms,
 };
 
 /// Events kept for a plugin whose call is waiting for the user; later ones are dropped.
@@ -190,12 +190,28 @@ impl PluginHostRuntime {
 
     /// Raised when [`Self::pump_events_off_lock`] has something to do.
     pub fn pump_signal(&self) -> Arc<PumpSignal> {
-        self.with_event_bus(|bus| bus.signal()).unwrap_or_default()
+        let st = self
+            .shared_imports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bus = st
+            .event_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bus.signal()
     }
 
     /// Lets the replacement runtime wake the pump that is already running.
     pub fn set_pump_signal(&mut self, signal: Arc<PumpSignal>) {
-        self.with_event_bus(|bus| bus.set_signal(signal));
+        let st = self
+            .shared_imports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut bus = st
+            .event_bus
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bus.set_signal(signal);
     }
 
     /// Keeps a delivery for a plugin whose call is waiting for the user.
@@ -649,7 +665,7 @@ impl PluginHostRuntime {
         let next_due = host
             .lock()
             .ok()
-            .and_then(|runtime| runtime.plan_pump(now_ms));
+            .and_then(|runtime| runtime.plan_pump(monotonic_now_ms()));
         (reports, next_due)
     }
 

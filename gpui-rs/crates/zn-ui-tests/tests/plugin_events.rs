@@ -249,6 +249,44 @@ fn an_event_from_a_plugin_wakes_the_sleeping_pump(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn plugin_app_shutdown_wakes_and_exits_a_sleeping_pump(cx: &mut TestAppContext) {
+    let mut r = open(cx, "plugin-events-shutdown-wake");
+    r.cx.update(|cx| r.state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx)));
+    // Let the pump complete its initial pass and park waiting on the signal.
+    r.cx.run_until_parked();
+    assert!(
+        r.cx.update(|cx| r.state.read(cx).plugin_lifecycle_wired()),
+        "pump is wired and sleeping"
+    );
+
+    r.cx.update(|cx| r.state.update(cx, |st, cx| st.plugin_app_shutdown(cx)));
+    assert!(!r.cx.update(|cx| r.state.read(cx).plugin_lifecycle_wired()));
+    // The clock stays stopped: shutdown's signal raise must wake the pump so it exits.
+    r.cx.run_until_parked();
+
+    // An event enqueued after shutdown is left untouched because the pump has exited.
+    let bus = r.cx.update(|cx| r.state.read(cx).plugin_event_bus());
+    bus.expect("event bus")
+        .lock()
+        .expect("bus lock")
+        .enqueue(PluginEvent::LocaleChanged {
+            locale: "de".to_owned(),
+        });
+    r.cx.run_until_parked();
+    let queued = r
+        .cx
+        .update(|cx| r.state.read(cx).plugin_event_bus())
+        .expect("event bus")
+        .lock()
+        .expect("bus lock")
+        .queued_len();
+    assert_eq!(
+        queued, 1,
+        "the pump exited on shutdown and did not drain later events"
+    );
+}
+
+#[gpui::test]
 fn a_permission_change_reaches_the_bus_and_a_disabled_plugin_loses_its_timer(
     cx: &mut TestAppContext,
 ) {

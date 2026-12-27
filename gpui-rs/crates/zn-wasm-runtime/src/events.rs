@@ -435,7 +435,7 @@ pub struct PumpSignal(Mutex<PumpSignalState>);
 
 #[derive(Debug, Default)]
 struct PumpSignalState {
-    raised: bool,
+    version: u64,
     pump: Option<Waker>,
 }
 
@@ -444,11 +444,11 @@ impl PumpSignal {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Wakes the pump, or keeps it from going to sleep.
+    /// Wakes the pump, or advances the generation so the next [`Self::poll_since`] returns ready.
     pub fn raise(&self) {
         let pump = {
             let mut state = self.lock();
-            state.raised = true;
+            state.version = state.version.wrapping_add(1);
             state.pump.take()
         };
         if let Some(pump) = pump {
@@ -456,18 +456,19 @@ impl PumpSignal {
         }
     }
 
-    /// Ready once the signal is raised, and lowers it. Only one pump can wait at a time.
-    pub fn poll_raised(&self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Returns the current signal generation, to pass to [`Self::poll_since`] after running work.
+    pub fn seen(&self) -> u64 {
+        self.lock().version
+    }
+
+    /// Ready once the signal has been raised since `seen`. Only one pump can wait at a time.
+    pub fn poll_since(&self, seen: u64, cx: &mut Context<'_>) -> Poll<()> {
         let mut state = self.lock();
-        if std::mem::take(&mut state.raised) {
+        if state.version != seen {
             return Poll::Ready(());
         }
         state.pump = Some(cx.waker().clone());
         Poll::Pending
-    }
-
-    fn lower(&self) {
-        self.lock().raised = false;
     }
 }
 
@@ -914,10 +915,8 @@ impl PluginEventBus {
     }
 
     /// When the pump has to run again without being told, in the caller's clock: at `retry_ms`,
-    /// for the next timer, or now for events that are still queued. The signal is lowered, since
-    /// this covers all that has raised it.
+    /// for the next timer, or now for events that are still queued.
     pub fn plan_pump(&self, now_ms: u64, retry_ms: Option<u64>) -> Option<u64> {
-        self.signal.lower();
         let queued = (!self.pending.is_empty()).then_some(now_ms);
         [self.next_due_ms(), queued, retry_ms]
             .into_iter()
@@ -1488,13 +1487,18 @@ mod tests {
 
         let mut bus = PluginEventBus::new();
         let signal = bus.signal();
-        assert!(signal.poll_raised(&mut cx).is_pending());
+        let seen = signal.seen();
+        assert!(signal.poll_since(seen, &mut cx).is_pending());
         assert_eq!(bus.plan_pump(0, None), None, "nothing to do, however long it takes");
 
         bus.set_timer("a", TimerKind::Timeout, 5_000, 0).expect("timer");
         assert_eq!(times(), 1);
-        assert!(signal.poll_raised(&mut cx).is_ready());
-        assert!(signal.poll_raised(&mut cx).is_pending(), "raised once, ready once");
+        assert!(signal.poll_since(seen, &mut cx).is_ready());
+        let seen = signal.seen();
+        assert!(
+            signal.poll_since(seen, &mut cx).is_pending(),
+            "once observed, waits for the next raise"
+        );
         assert_eq!(bus.plan_pump(0, None), Some(5_000), "sleeps until the timer is due");
         assert_eq!(bus.plan_pump(0, Some(400)), Some(400));
 
@@ -1503,7 +1507,51 @@ mod tests {
         });
         assert_eq!(times(), 2);
         assert_eq!(bus.plan_pump(7, None), Some(7), "an event that is left over is handled now");
-        assert!(signal.poll_raised(&mut cx).is_pending(), "the plan covers it");
+        assert!(
+            signal.poll_since(seen, &mut cx).is_ready(),
+            "plan_pump must not clear a raise since `seen`"
+        );
+    }
+
+    #[test]
+    fn a_raise_during_an_in_flight_old_host_pump_is_not_lost() {
+        struct Woken(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(Woken(Default::default()));
+        let times = || woken.0.load(std::sync::atomic::Ordering::SeqCst);
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+
+        let signal = Arc::new(PumpSignal::default());
+        let mut old_host = PluginEventBus::new();
+        old_host.set_signal(Arc::clone(&signal));
+        let mut new_host = PluginEventBus::new();
+        new_host.set_signal(Arc::clone(&signal));
+
+        // Pump captures generation before running work on `old_host`.
+        let seen = signal.seen();
+        assert!(signal.poll_since(seen, &mut cx).is_pending());
+
+        // Host replacement installs `new_host` with a timer and raises the shared signal.
+        new_host
+            .set_timer("new.plugin", TimerKind::Timeout, 5_000, 0)
+            .expect("timer");
+        signal.raise();
+        assert!(times() >= 1);
+
+        // An in-flight `old_host.plan_pump()` finishes afterwards and must not wipe the wakeup.
+        assert_eq!(old_host.plan_pump(0, None), None);
+        assert!(
+            signal.poll_since(seen, &mut cx).is_ready(),
+            "wakeup raised during old_host pump must wake the pump for new_host"
+        );
+
+        let seen = signal.seen();
+        assert!(signal.poll_since(seen, &mut cx).is_pending());
     }
 
     #[test]
