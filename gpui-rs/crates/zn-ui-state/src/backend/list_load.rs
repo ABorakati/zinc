@@ -1569,6 +1569,12 @@ impl AppState {
         }
     }
 
+    /// The attachments and notes that the list shows below an item, the main file first.
+    pub(super) fn set_item_children(&mut self, parent_key: &str, mut children: Vec<ChildSummary>) {
+        crate::attachment_kind::put_main_file_first(&mut children);
+        self.item_children.insert(parent_key.to_owned(), children);
+    }
+
     pub fn toggle_item_children(&mut self, key: &str, cx: &mut Context<Self>) {
         if self.expanded_items.contains(key) {
             self.expanded_items.remove(key);

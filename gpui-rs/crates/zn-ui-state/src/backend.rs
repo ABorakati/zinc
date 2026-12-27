@@ -3435,8 +3435,7 @@ impl AppState {
             if parent_selected || parent_cached {
                 if let Ok(Some(parent_detail)) = get_item_detail(&*self.db, &parent_key) {
                     if parent_cached {
-                        self.item_children
-                            .insert(parent_key.clone(), parent_detail.children.clone());
+                        self.set_item_children(&parent_key, parent_detail.children.clone());
                         self.bump_items_revision();
                     }
                     if parent_selected {
@@ -4165,10 +4164,11 @@ impl AppState {
                 if deleted {
                     if let Some(children) = self.item_children.get_mut(pk) {
                         children.retain(|ch| !key_set.contains(ch.key.as_str()));
+                        crate::attachment_kind::put_main_file_first(children);
                     }
                 } else if self.item_children.contains_key(pk) {
                     if let Ok(Some(det)) = get_item_detail(&*self.db, pk) {
-                        self.item_children.insert(pk.to_owned(), det.children);
+                        self.set_item_children(pk, det.children);
                     }
                 }
             }

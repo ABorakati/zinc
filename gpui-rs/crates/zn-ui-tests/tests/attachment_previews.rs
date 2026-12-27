@@ -696,6 +696,15 @@ fn the_main_file_comes_first(cx: &mut TestAppContext) {
         s.toggle_item_children(PARENT, cx);
         let list: Vec<&str> = s.item_children[PARENT].iter().map(|c| c.key.as_str()).collect();
         assert_eq!(list, ["PDFONE", "PAGE", "PDFTWO"]);
+
+        // Also after an attachment is edited, moved to the Trash and restored.
+        let order = |s: &AppState| s.item_children[PARENT].iter().map(|c| c.key.clone()).collect::<Vec<_>>();
+        s.patch_item_field("PAGE", "title", "A new name".into(), cx);
+        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
+        s.set_items_deleted(&["PDFONE".to_owned()], true, cx);
+        assert_eq!(order(s), ["PDFTWO", "PAGE"]);
+        s.set_items_deleted(&["PDFONE".to_owned()], false, cx);
+        assert_eq!(order(s), ["PDFONE", "PAGE", "PDFTWO"]);
     });
     r.settle_n(8);
     let tops = ["ip-att-more-PDFONE", "ip-att-more-PAGE", "ip-att-more-PDFTWO"].map(|id| r.cx.debug_bounds(id).expect(id).top());
