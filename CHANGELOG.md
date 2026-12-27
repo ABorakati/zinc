@@ -16,7 +16,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **The box at the top of the list deselects first (@alberti42):** when any item is selected, a click on it now deselects everything. Before, it selected all items first. This replaces the **Clear** button.
 - **Buttons and icons that stay in place (@alberti42):** beside the small preview, **Open PDF** and the other buttons no longer move down for papers with a long title or many authors, and the numbers on the section tabs no longer move their icons.
 - **Double-click to open files in the item pane (@alberti42):** snapshots, web addresses and the attachments under **Files** now open with a double-click, as in the item list.
-- **PDF preview under Files (@alberti42):** the preview is as high as one page, and arrows on it turn the pages. A padlock locks scrolling, so that scrolling over the preview moves only the item pane, and Zinc remembers it after a restart. The buttons **Fit to width** and **Open in Reader** are gone.
+- **PDF preview under Files (@alberti42):** the preview is as high as one page, and arrows on it turn the pages. The name and the size of the file share one line. A padlock locks scrolling, so that scrolling over the preview moves only the item pane, and Zinc remembers it after a restart. The buttons **Fit to width** and **Open in Reader** are gone.
 - **Collapsed sections stay collapsed (@alberti42):** Zinc remembers which sections of the item pane you collapsed when you restart it. Before, all of them were open again.
 
 ### Fixed

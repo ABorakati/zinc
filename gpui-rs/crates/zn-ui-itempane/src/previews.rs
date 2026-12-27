@@ -1445,10 +1445,8 @@ fn type_label(kind: AttachmentKind, att: &ChildSummary) -> String {
 
 /// "PDF · 1.2 MB · 3 annotations" style line.
 fn join_meta(kind: &str, size: &str, annotations: i64) -> String {
-    let mut parts: Vec<String> = vec![kind.to_owned()];
-    if !size.is_empty() {
-        parts.push(size.to_owned());
-    }
+    let mut parts: Vec<String> =
+        [kind, size].into_iter().filter(|part| !part.is_empty()).map(str::to_owned).collect();
     if annotations > 0 {
         parts.push(if annotations == 1 {
             "1 annotation".to_owned()
@@ -1754,7 +1752,6 @@ fn render_pdf_card(
         LayoutNote { page_w: lay.page_w, first, last, pages },
     );
     let w_px = lay.page_w as u32;
-    let current = (current_idx + 1).min(pages.max(1));
 
     let open = |att_key: String, tab_title: String, parent_key: String| {
         move |this: &mut ItemPaneView,
@@ -1935,7 +1932,7 @@ fn render_pdf_card(
         )
     });
 
-    let meta = join_meta("PDF", &size_text(size), att.annotation_count);
+    let meta = join_meta("", &size_text(size), att.annotation_count);
     div()
         .flex()
         .flex_col()
@@ -1948,35 +1945,29 @@ fn render_pdf_card(
         .p(px(10.))
         .child(
             div()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_size(px(12.5 * theme.scale))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child(title),
-        )
-        .child(
-            div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(11. * theme.scale))
-                        .text_color(theme.muted_foreground)
-                        .child(meta),
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.5 * theme.scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(title),
                 )
                 .child(
                     div()
+                        .debug_selector(|| format!("ip-att-preview-size-{}", att.key))
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_size(px(11. * theme.scale))
                         .text_color(theme.muted_foreground)
-                        .whitespace_nowrap()
-                        .child(if pages == 1 {
-                            "1 page".to_owned()
-                        } else {
-                            format!("Page {current} of {pages}")
-                        }),
+                        .child(meta),
                 ),
         )
         .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(scroll_owner).child(strip).child(probe).children(pages_button).children(arrows))

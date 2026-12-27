@@ -415,6 +415,33 @@ fn the_pages_are_as_wide_as_the_pane(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_size_of_a_pdf_stays_beside_a_long_name(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let bounds = |r: &mut Rig| {
+        ["ip-att-preview-size-ATTLONG1", "ip-att-preview-strip-ATTLONG1"].map(|id| r.cx.debug_bounds(id).expect(id))
+    };
+    let [size, strip] = bounds(&mut r);
+    assert!(size.size.width > px(20.) && size.right() == strip.right(), "{size:?}, {strip:?}");
+    assert!(strip.top() - size.bottom() < px(15.), "one line above the pages");
+
+    let db = r._fixture.open_db().expect("open db");
+    let title = "A long file name ".repeat(20);
+    db.execute(
+        "UPDATE items SET title = ?1, data = json_set(data, '$.title', ?1) WHERE key = ?2",
+        &[text(&title), text(LONG)],
+    )
+    .expect("rename");
+    drop(db);
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    r.settle_n(3);
+    assert_eq!(bounds(&mut r), [size, strip]);
+}
+
+#[gpui::test]
 fn a_file_opens_with_a_double_click(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     r.show_long_pdf();
