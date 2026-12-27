@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **Chinese title sample plugin** lets you review a local Ollama translation and save it in Extra while keeping the original title.
+
 ## [0.9.4] - 2026-12-27
 
 ### Added
