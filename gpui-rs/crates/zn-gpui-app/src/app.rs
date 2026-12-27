@@ -3543,8 +3543,10 @@ impl ZincApp {
                     .tooltip(move |_window, cx| cx.new(|_| StatusTooltip(line.clone())).into());
             }
             if show_sync_label {
+                let drawn = sync_label.clone();
                 pill = pill.child(
                     div()
+                        .debug_selector(move || format!("status-sync: {drawn}"))
                         .text_size(px(11. * theme.scale))
                         .text_color(sync_color)
                         .whitespace_nowrap()

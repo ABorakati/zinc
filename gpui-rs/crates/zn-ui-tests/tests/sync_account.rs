@@ -16,7 +16,8 @@ use zn_gpui_app::ZincApp;
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 use zn_services::ZoteroSyncConfig;
 use zn_ui_state::{
-    AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode, ZoteroKeyStore as _,
+    ActiveDialog, AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode,
+    ZoteroKeyStore as _,
 };
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 
@@ -533,6 +534,7 @@ fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestApp
     let message = cx.read(|cx| state.read(cx).web_sync.first_items_message()).unwrap();
     let drawn: &'static str = format!("empty-list: {message}").leak();
     assert!(cx.debug_bounds(drawn).is_some(), "the list does not show {message:?}");
+    assert!(cx.debug_bounds("status-sync: Syncing… 0%").is_some());
 
     zotero.stage.store(1, Ordering::SeqCst);
     wait_for_sync(cx, &state, "showing the items before the files", |st| {
@@ -549,4 +551,52 @@ fn first_sync_shows_its_progress_and_the_items_before_the_files(cx: &mut TestApp
     zotero.stage.store(2, Ordering::SeqCst);
     wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
     assert_eq!(cx.read(|cx| state.read(cx).items.len()), 1);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync-pill").is_none(), "the status bar still shows the sync");
+}
+
+/// The status bar shows how much of the current step is done, and a click on it opens the details.
+#[gpui::test]
+fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-status-bar").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open the throwaway library");
+    let zotero = Arc::new(GatedZotero { stage: AtomicUsize::new(0) });
+    app.web_sync.http_hook = Some(zotero.clone());
+    app.suppress_startup_connector_prompt();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let shown = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ZincApp::new(shown, cx));
+    cx.simulate_resize(size(px(1400.), px(900.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync-pill").is_none(), "nothing syncs yet");
+
+    let config = ZoteroSyncConfig { api_key: "test-key".to_owned(), ..Default::default() };
+    assert!(state.update(cx, |st, cx| st.start_web_sync(config, cx)));
+    // Before the number of items is known there is no percentage.
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync: Syncing…").is_some());
+    wait_for_sync(cx, &state, "the item count", |st| {
+        st.web_sync.progress().is_some_and(|p| p.percent == Some(0))
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync: Syncing… 0%").is_some());
+    assert!(cx.debug_bounds("status-sync: Syncing…").is_none());
+
+    let pill = cx.debug_bounds("status-sync-pill").expect("the sync in the status bar");
+    cx.simulate_click(pill.center(), gpui::Modifiers::default());
+    assert!(cx.read(|cx| {
+        matches!(state.read(cx).open_dialog, Some(ActiveDialog::SyncStatus))
+    }));
+
+    // A narrow window has no room for the text, and keeps the symbol.
+    cx.simulate_resize(size(px(480.), px(900.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("status-sync-pill").is_some());
+    assert!(cx.debug_bounds("status-sync: Syncing… 0%").is_none());
+
+    zotero.stage.store(2, Ordering::SeqCst);
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
 }
