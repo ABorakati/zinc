@@ -1,0 +1,3 @@
+1 ICON "../../../assets/icon.ico"
+// RT_MANIFEST: the file GPUI embeds. `zinc_app.dll` runs under the exe's manifest.
+1 24 "../../../third_party/gpui/resources/windows/gpui.manifest.xml"

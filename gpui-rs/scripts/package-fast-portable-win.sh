@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fast on-demand Windows x64 portable ZIP builder via `cargo-xwin` on Linux.
 #
-# Cross-compiles `zinc-gpui.exe` for `x86_64-pc-windows-msvc` using `--profile fast-portable`
+# Cross-compiles Zinc (`zinc_app.dll`, and the starter that becomes `zinc-gpui.exe`) for
+# `x86_64-pc-windows-msvc` using `--profile fast-portable`
 # (`lto = "off"`, `codegen-units = 16`, `--no-default-features`: skips ThinLTO, V8 archive link,
 # Velopack updater, and C# Word add-in) and stages a standalone `Zinc-win-Portable.zip` with all
 # bundled icons, fonts, CSL styles, and `icon.ico` for rapid UI testing.
@@ -29,17 +30,19 @@ cargo xwin build \
   --target "$TARGET_TRIPLE" \
   --profile "$PROFILE" \
   --no-default-features \
-  -p zn-gpui-app \
-  --bin zinc-gpui \
+  -p zn-gpui-dll \
+  -p zn-starter \
   -p zn-cli \
-  --bin zinc \
   --target-dir "$TARGET_DIR"
 
-BIN_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-gpui.exe"
-if [ ! -f "$BIN_SRC" ]; then
-  echo "error: expected built binary not found at $BIN_SRC" >&2
-  exit 1
-fi
+APP_DLL_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc_app.dll"
+STARTER_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-starter.exe"
+for built in "$APP_DLL_SRC" "$STARTER_SRC"; do
+  if [ ! -f "$built" ]; then
+    echo "error: expected built file not found at $built" >&2
+    exit 1
+  fi
+done
 CLI_SRC="$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc.exe"
 if [ ! -f "$CLI_SRC" ]; then
   echo "error: expected built CLI binary not found at $CLI_SRC" >&2
@@ -54,14 +57,16 @@ OUT_DIR="$GPUI_RS_ROOT/dist/fast-portable"
 rm -rf "$STAGE_ROOT" "$OUT_DIR"
 mkdir -p "$APP_DIR/bin" "$VENDOR_DIR/icons" "$VENDOR_DIR/fonts" "$OUT_DIR"
 
-cp "$BIN_SRC" "$APP_DIR/zinc-gpui.exe"
+cp "$STARTER_SRC" "$APP_DIR/zinc-gpui.exe"
+cp "$APP_DLL_SRC" "$APP_DIR/zinc_app.dll"
 cp "$CLI_SRC" "$APP_DIR/bin/zinc.exe"
 printf '%s' "$BUILD_STAMP" > "$APP_DIR/version.txt"
 
 # Prune final linked executable outputs before CI target-dir caching so only .rlib/.rmeta/build/.fingerprint
 # artifacts (including [patch.crates-io] gpui, hayro, vello, and core/native crates) are persisted.
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-  rm -f "$BIN_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc-gpui.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc_gpui-"* \
+  rm -f "$APP_DLL_SRC" "$STARTER_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/"zinc_app.* "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/"zinc_app.* \
+    "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc_starter.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc_starter-"* \
     "$CLI_SRC" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/zinc.pdb" "$TARGET_DIR/$TARGET_TRIPLE/$PROFILE/deps/zinc-"*
 fi
 

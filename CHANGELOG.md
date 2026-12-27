@@ -13,6 +13,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Sync progress (#54, @alberti42):** while Zinc syncs with zotero.org, the status bar shows how much is done, and pointing at it shows the counts, such as "Getting your library from Zotero: 4,500 of 20,273". An empty library says so in place of "No items".
 
 ### Changed
+- **Opening Zinc on Windows:** when Windows takes a while to check Zinc for viruses before it can start, for example after an update, an "Opening Zinc" window now appears almost at once. Before, nothing happened on the screen until the check was over.
 - **Less battery use while Zinc is idle (#57, @MDrueke):** the connection for Word, LibreOffice and WordCraft no longer wakes the processor 50 times a second.
 - **Typing in the search box (#51, @MDrueke):** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
 - **Less battery use after saving from a website (#58, @MDrueke):** once Zinc had read a web page, it woke the processor 200 times a second until you quit. It now stops when the page is done.
@@ -21,6 +22,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Less battery use while idle on Linux (#60, @MDrueke):** idle background helper threads now exit instead of waking the processor four times a second.
 
 ### Fixed
+- **Dark mode at the start:** with the **System** theme on a dark computer, Zinc no longer shows a light window for a moment when it opens.
 - **PDF text selection for plugins (#56, @letrangerj):** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.
 - **Sync settings are followed (#53, @alberti42):** syncing with zotero.org ignored **Attachment files** and **Send changes to zotero.org** in Settings > Sync, and sent changes and files whenever the API key allowed it. It now does what the settings say. **Download only** is the default for attachment files, so choose **Download and upload** if you want Zinc to keep uploading files.
 - **Large attachment files sync (#53, @alberti42):** syncing with zotero.org could not download files over 64 MB, and gave up on a file after 30 seconds. The largest size is now 1 GB, and Zinc says so when a file is larger.

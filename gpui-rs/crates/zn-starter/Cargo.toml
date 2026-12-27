@@ -1,0 +1,37 @@
+[package]
+name = "zn-starter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tiny Windows program that loads Zinc and shows a window while that is slow"
+publish = false
+
+[lib]
+name = "zn_starter"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zinc-starter"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0"
+
+[lints]
+workspace = true

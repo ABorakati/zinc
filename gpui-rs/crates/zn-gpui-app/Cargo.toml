@@ -70,6 +70,9 @@ gpui = { workspace = true, features = ["test-support"] }
 zn-wasm-runtime = { path = "../zn-wasm-runtime", features = ["test-support"] }
 zn-ui-itempane = { path = "../zn-ui-itempane", features = ["test-support"] }
 
+[target.'cfg(windows)'.dependencies]
+zn-starter = { path = "../zn-starter" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # `gpui_platform` turns on only "wayland" in `gpui` itself. Without "x11" here,
 # `gpui::guess_compositor` finds no display in an X11 session, and the engine opens no citation

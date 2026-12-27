@@ -52,6 +52,7 @@ mod imp {
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
 
     const IMAGE_ICON: u32 = 1;
     const LR_LOADFROMFILE: u32 = 0x0010;
@@ -169,6 +170,7 @@ mod imp {
         fn AllowSetForegroundWindow(process_id: u32) -> i32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn IsIconic(hwnd: *mut c_void) -> i32;
+        fn IsZoomed(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
         fn GetForegroundWindow() -> *mut c_void;
         fn LoadImageW(
@@ -189,6 +191,12 @@ mod imp {
 
     #[link(name = "dwmapi")]
     unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            value: *mut c_void,
+            size: u32,
+        ) -> i32;
         fn DwmSetWindowAttribute(
             hwnd: *mut c_void,
             dw_attribute: u32,
@@ -343,6 +351,34 @@ mod imp {
             if let Ok(mut guard) = LAST_DWM_THEME.lock() {
                 *guard = Some(key);
             }
+        }
+    }
+
+    /// The visible frame of the main window (x, y, width, height in physical pixels) and whether
+    /// it is maximized. `None` without a main window on this thread, or while it is minimized.
+    pub fn main_window_frame() -> Option<([i32; 4], bool)> {
+        let mut rect = Rect::default();
+        // SAFETY: Called on the GUI thread; the windows found belong to it, `buf` and `rect` are
+        // live for the calls that fill them, and their sizes are passed along.
+        unsafe {
+            let hwnd = find_all_zinc_hwnds().into_iter().find(|&hwnd| {
+                let mut buf = [0u16; 8];
+                let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                String::from_utf16_lossy(&buf[..len.max(0) as usize]) == "Zinc"
+            })?;
+            if IsIconic(hwnd) != 0 || IsWindowVisible(hwnd) == 0 {
+                return None;
+            }
+            let result = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut Rect).cast(),
+                std::mem::size_of::<Rect>() as u32,
+            );
+            (result >= 0).then(|| {
+                let size = [rect.right - rect.left, rect.bottom - rect.top];
+                ([rect.left, rect.top, size[0], size[1]], IsZoomed(hwnd) != 0)
+            })
         }
     }
 
@@ -805,10 +841,7 @@ mod imp {
         OLE_E_ADVISENOTSUPPORTED
     }
 
-    unsafe extern "system" fn do_enum_d_advise(
-        _: *mut DataObject,
-        _: *mut *mut c_void,
-    ) -> Hresult {
+    unsafe extern "system" fn do_enum_d_advise(_: *mut DataObject, _: *mut *mut c_void) -> Hresult {
         OLE_E_ADVISENOTSUPPORTED
     }
 
@@ -1034,12 +1067,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    pub fn apply_dwm_frame_theme(
-        _dark: bool,
-        _caption_rgb: u32,
-        _text_rgb: u32,
-        _border_rgb: u32,
-    ) {
+    pub fn apply_dwm_frame_theme(_dark: bool, _caption_rgb: u32, _text_rgb: u32, _border_rgb: u32) {
     }
 
     pub fn apply_window_icon() {}
@@ -1068,6 +1096,9 @@ mod imp {
 pub fn apply_dwm_frame_theme(dark: bool, caption_rgb: u32, text_rgb: u32, border_rgb: u32) {
     imp::apply_dwm_frame_theme(dark, caption_rgb, text_rgb, border_rgb);
 }
+
+#[cfg(target_os = "windows")]
+pub use imp::main_window_frame;
 
 /// Apply the DPI-appropriate Zinc window icon (`icon.ico` or embedded PE resource #1) to all
 /// Zinc windows on the calling GUI thread (titlebar, taskbar, Alt-Tab).

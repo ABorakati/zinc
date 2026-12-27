@@ -10687,6 +10687,7 @@ dependencies = [
  "zn-gpui-workspace-hack",
  "zn-mcp",
  "zn-services",
+ "zn-starter",
  "zn-ui-chrome",
  "zn-ui-itempane",
  "zn-ui-list",
@@ -10698,6 +10699,14 @@ dependencies = [
  "zn-ui-webview",
  "zn-updater",
  "zn-wasm-runtime",
+]
+
+[[package]]
+name = "zn-gpui-dll"
+version = "0.1.0"
+dependencies = [
+ "rusty_alloc-api",
+ "zn-gpui-app",
 ]
 
 [[package]]
@@ -11063,6 +11072,14 @@ dependencies = [
  "regex",
  "serde",
  "zn-core-workspace-hack",
+]
+
+[[package]]
+name = "zn-starter"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
