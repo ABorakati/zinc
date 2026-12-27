@@ -982,8 +982,18 @@ fn linked_library(
     fixture: &TempLibraryFixture,
     zotero: &Arc<CalmZotero>,
 ) -> Entity<AppState> {
+    linked_library_with(cx, fixture, zotero, &Arc::default())
+}
+
+/// [`linked_library`], with its key in `store`.
+fn linked_library_with(
+    cx: &mut TestAppContext,
+    fixture: &TempLibraryFixture,
+    zotero: &Arc<CalmZotero>,
+    store: &Arc<MemoryZoteroKeyStore>,
+) -> Entity<AppState> {
     let server = KeysServer::start(vec![(200, key_of(42, true, false, None))]);
-    let state = open_state(cx, fixture, &Arc::default(), &server);
+    let state = open_state(cx, fixture, store, &server);
     state.update(cx, |st, _| st.web_sync.http_hook = Some(zotero.clone()));
     connect(cx, &state, "test-key", false);
     state.update(cx, |st, _| st.toasts.clear());
@@ -1022,31 +1032,18 @@ fn a_library_that_was_synced_once_goes_on_by_itself(cx: &mut TestAppContext) {
     pass(cx, &state, 60);
     assert_eq!(zotero.syncs(), 3, "a change is sent once");
 
-    // A sync that sends a change reloads the library, and leaves a field that is being edited alone.
-    retitle(cx, &state, "Fourth");
-    state.update(cx, |st, _| st.editing_field = Some("abstractNote".to_owned()));
-    let selected = cx.read(|cx| state.read(cx).primary_selected.clone());
-    assert!(selected.is_some());
-    pass(cx, &state, 15);
-    assert_eq!(zotero.syncs(), 4);
-    cx.read(|cx| {
-        let st = state.read(cx);
-        assert_eq!(st.editing_field.as_deref(), Some("abstractNote"));
-        assert_eq!(st.primary_selected, selected);
-    });
-
     // A change stays here while sending is off.
     state.update(cx, |st, cx| st.set_zotero_sync_push(false, cx));
     retitle(cx, &state, "Private");
     pass(cx, &state, 60);
-    assert_eq!(zotero.syncs(), 4);
+    assert_eq!(zotero.syncs(), 3);
 
     state.update(cx, |st, cx| st.set_zotero_sync_automatically(false, cx));
     pass(cx, &state, 700);
-    assert_eq!(zotero.syncs(), 4, "turned off");
+    assert_eq!(zotero.syncs(), 3, "turned off");
     state.update(cx, |st, cx| st.set_zotero_sync_automatically(true, cx));
     pass(cx, &state, 10);
-    assert_eq!(zotero.syncs(), 5, "turned on again");
+    assert_eq!(zotero.syncs(), 4, "turned on again");
 }
 
 /// Zinc syncs when it starts, but only a library that already belongs to the account.
@@ -1144,4 +1141,95 @@ fn a_pause_zotero_asked_for_is_kept_after_the_sync(cx: &mut TestAppContext) {
     pass(cx, &state, 30);
     assert_eq!(zotero.syncs(), 3);
     assert!(zotero.sent().contains("Sent after the pause"));
+}
+
+/// A sync that sends an earlier change reloads the library. The text being typed meanwhile stays,
+/// and typing goes on in the same place.
+#[gpui::test]
+fn typing_goes_on_during_an_automatic_sync(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-automatic-typing").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &zotero);
+    sync_now(cx, &state);
+    cx.update(|cx| {
+        zn_ui_theme::bind_text_input_keys(cx);
+        let tokens = state.read(cx).build_theme_tokens();
+        cx.set_global(tokens);
+    });
+    let shown = state.clone();
+    let (pane, cx) = cx.add_window_view(move |_, cx| zn_ui_itempane::ItemPaneView::new(shown, cx));
+    cx.simulate_resize(size(px(520.), px(900.)));
+    assert!(cx.read(|cx| state.read(cx).primary_selected.is_some()));
+    retitle(cx, &state, "Changed before");
+    pane.update_in(cx, |pane, window, cx| pane.test_begin_field_edit("abstractNote", "", window, cx));
+    cx.run_until_parked();
+
+    cx.simulate_input("Half a sen");
+    pass(cx, &state, 15);
+    assert_eq!(zotero.syncs(), 2);
+    assert!(zotero.sent().contains("Changed before"));
+    cx.simulate_input("tence");
+    assert_eq!(cx.read(|cx| pane.read(cx).test_field_input_text(cx)), "Half a sentence");
+
+    pane.update(cx, |pane, cx| pane.flush_pending_edits(cx));
+    pass(cx, &state, 15);
+    assert_eq!(zotero.syncs(), 3);
+    assert!(zotero.sent().contains("Half a sentence"));
+}
+
+/// A first sync that was stopped does not go on by itself.
+#[gpui::test]
+fn a_stopped_first_sync_does_not_start_again(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-automatic-stopped").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let calm = Arc::new(CalmZotero::default());
+    let state = linked_library(cx, &fixture, &calm);
+    let held = Arc::new(HeldList {
+        zotero: GatedZotero { stage: AtomicUsize::new(2) },
+        open: AtomicBool::new(false),
+    });
+    state.update(cx, |st, cx| {
+        st.web_sync.http_hook = Some(held.clone());
+        st.run_menu_action(MenuAction::SyncNow, cx);
+    });
+    wait_for_sync(cx, &state, "receiving", |st| st.web_sync.first_items_message().is_some());
+    state.update(cx, |st, cx| st.cancel_web_sync(cx));
+    held.open.store(true, Ordering::SeqCst);
+    wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
+    state.update(cx, |st, _| {
+        st.web_sync.http_hook = Some(calm.clone());
+        st.toasts.clear();
+    });
+
+    pass(cx, &state, 700);
+    assert_eq!(calm.syncs(), 0);
+    sync_now(cx, &state);
+    pass(cx, &state, 310);
+    assert_eq!(calm.syncs(), 2);
+}
+
+/// When the key cannot be read, the status bar says so, without a message.
+#[gpui::test]
+fn an_unreadable_key_is_shown_quietly(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::seeded("sync-automatic-no-key").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let zotero = Arc::new(CalmZotero::default());
+    let store = Arc::new(MemoryZoteroKeyStore::new(None));
+    let state = linked_library_with(cx, &fixture, &zotero, &store);
+    sync_now(cx, &state);
+    store.delete().unwrap();
+    assert!(cx.read(|cx| state.read(cx).zotero_sync_account().key_set));
+
+    pass(cx, &state, 310);
+    assert_eq!(zotero.syncs(), 1);
+    let status = cx.read(|cx| state.read(cx).sync_status.clone());
+    assert!(
+        matches!(&status, zn_ui_state::SyncState::Error(why) if why.contains("API key")),
+        "{status:?}"
+    );
+
+    store.set("test-key").unwrap();
+    pass(cx, &state, 70);
+    assert_eq!(zotero.syncs(), 2);
 }

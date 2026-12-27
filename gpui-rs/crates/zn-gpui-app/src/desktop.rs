@@ -2719,7 +2719,8 @@ fn finish_startup_with_state(
             })
             .detach();
             // Tests that drive the real app must not sync by themselves.
-            let sync_automatically = std::env::var_os("ZN_AUTOMATION").is_none();
+            let sync_automatically = std::env::var_os("ZN_AUTOMATION").is_none()
+                && std::env::var("ZN_SYNC").ok().as_deref() != Some("0");
             cx.spawn(async move |cx| {
                 loop {
                     let fast = cx.update(|cx| {

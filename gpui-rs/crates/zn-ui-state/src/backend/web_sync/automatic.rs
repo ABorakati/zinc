@@ -11,7 +11,8 @@ use zn_base::traits::{SqlBackend, SqlValue};
 use zn_sync::websync::state::{SyncModeName, get_state, sync_mode};
 
 use super::super::AppState;
-use super::{WebSyncErrorKind, precheck};
+use super::{WebSyncError, WebSyncErrorKind, precheck};
+use crate::types::SyncState;
 
 /// Lets the window and the list appear first.
 const START_DELAY: Duration = Duration::from_secs(5);
@@ -59,8 +60,8 @@ pub(super) struct Schedule {
     server_wait_until: Option<Instant>,
     /// The library's clock when the running sync started.
     sync_started: Option<String>,
-    /// The last sync was followed by another one because something changed meanwhile.
-    followed_up: bool,
+    /// Syncs in a row during which something changed.
+    changed_meanwhile: u32,
 }
 
 impl Schedule {
@@ -112,9 +113,15 @@ impl Schedule {
     /// `newest` is the newest unsent change, and `changed` says whether one was made during the sync.
     fn finished(&mut self, ending: Ending, newest: i64, changed: bool, now: Instant) {
         self.last_change = newest;
-        // One follow-up only: a change that zotero.org refuses each time must not sync without end.
-        self.followed_up = changed && !self.followed_up;
-        self.change_at = self.followed_up.then(|| now + CHANGE_DELAY);
+        self.change_at = None;
+        if !changed {
+            self.changed_meanwhile = 0;
+        } else if ending != Ending::Stopped {
+            // The wait doubles, so a sync that itself leaves a change behind cannot go on without end.
+            let wait = CHANGE_DELAY.saturating_mul(2_u32.saturating_pow(self.changed_meanwhile));
+            self.changed_meanwhile = self.changed_meanwhile.saturating_add(1);
+            self.change_at = Some(now + wait.min(PERIOD));
+        }
         let wait = match ending {
             Ending::Synced => {
                 self.failures = 0;
@@ -178,13 +185,28 @@ impl AppState {
         if !self.web_sync.schedule.sync_due(now) {
             return;
         }
-        let config = self.web_sync_config(self.zotero_api_key().unwrap_or_default());
-        // For example a locked keychain: try again later, without a message.
-        if precheck(&config, &self.db_path, self.is_demo).is_err()
-            || !self.begin_web_sync(config, true, cx)
-        {
-            self.plan_next_sync(Ending::Failed, cx);
+        let problem = match self.zotero_api_key() {
+            // The account is linked, so the key was there: for example, the keychain is locked.
+            None => Some(WebSyncError::new(
+                WebSyncErrorKind::NotSignedIn,
+                "Could not read your Zotero API key",
+                Some("Unlock the keychain, or enter the key again in Settings, under Sync."),
+            )),
+            Some(key) => {
+                let config = self.web_sync_config(key);
+                match precheck(&config, &self.db_path, self.is_demo) {
+                    Err(error) => Some(error),
+                    Ok(()) if self.begin_web_sync(config, true, cx) => return,
+                    Ok(()) => self.web_sync.last_error.clone(),
+                }
+            }
+        };
+        if let Some(error) = problem {
+            self.sync_status = SyncState::Error(error.to_string());
+            self.web_sync.last_error = Some(error);
         }
+        self.plan_next_sync(Ending::Failed, cx);
+        cx.notify();
     }
 
     /// Whether this library follows its zotero.org account without being asked.
@@ -200,13 +222,15 @@ impl AppState {
             return false;
         }
         // The account belongs to this computer, not to one library. Only a library that was synced
-        // with it before goes on by itself, so opening another one never mixes the two.
+        // with it before goes on by itself, so opening another one never mixes the two. The version
+        // is saved once everything was received, so a first sync that was stopped does not go on.
+        let number = |name| {
+            let value = get_state(&*self.db, name).ok().flatten()?;
+            value.trim().parse::<i64>().ok()
+        };
         matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroOrg))
-            && get_state(&*self.db, "web_user_id")
-                .ok()
-                .flatten()
-                .and_then(|id| id.trim().parse::<i64>().ok())
-                == Some(account.user_id)
+            && number("web_user_id") == Some(account.user_id)
+            && number("web_library_version").is_some()
     }
 
     pub(super) fn note_sync_start(&mut self) {
@@ -276,12 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn a_change_made_during_a_sync_gets_one_more_sync() {
+    fn a_change_made_during_a_sync_gets_another_sync_later_each_time() {
         let (mut schedule, now) = synced();
+        for wait in [10, 20, 40, 80, 160, 300, 300] {
+            schedule.finished(Ending::Synced, 1, true, now);
+            assert!(!schedule.sync_due(now + (wait - 1) * SECOND), "{wait} seconds");
+            assert!(schedule.sync_due(now + wait * SECOND), "{wait} seconds");
+        }
+        schedule.finished(Ending::Synced, 0, false, now);
         schedule.finished(Ending::Synced, 1, true, now);
         assert!(schedule.sync_due(now + CHANGE_DELAY));
-        schedule.finished(Ending::Synced, 2, true, now);
-        assert!(!schedule.sync_due(now + PERIOD - SECOND), "it would never end");
     }
 
     #[test]
@@ -322,8 +350,11 @@ mod tests {
     #[test]
     fn stopping_a_sync_waits_for_the_next_regular_one() {
         let (mut schedule, now) = synced();
-        schedule.finished(Ending::Stopped, 0, false, now);
-        assert!(!schedule.sync_due(now + PERIOD - SECOND));
-        assert!(schedule.sync_due(now + PERIOD));
+        for changed in [false, true] {
+            schedule.finished(Ending::Stopped, 1, changed, now);
+            schedule.note_changes(1, now);
+            assert!(!schedule.sync_due(now + PERIOD - SECOND));
+            assert!(schedule.sync_due(now + PERIOD));
+        }
     }
 }
