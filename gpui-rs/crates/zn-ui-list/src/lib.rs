@@ -2721,6 +2721,47 @@ mod tree_key_tests {
                 .is_some_and(|m| !m.items.is_empty() && m.highlight.is_some())
         }));
     }
+
+    #[gpui::test]
+    fn shift_moves_one_end_of_the_selection(cx: &mut TestAppContext) {
+        let mut app = AppState::open(None, true).expect("demo state");
+        app.reload_items_sync();
+        app.group_by = GroupBy::None;
+        app.view_mode = ViewMode::Table;
+        let keys: Vec<String> = app.items.iter().map(|i| i.key.clone()).collect();
+        assert!(keys.len() >= 5);
+        cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+        let state = cx.update(|cx| cx.new(|_| app));
+        state.update(cx, |st, cx| st.select_item(keys[2].clone(), 2, false, false, cx));
+
+        let list_state = state.clone();
+        let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(list_state, cx));
+        vcx.update(|window, cx| {
+            let fh = list.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        vcx.run_until_parked();
+        // Down twice, back up past the start, then down again and to the last item.
+        for (key, from, to) in [
+            ("shift-down", 2, 3),
+            ("shift-down", 2, 4),
+            ("shift-up", 2, 3),
+            ("shift-up", 2, 2),
+            ("shift-up", 1, 2),
+            ("shift-up", 0, 2),
+            ("shift-down", 1, 2),
+            ("shift-end", 2, keys.len() - 1),
+        ] {
+            vcx.simulate_keystrokes(key);
+            assert_eq!(vcx.read(|cx| state.read(cx).selected_keys.clone()), keys[from..=to], "{key}");
+        }
+
+        // The same for clicks with Shift. Without it, the next range starts at the new item.
+        for (index, shift, from, to) in [(1, true, 1, 2), (4, true, 2, 4), (0, false, 0, 0), (1, true, 0, 1)] {
+            state.update(vcx, |st, cx| st.select_item(keys[index].clone(), index, shift, false, cx));
+            assert_eq!(vcx.read(|cx| state.read(cx).selected_keys.clone()), keys[from..=to]);
+        }
+    }
 }
 
 #[cfg(test)]

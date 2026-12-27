@@ -2684,7 +2684,10 @@ impl AppState {
             self.primary_selected = Some(key);
         }
         self.invalidate_selection_cache();
-        self.focus_index = index;
+        // With Shift the range keeps the end where it started, so that the next step extends or shortens it.
+        if !shift || ctrl {
+            self.focus_index = index;
+        }
         self.editing_field = None;
         self.editing_note_key = None;
         self.load_selected_detail_sync();
