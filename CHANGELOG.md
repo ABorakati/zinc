@@ -6,6 +6,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Moving through papers with one section in view (@alberti42):** each paper you select now starts at the top of the section whose tab is highlighted in the item pane, whether you clicked the tab or scrolled there. A click on a tab, such as **Tags** or **Related**, brings its section to the very top. Before, the last sections often stopped halfway, and each paper showed a different place.
+- **The top of the item pane keeps its size (@alberti42):** once you make the preview small or large, it stays so for the next papers. Before, it went back to its starting size with each paper.
+
 ### Fixed
 - **Preview after renaming a file:** the preview of a PDF or picture in the item pane went blank after **Rename File…**, **Rename from Metadata** or a move, because it still looked for the old file.
 - **Files used by two attachments:** Zinc no longer renames or moves a file that an attachment in the Trash also uses. That attachment lost its file, so restoring it did not bring the file back.

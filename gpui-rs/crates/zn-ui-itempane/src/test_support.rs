@@ -249,8 +249,9 @@ impl ItemPaneView {
         self.move_creator_row(item_key, from, to, cx);
     }
 
-    /// Scroll the item pane body so `y` pixels are above the top of the viewport.
+    /// Scroll the item pane body, as the reader does, so `y` pixels are above the top of the viewport.
     pub fn test_scroll_body(&self, y: f32) {
+        self.section_anchor.borrow_mut().take();
         self.body_scroll
             .set_offset(gpui::point(gpui::px(0.), gpui::px(-y)));
     }
@@ -275,7 +276,7 @@ impl ItemPaneView {
 
     /// Click a section tab by id.
     pub fn test_jump_to_section(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.jump_to_section(id, cx);
+        self.click_section_tab(id, cx);
     }
 
     /// Layout bounds of each child in the header's action button row from the last draw.

@@ -1702,3 +1702,193 @@ fn top_and_bottom_panes_render_draggable_vertical_scrollbars_when_overflowing(
         "dragging top pane scrollbar back to top must return header to y=0"
     );
 }
+
+/// Three papers of very different length: a long abstract and many fields, a bare title, and one in between.
+fn uneven_papers_rig<'a>(cx: &'a mut TestAppContext, label: &str) -> Rig<'a> {
+    let fixture = TempLibraryFixture::empty(label).expect("empty fixture");
+    {
+        let db = fixture.open_db().expect("open db");
+        for (key, title, abstract_words) in [("LONGPAPR", "Long", 400), ("BAREPAPR", "Bare", 0), ("MIDPAPER", "Middle", 60)] {
+            let mut fields = Map::new();
+            fields.insert("itemType".into(), json!("journalArticle"));
+            fields.insert("title".into(), json!(title));
+            if abstract_words > 0 {
+                fields.insert("abstractNote".into(), json!("adherence ".repeat(abstract_words)));
+                fields.insert("volume".into(), json!("12"));
+            }
+            let options = CreateItemOptions { key: Some(key.to_owned()), now_iso: None };
+            create_item(&db, &fields, Some(1), options).map_err(|e| e.to_string()).expect("create item");
+        }
+    }
+    let mut r = open_rig(cx, fixture, 420.0, 760.0);
+    r.show("LONGPAPR");
+    r
+}
+
+impl Rig<'_> {
+    /// Selects an item and draws the window as the app does.
+    fn show(&mut self, key: &str) {
+        let key = key.to_owned();
+        self.state.update(self.cx, |s, cx| {
+            let idx = s.items.iter().position(|it| it.key == key).expect("item is listed");
+            s.select_item(key, idx, false, false, cx);
+        });
+        for _ in 0..8 {
+            self.settle_window();
+        }
+    }
+
+    fn click(&mut self, selector: &'static str) {
+        let target = self.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"));
+        self.cx.simulate_click(target.center(), Modifiers::default());
+        for _ in 0..4 {
+            self.settle_window();
+        }
+    }
+
+    fn wheel(&mut self, dy: f32) {
+        let body = self.cx.debug_bounds("ip-scroll-body").expect("ip-scroll-body");
+        self.cx.simulate_event(ScrollEvent {
+            position: body.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+            ..Default::default()
+        });
+        for _ in 0..4 {
+            self.settle_window();
+        }
+    }
+
+    fn scroll_y(&self) -> f32 {
+        self.cx.read(|cx| self.view.read(cx).test_body_scroll_y())
+    }
+
+    /// How far the top of a section is below the top of the scrolling part, as drawn.
+    fn section_y(&self, section: &str) -> f32 {
+        let index = self.cx.read(|cx| {
+            let sections = self.state.read(cx).item_pane_sections();
+            sections.iter().position(|s| s.id() == section).expect("section is shown")
+        });
+        let top = self.cx.read(|cx| self.view.read(cx).test_section_top_offset(index));
+        top.expect("section was measured") - self.scroll_y()
+    }
+}
+
+#[gpui::test]
+fn a_clicked_section_stays_on_top_while_moving_through_papers(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor");
+    for (section, tab) in [("notes", "ip-tab-notes"), ("tags", "ip-tab-tags"), ("related", "ip-tab-related")] {
+        r.show("LONGPAPR");
+        r.click(tab);
+        let tab_y = r.cx.debug_bounds(tab).expect("tab").top();
+        for key in ["LONGPAPR", "BAREPAPR", "MIDPAPER", "LONGPAPR"] {
+            r.show(key);
+            let y = r.section_y(section);
+            assert!(y.abs() <= 1.0, "{section} of {key} is {y} px away from the top");
+            assert_eq!(r.active_section(), section, "{key}");
+            assert_eq!(r.cx.debug_bounds(tab).expect("tab").top(), tab_y, "the tabs moved for {key}");
+        }
+    }
+}
+
+#[gpui::test]
+fn the_next_paper_starts_with_the_highlighted_section(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-release");
+    r.click("ip-tab-tags");
+
+    // Nothing to scroll to below the tags, and a finger resting on the touchpad: the section stays.
+    r.wheel(-60.0);
+    r.wheel(0.0);
+    r.show("MIDPAPER");
+    assert!(r.section_y("tags").abs() <= 1.0);
+    r.show("LONGPAPR");
+
+    // The body moves by what the reader scrolled and not further, and the tabs stay where they are, also after
+    // a click in the body.
+    let before = r.scroll_y();
+    let tab_y = r.cx.debug_bounds("ip-tab-tags").expect("tab").top();
+    r.wheel(40.0);
+    assert!((r.scroll_y() - (before - 40.0)).abs() <= 1.0, "{} after {before}", r.scroll_y());
+    r.click("ip-scroll-body");
+    assert_eq!(r.cx.debug_bounds("ip-tab-tags").expect("tab").top(), tab_y);
+    // The empty space under the last section is gone once it is out of view.
+    r.wheel(5000.0);
+    r.wheel(-5000.0);
+    assert!(r.section_y("tags") > 100.0, "{}", r.section_y("tags"));
+
+    // After reading down through a long section, the next paper starts at the top of the same section.
+    r.wheel(5000.0);
+    r.wheel(-300.0);
+    assert_eq!(r.active_section(), "info");
+    assert!(r.section_y("info") < -200.0, "{}", r.section_y("info"));
+    r.show("BAREPAPR");
+    r.show("LONGPAPR");
+    assert!(r.section_y("info").abs() <= 1.0, "{}", r.section_y("info"));
+
+    // Scrolled on into the next section, that one is highlighted, and the next paper starts there.
+    r.wheel(-(r.section_y("abstract") + 100.0));
+    assert_eq!(r.active_section(), "abstract");
+    r.show("MIDPAPER");
+    assert!(r.section_y("abstract").abs() <= 1.0, "{}", r.section_y("abstract"));
+    assert_eq!(r.active_section(), "abstract");
+}
+
+#[gpui::test]
+fn a_section_opened_from_the_item_list_goes_to_the_top(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-jump");
+    r.state.update(r.cx, |s, cx| {
+        s.pending_section_jump = Some(("LONGPAPR".into(), "tags".into()));
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(r.section_y("tags").abs() <= 1.0, "{}", r.section_y("tags"));
+    assert_eq!(r.active_section(), "tags");
+}
+
+#[gpui::test]
+fn the_top_part_keeps_its_size_for_the_next_papers(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-size-kept", 512.0, 820.0);
+    {
+        let db = r.fixture.open_db().expect("open db");
+        let mut fields = Map::new();
+        fields.insert("itemType".into(), json!("journalArticle"));
+        fields.insert("title".into(), json!("Without a PDF"));
+        let options = CreateItemOptions { key: Some("NOPDFPAP".to_owned()), now_iso: None };
+        create_item(&db, &fields, Some(1), options).map_err(|e| e.to_string()).expect("create item");
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.reload_items_sync();
+        cx.notify();
+    });
+    let size = |r: &Rig| {
+        let expanded = r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()), expanded)
+    };
+    let next_and_back = |r: &mut Rig| {
+        r.show("NOPDFPAP");
+        r.show(CUSTOM_KEY);
+    };
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true));
+
+    r.click("ip-tab-notes");
+    next_and_back(&mut r);
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false), "small after a click on a tab");
+
+    // Scrolling lets go of the section, and the top part stays small.
+    r.wheel(30.0);
+    next_and_back(&mut r);
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false), "small after scrolling");
+
+    r.click("ip-header-preview-expand");
+    next_and_back(&mut r);
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true), "large after a click on the preview");
+
+    // Made large on a paper without a preview, it is also large on the next one.
+    r.click("ip-tab-notes");
+    r.show("NOPDFPAP");
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_top_pane(cx)));
+    r.show(CUSTOM_KEY);
+    assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true), "large from a paper without a preview");
+}

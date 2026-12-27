@@ -68,7 +68,7 @@ Press **Done** on the bar, or **Escape**, or choose Tools > **Finish editing lay
 The right-hand item pane splits into a top preview header and a bottom metadata pane with independent draggable vertical scrollbars:
 
 - **Resize with the hover-glow splitter:** drag the horizontal divider between the header and section tabs from a minimal title strip up to a full-width scrollable PDF or image preview stage. Double-click the splitter to reset it to its default height.
-- **Automatic expand and compact:** clicking or editing metadata in the bottom pane automatically compacts the top preview so you have more room for fields; clicking the top preview expands it again.
+- **Automatic expand and compact:** clicking or editing metadata in the bottom pane automatically compacts the top preview so you have more room for fields; clicking the top preview expands it again. The top preview keeps this size for the next items you select.
 - **Default top pane view:** choose **Expanded** (preview full width below the title) or **Compact** (preview docked beside the title) under **Settings > Layout > Item pane > Default top pane view**.
 - **Responsive section tabs:** the 7 section tabs (**Details**, **Abstract**, **Notes**, **Files**, **Collections**, **Tags**, **Related**) show text labels beside their icons when the item pane is wide, and collapse cleanly to icons and counts when it narrows below 480 px.
 

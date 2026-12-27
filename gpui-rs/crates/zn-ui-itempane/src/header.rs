@@ -2488,7 +2488,7 @@ pub fn render_section_tabs(
                 .hover(move |s| s.text_color(hover_fg).bg(hover_bg))
                 .when(!show_labels, |d| d.tooltip(text_tooltip(tooltip_text)))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.jump_to_section(id, cx);
+                    this.click_section_tab(id, cx);
                 }))
                 .child(icon(icon_name, if show_labels { 13.5 } else { 15. }, fg))
                 .when(show_labels, |tab| {
