@@ -67,9 +67,47 @@ impl WakeSignal {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
     use std::time::Instant;
 
     use super::*;
+
+    #[derive(Default)]
+    struct CountWakes(AtomicUsize);
+
+    impl Wake for CountWakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_task_sleeps_until_a_raise_and_does_not_miss_an_earlier_one() {
+        let signal = WakeSignal::default();
+        let wakes = Arc::new(CountWakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+
+        let seen = signal.seen();
+        assert_eq!(signal.poll_since(seen, &mut cx), Poll::Pending);
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        signal.raise();
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            1,
+            "the raise wakes the task"
+        );
+        assert_eq!(signal.poll_since(seen, &mut cx), Poll::Ready(()));
+
+        let seen = signal.seen();
+        signal.raise();
+        assert_eq!(
+            signal.poll_since(seen, &mut cx),
+            Poll::Ready(()),
+            "raised before the wait"
+        );
+    }
 
     #[test]
     fn a_thread_waits_for_a_raise_and_does_not_miss_an_earlier_one() {
@@ -96,6 +134,9 @@ mod tests {
 
         let start = Instant::now();
         signal.wait_since(signal.seen(), Duration::from_millis(20));
-        assert!(start.elapsed() >= Duration::from_millis(20), "nothing raised it");
+        assert!(
+            start.elapsed() >= Duration::from_millis(20),
+            "nothing raised it"
+        );
     }
 }
