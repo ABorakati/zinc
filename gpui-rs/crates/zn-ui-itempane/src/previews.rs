@@ -35,7 +35,7 @@ use zn_ui_state::backend::menus_extra::ExtraAction;
 use zn_ui_theme::{ThemeTokens, icon, icon_button, with_alpha};
 
 use crate::ItemPaneView;
-use crate::header::{page_arrows, preview_pointer_probe, text_tooltip};
+use crate::header::{is_double_click, page_arrows, preview_pointer_probe, text_tooltip};
 use crate::sections::resolve_attachment_path_and_url;
 use crate::util::{file_manager_name, reveal_in_file_manager};
 
@@ -519,12 +519,25 @@ impl PdfLayout {
         (self.total() + ROW_GAP - self.strip_h).max(0.0)
     }
 
-    /// The page in the middle of the strip, or the last one at the end.
+    /// The page at the top of the strip, or the next one once less than half of that page is in view. At the end, the
+    /// last one.
     fn current_page(&self, top: f32) -> usize {
+        let last = self.heights.len().saturating_sub(1);
         if top > 0.5 && top >= self.max_top() - 0.5 {
-            return self.heights.len().saturating_sub(1);
+            return last;
         }
-        self.page_at(top + self.strip_h / 2.0)
+        let page = self.page_at(top + 0.5);
+        let left = self.offsets[page] + self.heights.get(page).copied().unwrap_or(0.0) - top;
+        if left < self.heights.get(page).copied().unwrap_or(0.0) / 2.0 { (page + 1).min(last) } else { page }
+    }
+
+    /// Where the page arrows move the strip. Several short pages at the end can share one position.
+    fn arrow_tops(&self, top: f32) -> [f32; 2] {
+        let tops = || (0..self.heights.len()).map(|i| self.page_top(i));
+        [
+            tops().filter(|t| *t < top - 0.5).last().unwrap_or(0.0),
+            tops().find(|t| *t > top + 0.5).unwrap_or(self.max_top()),
+        ]
     }
 
     /// Where the strip is when page `i` is in it.
@@ -1037,6 +1050,7 @@ impl AttachmentPreviews {
         *self.header_layout.borrow_mut() = None;
         self.strips_in_view.borrow_mut().clear();
         self.pointer_on_strip.borrow_mut().take();
+        self.strip_scrolls.borrow_mut().clear();
         self.evict_pages_not_in_entries();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1691,7 +1705,9 @@ pub(crate) fn render_attachment_card(
                 .hover(move |s| s.bg(hover_bg))
                 .tooltip(text_tooltip("Double-click to open"))
                 .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
-                    if ev.click_count() != 2 {
+                    // The top part keeps its size. Otherwise the card moves before the second click.
+                    cx.stop_propagation();
+                    if !is_double_click(ev) {
                         return;
                     }
                     this.state.update(cx, |s, cx| {
@@ -1814,7 +1830,9 @@ fn render_pdf_card(
               ev: &ClickEvent,
               _w: &mut gpui::Window,
               cx: &mut Context<ItemPaneView>| {
-            if ev.click_count() != 2 {
+            // As in `render_attachment_card`.
+            cx.stop_propagation();
+            if !is_double_click(ev) {
                 return;
             }
             this.state.update(cx, |s, cx| {
@@ -1971,8 +1989,7 @@ fn render_pdf_card(
     });
 
     let arrows = (show_controls && pages > 1).then(|| {
-        let page_tops = [current_idx.saturating_sub(1), (current_idx + 1).min(pages - 1)]
-            .map(|i| lay.page_top(i));
+        let page_tops = lay.arrow_tops(top);
         let handle = handle.clone();
         page_arrows(
             format!("ip-att-preview-{}", att.key),
@@ -2511,6 +2528,32 @@ mod tests {
         assert!(!all_vis.queued_set.contains(&0));
         assert!(all_vis.queued_set.contains(&1));
         assert!(all_vis.queued_set.contains(&2));
+    }
+
+    #[test]
+    fn the_arrows_reach_every_page_of_a_pdf_with_short_pages() {
+        // A page in portrait format, then slides.
+        let mut sizes = vec![(612.0, 792.0)];
+        sizes.resize(9, (960.0, 540.0));
+        let lay = pdf_layout(&sizes, 420.0);
+        for page in 0..sizes.len() {
+            let top = lay.page_top(page);
+            if top < lay.max_top() - 0.5 {
+                assert_eq!(lay.current_page(top), page);
+            }
+        }
+        let mut top = 0.0;
+        let mut stops = vec![top];
+        while top < lay.max_top() - 0.5 {
+            top = lay.arrow_tops(top)[1];
+            assert!(top > stops[stops.len() - 1], "{stops:?}");
+            stops.push(top);
+        }
+        assert_eq!(lay.current_page(top), sizes.len() - 1);
+        while let Some(stop) = stops.pop() {
+            assert_eq!(top, stop);
+            top = lay.arrow_tops(top)[0];
+        }
     }
 
     #[test]

@@ -472,6 +472,21 @@ fn a_file_opens_with_a_double_click(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_first_click_on_a_file_does_not_move_it(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let view = r.view.clone();
+    r.cx.update(|_, cx| view.update(cx, |v, cx| v.test_expand_top_pane(cx)));
+    r.settle_n(4);
+    for id in ["ip-att-main-ATTWEB01", "ip-att-preview-strip-ATTLONG1"] {
+        let at = r.show(id);
+        let before = r.cx.debug_bounds(id);
+        r.cx.simulate_click(at, Modifiers::default());
+        r.settle_n(3);
+        assert_eq!(r.cx.debug_bounds(id), before, "{id}");
+    }
+}
+
+#[gpui::test]
 fn each_attachment_has_one_card_with_its_own_menu(cx: &mut TestAppContext) {
     let mut r = rig(cx);
     // Eight files more, so that some get no preview.

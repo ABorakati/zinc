@@ -1067,6 +1067,11 @@ pub fn render_header(
         .child(header_scrollbar)
 }
 
+/// The second click of a double-click. The fourth counts too: the reader may double-click again at once.
+pub(crate) fn is_double_click(ev: &gpui::ClickEvent) -> bool {
+    ev.click_count() % 2 == 0
+}
+
 /// The arrows and the page number at the bottom of a PDF preview. `on_step` gets -1 or 1.
 pub(crate) fn page_arrows(
     id: impl Into<SharedString>,
@@ -1363,7 +1368,7 @@ fn render_header_preview_stage(
                                 .tooltip(text_tooltip("Double-click to open in Reader"))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
-                                    if ev.click_count() != 2 {
+                                    if !is_double_click(ev) {
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
@@ -1637,10 +1642,7 @@ fn render_header_preview_stage(
                                     .hover(move |s| s.bg(hover_bg))
                                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                         cx.stop_propagation();
-                                        if ev.click_count() != 2 {
-                                            if !this.header_preview_expanded {
-                                                this.click_top_pane(cx);
-                                            }
+                                        if !is_double_click(ev) {
                                             return;
                                         }
                                         this.state.update(cx, |s, cx| {
@@ -1704,7 +1706,7 @@ fn render_header_preview_stage(
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
-                                    if ev.click_count() != 2 {
+                                    if !is_double_click(ev) {
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
@@ -1787,7 +1789,7 @@ fn render_header_preview_stage(
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
-                            if ev.click_count() != 2 {
+                            if !is_double_click(ev) {
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
@@ -1914,7 +1916,7 @@ fn render_header_preview_stage(
                         .tooltip(text_tooltip("Double-click to open the snapshot"))
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
-                            if ev.click_count() != 2 {
+                            if !is_double_click(ev) {
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
@@ -2081,7 +2083,7 @@ fn render_header_preview_stage(
             .tooltip(text_tooltip(format!("Double-click to open {domain_label}")))
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                 cx.stop_propagation();
-                if ev.click_count() != 2 {
+                if !is_double_click(ev) {
                     return;
                 }
                 let href = open_href.clone();
@@ -2635,7 +2637,7 @@ pub fn render_section_tabs(
                             .child(label),
                     )
                 })
-                // A number never moves the icons: it hangs beside its icon, or has a place of its own after the label.
+                // A number never moves the icons: it is drawn to the right of its icon, or has a place of its own after the label.
                 .when(cnt > 0 || (show_labels && has_count), |tab| {
                     let number = div()
                         .debug_selector(move || format!("ip-tab-count-{id}"))

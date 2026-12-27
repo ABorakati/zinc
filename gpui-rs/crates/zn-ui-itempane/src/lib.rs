@@ -247,7 +247,7 @@ pub struct ItemPaneView {
     pub(crate) section_anchor_order: Option<Vec<ItemSection>>,
     /// Empty space under the last section, so that a short last section can reach the top too.
     pub(crate) body_tail_space: Rc<Cell<f32>>,
-    /// The reader has the scrollbar: `body_tail_space` stays, because the thumb would leave the pointer otherwise.
+    /// While the reader drags the scrollbar, `body_tail_space` stays. Otherwise the thumb would move away from the pointer.
     pub(crate) body_tail_frozen: Rc<Cell<bool>>,
     /// Previews of the selected item's attachments (drawn lazily, see `previews.rs`).
     pub(crate) attachment_previews: previews::AttachmentPreviews,
@@ -2956,6 +2956,7 @@ impl ItemPaneView {
 
         let pane_size = Rc::clone(&self.pane_size);
         let weak_pane = cx.entity().downgrade();
+        let (weak_view, tail_frozen) = (weak_pane.clone(), Rc::clone(&self.body_tail_frozen));
         let size_probe = canvas(
             move |bounds, _window, app| {
                 let new_w = f32::from(bounds.size.width);
@@ -2971,7 +2972,14 @@ impl ItemPaneView {
                     });
                 }
             },
-            |_, _, _, _| {},
+            // The scrollbar gets no event when the mouse button is released outside the pane.
+            move |_, _, window, _| {
+                window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture && ev.button == MouseButton::Left && tail_frozen.take() {
+                        let _ = weak_view.update(cx, |_, cx| cx.notify());
+                    }
+                });
+            },
         )
         .absolute()
         .size_full();

@@ -1967,9 +1967,23 @@ fn the_body_follows_its_scrollbar_after_a_click_on_a_tab(cx: &mut TestAppContext
         r.settle_window();
         steps.push(before - r.scroll_y());
     }
-    r.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
     assert!(steps[0] > 1.0, "{steps:?}");
     assert!(steps.iter().all(|s| (s - steps[0]).abs() <= 1.0), "the same way for each 10 px: {steps:?}");
+
+    // Released at the top, outside the scrolling part: the empty space under the last section is gone.
+    r.cx.simulate_mouse_move(point(at.x, strip.top()), Some(MouseButton::Left), Modifiers::default());
+    r.settle_window();
+    r.cx.simulate_mouse_up(point(at.x, px(5.0)), MouseButton::Left, Modifiers::default());
+    let end = |r: &mut Rig| {
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        r.cx.read(|cx| r.view.read(cx).test_body_max_scroll_y())
+    };
+    let released = end(&mut r);
+    r.wheel(-1.0);
+    let scrolled = end(&mut r);
+    assert!((released - scrolled).abs() <= 1.0, "{released} {scrolled}");
 }
 
 #[gpui::test]
@@ -2205,16 +2219,15 @@ fn the_fit_button_gives_the_page_the_height_it_needs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_click_on_the_card_of_a_missing_pdf_does_not_choose_a_height(cx: &mut TestAppContext) {
+fn a_click_on_the_card_of_a_missing_pdf_does_not_change_the_height(cx: &mut TestAppContext) {
     let mut r = pdf_item_rig(cx, "header-missing-pdf", 512.0, 1100.0, false);
     let expanded = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
     r.click("ip-scroll-body");
     assert!(!expanded(&r));
+    // Otherwise the card moves before the second click of a double-click.
     r.click("ip-header-preview");
-    assert!(expanded(&r));
+    assert!(!expanded(&r));
     assert_eq!(r.cx.read(|cx| r.state.read(cx).itempane_header_height), None);
-    r.click("ip-scroll-body");
-    assert!(!expanded(&r), "a click below still makes it small");
 }
 
 #[gpui::test]
@@ -2406,4 +2419,37 @@ fn the_numbers_on_the_section_tabs_do_not_move_the_icons(cx: &mut TestAppContext
     let with = icons(&mut r);
     assert!(r.cx.debug_bounds("ip-tab-count-tags").expect("the number").size.width > px(5.));
     assert_eq!(without, with);
+}
+
+#[gpui::test]
+fn a_double_click_on_the_small_file_card_opens_the_file(cx: &mut TestAppContext) {
+    let mut r = pdf_item_rig(cx, "header-small-card", 512.0, 1100.0, false);
+    for (x, y) in [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)] {
+        r.state.update(r.cx, |s, cx| {
+            s.itempane_header_mode = ItemPaneHeaderMode::Compact;
+            cx.notify();
+        });
+        let v = r.view.clone();
+        r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_compact_top_pane(cx)));
+        for _ in 0..4 {
+            r.settle_window();
+        }
+        assert!(!r.cx.read(|cx| r.view.read(cx).test_is_header_expanded()));
+        let card = r.cx.debug_bounds("ip-header-preview").expect("card");
+        let at = point(card.left() + card.size.width * x, card.top() + card.size.height * y);
+        let asked = |r: &Rig| r.cx.read(|cx| (r.state.read(cx).reader_tabs.len(), r.state.read(cx).toasts.len()));
+        let before = asked(&r);
+        for click_count in 1..=2 {
+            let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+            r.cx.simulate_event(MouseDownEvent { position: at, modifiers, button, click_count, first_mouse: false });
+            r.cx.simulate_event(MouseUpEvent { position: at, modifiers, button, click_count });
+            r.settle_window();
+            r.settle_window();
+        }
+        assert_ne!(asked(&r), before, "at {x}, {y} of {card:?}, then {:?}", r.cx.debug_bounds("ip-header-preview"));
+        r.state.update(r.cx, |s, _| {
+            s.reader_tabs.clear();
+            s.toasts.clear();
+        });
+    }
 }

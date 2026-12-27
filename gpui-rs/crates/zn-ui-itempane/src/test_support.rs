@@ -258,6 +258,11 @@ impl ItemPaneView {
         f32::from(-self.body_scroll.offset().y)
     }
 
+    /// How far down the item pane body can be scrolled, in pixels.
+    pub fn test_body_max_scroll_y(&self) -> f32 {
+        f32::from(self.body_scroll.max_offset().y)
+    }
+
     /// Measured vertical offset (relative to the top of the body viewport) of section child `index`.
     pub fn test_section_top_offset(&self, index: usize) -> Option<f32> {
         let viewport_top = f32::from(self.body_scroll.bounds().top());
