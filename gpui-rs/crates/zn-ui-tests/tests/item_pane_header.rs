@@ -2347,6 +2347,35 @@ fn the_buttons_beside_the_small_preview_stay_in_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_card_of_a_web_address_opens_with_a_double_click(cx: &mut TestAppContext) {
+    let mut r = pdf_item_rig(cx, "header-link-card", 512.0, 1100.0, false);
+    let db = r.fixture.open_db().expect("open db");
+    db.execute("DELETE FROM items WHERE parent_key = ?1", &[SqlValue::Text(CUSTOM_KEY.to_owned())]).expect("no PDF");
+    drop(db);
+    r.state.update(r.cx, |s, cx| {
+        s.load_selected_detail_sync();
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    // Without this, the test opens the browser of the computer it runs on.
+    let opened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = opened.clone();
+    r.state.update(r.cx, |s, _| {
+        s.extra.url_open_hook = Some(std::sync::Arc::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }));
+    });
+    let card = r.cx.debug_bounds("ip-header-preview").expect("card").center();
+    r.cx.simulate_click(card, Modifiers::default());
+    assert!(opened.lock().unwrap().is_empty());
+    r.double_click(card);
+    assert_eq!(*opened.lock().unwrap(), ["https://doi.org/10.1097/TXD.0000000000001907"]);
+}
+
+#[gpui::test]
 fn the_numbers_on_the_section_tabs_do_not_move_the_icons(cx: &mut TestAppContext) {
     const ICONS: [&str; 7] = [
         "ip-tab-icon-info", "ip-tab-icon-abstract", "ip-tab-icon-notes", "ip-tab-icon-attachments",

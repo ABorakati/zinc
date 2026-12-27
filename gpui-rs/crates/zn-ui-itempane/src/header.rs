@@ -1602,10 +1602,12 @@ fn render_header_preview_stage(
                                     .p(px(8.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                         cx.stop_propagation();
-                                        if !this.header_preview_expanded {
-                                            this.click_top_pane(cx);
+                                        if ev.click_count() != 2 {
+                                            if !this.header_preview_expanded {
+                                                this.click_top_pane(cx);
+                                            }
                                             return;
                                         }
                                         this.state.update(cx, |s, cx| {
@@ -1667,8 +1669,11 @@ fn render_header_preview_stage(
                                 .py(px(9.))
                                 .cursor_pointer()
                                 .hover(move |s| s.bg(hover_bg))
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
+                                    if ev.click_count() != 2 {
+                                        return;
+                                    }
                                     this.state.update(cx, |s, cx| {
                                         s.open_attachment_tab(
                                             &open_key,
@@ -1873,9 +1878,12 @@ fn render_header_preview_stage(
                         .bg(theme.muted)
                         .p(px(8.))
                         .cursor_pointer()
-                        .tooltip(text_tooltip("Open saved web snapshot"))
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        .tooltip(text_tooltip("Double-click to open the snapshot"))
+                        .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
+                            if ev.click_count() != 2 {
+                                return;
+                            }
                             this.state.update(cx, |s, cx| {
                                 s.open_attachment_tab(&open_key, &open_title, &open_parent, cx);
                             });
@@ -2037,9 +2045,12 @@ fn render_header_preview_stage(
             .py(px(8.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .tooltip(text_tooltip(format!("Open {domain_label}")))
-            .on_click(cx.listener(move |this, _ev, _window, cx| {
+            .tooltip(text_tooltip(format!("Double-click to open {domain_label}")))
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                 cx.stop_propagation();
+                if ev.click_count() != 2 {
+                    return;
+                }
                 let href = open_href.clone();
                 this.state.update(cx, |s, cx| {
                     s.open_link(&href, cx);

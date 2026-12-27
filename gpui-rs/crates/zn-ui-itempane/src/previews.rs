@@ -30,6 +30,7 @@ use zn_ui_state::{AttachmentKind, ChildSummary, ItemDetail, classify_attachment}
 use zn_ui_theme::{ThemeTokens, icon, with_alpha};
 
 use crate::ItemPaneView;
+use crate::header::text_tooltip;
 use crate::sections::resolve_attachment_path_and_url;
 
 /// How many of an item's attachments get a preview card.
@@ -1469,9 +1470,12 @@ pub(crate) fn render_preview_card(
 
     let open = |att_key: String, tab_title: String, parent_key: String| {
         move |this: &mut ItemPaneView,
-              _ev: &ClickEvent,
+              ev: &ClickEvent,
               _w: &mut gpui::Window,
               cx: &mut Context<ItemPaneView>| {
+            if ev.click_count() != 2 {
+                return;
+            }
             this.state.update(cx, |s, cx| {
                 s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
             });
@@ -1501,12 +1505,11 @@ pub(crate) fn render_preview_card(
             .into_any_element()
     };
 
-    let (thumb_content, meta, button_label): (AnyElement, String, Option<&'static str>) =
+    let (thumb_content, meta): (AnyElement, String) =
         match &state {
             PreviewState::Loading => (
                 note("Loading preview…", theme.muted_foreground),
                 "Preparing a preview".to_owned(),
-                None,
             ),
             PreviewState::Missing => (
                 div()
@@ -1518,10 +1521,9 @@ pub(crate) fn render_preview_card(
                     .child(note("File not found", theme.destructive))
                     .into_any_element(),
                 "File not found".to_owned(),
-                None,
             ),
             // A PDF has its own card (below), drawn before this point.
-            PreviewState::Pdf { .. } => (div().into_any_element(), String::new(), None),
+            PreviewState::Pdf { .. } => (div().into_any_element(), String::new()),
             PreviewState::Image { path, size } => {
                 let muted = theme.muted_foreground;
                 let scale = theme.scale;
@@ -1540,7 +1542,6 @@ pub(crate) fn render_preview_card(
                         })
                         .into_any_element(),
                     join_meta("Image", &size_text(*size), 0),
-                    Some("Open"),
                 )
             }
             PreviewState::Card { kind, size } => {
@@ -1569,7 +1570,6 @@ pub(crate) fn render_preview_card(
                         &size.map(size_text).unwrap_or_default(),
                         att.annotation_count,
                     ),
-                    Some(if *kind == AttachmentKind::Pdf { "Open in Reader" } else { "Open" }),
                 )
             }
         };
@@ -1589,49 +1589,12 @@ pub(crate) fn render_preview_card(
         .bg(theme.muted)
         .child(thumb_content)
         .when(can_open, |d| {
-            d.cursor_pointer().on_click(cx.listener(open(
+            d.cursor_pointer().tooltip(text_tooltip("Double-click to open")).on_click(cx.listener(open(
                 att.key.clone(),
                 tab_title.clone(),
                 parent_key.to_owned(),
             )))
         });
-
-    let hover_primary = with_alpha(theme.primary, 0.9);
-    let open_button = button_label.filter(|_| can_open).map(|label| {
-        div()
-            .flex()
-            .child(
-                div()
-                    .id(SharedString::from(format!("ip-att-preview-open-{}", att.key)))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .rounded(px(theme.radius_sm))
-                    .bg(theme.primary)
-                    .px(px(9.))
-                    .h(px(theme.fixed_height(24.)))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_primary))
-                    .on_click(cx.listener(open(
-                        att.key.clone(),
-                        tab_title.clone(),
-                        parent_key.to_owned(),
-                    )))
-                    .child(icon(
-                        crate::util::reader_button_icon(att),
-                        11.,
-                        theme.primary_foreground,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(11. * theme.scale))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.primary_foreground)
-                            .whitespace_nowrap()
-                            .child(label),
-                    ),
-            )
-    });
 
     let info = div()
         .flex()
@@ -1657,8 +1620,7 @@ pub(crate) fn render_preview_card(
                     theme.muted_foreground
                 })
                 .child(meta),
-        )
-        .when_some(open_button, |d, b| d.child(b));
+        );
 
     div()
         .flex()
@@ -1674,7 +1636,7 @@ pub(crate) fn render_preview_card(
         .child(info)
 }
 
-/// The card of a PDF: its title and size, "Fit to width" and "Open in Reader", and a strip that
+/// The card of a PDF: its title and size, "Fit to width", and a strip that
 /// scrolls through all of its pages. Only the pages in or near view are put in the strip.
 #[allow(clippy::too_many_arguments)]
 fn render_pdf_card(
@@ -1703,9 +1665,12 @@ fn render_pdf_card(
 
     let open = |att_key: String, tab_title: String, parent_key: String| {
         move |this: &mut ItemPaneView,
-              _ev: &ClickEvent,
+              ev: &ClickEvent,
               _w: &mut gpui::Window,
               cx: &mut Context<ItemPaneView>| {
+            if ev.click_count() != 2 {
+                return;
+            }
             this.state.update(cx, |s, cx| {
                 s.open_attachment_tab(&att_key, &tab_title, &parent_key, cx);
             });
@@ -1734,6 +1699,7 @@ fn render_pdf_card(
             .border_color(theme.border)
             .overflow_hidden()
             .cursor_pointer()
+            .tooltip(text_tooltip("Double-click to open in Reader"))
             .on_click(cx.listener(open(att.key.clone(), tab_title.clone(), parent_key.clone())))
             .when_some(image, |d, image| {
                 d.child(
@@ -1810,7 +1776,6 @@ fn render_pdf_card(
     .absolute()
     .size_full();
 
-    let hover_primary = with_alpha(theme.primary, 0.9);
     let hover_chip = with_alpha(theme.foreground, 0.06);
     let (chip_border, chip_bg) = if fit {
         (theme.primary, with_alpha(theme.primary, 0.12))
@@ -1840,28 +1805,6 @@ fn render_pdf_card(
                 .whitespace_nowrap()
                 .child("Fit to width"),
         );
-    let open_button = div()
-        .id(SharedString::from(format!("ip-att-preview-open-{}", att.key)))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .rounded(px(theme.radius_sm))
-        .bg(theme.primary)
-        .px(px(9.))
-        .h(px(theme.fixed_height(24.)))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_primary))
-        .on_click(cx.listener(open(att.key.clone(), tab_title, parent_key)))
-        .child(icon("book-open", 11., theme.primary_foreground))
-        .child(
-            div()
-                .text_size(px(11. * theme.scale))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.primary_foreground)
-                .whitespace_nowrap()
-                .child("Open in Reader"),
-        );
-
     let meta = join_meta("PDF", &size_text(size), att.annotation_count);
     div()
         .flex()
@@ -1906,7 +1849,7 @@ fn render_pdf_card(
                         }),
                 ),
         )
-        .child(div().flex().items_center().gap(px(6.)).child(fit_chip).child(open_button))
+        .child(div().flex().items_center().gap(px(6.)).child(fit_chip))
         .child(div().relative().w_full().h(px(lay.strip_h)).child(measure).child(strip))
 }
 

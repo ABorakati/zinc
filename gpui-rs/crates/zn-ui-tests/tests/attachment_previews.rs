@@ -9,7 +9,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, IntoElement, ScrollDelta, ScrollEvent, TestAppContext,
+    AppContext as _, Entity, IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, point, px, size,
 };
 use zn_base::traits::{SqlBackend, SqlValue};
@@ -201,6 +201,15 @@ impl Rig<'_> {
 
     fn scrolled(&self) -> f32 {
         self.cx.read(|cx| self.view.read(cx).test_pdf_preview_scroll(LONG))
+    }
+
+    fn double_click(&mut self, position: gpui::Point<gpui::Pixels>) {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::default());
+        for click_count in 1..=2 {
+            self.cx.simulate_event(MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+            self.cx.simulate_event(MouseUpEvent { position, modifiers, button, click_count });
+        }
+        self.settle();
     }
 
     fn fit(&mut self, on: bool) {
@@ -414,4 +423,32 @@ fn fit_to_width_makes_the_pages_as_wide_as_the_pane(cx: &mut TestAppContext) {
     r.fit(true);
     assert_eq!(r.strip().0, fitted);
     assert!(r.cx.read(|cx| r.view.read(cx).test_fit_width()));
+}
+
+#[gpui::test]
+fn a_file_opens_with_a_double_click(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.show_long_pdf();
+    let tabs = |r: &Rig| r.cx.read(|cx| r.state.read(cx).reader_tabs.len());
+    let page = r.cx.debug_bounds("ip-att-preview-strip-ATTLONG1").expect("the strip");
+    let page = point(page.center().x, page.top() + px(40.));
+    r.cx.simulate_click(page, Modifiers::default());
+    assert_eq!(tabs(&r), 0);
+    r.double_click(page);
+    assert_eq!(tabs(&r), 1);
+
+    // The rows below the previews, here of the PDF and of a saved web page.
+    for (row, open) in [("ip-att-main-ATTLONG1", 1), ("ip-att-main-ATTWEB01", 2)] {
+        let body = r.cx.debug_bounds("ip-scroll-body").expect("the pane");
+        let top = r.cx.debug_bounds(row).expect("the row").top();
+        let y = r.cx.read(|cx| r.view.read(cx).test_body_scroll_y());
+        r.cx.read(|cx| r.view.read(cx).test_scroll_body(y + f32::from(top - body.center().y)));
+        r.settle_n(3);
+        let at = r.cx.debug_bounds(row).expect("the row").center();
+        let before = tabs(&r);
+        r.cx.simulate_click(at, Modifiers::default());
+        assert_eq!(tabs(&r), before, "{row}");
+        r.double_click(at);
+        assert_eq!(tabs(&r), open, "{row}");
+    }
 }

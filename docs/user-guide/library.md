@@ -290,7 +290,7 @@ Selecting several items opens a **Batch Edit Metadata** card in the item pane wh
 
 When an item's main attachment is a PDF, you can preview its pages both in the item pane header (scrollable with `< 1 / N >` navigation) and at the top of the **Files** section as thumbnails. The preview does not open the full reader, so it appears quickly, and only the pages you scroll to are drawn. Double-click a page to open the PDF in a reader tab at that page.
 
-- EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead).
+- EPUBs, snapshots and links get no PDF page preview (web items and snapshots show compact source preview cards in the header instead). Double-click a card, or an attachment in the **Files** section, to open it.
 - A PDF over 30 MB is not read until you click **Show preview**. A large file, or one that is only in the cloud (for example OneDrive "online-only"), can take several seconds to load.
 - Moving quickly through the list with the arrow keys does not load each PDF. The preview waits until you stop on an item. Pages you saw recently show again at once.
 - Both the top preview pane and the bottom metadata pane have draggable vertical scrollbars.

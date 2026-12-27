@@ -3047,12 +3047,19 @@ pub fn render_attachments_section(
                         .child(
                             div()
                                 .id(SharedString::from(format!("ip-att-main-{att_key}")))
+                                .debug_selector(|| format!("ip-att-main-{att_key}"))
                                 .flex()
                                 .w_full()
                                 .items_center()
                                 .gap(px(6.))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                .when(is_url || !missing, |row| {
+                                    row.tooltip(crate::header::text_tooltip("Double-click to open"))
+                                })
+                                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
+                                    if ev.click_count() != 2 {
+                                        return;
+                                    }
                                     if is_url {
                                         if let Some(ref u) = open_url {
                                             let _ = open_external_url_in_app(u, cx);
