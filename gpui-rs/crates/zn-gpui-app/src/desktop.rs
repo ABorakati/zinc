@@ -2022,19 +2022,22 @@ struct StartupLaunchContext {
     first_picture_drawn: Option<extern "C" fn()>,
 }
 
-/// Calls `drawn` when `window` asks for its second frame: the first one is on screen then.
+/// Ends the start when `window` asks for its second frame: the first one is on screen then.
 fn tell_first_picture(
     window: gpui::AnyWindowHandle,
     drawn: Option<extern "C" fn()>,
     cx: &mut App,
 ) {
-    let Some(drawn) = drawn else {
-        return;
-    };
     // Fails only when the window is already gone.
     window
         .update(cx, |_, window, _| {
-            window.on_next_frame(move |_, _| drawn());
+            window.on_next_frame(move |_, _| {
+                #[cfg(windows)]
+                win_native::end_start_priority();
+                if let Some(drawn) = drawn {
+                    drawn();
+                }
+            });
         })
         .ok();
 }
@@ -3087,9 +3090,24 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
         win_native::set_process_app_user_model_id(win_native::VELOPACK_AUMID);
     }
 
+    // A start into the tray (at login) shows no window that anybody waits for.
+    #[cfg(windows)]
+    if !launch.tray {
+        win_native::begin_start_priority();
+    }
     with_dock_reopen(gpui_platform::application().with_assets(ZincAssets::discover()))
         .run(move |cx: &mut App| {
             telemetry::trace_mark("gpui_ready", "");
+            // The main window ends it with its first picture. This is for the other windows and for
+            // a start that shows none.
+            #[cfg(windows)]
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(10))
+                    .await;
+                win_native::end_start_priority();
+            })
+            .detach();
             #[cfg(target_os = "windows")]
             if !is_automation {
                 cx.set_app_identity(win_native::VELOPACK_AUMID, "Zinc");

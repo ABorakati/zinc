@@ -23,6 +23,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Fixed
 - **Dark mode at the start:** with the **System** theme on a dark computer, Zinc no longer shows a light window for a moment when it opens.
+- **Slow starts on a busy Windows PC:** Zinc could take many seconds to open its window while other programs kept the processor busy. It now gets a slightly higher priority until its window is on the screen.
+- **Opening Zinc maximized on Windows:** a white strip no longer shows at the right and bottom edges for a moment.
 - **PDF text selection for plugins (#56, @letrangerj):** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.
 - **Sync settings are followed (#53, @alberti42):** syncing with zotero.org ignored **Attachment files** and **Send changes to zotero.org** in Settings > Sync, and sent changes and files whenever the API key allowed it. It now does what the settings say. **Download only** is the default for attachment files, so choose **Download and upload** if you want Zinc to keep uploading files.
 - **Large attachment files sync (#53, @alberti42):** syncing with zotero.org could not download files over 64 MB, and gave up on a file after 30 seconds. The largest size is now 1 GB, and Zinc says so when a file is larger.

@@ -2004,6 +2004,7 @@ impl Window {
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
+                maximized: matches!(window_bounds, WindowBounds::Maximized(_)),
                 titlebar,
                 kind,
                 is_movable,
@@ -2055,6 +2056,8 @@ impl Window {
 
         match window_bounds {
             WindowBounds::Fullscreen(_) => platform_window.toggle_fullscreen(),
+            // Zinc: Windows opens the window maximized (`WindowParams::maximized`).
+            WindowBounds::Maximized(_) if platform_window.is_maximized() => {}
             WindowBounds::Maximized(_) => platform_window.zoom(),
             WindowBounds::Windowed(_) => {}
         }

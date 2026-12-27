@@ -34,7 +34,7 @@ mod imp {
     use std::ffi::c_void;
     use std::path::PathBuf;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use zn_clipboard::build_cf_html;
@@ -145,6 +145,9 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetPriorityClass(process: *mut c_void) -> u32;
+        fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
         fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalLock(mem: *mut c_void) -> *mut c_void;
@@ -351,6 +354,33 @@ mod imp {
             if let Ok(mut guard) = LAST_DWM_THEME.lock() {
                 *guard = Some(key);
             }
+        }
+    }
+
+    const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+    static START_PRIORITY: AtomicBool = AtomicBool::new(false);
+
+    /// Runs Zinc one priority step higher until [`end_start_priority`].
+    ///
+    /// Opening the first window makes the graphics driver start a thread per processor at the lowest
+    /// priority. Windows lets one thread at a time start or load a DLL, so while other programs keep
+    /// all processors busy, such a thread holds up our first thread for seconds. The step lifts the
+    /// driver's threads to the level of those programs. A priority the user chose stays.
+    pub fn begin_start_priority() {
+        // SAFETY: Both calls take the pseudo handle of this process and touch no memory of ours.
+        let raised = unsafe {
+            GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS
+                && SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) != 0
+        };
+        START_PRIORITY.store(raised, Ordering::Release);
+    }
+
+    /// Back to normal after [`begin_start_priority`]; later calls do nothing.
+    pub fn end_start_priority() {
+        if START_PRIORITY.swap(false, Ordering::AcqRel) {
+            // SAFETY: Takes the pseudo handle of this process and touches no memory of ours.
+            unsafe { SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) };
         }
     }
 
@@ -1098,7 +1128,7 @@ pub fn apply_dwm_frame_theme(dark: bool, caption_rgb: u32, text_rgb: u32, border
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::main_window_frame;
+pub use imp::{begin_start_priority, end_start_priority, main_window_frame};
 
 /// Apply the DPI-appropriate Zinc window icon (`icon.ico` or embedded PE resource #1) to all
 /// Zinc windows on the calling GUI thread (titlebar, taskbar, Alt-Tab).

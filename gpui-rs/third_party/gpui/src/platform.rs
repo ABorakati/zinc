@@ -2926,6 +2926,10 @@ pub struct WindowOptions {
 pub struct WindowParams {
     pub bounds: Bounds<Pixels>,
 
+    /// Zinc: the window opens maximized, and `bounds` is its restored size. A platform that ignores
+    /// this gets a `zoom` call right after it opened the window.
+    pub maximized: bool,
+
     /// The titlebar configuration of the window
     #[cfg_attr(feature = "wayland", allow(dead_code))]
     pub titlebar: Option<TitlebarOptions>,

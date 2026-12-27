@@ -636,7 +636,11 @@ impl WindowsWindow {
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
         if params.show {
             let mut placement = placement;
-            if !params.focus {
+            if params.maximized {
+                // Zinc: maximizing after the window opened came after its first frame, which was
+                // then drawn for the restored size.
+                placement.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+            } else if !params.focus {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
             unsafe { SetWindowPlacement(hwnd, &placement)? };
