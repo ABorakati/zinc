@@ -566,6 +566,21 @@ impl AppState {
         if self.live_bib.cached_has_bidirectional == Some(false) {
             return false;
         }
+        // When a background check is already running, skip locking the scheduler on the UI thread.
+        if self.live_bib.poll_in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        // When every tracked bidirectional `.bib` file still matches its last metadata, skip
+        // opening a background SQLite connection until a file actually changes.
+        if self.live_bib.cached_has_bidirectional == Some(true)
+            && self
+                .live_bib
+                .bidirectional_scheduler
+                .lock()
+                .is_ok_and(|sched| sched.bidirectional_files_unchanged())
+        {
+            return false;
+        }
 
         if self.is_demo || self.db_path.trim().is_empty() || self.db_path == ":memory:" {
             return self.poll_live_bib_now(cx);
