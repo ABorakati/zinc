@@ -387,6 +387,7 @@ jobs:
           tool: cargo-mutants
           fallback: none
 
+      # Too many mutants for one night (~92k LOC across 4 crates): each run takes 1 of 32 slices.
       - name: Run nightly cargo-mutants on critical crates
         run: |
           cargo mutants \
@@ -395,6 +396,7 @@ jobs:
             -p zn-connector \
             -p zn-onnx \
             -p zn-cite \
+            --shard "$((10#$(date -u +%j) % 32))/32" \
             --timeout 120 \
             --jobs 2 \
             --output /tmp/mutants-nightly \
@@ -450,6 +452,7 @@ jobs:
           worker="$(bash gpui-rs/scripts/fetch-citeproc-worker.sh "$RUNNER_TEMP/zinc-citeproc-worker")"
           echo "path=$worker" >> "$GITHUB_OUTPUT"
 
+      # Too many mutants for one night (~12k LOC): each run takes the next of 16 slices.
       - name: Run nightly cargo-mutants on zn-cite-runtime
         env:
           ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
@@ -465,6 +468,7 @@ jobs:
           cargo mutants \
             --manifest-path gpui-rs/Cargo.toml \
             -p zn-cite-runtime \
+            --shard "$((10#$(date -u +%j) % 16))/16" \
             --timeout 120 \
             --jobs 2 \
             --output /tmp/mutants-nightly-cite-runtime \
