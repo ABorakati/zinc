@@ -241,6 +241,12 @@ debug = 0
 opt-level = 2
 debug = 0
 
+# Without optimisation it puts colour tables of 256 KB on the stack. That overflows the 512 KB of a
+# background thread on macOS, and Zinc crashes while it indexes a PDF with such a colour profile.
+[profile.dev.package.moxcms]
+opt-level = 2
+debug = 0
+
 [profile.dev.package.pic-scale]
 opt-level = 2
 debug = 0
