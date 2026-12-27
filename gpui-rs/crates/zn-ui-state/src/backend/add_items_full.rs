@@ -885,10 +885,10 @@ impl AppState {
             );
         }
         self.services.acknowledge_db_self_write();
-        if let Some(children) = self.item_children.get_mut(parent_key)
+        if self.item_children.contains_key(parent_key)
             && let Ok(Some(detail)) = get_item_detail(&*self.db, parent_key)
         {
-            *children = detail.children;
+            self.set_item_children(parent_key, detail.children);
         }
         if self.primary_selected.as_deref() == Some(parent_key) {
             self.load_selected_detail_sync();

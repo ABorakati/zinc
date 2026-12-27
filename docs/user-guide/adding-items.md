@@ -8,9 +8,6 @@ There are several ways to get a reference into the library. The **Add** button i
 | **Add from URL…** | none | Captures metadata and PDFs from a web page using Zinc's built-in Rust extractor, WASM site extractors, or optional Zotero translators. |
 | **New Item…** | `Ctrl+Shift+N` | Creates an empty item of a type you pick. |
 | **New Standalone Note** | `Ctrl+Shift+O` | Creates a note that has no parent item (see [Notes](notes-and-web-tabs.md)). |
-| **Add Attachment > Attach File…** (right-click an item) | none | Copies a file into the library. |
-| **Add Attachment > Link to File…** (right-click an item) | none | Links to a file where it already is. |
-| **Add Attachment > Attach Link to URI…** (right-click an item) | none | Attaches a web address. |
 
 New items go into the collection you have selected, or into **My Library** when no collection is selected.
 
@@ -60,7 +57,7 @@ Choose **Add > Add from URL…**, paste the address of an article, book, video, 
 
 **New Item…** shows a searchable list of item types. Pick one and an empty item is created in the current collection and selected, ready to fill in on the item pane.
 
-Right-click an item for the same actions on that item: **Add Note**, and **Add Attachment** with **Attach File…**, **Link to File…** or **Attach Link to URI…**. **Duplicate Item** copies the item's fields, creators, tags and collections (not its attachments, notes or annotations). **Duplicate Item** and **Create Parent Item…** are also in the **…** (More) menu at the top of the item pane. After one item is duplicated, or a new parent item is created, its title opens for editing so you can rename it right away.
+Right-click an item to add something below it: **Add Note**, and **Add Attachment** with **Attach File…**, **Link to File…** or **Attach Link to URI…**. The section **Files** of the item pane has buttons for the same: **Attach File…**, **Link to File…** and **Attach Web Link…**. **Duplicate Item** copies the item's fields, creators, tags and collections (not its attachments, notes or annotations). **Duplicate Item** and **Create Parent Item…** are also in the **…** (More) menu at the top of the item pane. After one item is duplicated, or a new parent item is created, its title opens for editing so you can rename it right away.
 
 - **Attach File**: a copy of the file is kept in the library's storage folder, and is synced with the library. The original stays where it is. You give the full path (or use **Browse…**).
 - **Link to File**: you give the full path (or use **Browse…**); the file stays where it is, and is not synced.

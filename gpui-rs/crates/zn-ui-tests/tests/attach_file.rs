@@ -116,10 +116,42 @@ fn a_wrong_path_attaches_nothing_and_can_be_corrected(cx: &mut TestAppContext) {
     r.cx.read(|cx| {
         assert!(r.state.read(cx).toasts.iter().any(|t| t.title == "There is no file at this path"));
     });
+    // Also a path that is not complete: the program runs in the folder of its tests, which has this file.
+    let whole = file.to_str().unwrap().to_owned();
+    r.attach(AttachForm::WebLink, "");
+    r.attach(AttachForm::StoredFile, "Cargo.toml");
+    assert!(r.stored().is_empty());
+    r.cx.read(|cx| {
+        assert!(r.state.read(cx).toasts.iter().any(|t| t.title == "Could not attach file"));
+    });
+    assert!(r.cx.debug_bounds("ip-att-form-submit").is_some(), "the form is open");
+    r.attach(AttachForm::WebLink, "");
+    r.attach(AttachForm::StoredFile, &whole);
     // The form is still open with the path.
     fs::write(&file, "The text of the paper").expect("write the file");
     r.submit();
     assert_eq!(r.listed(), ["paper.txt"]);
+}
+
+#[gpui::test]
+fn the_path_stays_when_changing_from_a_copy_to_a_link(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    let file = r.fixture.dir.join("paper.txt");
+    let path = file.to_str().unwrap().to_owned();
+    r.attach(AttachForm::StoredFile, &path);
+    assert!(r.stored().is_empty(), "there is no file yet");
+    fs::write(&file, "The text of the paper").expect("write the file");
+    r.attach(AttachForm::LinkedFile, "");
+    assert_eq!(r.stored(), [("linked_file".to_owned(), "paper.txt".to_owned(), Some(path))]);
+}
+
+#[gpui::test]
+fn the_demo_library_gets_a_link(cx: &mut TestAppContext) {
+    let mut r = rig(cx);
+    r.state.update(r.cx, |s, _| s.is_demo = true);
+    r.attach(AttachForm::StoredFile, "/made-up/paper.pdf");
+    let stored = r.stored();
+    assert_eq!((stored[0].0.as_str(), stored[0].1.as_str()), ("linked_file", "paper.pdf"));
 }
 
 #[gpui::test]

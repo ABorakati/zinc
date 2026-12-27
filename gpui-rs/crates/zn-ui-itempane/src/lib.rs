@@ -1814,6 +1814,9 @@ impl ItemPaneView {
             cx.notify();
             return;
         }
+        // A path stays when the user changes between a copy and a link.
+        let is_file = |form| matches!(form, AttachForm::StoredFile | AttachForm::LinkedFile);
+        let keep_text = is_file(form) && self.attach_form.is_some_and(is_file);
         self.attach_form = Some(form);
         let path_ph = match form {
             AttachForm::StoredFile | AttachForm::LinkedFile => "Full path to local file (e.g. C:\\Papers\\study.pdf)…",
@@ -1821,20 +1824,28 @@ impl ItemPaneView {
         };
         self.attach_path_input.update(cx, |inp, cx| {
             inp.set_placeholder(path_ph, cx);
-            inp.set_text("", cx);
+            if !keep_text {
+                inp.set_text("", cx);
+            }
         });
-        self.attach_title_input.update(cx, |inp, cx| {
-            inp.set_text("", cx);
-        });
+        if !keep_text {
+            self.attach_title_input.update(cx, |inp, cx| {
+                inp.set_text("", cx);
+            });
+        }
         let fh = self.attach_path_input.read(cx).focus_handle(cx);
         window.focus(&fh, cx);
         cx.notify();
     }
 
     pub(crate) fn submit_attach_form(&mut self, cx: &mut Context<Self>) {
-        let Some(form) = self.attach_form else {
+        let Some(mut form) = self.attach_form else {
             return;
         };
+        if form == AttachForm::StoredFile && self.state.read(cx).is_demo {
+            // The demo library has no folder for files.
+            form = AttachForm::LinkedFile;
+        }
         let raw_target = self.attach_path_input.read(cx).text().trim().to_owned();
         let raw_title = self.attach_title_input.read(cx).text().trim().to_owned();
         if raw_target.is_empty() {

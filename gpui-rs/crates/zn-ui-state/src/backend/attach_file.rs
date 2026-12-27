@@ -26,7 +26,7 @@ mod native {
     use gpui::{AsyncApp, WeakEntity};
     use serde_json::{Map, Value};
     use zn_base::error::{CoreError, CoreResult};
-    use zn_connector::additems::api::{AddFileEnv, AddFileRequest, add_file_with};
+    use zn_connector::additems::api::{AddFileEnv, AddFileRequest, add_file_with, check_new_file};
     use zn_db::db::items::patch_item;
     use zn_db::db::rusqlite_backend::RusqliteBackend;
     use zn_db::files::storage::NativeFs;
@@ -57,10 +57,11 @@ mod native {
         let mut shown = text("title");
         if let Some(title) = title.filter(|title| *title != shown) {
             let patch = Map::from_iter([("title".to_owned(), Value::String(title.clone()))]);
-            patch_item(&db, &key, &patch)?;
-            shown = title;
+            // The file is in the library, so without the new title it keeps the name of the file.
+            if patch_item(&db, &key, &patch).is_ok() {
+                shown = title;
+            }
         }
-        fulltext_index::index_attachment(&db, db_path, &key);
         Ok((key, shown))
     }
 
@@ -84,22 +85,45 @@ mod native {
                 self.toast("There is no file at this path", Some(path), ToastKind::Error, cx);
                 return false;
             }
+            if let Err(e) = check_new_file(&*self.db, &parent_key, &path) {
+                self.toast("Could not attach file", Some(e.to_string()), ToastKind::Error, cx);
+                return false;
+            }
             let db_path = self.db_path.clone();
+            let index_path = db_path.clone();
             let job = cx
                 .background_executor()
                 .spawn(async move { store_file(&db_path, parent_key, path, title) });
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let result = job.await;
-                let _ = this.update(cx, |state, cx| match result {
+                let shown = this.update(cx, |state, cx| match result {
                     Ok((key, title)) => {
                         state.services.acknowledge_db_self_write();
                         state.reload_after_write(cx);
                         state.toast(format!("Attached \"{title}\""), None, ToastKind::Success, cx);
-                        state.auto_organize_new_attachments(vec![key], cx);
+                        Some((key, state.services.begin_db_self_write()))
                     }
                     Err(e) => {
                         state.toast("Could not attach file", Some(e.to_string()), ToastKind::Error, cx);
+                        None
                     }
+                });
+                let Ok(Some((key, db_guard))) = shown else {
+                    return;
+                };
+                // Reading the text of a long PDF takes a while. The file is moved only after that.
+                let new_key = key.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        let _db_guard = db_guard;
+                        if let Ok(db) = RusqliteBackend::open_existing(&index_path) {
+                            fulltext_index::index_attachment(&db, &index_path, &new_key);
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    state.services.acknowledge_db_self_write();
+                    state.auto_organize_new_attachments(vec![key], cx);
                 });
             })
             .detach();

@@ -426,8 +426,8 @@ pub struct AppState {
     /// An item whose title the item pane should open for editing as soon as it shows that item (set after Duplicate
     /// Item and Create Parent Item, so the new item can be named right away). The pane clears it.
     pub pending_title_edit: Option<String>,
-    /// An item whose attach form (`true`: a local file, `false`: a web address) the item pane should open as soon as
-    /// it shows that item ("Add Attachment" in the item menu). The pane clears it.
+    /// An item, and the attach form that the item pane should open as soon as it shows that item ("Add Attachment" in
+    /// the item menu). The pane clears it.
     pub pending_attach_form: Option<(String, AttachForm)>,
     /// An item and section id (for example, `"notes"`) the item pane should scroll to as soon as
     /// it shows that item. The pane clears it.
@@ -3432,8 +3432,7 @@ impl AppState {
             if parent_selected || parent_cached {
                 if let Ok(Some(parent_detail)) = get_item_detail(&*self.db, &parent_key) {
                     if parent_cached {
-                        self.item_children
-                            .insert(parent_key.clone(), parent_detail.children.clone());
+                        self.set_item_children(&parent_key, parent_detail.children.clone());
                         self.bump_items_revision();
                     }
                     if parent_selected {
@@ -4162,10 +4161,11 @@ impl AppState {
                 if deleted {
                     if let Some(children) = self.item_children.get_mut(pk) {
                         children.retain(|ch| !key_set.contains(ch.key.as_str()));
+                        self.note_children_change(pk);
                     }
                 } else if self.item_children.contains_key(pk) {
                     if let Ok(Some(det)) = get_item_detail(&*self.db, pk) {
-                        self.item_children.insert(pk.to_owned(), det.children);
+                        self.set_item_children(pk, det.children);
                     }
                 }
             }
