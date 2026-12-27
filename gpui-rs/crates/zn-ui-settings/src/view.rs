@@ -158,13 +158,6 @@ impl UpdateChannel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum WebDavTestState {
-    Untested,
-    Ok(String),
-    Error(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum UpdateUiState {
     Idle,
     Checking,
@@ -951,6 +944,10 @@ pub struct SettingsView {
     shortcuts_filter_input: Entity<ZnTextInput>,
     /// The zotero.org API key field in Settings > Sync (empty once a key is sent).
     pub(crate) zotero_key_input: Entity<ZnTextInput>,
+    pub(crate) webdav_address_input: Entity<ZnTextInput>,
+    pub(crate) webdav_user_input: Entity<ZnTextInput>,
+    pub(crate) webdav_password_input: Entity<ZnTextInput>,
+    _password_hint_subs: [Subscription; 3],
     csl_list_scroll: ScrollHandle,
     /// The page's own scroll position, and its rubber-band stretch past the ends.
     body_scroll: ScrollHandle,
@@ -970,7 +967,6 @@ pub struct SettingsView {
     repo_index_state: RepoIndexState,
     repo_installing_id: Option<String>,
     extra: ExtraSettings,
-    webdav_test_state: WebDavTestState,
     update_state: UpdateUiState,
     db_verify_status: Option<(bool, String)>,
     open_dropdown: Option<&'static str>,
@@ -1334,6 +1330,49 @@ impl SettingsView {
                 .with_bordered()
                 .with_font_size(12.5)
         });
+        let sync_settings = state.read(cx).zotero_sync_account().settings;
+        let webdav_address_input = cx.new(|cx| {
+            ZnTextInput::new("https://cloud.example.com/remote.php/dav/files/ada", cx)
+                .with_value(sync_settings.webdav_url)
+                .with_aria_label("WebDAV address")
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let webdav_user_input = cx.new(|cx| {
+            ZnTextInput::new("User name", cx)
+                .with_value(sync_settings.webdav_user)
+                .with_aria_label("WebDAV user name")
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let webdav_password_input = cx.new(|cx| {
+            ZnTextInput::new("Password", cx)
+                .with_password()
+                .with_aria_label("WebDAV password")
+                .with_bordered()
+                .with_font_size(12.5)
+        });
+        let update_password_hint = {
+            let state = state.clone();
+            let address = webdav_address_input.clone();
+            let user = webdav_user_input.clone();
+            let password = webdav_password_input.clone();
+            move |cx: &mut App| {
+                crate::sync_section::update_password_hint(&state, &address, &user, &password, cx);
+            }
+        };
+        update_password_hint(cx);
+        let password_hint_subs = [
+            cx.observe(&state, {
+                let update = update_password_hint.clone();
+                move |_, _, cx| update(cx)
+            }),
+            cx.observe(&webdav_address_input, {
+                let update = update_password_hint.clone();
+                move |_, _, cx| update(cx)
+            }),
+            cx.observe(&webdav_user_input, move |_, _, cx| update_password_hint(cx)),
+        ];
         let bbt = crate::bbt_section::BbtSettingsUi::new(state.clone(), cx);
         let read_aloud = crate::read_aloud_section::ReadAloudUi::new(state.clone(), cx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1390,6 +1429,10 @@ impl SettingsView {
             csl_install_input,
             shortcuts_filter_input,
             zotero_key_input,
+            webdav_address_input,
+            webdav_user_input,
+            webdav_password_input,
+            _password_hint_subs: password_hint_subs,
             #[cfg(not(target_arch = "wasm32"))]
             folder_pattern_input,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1410,7 +1453,6 @@ impl SettingsView {
             repo_index_state: RepoIndexState::Idle,
             repo_installing_id: None,
             extra,
-            webdav_test_state: WebDavTestState::Untested,
             update_state: UpdateUiState::Idle,
             db_verify_status: None,
             open_dropdown: None,
@@ -2170,50 +2212,6 @@ impl SettingsView {
             });
             cx.notify();
         }
-    }
-
-    fn test_webdav_connection(&mut self, webdav_url: Option<&str>, cx: &mut Context<Self>) {
-        let Some(url) = webdav_url.map(str::trim).filter(|u| !u.is_empty()) else {
-            self.webdav_test_state = WebDavTestState::Error("No WebDAV URL configured".into());
-            self.state.update(cx, |s, cx| {
-                s.toast(
-                    "WebDAV not configured",
-                    Some("Open Account settings to enter a WebDAV server URL first.".into()),
-                    ToastKind::Info,
-                    cx,
-                );
-            });
-            cx.notify();
-            return;
-        };
-
-        if url.starts_with("https://") || url.starts_with("http://") {
-            let host = url
-                .split("://")
-                .nth(1)
-                .and_then(|rest| rest.split('/').next())
-                .unwrap_or(url);
-            self.webdav_test_state = WebDavTestState::Ok(format!("Verified · {host}"));
-            self.state.update(cx, |s, cx| {
-                s.toast(
-                    "WebDAV endpoint validated",
-                    Some(format!("Ready to sync attachments via {host}.")),
-                    ToastKind::Success,
-                    cx,
-                );
-            });
-        } else {
-            self.webdav_test_state = WebDavTestState::Error("URL must start with https://".into());
-            self.state.update(cx, |s, cx| {
-                s.toast(
-                    "Invalid WebDAV URL",
-                    Some("WebDAV address must start with https:// or http://.".into()),
-                    ToastKind::Error,
-                    cx,
-                );
-            });
-        }
-        cx.notify();
     }
 
     fn use_velopack_updater() -> bool {

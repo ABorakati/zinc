@@ -1,4 +1,4 @@
-//! Zotero Web API v3 sync, optional WebDAV check, and direct Zotero `zotero.sqlite` importer.
+//! Zotero Web API v3 sync, attachment files on zotero.org or a WebDAV server, and direct Zotero `zotero.sqlite` importer.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(not(target_arch = "wasm32"))]
-use zn_base::traits::{HttpRequest, SqlRow};
+use zn_base::traits::SqlRow;
 use zn_base::traits::{HttpBackend, SqlBackend, SqlValue};
 use zn_db::db::items::{CreateItemOptions, create_item, get_item_detail, patch_item};
 use zn_db::db::libraries::USER_LIBRARY;
@@ -39,6 +39,12 @@ use zn_sync::websync::state::FilesMode;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::state::{get_state, set_state};
 #[cfg(not(target_arch = "wasm32"))]
+use zn_base::error::CoreError;
+#[cfg(not(target_arch = "wasm32"))]
+use zn_sync::websync::webdav::{WebDavStorage, plain_message};
+#[cfg(not(target_arch = "wasm32"))]
+use zn_sync::websync::webdav_files::WebDavFiles;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_sync::websync::service::{
     FileJob, FileRedirect, FilesContext, WebSyncOptions, WebSyncService, download_missing,
     reconcile_files, upload_missing,
@@ -46,16 +52,14 @@ use zn_sync::websync::service::{
 
 #[cfg(not(target_arch = "wasm32"))]
 use zn_http_fetch::http_client::UreqHttpBackend;
-#[cfg(not(target_arch = "wasm32"))]
-use zn_base::util::base64::encode_base64;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod attachment_sync;
 
 #[cfg(not(target_arch = "wasm32"))]
-use attachment_sync::{AttachmentSync, FileCounts};
+use attachment_sync::{AttachmentSync, ConnectionGuard, FileCounts};
 
-/// Credentials, sync settings and optional WebDAV endpoint for Zotero Cloud / WebDAV sync.
+/// Credentials, sync settings and optional WebDAV server for Zotero Cloud / WebDAV sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZoteroSyncConfig {
@@ -68,6 +72,7 @@ pub struct ZoteroSyncConfig {
     /// What happens to attachment files.
     #[serde(default = "default_files")]
     pub files: FilesMode,
+    /// Set: the files of My Library are kept on this WebDAV server instead of zotero.org.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,6 +133,9 @@ pub struct FullSyncSummary {
     /// How many of `files_failed` are too large to be downloaded.
     #[serde(default)]
     pub files_too_large: usize,
+    /// Why the WebDAV server could not be used; no attachment file was synced then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_error: Option<String>,
     /// Local metadata writes zotero.org rejected one by one; they stay queued for the next sync.
     #[serde(default)]
     pub rejected_writes: usize,
@@ -416,7 +424,7 @@ mod native_impl {
 
 /// Perform one full two-way Zotero Web API v3 + attachment file sync cycle (validate key,
 /// pull remote changes, push local changes with 412 conflict retry, upload/reconcile/download
-/// attachments, optionally probe WebDAV, and return newly recorded conflicts).
+/// attachments, and return newly recorded conflicts).
 pub fn run_full_zotero_sync(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<FullSyncSummary> {
     let api_key = cfg.api_key.trim();
     if api_key.is_empty() {
@@ -482,7 +490,7 @@ pub fn run_full_zotero_sync_with_progress(
     let files_cfg = FilesConfig::default();
 
     // 1. Pull remote metadata updates.
-    let pull_res = pull_once(&PullContext {
+    let pull_ctx = PullContext {
         db,
         fs: &NativeFs,
         http,
@@ -493,7 +501,8 @@ pub fn run_full_zotero_sync_with_progress(
         files_config: Some(&files_cfg),
         zotero_base: None,
         now_iso: None,
-    })
+    };
+    let pull_res = pull_once(&pull_ctx)
     .map_err(|e| anyhow::anyhow!("Zotero Web API pull failed: {e}"))?;
 
     let mut pulled_items = pull_res.applied;
@@ -505,37 +514,26 @@ pub fn run_full_zotero_sync_with_progress(
     let mut first_write_error: Option<String> = None;
     let can_write = cfg.push && status.account.can_write.unwrap_or(false);
     let pending = pending_count(db, USER_LIBRARY).unwrap_or(0);
+    let own_storage = own_storage_dir(db_path);
+    let push_ctx = PushContext {
+        db,
+        fs: &NativeFs,
+        http,
+        client: &svc.client,
+        user_id: uid,
+        ref_lib: Some(user_ref(uid)),
+        data_dir: svc.data_dir(),
+        own_storage_dir: own_storage.as_deref(),
+        files_config: Some(&files_cfg),
+        zotero_base: None,
+        now_iso: None,
+    };
     if can_write && pending > 0 {
-        let own_storage = own_storage_dir(db_path);
-        let push_ctx = PushContext {
-            db,
-            fs: &NativeFs,
-            http,
-            client: &svc.client,
-            user_id: uid,
-            ref_lib: Some(user_ref(uid)),
-            data_dir: svc.data_dir(),
-            own_storage_dir: own_storage.as_deref(),
-            files_config: Some(&files_cfg),
-            zotero_base: None,
-            now_iso: None,
-        };
         let push_res = match push_once(&push_ctx) {
             Ok(res) => res,
             Err(e) if is_precondition_failed(&e) => {
                 // Server advanced concurrently: pull latest then retry push once.
-                let retry_pull = pull_once(&PullContext {
-                    db,
-                    fs: &NativeFs,
-                    http,
-                    client: &svc.client,
-                    user_id: uid,
-                    ref_lib: Some(user_ref(uid)),
-                    data_dir: svc.data_dir(),
-                    files_config: Some(&files_cfg),
-                    zotero_base: None,
-                    now_iso: None,
-                })
+                let retry_pull = pull_once(&pull_ctx)
                 .map_err(|pe| anyhow::anyhow!("Zotero Web API re-pull after 412 failed: {pe}"))?;
                 pulled_items += retry_pull.applied;
                 library_version = library_version.max(retry_pull.library_version);
@@ -548,18 +546,7 @@ pub fn run_full_zotero_sync_with_progress(
         rejected_writes = push_res.failed;
         first_write_error = push_res.error.clone();
         if push_res.conflicted {
-            if let Ok(post_pull) = pull_once(&PullContext {
-                db,
-                fs: &NativeFs,
-                http,
-                client: &svc.client,
-                user_id: uid,
-                ref_lib: Some(user_ref(uid)),
-                data_dir: svc.data_dir(),
-                files_config: Some(&files_cfg),
-                zotero_base: None,
-                now_iso: None,
-            }) {
+            if let Ok(post_pull) = pull_once(&pull_ctx) {
                 pulled_items += post_pull.applied;
                 library_version = library_version.max(post_pull.library_version);
             }
@@ -573,19 +560,45 @@ pub fn run_full_zotero_sync_with_progress(
     //    as far as the attachment files setting allows.
     let mut attachments = AttachmentSync::default();
     let mut files_too_large = 0;
-    let files_access = status.account.files_access.unwrap_or(false);
+    // An empty address is an unfinished setup: reported below, never a reason to use zotero.org.
+    let webdav_address = cfg.webdav_url.as_deref();
+    // File access of the API key is about zotero.org's own file storage.
+    let files_access = webdav_address.is_some() || status.account.files_access.unwrap_or(false);
     let can_upload = can_write && cfg.files == FilesMode::Sync;
-    if files_access && cfg.files != FilesMode::Off {
+    let mut webdav_error = None;
+    let mut webdav_storage = None;
+    let mut webdav_files = None;
+    if let Some(address) = webdav_address.filter(|_| cfg.files != FilesMode::Off) {
+        let user = cfg.webdav_user.as_deref().unwrap_or_default();
+        let opened = cfg
+            .webdav_pass
+            .as_deref()
+            .ok_or_else(|| {
+                CoreError::InvalidInput(
+                    "enter the password of your WebDAV server in Settings, under Sync".to_owned(),
+                )
+            })
+            .and_then(|password| WebDavStorage::new(address, user, password))
+            .and_then(|storage| WebDavFiles::open(http, webdav_storage.insert(storage)));
+        match opened {
+            Ok(files) => webdav_files = Some(files),
+            Err(e) => webdav_error = Some(plain_message(&e)),
+        }
+    }
+    if files_access && cfg.files != FilesMode::Off && webdav_error.is_none() {
+        let connection = ConnectionGuard::new(http);
+        let connection_lost = || connection.is_lost();
         let files_ctx = FilesContext {
             db,
             fs: &NativeFs,
-            http,
+            http: &connection,
             client: &svc.client,
             user_id: uid,
             ref_lib: Some(user_ref(uid)),
             storage_dir: svc.storage_dir(),
             file_redirect: FileRedirect::Manual,
-            should_stop: None,
+            should_stop: Some(&connection_lost),
+            webdav: webdav_files.as_ref(),
         };
         if can_upload {
             attachments.record(
@@ -615,28 +628,47 @@ pub fn run_full_zotero_sync_with_progress(
             }),
         );
         files_too_large = job.too_large;
+        if connection.is_lost() {
+            if webdav_files.is_some() {
+                webdav_error = Some(
+                    "the WebDAV server stopped answering, so the remaining files were left for the next sync"
+                        .to_owned(),
+                );
+            } else {
+                attachments.phase_errors.push(
+                    "Attachment files: the server stopped answering, so the remaining files were left for the next sync"
+                        .to_owned(),
+                );
+            }
+        }
     }
 
-    // 4. Optional WebDAV reachability probe when configured.
-    let webdav_note = match cfg
-        .webdav_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(url) => match verify_webdav_endpoint(
-            http,
-            url,
-            cfg.webdav_user.as_deref(),
-            cfg.webdav_pass.as_deref(),
-        ) {
-            Ok(code) => format!("; WebDAV reachable (HTTP {code})"),
-            Err(e) => format!("; WebDAV check warning: {e}"),
-        },
-        None => String::new(),
-    };
+    // Other computers learn about files on a WebDAV server from the items' new MD5 and time, which
+    // zotero.org would have recorded itself. Unsent ones stay queued for the next sync.
+    if webdav_files.is_some() && can_upload && pending_count(db, USER_LIBRARY).unwrap_or(0) > 0 {
+        let sent = push_once(&push_ctx).or_else(|e| {
+            if !is_precondition_failed(&e) {
+                return Err(e);
+            }
+            let pulled = pull_once(&pull_ctx)?;
+            pulled_items += pulled.applied;
+            library_version = library_version.max(pulled.library_version);
+            push_once(&push_ctx)
+        });
+        if let Err(e) = sent {
+            attachments.phase_errors.push(format!("Report uploaded files to zotero.org: {e}"));
+        }
+        if let Ok(versions) = web_versions(db, USER_LIBRARY) {
+            library_version = library_version.max(versions.pull).max(versions.write);
+        }
+    }
 
-    // 5. Collect any conflicts recorded into `sync_conflicts` during this cycle.
+    let webdav_note = webdav_error
+        .as_ref()
+        .map(|e| format!("; not all attachment files were synced: {e}"))
+        .unwrap_or_default();
+
+    // 4. Collect any conflicts recorded into `sync_conflicts` during this cycle.
     let conflicts = load_sync_conflicts_since(db, before_conflict_id);
 
     let who = status
@@ -686,6 +718,7 @@ pub fn run_full_zotero_sync_with_progress(
         files_too_large,
         rejected_writes,
         first_write_error,
+        webdav_error,
         conflicts,
         library_version,
         message,
@@ -768,8 +801,7 @@ fn load_sync_conflicts_since(db: &dyn SqlBackend, after_id: i64) -> Vec<SyncConf
 }
 
 /// Perform one Zotero Web API v3 sync cycle (validate key, pull remote updates, push pending local
-/// changes if writable, reconcile attachment files, and optionally probe WebDAV storage when
-/// configured).
+/// changes if writable, and reconcile attachment files).
 pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSummary> {
     let full = run_full_zotero_sync(db_path, cfg)?;
     Ok(SyncSummary {
@@ -778,36 +810,6 @@ pub fn sync_library_once(db_path: &str, cfg: &ZoteroSyncConfig) -> Result<SyncSu
         version: full.library_version,
         message: full.message,
     })
-}
-
-fn verify_webdav_endpoint(
-    http: &dyn HttpBackend,
-    url: &str,
-    user: Option<&str>,
-    pass: Option<&str>,
-) -> Result<u16> {
-    let mut headers = BTreeMap::new();
-    if let Some(u) = user.filter(|s| !s.is_empty()) {
-        let cred = format!("{u}:{}", pass.unwrap_or(""));
-        headers.insert(
-            "Authorization".to_owned(),
-            format!("Basic {}", encode_base64(cred.as_bytes())),
-        );
-    }
-    let resp = http
-        .send(HttpRequest {
-            method: "OPTIONS".to_owned(),
-            url: url.to_owned(),
-            headers,
-            body: None,
-            timeout_ms: Some(10_000),
-        })
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    if (200..400).contains(&resp.status) {
-        Ok(resp.status)
-    } else {
-        bail!("HTTP {}", resp.status)
-    }
 }
 
 /// Directly import items, collections, tags, attachments, annotations, and cached full text
@@ -1292,8 +1294,11 @@ pub fn import_zotero_sqlite(_src_sqlite: &Path, _dst_db: &dyn SqlBackend) -> Res
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use serde_json::json;
+    use zn_base::traits::HttpRequest;
 
     const ZOTERO_LIBRARY: &str = r#"
         CREATE TABLE libraries (libraryID INTEGER PRIMARY KEY, type TEXT);

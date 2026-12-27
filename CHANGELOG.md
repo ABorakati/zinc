@@ -9,6 +9,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Added
 - **Connect an AI assistant in one click:** in **Settings > Integrations > AI Tools**, add or remove Zinc in Claude Desktop, Claude Code, Cursor, Antigravity, and Pi without editing config files by hand. Zinc only changes its own entry and leaves the rest of your assistant settings untouched.
 - **Browser extension without the zip:** Zinc now comes with its extension for Chrome and Edge. **Settings > Integrations > Get Zinc Extension** puts it in a fixed folder that you load once. Zinc updates that folder, and the Zinc button in your browser shows **Reload** when a new version is ready. This makes the download about 22 MB larger.
+- **Attachment files on your own WebDAV server:** Zinc can keep the files of My Library on a WebDAV server such as Nextcloud, in the same way as Zotero, so both can use the same server. Set it up in **Settings > Sync > Where attachment files are kept**. Before, Zinc asked for a WebDAV address but never moved files there. Items still sync through zotero.org, and files of group libraries stay there.
 - **Sync progress:** while Zinc syncs with zotero.org, the status bar shows how much is done, and pointing at it shows the counts, such as "Getting your library from Zotero: 4,500 of 20,273". An empty library says so in place of "No items".
 
 ### Changed
@@ -19,9 +20,10 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **PDF text selection for plugins:** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.
 - **Sync settings are followed:** syncing with zotero.org ignored **Attachment files** and **Send changes to zotero.org** in Settings > Sync, and sent changes and files whenever the API key allowed it. It now does what the settings say. **Download only** is the default for attachment files, so choose **Download and upload** if you want Zinc to keep uploading files.
 - **Large attachment files sync:** syncing with zotero.org could not download files over 64 MB, and gave up on a file after 30 seconds. The largest size is now 1 GB, and Zinc says so when a file is larger.
-- **Downloads continue after a broken connection:** when an attachment file stopped arriving halfway while syncing, Zinc could wait a long time before it went on. It now goes on with the next file after 30 seconds without data.
+- **Downloads continue after a broken connection:** when an attachment file stopped arriving halfway while syncing, Zinc could wait 30 minutes before it went on. It now tries the file again on a new connection after 30 seconds without data.
 - **Connecting to zotero.org after importing from Zotero:** the first sync sent most imported items back to zotero.org and reported conflicts for items that were the same. Importing now queues only what Zotero had not sent yet. If you connect another account than the one Zotero uses, everything is queued.
 - **Items appear before their files:** the first sync with zotero.org showed your items only after all attachment files had been downloaded, which can take hours. They now appear as soon as they are saved.
+- **Syncing when the file server disappears:** Zinc tried every remaining attachment file in turn and waited for each one. It now stops after three failed connections in a row, and the next sync continues with the missing files.
 
 ## [0.9.3] - 2026-12-26
 

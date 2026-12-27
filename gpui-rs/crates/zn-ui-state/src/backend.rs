@@ -1655,7 +1655,6 @@ impl AppState {
                 citeproc_ready,
                 wasmtime_ready: cfg!(not(target_arch = "wasm32")),
                 zotero_username: None,
-                webdav_url: None,
             },
             pending_window_activate: false,
             integrations_status: zn_engine_ctl::integrations::IntegrationsStatus::default(),
@@ -4885,7 +4884,6 @@ impl AppState {
             citeproc_ready: self.service_status.citeproc_ready,
             wasmtime_ready: self.service_status.wasmtime_ready,
             zotero_username: self.service_status.zotero_username.clone(),
-            webdav_url: self.service_status.webdav_url.clone(),
         };
         if next != self.service_status {
             let translators_changed = next.translator_count != self.service_status.translator_count;

@@ -1,7 +1,7 @@
 //! Zotero cloud sync that runs off the UI thread.
 //!
 //! "Sync now" runs one two-way sync cycle (`zn_services::run_full_zotero_sync_with_progress`: check the
-//! API key, pull, push, attachment files, optional WebDAV probe) on its own thread with its own
+//! API key, pull, push, attachment files) on its own thread with its own
 //! connection to the library file. The UI thread only starts the job, shows progress and applies the
 //! result, so a slow network never blocks painting.
 //!
@@ -25,6 +25,7 @@ use zn_services::{FullSyncSummary, ZoteroSyncConfig};
 use crate::types::{SyncState, ToastKind};
 
 use super::AppState;
+use super::sync_account::{SyncFileStorage, SyncFilesMode};
 
 /// Stand-in for the network while syncing (tests only).
 pub type WebSyncHttpHook = Arc<dyn HttpBackend + Send + Sync>;
@@ -39,7 +40,7 @@ pub enum WebSyncPhase {
     /// Pushing local changes to zotero.org.
     Sending,
     Files,
-    /// The optional WebDAV reachability check.
+    /// Listing the files a WebDAV server holds.
     CheckingStorage,
 }
 
@@ -276,17 +277,24 @@ fn precheck(config: &ZoteroSyncConfig, db_path: &str, is_demo: bool) -> Result<(
 }
 
 impl AppState {
-    /// Settings for a sync, built from the linked account, its sync settings and the WebDAV address.
+    /// Settings for a sync, built from the linked account, its sync settings and the WebDAV server.
     pub fn web_sync_config(&self, api_key: impl Into<String>) -> ZoteroSyncConfig {
         let account = self.zotero_sync_account();
+        let settings = account.settings;
+        let webdav = settings.file_storage == SyncFileStorage::WebDav;
+        // A password that cannot be read is reported by the sync as missing.
+        let webdav_pass = (webdav && settings.files != SyncFilesMode::Off)
+            .then(|| self.zotero_sync.webdav_password().ok().flatten())
+            .flatten();
         ZoteroSyncConfig {
             api_key: api_key.into(),
             user_id: account.user_id.to_string(),
             username: account.username,
-            push: account.settings.push,
-            files: account.settings.files.into(),
-            webdav_url: self.service_status.webdav_url.clone(),
-            ..Default::default()
+            push: settings.push,
+            files: settings.files.into(),
+            webdav_url: webdav.then_some(settings.webdav_url),
+            webdav_user: webdav.then_some(settings.webdav_user),
+            webdav_pass,
         }
     }
 
@@ -418,17 +426,10 @@ mod native {
         cancel: Arc<AtomicBool>,
     }
 
-    #[derive(Debug)]
-    pub(super) struct WebSyncReport {
-        summary: FullSyncSummary,
-        /// Set when a configured WebDAV server did not answer the reachability check.
-        webdav_warning: Option<String>,
-    }
-
     enum Msg {
         Progress(WebSyncProgress),
         Step(SyncStep),
-        Done(Result<WebSyncReport, WebSyncError>),
+        Done(Result<FullSyncSummary, WebSyncError>),
     }
 
     /// What the HTTP layer has seen, used to word the error when a sync fails.
@@ -439,7 +440,6 @@ mod native {
         account_status: Option<u16>,
         /// The latest request failed before any answer (no network, DNS, timeout).
         transport_failed: bool,
-        webdav_warning: Option<String>,
     }
 
     /// Wraps the real HTTP backend: reports progress, honours cancel, and records what happened.
@@ -485,10 +485,6 @@ mod native {
             let _ = self.tx.send(Msg::Progress(progress));
         }
 
-        fn webdav_warning(&self) -> Option<String> {
-            self.seen().webdav_warning.clone()
-        }
-
         fn explain(&self, error: &anyhow::Error) -> WebSyncError {
             if self.cancel.load(Ordering::Relaxed) {
                 return WebSyncError::new(WebSyncErrorKind::Cancelled, "Sync stopped", None);
@@ -526,15 +522,8 @@ mod native {
             let waiting = {
                 let mut seen = self.seen();
                 match (&result, phase) {
-                    (Ok(resp), WebSyncPhase::CheckingStorage) => {
-                        seen.webdav_warning = (!(200..400).contains(&resp.status))
-                            .then(|| format!("HTTP {}", resp.status));
-                        false
-                    }
-                    (Err(e), WebSyncPhase::CheckingStorage) => {
-                        seen.webdav_warning = Some(e.to_string());
-                        false
-                    }
+                    // The sync itself reports a WebDAV server that does not answer.
+                    (_, WebSyncPhase::CheckingStorage) => false,
                     (Ok(resp), _) => {
                         seen.transport_failed = false;
                         if phase == WebSyncPhase::CheckingAccount {
@@ -556,19 +545,17 @@ mod native {
     }
 
     /// The part of a URL after the host, without query or fragment.
-    fn request_path(url: &str) -> &str {
-        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        let path = rest.find('/').map_or("", |i| &rest[i..]);
-        path.split(['?', '#']).next().unwrap_or("")
-    }
-
     /// Which phase a request belongs to: account check, library data by method, attachment files
-    /// (the `/file` endpoints and any file host Zotero redirects to), or the WebDAV probe.
+    /// (the `/file` endpoints and every other server), or the list of the files a WebDAV server holds.
     pub(super) fn classify_request(method: &str, url: &str) -> WebSyncPhase {
-        if method.eq_ignore_ascii_case("OPTIONS") {
+        if method.eq_ignore_ascii_case("PROPFIND") && url.ends_with('/') {
             return WebSyncPhase::CheckingStorage;
         }
-        let path = request_path(url);
+        // A folder on another server can have any name, such as `users`.
+        let Some(path) = url.strip_prefix(&zn_sync::websync::client::api_base()).filter(|rest| rest.starts_with('/')) else {
+            return WebSyncPhase::Files;
+        };
+        let path = path.split(['?', '#']).next().unwrap_or("");
         let mut segments = path.split('/').filter(|s| !s.is_empty());
         match segments.next() {
             Some("keys") => WebSyncPhase::CheckingAccount,
@@ -655,7 +642,7 @@ mod native {
         db: &dyn SqlBackend,
         http: &dyn HttpBackend,
         tx: &mpsc::Sender<Msg>,
-    ) -> Result<WebSyncReport, WebSyncError> {
+    ) -> Result<FullSyncSummary, WebSyncError> {
         if state_value(db, "mode").as_deref() == Some("off") {
             return Err(WebSyncError::new(
                 WebSyncErrorKind::TurnedOff,
@@ -681,10 +668,7 @@ mod native {
                 "Sync stopped",
                 None,
             )),
-            Ok(summary) => Ok(WebSyncReport {
-                summary,
-                webdav_warning: tracked.webdav_warning(),
-            }),
+            Ok(summary) => Ok(summary),
             Err(error) => Err(tracked.explain(&error)),
         }
     }
@@ -694,7 +678,7 @@ mod native {
         job: &Job,
         hook: Option<&(dyn HttpBackend + Send + Sync)>,
         tx: &mpsc::Sender<Msg>,
-    ) -> Result<WebSyncReport, WebSyncError> {
+    ) -> Result<FullSyncSummary, WebSyncError> {
         let _ = tx.send(Msg::Progress(WebSyncProgress::new(WebSyncPhase::Starting, 0)));
         let db = RusqliteBackend::open_existing(&job.db_path)
             .map_err(|e| WebSyncError::failed("Could not open your library for syncing", e))?;
@@ -861,7 +845,7 @@ mod native {
             &mut self,
             generation: u64,
             db_path: String,
-            result: Result<WebSyncReport, WebSyncError>,
+            result: Result<FullSyncSummary, WebSyncError>,
             cx: &mut Context<Self>,
         ) {
             if generation != self.web_sync.generation {
@@ -875,10 +859,7 @@ mod native {
             let same_library = self.db_path == db_path;
 
             match result {
-                Ok(WebSyncReport {
-                    summary,
-                    webdav_warning,
-                }) => {
+                Ok(summary) => {
                     let text = describe_summary(&summary);
                     let has_conflicts = !summary.conflicts.is_empty();
                     self.web_sync.last_error = None;
@@ -905,17 +886,21 @@ mod native {
                     } else {
                         self.sync_status = status_before.unwrap_or(SyncState::Idle);
                     }
+                    let webdav_error = summary.webdav_error.clone();
                     self.web_sync.last_summary = Some(summary);
-                    let details = match webdav_warning {
-                        Some(warning) => format!(
-                            "{text}. Your WebDAV server did not answer the check ({warning})."
+                    let (title, details) = match &webdav_error {
+                        Some(error) => (
+                            "Library synced, but not all attachment files",
+                            format!("{text}. Attachment files: {error}."),
                         ),
-                        None => text,
+                        None => ("Library synced", text),
                     };
                     self.toast(
-                        "Library synced",
+                        title,
                         Some(details),
-                        if has_conflicts {
+                        if webdav_error.is_some() {
+                            ToastKind::Error
+                        } else if has_conflicts {
                             ToastKind::Info
                         } else {
                             ToastKind::Success
@@ -1029,7 +1014,10 @@ mod native {
                 ("GET", format!("{api}/users/42/items/ABCD1234/file"), WebSyncPhase::Files),
                 ("POST", format!("{api}/users/42/items/ABCD1234/file"), WebSyncPhase::Files),
                 ("POST", "https://files.example.com/upload".to_owned(), WebSyncPhase::Files),
-                ("OPTIONS", "https://dav.example.com/zotero/".to_owned(), WebSyncPhase::CheckingStorage),
+                ("PROPFIND", "https://dav.example.com/zotero/".to_owned(), WebSyncPhase::CheckingStorage),
+                ("PROPFIND", "https://dav.example.com/zotero/A.zip".to_owned(), WebSyncPhase::Files),
+                ("GET", "https://dav.example.com/users/ada/zotero/A.zip".to_owned(), WebSyncPhase::Files),
+                ("PUT", "https://dav.example.com/groups/zotero/A.zip".to_owned(), WebSyncPhase::Files),
             ];
             for (method, url, want) in cases {
                 assert_eq!(classify_request(method, &url), want, "{method} {url}");
@@ -1181,12 +1169,12 @@ mod native {
             });
             let (tx, rx) = mpsc::channel();
 
-            let report = run_sync(&job(), &db, &http, &tx).expect("the sync finishes");
+            let summary = run_sync(&job(), &db, &http, &tx).expect("the sync finishes");
 
-            assert_eq!(report.summary.pulled_items, 0);
-            assert_eq!(report.summary.pushed_items, 0);
-            assert!(report.webdav_warning.is_none());
-            assert_eq!(describe_summary(&report.summary), "Your library is up to date");
+            assert_eq!(summary.pulled_items, 0);
+            assert_eq!(summary.pushed_items, 0);
+            assert_eq!(summary.webdav_error, None);
+            assert_eq!(describe_summary(&summary), "Your library is up to date");
             let seen = phases(&rx);
             assert_eq!(seen.first(), Some(&WebSyncPhase::CheckingAccount));
             assert!(seen.contains(&WebSyncPhase::Receiving), "phases: {seen:?}");

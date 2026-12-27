@@ -1224,9 +1224,9 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         id: "sync.webdav",
         section: SectionId::Sync,
         group: Some("File Storage"),
-        label: "WebDAV attachment sync",
-        description: Some("Optional WebDAV server for storing synced PDF attachments outside Zotero storage."),
-        keywords: &["webdav", "storage", "attachments", "pdf", "cloud", "sync", "test"],
+        label: "Where attachment files are kept",
+        description: Some("The files of My Library can be kept on your own WebDAV server, such as Nextcloud, in the same way as in Zotero. Everything else still syncs with zotero.org, and so do the files of group libraries."),
+        keywords: &["webdav", "nextcloud", "owncloud", "storage", "attachments", "pdf", "cloud", "sync", "test"],
     },
     SettingMeta {
         id: "sync.engine",

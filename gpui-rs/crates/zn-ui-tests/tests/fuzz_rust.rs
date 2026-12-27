@@ -25,6 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hayro::hayro_syntax::Pdf;
 use serde_json::{json, Value};
 use zn_test_fixtures::fuzz::{self, Rng64};
+use zn_base::error::CoreResult;
+use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 use zn_cite::{
     hayagriva_clear_cache, hayagriva_format_doc_json, hayagriva_format_json, hayagriva_preview_json,
 };
@@ -39,6 +41,7 @@ use zn_notes::{
     note_plain_text_and_title,
 };
 use zn_pdf_annot::{read_pdf_annotations_json, write_pdf_annotations_json};
+use zn_sync::websync::webdav::{FileProperties, WebDavStorage};
 use zn_sync::websync::zip::{write_zip, ZipWriteEntry};
 #[cfg(not(target_arch = "wasm32"))]
 use zn_ui_reader::pdf_engine::{rasterize_first_page_thumb, rasterize_first_page_thumb_from_path};
@@ -552,6 +555,142 @@ fn fuzz_sync_http_date_parser_stays_in_range() {
         let date = if rng.gen_usize(4) == 0 { rng.mutate_utf8(&date, 60) } else { date };
         if let Some(ms) = parse_http_or_iso_date_ms(&date) {
             assert!((MIN_MS..=MAX_MS).contains(&ms), "{date:?} parsed to out-of-range {ms}");
+        }
+    });
+}
+
+/// A WebDAV server that gives the same answer to every request and keeps what is written.
+struct FixedWebDav {
+    status: u16,
+    body: Vec<u8>,
+    written: std::sync::Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl FixedWebDav {
+    fn new(status: u16, body: Vec<u8>) -> Self {
+        Self { status, body, written: Default::default() }
+    }
+}
+
+impl HttpBackend for FixedWebDav {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        let (status, body) = if req.method == "PUT" {
+            let name = req.url.rsplit('/').next().unwrap_or_default().to_owned();
+            self.written.lock().unwrap().insert(name, req.body.unwrap_or_default());
+            (201, Vec::new())
+        } else if req.method == "DELETE" {
+            (204, Vec::new())
+        } else {
+            (self.status, self.body.clone())
+        };
+        Ok(HttpResponse { status, headers: Default::default(), body })
+    }
+}
+
+fn is_attachment_key(key: &str) -> bool {
+    key.len() == 8 && key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// The folder listing finds exactly the attachments with both files, however the server writes its
+/// XML, and never reports a key that the answer does not contain.
+#[test]
+fn fuzz_webdav_folder_listing() {
+    const KEY_CHARS: &[u8] = b"23456789ABCDEFGHIJKLMNPQRSTUVWXYZ";
+    const FOLDERS: &[&str] =
+        &["/zotero/", "/remote.php/dav/files/ada/zotero/", "https://dav.example.org/a%20b/zotero/", "/ABCD2345/zotero/"];
+    let storage = WebDavStorage::new("https://dav.example.org", "ada", "s3cret").unwrap();
+
+    run_fuzz_target("fuzz_webdav_folder_listing", |rng, _| {
+        let prefix = *rng.choose(&["", "d:", "D:", "lp1:"]);
+        let folder = *rng.choose(FOLDERS);
+        let space = *rng.choose(&["", "\n", "\r\n  "]);
+        let mut complete = HashSet::new();
+        let mut names = vec![String::new()];
+        for _ in 0..rng.gen_usize(12) {
+            let key: String = (0..8).map(|_| char::from(*rng.choose(KEY_CHARS))).collect();
+            let (zip, prop) = (rng.gen_bool(), rng.gen_bool());
+            if zip {
+                names.push(format!("{key}.zip"));
+            }
+            if prop {
+                names.push(format!("{key}.prop"));
+            }
+            // Names that only look like an attachment.
+            match rng.gen_usize(5) {
+                0 => names.push(format!("{}.zip", key.to_lowercase())),
+                1 => names.push(format!("{key}.zip.part")),
+                2 => names.push(format!("X{key}.prop")),
+                _ => {}
+            }
+            if zip && prop {
+                complete.insert(key);
+            }
+        }
+        // The order of the files is up to the server.
+        for i in (1..names.len()).rev() {
+            names.swap(i, rng.gen_usize(i + 1));
+        }
+        let mut xml = format!("<?xml version=\"1.0\"?>{space}<{prefix}multistatus>{space}");
+        for name in &names {
+            xml.push_str(&format!(
+                "<{prefix}response>{space}<{prefix}href>{folder}{name}</{prefix}href>{space}\
+                 <{prefix}propstat><{prefix}status>HTTP/1.1 200 OK</{prefix}status></{prefix}propstat>{space}\
+                 </{prefix}response>{space}"
+            ));
+        }
+        xml.push_str(&format!("</{prefix}multistatus>"));
+        let found = storage.stored_keys(&FixedWebDav::new(207, xml.clone().into_bytes())).unwrap();
+        assert_eq!(found, complete, "{xml}");
+
+        let broken = if rng.gen_bool() {
+            rng.mutate_bytes(xml.as_bytes(), xml.len() + 64)
+        } else {
+            rng.gen_bytes(400)
+        };
+        let contains = |part: String| broken.windows(part.len()).any(|w| w == part.as_bytes());
+        for key in storage.stored_keys(&FixedWebDav::new(207, broken.clone())).unwrap() {
+            assert!(is_attachment_key(&key), "{key:?} is not a key");
+            assert!(contains(format!("/{key}.zip<")) && contains(format!("/{key}.prop<")), "{key}");
+        }
+    });
+}
+
+/// A `.prop` file reads back as it was written, and a damaged one gives usable values or none.
+#[test]
+fn fuzz_webdav_prop_file() {
+    // The largest time that a `.prop` file can hold: 13 digits of milliseconds.
+    const MAX_MTIME: u64 = 9_999_999_999_999;
+    let storage = WebDavStorage::new("https://dav.example.org", "ada", "s3cret").unwrap();
+
+    run_fuzz_target("fuzz_webdav_prop_file", |rng, _| {
+        let written = FileProperties {
+            mtime: (rng.next_u64() % (MAX_MTIME + 1)) as i64,
+            md5: rng.gen_bool().then(|| format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64())),
+        };
+        let server = FixedWebDav::new(404, Vec::new());
+        storage.upload(&server, "ABCD2345", b"zip".to_vec(), &written).unwrap();
+        let prop = server.written.lock().unwrap()["ABCD2345.prop"].clone();
+        let read = |body: Vec<u8>| {
+            storage.properties(&FixedWebDav::new(200, body), "ABCD2345").unwrap()
+        };
+        assert_eq!(read(prop.clone()), Some(written));
+
+        let broken = match rng.gen_usize(4) {
+            0 => rng.gen_bytes(200),
+            1 => rng.gen_mixed_utf8(30).into_bytes(),
+            // Very old versions of Zotero wrote only the time, in seconds.
+            2 => rng.mutate_bytes(b"1798357024", 40),
+            _ => rng.mutate_bytes(&prop, 300),
+        };
+        let shown = String::from_utf8_lossy(&broken).into_owned();
+        if let Some(found) = read(broken) {
+            assert!((0..=MAX_MTIME as i64).contains(&found.mtime), "{shown:?}: {found:?}");
+            if let Some(md5) = &found.md5 {
+                assert!(
+                    md5.len() == 32 && md5.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                    "{shown:?}: {found:?}"
+                );
+            }
         }
     });
 }

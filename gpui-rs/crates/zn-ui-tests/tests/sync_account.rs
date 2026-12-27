@@ -16,7 +16,8 @@ use zn_gpui_app::ZincApp;
 use zn_base::traits::{HttpBackend, HttpRequest, HttpResponse};
 use zn_services::ZoteroSyncConfig;
 use zn_ui_state::{
-    ActiveDialog, AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFilesMode,
+    ActiveDialog, AppState, MemoryZoteroKeyStore, SyncConflictChoice, SyncFileStorage,
+    SyncFilesMode, WebDavCheck,
     ZoteroKeyStore as _,
 };
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
@@ -383,6 +384,224 @@ fn another_account_needs_the_switch_step(cx: &mut TestAppContext) {
     assert!(!account.other_account);
     assert!(account.error.is_none());
     assert_eq!(store.value().as_deref(), Some("second-account-key"));
+}
+
+/// A WebDAV server whose `zotero` folder is missing until it is created. It accepts ada / s3cret.
+fn start_webdav() -> (String, Arc<Mutex<Vec<String>>>) {
+    /// ada:s3cret
+    const ADA: &str = "Basic YWRhOnMzY3JldA==";
+
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind loopback server");
+    let port = server.server_addr().to_ip().expect("ip address").port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        let mut folder = false;
+        let mut files = std::collections::BTreeMap::new();
+        while let Ok(mut request) = server.recv() {
+            let method = request.method().to_string();
+            let url = request.url().to_owned();
+            log.lock().unwrap().push(format!("{method} {url}"));
+            let login = request.headers().iter().find(|h| h.field.equiv("Authorization"));
+            let (status, body) = if login.map(|h| h.value.as_str()) != Some(ADA) {
+                (401, String::new())
+            } else {
+                match method.as_str() {
+                    "PROPFIND" if url == "/dav/" || (folder && url == "/dav/zotero/") => {
+                        (207, "<multistatus xmlns='DAV:'/>".to_owned())
+                    }
+                    "MKCOL" if url == "/dav/zotero/" => {
+                        folder = true;
+                        (201, String::new())
+                    }
+                    "PUT" if folder => {
+                        let mut body = String::new();
+                        request.as_reader().read_to_string(&mut body).expect("body");
+                        files.insert(url, body);
+                        (201, String::new())
+                    }
+                    "GET" if files.contains_key(&url) => (200, files[&url].clone()),
+                    "DELETE" if files.remove(&url).is_some() => (204, String::new()),
+                    _ => (404, String::new()),
+                }
+            };
+            let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(status));
+        }
+    });
+    (format!("http://127.0.0.1:{port}/dav"), seen)
+}
+
+fn webdav_check(cx: &mut TestAppContext, state: &Entity<AppState>) -> WebDavCheck {
+    for _ in 0..300 {
+        cx.run_until_parked();
+        let check = cx.read(|cx| state.read(cx).zotero_sync_account().webdav_check);
+        if check != WebDavCheck::Checking {
+            return check;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the WebDAV check did not finish");
+}
+
+/// The server is saved and really checked, its folder can be created, the password goes to its own
+/// store and never to the settings file, and a sync uses all of it only while WebDAV is chosen.
+#[gpui::test]
+fn webdav_server_is_checked_saved_and_used(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-webdav").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let server = KeysServer::start(Vec::new());
+    let state = open_state(cx, &fixture, &Arc::default(), &server);
+    let passwords = Arc::new(MemoryZoteroKeyStore::new(None));
+    state.update(cx, |st, _| st.set_webdav_password_store(passwords.clone()));
+    let (address, seen) = start_webdav();
+    let save = |cx: &mut TestAppContext, address: &str, user: &str, password: &str| {
+        state.update(cx, |st, cx| st.save_webdav_server(address, user, password, cx));
+        webdav_check(cx, &state)
+    };
+    let failed = |check| match check {
+        WebDavCheck::Failed(message) => message,
+        other => panic!("expected a failure, got {other:?}"),
+    };
+
+    // Nothing is sent before everything is filled in.
+    assert!(failed(save(cx, "", "ada", "x")).contains("address"));
+    assert!(failed(save(cx, &address, " ", "x")).contains("user name"));
+    assert!(failed(save(cx, &address, "ada", "")).contains("password"));
+    assert!(seen.lock().unwrap().is_empty());
+
+    assert!(failed(save(cx, &address, "ada", "wrong")).contains("user name or password"));
+    let missing = save(cx, &address, "ada", "s3cret");
+    assert_eq!(missing, WebDavCheck::FolderMissing(format!("{address}/zotero/")));
+    state.update(cx, |st, cx| st.create_webdav_folder(cx));
+    assert_eq!(webdav_check(cx, &state), WebDavCheck::Works);
+
+    // The saved password is used again for the same server, and for no other server or user.
+    let is_saved = |cx: &mut TestAppContext, address: &str, user: &str| {
+        cx.read(|cx| state.read(cx).is_saved_webdav_server(address, user))
+    };
+    assert!(is_saved(cx, &format!("{address}/"), " ada "));
+    assert!(!is_saved(cx, &address, "eve"));
+    assert!(!is_saved(cx, "https://other.invalid/dav", "ada"));
+    assert!(!is_saved(cx, "", ""));
+    assert_eq!(save(cx, &format!("{address}/"), "ada", ""), WebDavCheck::Works);
+    let requests = seen.lock().unwrap().len();
+    assert!(failed(save(cx, &address, "eve", "")).contains("password"));
+    assert!(failed(save(cx, "https://other.invalid/dav", "ada", "")).contains("password"));
+    assert_eq!(seen.lock().unwrap().len(), requests);
+
+    // zotero.org stays the storage until WebDAV is chosen.
+    let config = |cx: &mut TestAppContext| cx.read(|cx| state.read(cx).web_sync_config("key"));
+    assert_eq!(config(cx).webdav_url, None);
+    assert_eq!(config(cx).webdav_pass, None);
+    state.update(cx, |st, cx| st.set_zotero_sync_file_storage(SyncFileStorage::WebDav, cx));
+    let used = config(cx);
+    assert_eq!(used.webdav_url, Some(format!("{address}/")));
+    assert_eq!(used.webdav_user.as_deref(), Some("ada"));
+    assert_eq!(used.webdav_pass.as_deref(), Some("s3cret"));
+
+    assert_eq!(passwords.value().as_deref(), Some("s3cret"));
+    let saved = saved_account(&fixture);
+    assert!(saved.contains("webdav") && !saved.contains("s3cret"), "{saved}");
+
+    // A restart keeps the choice and the server.
+    let again = open_state(cx, &fixture, &Arc::default(), &server);
+    let settings = cx.read(|cx| again.read(cx).zotero_sync_account().settings);
+    assert_eq!(settings.file_storage, SyncFileStorage::WebDav);
+    assert_eq!(settings.webdav_url, format!("{address}/"));
+
+    // Removing the server forgets the password too, and does not fall back to zotero.org.
+    state.update(cx, |st, cx| st.remove_webdav_server(cx));
+    assert_eq!(passwords.value(), None);
+    assert!(!saved_account(&fixture).contains(&address));
+    assert!(!is_saved(cx, &address, "ada"));
+    assert_eq!(webdav_check(cx, &state), WebDavCheck::NotChecked);
+    assert_eq!(config(cx).webdav_url.as_deref(), Some(""));
+}
+
+/// Settings > Sync: a WebDAV server is chosen with a click, filled in with the keyboard alone, and
+/// its folder is created and the server removed with clicks.
+#[gpui::test]
+fn a_webdav_server_is_set_up_with_clicks_and_keys(cx: &mut TestAppContext) {
+    let fixture = TempLibraryFixture::empty("sync-webdav-settings").expect("fixture");
+    let _env = EnvIsolationGuard::enter(Some(&fixture));
+    let (address, seen) = start_webdav();
+    let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
+        .expect("open the throwaway library");
+    // The password is kept in memory: the real system keychain is never read or written.
+    let passwords = Arc::new(MemoryZoteroKeyStore::new(None));
+    app.set_webdav_password_store(passwords.clone());
+    app.suppress_startup_connector_prompt();
+    cx.update(|cx| cx.set_global(app.build_theme_tokens()));
+    let state = cx.update(|cx| cx.new(|_| app));
+    let shown = state.clone();
+    let (_, cx) = cx.add_window_view(move |_, cx| ZincApp::new(shown, cx));
+    cx.simulate_resize(size(px(1400.), px(1000.)));
+    state.update(cx, |st, cx| {
+        st.open_settings(Some("sync"), cx);
+    });
+    let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        cx.run_until_parked();
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not shown"))
+        };
+        // Scroll the row into the middle of the window, as a person would.
+        let middle = gpui::point(px(700.), px(500.));
+        let away = middle.y - shown(cx).center().y;
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: middle,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), away)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let button = shown(cx);
+        assert!(button.top() > px(0.) && button.bottom() < px(1000.), "{selector} is out of view");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    let settings = |cx: &mut gpui::VisualTestContext| {
+        cx.read(|cx| state.read(cx).zotero_sync_account().settings)
+    };
+
+    // The fields belong to WebDAV and are hidden while the files are kept on zotero.org.
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-sync-webdav-save").is_none());
+    click(cx, "settings-sync-file-storage-1");
+    assert_eq!(settings(cx).file_storage, SyncFileStorage::WebDav);
+    assert!(cx.debug_bounds("settings-sync-webdav-remove").is_none(), "there is no server yet");
+
+    // Tab goes from the choice through the three fields to the button, and Enter presses it.
+    for text in [address.as_str(), "ada", "s3cret"] {
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input(text);
+    }
+    assert!(seen.lock().unwrap().is_empty(), "typing sends nothing");
+    cx.simulate_keystrokes("tab enter");
+    // A button is pressed when the key goes up again.
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("enter").unwrap() });
+    assert_eq!(webdav_check(cx, &state), WebDavCheck::FolderMissing(format!("{address}/zotero/")));
+    assert_eq!(settings(cx).webdav_url, address);
+    assert_eq!(settings(cx).webdav_user, "ada");
+    assert_eq!(passwords.value().as_deref(), Some("s3cret"));
+
+    click(cx, "settings-sync-webdav-create");
+    assert_eq!(webdav_check(cx, &state), WebDavCheck::Works);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-sync-webdav-create").is_none(), "the folder exists now");
+
+    // The password field was emptied, and the saved password is used for the same server.
+    click(cx, "settings-sync-webdav-save");
+    assert_eq!(webdav_check(cx, &state), WebDavCheck::Works);
+
+    click(cx, "settings-sync-webdav-remove");
+    assert_eq!(passwords.value(), None);
+    assert_eq!(settings(cx).webdav_url, "");
+    assert_eq!(settings(cx).file_storage, SyncFileStorage::WebDav);
+    assert!(cx.debug_bounds("settings-sync-webdav-remove").is_none());
+    // The fields are empty too: nothing is left to send.
+    let requests = seen.lock().unwrap().len();
+    click(cx, "settings-sync-webdav-save");
+    assert!(matches!(webdav_check(cx, &state), WebDavCheck::Failed(why) if why.contains("address")));
+    assert_eq!(seen.lock().unwrap().len(), requests);
 }
 
 /// Stands in for zotero.org and holds back every answer from the items on until the test allows it.

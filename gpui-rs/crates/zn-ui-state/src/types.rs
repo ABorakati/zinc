@@ -483,7 +483,6 @@ pub struct ServiceStatus {
     pub citeproc_ready: bool,
     pub wasmtime_ready: bool,
     pub zotero_username: Option<String>,
-    pub webdav_url: Option<String>,
 }
 
 /// Live snapshot of Zinc's web-capture pipeline for Settings > Plugins:

@@ -197,6 +197,7 @@ How to use these is explained in [Sync](sync.md). Rows for the local Zotero sour
 | zotero.org account | Paste a zotero.org API key and click **Connect** (or **Replace key**); **Remove key** forgets it. The key is kept in the system's secret store, never in the library. | No key |
 | Send changes to zotero.org | Off: zotero.org's changes are read in, nothing is sent. On: edits made here are uploaded. | On |
 | Attachment files | Whether the files of attachments follow along. Attachment metadata always syncs. | Don't sync files, **Download only**, Download and upload |
+| Where attachment files are kept | zotero.org, or your own WebDAV server: address, user name, password, **Save and test**, **Create folder** when the server has no `zotero` folder yet, and **Remove server** to forget the server and its password. The password is kept in the system's secret store. Files of group libraries stay on zotero.org. | **zotero.org**, WebDAV server |
 | zotero.org status | Last sync time, changes waiting to send, conflicts, any back-off or error, and a **Sync now** button. | |
 | Online-only files | Attachment files that are on zotero.org but not on this computer. Buttons: **Check online-only files**, **Download missing files**. Check before removing files from zotero.org's storage. | |
 | Sync automatically | Not available yet. | |

@@ -7,4 +7,6 @@ pub mod pull;
 pub mod push;
 pub mod service;
 pub mod state;
+pub mod webdav;
+pub mod webdav_files;
 pub mod zip;

@@ -1943,6 +1943,7 @@ impl SettingsView {
             | "sync.account.files"
             | "sync.account.push"
             | "sync.account.auto"
+            | "sync.webdav"
             | "sync.account.fulltext" => crate::sync_section::render_row(
                 self, &state, meta, last, snap, theme, cx,
             ),
@@ -2035,121 +2036,6 @@ impl SettingsView {
                 )
                 .into_any_element();
                 setting_row(meta.label, meta.description, last, ctrl, theme)
-            }
-            "sync.webdav" => {
-                let webdav = snap
-                    .service_status
-                    .webdav_url
-                    .as_deref()
-                    .filter(|u| !u.trim().is_empty())
-                    .map(str::to_owned);
-                let (test_label, test_tone) = match &self.webdav_test_state {
-                    WebDavTestState::Ok(msg) => (msg.clone(), BadgeTone::Success),
-                    WebDavTestState::Error(msg) => (msg.clone(), BadgeTone::Error),
-                    WebDavTestState::Untested => {
-                        if webdav.is_some() {
-                            ("Configured · Untested".to_owned(), BadgeTone::Primary)
-                        } else {
-                            ("Not configured".to_owned(), BadgeTone::Muted)
-                        }
-                    }
-                };
-                let webdav_for_test = webdav.clone();
-                let ctrl = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.))
-                            .rounded(px(theme.radius_md))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.muted)
-                            .px(px(12.))
-                            .py(px(8.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(icon("server", 14., theme.muted_foreground))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .font_family(if webdav.is_some() {
-                                                theme.font_mono.clone()
-                                            } else {
-                                                theme.font_sans.clone()
-                                            })
-                                            .text_size(px(12. * theme.scale))
-                                            .text_color(if webdav.is_some() {
-                                                theme.foreground
-                                            } else {
-                                                theme.muted_foreground
-                                            })
-                                            .child(
-                                                webdav
-                                                    .as_deref()
-                                                    .unwrap_or(
-                                                        "Not configured — using Zotero file storage",
-                                                    )
-                                                    .to_owned(),
-                                            ),
-                                    ),
-                            )
-                            .child(status_badge(test_label, test_tone, theme)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                button(
-                                    "settings-sync-webdav-test",
-                                    "Test WebDAV",
-                                    Some("shield-check"),
-                                    ButtonVariant::Outline,
-                                    26.,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.test_webdav_connection(webdav_for_test.as_deref(), cx);
-                                })),
-                            )
-                            .child(
-                                button(
-                                    "settings-sync-webdav-config",
-                                    "Configure…",
-                                    None,
-                                    ButtonVariant::Outline,
-                                    26.,
-                                    theme,
-                                )
-                                .on_click(move |_ev, _window, cx| {
-                                    state.update(cx, |s, cx| {
-                                        s.open_dialog = Some(ActiveDialog::ZoteroSignIn);
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                    )
-                    .into_any_element();
-                setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "sync.engine" => {
                 let ctrl = div()

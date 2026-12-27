@@ -207,7 +207,12 @@ impl UreqHttpBackend {
     ///   sync expectations); positive values follow up to `max_redirects` redirects.
     /// - `default_timeout`: fallback global timeout when `HttpRequest.timeout_ms` is `None`.
     pub fn new(max_redirects: u32, default_timeout: Duration) -> Self {
+        Self::with_methods(max_redirects, default_timeout, false)
+    }
+
+    fn with_methods(max_redirects: u32, default_timeout: Duration, webdav_methods: bool) -> Self {
         let config = Agent::config_builder()
+            .allow_non_standard_methods(webdav_methods)
             .http_status_as_error(false)
             .max_redirects(max_redirects)
             .max_redirects_will_error(false)
@@ -255,11 +260,12 @@ impl UreqHttpBackend {
     }
 
     /// Create a backend configured for Zotero Web API v3 (manual redirect handling).
-    /// Also used for the attachment files, so it accepts large answers.
+    /// Also used for the attachment files, on zotero.org or a WebDAV server, so it accepts large
+    /// answers and sends WebDAV's methods.
     pub fn zotero_api() -> Self {
         Self {
             max_body_bytes: MAX_SYNC_BODY_BYTES,
-            ..Self::new(0, Duration::from_secs(30))
+            ..Self::with_methods(0, Duration::from_secs(30), true)
         }
         .with_silence_limit(SYNC_SILENCE_LIMIT)
     }
