@@ -1058,14 +1058,14 @@ pub fn render_header(
         .child(header_scrollbar)
 }
 
-/// Keeps `pointer_on_preview`. A tap on a touch screen comes without a mouse move, so presses count too. It compares
-/// positions, so the buttons also stay while the pointer is on the scrollbar.
+/// Keeps `pointer_on_preview`. A tap on a touch screen comes without a mouse move, so presses count too. The
+/// hitbox also counts below the scrollbar, so the buttons stay there, but not below a dialog.
 fn preview_pointer_probe(view: &ItemPaneView, cx: &mut Context<ItemPaneView>) -> impl IntoElement {
     let on_preview = Rc::clone(&view.pointer_on_preview);
     let weak = cx.entity().downgrade();
     canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
             let tell: Rc<dyn Fn(bool, &mut App)> = Rc::new(move |over, cx| {
                 if on_preview.replace(over) != over {
                     let _ = weak.update(cx, |_, cx| cx.notify());
@@ -1073,17 +1073,18 @@ fn preview_pointer_probe(view: &ItemPaneView, cx: &mut Context<ItemPaneView>) ->
             });
             window.on_mouse_event({
                 let tell = Rc::clone(&tell);
-                move |ev: &MouseMoveEvent, phase, _, cx| {
+                let hitbox = hitbox.clone();
+                move |_: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        tell(bounds.contains(&ev.position), cx);
+                        tell(hitbox.should_handle_scroll(window), cx);
                     }
                 }
             });
             window.on_mouse_event({
                 let tell = Rc::clone(&tell);
-                move |ev: &MouseDownEvent, phase, _, cx| {
+                move |_: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        tell(bounds.contains(&ev.position), cx);
+                        tell(hitbox.should_handle_scroll(window), cx);
                     }
                 }
             });
@@ -1238,7 +1239,7 @@ fn render_header_preview_stage(
                                 .tooltip(text_tooltip("Double-click to open in Reader"))
                                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                                     cx.stop_propagation();
-                                    if ev.click_count() < 2 {
+                                    if ev.click_count() != 2 {
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
@@ -1595,7 +1596,7 @@ fn render_header_preview_stage(
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         cx.stop_propagation();
                                         if !this.header_preview_expanded {
-                                            this.expand_preview(cx);
+                                            this.click_top_pane(cx);
                                             return;
                                         }
                                         this.state.update(cx, |s, cx| {
@@ -1739,7 +1740,7 @@ fn render_header_preview_stage(
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _window, cx| {
                             cx.stop_propagation();
-                            if ev.click_count() < 2 {
+                            if ev.click_count() != 2 {
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
@@ -2389,6 +2390,7 @@ pub fn render_header_splitter(
                                 this.rendered_header_h.get().max(HEADER_MIN_H)
                             };
                             down_drag.set(Some((start_y, base_h)));
+                            this.header_splitter_moved.set(false);
                             cx.notify();
                         });
                     }
@@ -2407,6 +2409,10 @@ pub fn render_header_splitter(
                     if ev.dragging() {
                         let cur_y = f32::from(ev.position.y);
                         let _ = move_view.update(cx, |this, cx| {
+                            if !this.header_splitter_moved.get() && (cur_y - start_y).abs() < 2. {
+                                return;
+                            }
+                            this.header_splitter_moved.set(true);
                             this.set_header_height_from_drag(start_h + (cur_y - start_y), cx);
                         });
                         cx.stop_propagation();

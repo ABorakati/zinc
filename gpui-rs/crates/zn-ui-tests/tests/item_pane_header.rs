@@ -689,11 +689,23 @@ fn open_pdf_item_rig<'a>(
     width: f32,
     height: f32,
 ) -> Rig<'a> {
+    pdf_item_rig(cx, label, width, height, true)
+}
+
+fn pdf_item_rig<'a>(
+    cx: &'a mut TestAppContext,
+    label: &str,
+    width: f32,
+    height: f32,
+    file_exists: bool,
+) -> Rig<'a> {
     let fixture = TempLibraryFixture::empty(label).expect("empty fixture");
     let pdf_dir = fixture.dir.join("linked-files");
     fs::create_dir_all(&pdf_dir).expect("create linked-files dir");
     let pdf_path = pdf_dir.join("five_pages.pdf");
-    fs::write(&pdf_path, make_pdf(5)).expect("write five_pages.pdf");
+    if file_exists {
+        fs::write(&pdf_path, make_pdf(5)).expect("write five_pages.pdf");
+    }
     let pdf_path_str = pdf_path.to_string_lossy().into_owned();
 
     {
@@ -2190,4 +2202,83 @@ fn the_fit_button_gives_the_page_the_height_it_needs(cx: &mut TestAppContext) {
     r.resize_window(512.0, 650.0);
     assert!(height(&r) < fitted);
     assert!(!fit(&mut r));
+}
+
+#[gpui::test]
+fn a_click_on_the_card_of_a_missing_pdf_does_not_choose_a_height(cx: &mut TestAppContext) {
+    let mut r = pdf_item_rig(cx, "header-missing-pdf", 512.0, 1100.0, false);
+    let expanded = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+    r.click("ip-scroll-body");
+    assert!(!expanded(&r));
+    r.click("ip-header-preview");
+    assert!(expanded(&r));
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).itempane_header_height), None);
+    r.click("ip-scroll-body");
+    assert!(!expanded(&r), "a click below still makes it small");
+}
+
+#[gpui::test]
+fn a_click_on_the_splitter_does_not_choose_a_height(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-splitter-click", 512.0, 1100.0);
+    let at = r.cx.debug_bounds("ip-header-splitter").expect("splitter").center();
+    let chosen = |r: &Rig| r.cx.read(|cx| r.state.read(cx).itempane_header_height);
+    for (dy, is_chosen) in [(0.0, false), (1.0, false), (40.0, true)] {
+        let to = point(at.x, at.y + px(dy));
+        r.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        r.cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+        r.cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        r.settle_window();
+        assert_eq!(chosen(&r).is_some(), is_chosen, "moved by {dy} px");
+    }
+}
+
+#[gpui::test]
+fn the_page_is_not_fitted_while_the_title_is_edited(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-fit-title-edit", 512.0, 1100.0);
+    let height = |r: &Rig| r.cx.read(|cx| r.view.read(cx).test_header_height());
+    let v = r.view.clone();
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("header:title", "Title", window, cx)));
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    r.hover_preview();
+    assert!(r.cx.debug_bounds("ip-header-preview-fit").is_none());
+    let before = height(&r);
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_preview(cx)));
+    for _ in 0..6 {
+        r.settle_window();
+    }
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).editing_field.clone()).as_deref(), Some("header:title"));
+    assert!(height(&r) <= before.max(HEADER_DEFAULT_EXPANDED_H) + 1.0, "{} after {before}", height(&r));
+}
+
+#[gpui::test]
+fn a_reset_ends_a_fit_that_has_not_finished(cx: &mut TestAppContext) {
+    let mut r = open_pdf_item_rig(cx, "header-fit-reset", 512.0, 1100.0);
+    let v = r.view.clone();
+    r.cx.update(|window, cx| v.update(cx, |v, cx| v.test_begin_field_edit("header:title", "Title", window, cx)));
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    // The fit waits for the end of the edit.
+    let v = r.view.clone();
+    r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_preview(cx)));
+    for _ in 0..6 {
+        r.settle_window();
+    }
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_height = None;
+        cx.notify();
+    });
+    r.settle_window();
+    r.state.update(r.cx, |s, cx| {
+        s.editing_field = None;
+        cx.notify();
+    });
+    for _ in 0..6 {
+        r.settle_window();
+    }
+    assert_eq!(r.cx.read(|cx| r.view.read(cx).test_header_height()), HEADER_DEFAULT_EXPANDED_H);
+    assert_eq!(r.cx.read(|cx| r.state.read(cx).itempane_header_height), None);
 }

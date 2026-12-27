@@ -179,6 +179,8 @@ pub struct ItemPaneView {
     pub(crate) header_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub(crate) pane_size: Rc<Cell<(f32, f32)>>,
     pub(crate) header_splitter_drag: Rc<Cell<Option<(f32, f32)>>>,
+    /// The pointer has moved by 2 px or more since the press on the splitter. A mere click changes nothing.
+    pub(crate) header_splitter_moved: Rc<Cell<bool>>,
     pub(crate) header_preview_page: usize,
     pub(crate) header_preview_expanded: bool,
     pub(crate) header_preview_scroll: ScrollHandle,
@@ -448,6 +450,7 @@ impl ItemPaneView {
             header_scrollbar_bounds: Rc::new(RefCell::new(None)),
             pane_size: Rc::new(Cell::new((init_pane_w, 760.0))),
             header_splitter_drag: Rc::new(Cell::new(None)),
+            header_splitter_moved: Rc::new(Cell::new(false)),
             header_preview_page: 0,
             header_preview_expanded: init_header_expanded,
             header_preview_scroll: ScrollHandle::new(),
@@ -571,6 +574,7 @@ impl ItemPaneView {
             self.header_authors_expanded = false;
             self.last_header_mode = cur_mode;
             self.header_fit_page = 0;
+            self.pointer_on_preview.set(false);
             self.apply_header_size_to_next_item(cx);
             self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
             self.panel_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -618,7 +622,6 @@ impl ItemPaneView {
             }
             // "Reset layout" and the default size in Settings also give up a chosen height.
             let height_reset = self.has_chosen_height()
-                && self.header_fit_page == 0
                 && self.header_splitter_drag.get().is_none()
                 && state.read(cx).itempane_header_height.is_none();
             if cur_mode != self.last_header_mode || height_reset {
@@ -629,6 +632,7 @@ impl ItemPaneView {
                 self.header_preview_expanded = def_exp;
                 self.header_height_custom = false;
                 self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
+                self.header_fit_page = 0;
                 self.kept_header = None;
                 self.rendered_header_h.set(def_h);
                 self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -2405,22 +2409,27 @@ impl ItemPaneView {
         }
     }
 
-    /// The expand button on the preview, or a click on the small card of a PDF that cannot be drawn: show the whole first page.
+    /// The expand button on the preview: show the whole first page of a PDF.
     pub(crate) fn expand_preview(&mut self, cx: &mut Context<Self>) {
         self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
         self.expand_top_pane(cx);
-        let has_page = self.selected_has_tall_preview(cx);
-        self.keep_header_size(false, has_page);
-        if has_page {
-            self.header_fit_page = 4;
-            self.header_fit_page_index = 0;
-            self.save_chosen_header_height(cx);
-        }
+        self.keep_header_size(false, true);
+        let has_page = {
+            let s = self.state.read(cx);
+            s.selected_detail.as_ref().is_some_and(|d| self.header_preview_pdf_layout(d).is_some())
+        };
+        self.header_fit_page = if has_page { 4 } else { 0 };
+        self.header_fit_page_index = 0;
+        self.save_chosen_header_height(cx);
     }
 
-    /// The height at which a page of the PDF fits, without the limits of the window.
+    /// The height at which a page of the PDF fits, without the limits of the window. `None` while the title is edited
+    /// or all authors are shown: the top part then has the height of its content, and says nothing about the page.
     fn header_height_for_page(&self, page: usize, cx: &gpui::App) -> Option<f32> {
         let s = self.state.read(cx);
+        if self.header_authors_expanded || s.editing_field.as_deref() == Some("header:title") {
+            return None;
+        }
         let (_, layout) = self.header_preview_pdf_layout(s.selected_detail.as_ref()?)?;
         let page_h = layout.heights.get(page).copied()?;
         let around_page = self.rendered_header_h.get() - self.header_preview_viewport_h();
@@ -2428,7 +2437,7 @@ impl ItemPaneView {
         Some(needed.round().max(previews::HEADER_STAGE_THRESHOLD_H))
     }
 
-    /// Whether `fit_height_to_page` would move the line below the preview by more than a few pixels.
+    /// Whether `fit_height_to_page` would move the line below the preview by more than 6 px.
     pub(crate) fn page_does_not_fit(&self, page: usize, cx: &gpui::App) -> bool {
         self.header_preview_expanded
             && self
@@ -2441,7 +2450,9 @@ impl ItemPaneView {
         self.step_header_preview_page(0, cx);
         self.header_fit_page = 4;
         self.header_fit_page_index = self.header_preview_page;
-        cx.notify();
+        self.header_expanded_height = self.header_height;
+        self.keep_header_size(false, true);
+        self.save_chosen_header_height(cx);
     }
 
     /// The collapse button on the preview.

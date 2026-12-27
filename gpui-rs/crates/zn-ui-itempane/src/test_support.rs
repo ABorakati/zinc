@@ -388,6 +388,11 @@ impl ItemPaneView {
         self.click_top_pane(cx);
     }
 
+    /// Press the expand button on the preview.
+    pub fn test_expand_preview(&mut self, cx: &mut Context<Self>) {
+        self.expand_preview(cx);
+    }
+
     /// Return the top header pane to default compact (`240px`), as clicking/editing below does.
     pub fn test_compact_top_pane(&mut self, cx: &mut Context<Self>) {
         self.click_compact_top_pane(cx);

@@ -876,8 +876,6 @@ impl AppState {
         cx.notify();
     }
 
-    /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
-    /// only when the user opens it (never at startup).
     /// Collapse or open a section of the item pane, and keep that for the next start.
     pub fn set_itempane_section_collapsed(&mut self, id: &str, collapsed: bool) {
         let changed = if collapsed {
@@ -890,6 +888,8 @@ impl AppState {
         }
     }
 
+    /// Opens or closes the sidebar Tags section, triggering a lazy on-demand tag load
+    /// only when the user opens it (never at startup).
     pub fn set_tags_section_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.tags_section_open = open;
         self.save_prefs_now();

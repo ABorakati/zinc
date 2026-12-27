@@ -33,7 +33,7 @@ fn child_note_opens(cx: &mut TestAppContext, mode: ViewMode, selector: &'static 
     let list_state = state.clone();
     let (list, vcx) = cx.add_window_view(move |_, cx| ItemsPaneView::new(list_state, cx));
     state.update(vcx, |s, cx| {
-        s.collapsed_itempane_sections.insert("notes".into());
+        s.set_itempane_section_collapsed("notes", true);
         s.toggle_item_children("PARENT01", cx);
     });
     vcx.run_until_parked();
@@ -52,6 +52,8 @@ fn child_note_opens(cx: &mut TestAppContext, mode: ViewMode, selector: &'static 
     assert_eq!(vcx.read(|cx| pane.read(cx).test_open_note_key()), Some("NOTE0001".to_owned()));
     assert!(vcx.read(|cx| pane.read(cx).test_is_editing()));
     assert!(!vcx.read(|cx| state.read(cx).collapsed_itempane_sections.contains("notes")));
+    let next = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false).expect("open");
+    assert!(!next.collapsed_itempane_sections.contains("notes"), "open after a restart too");
     assert_eq!(vcx.read(|cx| state.read(cx).active_itempane_section.clone()), "notes");
 }
 
