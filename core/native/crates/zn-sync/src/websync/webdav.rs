@@ -120,10 +120,11 @@ pub fn folder_address(address: &str) -> CoreResult<String> {
             "enter the user name and password in their own fields, not in the address".to_owned(),
         ));
     }
+    let host = host.to_ascii_lowercase();
     let mut folder = format!("{scheme}://{host}/");
     for segment in path.split('/').filter(|s| !s.is_empty()) {
         for byte in segment.bytes() {
-            if byte.is_ascii_graphic() {
+            if is_uri_safe_path_byte(byte) {
                 folder.push(char::from(byte));
             } else {
                 folder.push_str(&format!("%{byte:02X}"));
@@ -134,6 +135,14 @@ pub fn folder_address(address: &str) -> CoreResult<String> {
     folder.push_str(FOLDER);
     folder.push('/');
     Ok(folder)
+}
+
+fn is_uri_safe_path_byte(byte: u8) -> bool {
+    byte.is_ascii_graphic()
+        && !matches!(
+            byte,
+            b'<' | b'>' | b'"' | b'\\' | b'^' | b'`' | b'{' | b'}' | b'|'
+        )
 }
 
 impl WebDavStorage {
@@ -419,6 +428,14 @@ fn parse_properties(text: &str) -> Option<FileProperties> {
     Some(FileProperties { mtime, md5 })
 }
 
+fn ends_href(rest: &[u8]) -> bool {
+    let i = rest
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(rest.len());
+    rest.get(i) == Some(&b'<')
+}
+
 /// The keys with both a `.zip` and a `.prop` in the answer to `PROPFIND` with `Depth: 1`. Servers
 /// write the XML with different prefixes, but an attachment's address always ends in `/<KEY>.zip`
 /// or `/<KEY>.prop`, and a key is eight digits or capital letters, which are never escaped.
@@ -433,10 +450,14 @@ fn keys_in_listing(body: &[u8]) -> HashSet<String> {
         if !key.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
             continue;
         }
-        if rest.starts_with(b".zip<") {
-            parts.entry(key).or_default().0 = true;
-        } else if rest.starts_with(b".prop<") {
-            parts.entry(key).or_default().1 = true;
+        if let Some(after) = rest.strip_prefix(b".zip") {
+            if ends_href(after) {
+                parts.entry(key).or_default().0 = true;
+            }
+        } else if let Some(after) = rest.strip_prefix(b".prop") {
+            if ends_href(after) {
+                parts.entry(key).or_default().1 = true;
+            }
         }
     }
     parts
@@ -585,8 +606,11 @@ mod tests {
             ("https://dav.example/zotero", "https://dav.example/zotero/zotero/"),
             ("https://dav.example/myzotero", "https://dav.example/myzotero/zotero/"),
             ("dav.example:8443", "https://dav.example:8443/zotero/"),
+            ("https://DAV.EXAMPLE:8443/files/ada", "https://dav.example:8443/files/ada/zotero/"),
+            ("DAV.EXAMPLE/dav", "https://dav.example/dav/zotero/"),
             ("HTTP://nas.local/dav", "http://nas.local/dav/zotero/"),
             ("https://dav.example/Ada L/ü%20x", "https://dav.example/Ada%20L/%C3%BC%20x/zotero/"),
+            ("https://dav.example/a<b>c\"d\\e^f`g{h}i|j/k%20l", "https://dav.example/a%3Cb%3Ec%22d%5Ce%5Ef%60g%7Bh%7Di%7Cj/k%20l/zotero/"),
         ] {
             assert_eq!(folder_address(typed).unwrap(), folder, "{typed}");
         }
@@ -786,5 +810,19 @@ mod tests {
         dav.folders.borrow_mut().clear();
         let error = FakeDav::storage().stored_keys(&dav).unwrap_err();
         assert!(plain_message(&error).contains("does not exist"));
+    }
+
+    #[test]
+    fn listing_allows_whitespace_inside_href() {
+        let xml = br#"<d:multistatus xmlns:d="DAV:">
+            <d:response><d:href>
+              /zotero/ABCD2345.zip
+            </d:href></d:response>
+            <d:response><d:href>	/zotero/ABCD2345.prop 
+            </d:href></d:response>
+            <d:response><d:href>/zotero/ONLYZIP2.zip </d:href></d:response>
+            <d:response><d:href>/zotero/BADBAK23.zip.bak</d:href></d:response>
+        </d:multistatus>"#;
+        assert_eq!(keys_in_listing(xml), HashSet::from(["ABCD2345".to_owned()]));
     }
 }

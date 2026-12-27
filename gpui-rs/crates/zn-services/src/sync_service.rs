@@ -570,16 +570,22 @@ pub fn run_full_zotero_sync_with_progress(
     let mut webdav_files = None;
     if let Some(address) = webdav_address.filter(|_| cfg.files != FilesMode::Off) {
         let user = cfg.webdav_user.as_deref().unwrap_or_default();
-        let opened = cfg
-            .webdav_pass
-            .as_deref()
-            .ok_or_else(|| {
-                CoreError::InvalidInput(
-                    "enter the password of your WebDAV server in Settings, under Sync".to_owned(),
-                )
-            })
-            .and_then(|password| WebDavStorage::new(address, user, password))
-            .and_then(|storage| WebDavFiles::open(http, webdav_storage.insert(storage)));
+        let opened = if address.trim().is_empty() {
+            Err(CoreError::InvalidInput(
+                "enter the address of your WebDAV server in Settings, under Sync".to_owned(),
+            ))
+        } else {
+            cfg.webdav_pass
+                .as_deref()
+                .ok_or_else(|| {
+                    CoreError::InvalidInput(
+                        "enter the password of your WebDAV server in Settings, under Sync"
+                            .to_owned(),
+                    )
+                })
+                .and_then(|password| WebDavStorage::new(address, user, password))
+                .and_then(|storage| WebDavFiles::open(http, webdav_storage.insert(storage)))
+        };
         match opened {
             Ok(files) => webdav_files = Some(files),
             Err(e) => webdav_error = Some(plain_message(&e)),
@@ -610,12 +616,16 @@ pub fn run_full_zotero_sync_with_progress(
                 }),
             );
         }
+        let mut reconciled_too_large = 0;
         attachments.record(
             "Reconcile attachments",
-            reconcile_files(&files_ctx, can_upload).map(|result| FileCounts {
-                downloaded: result.downloaded,
-                uploaded: result.uploaded,
-                failed: result.failed,
+            reconcile_files(&files_ctx, can_upload).map(|result| {
+                reconciled_too_large += result.too_large;
+                FileCounts {
+                    downloaded: result.downloaded,
+                    uploaded: result.uploaded,
+                    failed: result.failed,
+                }
             }),
         );
         let mut job = FileJob::default();
@@ -627,7 +637,7 @@ pub fn run_full_zotero_sync_with_progress(
                 ..Default::default()
             }),
         );
-        files_too_large = job.too_large;
+        files_too_large = reconciled_too_large + job.too_large;
         if connection.is_lost() {
             if webdav_files.is_some() {
                 webdav_error = Some(
@@ -921,8 +931,8 @@ const IMPORT_SETTLED: &str = "import_settled";
 /// Objects that are the same on zotero.org, in the account Zotero syncs with.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct Settled {
-    items: Vec<String>,
-    collections: Vec<String>,
+    pub(super) items: Vec<String>,
+    pub(super) collections: Vec<String>,
 }
 
 /// What Zotero has nothing to send to zotero.org for.
@@ -1001,14 +1011,24 @@ impl SettledKeys {
                 rows.iter().filter_map(|r| r.get_str("key")).collect();
             Ok(keys.iter().filter(|k| !here.contains(k.as_str())).cloned().collect())
         };
-        let new_items =
-            |keys: &[String]| new(keys, "SELECT key FROM items UNION SELECT key FROM annotations");
+        let new_items = |keys: &[String]| {
+            new(
+                keys,
+                "SELECT key FROM items
+                 UNION SELECT key FROM annotations
+                 UNION SELECT key FROM sync_outbox WHERE type IN ('item', 'annotation') AND op = 'delete'",
+            )
+        };
         let synced = match &self.synced {
             Some((user, settled)) => Some((
                 *user,
                 Settled {
                     items: new_items(&settled.items)?,
-                    collections: new(&settled.collections, "SELECT key FROM collections")?,
+                    collections: new(
+                        &settled.collections,
+                        "SELECT key FROM collections
+                         UNION SELECT key FROM sync_outbox WHERE type = 'collection' AND op = 'delete'",
+                    )?,
                 },
             )),
             None => None,
@@ -1031,8 +1051,8 @@ impl SettledKeys {
         if linked.is_none() {
             let mut waiting = import_settled(dst)?;
             let entry = waiting.entry(*user).or_default();
-            entry.items.extend_from_slice(&settled.items);
-            entry.collections.extend_from_slice(&settled.collections);
+            extend_unique(&mut entry.items, &settled.items);
+            extend_unique(&mut entry.collections, &settled.collections);
             let json = serde_json::to_string(&waiting)?;
             set_state(dst, IMPORT_SETTLED, Some(&json)).map_err(sql_err)?;
         }
@@ -1040,10 +1060,25 @@ impl SettledKeys {
     }
 }
 
+fn extend_unique(target: &mut Vec<String>, keys: &[String]) {
+    let mut seen: std::collections::HashSet<String> = target.iter().cloned().collect();
+    for key in keys {
+        if seen.insert(key.clone()) {
+            target.push(key.clone());
+        }
+    }
+}
+
 fn remove_from_queue(dst: &dyn SqlBackend, settled: &Settled) -> Result<()> {
     for (keys, sql) in [
-        (&settled.items, "DELETE FROM sync_outbox WHERE type IN ('item', 'annotation') AND key = ?"),
-        (&settled.collections, "DELETE FROM sync_outbox WHERE type = 'collection' AND key = ?"),
+        (
+            &settled.items,
+            "DELETE FROM sync_outbox WHERE type IN ('item', 'annotation') AND key = ? AND op = 'upsert'",
+        ),
+        (
+            &settled.collections,
+            "DELETE FROM sync_outbox WHERE type = 'collection' AND key = ? AND op = 'upsert'",
+        ),
     ] {
         for key in keys {
             dst.execute(sql, &[SqlValue::Text(key.clone())]).map_err(sql_err)?;
@@ -1981,5 +2016,127 @@ mod tests {
         .unwrap();
         assert_eq!(old.rejected_writes, 0);
         assert_eq!(old.first_write_error, None);
+    }
+
+    #[test]
+    fn reimport_after_deleting_synced_item_preserves_pending_delete_and_dedups_settled() {
+        use super::native_impl::import_settled;
+
+        let dir = std::env::temp_dir().join(format!("zn-reimport-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zotero = dir.join("zotero.sqlite");
+        RusqliteBackend::open_file(&zotero.to_string_lossy())
+            .unwrap()
+            .execute_batch(ZOTERO_LIBRARY)
+            .unwrap();
+
+        let pending_ops = |db: &dyn SqlBackend| -> Vec<(String, String, String)> {
+            db.query_rows(
+                "SELECT type, key, op FROM sync_outbox ORDER BY type, key, op",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get_str("type").unwrap().to_owned(),
+                    r.get_str("key").unwrap().to_owned(),
+                    r.get_str("op").unwrap().to_owned(),
+                )
+            })
+            .collect()
+        };
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        import_zotero_sqlite(&zotero, &db).unwrap();
+        let first_settled = import_settled(&db).unwrap();
+        assert_eq!(first_settled.len(), 1);
+
+        // Delete a synced item and a synced collection locally.
+        db.execute("DELETE FROM items WHERE key = 'MINE2345'", &[])
+            .unwrap();
+        db.execute("DELETE FROM collections WHERE key = 'NESTED22'", &[])
+            .unwrap();
+        let ops_before = pending_ops(&db);
+        assert!(ops_before.contains(&(
+            "item".to_owned(),
+            "MINE2345".to_owned(),
+            "delete".to_owned()
+        )));
+        assert!(ops_before.contains(&(
+            "collection".to_owned(),
+            "NESTED22".to_owned(),
+            "delete".to_owned()
+        )));
+
+        // Re-import: pending delete rows must survive and import_settled must stay duplicate-free.
+        import_zotero_sqlite(&zotero, &db).unwrap();
+        let ops_after = pending_ops(&db);
+        assert!(ops_after.contains(&(
+            "item".to_owned(),
+            "MINE2345".to_owned(),
+            "delete".to_owned()
+        )));
+        assert!(ops_after.contains(&(
+            "collection".to_owned(),
+            "NESTED22".to_owned(),
+            "delete".to_owned()
+        )));
+
+        // Import a third time to ensure settled lists never accumulate duplicates.
+        import_zotero_sqlite(&zotero, &db).unwrap();
+        let settled = import_settled(&db).unwrap();
+        let entry = settled.get(&42).expect("account 42 settled entry");
+        let unique_items: std::collections::HashSet<_> = entry.items.iter().collect();
+        let unique_colls: std::collections::HashSet<_> = entry.collections.iter().collect();
+        assert_eq!(entry.items.len(), unique_items.len());
+        assert_eq!(entry.collections.len(), unique_colls.len());
+
+        // Same preservation when the library is already linked to account 42.
+        let linked = RusqliteBackend::open_library(":memory:").unwrap();
+        set_state(&linked, "web_bound_user_id", Some("42")).unwrap();
+        import_zotero_sqlite(&zotero, &linked).unwrap();
+        linked
+            .execute("DELETE FROM items WHERE key = 'MINE2345'", &[])
+            .unwrap();
+        linked
+            .execute("DELETE FROM collections WHERE key = 'NESTED22'", &[])
+            .unwrap();
+        import_zotero_sqlite(&zotero, &linked).unwrap();
+        let linked_ops = pending_ops(&linked);
+        assert!(linked_ops.contains(&(
+            "item".to_owned(),
+            "MINE2345".to_owned(),
+            "delete".to_owned()
+        )));
+        assert!(linked_ops.contains(&(
+            "collection".to_owned(),
+            "NESTED22".to_owned(),
+            "delete".to_owned()
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_webdav_url_asks_for_address_before_password() {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let cfg = ZoteroSyncConfig {
+            api_key: "test-api-key".to_owned(),
+            files: FilesMode::Sync,
+            webdav_url: Some("   ".to_owned()),
+            webdav_pass: None,
+            ..Default::default()
+        };
+        let summary = crate::ServicesManager::new()
+            .sync_zotero_with_http(&db, None, &cfg, &AttachmentTestHttp)
+            .expect("empty WebDAV URL should report webdav_error without failing metadata sync");
+        let err = summary
+            .webdav_error
+            .as_deref()
+            .expect("webdav_error should be set");
+        assert!(err.contains("address"), "{err}");
+        assert!(!err.contains("password"), "{err}");
     }
 }

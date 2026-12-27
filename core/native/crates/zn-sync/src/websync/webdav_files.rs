@@ -272,7 +272,9 @@ pub(super) fn upload_to_webdav(
     if !a.snapshot {
         record_file_base(ctx.db, &a.key, &md5, mtime, bytes.len() as u64)?;
     }
-    if a.md5.as_deref() != Some(&md5) || a.mtime != Some(uploaded.mtime) {
+    if !a.md5.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&md5))
+        || a.mtime != Some(uploaded.mtime)
+    {
         set_item_file(ctx.db, &a.key, &md5, uploaded.mtime)?;
     }
     Ok(())

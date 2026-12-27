@@ -161,6 +161,7 @@ fn dropped_pdf_text_is_searchable_in_everything(cx: &mut TestAppContext) {
     assert_eq!(everything_count(&db, "wombat"), 1);
 
     let attachments = db.query_rows("SELECT item_key FROM attachments", &[]).unwrap();
+    assert_eq!(attachments.len(), 1);
     let key = attachments[0].get_str("item_key").unwrap();
     state.update(cx, |state, _| {
         state.save_reader_annotations(
@@ -203,6 +204,7 @@ fn a_pdf_with_a_colour_profile_is_indexed_on_a_small_stack(cx: &mut TestAppConte
 
     let db = fixture.open_db().unwrap();
     let attachments = db.query_rows("SELECT item_key FROM attachments", &[]).unwrap();
+    assert_eq!(attachments.len(), 1);
     let key = attachments[0].get_str("item_key").unwrap().to_owned();
     db.execute("DELETE FROM fulltext", &[]).unwrap();
     db.execute("DELETE FROM search", &[]).unwrap();

@@ -319,8 +319,11 @@ pub fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, theme: &The
     let mut el = div()
         .flex()
         .flex_none()
+        .max_w_full()
+        .min_w_0()
         .h(px(theme.fixed_height(22.)))
         .items_center()
+        .overflow_hidden()
         .rounded_full()
         .bg(bg)
         .px(px(8.));
@@ -329,10 +332,13 @@ pub fn status_badge(label: impl Into<SharedString>, tone: BadgeTone, theme: &The
     }
     el.child(
         div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
             .text_size(px(11. * theme.scale))
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg)
-            .whitespace_nowrap()
             .child(label.into()),
     )
 }

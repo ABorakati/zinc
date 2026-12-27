@@ -196,8 +196,7 @@ struct ListObserveSnapshot {
 
 /// "No items", or how far the first sync is while it fills an empty library.
 fn empty_list_message(st: &AppState) -> gpui::SharedString {
-    st.web_sync
-        .first_items_message()
+    st.first_items_message()
         .map_or_else(|| "No items".into(), Into::into)
 }
 
@@ -381,7 +380,7 @@ impl ListObserveSnapshot {
             active_saved_search_hash,
             search_collections_hash,
             storage_quota_exceeded: st.storage_quota_exceeded.clone(),
-            first_items_message: st.web_sync.first_items_message(),
+            first_items_message: st.first_items_message(),
             search_pending: st.search_pending,
             duplicates_loading: st.duplicates_loading,
             duplicate_count: st.duplicate_count,

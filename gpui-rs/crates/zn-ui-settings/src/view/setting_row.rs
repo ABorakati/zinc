@@ -1965,11 +1965,20 @@ impl SettingsView {
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .child(status_badge(badge_label, tone, theme))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .overflow_hidden()
+                            .child(status_badge(badge_label, tone, theme)),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(

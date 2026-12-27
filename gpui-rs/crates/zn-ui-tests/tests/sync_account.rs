@@ -386,19 +386,47 @@ fn another_account_needs_the_switch_step(cx: &mut TestAppContext) {
     assert_eq!(store.value().as_deref(), Some("second-account-key"));
 }
 
-/// A WebDAV server whose `zotero` folder is missing until it is created. It accepts ada / s3cret.
-fn start_webdav() -> (String, Arc<Mutex<Vec<String>>>) {
+/// A WebDAV server whose `zotero` folder is missing until it is created. It accepts ada / s3cret,
+/// and shuts down cleanly when dropped.
+struct WebDavServer {
+    address: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    server: Arc<tiny_http::Server>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for WebDavServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.server.unblock();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn start_webdav() -> WebDavServer {
     /// ada:s3cret
     const ADA: &str = "Basic YWRhOnMzY3JldA==";
 
-    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind loopback server");
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind loopback server"));
     let port = server.server_addr().to_ip().expect("ip address").port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
-    thread::spawn(move || {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_loop = Arc::clone(&stop);
+    let server_loop = Arc::clone(&server);
+    let thread = thread::spawn(move || {
         let mut folder = false;
         let mut files = std::collections::BTreeMap::new();
-        while let Ok(mut request) = server.recv() {
+        while !stop_loop.load(Ordering::SeqCst) {
+            let Ok(mut request) = server_loop.recv() else {
+                break;
+            };
+            if stop_loop.load(Ordering::SeqCst) {
+                break;
+            }
             let method = request.method().to_string();
             let url = request.url().to_owned();
             log.lock().unwrap().push(format!("{method} {url}"));
@@ -428,7 +456,13 @@ fn start_webdav() -> (String, Arc<Mutex<Vec<String>>>) {
             let _ = request.respond(tiny_http::Response::from_string(body).with_status_code(status));
         }
     });
-    (format!("http://127.0.0.1:{port}/dav"), seen)
+    WebDavServer {
+        address: format!("http://127.0.0.1:{port}/dav"),
+        seen,
+        stop,
+        server,
+        thread: Some(thread),
+    }
 }
 
 fn webdav_check(cx: &mut TestAppContext, state: &Entity<AppState>) -> WebDavCheck {
@@ -453,7 +487,8 @@ fn webdav_server_is_checked_saved_and_used(cx: &mut TestAppContext) {
     let state = open_state(cx, &fixture, &Arc::default(), &server);
     let passwords = Arc::new(MemoryZoteroKeyStore::new(None));
     state.update(cx, |st, _| st.set_webdav_password_store(passwords.clone()));
-    let (address, seen) = start_webdav();
+    let webdav = start_webdav();
+    let (address, seen) = (webdav.address.clone(), Arc::clone(&webdav.seen));
     let save = |cx: &mut TestAppContext, address: &str, user: &str, password: &str| {
         state.update(cx, |st, cx| st.save_webdav_server(address, user, password, cx));
         webdav_check(cx, &state)
@@ -524,7 +559,8 @@ fn webdav_server_is_checked_saved_and_used(cx: &mut TestAppContext) {
 fn a_webdav_server_is_set_up_with_clicks_and_keys(cx: &mut TestAppContext) {
     let fixture = TempLibraryFixture::empty("sync-webdav-settings").expect("fixture");
     let _env = EnvIsolationGuard::enter(Some(&fixture));
-    let (address, seen) = start_webdav();
+    let webdav = start_webdav();
+    let (address, seen) = (webdav.address.clone(), Arc::clone(&webdav.seen));
     let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
         .expect("open the throwaway library");
     // The password is kept in memory: the real system keychain is never read or written.

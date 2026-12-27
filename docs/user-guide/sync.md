@@ -58,7 +58,7 @@ The **Attachment files** row has three choices:
 
 | Choice | Meaning |
 | --- | --- |
-| **Don't sync files** | Attachment items and their metadata sync, but their files are neither downloaded nor uploaded. |
+| **Off** | Attachment items and their metadata sync, but their files are neither downloaded nor uploaded. |
 | **Download only** (default) | Files of imported attachments that are missing on this computer are downloaded. |
 | **Download and upload** | Files are downloaded, and files you add are uploaded. |
 
@@ -86,7 +86,7 @@ The files of My Library can be kept on your own WebDAV server, such as Nextcloud
 
 Some attachments exist on zotero.org but not on this computer. Before you free up space by removing files from your zotero.org storage (or cancel a storage plan), check what would be lost:
 
-1. In the **Online-only files** row, click **Check online-only files**. This works even with files set to "Don't sync files". It needs a connected API key.
+1. In the **Online-only files** row, click **Check online-only files**. This works even with files set to **Off**. It needs a connected API key.
 2. The result reads like "N imported attachments; M without a local file", and, for those M, how many are on zotero.org, how many are not on zotero.org, and how many are unknown, with a short sample (marked online, missing or ?).
 3. If any are missing locally, click **Download missing files**. Progress is shown ("Downloaded X of Y files...").
 4. Check again until none are left that are only on zotero.org. Only then clear the zotero.org storage.

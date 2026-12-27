@@ -31,7 +31,7 @@ pub(crate) fn render_row(
     match meta.id {
         "sync.account" => account_row(view, state, meta, last, snap, theme, cx),
         "sync.account.files" => files_row(state, meta, last, snap, theme),
-        "sync.webdav" => file_storage_row(view, state, meta, last, snap, theme),
+        "sync.webdav" => file_storage_row(view, state, meta, last, snap, theme, cx),
         "sync.account.push" => {
             let state = state.clone();
             let checked = snap.zotero_sync.settings.push;
@@ -303,6 +303,7 @@ fn file_storage_row(
     last: bool,
     snap: &SettingsSnapshot,
     theme: &ThemeTokens,
+    cx: &Context<SettingsView>,
 ) -> Div {
     let settings = &snap.zotero_sync.settings;
     let choice = segmented(
@@ -327,7 +328,7 @@ fn file_storage_row(
         .w_full()
         .child(div().flex().child(choice));
     if settings.file_storage == SyncFileStorage::WebDav {
-        col = webdav_server(col, view, state, snap, theme);
+        col = webdav_server(col, view, state, snap, theme, cx);
     }
     setting_row_block(
         meta.label,
@@ -362,9 +363,11 @@ fn webdav_server(
     state: &Entity<AppState>,
     snap: &SettingsSnapshot,
     theme: &ThemeTokens,
+    cx: &Context<SettingsView>,
 ) -> Div {
     let settings = &snap.zotero_sync.settings;
     let address = view.webdav_address_input.clone();
+    let live_address = address.read(cx).text().trim().to_ascii_lowercase();
     let user = view.webdav_user_input.clone();
     let password = view.webdav_password_input.clone();
     col = col.child(address.clone()).child(
@@ -476,7 +479,9 @@ fn webdav_server(
             col.child(error_line(format!("This did not work: {message}."), theme))
         }
     };
-    if settings.webdav_url.to_ascii_lowercase().starts_with("http://") {
+    if live_address.starts_with("http://")
+        || settings.webdav_url.trim().to_ascii_lowercase().starts_with("http://")
+    {
         col = col.child(note_line(
             "This address starts with http://, so your password and files are sent unencrypted."
                 .to_owned(),

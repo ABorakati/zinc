@@ -1369,7 +1369,10 @@ impl SettingsView {
             }),
             cx.observe(&webdav_address_input, {
                 let update = update_password_hint.clone();
-                move |_, _, cx| update(cx)
+                move |_, _, cx| {
+                    update(cx);
+                    cx.notify();
+                }
             }),
             cx.observe(&webdav_user_input, move |_, _, cx| update_password_hint(cx)),
         ];

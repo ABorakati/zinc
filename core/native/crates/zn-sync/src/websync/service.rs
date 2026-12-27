@@ -99,6 +99,9 @@ pub struct ReconcileResult {
     pub uploaded: usize,
     pub conflicts: usize,
     pub failed: usize,
+    /// How many of the failed files are too large to be downloaded.
+    #[serde(default)]
+    pub too_large: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_quota_exceeded: Option<String>,
 }
@@ -884,6 +887,7 @@ pub fn reconcile_files(ctx: &FilesContext<'_>, upload: bool) -> CoreResult<Recon
         })();
         if let Err(err) = res {
             out.failed += 1;
+            out.too_large += usize::from(matches!(err, CoreError::Unsupported(_)));
             if is_storage_quota_error(&err) {
                 let msg = match err {
                     CoreError::Http { message, .. } => message,
@@ -3524,6 +3528,78 @@ mod tests {
         let st_ok = svc.sync_now(&db, &NativeFs, &http).unwrap();
         assert_eq!(st_ok.storage_quota_exceeded, None);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reconcile_files_counts_too_large_errors() {
+        struct TooLarge;
+        impl HttpBackend for TooLarge {
+            fn send(&self, _: HttpRequest) -> CoreResult<HttpResponse> {
+                Err(CoreError::Unsupported(
+                    "the file is larger than 1024 MB".to_owned(),
+                ))
+            }
+        }
+        let tmp =
+            std::env::temp_dir().join(format!("zn-websync-rec-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let att_dir = tmp.join("storage/LARGE001");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let local_path = att_dir.join("paper.pdf");
+        std::fs::write(&local_path, b"old").unwrap();
+        let local_md5 = md5_bytes(b"old");
+
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        let data = json!({
+            "itemType": "attachment",
+            "linkMode": "imported_file",
+            "contentType": "application/pdf",
+            "filename": "paper.pdf",
+            "md5": "00000000000000000000000000000000",
+        });
+        zn_db::db::items::create_item(
+            &db,
+            data.as_object().unwrap(),
+            Some(USER_LIBRARY),
+            zn_db::db::items::CreateItemOptions {
+                key: Some("LARGE001".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE attachments SET path = ? WHERE item_key = 'LARGE001'",
+            &[SqlValue::Text(local_path.to_string_lossy().into_owned())],
+        )
+        .unwrap();
+        record_file_base(&db, "LARGE001", &local_md5, 0, 3).unwrap();
+
+        let svc = WebSyncService::new(
+            &db,
+            WebSyncOptions {
+                key_store: Some(Arc::new(MemoryKeyStore::new(Some("k".to_owned())))),
+                data_dir: Some(tmp.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let rec = reconcile_files(
+            &FilesContext {
+                db: &db,
+                fs: &NativeFs,
+                http: &TooLarge,
+                client: &svc.client,
+                user_id: 42,
+                ref_lib: None,
+                storage_dir: svc.storage_dir(),
+                file_redirect: FileRedirect::Manual,
+                should_stop: None,
+                webdav: None,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!((rec.failed, rec.too_large), (1, 1));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

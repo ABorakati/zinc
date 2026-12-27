@@ -273,8 +273,8 @@ impl UreqHttpBackend {
     /// Gives up on a request when the connection cannot be made in this time, or when no data moves
     /// for this long. The time starts again whenever data moves, so a slow transfer is not cut off.
     ///
-    /// Waiting for an answer is limited only for GET: after an upload, a server may be silent while
-    /// it stores the file.
+    /// Waiting for an answer is limited only for GET and PROPFIND: after an upload, a server may
+    /// be silent while it stores the file.
     pub fn with_silence_limit(mut self, limit: Duration) -> Self {
         self.silence_limit = Some(limit);
         self
@@ -286,7 +286,7 @@ impl UreqHttpBackend {
         request: HttpCrateRequest<B>,
         timeout_ms: Option<u64>,
     ) -> HttpCrateRequest<B> {
-        let is_get = request.method() == Method::GET;
+        let read_limited = matches!(request.method().as_str(), "GET" | "PROPFIND");
         let mut config = self.agent.configure_request(request);
         if let Some(ms) = timeout_ms {
             config = config.timeout_global(Some(Duration::from_millis(ms)));
@@ -295,7 +295,7 @@ impl UreqHttpBackend {
             config = config
                 .timeout_connect(Some(limit))
                 .timeout_per_write(Some(limit));
-            if is_get {
+            if read_limited {
                 config = config.timeout_per_read(Some(limit));
             }
         }
@@ -627,6 +627,37 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(backend.send(file_request("GET", url)).is_err());
         assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_propfind_that_stops_halfway_is_given_up_after_the_silence_limit() {
+        let backend = UreqHttpBackend::zotero_api().with_silence_limit(Duration::from_millis(500));
+        let url = serve_slowly(1000, 5, Duration::ZERO, Duration::from_secs(20));
+        let started = std::time::Instant::now();
+        assert!(backend.send(file_request("PROPFIND", url)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn chunked_response_exceeding_limit_returns_unsupported() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("connection");
+            let _ = socket.read(&mut [0; 4096]);
+            let chunk = vec![b'a'; 1024];
+            let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n");
+            let _ = socket.write_all(&chunk);
+            let _ = socket.write_all(b"\r\n1\r\nx\r\n0\r\n\r\n");
+        });
+
+        let mut backend = UreqHttpBackend::zotero_api();
+        backend.max_body_bytes = 1024;
+        let url = format!("http://127.0.0.1:{port}/");
+        let error = backend.send(file_request("GET", url)).unwrap_err();
+        assert!(matches!(error, CoreError::Unsupported(_)), "{error}");
     }
 
     #[test]

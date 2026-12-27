@@ -90,6 +90,16 @@ impl WebSyncProgress {
         use zn_services::SyncStep;
         use zn_ui_theme::primitives::format_number;
 
+        if self.waiting {
+            return self;
+        }
+        // Emitted before the first file HTTP request, so the phase may still be Receiving/Sending.
+        if matches!(step, SyncStep::CheckingFiles) {
+            self.phase = WebSyncPhase::Files;
+            self.label = "Looking for changed attachment files…".to_owned();
+            self.percent = None;
+            return self;
+        }
         let count = |n: usize| format_number(i64::try_from(n).unwrap_or(i64::MAX));
         let (phase, text, counts) = match step {
             SyncStep::ReceivingLibrary { done, total } => {
@@ -104,23 +114,24 @@ impl WebSyncProgress {
             SyncStep::SavingLibrary { .. } => {
                 (WebSyncPhase::Receiving, "Saving what Zotero sent…", None)
             }
-            SyncStep::CheckingFiles => {
-                (WebSyncPhase::Files, "Looking for changed attachment files…", None)
-            }
-            SyncStep::LibrarySaved => return self,
+            SyncStep::CheckingFiles | SyncStep::LibrarySaved => return self,
         };
-        if self.phase != phase || self.waiting {
+        if self.phase != phase {
             return self;
         }
         match counts {
             Some((done, total)) => {
                 self.label = format!("{text}: {} of {}", count(done), count(total));
                 self.percent = done
+                    .min(total)
                     .saturating_mul(100)
                     .checked_div(total)
-                    .and_then(|p| u8::try_from(p).ok());
+                    .and_then(|p| u8::try_from(p.min(100)).ok());
             }
-            None => self.label = text.to_owned(),
+            None => {
+                self.label = text.to_owned();
+                self.percent = None;
+            }
         }
         self
     }
@@ -194,6 +205,8 @@ pub struct WebSyncTracker {
     progress: Option<WebSyncProgress>,
     /// The library had no items when this sync started, and none have been saved since.
     library_was_empty: bool,
+    /// Path of the library currently being synced, cleared when sync finishes.
+    sync_db_path: Option<String>,
     last_summary: Option<FullSyncSummary>,
     last_error: Option<WebSyncError>,
     /// UTC time (ISO 8601) the last successful sync finished.
@@ -220,13 +233,18 @@ impl WebSyncTracker {
     pub fn first_items_message(&self) -> Option<String> {
         let progress = self.progress.as_ref()?;
         let stopping = self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
-        (self.library_was_empty && !stopping && progress.phase == WebSyncPhase::Receiving).then(|| {
-            format!(
-                "{}. Your items appear here when all of them have arrived. \
-                 Keep Zinc open until then.",
-                progress.label.trim_end_matches('…')
-            )
-        })
+        if !self.library_was_empty || stopping || progress.phase != WebSyncPhase::Receiving {
+            return None;
+        }
+        let line = progress.label.trim_end_matches('…');
+        if line == "Saving what Zotero sent" {
+            Some("Saving what Zotero sent. Your items will appear here in a moment.".to_owned())
+        } else {
+            Some(format!(
+                "{line}. Your items appear here when all of them have arrived. \
+                 Keep Zinc open until then."
+            ))
+        }
     }
 
     pub fn last_summary(&self) -> Option<&FullSyncSummary> {
@@ -341,6 +359,15 @@ impl AppState {
         self.begin_web_sync(config, cx)
     }
 
+    /// What an empty library says while its first sync fetches the items, scoped to the library
+    /// currently being synced.
+    pub fn first_items_message(&self) -> Option<String> {
+        if self.web_sync.sync_db_path.as_deref() != Some(self.db_path.as_str()) {
+            return None;
+        }
+        self.web_sync.first_items_message()
+    }
+
     /// Ask the running sync to stop at its next request. Changes already applied stay.
     pub fn cancel_web_sync(&mut self, cx: &mut Context<Self>) {
         let Some(cancel) = self.web_sync.cancel.as_ref() else {
@@ -349,6 +376,7 @@ impl AppState {
         cancel.store(true, Ordering::Relaxed);
         if let Some(progress) = self.web_sync.progress.as_mut() {
             progress.label = "Stopping sync…".to_owned();
+            progress.percent = None;
         }
         cx.notify();
     }
@@ -430,6 +458,16 @@ mod native {
         Progress(WebSyncProgress),
         Step(SyncStep),
         Done(Result<FullSyncSummary, WebSyncError>),
+    }
+
+    /// Record a step report without letting `LibrarySaved` overwrite the previous step label.
+    fn record_step(step: &mut Option<SyncStep>, report: SyncStep) -> bool {
+        if report == SyncStep::LibrarySaved {
+            true
+        } else {
+            *step = Some(report);
+            false
+        }
     }
 
     /// What the HTTP layer has seen, used to word the error when a sync fails.
@@ -531,6 +569,7 @@ mod native {
                         }
                         matches!(resp.status, 429 | 503)
                     }
+                    (Err(CoreError::Unsupported(_)), _) => false,
                     (Err(_), _) => {
                         seen.transport_failed = true;
                         false
@@ -736,6 +775,7 @@ mod native {
             let generation = self.web_sync.generation;
             self.web_sync.running = true;
             self.web_sync.progress = Some(WebSyncProgress::new(WebSyncPhase::Starting, 0));
+            self.web_sync.sync_db_path = Some(db_path.clone());
             self.web_sync.library_was_empty = self
                 .db
                 .query_rows("SELECT 1 FROM items LIMIT 1", &[])
@@ -760,8 +800,7 @@ mod native {
                                 news = true;
                             }
                             Ok(Msg::Step(report)) => {
-                                library_saved |= report == SyncStep::LibrarySaved;
-                                step = Some(report);
+                                library_saved |= record_step(&mut step, report);
                                 news = true;
                             }
                             Ok(Msg::Done(result)) => {
@@ -824,6 +863,7 @@ mod native {
             self.web_sync.progress = Some(if stopping {
                 WebSyncProgress {
                     label: "Stopping sync…".to_owned(),
+                    percent: None,
                     ..progress
                 }
             } else {
@@ -855,6 +895,8 @@ mod native {
             self.web_sync.running = false;
             self.web_sync.progress = None;
             self.web_sync.cancel = None;
+            self.web_sync.sync_db_path = None;
+            self.web_sync.library_was_empty = false;
             // The person may have opened another library while this one synced.
             let same_library = self.db_path == db_path;
 
@@ -1105,6 +1147,103 @@ mod native {
             assert_eq!(files.clone().with_step(none).percent, None);
             let checking = files.with_step(SyncStep::CheckingFiles);
             assert_eq!(checking.label, "Looking for changed attachment files…");
+            assert_eq!(checking.percent, None);
+
+            // CheckingFiles is emitted before the first file HTTP request, so it must show even
+            // when the current HTTP phase is still Receiving or Sending (unless waiting).
+            for phase in [WebSyncPhase::Receiving, WebSyncPhase::Sending] {
+                let mut report = WebSyncProgress::new(phase, 12);
+                report.percent = Some(80);
+                let checking = report.with_step(SyncStep::CheckingFiles);
+                assert_eq!(checking.phase, WebSyncPhase::Files);
+                assert_eq!(checking.label, "Looking for changed attachment files…");
+                assert_eq!(checking.percent, None);
+            }
+            assert_eq!(waiting.clone().with_step(SyncStep::CheckingFiles), waiting);
+
+            // Defensive percent clamp when done exceeds total.
+            let over = WebSyncProgress::new(WebSyncPhase::Receiving, 5)
+                .with_step(SyncStep::ReceivingLibrary { done: 15, total: 10 });
+            assert_eq!(over.percent, Some(100));
+        }
+
+        #[test]
+        fn library_saved_does_not_overwrite_previous_step_label() {
+            let mut step = None;
+            assert!(!record_step(&mut step, SyncStep::SavingLibrary { total: 5 }));
+            assert!(record_step(&mut step, SyncStep::LibrarySaved));
+            assert_eq!(step, Some(SyncStep::SavingLibrary { total: 5 }));
+
+            let progress = WebSyncProgress::new(WebSyncPhase::Receiving, 10);
+            let shown = progress.with_step(step.expect("step kept"));
+            assert_eq!(shown.label, "Saving what Zotero sent…");
+            assert_eq!(shown.percent, None);
+        }
+
+        #[test]
+        fn unsupported_error_does_not_mark_transport_failed() {
+            let http = FakeHttp::new(|_| Err(CoreError::Unsupported("too large".to_owned())));
+            let (tx, _rx) = mpsc::channel();
+            let cancel = AtomicBool::new(false);
+            let tracked = ProgressHttp::new(&http, &tx, &cancel);
+            let req = HttpRequest {
+                method: "GET".to_owned(),
+                url: "https://api.zotero.org/users/42/items/ABCD1234/file".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                timeout_ms: None,
+            };
+            let _ = tracked.send(req);
+            assert!(
+                !tracked.seen().transport_failed,
+                "CoreError::Unsupported must not be reported as offline"
+            );
+            let explained = tracked.explain(&anyhow::anyhow!("the file is larger than 1024 MB"));
+            assert_eq!(explained.kind, WebSyncErrorKind::Failed);
+        }
+
+        #[gpui::test]
+        fn stop_clears_percent_and_first_items_message_respects_db_path_and_saving_copy(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            use gpui::AppContext as _;
+
+            let state = cx.update(|cx| {
+                cx.new(|_| AppState::open(None, true).expect("open the demo library"))
+            });
+            state.update(cx, |st, cx| {
+                let db_path = st.db_path.clone();
+                st.web_sync.running = true;
+                st.web_sync.cancel = Some(Arc::new(AtomicBool::new(false)));
+                st.web_sync.sync_db_path = Some(db_path);
+                st.web_sync.library_was_empty = true;
+                st.web_sync.progress = Some(
+                    WebSyncProgress::new(WebSyncPhase::Receiving, 10)
+                        .with_step(SyncStep::SavingLibrary { total: 4 }),
+                );
+                assert_eq!(
+                    st.first_items_message().as_deref(),
+                    Some("Saving what Zotero sent. Your items will appear here in a moment.")
+                );
+
+                // Guard against stale message from a different library path.
+                st.web_sync.sync_db_path = Some("/other/library.sqlite".to_owned());
+                assert_eq!(st.first_items_message(), None);
+
+                // Stop clears percent on both cancel_web_sync and apply_web_sync_progress.
+                let mut progress = WebSyncProgress::new(WebSyncPhase::Receiving, 10);
+                progress.percent = Some(22);
+                st.web_sync.progress = Some(progress.clone());
+                st.cancel_web_sync(cx);
+                let after_cancel = st.web_sync.progress().expect("progress kept while stopping");
+                assert_eq!(after_cancel.label, "Stopping sync…");
+                assert_eq!(after_cancel.percent, None);
+
+                st.apply_web_sync_progress(st.web_sync.generation, progress, cx);
+                let after_apply = st.web_sync.progress().expect("progress kept while stopping");
+                assert_eq!(after_apply.label, "Stopping sync…");
+                assert_eq!(after_apply.percent, None);
+            });
         }
 
         #[test]

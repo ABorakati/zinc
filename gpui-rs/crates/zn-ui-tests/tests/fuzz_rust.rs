@@ -604,6 +604,7 @@ fn fuzz_webdav_folder_listing() {
         let prefix = *rng.choose(&["", "d:", "D:", "lp1:"]);
         let folder = *rng.choose(FOLDERS);
         let space = *rng.choose(&["", "\n", "\r\n  "]);
+        let href_space = *rng.choose(&["", " ", "\t", "\n", "\r\n  "]);
         let mut complete = HashSet::new();
         let mut names = vec![String::new()];
         for _ in 0..rng.gen_usize(12) {
@@ -633,7 +634,7 @@ fn fuzz_webdav_folder_listing() {
         let mut xml = format!("<?xml version=\"1.0\"?>{space}<{prefix}multistatus>{space}");
         for name in &names {
             xml.push_str(&format!(
-                "<{prefix}response>{space}<{prefix}href>{folder}{name}</{prefix}href>{space}\
+                "<{prefix}response>{space}<{prefix}href>{href_space}{folder}{name}{href_space}</{prefix}href>{space}\
                  <{prefix}propstat><{prefix}status>HTTP/1.1 200 OK</{prefix}status></{prefix}propstat>{space}\
                  </{prefix}response>{space}"
             ));
@@ -647,10 +648,21 @@ fn fuzz_webdav_folder_listing() {
         } else {
             rng.gen_bytes(400)
         };
-        let contains = |part: String| broken.windows(part.len()).any(|w| w == part.as_bytes());
+        let contains = |part: String| {
+            let pat = part.as_bytes();
+            broken.windows(pat.len()).enumerate().any(|(i, w)| {
+                if w != pat {
+                    return false;
+                }
+                let rest = &broken[i + pat.len()..];
+                rest.iter()
+                    .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    .is_some_and(|b| *b == b'<')
+            })
+        };
         for key in storage.stored_keys(&FixedWebDav::new(207, broken.clone())).unwrap() {
             assert!(is_attachment_key(&key), "{key:?} is not a key");
-            assert!(contains(format!("/{key}.zip<")) && contains(format!("/{key}.prop<")), "{key}");
+            assert!(contains(format!("/{key}.zip")) && contains(format!("/{key}.prop")), "{key}");
         }
     });
 }
@@ -663,9 +675,21 @@ fn fuzz_webdav_prop_file() {
     let storage = WebDavStorage::new("https://dav.example.org", "ada", "s3cret").unwrap();
 
     run_fuzz_target("fuzz_webdav_prop_file", |rng, _| {
+        let md5_lower = format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64());
+        let upper = rng.gen_bool();
         let written = FileProperties {
             mtime: (rng.next_u64() % (MAX_MTIME + 1)) as i64,
-            md5: rng.gen_bool().then(|| format!("{:016x}{:016x}", rng.next_u64(), rng.next_u64())),
+            md5: rng.gen_bool().then(|| {
+                if upper {
+                    md5_lower.to_ascii_uppercase()
+                } else {
+                    md5_lower.clone()
+                }
+            }),
+        };
+        let expected = FileProperties {
+            mtime: written.mtime,
+            md5: written.md5.as_deref().map(str::to_ascii_lowercase),
         };
         let server = FixedWebDav::new(404, Vec::new());
         storage.upload(&server, "ABCD2345", b"zip".to_vec(), &written).unwrap();
@@ -673,7 +697,7 @@ fn fuzz_webdav_prop_file() {
         let read = |body: Vec<u8>| {
             storage.properties(&FixedWebDav::new(200, body), "ABCD2345").unwrap()
         };
-        assert_eq!(read(prop.clone()), Some(written));
+        assert_eq!(read(prop.clone()), Some(expected));
 
         let broken = match rng.gen_usize(4) {
             0 => rng.gen_bytes(200),

@@ -5549,6 +5549,8 @@ impl OverlayHostView {
                             .child(icon(state_icon, 15., state_color))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(12.5 * theme.scale))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.foreground)
