@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Fixed
+- **Selecting several items with Shift (@alberti42):** `Shift+Up`, `Shift+Down` and clicks with Shift now extend or shorten the selection from the item where it started. Before, the arrow keys never selected more than two items.
+
 ## [0.9.4] - 2026-12-28
 
 ### Added
