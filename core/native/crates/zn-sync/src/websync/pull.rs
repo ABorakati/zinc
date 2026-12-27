@@ -8,25 +8,31 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use zn_db::db::keys::{derive_columns, resolve_now_iso};
+use zn_db::db::keys::{derive_columns, in_tx, resolve_now_iso};
 use zn_base::error::{CoreError, CoreResult};
 use zn_db::db::attachments::RELATIVE_PREFIX;
+use zn_db::migrations::{ANNOTATION_VERSION_SQL, COLLECTION_VERSION_SQL, ITEM_VERSION_SQL};
 use zn_db::files::storage::{
     FilesConfig, effective_base_dir, join_rel, relative_under_platform,
     resolve_stored_path_with_base, stored_form_for_new_link,
 };
 use zn_search::search::fts::index_item;
-use zn_base::traits::{FsBackend, HttpBackend, SqlBackend, SqlValue};
+use zn_base::traits::{FsBackend, HttpBackend, HttpResponse, SqlBackend, SqlValue};
 use crate::websync::client::{
     SyncStep,
     RequestInitEx, ZoteroWebClient, failure, is_ok_status, library_version, parse_iso_ms,
 };
 use crate::websync::convert::annotation_from_remote;
 use crate::websync::library::{LibraryRef, set_web_versions, user_ref, web_versions};
+use crate::sync::link::{forget_in_zotero, is_linked, set_quiet, set_sets_on_server, shares_account};
+use zn_db::migrations::QUIET_ZOTERO;
+use crate::websync::service::without_outbox;
+use crate::websync::merge::{MergeKind, Side, base_after, reconcile, same_version};
 use crate::websync::state::{LINK_PATH_PREFIX, ZOTERO_LOCAL_SOURCE_KEY, get_state, set_state};
 use zn_db::db::libraries::USER_LIBRARY;
 
-const BATCH: usize = 50;
+/// Objects per request, as in Zotero.
+const BATCH: usize = 100;
 const MAX_RESTARTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -85,6 +91,15 @@ pub struct RemoteDelete {
 pub struct RemoteChanges {
     pub upserts: Vec<RemoteUpsert>,
     pub deletes: Vec<RemoteDelete>,
+    /// The papers in each collection that was deleted here and comes back.
+    #[serde(default)]
+    pub members: BTreeMap<String, Vec<String>>,
+    /// Collections that went with the one they were in. zotero.org names only that one.
+    #[serde(default)]
+    pub unlisted: Vec<String>,
+    /// The versions to record for `upserts` that are applied.
+    #[serde(skip)]
+    pub versions: Vec<VersionRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,59 +169,6 @@ pub struct PullContext<'a> {
 /// Milliseconds for Zotero's `"YYYY-MM-DD HH:MM:SS"` (UTC) and ISO timestamps; `0` when unparseable.
 pub fn ms(s: Option<&str>) -> i64 {
     s.and_then(parse_iso_ms).unwrap_or(0)
-}
-
-fn stable_json(v: &Value) -> String {
-    match v {
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(stable_json).collect();
-            format!("[{}]", parts.join(","))
-        }
-        Value::Object(obj) => {
-            let mut keys: Vec<&String> = obj.keys().collect();
-            keys.sort();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    let k_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned());
-                    format!("{k_json}:{}", stable_json(&obj[k]))
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        _ => serde_json::to_string(v).unwrap_or_else(|_| "null".to_owned()),
-    }
-}
-
-fn is_ignored_field(k: &str) -> bool {
-    matches!(k, "dateModified" | "version" | "key" | "deleted" | "synced")
-}
-
-/// True when two versions of an object differ only in bookkeeping fields.
-pub fn same_content(a: &Value, b: &Value) -> bool {
-    fn strip(v: &Value) -> Value {
-        let Some(obj) = v.as_object() else {
-            return v.clone();
-        };
-        let mut out = Map::new();
-        for (k, x) in obj {
-            if !is_ignored_field(k) {
-                out.insert(k.clone(), x.clone());
-            }
-        }
-        for k in ["tags", "collections"] {
-            if let Some(Value::Array(arr)) = out.get(k) {
-                let mut sorted: Vec<String> = arr.iter().map(stable_json).collect();
-                sorted.sort();
-                out.insert(
-                    k.to_owned(),
-                    Value::Array(sorted.into_iter().map(Value::String).collect()),
-                );
-            }
-        }
-        Value::Object(out)
-    }
-    stable_json(&strip(a)) == stable_json(&strip(b))
 }
 
 fn is_abs_path(raw: &str) -> bool {
@@ -393,29 +355,34 @@ struct ApplyCtx<'a> {
     /// Upserts that were not applied because a prerequisite is missing or the write was
     /// rolled back. They stay on the retry queue and their versions are not recorded.
     deferred: HashSet<(EntityType, String)>,
+    /// The collections that the other side deleted.
+    erased: HashSet<String>,
+    /// Zotero on this computer has a queue of its own.
+    linked: bool,
 }
 
 /// Runs one change in its own savepoint; `false` when it was rolled back.
-fn safely<F>(c: &mut ApplyCtx<'_>, id: Option<(EntityType, &str)>, f: F) -> bool
+///
+/// Fails when the savepoint is gone. SQLite can undo the whole transaction by itself, on a full disk
+/// for example, and what follows would then be saved one by one, as edits made here.
+fn safely<F>(c: &mut ApplyCtx<'_>, id: Option<(EntityType, &str)>, f: F) -> CoreResult<bool>
 where
     F: FnOnce(&mut ApplyCtx<'_>) -> CoreResult<()>,
 {
-    let defer = |c: &mut ApplyCtx<'_>| {
+    c.db.execute_batch("SAVEPOINT ws_apply_sp")?;
+    let applied = f(c).is_ok();
+    if !applied {
+        c.db.execute_batch("ROLLBACK TO SAVEPOINT ws_apply_sp")?;
         c.report.skipped += 1;
         if let Some((entity_type, key)) = id {
             c.deferred.insert((entity_type, key.to_owned()));
         }
-    };
-    if c.db.execute_batch("SAVEPOINT ws_apply_sp").is_err() {
-        defer(c);
-        return false;
     }
-    let applied = f(c).is_ok() && c.db.execute_batch("RELEASE SAVEPOINT ws_apply_sp").is_ok();
-    if !applied {
-        let _ = c.db.execute_batch("ROLLBACK TO SAVEPOINT ws_apply_sp; RELEASE SAVEPOINT ws_apply_sp");
-        defer(c);
+    c.db.execute_batch("RELEASE SAVEPOINT ws_apply_sp")?;
+    if c.linked {
+        set_quiet(c.db, QUIET_ZOTERO, false)?;
     }
-    applied
+    Ok(applied)
 }
 
 fn collides(c: &mut ApplyCtx<'_>, table: &str, key: &str) -> CoreResult<bool> {
@@ -447,8 +414,10 @@ fn in_other_library(
 }
 
 fn break_collection_loops(c: &mut ApplyCtx<'_>) -> CoreResult<()> {
+    FOR_ZOTERO_ORG.take_out_of_deleted(c.db)?;
     c.db.execute(
-        "UPDATE collections SET parent_key = NULL WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM collections)",
+        "UPDATE collections SET parent_key = NULL WHERE parent_key IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM collections p WHERE p.key = collections.parent_key AND p.library_id = collections.library_id)",
         &[],
     )?;
     for start in &c.batch_collections {
@@ -476,48 +445,15 @@ fn break_collection_loops(c: &mut ApplyCtx<'_>) -> CoreResult<()> {
 }
 
 fn set_base(db: &dyn SqlBackend, entity_type: EntityType, key: &str, dm: &str) -> CoreResult<()> {
-    db.execute(
-        "INSERT OR REPLACE INTO sync_base(type, key, date_modified) VALUES(?, ?, ?)",
-        &[
-            SqlValue::Text(entity_type.as_str().to_owned()),
-            SqlValue::Text(key.to_owned()),
-            SqlValue::Text(dm.to_owned()),
-        ],
-    )?;
-    Ok(())
+    FOR_ZOTERO_ORG.set_base(db, entity_type, key, dm)
 }
 
-fn has_outbox(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
-    let rows = db.query_rows(
-        "SELECT 1 FROM sync_outbox WHERE type = ? AND key = ? LIMIT 1",
-        &[
-            SqlValue::Text(entity_type.as_str().to_owned()),
-            SqlValue::Text(key.to_owned()),
-        ],
-    )?;
-    Ok(!rows.is_empty())
+pub(super) fn has_outbox(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
+    FOR_ZOTERO_ORG.has(db, entity_type, key)
 }
 
 fn clear_outbox(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<()> {
-    db.execute(
-        "DELETE FROM sync_outbox WHERE type = ? AND key = ?",
-        &[
-            SqlValue::Text(entity_type.as_str().to_owned()),
-            SqlValue::Text(key.to_owned()),
-        ],
-    )?;
-    Ok(())
-}
-
-fn base_ms(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<i64> {
-    let rows = db.query_rows(
-        "SELECT date_modified FROM sync_base WHERE type = ? AND key = ?",
-        &[
-            SqlValue::Text(entity_type.as_str().to_owned()),
-            SqlValue::Text(key.to_owned()),
-        ],
-    )?;
-    Ok(ms(rows.first().and_then(|r| r.get_str("date_modified"))))
+    FOR_ZOTERO_ORG.clear(db, entity_type, key)
 }
 
 fn record_conflict(
@@ -549,83 +485,458 @@ fn record_conflict(
     Ok(())
 }
 
-struct LocalSnapshot {
-    json: Value,
-    ms: i64,
-}
-
-fn local_snapshot(
+/// The object as it is here, in the shape of [`ITEM_VERSION_SQL`] and its siblings.
+pub(crate) fn local_version(
     db: &dyn SqlBackend,
     entity_type: EntityType,
     key: &str,
-) -> CoreResult<Option<LocalSnapshot>> {
-    match entity_type {
-        EntityType::Item => {
-            let rows = db.query_rows(
-                "SELECT data, date_modified FROM items WHERE key = ?",
-                &[SqlValue::Text(key.to_owned())],
-            )?;
-            let Some(r) = rows.first() else {
-                return Ok(None);
-            };
-            let json: Value = serde_json::from_str(r.get_str("data").unwrap_or("{}"))?;
-            Ok(Some(LocalSnapshot {
-                json,
-                ms: ms(r.get_str("date_modified")),
-            }))
+) -> CoreResult<Option<Map<String, Value>>> {
+    let sql = match entity_type {
+        EntityType::Item => ITEM_VERSION_SQL,
+        EntityType::Annotation => ANNOTATION_VERSION_SQL,
+        EntityType::Collection => COLLECTION_VERSION_SQL,
+    };
+    first_json(db, &sql.replace("?key", "?"), &[SqlValue::Text(key.to_owned())])
+}
+
+fn first_json(
+    db: &dyn SqlBackend,
+    sql: &str,
+    params: &[SqlValue],
+) -> CoreResult<Option<Map<String, Value>>> {
+    let rows = db.query_rows(sql, params)?;
+    let Some(json) = rows.first().and_then(|r| r.get_str("json")) else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(json)?)
+}
+
+/// Where a linked file was moved to here, when zotero.org has not been told yet. The path is not in
+/// the item's data.
+fn unsent_link_path(db: &dyn SqlBackend, key: &str) -> CoreResult<Option<String>> {
+    let rows = db.query_rows(
+        "SELECT path FROM attachments WHERE item_key = ?1 AND link_mode = 'linked_file' AND path <> ''
+         AND path IS NOT (SELECT value FROM sync_state WHERE name = ?2)",
+        &[
+            SqlValue::Text(key.to_owned()),
+            SqlValue::Text(format!("{LINK_PATH_PREFIX}{key}")),
+        ],
+    )?;
+    Ok(rows.first().and_then(|r| r.get_str("path")).map(str::to_owned))
+}
+
+/// When the object was last changed here.
+fn local_ms(
+    queue: &Queue,
+    db: &dyn SqlBackend,
+    entity_type: EntityType,
+    key: &str,
+    local: &Map<String, Value>,
+) -> CoreResult<i64> {
+    let table = match entity_type {
+        EntityType::Item => "items",
+        EntityType::Annotation => "annotations",
+        EntityType::Collection => return queue.changed_at(db, entity_type, key),
+    };
+    let sql = format!("SELECT date_modified AS at FROM {table} WHERE key = ?");
+    let rows = db.query_rows(&sql, &[SqlValue::Text(key.to_owned())])?;
+    let at = rows.first().and_then(|r| r.get_str("at"));
+    Ok(ms(at.or_else(|| local.get("dateModified").and_then(Value::as_str))))
+}
+
+/// The unsent changes for one side, the dates it had at the last sync, the versions it had before
+/// the unsent changes, and the versions on their way there.
+pub(crate) struct Queue {
+    outbox: &'static str,
+    base: &'static str,
+    pristine: &'static str,
+    sent: &'static str,
+}
+
+pub(crate) const FOR_ZOTERO_ORG: Queue = Queue {
+    outbox: "sync_outbox",
+    base: "sync_base",
+    pristine: "sync_pristine",
+    sent: "sync_sent",
+};
+pub(crate) const FOR_LOCAL_ZOTERO: Queue = Queue {
+    outbox: "zotero_outbox",
+    base: "zotero_base",
+    pristine: "zotero_pristine",
+    sent: "zotero_sent",
+};
+
+/// The item without this collection.
+fn outside(item: &Map<String, Value>, collection: &str) -> Map<String, Value> {
+    let mut item = item.clone();
+    if let Some(Value::Array(list)) = item.get_mut("collections") {
+        list.retain(|c| c.as_str() != Some(collection));
+    }
+    item
+}
+
+/// A row of a table of versions that are on their way.
+pub(crate) struct SentNote {
+    id: i64,
+    pub(crate) entity_type: EntityType,
+    pub(crate) key: String,
+}
+
+pub(crate) fn object(entity_type: EntityType, key: &str) -> [SqlValue; 2] {
+    [SqlValue::Text(entity_type.as_str().to_owned()), SqlValue::Text(key.to_owned())]
+}
+
+impl Queue {
+    pub(crate) fn has(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
+        let sql = format!("SELECT 1 FROM {} WHERE type = ? AND key = ? LIMIT 1", self.outbox);
+        Ok(!db.query_rows(&sql, &object(entity_type, key))?.is_empty())
+    }
+
+    pub(crate) fn clear(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<()> {
+        let sql = format!("DELETE FROM {} WHERE type = ? AND key = ?", self.outbox);
+        db.execute(&sql, &object(entity_type, key))?;
+        Ok(())
+    }
+
+    /// When the last of the waiting changes was made.
+    fn changed_at(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<i64> {
+        let sql = format!("SELECT max(at) AS at FROM {} WHERE type = ? AND key = ?", self.outbox);
+        let rows = db.query_rows(&sql, &object(entity_type, key))?;
+        Ok(ms(rows.first().and_then(|r| r.get_str("at"))))
+    }
+
+    fn base_ms(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<i64> {
+        let sql = format!("SELECT date_modified FROM {} WHERE type = ? AND key = ?", self.base);
+        let rows = db.query_rows(&sql, &object(entity_type, key))?;
+        Ok(ms(rows.first().and_then(|r| r.get_str("date_modified"))))
+    }
+
+    /// The other side deleted the object, and it stays here: it is a new object there.
+    pub(crate) fn is_new_there(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<()> {
+        for table in [self.base, self.pristine, self.sent] {
+            db.execute(&format!("DELETE FROM {table} WHERE type = ? AND key = ?"), &object(entity_type, key))?;
         }
-        EntityType::Annotation => {
-            let rows = db.query_rows(
-                "SELECT data, date_modified FROM annotations WHERE key = ?",
-                &[SqlValue::Text(key.to_owned())],
-            )?;
-            let Some(r) = rows.first() else {
-                return Ok(None);
-            };
-            let json: Value = serde_json::from_str(r.get_str("data").unwrap_or("{}"))?;
-            Ok(Some(LocalSnapshot {
-                json,
-                ms: ms(r.get_str("date_modified")),
-            }))
+        Ok(())
+    }
+
+    /// Whether the object was deleted here, which the other side has yet to hear.
+    pub(crate) fn deleted_here(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
+        Ok(self.has(db, entity_type, key)? && local_version(db, entity_type, key)?.is_none())
+    }
+
+    /// A collection that was deleted here is back. That it lost its papers is no change of ours any more.
+    pub(crate) fn collection_is_back(&self, db: &dyn SqlBackend, collection: &str) -> CoreResult<()> {
+        let sql = format!("SELECT key FROM {} WHERE type = 'item' AND instr(data, ?)", self.pristine);
+        let items = db.query_rows(&sql, &[SqlValue::Text(format!("\"{collection}\""))])?;
+        for key in items.iter().filter_map(|row| row.get_str("key")) {
+            self.rewrite(db, EntityType::Item, key, |data| outside(data, collection))?;
         }
-        EntityType::Collection => {
-            let rows = db.query_rows(
-                "SELECT key, name, parent_key FROM collections WHERE key = ?",
-                &[SqlValue::Text(key.to_owned())],
-            )?;
-            let Some(r) = rows.first() else {
-                return Ok(None);
-            };
-            let at_rows = db.query_rows(
-                "SELECT max(at) AS at FROM sync_outbox WHERE type = 'collection' AND key = ?",
-                &[SqlValue::Text(key.to_owned())],
-            )?;
-            let at = at_rows.first().and_then(|x| x.get_str("at"));
-            let mut m = Map::new();
-            m.insert(
-                "key".to_owned(),
-                Value::String(r.get_str("key").unwrap_or(key).to_owned()),
-            );
-            m.insert(
-                "name".to_owned(),
-                Value::String(r.get_str("name").unwrap_or("").to_owned()),
-            );
-            let parent_val = match r.get_str("parent_key") {
-                Some(p) if !p.is_empty() => Value::String(p.to_owned()),
-                _ => Value::Bool(false),
-            };
-            m.insert("parentCollection".to_owned(), parent_val);
-            Ok(Some(LocalSnapshot {
-                json: Value::Object(m),
-                ms: ms(at),
-            }))
+        Ok(())
+    }
+
+    fn set_base(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str, date: &str) -> CoreResult<()> {
+        let [kind, key] = object(entity_type, key);
+        let sql = format!("INSERT OR REPLACE INTO {}(type, key, date_modified) VALUES(?, ?, ?)", self.base);
+        db.execute(&sql, &[kind, key, SqlValue::Text(date.to_owned())])?;
+        Ok(())
+    }
+
+    /// The version the other side had when the first unsent change was made. `None` for a new
+    /// object, and for a change from before Zinc stored this.
+    pub(crate) fn pristine(
+        &self,
+        db: &dyn SqlBackend,
+        entity_type: EntityType,
+        key: &str,
+    ) -> CoreResult<Option<Map<String, Value>>> {
+        // An edit that changed nothing, such as adding a tag twice, stores a version without a queue
+        // entry, and nobody keeps that one up to date.
+        let sql = format!(
+            "SELECT data AS json FROM {} WHERE type = ?1 AND key = ?2
+             AND EXISTS (SELECT 1 FROM {} WHERE type = ?1 AND key = ?2)",
+            self.pristine, self.outbox
+        );
+        first_json(db, &sql, &object(entity_type, key))
+    }
+
+    /// The versions that were sent and may have arrived, oldest first.
+    pub(crate) fn sent(&self, db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<Vec<Map<String, Value>>> {
+        let sql = format!("SELECT data FROM {} WHERE type = ? AND key = ? ORDER BY id", self.sent);
+        let rows = db.query_rows(&sql, &object(entity_type, key))?;
+        rows.iter().filter_map(|r| r.get_str("data")).map(|data| Ok(serde_json::from_str(data)?)).collect()
+    }
+
+    /// Notes what is about to be sent. Nothing may be sent before this is saved: when Zinc then
+    /// never hears that it arrived, an edit that is undone here would look like no change at all.
+    ///
+    /// Returns the notes that are new, for [`Self::forget_sent`].
+    pub(crate) fn note_sent<'a>(
+        &self,
+        db: &dyn SqlBackend,
+        versions: impl IntoIterator<Item = (EntityType, &'a str, &'a Map<String, Value>)>,
+    ) -> CoreResult<Vec<SentNote>> {
+        let sql = format!("INSERT OR IGNORE INTO {}(type, key, data) VALUES(?, ?, ?)", self.sent);
+        in_tx(db, || {
+            let mut new = Vec::new();
+            for (entity_type, key, data) in versions {
+                let [kind, id] = object(entity_type, key);
+                if db.execute(&sql, &[kind, id, SqlValue::Text(serde_json::to_string(data)?)])? > 0 {
+                    new.push(SentNote { id: db.last_insert_rowid()?, entity_type, key: key.to_owned() });
+                }
+            }
+            Ok(new)
+        })
+    }
+
+    /// The other side refused these for certain. A note that stayed would make the same change by
+    /// someone else look like ours. Notes of earlier attempts stay: nobody knows what became of those.
+    pub(crate) fn forget_sent<'a>(
+        &self,
+        db: &dyn SqlBackend,
+        refused: impl IntoIterator<Item = &'a SentNote>,
+    ) -> CoreResult<()> {
+        let sql = format!("DELETE FROM {} WHERE id = ?", self.sent);
+        in_tx(db, || {
+            for note in refused {
+                db.execute(&sql, &[SqlValue::Integer(note.id)])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Rewrites what the other side had, and what was sent to it, with `change`.
+    pub(crate) fn rewrite(
+        &self,
+        db: &dyn SqlBackend,
+        entity_type: EntityType,
+        key: &str,
+        change: impl Fn(&Map<String, Value>) -> Map<String, Value>,
+    ) -> CoreResult<()> {
+        for table in [self.pristine, self.sent] {
+            let id = if table == self.sent { "id" } else { "0 AS id" };
+            let sql = format!("SELECT {id}, data FROM {table} WHERE type = ? AND key = ? ORDER BY 1");
+            for row in db.query_rows(&sql, &object(entity_type, key))? {
+                let old = row.get_str("data").unwrap_or("{}");
+                let new = SqlValue::Text(serde_json::to_string(&change(&serde_json::from_str(old)?))?);
+                let [kind, key] = object(entity_type, key);
+                db.execute(
+                    &format!("UPDATE OR IGNORE {table} SET data = ? WHERE type = ? AND key = ? AND data = ?"),
+                    &[new, kind, key, SqlValue::Text(old.to_owned())],
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    /// The other side has `data`, which is not what is here.
+    pub(crate) fn remember(
+        &self,
+        db: &dyn SqlBackend,
+        entity_type: EntityType,
+        key: &str,
+        data: &Map<String, Value>,
+    ) -> CoreResult<()> {
+        let sql = format!(
+            "INSERT INTO {}(type, key, op, library_id) VALUES(?1, ?2, 'upsert', coalesce(
+                (SELECT library_id FROM items WHERE key = ?2 AND ?1 = 'item'),
+                (SELECT library_id FROM collections WHERE key = ?2 AND ?1 = 'collection'), 1))
+             ON CONFLICT(type, key, op) DO NOTHING",
+            self.outbox
+        );
+        db.execute(&sql, &object(entity_type, key))?;
+        self.set_pristine(db, entity_type, key, data)
+    }
+
+    /// zotero.org has `child` in the folder `parent`, which is deleted here. Makes sure that it hears
+    /// that `child` is not in there any more.
+    pub(crate) fn is_in_there(&self, db: &dyn SqlBackend, child: &str, parent: &str) -> CoreResult<()> {
+        let inside = |data: &Map<String, Value>| {
+            let mut data = data.clone();
+            data.insert("parentCollection".to_owned(), Value::String(parent.to_owned()));
+            data
+        };
+        if self.pristine(db, EntityType::Collection, child)?.is_some() {
+            self.rewrite(db, EntityType::Collection, child, inside)
+        } else if let Some(ours) = local_version(db, EntityType::Collection, child)? {
+            self.remember(db, EntityType::Collection, child, &inside(&ours))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The other side lost this collection without saying so. It is sent again, with its papers.
+    pub(crate) fn send_again(&self, db: &dyn SqlBackend, collection: &str) -> CoreResult<()> {
+        let Some(ours) = local_version(db, EntityType::Collection, collection)? else { return Ok(()) };
+        self.remember(db, EntityType::Collection, collection, &ours)?;
+        self.is_new_there(db, EntityType::Collection, collection)?;
+        db.execute(
+            "DELETE FROM websync_versions WHERE type = 'collection' AND key = ?",
+            &[SqlValue::Text(collection.to_owned())],
+        )?;
+        self.send_members(db, collection)
+    }
+
+    /// Collections that the other side has in one that was deleted here. That one is about to be deleted
+    /// there too, with everything that is still in it, so the other side has to hear that these are not.
+    pub(crate) fn take_out_of_deleted(&self, db: &dyn SqlBackend) -> CoreResult<()> {
+        let lost = db.query_rows(
+            "SELECT key, parent_key FROM collections
+             WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM collections)",
+            &[],
+        )?;
+        for row in &lost {
+            let (Some(key), Some(parent)) = (row.get_str("key"), row.get_str("parent_key")) else { continue };
+            if self.has(db, EntityType::Collection, parent)?
+                && !self.has(db, EntityType::Collection, key)?
+                && let Some(theirs) = local_version(db, EntityType::Collection, key)?
+            {
+                self.remember(db, EntityType::Collection, key, &theirs)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The other side deleted these collections and took the papers out of them. The ones that were
+    /// changed here stay, and the other side has to hear of their papers again. Do this before its
+    /// papers are applied: they no longer list the collection.
+    pub(crate) fn keep_members<'k>(&self, db: &dyn SqlBackend, erased: impl IntoIterator<Item = &'k String>) -> CoreResult<()> {
+        for key in erased {
+            if self.has(db, EntityType::Collection, key)? {
+                self.send_members(db, key)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_members(&self, db: &dyn SqlBackend, collection: &str) -> CoreResult<()> {
+        let members = db.query_rows(
+            "SELECT item_key FROM collection_items WHERE collection_key = ?",
+            &[SqlValue::Text(collection.to_owned())],
+        )?;
+        for key in members.iter().filter_map(|row| row.get_str("item_key")) {
+            if self.has(db, EntityType::Item, key)? {
+                self.rewrite(db, EntityType::Item, key, |data| outside(data, collection))?;
+            } else if let Some(item) = local_version(db, EntityType::Item, key)? {
+                self.remember(db, EntityType::Item, key, &outside(&item, collection))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The other side now has `data`, and the object here still has unsent changes. Whatever was sent
+    /// before is in it, or never arrived.
+    pub(crate) fn set_pristine(
+        &self,
+        db: &dyn SqlBackend,
+        entity_type: EntityType,
+        key: &str,
+        data: &Map<String, Value>,
+    ) -> CoreResult<()> {
+        let [kind, key] = object(entity_type, key);
+        let sql = format!("INSERT OR REPLACE INTO {}(type, key, data) VALUES(?, ?, ?)", self.pristine);
+        db.execute(&sql, &[kind.clone(), key.clone(), SqlValue::Text(serde_json::to_string(data)?)])?;
+        db.execute(&format!("DELETE FROM {} WHERE type = ? AND key = ?", self.sent), &[kind, key])?;
+        Ok(())
     }
 }
 
-enum Decision {
+pub(crate) enum Decision {
+    /// Nothing is waiting to be sent: take the other side's version.
     Apply,
+    /// Take this combination of both versions.
+    ApplyMerged(Map<String, Value>),
+    /// Our version stays: it has everything, or it was deleted here after the change on zotero.org.
     Skip,
+}
+
+/// What to do with the other side's version `data` of an object that may have unsent changes here.
+///
+/// As in Zotero, changes to different fields are combined, and only a field that both sides changed
+/// is a conflict. Until the person decides, the newer value of such a field is used.
+///
+/// Both routes use this: zotero.org, and Zotero on this computer. `conflicts` counts what was
+/// recorded for the person.
+pub(crate) fn settle(
+    queue: &Queue,
+    db: &dyn SqlBackend,
+    now: &str,
+    entity_type: EntityType,
+    key: &str,
+    data: &Map<String, Value>,
+    remote_ms: i64,
+    conflicts: &mut usize,
+) -> CoreResult<Decision> {
+    if !queue.has(db, entity_type, key)? {
+        return Ok(Decision::Apply);
+    }
+    let Some(local) = local_version(db, entity_type, key)? else {
+        let remote_val = Value::Object(data.clone());
+        let outbox_ms = queue.changed_at(db, entity_type, key)?;
+        *conflicts += 1;
+        // Dates have whole seconds. In the same second, the deletion is the later of the two.
+        if outbox_ms >= remote_ms {
+            record_conflict(db, entity_type, key, None, Some(&remote_val), "local")?;
+            queue.set_base(db, entity_type, key, now)?;
+            return Ok(Decision::Skip);
+        }
+        record_conflict(db, entity_type, key, None, Some(&remote_val), "remote")?;
+        queue.clear(db, entity_type, key)?;
+        return Ok(Decision::Apply);
+    };
+
+    let sent = queue.sent(db, entity_type, key)?;
+    let base = match base_after(queue.pristine(db, entity_type, key)?, &sent, data) {
+        Some(base) => Some(base),
+        None => {
+            let base = queue.base_ms(db, entity_type, key)?;
+            // An unsent change from before Zinc stored the last synced version. Zotero changes the
+            // date with every field, so only what it files without a new date can differ there.
+            (entity_type != EntityType::Collection && base > 0 && remote_ms <= base).then(|| {
+                let mut base = data.clone();
+                for set in ["tags", "collections", "relations", "deleted"] {
+                    base.remove(set);
+                }
+                base
+            })
+        }
+    };
+    let prefer = if remote_ms > local_ms(queue, db, entity_type, key, &local)? {
+        Side::Remote
+    } else {
+        Side::Local
+    };
+    let kind = match entity_type {
+        EntityType::Collection => MergeKind::Collection,
+        EntityType::Item | EntityType::Annotation => MergeKind::Item,
+    };
+    let mut merge = reconcile(kind, base.as_ref(), &local, data, prefer);
+    if !merge.conflicts.is_empty() {
+        // A side that cleared the field says so, for the window that shows the two versions.
+        for side in [&mut merge.local, &mut merge.remote] {
+            for field in &merge.conflicts {
+                side.entry(field.clone()).or_insert_with(|| Value::String(String::new()));
+            }
+        }
+        *conflicts += 1;
+        let resolved = match prefer {
+            Side::Local => "local",
+            Side::Remote => "remote",
+        };
+        let (local, remote) = (Value::Object(merge.local), Value::Object(merge.remote));
+        record_conflict(db, entity_type, key, Some(&local), Some(&remote), resolved)?;
+    }
+    let unsent = merge.local_changed
+        || (entity_type == EntityType::Item && unsent_link_path(db, key)?.is_some());
+    if unsent {
+        queue.set_pristine(db, entity_type, key, data)?;
+    } else {
+        queue.clear(db, entity_type, key)?;
+    }
+    if same_version(&merge.merged, &local) {
+        queue.set_base(db, entity_type, key, data.get("dateModified").and_then(Value::as_str).unwrap_or(now))?;
+        return Ok(Decision::Skip);
+    }
+    Ok(Decision::ApplyMerged(merge.merged))
 }
 
 fn decide(
@@ -635,61 +946,18 @@ fn decide(
     data: &Map<String, Value>,
     remote_ms: i64,
 ) -> CoreResult<Decision> {
-    if !has_outbox(c.db, entity_type, key)? {
-        return Ok(Decision::Apply);
+    if c.linked {
+        set_sets_on_server(c.db, entity_type, key, None)?;
     }
-    let base = base_ms(c.db, entity_type, key)?;
-    if base > 0 && remote_ms <= base {
-        return Ok(Decision::Skip);
+    let decision = settle(&FOR_ZOTERO_ORG, c.db, &c.now, entity_type, key, data, remote_ms, &mut c.report.conflicts)?;
+    if c.linked
+        && matches!(decision, Decision::Apply)
+        && local_version(c.db, entity_type, key)?.is_some_and(|ours| same_version(&ours, data))
+    {
+        // Only the date or the version is new, which is nothing to tell Zotero on this computer.
+        set_quiet(c.db, QUIET_ZOTERO, true)?;
     }
-    let remote_val = Value::Object(data.clone());
-    let Some(local) = local_snapshot(c.db, entity_type, key)? else {
-        let at_rows = c.db.query_rows(
-            "SELECT max(at) AS at FROM sync_outbox WHERE type = ? AND key = ?",
-            &[
-                SqlValue::Text(entity_type.as_str().to_owned()),
-                SqlValue::Text(key.to_owned()),
-            ],
-        )?;
-        let outbox_ms = ms(at_rows.first().and_then(|r| r.get_str("at")));
-        if outbox_ms > remote_ms {
-            record_conflict(c.db, entity_type, key, None, Some(&remote_val), "local")?;
-            c.report.conflicts += 1;
-            set_base(c.db, entity_type, key, &c.now)?;
-            return Ok(Decision::Skip);
-        }
-        record_conflict(c.db, entity_type, key, None, Some(&remote_val), "remote")?;
-        c.report.conflicts += 1;
-        clear_outbox(c.db, entity_type, key)?;
-        return Ok(Decision::Apply);
-    };
-    if same_content(&local.json, &remote_val) {
-        clear_outbox(c.db, entity_type, key)?;
-        return Ok(Decision::Apply);
-    }
-    c.report.conflicts += 1;
-    if remote_ms > local.ms {
-        record_conflict(
-            c.db,
-            entity_type,
-            key,
-            Some(&local.json),
-            Some(&remote_val),
-            "remote",
-        )?;
-        clear_outbox(c.db, entity_type, key)?;
-        Ok(Decision::Apply)
-    } else {
-        record_conflict(
-            c.db,
-            entity_type,
-            key,
-            Some(&local.json),
-            Some(&remote_val),
-            "local",
-        )?;
-        Ok(Decision::Skip)
-    }
+    Ok(decision)
 }
 
 fn refresh_collections_json(db: &dyn SqlBackend, item_key: &str) -> CoreResult<()> {
@@ -718,37 +986,26 @@ fn upsert_collection(
     if collides(c, "collections", key)? {
         return Ok(());
     }
-    let remote_ms = ms(Some(dm));
-    if matches!(
-        decide(c, EntityType::Collection, key, data, remote_ms)?,
-        Decision::Skip
-    ) {
-        c.report.skipped += 1;
-        if has_outbox(c.db, EntityType::Collection, key)? {
-            let base_dm = if dm.is_empty() { c.now.as_str() } else { dm };
-            set_base(c.db, EntityType::Collection, key, base_dm)?;
+    let merged;
+    let data = match decide(c, EntityType::Collection, key, data, ms(Some(dm)))? {
+        Decision::Apply => data,
+        Decision::ApplyMerged(m) => {
+            merged = m;
+            &merged
         }
-        return Ok(());
-    }
+        Decision::Skip => {
+            c.report.skipped += 1;
+            return Ok(());
+        }
+    };
     let name = data.get("name").and_then(Value::as_str).unwrap_or("");
     let mut parent = data
         .get("parentCollection")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if let Some(ref p) = parent {
-        if p == key {
-            parent = None;
-        } else if !c.batch_collections.contains(p) {
-            let rows = c.db.query_rows(
-                "SELECT 1 FROM collections WHERE key = ? AND library_id = ?",
-                &[SqlValue::Text(p.clone()), SqlValue::Integer(c.library_id)],
-            )?;
-            if rows.is_empty() {
-                parent = None;
-            }
-        }
-    }
+    // A parent that is not here is dealt with once all collections are in.
+    parent.take_if(|p| p == key);
     let version = data.get("version").and_then(Value::as_i64).unwrap_or(0);
     c.db.execute(
         "INSERT INTO collections(key, name, parent_key, version, library_id) VALUES(?, ?, ?, ?, ?)
@@ -852,6 +1109,8 @@ fn upsert_item(
             .is_empty();
         if p == key || parents_parent.is_some() || has_children {
             c.report.skipped += 1;
+            // Not here, so it must be asked for again.
+            c.deferred.insert((EntityType::Item, key.to_owned()));
             return Ok(());
         }
     }
@@ -871,6 +1130,14 @@ fn upsert_item(
     let remote_ms = ms(Some(dm_or_mod.as_str()));
     let version = value_as_i64_js(data.get("version"));
 
+    // Its collection comes again with the next sync, and the item with it: without it now, the item
+    // would never be put into that collection.
+    let collections = data.get("collections").and_then(Value::as_array);
+    let unsaved = |k: &Value| k.as_str().is_some_and(|k| c.deferred.contains(&(EntityType::Collection, k.to_owned())));
+    if collections.is_some_and(|list| list.iter().any(unsaved)) {
+        return Err(CoreError::InvalidInput(format!("a collection of {key} is not here yet")));
+    }
+
     let existing_rows = c.db.query_rows(
         "SELECT date_modified, version FROM items WHERE key = ?",
         &[SqlValue::Text(key.to_owned())],
@@ -882,6 +1149,8 @@ fn upsert_item(
             && ms(ex_dm) == ms(Some(&modified))
             && ex_ver == version
             && value_truthy(data.get("inPublications")) == local_in_publications(c.db, key)?
+            // A change of Zotero shown here early has the date and version of its item too.
+            && local_version(c.db, EntityType::Item, key)?.is_some_and(|ours| same_version(&ours, data))
         {
             set_base(c.db, EntityType::Item, key, &dm_or_mod)?;
             c.report.skipped += 1;
@@ -889,16 +1158,26 @@ fn upsert_item(
         }
     }
 
-    if matches!(
-        decide(c, EntityType::Item, key, data, remote_ms)?,
-        Decision::Skip
-    ) {
-        c.report.skipped += 1;
-        if has_outbox(c.db, EntityType::Item, key)? {
-            set_base(c.db, EntityType::Item, key, &dm_or_mod)?;
+    let merged;
+    let data = match decide(c, EntityType::Item, key, data, remote_ms)? {
+        Decision::Apply => data,
+        Decision::ApplyMerged(m) => {
+            merged = m;
+            &merged
         }
-        return Ok(());
-    }
+        Decision::Skip => {
+            c.report.skipped += 1;
+            return Ok(());
+        }
+    };
+
+    // The parent and the date of a merged version can be ours.
+    let text = |field: &str| {
+        let value = data.get(field).and_then(Value::as_str);
+        value.filter(|s| !s.is_empty()).map(str::to_owned)
+    };
+    let parent = text("parentItem");
+    let modified = text("dateModified").unwrap_or(modified);
 
     let mut item_data = data.clone();
     item_data.insert("key".to_owned(), Value::String(key.to_owned()));
@@ -1019,13 +1298,21 @@ fn upsert_item(
             .get("linkMode")
             .and_then(Value::as_str)
             .unwrap_or("imported_file");
-        let path = if link_mode == "linked_file" {
+        let unsent_path = if link_mode == "linked_file" && has_outbox(c.db, EntityType::Item, key)? {
+            unsent_link_path(c.db, key)?
+        } else {
+            None
+        };
+        let agrees = unsent_path.is_none();
+        let path = if unsent_path.is_some() {
+            unsent_path
+        } else if link_mode == "linked_file" {
             let remote = item_data.get("path").and_then(Value::as_str).unwrap_or("");
             linked_file_path(&c.files_config, c.zotero_base, c.fs, remote, old_path)
         } else {
             attachment_path(c.data_dir, c.fs, key, &item_data, old_path)
         };
-        if link_mode == "linked_file" {
+        if link_mode == "linked_file" && agrees {
             // What is stored here now agrees with zotero.org; a push leaves it out until it changes.
             set_state(c.db, &format!("{LINK_PATH_PREFIX}{key}"), path.as_deref())?;
         }
@@ -1105,17 +1392,14 @@ fn upsert_annotation(
     } else {
         dm.to_owned()
     };
-    if matches!(
-        decide(c, EntityType::Annotation, key, data, ms(Some(dm_or_mod.as_str())))?,
-        Decision::Skip
-    ) {
-        c.report.skipped += 1;
-        if has_outbox(c.db, EntityType::Annotation, key)? {
-            set_base(c.db, EntityType::Annotation, key, &dm_or_mod)?;
+    let mut ann = match decide(c, EntityType::Annotation, key, data, ms(Some(dm_or_mod.as_str())))? {
+        Decision::Apply => data.clone(),
+        Decision::ApplyMerged(m) => m,
+        Decision::Skip => {
+            c.report.skipped += 1;
+            return Ok(());
         }
-        return Ok(());
-    }
-    let mut ann = data.clone();
+    };
     ann.remove("parentItem");
     ann.insert("id".to_owned(), Value::String(key.to_owned()));
     ann.insert("dateModified".to_owned(), Value::String(modified.clone()));
@@ -1178,10 +1462,7 @@ fn deletion_blocked_by_children(c: &mut ApplyCtx<'_>, key: &str) -> CoreResult<b
     if pending_kids.is_empty() && pending_anns.is_empty() {
         return Ok(false);
     }
-    let local = local_snapshot(c.db, EntityType::Item, key)?;
-    let mut local_obj = local
-        .and_then(|s| s.json.as_object().cloned())
-        .unwrap_or_default();
+    let mut local_obj = local_version(c.db, EntityType::Item, key)?.unwrap_or_default();
     let mut pending_all = pending_kids;
     pending_all.extend(pending_anns);
     local_obj.insert(
@@ -1197,10 +1478,7 @@ fn deletion_blocked_by_children(c: &mut ApplyCtx<'_>, key: &str) -> CoreResult<b
         "local",
     )?;
     c.report.conflicts += 1;
-    c.db.execute(
-        "DELETE FROM sync_base WHERE type = 'item' AND key = ?",
-        &[SqlValue::Text(key.to_owned())],
-    )?;
+    FOR_ZOTERO_ORG.is_new_there(c.db, EntityType::Item, key)?;
     c.db.execute(
         "INSERT INTO sync_outbox(type, key, op, library_id) VALUES('item', ?, 'upsert', ?) ON CONFLICT(type, key, op) DO NOTHING",
         &[SqlValue::Text(key.to_owned()), SqlValue::Integer(c.library_id)],
@@ -1257,16 +1535,10 @@ fn delete_remote(
         return Ok(());
     }
     if has_outbox(c.db, entity_type, key)? {
-        if let Some(local) = local_snapshot(c.db, entity_type, key)? {
-            record_conflict(c.db, entity_type, key, Some(&local.json), None, "local")?;
+        if let Some(local) = local_version(c.db, entity_type, key)? {
+            record_conflict(c.db, entity_type, key, Some(&Value::Object(local)), None, "local")?;
             c.report.conflicts += 1;
-            c.db.execute(
-                "DELETE FROM sync_base WHERE type = ? AND key = ?",
-                &[
-                    SqlValue::Text(entity_type.as_str().to_owned()),
-                    SqlValue::Text(key.to_owned()),
-                ],
-            )?;
+            FOR_ZOTERO_ORG.is_new_there(c.db, entity_type, key)?;
             return Ok(());
         }
         clear_outbox(c.db, entity_type, key)?;
@@ -1317,6 +1589,7 @@ fn delete_remote(
                  SELECT DISTINCT ci.item_key FROM collection_items ci JOIN d ON d.key = ci.collection_key",
                 &[SqlValue::Text(key.to_owned())],
             )?;
+            keep_subcollections(c.db, key, |k| c.erased.contains(k) && !has_outbox(c.db, EntityType::Collection, k).unwrap_or(true))?;
             let changes = c.db.execute(
                 "DELETE FROM collections WHERE key = ? AND library_id = ?",
                 &[SqlValue::Text(key.to_owned()), SqlValue::Integer(c.library_id)],
@@ -1330,6 +1603,24 @@ fn delete_remote(
                 }
             }
             c.report.deleted += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Deleting a collection deletes what is in it. Takes out the subcollections that stay: those that the
+/// other side did not delete, because they were made or moved here since, and those changed here.
+pub(crate) fn keep_subcollections(db: &dyn SqlBackend, key: &str, goes: impl Fn(&str) -> bool) -> CoreResult<()> {
+    let below = db.query_rows(
+        "WITH RECURSIVE d(key, parent) AS (SELECT key, parent_key FROM collections WHERE parent_key = ?
+            UNION SELECT c.key, c.parent_key FROM collections c JOIN d ON c.parent_key = d.key)
+         SELECT key, parent FROM d",
+        &[SqlValue::Text(key.to_owned())],
+    )?;
+    for row in &below {
+        let (Some(child), Some(parent)) = (row.get_str("key"), row.get_str("parent")) else { continue };
+        if !goes(child) && (parent == key || goes(parent)) {
+            db.execute("UPDATE collections SET parent_key = NULL WHERE key = ?", &[SqlValue::Text(child.to_owned())])?;
         }
     }
     Ok(())
@@ -1402,6 +1693,8 @@ pub fn apply_changes(
         batch_collections,
         batch_parent,
         deferred: HashSet::new(),
+        erased: deletes.iter().filter(|d| d.entity_type == EntityType::Collection).map(|d| d.key.clone()).collect(),
+        linked: library_id == USER_LIBRARY && is_linked(db)?,
     };
 
     db.begin_transaction()?;
@@ -1409,17 +1702,39 @@ pub fn apply_changes(
         db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
         db.execute_batch("PRAGMA defer_foreign_keys = ON")?;
         let inner_res: CoreResult<()> = (|| {
+            FOR_ZOTERO_ORG.keep_members(db, &c.erased)?;
+            for key in &changes.unlisted {
+                FOR_ZOTERO_ORG.send_again(db, key)?;
+            }
             for u in &upserts {
                 if u.entity_type == EntityType::Collection {
                     let id = Some((u.entity_type, u.key.as_str()));
-                    safely(&mut c, id, |ctx| upsert_collection(ctx, &u.key, &u.data, &u.date_modified));
+                    safely(&mut c, id, |ctx| upsert_collection(ctx, &u.key, &u.data, &u.date_modified))?;
                 }
             }
             break_collection_loops(&mut c)?;
             for u in &upserts {
                 if u.entity_type == EntityType::Item {
                     let id = Some((u.entity_type, u.key.as_str()));
-                    safely(&mut c, id, |ctx| upsert_item(ctx, &u.key, &u.data, &u.date_modified));
+                    safely(&mut c, id, |ctx| upsert_item(ctx, &u.key, &u.data, &u.date_modified))?;
+                }
+            }
+            for (collection, items) in &changes.members {
+                let added = db.query_rows(
+                    "SELECT i.key FROM items i JOIN collections c ON c.key = ?1 AND c.library_id = i.library_id
+                     WHERE i.key IN (SELECT value FROM json_each(?2)) AND i.library_id = ?3 AND i.parent_key IS NULL",
+                    &[
+                        SqlValue::Text(collection.clone()),
+                        SqlValue::Text(serde_json::to_string(items)?),
+                        SqlValue::Integer(library_id),
+                    ],
+                )?;
+                for key in added.iter().filter_map(|row| row.get_str("key")) {
+                    db.execute(
+                        "INSERT OR IGNORE INTO collection_items(collection_key, item_key) VALUES(?, ?)",
+                        &[SqlValue::Text(collection.clone()), SqlValue::Text(key.to_owned())],
+                    )?;
+                    refresh_collections_json(db, key)?;
                 }
             }
             db.execute(
@@ -1435,12 +1750,12 @@ pub fn apply_changes(
             for u in &upserts {
                 if u.entity_type == EntityType::Annotation {
                     let id = Some((u.entity_type, u.key.as_str()));
-                    safely(&mut c, id, |ctx| upsert_annotation(ctx, &u.key, &u.data, &u.date_modified));
+                    safely(&mut c, id, |ctx| upsert_annotation(ctx, &u.key, &u.data, &u.date_modified))?;
                 }
             }
             for kind in [EntityType::Annotation, EntityType::Item, EntityType::Collection] {
                 for d in deletes.iter().filter(|d| d.entity_type == kind) {
-                    if !safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key)) {
+                    if !safely(&mut c, None, |ctx| delete_remote(ctx, d.entity_type, &d.key))? {
                         c.report.undeleted.push(FailedEntity {
                             entity_type: d.entity_type,
                             key: d.key.clone(),
@@ -1450,8 +1765,74 @@ pub fn apply_changes(
             }
             Ok(())
         })();
-        let _ = db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        inner_res
+        // A flag that stays would keep every later edit from being queued: rather undo it all.
+        inner_res?;
+        db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[])?;
+
+        // Report unapplied objects for retry
+        let erased: HashSet<(EntityType, &str)> = deletes
+            .iter()
+            .map(|d| (d.entity_type, d.key.as_str()))
+            .collect();
+        let mut failed = Vec::new();
+        for u in &upserts {
+            if erased.contains(&(u.entity_type, u.key.as_str())) {
+                continue;
+            }
+            // A deferred write stays queued even when an older local copy exists: the remote
+            // version was not applied, so it must be fetched again once its prerequisite arrives.
+            let deferred = c.deferred.contains(&(u.entity_type, u.key.clone()));
+            if !deferred {
+                let sql = format!("SELECT 1 FROM {} WHERE key = ?", u.entity_type.table_name());
+                if !db
+                    .query_rows(&sql, &[SqlValue::Text(u.key.clone())])?
+                    .is_empty()
+                {
+                    continue;
+                }
+                if has_outbox(db, u.entity_type, &u.key)? {
+                    continue;
+                }
+            }
+            failed.push(FailedEntity {
+                entity_type: u.entity_type,
+                key: u.key.clone(),
+            });
+        }
+        if !failed.is_empty() {
+            c.report.failed = Some(failed);
+        }
+
+        // Saved together with the changes: a version that is recorded says that its change is here.
+        let failed: HashSet<(EntityType, &str)> = c.report.failed.iter().flatten()
+            .map(|f| (f.entity_type, f.key.as_str()))
+            .collect();
+        for v in &changes.versions {
+            if failed.contains(&(v.entity_type, v.key.as_str())) {
+                continue;
+            }
+            let here = match library_of(db, v.entity_type, &v.key)? {
+                Some(library) => library == library_id,
+                // Deleted here, which zotero.org has yet to hear.
+                None => has_outbox(db, v.entity_type, &v.key)?,
+            };
+            if here {
+                write_version(db, v)?;
+            }
+        }
+
+        for rowid in &c.unindex {
+            db.execute("DELETE FROM search WHERE rowid = ?", &[SqlValue::Integer(*rowid)])?;
+        }
+        for k in &c.reindex {
+            // An item that cannot be indexed is still synced.
+            db.execute_batch("SAVEPOINT ws_index")?;
+            if index_item(db, k).is_err() {
+                db.execute_batch("ROLLBACK TO SAVEPOINT ws_index")?;
+            }
+            db.execute_batch("RELEASE SAVEPOINT ws_index")?;
+        }
+        Ok(())
     })();
     match tx_res {
         Ok(()) => db.commit()?,
@@ -1461,67 +1842,25 @@ pub fn apply_changes(
         }
     }
 
-    // Report unapplied objects for retry
-    let erased: HashSet<(EntityType, &str)> = deletes
-        .iter()
-        .map(|d| (d.entity_type, d.key.as_str()))
-        .collect();
-    let mut failed = Vec::new();
-    for u in &upserts {
-        if erased.contains(&(u.entity_type, u.key.as_str())) {
-            continue;
-        }
-        // A deferred write stays queued even when an older local copy exists: the remote
-        // version was not applied, so it must be fetched again once its prerequisite arrives.
-        let deferred = c.deferred.contains(&(u.entity_type, u.key.clone()));
-        if !deferred {
-            let sql = format!("SELECT 1 FROM {} WHERE key = ?", u.entity_type.table_name());
-            if !db
-                .query_rows(&sql, &[SqlValue::Text(u.key.clone())])?
-                .is_empty()
-            {
-                continue;
-            }
-            if has_outbox(db, u.entity_type, &u.key)? {
-                continue;
-            }
-        }
-        failed.push(FailedEntity {
-            entity_type: u.entity_type,
-            key: u.key.clone(),
-        });
-    }
-    if !failed.is_empty() {
-        c.report.failed = Some(failed);
-    }
-
-    if !c.unindex.is_empty() || !c.reindex.is_empty() {
-        db.begin_transaction()?;
-        let idx_res: CoreResult<()> = (|| {
-            for rowid in &c.unindex {
-                db.execute(
-                    "DELETE FROM search WHERE rowid = ?",
-                    &[SqlValue::Integer(*rowid)],
-                )?;
-            }
-            for k in &c.reindex {
-                let _ = index_item(db, k);
-            }
-            Ok(())
-        })();
-        match idx_res {
-            Ok(()) => db.commit()?,
-            Err(e) => {
-                let _ = db.rollback();
-                return Err(e);
-            }
-        }
-    }
-
     Ok(c.report)
 }
 
 // ---------------------------------------------------------------- websync pull
+
+/// In `sync_state`: collections deleted here that Zotero on this computer brought back. Their papers
+/// have to be asked from zotero.org too.
+const FOLDERS_BACK: &str = "web_folders_back";
+
+fn folders_back(db: &dyn SqlBackend) -> CoreResult<Vec<String>> {
+    let list = get_state(db, FOLDERS_BACK)?;
+    Ok(list.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or_default())
+}
+
+pub(crate) fn note_folder_back(db: &dyn SqlBackend, key: &str) -> CoreResult<()> {
+    let mut list = folders_back(db)?;
+    list.push(key.to_owned());
+    set_state(db, FOLDERS_BACK, Some(&serde_json::to_string(&list)?))
+}
 
 fn retry_name(library_id: i64) -> String {
     if library_id == 1 {
@@ -1583,31 +1922,16 @@ pub fn known_versions(
     Ok(map)
 }
 
-pub fn record_versions(db: &dyn SqlBackend, rows: &[VersionRecord]) -> CoreResult<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    db.begin_transaction()?;
-    let res: CoreResult<()> = (|| {
-        for r in rows {
-            db.execute(
-                "INSERT INTO websync_versions(type, key, version) VALUES(?, ?, ?) ON CONFLICT(type, key) DO UPDATE SET version = excluded.version",
-                &[
-                    SqlValue::Text(r.entity_type.as_str().to_owned()),
-                    SqlValue::Text(r.key.clone()),
-                    SqlValue::Integer(r.version),
-                ],
-            )?;
-        }
-        Ok(())
-    })();
-    match res {
-        Ok(()) => db.commit(),
-        Err(e) => {
-            let _ = db.rollback();
-            Err(e)
-        }
-    }
+pub(crate) fn write_version(db: &dyn SqlBackend, record: &VersionRecord) -> CoreResult<()> {
+    db.execute(
+        "INSERT INTO websync_versions(type, key, version) VALUES(?, ?, ?) ON CONFLICT(type, key) DO UPDATE SET version = excluded.version",
+        &[
+            SqlValue::Text(record.entity_type.as_str().to_owned()),
+            SqlValue::Text(record.key.clone()),
+            SqlValue::Integer(record.version),
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn forget_versions(db: &dyn SqlBackend, rows: &[KeyRecord]) -> CoreResult<()> {
@@ -1656,17 +1980,54 @@ fn get_json<T: serde::de::DeserializeOwned>(
             ..Default::default()
         },
     )?;
+    read_json(&res, expected_lib_v)
+}
+
+/// The body and the library version of an answer, or `Err` when that is not the expected version.
+fn read_json<T: serde::de::DeserializeOwned>(
+    res: &HttpResponse,
+    expected_lib_v: Option<i64>,
+) -> CoreResult<Result<(T, i64), ()>> {
     if !is_ok_status(res.status) {
-        return Err(failure(&res));
+        return Err(failure(res));
     }
-    let version = library_version(&res).unwrap_or(0);
-    if let Some(expected) = expected_lib_v {
-        if version != expected {
-            return Ok(Err(()));
+    let version = library_version(res).unwrap_or(0);
+    if expected_lib_v.is_some_and(|expected| version != expected) {
+        return Ok(Err(()));
+    }
+    Ok(Ok((serde_json::from_slice(&res.body)?, version)))
+}
+
+/// Fetches the objects with these keys, several requests at a time. `on_objects` gets the objects
+/// of each request with the number of keys that were asked for. Returns `false` when the library
+/// changed meanwhile.
+fn fetch_objects(
+    ctx: &PullContext<'_>,
+    path: &str,
+    key_param: &str,
+    keys: &[String],
+    lib_v: i64,
+    mut on_objects: impl FnMut(Vec<RemoteEnvelope>, usize),
+) -> CoreResult<bool> {
+    for group in keys.chunks(BATCH * ctx.client.concurrency()) {
+        let queries = group
+            .chunks(BATCH)
+            .map(|batch| {
+                let mut q = BTreeMap::from([(key_param.to_owned(), batch.join(","))]);
+                if key_param == "itemKey" {
+                    q.insert("includeTrashed".to_owned(), "1".to_owned());
+                }
+                q
+            })
+            .collect();
+        for (batch, res) in group.chunks(BATCH).zip(ctx.client.get_all(ctx.http, path, queries)?) {
+            let Ok((objects, _)) = read_json(&res, Some(lib_v))? else {
+                return Ok(false);
+            };
+            on_objects(objects, batch.len());
         }
     }
-    let parsed: T = serde_json::from_slice(&res.body)?;
-    Ok(Ok((parsed, version)))
+    Ok(true)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1800,9 +2161,25 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
         }
     }
 
+    // What is in a deleted folder here can be elsewhere on zotero.org, or gone with the folder.
+    let mut inside = Vec::new();
+    for folder in &deleted.collections {
+        let below = db.query_rows(
+            "WITH RECURSIVE d(key) AS (SELECT key FROM collections WHERE parent_key = ?1 AND library_id = ?2
+                UNION SELECT c.key FROM collections c JOIN d ON c.parent_key = d.key)
+             SELECT key FROM d",
+            &[SqlValue::Text(folder.clone()), SqlValue::Integer(ref_lib.id)],
+        )?;
+        for key in below.iter().filter_map(|row| row.get_str("key")) {
+            if !deleted.collections.iter().any(|k| k == key) && coll_keys_set.insert(key.to_owned()) {
+                coll_keys.push(key.to_owned());
+                inside.push(key.to_owned());
+            }
+        }
+    }
+
     let now = resolve_now_iso(db, ctx.now_iso);
     let mut changes = RemoteChanges::default();
-    let mut versions = Vec::new();
 
     let total = item_keys.len() + coll_keys.len();
     let mut done = 0;
@@ -1814,15 +2191,7 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
     };
     received(0);
 
-    for batch in item_keys.chunks(BATCH) {
-        let mut q = BTreeMap::new();
-        q.insert("itemKey".to_owned(), batch.join(","));
-        q.insert("includeTrashed".to_owned(), "1".to_owned());
-        let (objs, _) =
-            match get_json::<Vec<RemoteEnvelope>>(ctx, &format!("{u}/items"), q, Some(lib_v))? {
-                Ok(v) => v,
-                Err(()) => return Ok(PullAttempt::VersionChanged),
-            };
+    let complete = fetch_objects(ctx, &format!("{u}/items"), "itemKey", &item_keys, lib_v, |objs, asked| {
         for o in objs {
             let version = o
                 .version
@@ -1860,27 +2229,19 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
                 data: final_data,
                 date_modified,
             });
-            versions.push(VersionRecord {
+            changes.versions.push(VersionRecord {
                 entity_type,
                 key,
                 version,
             });
         }
-        received(batch.len());
+        received(asked);
+    })?;
+    if !complete {
+        return Ok(PullAttempt::VersionChanged);
     }
 
-    for batch in coll_keys.chunks(BATCH) {
-        let mut q = BTreeMap::new();
-        q.insert("collectionKey".to_owned(), batch.join(","));
-        let (objs, _) = match get_json::<Vec<RemoteEnvelope>>(
-            ctx,
-            &format!("{u}/collections"),
-            q,
-            Some(lib_v),
-        )? {
-            Ok(v) => v,
-            Err(()) => return Ok(PullAttempt::VersionChanged),
-        };
+    let complete = fetch_objects(ctx, &format!("{u}/collections"), "collectionKey", &coll_keys, lib_v, |objs, asked| {
         for o in objs {
             let version = o
                 .version
@@ -1911,13 +2272,46 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
                 data: coll,
                 date_modified: now.clone(),
             });
-            versions.push(VersionRecord {
+            changes.versions.push(VersionRecord {
                 entity_type: EntityType::Collection,
                 key,
                 version,
             });
         }
-        received(batch.len());
+        received(asked);
+    })?;
+    if !complete {
+        return Ok(PullAttempt::VersionChanged);
+    }
+
+    inside.retain(|key| !changes.upserts.iter().any(|u| u.entity_type == EntityType::Collection && u.key == *key));
+    changes.unlisted = inside;
+
+    // zotero.org has the papers of a collection that comes back, and does not send them by itself.
+    let mut back = folders_back(db)?;
+    for key in &coll_keys {
+        if !back.contains(key) && FOR_ZOTERO_ORG.deleted_here(db, EntityType::Collection, key)? {
+            back.push(key.clone());
+        }
+    }
+    for key in &back {
+        let query = BTreeMap::from([
+            ("format".to_owned(), "keys".to_owned()),
+            ("includeTrashed".to_owned(), "1".to_owned()),
+        ]);
+        let path = format!("{u}/collections/{key}/items/top");
+        let res = ctx.client.request(ctx.http, "GET", &path, RequestInitEx { query, ..Default::default() })?;
+        if res.status == 404 {
+            continue;
+        }
+        if !is_ok_status(res.status) {
+            return Err(failure(&res));
+        }
+        if library_version(&res) != Some(lib_v) {
+            return Ok(PullAttempt::VersionChanged);
+        }
+        let items = String::from_utf8_lossy(&res.body).split_whitespace().map(str::to_owned).collect();
+        changes.members.insert(key.clone(), items);
     }
 
     let mut gone = Vec::new();
@@ -1936,6 +2330,15 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
             key,
         });
     }
+    if ref_lib.id == USER_LIBRARY && is_linked(db)? && shares_account(db)? {
+        // Zotero on this computer deletes them too. What is kept here is new to it again.
+        for g in &gone {
+            forget_in_zotero(db, g.entity_type.as_str(), &g.key)?;
+        }
+        for key in &changes.unlisted {
+            forget_in_zotero(db, EntityType::Collection.as_str(), key)?;
+        }
+    }
     for g in &gone {
         changes.deletes.push(RemoteDelete {
             entity_type: g.entity_type,
@@ -1945,7 +2348,7 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
 
     let has_changes = !changes.upserts.is_empty() || !changes.deletes.is_empty();
     if has_changes {
-        ctx.client.report(SyncStep::SavingLibrary { total: versions.len() });
+        ctx.client.report(SyncStep::SavingLibrary { total: changes.versions.len() });
     }
     let report = apply_changes(
         db,
@@ -1958,24 +2361,9 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
         ctx.now_iso,
     )?;
 
-    let failed_set: HashSet<(EntityType, &str)> = report
-        .failed
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|f| (f.entity_type, f.key.as_str()))
-        .collect();
-
-    let mut to_record = Vec::new();
-    for v in &versions {
-        if !failed_set.contains(&(v.entity_type, v.key.as_str()))
-            && library_of(db, v.entity_type, &v.key)? == Some(ref_lib.id)
-        {
-            to_record.push(v.clone());
-        }
+    if ref_lib.id == USER_LIBRARY {
+        set_state(db, FOLDERS_BACK, None)?;
     }
-    record_versions(db, &to_record)?;
-
     let mut to_forget = Vec::new();
     for g in &gone {
         let lib = library_of(db, g.entity_type, &g.key)?;
@@ -1986,6 +2374,17 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
         }
     }
     forget_versions(db, &to_forget)?;
+    // An attachment that is kept here is new to zotero.org, and so is its file.
+    without_outbox(db, || {
+        for g in to_forget.iter().filter(|g| g.entity_type == EntityType::Item) {
+            db.execute(
+                "UPDATE items SET data = json_remove(data, '$.md5', '$.mtime') WHERE key = ? AND item_type = 'attachment'",
+                &[SqlValue::Text(g.key.clone())],
+            )?;
+            set_state(db, &format!("web_file_md5:{}", g.key), None)?;
+        }
+        Ok(())
+    })?;
 
     set_retry(db, ref_lib.id, report.failed.as_deref().unwrap_or(&[]))?;
     // `/deleted` lists only what was erased after `since`: keep it where it was until every
@@ -2004,13 +2403,13 @@ fn attempt(ctx: &PullContext<'_>) -> CoreResult<PullAttempt> {
         collisions: report.collisions,
         failed: report.failed,
         library_version: lib_v,
-        fetched: versions.len(),
+        fetched: changes.versions.len(),
     }))
 }
 
 /// One full pull. Restarts from the old version when the library changes under it.
 pub fn pull_once(ctx: &PullContext<'_>) -> CoreResult<PullResult> {
-    if ctx.ref_lib.as_ref().is_none_or(|r| r.id == USER_LIBRARY) {
+    if ctx.ref_lib.as_ref().is_none_or(|r| r.id == USER_LIBRARY) && !is_linked(ctx.db)? {
         // My Library now holds objects that Zotero on this computer may never have had.
         set_state(ctx.db, ZOTERO_LOCAL_SOURCE_KEY, None)?;
     }
@@ -2055,29 +2454,122 @@ mod tests {
     }
 
     #[test]
-    fn ms_and_same_content_parity() {
+    fn ms_reads_both_date_forms() {
         assert_eq!(ms(Some("2026-06-01T10:00:00Z")), 1_780_308_000_000);
         assert_eq!(ms(Some("2026-06-01 10:00:00")), 1_780_308_000_000);
         assert_eq!(ms(Some("invalid")), 0);
         assert_eq!(ms(None), 0);
+    }
 
-        let a = json!({
-            "key": "K1",
-            "version": 1,
-            "dateModified": "2026-01-01T00:00:00Z",
-            "title": "Hello",
-            "tags": [{"tag": "b"}, {"tag": "a"}],
-            "collections": ["C2", "C1"]
+    /// A library with ITEM0001 as zotero.org has it at version 1, then changed here by `edits`.
+    fn edited_library(edits: &[&str]) -> RusqliteBackend {
+        let db = RusqliteBackend::open_library(":memory:").unwrap();
+        db.execute("INSERT INTO collections(key, name) VALUES('COLL0001', 'One')", &[]).unwrap();
+        assert_eq!(pull_item(&db, 1, "2026-06-01T10:00:00Z", json!({})), 0);
+        db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+        for edit in edits {
+            assert!(db.execute(edit, &[]).unwrap() > 0, "{edit}");
+        }
+        assert!(has_outbox(&db, EntityType::Item, "ITEM0001").unwrap());
+        db
+    }
+
+    /// zotero.org's version of ITEM0001 arrives with `changes`. Returns the number of conflicts.
+    fn pull_item(db: &RusqliteBackend, version: i64, date: &str, changes: Value) -> usize {
+        let mut data = json!({
+            "key": "ITEM0001", "version": version, "itemType": "book", "title": "Server",
+            "publisher": "Old", "tags": [{ "tag": "a" }], "collections": [], "dateModified": date
         });
-        let b = json!({
-            "key": "K1",
-            "version": 9,
-            "dateModified": "2026-06-01T00:00:00Z",
-            "title": "Hello",
-            "tags": [{"tag": "a"}, {"tag": "b"}],
-            "collections": ["C1", "C2"]
+        for (field, value) in changes.as_object().unwrap() {
+            data[field] = value.clone();
+        }
+        let changes = RemoteChanges {
+            upserts: vec![RemoteUpsert {
+                entity_type: EntityType::Item,
+                key: "ITEM0001".into(),
+                data: data.as_object().unwrap().clone(),
+                date_modified: date.into(),
+            }],
+            deletes: vec![],
+            ..Default::default()
+        };
+        let report = apply_changes(db, &NativeFs, &changes, "/tmp", 1, None, None, None).unwrap();
+        let row = VersionRecord { entity_type: EntityType::Item, key: "ITEM0001".into(), version };
+        write_version(db, &row).unwrap();
+        report.conflicts
+    }
+
+    const TITLE_EDIT: &str = "UPDATE items SET data = json_set(data, '$.title', 'Here'),
+        date_modified = '2026-06-02T10:00:00Z' WHERE key = 'ITEM0001'";
+
+    /// Zotero does not change "date modified" when it files an item in a collection or trashes it.
+    #[test]
+    fn changes_on_both_sides_are_combined() {
+        let db = edited_library(&[TITLE_EDIT, "INSERT INTO item_tags(item_key, tag) VALUES('ITEM0001', 'mine')"]);
+        let theirs = json!({
+            "collections": ["COLL0001"], "deleted": 1, "publisher": "New",
+            "tags": [{ "tag": "a" }, { "tag": "theirs" }]
         });
-        assert!(same_content(&a, &b));
+        assert_eq!(pull_item(&db, 2, "2026-06-01T10:00:00Z", theirs), 0);
+        let here = local_version(&db, EntityType::Item, "ITEM0001").unwrap().unwrap();
+        assert_eq!(here["title"], "Here");
+        assert_eq!(here["publisher"], "New");
+        assert_eq!(here["collections"], json!(["COLL0001"]));
+        assert_eq!(here["deleted"], 1);
+        let mut tags: Vec<_> = here["tags"].as_array().unwrap().iter().map(|t| t["tag"].as_str().unwrap()).collect();
+        tags.sort_unstable();
+        assert_eq!(tags, ["a", "mine", "theirs"]);
+        assert!(has_outbox(&db, EntityType::Item, "ITEM0001").unwrap(), "our part is still sent");
+        // What zotero.org has now is what the next change is compared with.
+        let base = FOR_ZOTERO_ORG.pristine(&db, EntityType::Item, "ITEM0001").unwrap().unwrap();
+        assert_eq!(base["title"], "Server");
+        assert_eq!(base["publisher"], "New");
+    }
+
+    #[test]
+    fn only_a_field_changed_on_both_sides_is_a_conflict() {
+        for (date, title, resolved) in [
+            ("2026-06-01T12:00:00Z", "Here", "local"),
+            ("2026-06-03T10:00:00Z", "There", "remote"),
+        ] {
+            let db = edited_library(&[TITLE_EDIT]);
+            assert_eq!(pull_item(&db, 2, date, json!({ "title": "There", "publisher": "New" })), 1);
+            let here = local_version(&db, EntityType::Item, "ITEM0001").unwrap().unwrap();
+            assert_eq!(here["title"], title);
+            assert_eq!(here["publisher"], "New", "the other fields are combined");
+            let rows = db.query_rows("SELECT local, remote, resolved FROM sync_conflicts", &[]).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_str("resolved"), Some(resolved));
+            for (side, title) in [("local", "Here"), ("remote", "There")] {
+                let version: Value = serde_json::from_str(rows[0].get_str(side).unwrap()).unwrap();
+                assert_eq!(version["title"], title);
+                assert_eq!(version["publisher"], "New");
+            }
+            assert_eq!(has_outbox(&db, EntityType::Item, "ITEM0001").unwrap(), resolved == "local");
+        }
+    }
+
+    /// Changes from before Zinc stored the last synced version have nothing to compare with.
+    #[test]
+    fn an_old_unsent_change_keeps_what_was_filed_on_the_server() {
+        let db = edited_library(&[TITLE_EDIT]);
+        db.execute("DELETE FROM sync_pristine", &[]).unwrap();
+        assert_eq!(pull_item(&db, 2, "2026-06-01T10:00:00Z", json!({ "collections": ["COLL0001"] })), 0);
+        let here = local_version(&db, EntityType::Item, "ITEM0001").unwrap().unwrap();
+        assert_eq!((&here["title"], &here["collections"]), (&json!("Here"), &json!(["COLL0001"])));
+    }
+
+    #[test]
+    fn the_last_synced_version_is_kept_only_while_a_change_waits() {
+        let db = edited_library(&[TITLE_EDIT, "UPDATE items SET data = json_set(data, '$.publisher', 'Mine')"]);
+        let base = FOR_ZOTERO_ORG.pristine(&db, EntityType::Item, "ITEM0001").unwrap().unwrap();
+        assert_eq!((&base["title"], &base["publisher"]), (&json!("Server"), &json!("Old")));
+        db.execute("DELETE FROM sync_outbox", &[]).unwrap();
+        assert!(FOR_ZOTERO_ORG.pristine(&db, EntityType::Item, "ITEM0001").unwrap().is_none());
+        // An item that zotero.org does not have is never compared.
+        db.execute("DELETE FROM websync_versions", &[]).unwrap();
+        db.execute(TITLE_EDIT, &[]).unwrap();
+        assert!(FOR_ZOTERO_ORG.pristine(&db, EntityType::Item, "ITEM0001").unwrap().is_none());
     }
 
     #[test]

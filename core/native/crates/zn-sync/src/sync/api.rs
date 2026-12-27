@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 use zn_base::error::{CoreError, CoreResult};
 use zn_db::files::storage::own_storage_dir;
 use zn_base::http::{error_response, json_response, read_json_body};
-use crate::sync::apply::{RemoteChanges, apply_changes_with};
-use crate::sync::build::{build_push_with, complete_push, main_db_file, pending_count};
+use crate::sync::apply::{READ_ALL, RemoteChanges, apply_changes_with};
+use crate::sync::build::{build_push_with, complete_push, main_db_file, pending_count, note_writes};
 use crate::sync::protocol::{
-    ZoteroAppState, ZoteroDelete, ZoteroReader, ZoteroWriter, is_zotero_locked_error,
+    EntityType, ZoteroAppState, ZoteroDelete, ZoteroReader, ZoteroWriter, is_zotero_locked_error,
 };
+use crate::websync::pull::{FOR_LOCAL_ZOTERO, SentNote};
+use crate::sync::link::{check_account, drop_old_news, followed_version, link, shares_account, zotero_creates};
 use crate::websync::state::ZOTERO_LOCAL_SOURCE_KEY;
 use crate::zotero_db::reader::KnownKeys;
 use zn_base::traits::{Clock, FsBackend, SqlBackend, SqlValue};
@@ -155,6 +157,8 @@ impl SyncService {
         fs: Option<Box<dyn FsBackend>>,
         clock: Option<Box<dyn Clock>>,
     ) -> Self {
+        // Without it every read and write below fails, and the status says so.
+        let _ = link(db);
         let own_storage = match &opts.own_storage_dir {
             Some(explicit) => explicit.clone(),
             None => own_storage_dir(main_db_file(db).as_deref()),
@@ -277,11 +281,11 @@ impl SyncService {
         }
     }
 
-    /// My Library's objects that `sync_base` says were once the same here and in Zotero.
+    /// My Library's objects that `zotero_base` says were once the same here and in Zotero.
     fn known_keys(&self, db: &dyn SqlBackend) -> CoreResult<KnownKeys> {
         let unseen = self.get_state(db, UNSEEN_KEY)?;
         let rows = db.query_rows(
-            "SELECT b.type, b.key FROM sync_base b
+            "SELECT b.type, b.key FROM zotero_base b
              WHERE b.type || ':' || b.key NOT IN (SELECT value FROM json_each(?))
                AND CASE b.type
                  WHEN 'item' THEN EXISTS (SELECT 1 FROM items WHERE key = b.key AND library_id = 1)
@@ -345,13 +349,36 @@ impl SyncService {
     pub fn pull(&self, db: &dyn SqlBackend) -> CoreResult<()> {
         self.enter_active();
         let res = (|| -> CoreResult<()> {
-            let since = self.get_state(db, "last_pull_at")?;
+            let read_all = self.get_state(db, READ_ALL)?.is_some();
+            let since = if read_all { None } else { self.get_state(db, "last_pull_at")? };
             let known = self.known_keys(db)?;
             let ch = self
                 .reader
                 .changes_since_with_known(since.as_deref(), Some(&known))?;
+            check_account(db, ch.account)?;
+            drop_old_news(db)?;
             let mut deletes = ch.deletes;
-            deletes.extend(self.erased_in_zotero(db, &ch.database, ch.missing)?);
+            // Zotero does not mark the papers of a folder that it deletes as changed. When it had put one
+            // there and that is shown here, only a full read shows that it is gone.
+            let folders = ch.upserts.iter().map(|u| u.entity_type).chain(deletes.iter().map(|d| d.entity_type))
+                .any(|kind| kind == EntityType::Collection);
+            let look_again = !read_all && folders && shares_account(db)?
+                && !db.query_rows("SELECT 1 FROM zotero_shown LIMIT 1", &[])?.is_empty();
+            let missing = self.erased_in_zotero(db, &ch.database, ch.missing)?;
+            // zotero.org says itself what was deleted there. An older copy of Zotero's database
+            // also lacks objects, and must not erase them everywhere.
+            if shares_account(db)? {
+                deletes.extend(missing);
+                let mut never_sent = Vec::new();
+                for d in deletes {
+                    if zotero_creates(db, d.entity_type.as_str(), &d.key)? {
+                        never_sent.push(d);
+                    }
+                }
+                deletes = never_sent;
+            } else if followed_version(db)?.is_none() {
+                deletes.extend(missing);
+            }
             let remote = RemoteChanges {
                 upserts: ch.upserts,
                 deletes,
@@ -407,8 +434,14 @@ impl SyncService {
                 self.set_state(db, "pull_incomplete", Some(&msg))?;
             } else {
                 self.set_state(db, "last_pull_at", Some(&ch.at))?;
+                if read_all {
+                    self.set_state(db, READ_ALL, None)?;
+                } else if look_again {
+                    self.set_state(db, READ_ALL, Some("1"))?;
+                }
                 self.set_state(db, "pull_incomplete", None)?;
             }
+            drop_old_news(db)?;
             self.set_state(db, "last_pull_ok_at", Some(&now))?;
             self.set_state(db, "pull_error", None)?;
             if report.applied + report.deleted > 0
@@ -433,7 +466,7 @@ impl SyncService {
             st.last_push_attempt_ms = self.now_ms();
         }
         let res = (|| -> CoreResult<()> {
-            if !self.enabled(db)? || self.get_state(db, "paused")?.as_deref() == Some("1") {
+            if !self.enabled(db)? || self.get_state(db, "paused")?.as_deref() == Some("1") || shares_account(db)? {
                 return Ok(());
             }
             if pending_count(db, 1)? == 0 {
@@ -482,7 +515,10 @@ impl SyncService {
                 complete_push(db, &plan, &[], self.own_storage.as_deref())?;
                 return Ok(());
             }
+            let notes = note_writes(db, &plan)?;
             let out = self.writer.apply(&plan.writes)?;
+            let refused = |note: &&SentNote| out.results.iter().any(|r| !r.ok && r.key == note.key);
+            FOR_LOCAL_ZOTERO.forget_sent(db, notes.iter().filter(refused))?;
             let done = complete_push(db, &plan, &out.results, self.own_storage.as_deref())?;
             self.set_state(db, "last_backup", Some(&out.backup_path))?;
             let pushed_at = self.now_iso(db);
@@ -588,7 +624,8 @@ impl SyncService {
             enabled: self.enabled(db)?,
             zotero,
             data_dir: self.opts.data_dir.clone(),
-            pending: pending_count(db, 1)?,
+            // With a shared account nothing is written into Zotero: it hears of it from zotero.org.
+            pending: if shares_account(db)? { 0 } else { pending_count(db, 1)? },
             last_pull_at: self.get_state(db, "last_pull_ok_at")?,
             last_push_at: self.get_state(db, "last_push_at")?,
             last_backup: self.get_state(db, "last_backup")?,
@@ -869,6 +906,7 @@ mod tests {
         /// Item keys the next reads no longer find in Zotero.
         gone: Vec<String>,
         database: &'static str,
+        account: Option<i64>,
     }
 
     struct FakeReader(Rc<RefCell<FakeState>>);
@@ -903,6 +941,7 @@ mod tests {
                 deletes,
                 missing,
                 database: st.database.to_owned(),
+                account: st.account,
             })
         }
     }
@@ -988,6 +1027,12 @@ mod tests {
         }
     }
 
+    impl Rig {
+        fn fake_write(&self, writes: &[ZoteroWrite]) -> Vec<ZoteroWriteResult> {
+            FakeWriter(self.fake.clone()).apply(writes).unwrap().results
+        }
+    }
+
     fn make_rig() -> Rig {
         let seq = RIG_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("zn-sync-rs-{}-{seq}", std::process::id()));
@@ -1013,6 +1058,7 @@ mod tests {
             zotero_dir: zotero_dir.clone(),
             gone: Vec::new(),
             database: "first",
+            account: None,
         }));
         let clock_ms = Rc::new(RefCell::new(1_780_308_000_000)); // 2026-06-01T10:00:00Z approx
 
@@ -1076,7 +1122,7 @@ mod tests {
     }
 
     fn outbox(db: &dyn SqlBackend) -> Vec<String> {
-        db.query_rows("SELECT type, key, op FROM sync_outbox ORDER BY seq", &[])
+        db.query_rows("SELECT type, key, op FROM zotero_outbox ORDER BY seq", &[])
             .unwrap()
             .into_iter()
             .map(|r| {
@@ -1324,8 +1370,73 @@ mod tests {
         assert!(here("OTHER001"));
     }
 
+    /// The item as it is here, and what waits for Zotero.
+    fn item_here(r: &Rig, key: &str) -> Value {
+        let rows = r.db.query_rows("SELECT data FROM items WHERE key = ?", &[SqlValue::Text(key.into())]);
+        let mut data: Value = serde_json::from_str(rows.unwrap()[0].get_str("data").unwrap()).unwrap();
+        let tags = r.db.query_rows(
+            "SELECT tag FROM item_tags WHERE item_key = ? ORDER BY tag",
+            &[SqlValue::Text(key.into())],
+        );
+        data["tags"] = tags.unwrap().iter().map(|t| json!(t.get_str("tag"))).collect();
+        data
+    }
+
     #[test]
-    fn baseline_changed_records_conflict_and_keeps_outbox() {
+    fn edits_here_and_in_zotero_are_combined_field_by_field() {
+        let r = make_rig();
+        let base = json!({
+            "itemType": "journalArticle", "title": "Base", "volume": "1", "pages": "1-2", "tags": [{ "tag": "old" }]
+        });
+        push_item(&r.fake, "ITEM0001", base.clone(), "2026-06-01T10:00:00Z");
+        r.svc.pull(&r.db).unwrap();
+        patch_item_value(&r.db, "ITEM0001", &json!({ "title": "Edited here", "pages": "" })).unwrap();
+
+        // Zotero's version is newer, and would have replaced the whole item before.
+        let mut theirs = base;
+        theirs["volume"] = json!("99");
+        theirs["tags"] = json!([{ "tag": "from Zotero" }]);
+        push_item(&r.fake, "ITEM0001", theirs, "2099-01-01T00:00:00Z");
+        r.svc.sync_now(&r.db).unwrap();
+        let here = item_here(&r, "ITEM0001");
+        assert_eq!((&here["title"], &here["volume"]), (&json!("Edited here"), &json!("99")));
+        assert!(here.get("pages").is_none(), "cleared here, unchanged there");
+        assert_eq!(here["tags"], json!(["from Zotero"]));
+        assert!(r.svc.conflicts(&r.db).unwrap().is_empty());
+        assert_eq!(outbox(&r.db), ["item:ITEM0001:upsert"], "our title still has to be written");
+
+        r.svc.set_enabled(&r.db, true).unwrap();
+        let fake = r.fake.borrow();
+        let write = &fake.batches[0][0];
+        let sent = write.data.as_ref().unwrap();
+        assert_eq!((&sent["title"], &sent["volume"]), (&json!("Edited here"), &json!("99")));
+        assert_eq!(write.baseline.as_deref(), Some("2099-01-01T00:00:00Z"), "Zotero's date, not ours");
+        assert!(outbox(&r.db).is_empty());
+    }
+
+    #[test]
+    fn an_edit_made_during_a_write_is_compared_with_what_was_written() {
+        let r = make_rig();
+        let base = json!({ "itemType": "journalArticle", "title": "Base" });
+        push_item(&r.fake, "ITEM0001", base, "2026-06-01T10:00:00Z");
+        r.svc.pull(&r.db).unwrap();
+        patch_item_value(&r.db, "ITEM0001", &json!({ "title": "First" })).unwrap();
+        let plan = build_push(&r.db, &r.zotero_dir, 1).unwrap();
+        patch_item_value(&r.db, "ITEM0001", &json!({ "title": "Second" })).unwrap();
+        let results = r.fake_write(&plan.writes);
+        complete_push(&r.db, &plan, &results, None).unwrap();
+        assert_eq!(outbox(&r.db), ["item:ITEM0001:upsert"]);
+
+        // Zotero reports what was just written to it.
+        let written = json!({ "itemType": "journalArticle", "title": "First" });
+        push_item(&r.fake, "ITEM0001", written, "2099-01-01T00:00:00Z");
+        r.svc.pull(&r.db).unwrap();
+        assert_eq!(item_here(&r, "ITEM0001")["title"], "Second");
+        assert!(r.svc.conflicts(&r.db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_write_that_zotero_overtook_stays_queued() {
         let r = make_rig();
         push_item(
             &r.fake,
@@ -1358,7 +1469,7 @@ mod tests {
         .unwrap();
         assert_eq!(done.failed.len(), 1);
         assert!(outbox(&r.db).contains(&"item:BASE0001:upsert".to_owned()));
-        assert_eq!(r.svc.conflicts(&r.db).unwrap()[0].resolved, "remote");
+        assert!(r.svc.conflicts(&r.db).unwrap().is_empty(), "the next read combines them");
     }
 
     #[test]

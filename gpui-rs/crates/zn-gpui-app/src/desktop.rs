@@ -567,7 +567,7 @@ fn run_headless_daemon(args: ServeArgs) -> ! {
     };
     // An app that asks for a library that is gone must not get an empty one.
     let db_path = resolve_default_db_path(args.db, false)
-        .filter(|path| !args.on_demand || Path::new(path).is_file());
+        .filter(|path| !args.on_demand || is_library(Path::new(path)));
     let Some(db_path) = db_path else {
         passed.refuse_waiting();
         eprintln!("zinc-gpui --serve: no library found; pass --db <library.sqlite>");
@@ -1453,6 +1453,11 @@ fn wire_main_window(
     });
 }
 
+/// While a restore is half done, the library is not in its place. Opening it finishes the restore.
+fn is_library(path: &Path) -> bool {
+    path.is_file() || AppState::is_half_restored(&path.to_string_lossy())
+}
+
 fn resolve_default_db_path_in(
     explicit: Option<String>,
     demo: bool,
@@ -1476,10 +1481,10 @@ fn resolve_default_db_path_in(
         .flatten()
         .find(|p| !p.trim().is_empty())
     {
-        return Path::new(&path).is_file().then_some(path);
+        return is_library(Path::new(&path)).then_some(path);
     }
     if let Some(path) = library_pointer_path(setting_dir) {
-        return path.is_file().then(|| path.to_string_lossy().into_owned());
+        return is_library(&path).then(|| path.to_string_lossy().into_owned());
     }
     [Some(data_dir), Some(config_dir), older_config_dir]
         .into_iter()
@@ -1489,7 +1494,7 @@ fn resolve_default_db_path_in(
         .chain(std::iter::once(
             data_dir.join("zotero-next").join("library.sqlite"),
         ))
-        .find(|path| path.is_file())
+        .find(|path| is_library(path))
         .map(|path| path.to_string_lossy().into_owned())
 }
 
@@ -1548,6 +1553,7 @@ fn open_library_state(
                 title: "Zinc could not open your library",
                 path: shown,
                 reason: format!("{err:#}"),
+                offer_backup: true,
             };
             (state, Some(error))
         }
@@ -2574,7 +2580,7 @@ fn finish_startup_with_state(
                 let mut app = ZincApp::new(app_state_view, cx);
                 app.set_explicit_quit_flag(explicit_quit_view);
                 if let Some(error) = startup_error {
-                    app.show_startup_error(error);
+                    app.show_startup_error(error, cx);
                 }
                 if let Some(tray) = initial_tray {
                     app.install_initial_tray(tray, true);
@@ -3039,6 +3045,7 @@ pub fn run(first_picture_drawn: Option<extern "C" fn()>) {
                             reason: "It did not answer. Close it (check the system tray), then \
                                      start Zinc again."
                                 .to_owned(),
+                            offer_backup: false,
                         });
                         instance = Some(Instance::new(dir));
                     }
@@ -3350,6 +3357,7 @@ fn upgrade_library_then_open(
                             title: "Zinc could not open your library",
                             path: shown_path.clone(),
                             reason: format!("{err:#}"),
+                            offer_backup: true,
                         };
                         (fallback, Some(error))
                     }
@@ -3365,6 +3373,7 @@ fn upgrade_library_then_open(
                         title: "Zinc could not open your library",
                         path: shown_path.clone(),
                         reason: err_msg,
+                        offer_backup: true,
                     };
                     (fallback, Some(error))
                 }

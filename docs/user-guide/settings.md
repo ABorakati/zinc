@@ -193,7 +193,6 @@ How to use these is explained in [Sync](sync.md). Rows for the local Zotero sour
 | Zotero library | State of the Zotero data folder this library is kept in step with: status, when it was last read, changes waiting to write, conflicts, and a **Sync now** button. | |
 | Write changes into Zotero | Off: Zotero's changes are still read in. On: edits made here are written to Zotero's database, only while Zotero is closed. Turning it on asks you to confirm you have a backup; a backup of `zotero.sqlite` is made before each write session. | Off |
 | Zotero data folder | Shows the folder in use. Change it under Files and folders. | |
-| Sync source | Where this library gets Zotero's changes from. Only one runs. | **Local Zotero**, zotero.org, Off |
 | zotero.org account | Paste a zotero.org API key and click **Connect** (or **Replace key**); **Remove key** forgets it. The key is kept in the system's secret store, never in the library. | No key |
 | Send changes to zotero.org | Off: zotero.org's changes are read in, nothing is sent. On: edits made here are uploaded. | On |
 | Attachment files | Whether the files of attachments follow along. Attachment metadata always syncs. | Off, **Download only**, Download and upload |

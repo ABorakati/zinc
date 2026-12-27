@@ -1272,6 +1272,15 @@ pub const ALL_SETTINGS: &[SettingMeta] = &[
         description: Some("The local library file storing your references and collections."),
         keywords: &["library", "file", "path", "location", "storage"],
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    SettingMeta {
+        id: "files.backups",
+        section: SectionId::Files,
+        group: Some("Library"),
+        label: "Library backups",
+        description: Some("Zinc backs up your library before its first sync with zotero.org or Zotero, then once a day before it syncs, and before an upgrade. It keeps the last 2 from syncing. PDFs and other files are not in a backup."),
+        keywords: &["backup", "restore", "undo", "go back", "sync", "copy", "recover", "library"],
+    },
     SettingMeta {
         id: "files.attachments",
         section: SectionId::Files,

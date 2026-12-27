@@ -399,6 +399,31 @@ impl HttpBackend for UreqHttpBackend {
             None => self.send_once(req),
         }
     }
+
+    fn send_all(&self, reqs: Vec<HttpRequest>) -> Vec<CoreResult<HttpResponse>> {
+        send_at_once(self, reqs)
+    }
+}
+
+/// Sends every request on its own thread. The caller decides how many it passes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn send_at_once<B: HttpBackend + Sync + ?Sized>(
+    http: &B,
+    mut reqs: Vec<HttpRequest>,
+) -> Vec<CoreResult<HttpResponse>> {
+    if reqs.len() < 2 {
+        return reqs.pop().map(|req| http.send(req)).into_iter().collect();
+    }
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = reqs
+            .into_iter()
+            .map(|req| scope.spawn(move || http.send(req)))
+            .collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
 }
 
 /// One request of a public-only backend; [`send_public_trusting`] follows the redirects.

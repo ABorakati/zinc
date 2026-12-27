@@ -3,6 +3,7 @@ pub mod client;
 pub mod convert;
 pub mod keystore;
 pub mod library;
+pub mod merge;
 pub mod pull;
 pub mod push;
 pub mod service;

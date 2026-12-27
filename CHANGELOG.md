@@ -6,7 +6,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
-## [0.9.4] - 2026-12-27
+## [0.9.4] - 2026-12-28
 
 ### Added
 - **Zinc skill for AI assistants:** in **Settings > Integrations > AI Tools** or on the first-run screen, you can add a small instruction file that teaches Claude Code, Codex and other assistants to use the `zinc` command with your library. It is off until you add it, and Zinc never changes a file that you wrote or edited.
@@ -15,8 +15,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Attachment files on your own WebDAV server (#55, @alberti42):** Zinc can keep the files of My Library on a WebDAV server such as Nextcloud, in the same way as Zotero, so both can use the same server. Set it up in **Settings > Sync > Where attachment files are kept**. Before, Zinc asked for a WebDAV address but never moved files there. Items still sync through zotero.org, and files of group libraries stay there.
 - **Sync progress (#54, @alberti42):** while Zinc syncs with zotero.org, the status bar shows how much is done, and pointing at it shows the counts, such as "Getting your library from Zotero: 4,500 of 20,273". An empty library says so in place of "No items".
 - **Automatic sync with zotero.org (#63, @alberti42):** Zinc now syncs when it starts, about 10 seconds after your last change, and every 5 minutes. **Settings > Sync > Sync automatically** was on by default but did nothing. You start the first sync of a library yourself with **Sync Now**. If you want to sync only by hand, turn the setting off.
+- **Sync with Zotero on this computer and zotero.org together:** you no longer have to choose one. Zinc, Zotero and zotero.org stay in step, and changes from all three are combined. If Zotero uses the same account, its changes appear in Zinc at once, and Zinc writes nothing into Zotero's database.
+- **Backups before syncing, and a way back:** Zinc copies your library before its first sync with zotero.org or with Zotero on this computer, and then once a day before it syncs. Without that copy it does not sync. To go back, open **Settings > Files & Storage > Library backups**. The library you replace is kept too. PDFs and other files are not part of a backup.
 
 ### Changed
+- **Edits on two sides are combined, as in Zotero:** when a paper changed both in Zinc and on zotero.org, or in Zotero on this computer, Zinc kept only the newer version of the whole paper. It now keeps the changes of both sides, and asks only when the same field was changed differently.
 - **Opening Zinc on Windows:** when Windows takes a while to check Zinc for viruses before it can start, for example after an update, an "Opening Zinc" window now appears almost at once. Before, nothing happened on the screen until the check was over.
 - **Less battery use while Zinc is idle (#57, @MDrueke):** the connection for Word, LibreOffice and WordCraft no longer wakes the processor 50 times a second.
 - **Typing in the search box (#51, @MDrueke):** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
@@ -34,6 +37,8 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Large attachment files sync (#53, @alberti42):** syncing with zotero.org could not download files over 64 MB, and gave up on a file after 30 seconds. The largest size is now 1 GB, and Zinc says so when a file is larger.
 - **Downloads continue after a broken connection (#53, #55, @alberti42):** when an attachment file stopped arriving halfway while syncing, Zinc could wait 30 minutes before it went on. It now tries the file again on a new connection after 30 seconds without data.
 - **Connecting to zotero.org after importing from Zotero (#53, @alberti42):** the first sync sent most imported items back to zotero.org and reported conflicts for items that were the same. Importing now queues only what Zotero had not sent yet. If you connect another account than the one Zotero uses, everything is queued.
+- **Syncs that are interrupted:** when the disk filled up, the connection broke or Zinc closed at the wrong moment during a sync, later edits could stay unsent, a deleted paper could come back, or a change made on another computer could be overwritten.
+- **Filing papers in Zotero while Zinc has unsent changes:** if you put a paper in a collection or in the trash in Zotero, and Zinc still had an unsent edit of that paper, the next sync silently undid the move. Both changes are now kept.
 - **Items appear before their files (#54, @alberti42):** the first sync with zotero.org showed your items only after all attachment files had been downloaded, which can take hours. They now appear as soon as they are saved.
 - **Syncing when the file server disappears (#55, @alberti42):** Zinc tried every remaining attachment file in turn and waited for each one. It now stops after three failed connections in a row, and the next sync continues with the missing files.
 

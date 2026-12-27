@@ -140,6 +140,9 @@ pub struct ZoteroChanges {
     /// Zotero's `localUserKey`: tells one Zotero database from another.
     #[serde(default)]
     pub database: String,
+    /// The zotero.org user that Zotero syncs with.
+    #[serde(default)]
+    pub account: Option<i64>,
 }
 
 /// Writes into a CLOSED Zotero library.

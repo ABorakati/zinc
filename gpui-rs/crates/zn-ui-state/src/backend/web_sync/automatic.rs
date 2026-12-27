@@ -216,7 +216,6 @@ impl AppState {
             || !account.key_set
             || account.user_id <= 0
             || self.is_demo
-            || self.zotero_local_is_on()
             || self.is_standalone_bib()
         {
             return false;

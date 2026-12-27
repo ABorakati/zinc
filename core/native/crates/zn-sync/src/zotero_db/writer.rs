@@ -2518,9 +2518,28 @@ mod native_writer {
             let millis = dur.subsec_millis();
             let stamp = format!("{}-{millis:03}Z", iso.trim_end_matches('Z').replace(':', "-"));
             let path = join_path(&dir, &[&format!("zotero-{stamp}.sqlite")]);
-            let escaped = path.replace('\'', "''");
+            // Only a finished copy gets the name of a backup: half a one would look like the newest,
+            // and push out a good one below.
+            let partial = join_path(&dir, &[&format!("unfinished-{}", std::process::id())]);
+            let clean_up = || {
+                for suffix in ["", "-journal"] {
+                    let _ = std::fs::remove_file(format!("{partial}{suffix}"));
+                }
+            };
+            clean_up();
+            // Left by a program that was stopped. A file that another one is writing is newer.
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+                if entry.file_name().to_string_lossy().starts_with("unfinished-")
+                    && old.is_some_and(|age| age.as_secs() > 3600)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            let escaped = partial.replace('\'', "''");
             conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
                 .map_err(|e| {
+                    clean_up();
                     let msg = e.to_string();
                     if is_busy_error_msg(&msg) {
                         zotero_locked_error()
@@ -2528,6 +2547,8 @@ mod native_writer {
                         CoreError::Sql(msg)
                     }
                 })?;
+            zn_db::library_copies::finish_copy(Path::new(&partial), Path::new(&path))
+                .map_err(|e| CoreError::Io(e.to_string()))?;
 
             let keep = self.opts.keep_backups.unwrap_or(5);
             if let Ok(entries) = std::fs::read_dir(&dir) {

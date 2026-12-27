@@ -179,8 +179,12 @@ pub trait SqlBackend {
         self.execute_batch("BEGIN IMMEDIATE")
     }
 
+    /// Ends the transaction either way: SQLite leaves it open when a commit fails, for example on a
+    /// full disk, and then nothing could be written through this connection any more.
     fn commit(&self) -> CoreResult<()> {
-        self.execute_batch("COMMIT")
+        self.execute_batch("COMMIT").inspect_err(|_| {
+            let _ = self.rollback();
+        })
     }
 
     fn rollback(&self) -> CoreResult<()> {
@@ -227,6 +231,12 @@ pub struct HttpResponse {
 /// Portable outbound HTTP abstraction (native client vs. browser `fetch`).
 pub trait HttpBackend {
     fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse>;
+
+    /// Sends requests that do not depend on each other and returns the answers in the same order.
+    /// A backend that can send several at once overrides this.
+    fn send_all(&self, reqs: Vec<HttpRequest>) -> Vec<CoreResult<HttpResponse>> {
+        reqs.into_iter().map(|req| self.send(req)).collect()
+    }
 }
 
 /// Portable wall-clock abstraction so timestamps stay deterministic in tests and work on wasm32.

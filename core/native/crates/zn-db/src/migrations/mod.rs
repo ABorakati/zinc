@@ -2,7 +2,7 @@
 //! Works over any `SqlBackend` (`RusqliteBackend` on desktop/connector-host and `WasmSqlBackend` on wasm32).
 
 #[cfg(not(target_arch = "wasm32"))]
-mod disk;
+pub(crate) mod disk;
 pub mod search_text;
 
 use std::borrow::Cow;
@@ -306,6 +306,38 @@ fn has_column(db: &dyn SqlBackend, table: &str, col: &str) -> CoreResult<bool> {
     Ok(rows.iter().any(|r| r.get_str("name") == Some(col)))
 }
 
+/// What puts an object in a queue of unsent changes: name, event, type, key, operation, library.
+fn queue_triggers() -> [(&'static str, &'static str, &'static str, &'static str, &'static str, String); 17] {
+    let new_item_lib = item_lib("NEW");
+    let old_item_lib = item_lib("OLD");
+    [
+        ("sync_items_ai", "AFTER INSERT ON items", "item", "NEW.key", "'upsert'", new_item_lib.clone()),
+        (
+            "sync_items_au",
+            "AFTER UPDATE ON items",
+            "item",
+            "NEW.key",
+            "CASE WHEN NEW.deleted = 1 AND OLD.deleted = 0 THEN 'trash' WHEN NEW.deleted = 0 AND OLD.deleted = 1 THEN 'restore' ELSE 'upsert' END",
+            new_item_lib,
+        ),
+        ("sync_items_ad", "AFTER DELETE ON items", "item", "OLD.key", "'delete'", old_item_lib),
+        ("sync_collections_ai", "AFTER INSERT ON collections", "collection", "NEW.key", "'upsert'", "NEW.library_id".to_owned()),
+        ("sync_collections_au", "AFTER UPDATE ON collections", "collection", "NEW.key", "'upsert'", "NEW.library_id".to_owned()),
+        ("sync_collections_ad", "AFTER DELETE ON collections", "collection", "OLD.key", "'delete'", "OLD.library_id".to_owned()),
+        ("sync_collection_items_ai", "AFTER INSERT ON collection_items", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_collection_items_ad", "AFTER DELETE ON collection_items", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
+        ("sync_item_tags_ai", "AFTER INSERT ON item_tags", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_item_tags_au", "AFTER UPDATE ON item_tags", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_item_tags_ad", "AFTER DELETE ON item_tags", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
+        ("sync_attachments_ai", "AFTER INSERT ON attachments", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_attachments_au", "AFTER UPDATE ON attachments", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
+        ("sync_attachments_ad", "AFTER DELETE ON attachments", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
+        ("sync_annotations_ai", "AFTER INSERT ON annotations", "annotation", "NEW.key", "'upsert'", of_item("NEW.attachment_key")),
+        ("sync_annotations_au", "AFTER UPDATE ON annotations", "annotation", "NEW.key", "'upsert'", of_item("NEW.attachment_key")),
+        ("sync_annotations_ad", "AFTER DELETE ON annotations", "annotation", "OLD.key", "'delete'", of_item("OLD.attachment_key")),
+    ]
+}
+
 fn up_4_libraries(db: &dyn SqlBackend) -> CoreResult<()> {
     db.execute(
         "CREATE TABLE IF NOT EXISTS libraries (
@@ -374,35 +406,7 @@ fn up_4_libraries(db: &dyn SqlBackend) -> CoreResult<()> {
         END",
     )?;
 
-    let new_item_lib = item_lib("NEW");
-    let old_item_lib = item_lib("OLD");
-    let sync_triggers: [(&str, &str, &str, &str, &str, String); 17] = [
-        ("sync_items_ai", "AFTER INSERT ON items", "item", "NEW.key", "'upsert'", new_item_lib.clone()),
-        (
-            "sync_items_au",
-            "AFTER UPDATE ON items",
-            "item",
-            "NEW.key",
-            "CASE WHEN NEW.deleted = 1 AND OLD.deleted = 0 THEN 'trash' WHEN NEW.deleted = 0 AND OLD.deleted = 1 THEN 'restore' ELSE 'upsert' END",
-            new_item_lib,
-        ),
-        ("sync_items_ad", "AFTER DELETE ON items", "item", "OLD.key", "'delete'", old_item_lib),
-        ("sync_collections_ai", "AFTER INSERT ON collections", "collection", "NEW.key", "'upsert'", "NEW.library_id".to_owned()),
-        ("sync_collections_au", "AFTER UPDATE ON collections", "collection", "NEW.key", "'upsert'", "NEW.library_id".to_owned()),
-        ("sync_collections_ad", "AFTER DELETE ON collections", "collection", "OLD.key", "'delete'", "OLD.library_id".to_owned()),
-        ("sync_collection_items_ai", "AFTER INSERT ON collection_items", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
-        ("sync_collection_items_ad", "AFTER DELETE ON collection_items", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
-        ("sync_item_tags_ai", "AFTER INSERT ON item_tags", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
-        ("sync_item_tags_au", "AFTER UPDATE ON item_tags", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
-        ("sync_item_tags_ad", "AFTER DELETE ON item_tags", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
-        ("sync_attachments_ai", "AFTER INSERT ON attachments", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
-        ("sync_attachments_au", "AFTER UPDATE ON attachments", "item", "NEW.item_key", "'upsert'", of_item("NEW.item_key")),
-        ("sync_attachments_ad", "AFTER DELETE ON attachments", "item", "OLD.item_key", "'upsert'", of_item("OLD.item_key")),
-        ("sync_annotations_ai", "AFTER INSERT ON annotations", "annotation", "NEW.key", "'upsert'", of_item("NEW.attachment_key")),
-        ("sync_annotations_au", "AFTER UPDATE ON annotations", "annotation", "NEW.key", "'upsert'", of_item("NEW.attachment_key")),
-        ("sync_annotations_ad", "AFTER DELETE ON annotations", "annotation", "OLD.key", "'delete'", of_item("OLD.attachment_key")),
-    ];
-
+    let sync_triggers = queue_triggers();
     for (name, _, _, _, _, _) in &sync_triggers {
         db.execute(&format!("DROP TRIGGER IF EXISTS {name}"), &[])?;
     }
@@ -844,7 +848,7 @@ fn migration_name(id: u32) -> &'static str {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn backup_stem(path: &str) -> String {
+pub(crate) fn backup_stem(path: &str) -> String {
     let base = std::path::Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -885,7 +889,7 @@ fn backup_stem(path: &str) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn utc_stamp_now() -> String {
+pub(crate) fn utc_stamp_now() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let total_secs = dur.as_secs() as i64;
@@ -948,7 +952,7 @@ fn make_backup(db: &dyn SqlBackend, path: &str, from: u32, to: u32, stamp: &str,
             "The library was not upgraded: the backup before the upgrade (v{from} to v{to}) could not be made at {out_str} ({e}). The library has not been changed."
         )));
     }
-    if let Err(e) = std::fs::rename(&partial, &out) {
+    if let Err(e) = crate::library_copies::finish_copy(&partial, &out) {
         let _ = std::fs::remove_file(&partial);
         return Err(CoreError::Io(format!(
             "The library was not upgraded: the backup before the upgrade (v{from} to v{to}) could not be finalized at {out_str} ({e}). The library has not been changed."
@@ -1001,6 +1005,108 @@ fn ensure_indexes(db: &dyn SqlBackend) {
          DROP INDEX IF EXISTS item_tags_tag;",
     );
     ensure_quick_all_update_trigger(db);
+    let _ = db.execute_batch(&pristine_sql("sync_pristine", "sync_sent", "sync_outbox", "websync_versions", "suppress"));
+}
+
+/// The version of an object that zotero.org has, as JSON. `sync_pristine` stores it before the
+/// first unsent change, and a sync reads the current version with the same query. `?key` stands
+/// for the key.
+pub const ITEM_VERSION_SQL: &str = "SELECT json_set(i.data,
+    '$.tags', json((SELECT json_group_array(json_object('tag', t.tag, 'type', t.type)) FROM item_tags t WHERE t.item_key = i.key)),
+    '$.collections', json((SELECT json_group_array(c.collection_key) FROM collection_items c WHERE c.item_key = i.key)),
+    '$.deleted', i.deleted, '$.parentItem', i.parent_key) AS json
+    FROM items i WHERE i.key = ?key AND json_valid(i.data)";
+pub const ANNOTATION_VERSION_SQL: &str = "SELECT json_set(a.data, '$.parentItem', a.attachment_key) AS json
+    FROM annotations a WHERE a.key = ?key AND json_valid(a.data)";
+pub const COLLECTION_VERSION_SQL: &str = "SELECT json_object('name', c.name, 'parentCollection', c.parent_key) AS json
+    FROM collections c WHERE c.key = ?key";
+
+/// Zotero keeps the last synced version of everything to merge changes made on both sides. Zinc
+/// keeps it only while an object has unsent changes: triggers store it before the first one, and
+/// drop it when `outbox` has no entry for the object any more.
+///
+/// `sent` holds every version that was sent to the other side since, because Zinc can stop, or the
+/// connection can break, before it hears whether that arrived.
+///
+/// `known` holds the objects that the other side has, and `quiet` is the flag of its own changes.
+fn pristine_sql(pristine: &str, sent: &str, outbox: &str, known: &str, quiet: &str) -> String {
+    let mut sql = format!(
+        "CREATE TABLE IF NOT EXISTS {pristine} (
+            type TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (type, key)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS {sent} (
+            id INTEGER PRIMARY KEY, type TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, UNIQUE (type, key, data)
+        );
+        CREATE TRIGGER IF NOT EXISTS {pristine}_done AFTER DELETE ON {outbox}
+        WHEN NOT EXISTS (SELECT 1 FROM {outbox} WHERE type = OLD.type AND key = OLD.key)
+        BEGIN
+            DELETE FROM {pristine} WHERE type = OLD.type AND key = OLD.key;
+            DELETE FROM {sent} WHERE type = OLD.type AND key = OLD.key;
+        END;"
+    );
+    for (name, on, kind, key, version) in [
+        ("items_bu", "UPDATE ON items", "item", "OLD.key", ITEM_VERSION_SQL),
+        ("collection_items_bi", "INSERT ON collection_items", "item", "NEW.item_key", ITEM_VERSION_SQL),
+        ("collection_items_bd", "DELETE ON collection_items", "item", "OLD.item_key", ITEM_VERSION_SQL),
+        ("item_tags_bi", "INSERT ON item_tags", "item", "NEW.item_key", ITEM_VERSION_SQL),
+        ("item_tags_bu", "UPDATE ON item_tags", "item", "OLD.item_key", ITEM_VERSION_SQL),
+        ("item_tags_bd", "DELETE ON item_tags", "item", "OLD.item_key", ITEM_VERSION_SQL),
+        ("attachments_bu", "UPDATE ON attachments", "item", "OLD.item_key", ITEM_VERSION_SQL),
+        ("annotations_bu", "UPDATE ON annotations", "annotation", "OLD.key", ANNOTATION_VERSION_SQL),
+        ("collections_bu", "UPDATE ON collections", "collection", "OLD.key", COLLECTION_VERSION_SQL),
+    ] {
+        let version = version.replace("?key", key);
+        // DELETE and INSERT, not REPLACE: a conflict clause of the statement that fires a trigger
+        // overrides the ones inside it.
+        sql.push_str(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {pristine}_{name} BEFORE {on}
+            WHEN NOT EXISTS (SELECT 1 FROM sync_flags WHERE name = '{quiet}')
+                AND NOT EXISTS (SELECT 1 FROM {outbox} WHERE type = '{kind}' AND key = {key})
+                AND EXISTS (SELECT 1 FROM {known} WHERE type = '{kind}' AND key = {key})
+            BEGIN
+                DELETE FROM {pristine} WHERE type = '{kind}' AND key = {key};
+                INSERT INTO {pristine}(type, key, data) SELECT '{kind}', {key}, json FROM ({version});
+            END;"
+        ));
+    }
+    sql
+}
+
+/// The flag that keeps the changes read from Zotero on this computer out of the queue for Zotero.
+/// They still enter `sync_outbox`, the queue for zotero.org; `suppress` works the other way round.
+pub const QUIET_ZOTERO: &str = "suppress_zotero";
+
+/// Adds a queue for Zotero on this computer beside the one for zotero.org, so that each side gets
+/// every change that it does not have, whoever made it. Libraries that never sync with Zotero on
+/// this computer do without it.
+pub fn install_zotero_queue(db: &dyn SqlBackend) -> CoreResult<()> {
+    let mut sql = "CREATE TABLE zotero_outbox (
+            seq INTEGER PRIMARY KEY, type TEXT NOT NULL, key TEXT NOT NULL, op TEXT NOT NULL,
+            at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            library_id INTEGER NOT NULL DEFAULT 1, UNIQUE (type, key, op)
+        );
+        CREATE INDEX zotero_outbox_key ON zotero_outbox(type, key);
+        CREATE TABLE zotero_base (
+            type TEXT NOT NULL, key TEXT NOT NULL, date_modified TEXT NOT NULL, PRIMARY KEY (type, key)
+        );
+        CREATE TABLE zotero_shown (
+            type TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (type, key)
+        );"
+        .to_owned();
+    for (name, on, kind, key, op, lib) in queue_triggers() {
+        let name = name.replacen("sync_", "zotero_", 1);
+        sql.push_str(&format!(
+            "CREATE TRIGGER {name} {on}
+            WHEN NOT EXISTS (SELECT 1 FROM sync_flags WHERE name = '{QUIET_ZOTERO}')
+            BEGIN
+                INSERT INTO zotero_outbox(type, key, op, library_id) VALUES('{kind}', {key}, {op}, {lib})
+                ON CONFLICT(type, key, op) DO UPDATE SET seq = (SELECT max(seq) + 1 FROM zotero_outbox),
+                    at = excluded.at, library_id = excluded.library_id;
+            END;"
+        ));
+    }
+    sql.push_str(&pristine_sql("zotero_pristine", "zotero_sent", "zotero_outbox", "zotero_base", QUIET_ZOTERO));
+    db.execute_batch(&sql)
 }
 
 /// Brings the library database to `SCHEMA_HEAD`.

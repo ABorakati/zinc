@@ -1,5 +1,5 @@
 //! Pull side: apply changes read from Zotero into the Zinc database inside one transaction
-//! with the `'suppress'` flag set so triggers stay quiet (`core/src/sync/apply.ts`).
+//! and kept out of the queue for Zotero (`core/src/sync/apply.ts`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -17,6 +17,10 @@ use crate::sync::build::main_db_file;
 use crate::sync::protocol::{EntityType, ZoteroChanges, ZoteroDelete, ZoteroJson, ZoteroUpsert};
 use zn_base::traits::{FsBackend, SqlBackend, SqlValue};
 use zn_base::util::platform_dirs::join_path;
+use crate::sync::link::{complete, followed_version, from_zotero, preview, set_quiet, shares_account};
+use crate::websync::merge::same_version;
+use crate::websync::pull::{self, Decision, FOR_LOCAL_ZOTERO, FOR_ZOTERO_ORG, local_version, settle};
+use crate::websync::state::set_state;
 use crate::zotero_db::names::parse_iso_ms;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -60,66 +64,6 @@ pub fn ms(s: Option<&str>) -> i64 {
         return 0;
     };
     parse_iso_ms(raw).unwrap_or(0)
-}
-
-fn stable_json(v: &Value) -> String {
-    match v {
-        Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(stable_json).collect();
-            format!("[{}]", parts.join(","))
-        }
-        Value::Object(map) => {
-            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            let parts: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    let ks = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_owned());
-                    let vs = stable_json(&map[k]);
-                    format!("{ks}:{vs}")
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned()),
-    }
-}
-
-fn is_ignored_bookkeeping(k: &str) -> bool {
-    matches!(
-        k,
-        "dateModified" | "version" | "key" | "deleted" | "synced"
-    )
-}
-
-fn strip_for_compare(v: &Value) -> Value {
-    let Some(obj) = v.as_object() else {
-        return v.clone();
-    };
-    let mut out = Map::new();
-    for (k, x) in obj {
-        if is_ignored_bookkeeping(k) {
-            continue;
-        }
-        if (k == "tags" || k == "collections")
-            && let Some(arr) = x.as_array()
-        {
-            let mut strings: Vec<String> = arr.iter().map(stable_json).collect();
-            strings.sort();
-            out.insert(
-                k.clone(),
-                Value::Array(strings.into_iter().map(Value::String).collect()),
-            );
-            continue;
-        }
-        out.insert(k.clone(), x.clone());
-    }
-    Value::Object(out)
-}
-
-/// True when two versions of an object differ only in bookkeeping fields.
-pub fn same_content(a: &Value, b: &Value) -> bool {
-    stable_json(&strip_for_compare(a)) == stable_json(&strip_for_compare(b))
 }
 
 fn is_abs_path(p: &str) -> bool {
@@ -239,6 +183,9 @@ fn local_in_publications(db: &dyn SqlBackend, key: &str) -> CoreResult<bool> {
     }))
 }
 
+/// In `sync_state`: the next read of Zotero has to look at everything.
+pub(crate) const READ_ALL: &str = "zotero_read_all";
+
 struct Ctx<'a> {
     db: &'a dyn SqlBackend,
     library_id: i64,
@@ -251,23 +198,36 @@ struct Ctx<'a> {
     reindex: HashSet<String>,
     unindex: Vec<i64>,
     batch_items: HashSet<String>,
-    batch_collections: HashSet<String>,
     batch_parent: HashMap<String, Option<String>>,
+    /// The version of zotero.org that this library has, when it syncs with it.
+    followed: Option<i64>,
+    /// Zotero syncs with the same account.
+    shared: bool,
+    /// Objects left out because zotero.org no longer has them, or has not sent them here yet.
+    gone: HashSet<String>,
+    /// The collections that Zotero deleted.
+    erased: HashSet<String>,
+    /// Changes that could not be saved here.
+    unsaved: HashSet<(EntityType, String)>,
 }
 
-fn safely(c: &mut Ctx<'_>, f: impl FnOnce(&mut Ctx<'_>) -> CoreResult<()>) -> CoreResult<()> {
+/// Runs one change of `object` in its own savepoint. When it fails it is undone, and read again next time.
+///
+/// Fails itself when the savepoint is gone: SQLite can undo the whole transaction, on a full disk for
+/// example, and what follows would then be saved one by one, as edits made here.
+fn safely(
+    c: &mut Ctx<'_>,
+    object: (EntityType, &str),
+    f: impl FnOnce(&mut Ctx<'_>) -> CoreResult<()>,
+) -> CoreResult<()> {
     c.db.execute_batch("SAVEPOINT apply_one")?;
-    match f(c) {
-        Ok(()) => {
-            c.db.execute_batch("RELEASE SAVEPOINT apply_one")?;
-        }
-        Err(_) => {
-            let _ = c.db.execute_batch("ROLLBACK TO SAVEPOINT apply_one");
-            let _ = c.db.execute_batch("RELEASE SAVEPOINT apply_one");
-            c.report.skipped += 1;
-        }
+    if f(c).is_err() {
+        c.db.execute_batch("ROLLBACK TO SAVEPOINT apply_one")?;
+        c.report.skipped += 1;
+        c.unsaved.insert((object.0, object.1.to_owned()));
     }
-    Ok(())
+    c.db.execute_batch("RELEASE SAVEPOINT apply_one")?;
+    set_quiet(c.db, "suppress", false)
 }
 
 fn collides(c: &mut Ctx<'_>, table: &str, key: &str) -> CoreResult<bool> {
@@ -303,11 +263,17 @@ fn in_other_library(
 }
 
 fn break_collection_loops_for<'a>(
-    db: &dyn SqlBackend,
+    c: &Ctx<'_>,
     keys: impl IntoIterator<Item = &'a str>,
 ) -> CoreResult<()> {
+    let db = c.db;
+    if !c.shared {
+        // With a shared account, zotero.org hears of this.
+        FOR_LOCAL_ZOTERO.take_out_of_deleted(db)?;
+    }
     db.execute(
-        "UPDATE collections SET parent_key = NULL WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM collections)",
+        "UPDATE collections SET parent_key = NULL WHERE parent_key IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM collections p WHERE p.key = collections.parent_key AND p.library_id = collections.library_id)",
         &[],
     )?;
     for start in keys {
@@ -335,7 +301,7 @@ fn break_collection_loops_for<'a>(
 
 fn set_base(db: &dyn SqlBackend, entity_type: EntityType, key: &str, dm: &str) -> CoreResult<()> {
     db.execute(
-        "INSERT OR REPLACE INTO sync_base(type, key, date_modified) VALUES(?, ?, ?)",
+        "INSERT OR REPLACE INTO zotero_base(type, key, date_modified) VALUES(?, ?, ?)",
         &[
             SqlValue::Text(entity_type.as_str().to_owned()),
             SqlValue::Text(key.to_owned()),
@@ -345,9 +311,9 @@ fn set_base(db: &dyn SqlBackend, entity_type: EntityType, key: &str, dm: &str) -
     Ok(())
 }
 
-fn has_outbox(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
+pub(crate) fn has_outbox(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
     let rows = db.query_rows(
-        "SELECT 1 FROM sync_outbox WHERE type = ? AND key = ? LIMIT 1",
+        "SELECT 1 FROM zotero_outbox WHERE type = ? AND key = ? LIMIT 1",
         &[
             SqlValue::Text(entity_type.as_str().to_owned()),
             SqlValue::Text(key.to_owned()),
@@ -358,24 +324,13 @@ fn has_outbox(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreRe
 
 fn clear_outbox(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<()> {
     db.execute(
-        "DELETE FROM sync_outbox WHERE type = ? AND key = ?",
+        "DELETE FROM zotero_outbox WHERE type = ? AND key = ?",
         &[
             SqlValue::Text(entity_type.as_str().to_owned()),
             SqlValue::Text(key.to_owned()),
         ],
     )?;
     Ok(())
-}
-
-fn base_ms(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<i64> {
-    let rows = db.query_rows(
-        "SELECT date_modified FROM sync_base WHERE type = ? AND key = ?",
-        &[
-            SqlValue::Text(entity_type.as_str().to_owned()),
-            SqlValue::Text(key.to_owned()),
-        ],
-    )?;
-    Ok(ms(rows.first().and_then(|r| r.get_str("date_modified"))))
 }
 
 fn record_conflict(
@@ -444,7 +399,7 @@ fn local_snapshot(
                 return Ok(None);
             };
             let at_rows = db.query_rows(
-                "SELECT max(at) AS at FROM sync_outbox WHERE type = 'collection' AND key = ?",
+                "SELECT max(at) AS at FROM zotero_outbox WHERE type = 'collection' AND key = ?",
                 &[SqlValue::Text(key.to_owned())],
             )?;
             let at = at_rows.first().and_then(|x| x.get_str("at"));
@@ -469,10 +424,12 @@ fn local_snapshot(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Decision {
-    Apply,
-    Skip,
+pub(crate) fn web_type(entity_type: EntityType) -> pull::EntityType {
+    match entity_type {
+        EntityType::Item => pull::EntityType::Item,
+        EntityType::Collection => pull::EntityType::Collection,
+        EntityType::Annotation => pull::EntityType::Annotation,
+    }
 }
 
 fn decide(
@@ -482,63 +439,36 @@ fn decide(
     data: &ZoteroJson,
     remote_ms: i64,
 ) -> CoreResult<Decision> {
-    if !has_outbox(c.db, entity_type, key)? {
-        return Ok(Decision::Apply);
+    let kind = web_type(entity_type);
+    if c.shared {
+        return Ok(preview(c.db, kind, key, data)?.unwrap_or(Decision::Skip));
     }
-    let base = base_ms(c.db, entity_type, key)?;
-    if base > 0 && remote_ms <= base {
-        return Ok(Decision::Skip);
+    let conflicts = &mut c.report.conflicts;
+    let decision = settle(&FOR_LOCAL_ZOTERO, c.db, c.now, kind, key, data, remote_ms, conflicts)?;
+    if matches!(decision, Decision::Apply)
+        && local_version(c.db, kind, key)?.is_some_and(|ours| same_version(&ours, data))
+    {
+        // Only the date or the version is new, which is nothing to tell zotero.org.
+        set_quiet(c.db, "suppress", true)?;
     }
-    let remote_val = Value::Object(data.clone());
-    let Some((local_json, local_ms)) = local_snapshot(c.db, entity_type, key)? else {
-        let at_rows = c.db.query_rows(
-            "SELECT max(at) AS at FROM sync_outbox WHERE type = ? AND key = ?",
-            &[
-                SqlValue::Text(entity_type.as_str().to_owned()),
-                SqlValue::Text(key.to_owned()),
-            ],
-        )?;
-        let at = at_rows.first().and_then(|r| r.get_str("at"));
-        if ms(at) > remote_ms {
-            record_conflict(c.db, entity_type, key, None, Some(&remote_val), "local")?;
-            c.report.conflicts += 1;
-            set_base(c.db, entity_type, key, c.now)?;
-            return Ok(Decision::Skip);
-        }
-        record_conflict(c.db, entity_type, key, None, Some(&remote_val), "remote")?;
-        c.report.conflicts += 1;
-        clear_outbox(c.db, entity_type, key)?;
-        return Ok(Decision::Apply);
-    };
+    Ok(decision)
+}
 
-    if same_content(&local_json, &remote_val) {
-        clear_outbox(c.db, entity_type, key)?;
-        return Ok(Decision::Apply);
+/// Zotero still has an object that is not here, and that zotero.org had: it was deleted there.
+/// Zotero will learn that from its own sync, and must not bring the object back.
+fn deleted_on_server(c: &mut Ctx<'_>, entity_type: EntityType, key: &str, data: &ZoteroJson) -> CoreResult<bool> {
+    let version = data.get("version").and_then(Value::as_i64).unwrap_or(0);
+    if version <= 0
+        || c.shared
+        || c.followed.is_none_or(|followed| version > followed)
+        || has_outbox(c.db, entity_type, key)?
+        || local_version(c.db, web_type(entity_type), key)?.is_some()
+    {
+        return Ok(false);
     }
-
-    c.report.conflicts += 1;
-    if remote_ms > local_ms {
-        record_conflict(
-            c.db,
-            entity_type,
-            key,
-            Some(&local_json),
-            Some(&remote_val),
-            "remote",
-        )?;
-        clear_outbox(c.db, entity_type, key)?;
-        Ok(Decision::Apply)
-    } else {
-        record_conflict(
-            c.db,
-            entity_type,
-            key,
-            Some(&local_json),
-            Some(&remote_val),
-            "local",
-        )?;
-        Ok(Decision::Skip)
-    }
+    c.report.skipped += 1;
+    c.gone.insert(key.to_owned());
+    Ok(true)
 }
 
 fn refresh_collections_json(db: &dyn SqlBackend, item_key: &str) -> CoreResult<()> {
@@ -559,18 +489,37 @@ fn refresh_collections_json(db: &dyn SqlBackend, item_key: &str) -> CoreResult<(
 }
 
 fn upsert_collection(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) -> CoreResult<()> {
-    if collides(c, "collections", key)? {
+    if collides(c, "collections", key)? || deleted_on_server(c, EntityType::Collection, key, data)? {
         return Ok(());
     }
+    // Zinc has no trash for collections.
+    let mut data = data.clone();
+    data.remove("deleted");
+    let data = &data;
     let remote_ms = ms(Some(dm));
-    if decide(c, EntityType::Collection, key, data, remote_ms)? == Decision::Skip {
-        c.report.skipped += 1;
-        if has_outbox(c.db, EntityType::Collection, key)? {
-            let base_dm = if dm.is_empty() { c.now } else { dm };
-            set_base(c.db, EntityType::Collection, key, base_dm)?;
+    let deleted_here = FOR_LOCAL_ZOTERO.deleted_here(c.db, pull::EntityType::Collection, key)?;
+    let merged;
+    let data = match decide(c, EntityType::Collection, key, data, remote_ms)? {
+        Decision::Apply => {
+            if deleted_here {
+                // Its papers did not change in Zotero: only a full read shows which they are.
+                FOR_LOCAL_ZOTERO.collection_is_back(c.db, key)?;
+                FOR_ZOTERO_ORG.collection_is_back(c.db, key)?;
+                pull::note_folder_back(c.db, key)?;
+                set_state(c.db, READ_ALL, Some("1"))?;
+            }
+            data
         }
-        return Ok(());
-    }
+        Decision::ApplyMerged(m) => {
+            merged = m;
+            &merged
+        }
+        Decision::Skip => {
+            c.report.skipped += 1;
+            set_base(c.db, EntityType::Collection, key, if dm.is_empty() { c.now } else { dm })?;
+            return Ok(());
+        }
+    };
     let name = data
         .get("name")
         .and_then(Value::as_str)
@@ -581,24 +530,7 @@ fn upsert_collection(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) ->
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    if let Some(p) = &parent
-        && p != key
-        && !c.batch_collections.contains(p.as_str())
-    {
-        let exists = !c
-            .db
-            .query_rows(
-                "SELECT 1 FROM collections WHERE key = ? AND library_id = ?",
-                &[
-                    SqlValue::Text(p.clone()),
-                    SqlValue::Integer(c.library_id),
-                ],
-            )?
-            .is_empty();
-        if !exists {
-            parent = None;
-        }
-    }
+    // A parent that is not here is dealt with once the collections are in.
     if parent.as_deref() == Some(key) {
         parent = None;
     }
@@ -621,30 +553,35 @@ fn upsert_collection(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) ->
 }
 
 fn upsert_item(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) -> CoreResult<()> {
-    if collides(c, "items", key)? {
+    if collides(c, "items", key)? || deleted_on_server(c, EntityType::Item, key, data)? {
         return Ok(());
     }
+    let ours = local_version(c.db, pull::EntityType::Item, key)?;
+    let data = &complete(data, ours.as_ref());
     let parent = data
         .get("parentItem")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     if let Some(p) = &parent {
-        if !c.batch_items.contains(p.as_str()) {
-            let exists = !c
-                .db
-                .query_rows(
-                    "SELECT 1 FROM items WHERE key = ? AND library_id = ?",
-                    &[
-                        SqlValue::Text(p.clone()),
-                        SqlValue::Integer(c.library_id),
-                    ],
-                )?
-                .is_empty();
-            if !exists {
-                c.report.skipped += 1;
-                return Ok(());
+        // Parents come first, but one can have been left out.
+        let exists = !c
+            .db
+            .query_rows(
+                "SELECT 1 FROM items WHERE key = ? AND library_id = ?",
+                &[
+                    SqlValue::Text(p.clone()),
+                    SqlValue::Integer(c.library_id),
+                ],
+            )?
+            .is_empty();
+        if !exists {
+            c.report.skipped += 1;
+            if c.shared {
+                // Both come from zotero.org.
+                c.gone.insert(key.to_owned());
             }
+            return Ok(());
         }
         let parents_parent = if let Some(bp) = c.batch_parent.get(p.as_str()) {
             bp.clone()
@@ -700,6 +637,7 @@ fn upsert_item(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) -> CoreR
             && ms(ex_dm) == ms(Some(&modified))
             && ex_ver == in_ver
             && in_pubs == local_in_publications(c.db, key)?
+            && ours.as_ref().is_some_and(|ours| same_version(ours, data))
         {
             set_base(c.db, EntityType::Item, key, dm_or_mod)?;
             c.report.skipped += 1;
@@ -707,15 +645,28 @@ fn upsert_item(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) -> CoreR
         }
     }
 
-    if decide(c, EntityType::Item, key, data, remote_ms)? == Decision::Skip {
-        c.report.skipped += 1;
-        if has_outbox(c.db, EntityType::Item, key)? {
-            set_base(c.db, EntityType::Item, key, dm_or_mod)?;
+    let merged;
+    let (data, parent, modified) = match decide(c, EntityType::Item, key, data, remote_ms)? {
+        Decision::Apply => (data, parent, modified.clone()),
+        Decision::ApplyMerged(m) => {
+            merged = m;
+            let text = |field: &str| {
+                let value = merged.get(field).and_then(Value::as_str);
+                value.filter(|s| !s.is_empty()).map(str::to_owned)
+            };
+            // Another parent that was chosen here was checked when it was chosen.
+            let parent = text("parentItem");
+            (&merged, parent, text("dateModified").unwrap_or_else(|| modified.clone()))
         }
-        return Ok(());
-    }
+        Decision::Skip => {
+            c.report.skipped += 1;
+            set_base(c.db, EntityType::Item, key, dm_or_mod)?;
+            return Ok(());
+        }
+    };
 
     let mut item_data: ZoteroJson = data.clone();
+    item_data.remove("synced");
     item_data.insert("key".to_owned(), Value::String(key.to_owned()));
     item_data.retain(|f, v| !(v.as_str() == Some("") && f != "title" && f != "itemType"));
     if let Some(p) = &parent {
@@ -881,6 +832,9 @@ fn upsert_item(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) -> CoreR
 }
 
 fn upsert_annotation(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) -> CoreResult<()> {
+    if deleted_on_server(c, EntityType::Annotation, key, data)? {
+        return Ok(());
+    }
     let att = data.get("parentItem").and_then(Value::as_str).unwrap_or("");
     if att.is_empty()
         || c.db
@@ -921,23 +875,24 @@ fn upsert_annotation(c: &mut Ctx<'_>, key: &str, data: &ZoteroJson, dm: &str) ->
         .unwrap_or_else(|| c.now.to_owned());
     let dm_or_mod = if dm.is_empty() { &modified } else { dm };
 
-    if decide(
-        c,
-        EntityType::Annotation,
-        key,
-        data,
-        ms(Some(dm_or_mod)),
-    )? == Decision::Skip
-    {
-        c.report.skipped += 1;
-        if has_outbox(c.db, EntityType::Annotation, key)? {
-            set_base(c.db, EntityType::Annotation, key, dm_or_mod)?;
-        }
-        return Ok(());
-    }
+    let (mut ann, modified) =
+        match decide(c, EntityType::Annotation, key, data, ms(Some(dm_or_mod)))? {
+            Decision::Apply => (data.clone(), modified.clone()),
+            Decision::ApplyMerged(m) => {
+                let modified = m.get("dateModified").and_then(Value::as_str).unwrap_or(&modified);
+                let modified = modified.to_owned();
+                (m, modified)
+            }
+            Decision::Skip => {
+                c.report.skipped += 1;
+                set_base(c.db, EntityType::Annotation, key, dm_or_mod)?;
+                return Ok(());
+            }
+        };
 
-    let mut ann = data.clone();
     ann.remove("parentItem");
+    ann.remove("version");
+    ann.remove("synced");
     ann.insert("id".to_owned(), Value::String(key.to_owned()));
     ann.insert("dateModified".to_owned(), Value::String(modified.clone()));
     let ann_json = serde_json::to_string(&ann)?;
@@ -1025,12 +980,9 @@ fn deletion_blocked_by_children(c: &mut Ctx<'_>, key: &str) -> CoreResult<bool> 
         "local",
     )?;
     c.report.conflicts += 1;
+    FOR_LOCAL_ZOTERO.is_new_there(c.db, pull::EntityType::Item, key)?;
     c.db.execute(
-        "DELETE FROM sync_base WHERE type = 'item' AND key = ?",
-        &[SqlValue::Text(key.to_owned())],
-    )?;
-    c.db.execute(
-        "INSERT INTO sync_outbox(type, key, op, library_id) VALUES('item', ?, 'upsert', ?) ON CONFLICT(type, key, op) DO NOTHING",
+        "INSERT INTO zotero_outbox(type, key, op, library_id) VALUES('item', ?, 'upsert', ?) ON CONFLICT(type, key, op) DO NOTHING",
         &[
             SqlValue::Text(key.to_owned()),
             SqlValue::Integer(c.library_id),
@@ -1101,20 +1053,14 @@ fn delete_remote(c: &mut Ctx<'_>, mut entity_type: EntityType, key: &str) -> Cor
         if let Some((local_json, _)) = local_snapshot(c.db, entity_type, key)? {
             record_conflict(c.db, entity_type, key, Some(&local_json), None, "local")?;
             c.report.conflicts += 1;
-            c.db.execute(
-                "DELETE FROM sync_base WHERE type = ? AND key = ?",
-                &[
-                    SqlValue::Text(entity_type.as_str().to_owned()),
-                    SqlValue::Text(key.to_owned()),
-                ],
-            )?;
+            FOR_LOCAL_ZOTERO.is_new_there(c.db, web_type(entity_type), key)?;
             return Ok(());
         }
         clear_outbox(c.db, entity_type, key)?;
     }
 
     c.db.execute(
-        "DELETE FROM sync_base WHERE type = ? AND key = ?",
+        "DELETE FROM zotero_base WHERE type = ? AND key = ?",
         &[
             SqlValue::Text(entity_type.as_str().to_owned()),
             SqlValue::Text(key.to_owned()),
@@ -1163,6 +1109,9 @@ fn delete_remote(c: &mut Ctx<'_>, mut entity_type: EntityType, key: &str) -> Cor
                 .into_iter()
                 .filter_map(|r| r.get_str("item_key").map(str::to_owned))
                 .collect();
+            pull::keep_subcollections(c.db, key, |k| {
+                c.erased.contains(k) && !has_outbox(c.db, EntityType::Collection, k).unwrap_or(true)
+            })?;
             let changes = c.db.execute(
                 "DELETE FROM collections WHERE key = ? AND library_id = ?",
                 &[
@@ -1191,14 +1140,8 @@ fn run_apply_chunk(
     f: impl FnOnce(&mut Ctx<'_>) -> CoreResult<()>,
 ) -> CoreResult<()> {
     in_tx(ctx.db, || {
-        ctx.db
-            .execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
         ctx.db.execute_batch("PRAGMA defer_foreign_keys = ON")?;
-        let res = f(ctx);
-        let _ = ctx
-            .db
-            .execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        res
+        from_zotero(ctx.db, || f(ctx))
     })
 }
 
@@ -1339,36 +1282,43 @@ pub fn apply_changes_with(
         reindex: HashSet::new(),
         unindex: Vec::new(),
         batch_items,
-        batch_collections,
         batch_parent,
+        followed: followed_version(db)?,
+        shared: shares_account(db)?,
+        gone: HashSet::new(),
+        unsaved: HashSet::new(),
+        erased: coll_deletes.iter().map(|d| d.key.clone()).collect(),
     };
 
+    if !ctx.erased.is_empty() {
+        run_apply_chunk(&mut ctx, |c| FOR_LOCAL_ZOTERO.keep_members(c.db, &c.erased))?;
+    }
     let total_ops = upserts.len() + deletes.len();
     if total_ops <= APPLY_BATCH_SIZE {
         if total_ops > 0 {
             run_apply_chunk(&mut ctx, |c| {
                 for u in &ordered_colls {
-                    safely(c, |c| {
+                    safely(c, (u.entity_type, &u.key), |c| {
                         upsert_collection(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
                 for u in &cyclic_colls {
-                    safely(c, |c| {
+                    safely(c, (u.entity_type, &u.key), |c| {
                         upsert_collection(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
                 break_collection_loops_for(
-                    c.db,
+                    c,
                     ordered_colls
                         .iter()
                         .chain(cyclic_colls.iter())
                         .map(|u| u.key.as_str()),
                 )?;
                 for u in &top_item_upserts {
-                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                    safely(c, (u.entity_type, &u.key), |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
                 }
                 for u in &child_item_upserts {
-                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                    safely(c, (u.entity_type, &u.key), |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
                 }
                 c.db.execute(
                     "DELETE FROM items WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM items)",
@@ -1381,13 +1331,13 @@ pub fn apply_changes_with(
                     &[SqlValue::Text(batch_items_json)],
                 )?;
                 for u in &ann_upserts {
-                    safely(c, |c| {
+                    safely(c, (u.entity_type, &u.key), |c| {
                         upsert_annotation(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
                 for delete_group in [&ann_deletes, &item_deletes, &coll_deletes] {
                     for d in delete_group {
-                        safely(c, |c| delete_remote(c, d.entity_type, &d.key))?;
+                        safely(c, (d.entity_type, &d.key), |c| delete_remote(c, d.entity_type, &d.key))?;
                     }
                 }
                 Ok(())
@@ -1397,28 +1347,28 @@ pub fn apply_changes_with(
         for chunk in ordered_colls.chunks(APPLY_BATCH_SIZE) {
             run_apply_chunk(&mut ctx, |c| {
                 for u in chunk {
-                    safely(c, |c| {
+                    safely(c, (u.entity_type, &u.key), |c| {
                         upsert_collection(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
-                break_collection_loops_for(c.db, chunk.iter().map(|u| u.key.as_str()))
+                break_collection_loops_for(c, chunk.iter().map(|u| u.key.as_str()))
             })?;
         }
         if !cyclic_colls.is_empty() {
             run_apply_chunk(&mut ctx, |c| {
                 for u in &cyclic_colls {
-                    safely(c, |c| {
+                    safely(c, (u.entity_type, &u.key), |c| {
                         upsert_collection(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
-                break_collection_loops_for(c.db, cyclic_colls.iter().map(|u| u.key.as_str()))
+                break_collection_loops_for(c, cyclic_colls.iter().map(|u| u.key.as_str()))
             })?;
         }
 
         for chunk in top_item_upserts.chunks(APPLY_BATCH_SIZE) {
             run_apply_chunk(&mut ctx, |c| {
                 for u in chunk {
-                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                    safely(c, (u.entity_type, &u.key), |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
                 }
                 Ok(())
             })?;
@@ -1426,7 +1376,7 @@ pub fn apply_changes_with(
         for chunk in child_item_upserts.chunks(APPLY_BATCH_SIZE) {
             run_apply_chunk(&mut ctx, |c| {
                 for u in chunk {
-                    safely(c, |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
+                    safely(c, (u.entity_type, &u.key), |c| upsert_item(c, &u.key, &u.data, &u.date_modified))?;
                 }
                 c.db.execute(
                     "DELETE FROM items WHERE parent_key IS NOT NULL AND parent_key NOT IN (SELECT key FROM items)",
@@ -1451,7 +1401,7 @@ pub fn apply_changes_with(
         for chunk in ann_upserts.chunks(APPLY_BATCH_SIZE) {
             run_apply_chunk(&mut ctx, |c| {
                 for u in chunk {
-                    safely(c, |c| {
+                    safely(c, (u.entity_type, &u.key), |c| {
                         upsert_annotation(c, &u.key, &u.data, &u.date_modified)
                     })?;
                 }
@@ -1463,7 +1413,7 @@ pub fn apply_changes_with(
             for chunk in delete_group.chunks(APPLY_BATCH_SIZE) {
                 run_apply_chunk(&mut ctx, |c| {
                     for d in chunk {
-                        safely(c, |c| delete_remote(c, d.entity_type, &d.key))?;
+                        safely(c, (d.entity_type, &d.key), |c| delete_remote(c, d.entity_type, &d.key))?;
                     }
                     Ok(())
                 })?;
@@ -1476,8 +1426,21 @@ pub fn apply_changes_with(
         erased.insert((d.entity_type, d.key.as_str()));
     }
     let mut failed: Vec<FailedObject> = Vec::new();
+    for (entity_type, key) in std::mem::take(&mut ctx.unsaved) {
+        failed.push(FailedObject { entity_type, key });
+    }
+    let unsaved: HashSet<(EntityType, String)> =
+        failed.iter().map(|f| (f.entity_type, f.key.clone())).collect();
     for u in &upserts {
-        if erased.contains(&(u.entity_type, u.key.as_str())) {
+        if unsaved.contains(&(u.entity_type, u.key.clone())) {
+            continue;
+        }
+        let parent = u.data.get("parentItem").and_then(Value::as_str).unwrap_or("");
+        if erased.contains(&(u.entity_type, u.key.as_str()))
+            || ctx.gone.contains(&u.key)
+            || (ctx.shared && u.data.get("version").and_then(Value::as_i64).unwrap_or(0) > 0)
+            || ctx.gone.contains(parent)
+        {
             continue;
         }
         let table = match u.entity_type {
@@ -1627,7 +1590,7 @@ mod tests {
     }
 
     fn library() -> RusqliteBackend {
-        RusqliteBackend::open_library(":memory:").unwrap()
+        crate::sync::link::linked_library(":memory:")
     }
 
     fn group(db: &dyn SqlBackend, group_id: i64) -> i64 {
@@ -1755,7 +1718,7 @@ mod tests {
     }
 
     fn outbox(db: &dyn SqlBackend) -> Vec<String> {
-        db.query_rows("SELECT type, key, op FROM sync_outbox ORDER BY seq", &[])
+        db.query_rows("SELECT type, key, op FROM zotero_outbox ORDER BY seq", &[])
             .unwrap()
             .into_iter()
             .map(|r| {
@@ -1950,11 +1913,11 @@ mod tests {
 
         // what Zotero last said is remembered, nothing is queued, and the trigger switch is off again
         assert_eq!(
-            text(&db, "SELECT date_modified FROM sync_base WHERE type = 'item' AND key = 'ITEM0001'").as_deref(),
+            text(&db, "SELECT date_modified FROM zotero_base WHERE type = 'item' AND key = 'ITEM0001'").as_deref(),
             Some(T1)
         );
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base"), 9);
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_base"), 9);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_outbox"), 0);
         assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0);
     }
 
@@ -2035,8 +1998,8 @@ mod tests {
         assert_eq!(count(&db, "SELECT count(*) AS n FROM items WHERE key IN ('NOTE0001', 'LINK0001')"), 0);
         assert_eq!(count(&db, "SELECT count(*) AS n FROM attachments WHERE item_key = 'LINK0001'"), 0);
         assert_eq!(count(&db, "SELECT count(*) AS n FROM collections WHERE key = 'COLLCHD1'"), 0);
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key IN ('ANNO0001', 'NOTE0001', 'LINK0001', 'COLLCHD1')"), 0);
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_base WHERE key IN ('ANNO0001', 'NOTE0001', 'LINK0001', 'COLLCHD1')"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_outbox"), 0);
         // the erased attachment was only linked: its file is still where it was
         assert!(std::path::Path::new(&linked).exists());
         // everything else is untouched
@@ -2415,7 +2378,7 @@ mod tests {
         );
         assert_eq!(outbox(&db), vec!["item:ITEM0001:upsert".to_owned()], "still waiting to be written");
         assert_eq!(
-            text(&db, "SELECT date_modified FROM sync_base WHERE key = 'ITEM0001'").as_deref(),
+            text(&db, "SELECT date_modified FROM zotero_base WHERE key = 'ITEM0001'").as_deref(),
             Some(T3),
             "the next write is checked against what Zotero holds now"
         );
@@ -2458,7 +2421,7 @@ mod tests {
         assert_eq!(text(&db, "SELECT resolved FROM sync_conflicts").as_deref(), Some("local"));
         assert_eq!(text(&db, "SELECT remote FROM sync_conflicts"), None);
         assert_eq!(
-            count(&db, "SELECT count(*) AS n FROM sync_base WHERE key = 'ITEM0001'"),
+            count(&db, "SELECT count(*) AS n FROM zotero_base WHERE key = 'ITEM0001'"),
             0,
             "no baseline: the next push creates the item in Zotero again"
         );
@@ -2496,7 +2459,7 @@ mod tests {
         let queue = outbox(&db);
         assert!(queue.contains(&"item:PARENT01:upsert".to_owned()), "{queue:?}");
         assert!(queue.contains(&"item:NOTE0001:upsert".to_owned()), "{queue:?}");
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base WHERE key = 'PARENT01'"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_base WHERE key = 'PARENT01'"), 0);
     }
 
     #[test]
@@ -2599,8 +2562,8 @@ mod tests {
         assert_eq!(outbox(&db), vec!["annotation:ANNO0002:upsert".to_owned()]);
 
         // erasing the attachment takes its remaining annotations with it
-        db.execute("DELETE FROM sync_outbox", &[]).unwrap();
-        db.execute("DELETE FROM sync_base WHERE key = 'ANNO0002'", &[]).unwrap();
+        db.execute("DELETE FROM zotero_outbox", &[]).unwrap();
+        db.execute("DELETE FROM zotero_base WHERE key = 'ANNO0002'", &[]).unwrap();
         apply_ok(&db, &z, vec![], vec![del(EntityType::Item, "ATT00001")]);
         assert_eq!(count(&db, "SELECT count(*) AS n FROM annotations"), 0);
     }
@@ -2609,18 +2572,21 @@ mod tests {
     fn a_failing_batch_rolls_back_whole_and_leaves_the_library_usable() {
         let db = library();
         let z = Zdir::new();
-        // PARENT01 cannot be stored, so ORPHANKY is cleaned up afterwards; that clean-up fails too
+        // A note that lost its paper is cleaned up in every batch; that clean-up fails.
         db.execute_batch(
-            "CREATE TRIGGER fail_parent BEFORE INSERT ON items WHEN NEW.key = 'PARENT01'
-             BEGIN SELECT RAISE(ABORT, 'parent refused'); END;
-             CREATE TRIGGER fail_orphan_cleanup BEFORE DELETE ON items WHEN OLD.key = 'ORPHANKY'
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO items(key, item_type, parent_key, data, date_added, date_modified)
+                VALUES('OLDORPHN', 'note', 'GONE0001', '{}', '2026', '2026');
+             PRAGMA foreign_keys = ON;
+             DELETE FROM sync_outbox; DELETE FROM zotero_outbox;
+             CREATE TRIGGER fail_orphan_cleanup BEFORE DELETE ON items WHEN OLD.key = 'OLDORPHN'
              BEGIN SELECT RAISE(ABORT, 'clean-up refused'); END;",
         )
         .unwrap();
         let batch = || {
             vec![
                 plain_article("GOOD0001", "Fine", T1),
-                plain_article("PARENT01", "Refused", T1),
+                plain_article("PARENT01", "Parent", T1),
                 up_item(
                     "ORPHANKY",
                     json!({ "itemType": "note", "parentItem": "PARENT01", "note": "<p>x</p>" }),
@@ -2631,36 +2597,22 @@ mod tests {
 
         let result = apply_in(&db, &z, 1, batch(), vec![]);
         assert!(result.is_err(), "{result:?}");
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 0, "nothing of the batch stays");
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_base"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 1, "nothing of the batch stays");
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_base"), 0);
         assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0, "triggers are switched on again");
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_outbox"), 0);
 
         // the same batch goes through once the cause is gone
-        db.execute_batch("DROP TRIGGER fail_parent; DROP TRIGGER fail_orphan_cleanup;")
+        db.execute_batch("DROP TRIGGER fail_orphan_cleanup;")
             .unwrap();
         let report = apply_ok(&db, &z, batch(), vec![]);
         assert_eq!(report.applied, 3, "{report:?}");
         assert_eq!(count(&db, "SELECT count(*) AS n FROM items"), 3);
 
         // a local edit made after that is queued again: the suppress switch did not stick
+        db.execute_batch("DELETE FROM sync_outbox; DELETE FROM zotero_outbox;").unwrap();
         edit_title(&db, "GOOD0001", "Edited", T5);
         assert_eq!(outbox(&db), vec!["item:GOOD0001:upsert".to_owned()]);
-    }
-
-    #[test]
-    fn same_content_ignores_bookkeeping_and_tag_order() {
-        let a = json!({
-            "key": "A", "version": 1, "dateModified": T1, "title": "T",
-            "tags": [{ "tag": "b" }, { "tag": "a" }], "collections": ["X", "Y"]
-        });
-        let b = json!({
-            "key": "A", "version": 9, "dateModified": T3, "title": "T",
-            "tags": [{ "tag": "a" }, { "tag": "b" }], "collections": ["Y", "X"], "deleted": 0, "synced": 1
-        });
-        assert!(same_content(&a, &b));
-        let c = json!({ "key": "A", "title": "Other", "tags": [{ "tag": "a" }, { "tag": "b" }], "collections": ["Y", "X"] });
-        assert!(!same_content(&a, &c));
     }
 
     #[test]
@@ -2708,7 +2660,7 @@ mod tests {
             Some("COLLPAR1")
         );
         assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_flags"), 0);
-        assert_eq!(count(&db, "SELECT count(*) AS n FROM sync_outbox"), 0);
+        assert_eq!(count(&db, "SELECT count(*) AS n FROM zotero_outbox"), 0);
         let hits = search_items(&db, "Paper 249", SearchOpts::default()).unwrap();
         assert!(hits.hits.iter().any(|h| h.key == "PAR00249"));
     }

@@ -651,6 +651,8 @@ struct DiskReads {
     attachment_base_dir: BaseDirInfo,
     citeproc_js_status: CiteprocJsStatus,
     web_extractors: zn_ui_state::WebExtractorsStatus,
+    #[cfg(not(target_arch = "wasm32"))]
+    library_copies: Vec<zn_ui_state::LibraryCopyRow>,
 }
 
 impl DiskReads {
@@ -662,6 +664,8 @@ impl DiskReads {
             attachment_base_dir: s.attachment_base_dir(),
             citeproc_js_status: s.citeproc_js_status(),
             web_extractors: s.web_extractors_status(),
+            #[cfg(not(target_arch = "wasm32"))]
+            library_copies: s.library_copies(&s.db_path),
         }
     }
 }
@@ -927,6 +931,9 @@ pub struct SettingsView {
     /// Kept between redraws so scrolling reads no files. Dropped whenever the library state
     /// changes, which opening Settings and every action that changes these values do.
     disk_reads: Option<Rc<DiskReads>>,
+    /// The backup the person is asked about before Zinc goes back to it.
+    #[cfg(not(target_arch = "wasm32"))]
+    confirm_restore: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     fulltext_settings: crate::fulltext_section::FulltextSettings,
     search_input: Entity<ZnTextInput>,
@@ -1412,6 +1419,8 @@ impl SettingsView {
         Self {
             state,
             disk_reads: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            confirm_restore: None,
             bbt,
             read_aloud,
             about,

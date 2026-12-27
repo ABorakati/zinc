@@ -2007,6 +2007,24 @@ impl SettingsView {
                     SyncState::Error(err) => (err.clone(), BadgeTone::Error),
                 };
                 let state_status_dlg = state.clone();
+                #[cfg(not(target_arch = "wasm32"))]
+                let too = state.read(cx).could_sync_with_zotero_org().then(|| {
+                    let state = state.clone();
+                    button(
+                        "settings-sync-zotero-org-too",
+                        "Sync with zotero.org too",
+                        Some("cloud"),
+                        ButtonVariant::Outline,
+                        28.,
+                        theme,
+                    )
+                    .debug_selector(|| "settings-sync-zotero-org-too".into())
+                    .on_click(move |_ev, _window, cx| {
+                        state.update(cx, |s, cx| s.also_sync_with_zotero_org(cx));
+                    })
+                });
+                #[cfg(target_arch = "wasm32")]
+                let too = None::<Div>;
                 let ctrl = div()
                     .flex()
                     .flex_row()
@@ -2048,6 +2066,7 @@ impl SettingsView {
                                     },
                                 ),
                             )
+                            .children(too)
                             .child(
                                 button(
                                     "settings-sync-now",
@@ -2269,6 +2288,11 @@ impl SettingsView {
                             ),
                     )
                     .into_any_element();
+                setting_row_block(meta.label, meta.description, last, ctrl, theme)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "files.backups" => {
+                let ctrl = self.render_library_backups(snap, theme, cx);
                 setting_row_block(meta.label, meta.description, last, ctrl, theme)
             }
             "files.attachments" => {
@@ -3480,5 +3504,129 @@ impl SettingsView {
             }
             _ => empty_setting_row(meta, last, theme),
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SettingsView {
+    fn render_library_backups(
+        &self,
+        snap: &SettingsSnapshot,
+        theme: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let text = |text: String, color: gpui::Hsla| {
+            div()
+                .text_size(px(12. * theme.scale))
+                .text_color(color)
+                .child(text)
+        };
+        let copies = &snap.disk.library_copies;
+        if copies.is_empty() {
+            return text("No backups yet".to_owned(), theme.muted_foreground).into_any_element();
+        }
+        let asked = self
+            .confirm_restore
+            .as_ref()
+            .and_then(|path| copies.iter().find(|copy| copy.path == *path));
+        let rows = copies.iter().enumerate().map(|(i, copy)| {
+            let path = copy.path.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(text(copy.made.clone(), theme.foreground))
+                .child(
+                    text(copy.what.to_owned(), theme.muted_foreground)
+                        .flex_1()
+                        .min_w_0(),
+                )
+                .child(text(copy.size.clone(), theme.muted_foreground))
+                .child(
+                    button(
+                        ("settings-restore-backup", i),
+                        "Restore…",
+                        None,
+                        ButtonVariant::Outline,
+                        26.,
+                        theme,
+                    )
+                    .debug_selector(move || format!("settings-restore-backup-{i}"))
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.confirm_restore = Some(path.clone());
+                        cx.notify();
+                    })),
+                )
+        });
+        let question = asked.map(|copy| {
+            let library = snap.db_path.clone();
+            let path = copy.path.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .rounded(px(theme.radius_md))
+                .border_1()
+                .border_color(theme.warning)
+                .px(px(12.))
+                .py(px(10.))
+                .child(text(
+                    format!(
+                        "Go back to your library as it was on {}? Zinc restarts. The library you have now \
+                         is kept and added to this list.",
+                        copy.made
+                    ),
+                    theme.foreground,
+                ))
+                .child(text(
+                    "Nothing on zotero.org changes, and syncing stays off until you press Sync Now. That \
+                     sync brings in newer changes from zotero.org again."
+                        .to_owned(),
+                    theme.muted_foreground,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            button(
+                                "settings-restore-cancel",
+                                "Cancel",
+                                None,
+                                ButtonVariant::Outline,
+                                26.,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.confirm_restore = None;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            button(
+                                "settings-restore-confirm",
+                                "Restore and restart",
+                                None,
+                                ButtonVariant::Primary,
+                                26.,
+                                theme,
+                            )
+                            .debug_selector(|| "settings-restore-confirm".into())
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.confirm_restore = None;
+                                this.state.clone().update(cx, |state, cx| {
+                                    state.restore_library_copy(library.clone(), path.clone(), cx);
+                                });
+                            })),
+                        ),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(question)
+            .children(rows)
+            .into_any_element()
     }
 }

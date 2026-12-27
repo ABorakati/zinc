@@ -24,7 +24,8 @@ use gpui::Context;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use serde::{Deserialize, Serialize};
-use zn_sync::websync::state::{FilesMode, SyncModeName, set_sync_mode, sync_mode};
+use zn_sync::websync::service::forget_account;
+use zn_sync::websync::state::{FilesMode, SyncModeName, get_state, set_sync_mode, sync_mode};
 use zn_sync::websync::webdav::{folder_address, plain_message};
 
 use crate::types::{SyncState, ToastKind};
@@ -841,13 +842,14 @@ impl AppState {
                 self.zotero_sync.account.error = None;
                 self.zotero_sync.save();
                 self.service_status.zotero_username = None;
-                if matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroOrg)) {
-                    let _ = set_sync_mode(&*self.db, SyncModeName::Off);
-                }
                 #[cfg(not(target_arch = "wasm32"))]
                 let local_on = self.zotero_local_is_on();
                 #[cfg(target_arch = "wasm32")]
                 let local_on = false;
+                if matches!(sync_mode(&*self.db), Ok(SyncModeName::ZoteroOrg)) {
+                    let rest = if local_on { SyncModeName::ZoteroLocal } else { SyncModeName::Off };
+                    let _ = set_sync_mode(&*self.db, rest);
+                }
                 if !local_on && matches!(self.sync_status, SyncState::Synced(_) | SyncState::Error(_))
                 {
                     self.sync_status = SyncState::Idle;
@@ -1123,8 +1125,14 @@ impl AppState {
                 return;
             }
         };
-        let bound = self.zotero_sync.account.user_id;
-        if bound != 0 && bound != info.user_id && !switch {
+        // The library remembers its account too: the key may have been removed since, or this library
+        // was last used with another account than the one before it.
+        let library = get_state(&*self.db, "web_bound_user_id").ok().flatten().and_then(|id| id.trim().parse().ok());
+        let other = [Some(self.zotero_sync.account.user_id), library]
+            .into_iter()
+            .flatten()
+            .find(|&id: &i64| id != 0 && id != info.user_id);
+        if let Some(bound) = other.filter(|_| !switch) {
             self.zotero_sync.account.error = Some(format!(
                 "This library is linked to zotero.org user {bound}, and that API key belongs to user {}. Switching accounts takes one more step: nothing in the library is deleted.",
                 info.user_id
@@ -1134,7 +1142,16 @@ impl AppState {
             cx.notify();
             return;
         }
-        if let Err(message) = store.set(key) {
+        let switched = other.is_some();
+        let saved = if switched && self.web_sync.is_running() {
+            Err("Zinc is syncing. Try again when it has finished.".to_owned())
+        } else {
+            store.set(key).and_then(|()| match library.filter(|&id| id != info.user_id) {
+                Some(_) => forget_account(&*self.db).map_err(|e| e.to_string()),
+                None => Ok(()),
+            })
+        };
+        if let Err(message) = saved {
             let message = format!("The key was not saved: {message}");
             self.zotero_sync.account.error = Some(message.clone());
             self.toast(
@@ -1146,7 +1163,6 @@ impl AppState {
             cx.notify();
             return;
         }
-        let switched = bound != 0 && bound != info.user_id;
         self.zotero_sync.account.key_set = true;
         self.zotero_sync.account.user_id = info.user_id;
         self.zotero_sync.account.username = info.username;
@@ -1158,32 +1174,16 @@ impl AppState {
         self.zotero_sync.pending_key = None;
         self.zotero_sync.save();
         self.web_sync.restart_schedule();
-        let was_local = self.zotero_local_is_on();
-        if was_local {
-            self.stop_zotero_local_sync_silently();
-        }
         let _ = set_sync_mode(&*self.db, SyncModeName::ZoteroOrg);
         self.service_status.zotero_username = (!self.zotero_sync.account.username.trim().is_empty())
             .then(|| self.zotero_sync.account.username.clone());
         let label = self.zotero_sync.account.account_label();
         self.sync_status = SyncState::Synced(format!("Connected as {label}"));
         if switched {
-            let mut note =
-                "Changes not yet sent go to the new account as new items. Nothing was deleted."
-                    .to_owned();
-            if was_local {
-                note.push_str(
-                    " Syncing with Zotero on this computer is now off: only one runs at a time.",
-                );
-            }
-            self.toast(format!("Switched to {label}"), Some(note), ToastKind::Success, cx);
+            let note = "Changes not yet sent go to the new account as new items. Nothing was deleted.";
+            self.toast(format!("Switched to {label}"), Some(note.to_owned()), ToastKind::Success, cx);
         } else {
-            let mut note = "Sync settings apply to this account.".to_owned();
-            if was_local {
-                note.push_str(
-                    " Syncing with Zotero on this computer is now off: only one runs at a time.",
-                );
-            }
+            let note = "Sync settings apply to this account.".to_owned();
             self.toast(
                 format!("Connected as {label}"),
                 Some(note),

@@ -105,6 +105,8 @@ impl RusqliteBackend {
         path: &str,
         on_progress: &mut dyn FnMut(crate::migrations::MigrationProgress),
     ) -> CoreResult<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::library_copies::finish_restore(path)?;
         let mut db = if path == ":memory:" {
             Self::open_in_memory()?
         } else {

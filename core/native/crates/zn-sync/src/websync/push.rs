@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use zn_db::db::keys::resolve_now_iso;
+use zn_db::db::keys::{in_tx, resolve_now_iso};
 use zn_base::error::CoreResult;
 use zn_db::files::storage::{
     FilesConfig, join_rel, path_basename, relative_under_platform, resolve_stored_path,
@@ -19,10 +19,13 @@ use crate::websync::client::{
 };
 use crate::websync::convert::annotation_to_remote;
 use crate::websync::library::{LibraryRef, set_web_versions, user_ref, web_versions};
+use crate::sync::link::{is_linked, set_quiet, set_sets_on_server, sets_on_server, shares_account, zotero_creates};
+use zn_db::migrations::QUIET_ZOTERO;
 use crate::websync::pull::{
-    EntityType, KeyRecord, VersionRecord, forget_versions, known_versions, link_sync_base,
-    record_versions,
+    EntityType, KeyRecord, SentNote, VersionRecord, forget_versions, known_versions, link_sync_base,
+    write_version, FOR_ZOTERO_ORG,
 };
+use crate::websync::merge::{SETS, patch, set_to_send};
 use crate::websync::state::{LINK_PATH_PREFIX, ZOTERO_LOCAL_SOURCE_KEY, set_state};
 use zn_db::db::libraries::USER_LIBRARY;
 
@@ -150,6 +153,8 @@ pub struct PushContext<'a> {
     pub now_iso: Option<&'a str>,
 }
 
+/// What this library sends to zotero.org, without changes of objects that Zotero on this computer
+/// has yet to create there.
 pub fn read_groups(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<OutboxGroup>> {
     let rows = db.query_rows(
         "SELECT seq, type, key, op FROM sync_outbox WHERE library_id = ? ORDER BY seq",
@@ -186,15 +191,20 @@ pub fn read_groups(db: &dyn SqlBackend, library_id: i64) -> CoreResult<Vec<Outbo
             });
         }
     }
+    if library_id == USER_LIBRARY && is_linked(db)? && shares_account(db)? {
+        let mut ours = Vec::with_capacity(groups.len());
+        for g in groups {
+            if !zotero_creates(db, g.entity_type.as_str(), &g.key)? {
+                ours.push(g);
+            }
+        }
+        return Ok(ours);
+    }
     Ok(groups)
 }
 
 pub fn pending_count(db: &dyn SqlBackend, library_id: i64) -> CoreResult<i64> {
-    let rows = db.query_rows(
-        "SELECT count(*) AS n FROM (SELECT 1 FROM sync_outbox WHERE library_id = ? GROUP BY type, key)",
-        &[SqlValue::Integer(library_id)],
-    )?;
-    Ok(rows.first().and_then(|r| r.get_i64("n")).unwrap_or(0))
+    Ok(i64::try_from(read_groups(db, library_id)?.len()).unwrap_or(i64::MAX))
 }
 
 pub fn is_inside(file: &str, dir: &str) -> bool {
@@ -264,13 +274,14 @@ fn depth(db: &dyn SqlBackend, table: &str, key: &str) -> CoreResult<usize> {
     Ok(d)
 }
 
-fn has_sync_base(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
+/// Whether zotero.org has the object, or may have it: Zinc can stop after sending it, before it knows
+/// or has noted that it arrived.
+fn may_be_there(db: &dyn SqlBackend, entity_type: EntityType, key: &str) -> CoreResult<bool> {
     let rows = db.query_rows(
-        "SELECT 1 FROM sync_base WHERE type = ? AND key = ?",
-        &[
-            SqlValue::Text(entity_type.as_str().to_owned()),
-            SqlValue::Text(key.to_owned()),
-        ],
+        "SELECT 1 FROM sync_base WHERE type = ?1 AND key = ?2
+         UNION ALL SELECT 1 FROM websync_versions WHERE type = ?1 AND key = ?2
+         UNION ALL SELECT 1 FROM sync_sent WHERE type = ?1 AND key = ?2",
+        &[SqlValue::Text(entity_type.as_str().to_owned()), SqlValue::Text(key.to_owned())],
     )?;
     Ok(!rows.is_empty())
 }
@@ -328,6 +339,8 @@ pub fn build_push(
     }
     struct RankedErase {
         rank: usize,
+        /// SQLite notes what was in a deleted folder or paper before the folder or paper itself.
+        seq: i64,
         write: ZoteroWrite,
     }
     let mut upserts: Vec<RankedWrites> = Vec::new();
@@ -342,11 +355,12 @@ pub fn build_push(
                     &[SqlValue::Text(g.key.clone())],
                 )?;
                 let Some(row) = rows.first() else {
-                    if !has_sync_base(db, EntityType::Item, &g.key)? {
+                    if !may_be_there(db, EntityType::Item, &g.key)? {
                         plan.dropped.push(g);
                     } else {
                         erases.push(RankedErase {
                             rank: 1,
+                            seq: g.max_seq,
                             write: ZoteroWrite {
                                 entity_type: EntityType::Item,
                                 op: WriteOp::Erase,
@@ -526,11 +540,12 @@ pub fn build_push(
                     &[SqlValue::Text(g.key.clone())],
                 )?;
                 let Some(row) = rows.first() else {
-                    if !has_sync_base(db, EntityType::Collection, &g.key)? {
+                    if !may_be_there(db, EntityType::Collection, &g.key)? {
                         plan.dropped.push(g);
                     } else {
                         erases.push(RankedErase {
                             rank: 2,
+                            seq: g.max_seq,
                             write: ZoteroWrite {
                                 entity_type: EntityType::Collection,
                                 op: WriteOp::Erase,
@@ -579,11 +594,12 @@ pub fn build_push(
                     &[SqlValue::Text(g.key.clone())],
                 )?;
                 let Some(row) = rows.first() else {
-                    if !has_sync_base(db, EntityType::Annotation, &g.key)? {
+                    if !may_be_there(db, EntityType::Annotation, &g.key)? {
                         plan.dropped.push(g);
                     } else {
                         erases.push(RankedErase {
                             rank: 0,
+                            seq: g.max_seq,
                             write: ZoteroWrite {
                                 entity_type: EntityType::Annotation,
                                 op: WriteOp::Erase,
@@ -625,7 +641,8 @@ pub fn build_push(
     }
 
     upserts.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.sort.cmp(&b.sort)));
-    erases.sort_by(|a, b| a.rank.cmp(&b.rank));
+    // zotero.org deletes what is in a folder without saying so, unless it was named before.
+    erases.sort_by_key(|e| (e.rank, e.seq));
     for u in upserts {
         plan.writes.extend(u.writes);
     }
@@ -768,8 +785,9 @@ pub fn complete_push(
             }
             Ok(())
         })();
-        let _ = db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        inner
+        inner?;
+        db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[])?;
+        Ok(())
     })();
 
     match tx_res {
@@ -859,6 +877,33 @@ fn payload_for(w: &ZoteroWrite, versions: &HashMap<String, i64>) -> Payload {
     }
 }
 
+/// Leaves only what changed since zotero.org had `base`, so a sync does not undo what another
+/// program changes there in the meantime. A field that was emptied here is sent as empty.
+fn changes_since(
+    base: Map<String, Value>,
+    w: &ZoteroWrite,
+    full: Map<String, Value>,
+) -> Map<String, Value> {
+    let base = if w.entity_type == EntityType::Annotation {
+        let parent = base.get("parentItem").and_then(Value::as_str).unwrap_or("");
+        annotation_to_remote(&base, &w.key, parent)
+    } else {
+        base
+    };
+    let mut body = patch(&base, &full);
+    // `payload_for` leaves these out on purpose, which does not mean that they were emptied.
+    for kept in ["path", "filename", "contentType", "charset", "linkMode", "itemType"] {
+        if !full.contains_key(kept) {
+            body.remove(kept);
+        }
+    }
+    // Present only when the linked file was moved here.
+    if let Some(path) = full.get("path") {
+        body.insert("path".to_owned(), path.clone());
+    }
+    body
+}
+
 fn sub_plan(plan: &PushPlan, ids: &HashSet<(EntityType, &str)>) -> PushPlan {
     PushPlan {
         writes: Vec::new(),
@@ -887,6 +932,8 @@ fn set_server_versions(
     db.begin_transaction()?;
     let res: CoreResult<()> = (|| {
         db.execute("INSERT OR IGNORE INTO sync_flags(name) VALUES('suppress')", &[])?;
+        // A version is nothing to tell Zotero on this computer.
+        set_quiet(db, QUIET_ZOTERO, true)?;
         let inner: CoreResult<()> = (|| {
             for (k, v) in items {
                 db.execute(
@@ -902,8 +949,9 @@ fn set_server_versions(
             }
             Ok(())
         })();
-        let _ = db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[]);
-        inner
+        inner?;
+        db.execute("DELETE FROM sync_flags WHERE name = 'suppress'", &[])?;
+        set_quiet(db, QUIET_ZOTERO, false)
     })();
     match res {
         Ok(()) => db.commit(),
@@ -942,6 +990,68 @@ struct WriteFailObj {
     message: Option<String>,
 }
 
+/// zotero.org took what was sent. In one step, because Zinc can stop between any two: a version that
+/// is recorded without what it holds would make a later change by someone else look like ours.
+fn note_accepted(
+    db: &dyn SqlBackend,
+    plan: &PushPlan,
+    sets: &HashMap<WriteId, Map<String, Value>>,
+    seen: &[VersionRecord],
+    unchanged: &[WriteId],
+) -> CoreResult<()> {
+    let accepted: HashSet<(EntityType, &str)> = seen
+        .iter()
+        .map(|v| (v.entity_type, v.key.as_str()))
+        .chain(unchanged.iter().map(|(kind, key)| (*kind, key.as_str())))
+        .collect();
+    in_tx(db, || {
+        for version in seen {
+            write_version(db, version)?;
+        }
+        for w in plan.writes.iter().filter(|w| matches!(w.op, WriteOp::Upsert)) {
+            if !accepted.contains(&(w.entity_type, w.key.as_str())) {
+                continue;
+            }
+            if let Some(data) = &w.data {
+                FOR_ZOTERO_ORG.set_pristine(db, w.entity_type, &w.key, data)?;
+            }
+            if let Some(sets) = sets.get(&(w.entity_type, w.key.clone())) {
+                set_sets_on_server(db, w.entity_type, &w.key, Some(sets))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// What zotero.org has in the folders that are about to be deleted there, as (folder, what is in it).
+/// It deletes that too, without saying so, so what stays here has to be moved out before.
+fn folders_there(ctx: &PushContext<'_>, library: &LibraryRef) -> CoreResult<Vec<(String, String)>> {
+    let db = ctx.db;
+    let mut found = Vec::new();
+    for g in read_groups(db, library.id)? {
+        if g.entity_type != EntityType::Collection
+            || !FOR_ZOTERO_ORG.deleted_here(db, EntityType::Collection, &g.key)?
+            || !may_be_there(db, EntityType::Collection, &g.key)?
+        {
+            continue;
+        }
+        let query = BTreeMap::from([("format".to_owned(), "keys".to_owned())]);
+        let path = format!("{}/collections/{}/collections", library.prefix, g.key);
+        let res = ctx.client.request(ctx.http, "GET", &path, RequestInitEx { query, ..Default::default() })?;
+        if res.status == 404 {
+            continue;
+        }
+        if !is_ok_status(res.status) {
+            return Err(failure(&res));
+        }
+        for child in String::from_utf8_lossy(&res.body).split_whitespace() {
+            in_tx(db, || FOR_ZOTERO_ORG.is_in_there(db, child, &g.key))?;
+            found.push((g.key.clone(), child.to_owned()));
+        }
+    }
+    Ok(found)
+}
+
 /// Push everything queued. Returns `CoreError::Http { status: 412, .. }` when the library moved.
 pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
     let db = ctx.db;
@@ -949,11 +1059,12 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
         .ref_lib
         .clone()
         .unwrap_or_else(|| user_ref(ctx.user_id));
-    if ref_lib.id == USER_LIBRARY {
+    if ref_lib.id == USER_LIBRARY && !is_linked(db)? {
         // A push records baselines for objects that Zotero on this computer may never have had.
         set_state(db, ZOTERO_LOCAL_SOURCE_KEY, None)?;
     }
     let mut out = PushResult::default();
+    let folders = folders_there(ctx, &ref_lib)?;
     let plan = build_push(
         db,
         ctx.fs,
@@ -979,14 +1090,57 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
     let mut item_up: Vec<Payload> = Vec::new();
     let mut item_del: Vec<WriteId> = Vec::new();
     let mut coll_del: Vec<WriteId> = Vec::new();
+    let mut nothing_new: Vec<WriteId> = Vec::new();
+    let linked = ref_lib.id == USER_LIBRARY && is_linked(db)?;
+    let mut sets_sent: HashMap<WriteId, Map<String, Value>> = HashMap::new();
 
     for w in &plan.writes {
         match w.op {
-            WriteOp::Upsert => match w.entity_type {
-                EntityType::Collection => coll_up.push(payload_for(w, &coll_versions)),
-                EntityType::Annotation => item_up.push(payload_for(w, &ann_versions)),
-                EntityType::Item => item_up.push(payload_for(w, &item_versions)),
-            },
+            WriteOp::Upsert => {
+                let (versions, list) = match w.entity_type {
+                    EntityType::Collection => (&coll_versions, &mut coll_up),
+                    EntityType::Annotation => (&ann_versions, &mut item_up),
+                    EntityType::Item => (&item_versions, &mut item_up),
+                };
+                let mut payload = payload_for(w, versions);
+                if versions.contains_key(&w.key)
+                    && let Some(base) = FOR_ZOTERO_ORG.pristine(db, w.entity_type, &w.key)?
+                {
+                    let there = if linked { sets_on_server(db, w.entity_type, &w.key)? } else { None };
+                    let sets = there.map(|mut there| {
+                        for field in SETS {
+                            let ours = payload.body.get(field);
+                            let value = set_to_send(field, base.get(field), ours, there.get(field));
+                            there.insert(field.to_owned(), value);
+                        }
+                        there
+                    });
+                    // A version that was sent may have arrived, so what differs from it counts too.
+                    let sent = FOR_ZOTERO_ORG.sent(db, w.entity_type, &w.key)?;
+                    let full = payload.body.clone();
+                    payload.body = changes_since(base, w, payload.body);
+                    for sent in sent {
+                        for (field, value) in changes_since(sent, w, full.clone()) {
+                            payload.body.entry(field).or_insert(value);
+                        }
+                    }
+                    if let Some(sets) = sets {
+                        for field in SETS {
+                            if let Some(value) = payload.body.get_mut(field) {
+                                value.clone_from(&sets[field]);
+                            }
+                        }
+                        sets_sent.insert((w.entity_type, w.key.clone()), sets);
+                    }
+                    // A change that came back from zotero.org, or was undone, is no change any more.
+                    let bookkeeping = ["key", "version", "dateModified"];
+                    if payload.body.keys().all(|field| bookkeeping.contains(&field.as_str())) {
+                        nothing_new.push((w.entity_type, w.key.clone()));
+                        continue;
+                    }
+                }
+                list.push(payload);
+            }
             WriteOp::Erase => match w.entity_type {
                 EntityType::Collection => coll_del.push((w.entity_type, w.key.clone())),
                 EntityType::Item | EntityType::Annotation => {
@@ -997,10 +1151,16 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
         }
     }
 
+    if !nothing_new.is_empty() {
+        let ids = nothing_new.iter().map(|(kind, key)| (*kind, key.as_str())).collect();
+        complete_push(db, ctx.fs, &sub_plan(&plan, &ids), &[], ctx.own_storage_dir)?;
+    }
     if coll_up.is_empty() && item_up.is_empty() && item_del.is_empty() && coll_del.is_empty() {
         return Ok(out);
     }
 
+    let mut lost: Vec<String> = Vec::new();
+    let mut moved_out: HashSet<String> = HashSet::new();
     let mut v = web_versions(db, ref_lib.id)?.write;
     let u = &ref_lib.prefix;
 
@@ -1057,8 +1217,16 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                 .map(|p| Value::Object(p.body.clone()))
                 .collect();
             let body = serde_json::to_vec(&body_vals)?;
+            let ids: HashSet<(EntityType, &str)> = batch.iter().map(|p| (p.entity_type, p.key.as_str())).collect();
+            let sending = plan.writes.iter().filter(|w| {
+                matches!(w.op, WriteOp::Upsert) && ids.contains(&(w.entity_type, w.key.as_str()))
+            });
+            let notes = FOR_ZOTERO_ORG.note_sent(
+                db,
+                sending.filter_map(|w| Some((w.entity_type, w.key.as_str(), w.data.as_ref()?))),
+            )?;
 
-            let res = ctx.client.request(
+            let (res, clear) = ctx.client.request_clear(
                 ctx.http,
                 "POST",
                 &format!("{u}/{endpoint}"),
@@ -1069,14 +1237,17 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                 },
             )?;
             if !is_ok_status(res.status) {
+                if clear && (400..500).contains(&res.status) {
+                    FOR_ZOTERO_ORG.forget_sent(db, &notes)?;
+                }
                 return Err(failure(&res));
             }
             v = library_version(&res).unwrap_or(v);
-            set_web_versions(db, ref_lib.id, None, Some(v))?;
 
             let parsed: WriteResponseBody = serde_json::from_slice(&res.body)?;
             let mut failed_map: HashMap<WriteId, String> = HashMap::new();
             let mut seen: Vec<VersionRecord> = Vec::new();
+            let mut unchanged: Vec<WriteId> = Vec::new();
             let mut item_v: HashMap<String, i64> = HashMap::new();
             let mut coll_v: HashMap<String, i64> = HashMap::new();
 
@@ -1098,9 +1269,12 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                         item_v.insert(p.key.clone(), ver);
                     }
                 } else if parsed.unchanged.contains_key(&idx) {
-                    // already identical on server: nothing to record
+                    unchanged.push((p.entity_type, p.key.clone()));
                 } else {
                     let err = parsed.failed.get(&idx);
+                    if p.entity_type == EntityType::Collection && err.and_then(|e| e.code) == Some(404) {
+                        lost.push(p.key.clone());
+                    }
                     if err.and_then(|e| e.code) == Some(412) {
                         out.conflicted = true;
                     }
@@ -1120,16 +1294,47 @@ pub fn push_once(ctx: &PushContext<'_>) -> CoreResult<PushResult> {
                     failed_map.insert((p.entity_type, p.key.clone()), msg);
                 }
             }
-            record_versions(db, &seen)?;
+            // First of all: until this is saved, Zinc does not know that its edits arrived.
+            note_accepted(db, &plan, &sets_sent, &seen, &unchanged)?;
+            // An object that the answer does not mention may have arrived all the same.
+            let refused: HashSet<WriteId> = batch
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| parsed.failed.contains_key(&i.to_string()))
+                .map(|(_, p)| (p.entity_type, p.key.clone()))
+                .collect();
+            let refused = |note: &&SentNote| refused.contains(&(note.entity_type, note.key.clone()));
+            FOR_ZOTERO_ORG.forget_sent(db, notes.iter().filter(refused))?;
+            set_web_versions(db, ref_lib.id, None, Some(v))?;
             set_server_versions(db, &item_v, &coll_v)?;
             let batch_ids: Vec<WriteId> = batch
                 .iter()
                 .map(|p| (p.entity_type, p.key.clone()))
                 .collect();
             finish(&batch_ids, &failed_map)?;
+            let sent = batch_ids.iter().filter(|id| id.0 == EntityType::Collection && !failed_map.contains_key(*id));
+            moved_out.extend(sent.map(|id| id.1.clone()));
+        }
+        // zotero.org deleted these with the folder they were in, and named only that one. They are new
+        // to it now. Their papers wait: it does not put a paper into a folder that it does not have.
+        if !lost.is_empty() {
+            in_tx(db, || lost.iter().try_for_each(|key| FOR_ZOTERO_ORG.send_again(db, key)))?;
+            out.conflicted = true;
+            return Ok(out);
         }
     }
 
+    // A folder that stays is still in there when it could not be moved out: the deletion has to wait.
+    // So has that of the folder around it, and so on.
+    loop {
+        let erased: HashSet<String> = coll_del.iter().map(|d| d.1.clone()).collect();
+        coll_del.retain(|(_, folder)| {
+            folders.iter().filter(|(parent, _)| parent == folder).all(|(_, child)| moved_out.contains(child) || erased.contains(child))
+        });
+        if coll_del.len() == erased.len() {
+            break;
+        }
+    }
     for (kind, keys) in [("items", &item_del), ("collections", &coll_del)] {
         for batch in keys.chunks(BATCH) {
             let mut query = BTreeMap::new();
@@ -1302,7 +1507,7 @@ mod tests {
             key: LINK_KEY.into(),
             version,
         };
-        record_versions(db, &[row]).unwrap();
+        write_version(db, &row).unwrap();
     }
 
     /// Pushes the item as accepted by zotero.org and returns what it was sent.
@@ -1337,6 +1542,7 @@ mod tests {
                 date_modified: "2026-06-01T10:00:00Z".into(),
             }],
             deletes: vec![],
+            ..Default::default()
         };
         crate::websync::pull::apply_changes(db, &NativeFs, &changes, "/tmp", 1, None, base, None)
             .unwrap();

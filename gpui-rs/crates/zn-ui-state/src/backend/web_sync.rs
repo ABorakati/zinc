@@ -96,6 +96,11 @@ impl WebSyncProgress {
         if self.waiting {
             return self;
         }
+        if matches!(step, SyncStep::BackingUp) {
+            self.label = "Backing up your library…".to_owned();
+            self.percent = None;
+            return self;
+        }
         // Emitted before the first file HTTP request, so the phase may still be Receiving/Sending.
         if matches!(step, SyncStep::CheckingFiles) {
             self.phase = WebSyncPhase::Files;
@@ -117,7 +122,7 @@ impl WebSyncProgress {
             SyncStep::SavingLibrary { .. } => {
                 (WebSyncPhase::Receiving, "Saving what Zotero sent…", None)
             }
-            SyncStep::CheckingFiles | SyncStep::LibrarySaved => return self,
+            SyncStep::BackingUp | SyncStep::CheckingFiles | SyncStep::LibrarySaved => return self,
         };
         if self.phase != phase {
             return self;
@@ -349,19 +354,6 @@ impl AppState {
         {
             use zn_sync::websync::state::{SyncModeName, get_state, set_sync_mode};
 
-            if self.zotero_local_is_on() {
-                self.report_web_sync_problem(
-                    WebSyncError::new(
-                        WebSyncErrorKind::TurnedOff,
-                        "Sync with Zotero on this computer is turned on",
-                        Some(
-                            "Turn off local Zotero sync in Settings, under Sync, before syncing with zotero.org.",
-                        ),
-                    ),
-                    cx,
-                );
-                return false;
-            }
             // Recover signed-in users whose library sync mode was left at "off" (e.g. after
             // turning local Zotero sync off) or never initialized yet.
             let stored_mode = get_state(&*self.db, "mode").ok().flatten();
@@ -385,7 +377,7 @@ impl AppState {
     /// The last sync with zotero.org could not reach it, which is no fault of the library.
     pub fn zotero_org_is_offline(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.zotero_local_is_on() {
+        if self.zotero_local_is_on() && !self.syncs_with_zotero_org() {
             return false;
         }
         self.web_sync
@@ -464,6 +456,7 @@ mod native {
     use crate::types::{SyncState, ToastKind};
 
     use super::super::AppState;
+    use super::super::zotero_local_sync::wait_for_turn;
     use super::automatic::Ending;
 
     /// How often the UI thread looks for news from the sync thread.
@@ -516,7 +509,7 @@ mod native {
 
     /// Wraps the real HTTP backend: reports progress, honours cancel, and records what happened.
     struct ProgressHttp<'a> {
-        inner: &'a dyn HttpBackend,
+        inner: &'a (dyn HttpBackend + Sync),
         tx: &'a mpsc::Sender<Msg>,
         cancel: &'a AtomicBool,
         requests: AtomicU32,
@@ -524,7 +517,11 @@ mod native {
     }
 
     impl<'a> ProgressHttp<'a> {
-        fn new(inner: &'a dyn HttpBackend, tx: &'a mpsc::Sender<Msg>, cancel: &'a AtomicBool) -> Self {
+        fn new(
+            inner: &'a (dyn HttpBackend + Sync),
+            tx: &'a mpsc::Sender<Msg>,
+            cancel: &'a AtomicBool,
+        ) -> Self {
             Self {
                 inner,
                 tx,
@@ -622,6 +619,10 @@ mod native {
                 self.announce(phase, true);
             }
             result
+        }
+
+        fn send_all(&self, reqs: Vec<HttpRequest>) -> Vec<CoreResult<HttpResponse>> {
+            zn_http_fetch::http_client::send_at_once(self, reqs)
         }
     }
 
@@ -721,7 +722,7 @@ mod native {
     fn run_sync(
         job: &Job,
         db: &dyn SqlBackend,
-        http: &dyn HttpBackend,
+        http: &(dyn HttpBackend + Sync),
         tx: &mpsc::Sender<Msg>,
     ) -> Result<FullSyncSummary, WebSyncError> {
         if state_value(db, "mode").as_deref() == Some("off") {
@@ -733,7 +734,17 @@ mod native {
         }
         let tracked = ProgressHttp::new(http, tx, &job.cancel);
         let steps = tx.clone();
+        let stopped = || job.cancel.load(Ordering::Relaxed);
+        let Some(turn) = wait_for_turn(stopped) else {
+            return Err(WebSyncError::new(WebSyncErrorKind::Cancelled, "Sync stopped", None));
+        };
+        let turn = Arc::new(turn);
+        let held = Arc::clone(&turn);
         let observer = Arc::new(move |step| {
+            // Files can take hours, and nothing else in this sync touches My Library after them.
+            if matches!(step, SyncStep::CheckingFiles | SyncStep::DownloadingFiles { .. } | SyncStep::UploadingFiles { .. }) {
+                held.give_up();
+            }
             let _ = steps.send(Msg::Step(step));
         });
         match run_full_zotero_sync_with_progress(
@@ -763,8 +774,10 @@ mod native {
         let _ = tx.send(Msg::Progress(WebSyncProgress::new(WebSyncPhase::Starting, 0)));
         let db = RusqliteBackend::open_existing(&job.db_path)
             .map_err(|e| WebSyncError::failed("Could not open your library for syncing", e))?;
+        // What is noted as sent must still be there after a power cut.
+        let _ = db.execute_batch("PRAGMA synchronous = FULL");
         let ureq;
-        let http: &dyn HttpBackend = match hook {
+        let http: &(dyn HttpBackend + Sync) = match hook {
             Some(hook) => hook,
             None => {
                 ureq = UreqHttpBackend::zotero_api();
@@ -998,6 +1011,9 @@ mod native {
                         ),
                         None => ("Library synced", text),
                     };
+                    if same_library {
+                        self.show_zotero_local_problem();
+                    }
                     if automatic && same_library && webdav_error.is_some() {
                         self.sync_status = SyncState::Error(format!("{title}. {details}"));
                     }
