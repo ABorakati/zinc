@@ -2761,18 +2761,17 @@ impl AppState {
         cx.notify();
     }
 
-    /// Select all loaded items in the current list, or clear the selection if all are already selected.
+    /// Clear the selection if any item is selected, otherwise select all loaded items in the current list.
     pub fn toggle_select_all_items(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_keys.is_empty() {
+            self.clear_selection(cx);
+            return;
+        }
         if self.items.is_empty() {
             return;
         }
-        if self.all_items_selected() {
-            self.selected_keys.clear();
-            self.primary_selected = None;
-        } else {
-            self.selected_keys = self.items.iter().map(|it| it.key.clone()).collect();
-            self.primary_selected = self.selected_keys.first().cloned();
-        }
+        self.selected_keys = self.items.iter().map(|it| it.key.clone()).collect();
+        self.primary_selected = self.selected_keys.first().cloned();
         self.invalidate_selection_cache();
         self.editing_field = None;
         self.editing_note_key = None;

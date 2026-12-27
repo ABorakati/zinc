@@ -1746,6 +1746,11 @@ fn render_table_header(
                 .border_r_1()
                 .border_color(with_alpha(theme.border, 0.40))
                 .cursor_pointer()
+                .tooltip(crate::cards::tag_tooltip(if all_selected || some_selected {
+                    "Deselect all"
+                } else {
+                    "Select all"
+                }))
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_: &ClickEvent, _w: &mut Window, cx: &mut App| {
                     state_all.update(cx, |st, cx| st.toggle_select_all_items(cx));

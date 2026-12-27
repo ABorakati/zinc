@@ -71,7 +71,7 @@ How the library's panes and Folio Split item cards are arranged. See [Layouts](l
 | Show tags on cards | Display coloured tag pills on each item card. | On |
 | Show star button on cards | Display the quick favourite star toggle on each item card. | On |
 | Show item type icons | Display item type and PDF attachment icons in the item list. | On |
-| Show selection checkboxes | Display checkboxes and a Select All toggle on the item list for quick multi-selection. | Off |
+| Show selection checkboxes | Display checkboxes on the item list for quick multi-selection. The one at the top selects all items, or deselects them when any is selected. | Off |
 | Reset layout (button: **Reset**) | Puts every pane, card badge and panel width back where the default layout has it. | |
 
 For finer per-card controls — including venue/publication, abstract snippet, DOI, citation key, unread dots, and individual action button toggles (**Open / Find PDF**, **Open webpage**, **Cite**, **Quick Copy**) — click **Customise** in the item list toolbar (or choose **Tools > Customize Cards…**).
