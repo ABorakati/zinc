@@ -56,8 +56,8 @@ const KEY_ON: &str = "zotero_local_on";
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Wait this long after Zotero's files or the queue of local edits change, so a burst is one run.
 const CHANGE_DEBOUNCE: Duration = Duration::from_secs(2);
-/// How often the background thread looks for commands and changes.
-const LOOP_TICK: Duration = Duration::from_millis(500);
+/// How often the background thread looks for commands and changes when no debounce deadline is sooner.
+const LOOP_TICK: Duration = Duration::from_secs(2);
 /// A write that keeps failing quietly (Zotero open, locked file) is tried again this often.
 const PUSH_RETRY: Duration = Duration::from_secs(300);
 /// Newest backups of `zotero.sqlite` kept next to it (`zotero-next-backups`), besides the first one
@@ -566,6 +566,44 @@ fn zotero_stamps(dir: &str) -> (Option<Stamp>, Option<Stamp>) {
     )
 }
 
+/// Metadata-only stamp for a WAL journal (avoids opening and reading 28 bytes looking for a
+/// SQLite database header that WAL files do not have).
+fn wal_stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ns = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    Some(Stamp {
+        len: meta.len(),
+        modified_ns,
+        change_counter: None,
+    })
+}
+
+/// Zinc's own library file and its write-ahead log, used to avoid querying `zotero_outbox` while idle.
+fn local_db_stamps(db_path: &str) -> Option<(Option<Stamp>, Option<Stamp>)> {
+    let trimmed = db_path.trim();
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return None;
+    }
+    let mut wal = std::ffi::OsString::from(trimmed);
+    wal.push("-wal");
+    Some((stamp(Path::new(trimmed)), wal_stamp(Path::new(&wal))))
+}
+
+/// How long the background worker should sleep before the next tick or armed debounce deadline.
+fn next_wait_timeout(
+    now: Instant,
+    pull_due: Option<Instant>,
+    push_due: Option<Instant>,
+    next_poll: Instant,
+) -> Duration {
+    [pull_due, push_due, Some(next_poll)]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|deadline| deadline.saturating_duration_since(now).min(LOOP_TICK))
+        .unwrap_or(LOOP_TICK)
+}
+
 /// Newest entry and number of entries that wait for Zotero: changes when something is edited or sent.
 fn outbox_stamp(db: &dyn SqlBackend) -> (i64, i64) {
     if shares_account(db).unwrap_or(false) {
@@ -713,6 +751,7 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
     let zotero_db = Path::new(&cfg.data_dir).join("zotero.sqlite");
 
     let mut seen_files = zotero_stamps(&cfg.data_dir);
+    let mut seen_local_files = local_db_stamps(&cfg.db_path);
     let mut seen_outbox = outbox_stamp(&db);
     let mut pulled_files: Option<(Option<Stamp>, Option<Stamp>)> = None;
     let mut pull_due = Some(Instant::now()); // reading right away is "sync on start"
@@ -723,7 +762,8 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
     shared.publish(&svc, &db, false);
 
     loop {
-        match rx.recv_timeout(LOOP_TICK) {
+        let wait = next_wait_timeout(Instant::now(), pull_due, push_due, next_poll);
+        match rx.recv_timeout(wait) {
             Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Ok(Command::Refresh) => {
                 shared.publish(&svc, &db, false);
@@ -736,6 +776,7 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
                 let running = run_probe(cfg.probe);
                 let files = zotero_stamps(&cfg.data_dir);
                 let outbox = outbox_stamp(&db);
+                seen_local_files = local_db_stamps(&cfg.db_path);
                 // Capture post-sync stamps BEFORE publishing idle status so an edit or Zotero
                 // write triggered immediately after the caller observes completion is never
                 // swallowed into `seen_outbox` / `seen_files`.
@@ -762,6 +803,7 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
                 if on {
                     let files = zotero_stamps(&cfg.data_dir);
                     let outbox = outbox_stamp(&db);
+                    seen_local_files = local_db_stamps(&cfg.db_path);
                     pulled_files = last_read_was_clean(&db).then_some(files);
                     seen_files = files;
                     seen_outbox = outbox;
@@ -785,15 +827,23 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             seen_files = files;
             pull_due = Some(now + CHANGE_DEBOUNCE);
         }
-        let outbox = outbox_stamp(&db);
-        if outbox != seen_outbox {
-            seen_outbox = outbox;
-            push_due = Some(now + CHANGE_DEBOUNCE);
-            // the "waiting to be written" count follows edits at once
-            shared.publish(&svc, &db, false);
+        let poll_due = now >= next_poll;
+        let local_files = local_db_stamps(&cfg.db_path);
+        let local_changed = match (&local_files, &seen_local_files) {
+            (Some(cur), Some(prev)) => cur != prev,
+            _ => true,
+        };
+        if poll_due || local_changed {
+            seen_local_files = local_files;
+            let outbox = outbox_stamp(&db);
+            if outbox != seen_outbox {
+                seen_outbox = outbox;
+                push_due = Some(now + CHANGE_DEBOUNCE);
+                // the "waiting to be written" count follows edits at once
+                shared.publish(&svc, &db, false);
+            }
         }
 
-        let poll_due = now >= next_poll;
         let pulling = poll_due || pull_due.is_some_and(|t| now >= t);
         let pushing = push_due.is_some_and(|t| now >= t);
         if !(pulling || pushing) {
@@ -850,6 +900,7 @@ fn run_worker(cfg: WorkerConfig, rx: mpsc::Receiver<Command>, shared: Arc<Shared
             }
             let outbox_after = outbox_stamp(&db);
             seen_outbox = outbox_after;
+            seen_local_files = local_db_stamps(&cfg.db_path);
             if result.is_ok() && !running_now && outbox_after.1 > 0 && push_due.is_none() {
                 push_due = Some(Instant::now() + CHANGE_DEBOUNCE);
             }
@@ -1685,5 +1736,27 @@ mod tests {
             !ui.is_active(),
             "idle again once busy is false and the revision is seen"
         );
+    }
+
+    #[test]
+    fn wait_timeout_respects_debounce_and_caps_at_loop_tick() {
+        let now = Instant::now();
+        let far = now + POLL_INTERVAL;
+        assert_eq!(next_wait_timeout(now, None, None, far), LOOP_TICK);
+        assert_eq!(
+            next_wait_timeout(now, Some(now + Duration::from_millis(250)), None, far),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            next_wait_timeout(
+                now,
+                Some(now + Duration::from_millis(900)),
+                Some(now + Duration::from_millis(120)),
+                far,
+            ),
+            Duration::from_millis(120)
+        );
+        assert!(local_db_stamps(":memory:").is_none());
+        assert!(local_db_stamps("").is_none());
     }
 }
