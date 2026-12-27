@@ -261,6 +261,7 @@ pub struct AppState {
     /// The item pane sections of plugins have to be rendered again.
     plugin_sections_stale: bool,
     /// A background render of those sections is running.
+    #[cfg(not(target_arch = "wasm32"))]
     plugin_sections_rendering: bool,
     services: ServicesManager,
 
@@ -813,7 +814,7 @@ impl Drop for AppState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct BgServicesReady {
+pub(super) struct BgServicesReady {
     plugin_host: Arc<Mutex<PluginHostRuntime>>,
     services: ServicesManager,
 }
@@ -1427,6 +1428,7 @@ impl AppState {
             plugin_pump_signal,
             plugins_ui_stale: false,
             plugin_sections_stale: false,
+            #[cfg(not(target_arch = "wasm32"))]
             plugin_sections_rendering: false,
             services,
             active_tab: ActiveTab::Library,
@@ -4723,6 +4725,7 @@ impl AppState {
         runtime_engine(self.cite_engine)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn selected_item_plugin_context(&self) -> Option<Value> {
         self.selected_detail
             .as_ref()

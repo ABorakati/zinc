@@ -808,6 +808,7 @@ impl AppState {
             let citekeys = need_links.then(|| load_citekeys(&*self.db, &request.keys));
             Err((read_item_data_bulk(&*self.db, &request.keys), citekeys))
         };
+        #[cfg(not(target_arch = "wasm32"))]
         let keys = request.keys.clone();
         let runtime = Arc::clone(&self.cite_runtime);
         let engine = runtime_engine(self.cite_engine);

@@ -33,10 +33,12 @@ use zn_base::types::{ApiRequest, ApiResponse};
 use zn_base::util::netguard::ParsedUrl;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_cite_format::{CiteCluster, CiteClusterItem, CiteOutputFormat, CiteRuntimeEngine};
+#[cfg(not(target_arch = "wasm32"))]
 use zn_cite_runtime::{
     CiteRuntime, CiteSessionKey, StyleDownloadError, csl_locale_xml, resolve_style_xml,
     search_styles,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use zn_doc_cite::{
     ScanDocumentKind, ScanDocumentOptions, UniversalCiteFormat, UniversalCiteItem, UniversalCiteOptions, UnmatchedMarker, encode_zn_cite_href, normalize_latex_command, preview_document_bytes, refresh_clipboard_citations, scan_document_bytes, format_universal_cluster,
 };

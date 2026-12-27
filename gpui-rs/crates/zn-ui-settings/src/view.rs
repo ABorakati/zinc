@@ -723,6 +723,7 @@ pub(crate) struct SettingsSnapshot {
     universal_picker_hotkey: String,
     universal_picker_default_format: zn_doc_cite::UniversalCiteFormat,
     universal_picker_latex_command: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_picker_edge_tab_enabled: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     universal_hotkey_status: String,

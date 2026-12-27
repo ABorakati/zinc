@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::cell::RefCell;
 use std::fs;
 use std::sync::atomic::AtomicU64;
@@ -36,6 +37,7 @@ fn units(exe: &str) -> Vec<(&'static str, String)> {
 }
 
 /// A stand-in for `systemctl` that makes the links the real one makes.
+#[cfg(unix)]
 fn fake_systemctl<'a>(
     dir: &'a Path,
     log: &'a RefCell<Vec<String>>,

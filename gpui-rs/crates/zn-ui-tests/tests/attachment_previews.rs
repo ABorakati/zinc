@@ -9,7 +9,7 @@ use std::fs;
 use std::time::Duration;
 
 use gpui::{
-    AppContext as _, Entity, IntoElement, ScrollDelta, ScrollWheelEvent, TestAppContext,
+    AppContext as _, Entity, IntoElement, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, point, px, size,
 };
 use zn_base::traits::{SqlBackend, SqlValue};
@@ -310,7 +310,7 @@ fn the_pages_of_a_pdf_are_drawn_once_it_is_scrolled_into_view(cx: &mut TestAppCo
     {
         turns += 1;
         assert!(turns < 200, "the strip never came into view");
-        r.cx.simulate_event(ScrollWheelEvent {
+        r.cx.simulate_event(ScrollEvent {
             position: body.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
             ..Default::default()

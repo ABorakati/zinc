@@ -530,7 +530,7 @@ mod tests {
             let state = cx.new(|_| AppState::open(None, true).expect("open the demo library"));
             let [address, user, password] =
                 ["", "", "Password"].map(|hint| cx.new(|cx| ZnTextInput::new(hint, cx)));
-            let mut hint_for = |server: &str, name: &str, cx: &mut App| {
+            let hint_for = |server: &str, name: &str, cx: &mut App| {
                 address.update(cx, |input, cx| input.set_text(server, cx));
                 user.update(cx, |input, cx| input.set_text(name, cx));
                 update_password_hint(&state, &address, &user, &password, cx);

@@ -82,6 +82,7 @@ impl ResultLevel {
         ResultLevel::Notes,
     ];
 
+    #[cfg(test)]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::TopLevelItems => "topLevelItems",
@@ -727,20 +728,6 @@ impl AdvancedSearchState {
         self.root_group.to_draft(cx)
     }
 
-    fn conditions(&self, cx: &Context<OverlayHostView>) -> Vec<SavedSearchCondition> {
-        self.draft_tree(cx).flatten_leaves()
-    }
-
-    /// Builds the serialized `ConditionGroup` JSON + result level + option flags for tree search.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn tree_payload(
-        &self,
-        cx: &Context<OverlayHostView>,
-    ) -> (Option<Value>, ResultLevel, Vec<AdvancedSearchOptionFlag>) {
-        let tree = self.draft_tree(cx).prune_active().map(|g| g.to_json());
-        (tree, self.result_level, options_to_flags(self.options))
-    }
-
     fn refresh_preview(
         &mut self,
         state: &Entity<AppState>,
@@ -843,7 +830,7 @@ impl AdvancedSearchState {
             text.trim().to_owned()
         };
         // NOTE(C3 wiring): Once `zn-ui-state` persists `condition_tree` and `result_level`
-        // alongside flat `conditions`, pass `self.tree_payload(cx)` here as well.
+        // alongside flat `conditions`, pass the pruned draft tree and `result_level` here.
         let _ = (self.result_level, draft.prune_active().map(|g| g.to_json()));
         state.update(cx, |st, cx| {
             st.open_dialog = None;

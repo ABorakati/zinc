@@ -502,6 +502,7 @@ impl AppState {
         catalogue.problems.clear();
         catalogue.current = true;
         catalogue.generation = catalogue.generation.wrapping_add(1);
+        #[cfg(not(target_arch = "wasm32"))]
         let generation = catalogue.generation;
         #[cfg(not(target_arch = "wasm32"))]
         {

@@ -250,7 +250,7 @@ fn an_event_from_a_plugin_wakes_the_sleeping_pump(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn plugin_app_shutdown_wakes_and_exits_a_sleeping_pump(cx: &mut TestAppContext) {
-    let mut r = open(cx, "plugin-events-shutdown-wake");
+    let r = open(cx, "plugin-events-shutdown-wake");
     r.cx.update(|cx| r.state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx)));
     // Let the pump complete its initial pass and park waiting on the signal.
     r.cx.run_until_parked();

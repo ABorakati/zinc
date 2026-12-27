@@ -6,7 +6,9 @@
 //! zero full-table scans.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{BTreeMap, HashSet};

@@ -62,7 +62,7 @@ fn open_settings_rig<'a>(
     let state = cx.update(|cx| cx.new(|_| app_state));
     let st = state.clone();
     let (settings, vcx) = cx.add_window_view(move |_, cx| SettingsView::new(st, cx));
-    let mut rig = SettingsRig {
+    let rig = SettingsRig {
         cx: vcx,
         settings,
         state,

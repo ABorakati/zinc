@@ -1190,7 +1190,7 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod session_tests {
-    use gpui::{AppContext as _, Entity, IntoElement, Render, TestAppContext, Window, div};
+    use gpui::{Entity, IntoElement, Render, TestAppContext, Window, div};
     use serde_json::json;
     use zn_db::db::items::{CreateItemOptions, create_item, patch_item};
     use zn_ui_state::AppState;

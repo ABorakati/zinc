@@ -192,9 +192,9 @@ fn windows_line_endings_byte_order_mark_and_permissions_survive() {
     let mode = {
         use std::os::unix::fs::PermissionsExt as _;
         fs::set_permissions(&note, fs::Permissions::from_mode(0o640)).unwrap();
+        let note = note.clone();
         move || fs::metadata(&note).unwrap().permissions().mode() & 0o777
     };
-    let note = bench.vault.join("Crlf.md");
     bench.engine.configure(bench.config());
     bench.settle();
     let text = read(&note);

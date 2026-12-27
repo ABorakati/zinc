@@ -212,7 +212,7 @@ fn move_to_subfolder(src: &Path, folder_root: &Path, subfolder: &str) -> std::io
     Ok(dest)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos"), not(target_os = "windows")))]
 fn percent_encode_trash_path(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {

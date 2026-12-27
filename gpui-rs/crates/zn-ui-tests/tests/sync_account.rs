@@ -583,7 +583,7 @@ fn a_webdav_server_is_set_up_with_clicks_and_keys(cx: &mut TestAppContext) {
         // Scroll the row into the middle of the window, as a person would.
         let middle = gpui::point(px(700.), px(500.));
         let away = middle.y - shown(cx).center().y;
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: middle,
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), away)),
             ..Default::default()

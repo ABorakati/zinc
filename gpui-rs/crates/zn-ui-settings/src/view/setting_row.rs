@@ -2070,6 +2070,7 @@ impl SettingsView {
         last: bool,
         snap: &SettingsSnapshot,
         theme: &ThemeTokens,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
         state: Entity<AppState>,
         cx: &mut Context<Self>,
     ) -> Div {

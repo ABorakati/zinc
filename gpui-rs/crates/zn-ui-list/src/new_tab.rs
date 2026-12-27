@@ -62,8 +62,11 @@ const CARD_BORDER_Y: f32 = 2.0;
 const CARD_SLACK_Y: f32 = 2.0;
 const CARD_HEADER_H: f32 = 44.0;
 const FULLTEXT_EST_H: f32 = 124.0;
+#[cfg(not(target_arch = "wasm32"))]
 const THUMB_MAX_CACHE: usize = 192;
+#[cfg(not(target_arch = "wasm32"))]
 const THUMB_MAX_IN_FLIGHT: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
 const THUMB_MAX_DROPS_PER_FRAME: usize = 32;
 const NOTE_LOOKUP_LIMIT: usize = 200;
 
@@ -597,15 +600,13 @@ impl NewTabThumbs {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn clear(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.generation = self.generation.wrapping_add(1);
-            self.in_flight.clear();
-            self.failed.clear();
-            self.order.clear();
-            self.dropped.extend(self.cache.drain().map(|(_, img)| img));
-        }
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight.clear();
+        self.failed.clear();
+        self.order.clear();
+        self.dropped.extend(self.cache.drain().map(|(_, img)| img));
     }
 
     fn drain_dropped(&mut self, window: &mut Window) {

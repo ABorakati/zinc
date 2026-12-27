@@ -21,6 +21,7 @@ use zn_db::db::items::{ListOptions, get_item_detail};
 use zn_doc_cite::DocWatchMode;
 #[cfg(not(target_arch = "wasm32"))]
 use zn_services::CiteFolderConfig;
+#[cfg(not(target_arch = "wasm32"))]
 use zn_services::CiteWatchConfig;
 use zn_doc_cite::DocWatchConfig;
 
@@ -966,6 +967,7 @@ impl AppState {
             || self.watched_documents.iter().any(|doc| doc.while_closed && !doc.paused)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn cite_watch_config(&self) -> CiteWatchConfig {
         CiteWatchConfig {
             documents: self

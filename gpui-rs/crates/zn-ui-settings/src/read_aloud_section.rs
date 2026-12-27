@@ -52,6 +52,7 @@ struct ProviderInputs {
 #[derive(Clone)]
 enum TestState {
     Running,
+    #[cfg(not(target_arch = "wasm32"))]
     Passed(String),
     Failed(String),
 }
@@ -1046,6 +1047,7 @@ fn provider_row(
         Some(TestState::Running) => test_line
             .child(spinner(12., theme.muted_foreground))
             .child(note("Checking\u{2026}", theme.muted_foreground, theme)),
+        #[cfg(not(target_arch = "wasm32"))]
         Some(TestState::Passed(msg)) => test_line.child(note(msg, theme.foreground, theme)),
         Some(TestState::Failed(msg)) => test_line.child(note(msg, theme.destructive, theme)),
         None => test_line,

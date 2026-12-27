@@ -3134,6 +3134,7 @@ fn unregister_cancel_flag(
 }
 
 /// `net.send`: redirects are followed here, one checked and pinned request per hop.
+#[cfg(test)]
 fn send_plugin_request(
     hosts: &[String],
     request: &Value,

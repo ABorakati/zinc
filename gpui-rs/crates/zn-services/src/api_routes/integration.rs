@@ -2254,7 +2254,7 @@ mod tests {
                 created_at_ms: at,
             });
         };
-        let mut tick = |shared: &mut Shared, at: i64| {
+        let tick = |shared: &mut Shared, at: i64| {
             tick_dialog(shared, &db, &fmt, at);
             wakes.load(Ordering::SeqCst)
         };

@@ -1652,7 +1652,7 @@ fn title_from_plain_text(plain: &str) -> String {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
     use serde_json::json;
     use zn_db::db::items::{CreateItemOptions, create_item, patch_item};
 

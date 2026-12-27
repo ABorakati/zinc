@@ -323,6 +323,7 @@ impl StoreState {
     /// Carry the annotations over to a rewritten file. Stored positions are in each page's own
     /// coordinates, so rotating changes only what is shown; removing pages also renumbers them.
     /// `mapping` gives each old page its new index (`None` once removed); empty means unchanged.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     fn repage(
         &mut self,
         mapping: &[Option<usize>],
@@ -456,6 +457,7 @@ impl AnnotationStore {
     }
 
     /// See [`StoreState::repage`]. Save afterwards.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn repage(
         &self,
         mapping: &[Option<usize>],

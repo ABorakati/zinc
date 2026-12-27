@@ -290,7 +290,7 @@ fn seal_value(
     };
     cipher
         .encrypt(
-            XNonce::from_slice(nonce),
+            <&XNonce>::from(nonce),
             Payload {
                 msg: value.as_bytes(),
                 aad: aad.as_bytes(),
@@ -308,11 +308,11 @@ fn open_value(
     ct: &[u8],
 ) -> Result<String, SecretError> {
     let aad = format!("{plugin_id}\0{name}");
-    if nonce.len() != NONCE_LEN {
+    let Ok(nonce) = <&XNonce>::try_from(nonce) else {
         return Err(SecretError::Internal(
             "a secret was sealed with a malformed nonce".to_owned(),
         ));
-    }
+    };
     let Ok(cipher) = XChaCha20Poly1305::new_from_slice(key) else {
         return Err(SecretError::Internal(
             "invalid plugin secrets key".to_owned(),
@@ -320,7 +320,7 @@ fn open_value(
     };
     let plain = cipher
         .decrypt(
-            XNonce::from_slice(nonce),
+            nonce,
             Payload {
                 msg: ct,
                 aad: aad.as_bytes(),

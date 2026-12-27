@@ -270,6 +270,7 @@ pub fn sync_item_ident(db: &dyn SqlBackend) -> CoreResult<()> {
 
 /// Record the current log position and item fingerprint of `db` as "indexed". Used on a freshly
 /// copied snapshot whose `item_ident` rows were copied from an already-synced library.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn record_item_ident_state(db: &dyn SqlBackend) -> CoreResult<()> {
     let has_log = db
         .query_rows(

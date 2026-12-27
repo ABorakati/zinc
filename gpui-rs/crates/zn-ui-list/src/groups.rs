@@ -272,14 +272,6 @@ pub fn authors_text(item: &ItemSummary) -> String {
     item.creators_summary.clone()
 }
 
-pub fn plural(n: i64, word: &str) -> String {
-    if n == 1 {
-        format!("{n} {word}")
-    } else {
-        format!("{n} {word}s")
-    }
-}
-
 pub fn date10(s: &str) -> String {
     s.chars().take(10).collect()
 }

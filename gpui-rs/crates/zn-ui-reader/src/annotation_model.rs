@@ -107,6 +107,7 @@ fn read_rect(value: &Value, space: &PageSpace) -> Option<NormalizedRect> {
 }
 
 /// The page a stored row sits on.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn row_page(row: &Value) -> Option<usize> {
     let page = row.get("position")?.get("pageIndex")?.as_u64()?;
     usize::try_from(page).ok()
@@ -114,6 +115,7 @@ pub(crate) fn row_page(row: &Value) -> Option<usize> {
 
 /// Move a stored row to another page of the same document, after pages were removed. Its
 /// coordinates are the page's own, so they stay.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) fn set_row_page(row: &mut Value, page: usize) {
     if let Some(position) = row.get_mut("position").and_then(Value::as_object_mut) {
         position.insert("pageIndex".into(), json!(page));
