@@ -134,6 +134,7 @@ pub use add_identifier::AppPageResolver;
 pub(crate) mod add_items_full;
 pub(crate) mod attachment_files;
 mod bulk_edit;
+mod attach_file;
 #[cfg(not(target_arch = "wasm32"))]
 mod drop_files;
 mod fulltext_attach;
@@ -427,7 +428,7 @@ pub struct AppState {
     pub pending_title_edit: Option<String>,
     /// An item whose attach form (`true`: a local file, `false`: a web address) the item pane should open as soon as
     /// it shows that item ("Add Attachment" in the item menu). The pane clears it.
-    pub pending_attach_form: Option<(String, bool)>,
+    pub pending_attach_form: Option<(String, AttachForm)>,
     /// An item and section id (for example, `"notes"`) the item pane should scroll to as soon as
     /// it shows that item. The pane clears it.
     pub pending_section_jump: Option<(String, String)>,

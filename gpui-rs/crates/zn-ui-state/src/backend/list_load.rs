@@ -138,6 +138,9 @@ pub(super) struct ListLoadRequest {
     pub(super) query: filter_query::ItemsQuery,
     pub(super) select_first: bool,
     pub(super) primary_selected: Option<String>,
+    /// The open items, whose attachments and notes are read again.
+    pub(super) open_items: Vec<String>,
+    pub(super) attachments_base_dir: Option<String>,
     /// Pre-fetch `primary_selected`'s `ItemDetail` on the same DB handle when not selecting row 0.
     pub(super) fetch_selected_detail: bool,
     /// Spawn background hydration when fewer rows than `total_items` were fetched in this request.
@@ -153,6 +156,8 @@ pub(super) struct ListLoadOutcome {
     pub(super) result: filter_query::ItemsQueryResult,
     pub(super) select_first: bool,
     pub(super) primary_selected: Option<String>,
+    /// The attachments and notes of the open items.
+    pub(super) children: HashMap<String, Vec<ChildSummary>>,
     pub(super) selected_detail_fetched: bool,
     pub(super) selected_detail: Option<ItemDetail>,
     #[cfg_attr(
@@ -174,7 +179,10 @@ pub(super) fn execute_list_load(db: &dyn SqlBackend, request: ListLoadRequest) -
     } else {
         None
     };
+    let children =
+        load_children_for_parents(db, &request.open_items, request.attachments_base_dir.as_deref());
     ListLoadOutcome {
+        children,
         generation: request.generation,
         db_path: request.db_path,
         library_id: request.library_id,
@@ -546,6 +554,8 @@ impl AppState {
             query,
             select_first: self.list_load.select_first_after_query,
             primary_selected: self.primary_selected.clone(),
+            open_items: self.expanded_items.iter().cloned().collect(),
+            attachments_base_dir: self.attachments_base_dir.clone(),
             fetch_selected_detail,
             hydrate_remaining,
         }
@@ -573,6 +583,10 @@ impl AppState {
         self.list_load.cancel_hydration();
         self.search_pending = false;
         self.list_load.select_first_after_query = false;
+
+        // Closed items read their attachments and notes again when they are opened.
+        self.item_children.retain(|key, _| self.expanded_items.contains(key));
+        self.item_children.extend(outcome.children);
 
         let mut first_detail_loaded: Option<ItemDetail> = None;
         match outcome.result {

@@ -15,7 +15,7 @@ use zn_ui_state::locate::{
     pmid_of, pubmed_url,
 };
 use zn_ui_state::{
-    AppState, ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView,
+    AppState, AttachForm, ChildSummary, DragSectionPayload, ItemDetail, ItemSection, ItemTag, LibraryView,
     MenuAction, PluginSectionDef, PopupMenuItem, RelatedItem, SectionDestination, SectionMove,
     ToastKind,
 };
@@ -41,7 +41,7 @@ use crate::schema_fields::{
     item_type_changeable, item_type_display, item_type_options,
 };
 use crate::views::render_note_editor_box;
-use crate::{AttachFormMode, ItemPaneView, NoteViewMode};
+use crate::{ItemPaneView, NoteViewMode};
 
 const COLLAPSE_CREATORS_AT: usize = 10;
 const SHOW_CREATORS_WHEN_COLLAPSED: usize = 5;
@@ -2677,7 +2677,7 @@ pub fn render_attachments_section(
         .cloned()
         .collect();
     let count = atts.len() as i64;
-    let attach_mode = view.attach_form_mode;
+    let attach_form = view.attach_form;
 
     let find_btn = render_small_action_btn("ip-att-find", "file-search", "Find Full Text", theme)
         .on_click(cx.listener({
@@ -2717,11 +2717,25 @@ pub fn render_attachments_section(
                         "Attach File…",
                         theme,
                     )
-                    .when(attach_mode == AttachFormMode::LocalFile, |d| {
+                    .when(attach_form == Some(AttachForm::StoredFile), |d| {
                         d.bg(theme.primary_soft).border_color(theme.primary_line)
                     })
                     .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.open_attach_form(AttachFormMode::LocalFile, window, cx);
+                        this.open_attach_form(AttachForm::StoredFile, window, cx);
+                    })),
+                )
+                .child(
+                    render_small_action_btn(
+                        "ip-att-toolbar-link-file",
+                        "file-input",
+                        "Link to File…",
+                        theme,
+                    )
+                    .when(attach_form == Some(AttachForm::LinkedFile), |d| {
+                        d.bg(theme.primary_soft).border_color(theme.primary_line)
+                    })
+                    .on_click(cx.listener(|this, _ev, window, cx| {
+                        this.open_attach_form(AttachForm::LinkedFile, window, cx);
                     })),
                 )
                 .child(
@@ -2731,11 +2745,11 @@ pub fn render_attachments_section(
                         "Attach Web Link…",
                         theme,
                     )
-                    .when(attach_mode == AttachFormMode::LinkedUrl, |d| {
+                    .when(attach_form == Some(AttachForm::WebLink), |d| {
                         d.bg(theme.primary_soft).border_color(theme.primary_line)
                     })
                     .on_click(cx.listener(|this, _ev, window, cx| {
-                        this.open_attach_form(AttachFormMode::LinkedUrl, window, cx);
+                        this.open_attach_form(AttachForm::WebLink, window, cx);
                     })),
                 );
 
@@ -2806,8 +2820,8 @@ pub fn render_attachments_section(
             body = body.child(toolbar);
 
             // Inline Quick-Attach Form (Local File or Linked URI)
-            if attach_mode != AttachFormMode::None {
-                let is_file = attach_mode == AttachFormMode::LocalFile;
+            if let Some(form) = attach_form {
+                let is_file = form != AttachForm::WebLink;
                 body = body.child(
                     div()
                         .flex()
@@ -2824,12 +2838,24 @@ pub fn render_attachments_section(
                                 .text_size(px(11. * theme.scale))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.primary_deep)
-                                .child(if is_file {
-                                    "ATTACH LOCAL FILE"
-                                } else {
-                                    "ATTACH WEB LINK"
+                                .child(match form {
+                                    AttachForm::StoredFile => "ATTACH FILE",
+                                    AttachForm::LinkedFile => "LINK TO FILE",
+                                    AttachForm::WebLink => "ATTACH WEB LINK",
                                 }),
                         )
+                        .when(is_file, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(11. * theme.scale))
+                                    .text_color(theme.muted_foreground)
+                                    .child(if form == AttachForm::StoredFile {
+                                        "Zinc copies the file into the library. The original stays where it is."
+                                    } else {
+                                        "The file stays where it is, and Zinc does not sync it."
+                                    }),
+                            )
+                        })
                         .child(if is_file {
                             div()
                                 .flex()
@@ -2903,6 +2929,7 @@ pub fn render_attachments_section(
                                 .child(
                                     div()
                                         .id("ip-att-form-submit")
+                                        .debug_selector(|| "ip-att-form-submit".into())
                                         .flex()
                                         .h(px(theme.fixed_height(24.)))
                                         .items_center()
@@ -2918,10 +2945,10 @@ pub fn render_attachments_section(
                                                 .text_size(px(11.5 * theme.scale))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.primary_foreground)
-                                                .child(if is_file {
-                                                    "Attach File"
-                                                } else {
-                                                    "Attach Link"
+                                                .child(match form {
+                                                    AttachForm::StoredFile => "Attach File",
+                                                    AttachForm::LinkedFile => "Link to File",
+                                                    AttachForm::WebLink => "Attach Link",
                                                 }),
                                         ),
                                 )
@@ -2937,7 +2964,7 @@ pub fn render_attachments_section(
                                         .px(px(8.))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.attach_form_mode = AttachFormMode::None;
+                                            this.attach_form = None;
                                             cx.notify();
                                         }))
                                         .child(
