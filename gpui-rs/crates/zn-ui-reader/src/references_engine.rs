@@ -1232,9 +1232,10 @@ fn compute_figure_region(
         (t, b)
     };
 
+    let top = top.clamp(0.0, 0.95);
     NormalizedRect {
         x: band_left,
-        y: top.clamp(0.01, 0.95),
+        y: top,
         w: (band_right - band_left).max(0.05),
         h: (bottom - top).clamp(0.05, 0.98),
     }
@@ -2013,14 +2014,48 @@ mod tests {
 
     #[test]
     fn a_caption_at_the_edge_of_the_page_has_a_region() {
-        for kind in ["figure", "table"] {
-            for (x, y) in [(0.1, 0.012), (0.1, 0.0), (0.1, 0.975), (0.1, 0.99), (0.97, 0.012), (0.97, 0.99)] {
-                let rect = NormalizedRect { x, y, w: 0.02, h: 0.012 };
-                let region = compute_figure_region(kind, Some(rect), 0..1, 0, &[], &HashSet::new(), 0.012);
-                assert!(region.w >= 0.05 && region.h >= 0.05, "{kind} at {x}, {y}: {region:?}");
-                assert!((0.0..=0.95).contains(&region.y), "{kind} at {x}, {y}: {region:?}");
+        const H: f32 = 0.012;
+        let line = |y: f32| PageLine {
+            page_index: 0,
+            text: "A line of text beside the caption".to_owned(),
+            rect: Some(NormalizedRect { x: 0.1, y, w: 0.8, h: H }),
+            word_count: 7,
+            max_word_gap: 0.01,
+        };
+        // Alone on the page, and with a line of text right beside the caption.
+        for (x, y, beside) in [
+            (0.1, 0.012, 0.03),
+            (0.1, 0.0, 0.03),
+            (0.97, 0.012, 0.03),
+            (0.1, 0.975, 0.955),
+            (0.1, 0.985, 0.965),
+            (0.97, 0.985, 0.965),
+        ] {
+            for kind in ["figure", "table"] {
+                for lines in [vec![], vec![line(beside)]] {
+                    let caption = NormalizedRect { x, y, w: 0.02, h: H };
+                    // The caption is not one of `lines`.
+                    let r = compute_figure_region(kind, Some(caption), 9..10, 0, &lines, &HashSet::new(), H);
+                    let case = format!("{kind} at {x}, {y}, {} lines: {r:?}", lines.len());
+                    assert!(r.y <= y && r.y + r.h >= y + H - 1e-4, "the caption is in the region, {case}");
+                    assert!(r.y >= 0.0 && r.y + r.h <= 1.0 + 1e-4, "the region is on the page, {case}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_figure_below_a_caption_at_the_top_ends_above_the_text() {
+        let text = PageLine {
+            page_index: 0,
+            text: "The text of the page goes on below the figure.".to_owned(),
+            rect: Some(NormalizedRect { x: 0.1, y: 0.3, w: 0.8, h: 0.012 }),
+            word_count: 10,
+            max_word_gap: 0.01,
+        };
+        let caption = NormalizedRect { x: 0.1, y: 0.0, w: 0.5, h: 0.012 };
+        let r = compute_figure_region("figure", Some(caption), 9..10, 0, &[text], &HashSet::new(), 0.012);
+        assert!((r.y + r.h) <= 0.3, "{r:?}");
     }
 
     fn make_words_for_lines(lines: &[&str]) -> Vec<TextWord> {
