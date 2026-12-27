@@ -17,6 +17,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Typing in the search box:** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
 - **Less battery use after saving from a website:** once Zinc had read a web page, it woke the processor 200 times a second until you quit. It now stops when the page is done.
 - **The zinc command is now optional:** Zinc no longer adds it to your terminal by itself. Turn it on or off in **Settings > Integrations > AI Tools**, or on the first-run screen. If you already have it, it stays.
+- **Less battery use for plugins:** Zinc no longer looks for plugin work a few times a second, or 40 times while a plugin waits for a timer. Plugins now wake it when there is something to do.
 
 ### Fixed
 - **PDF text selection for plugins:** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.

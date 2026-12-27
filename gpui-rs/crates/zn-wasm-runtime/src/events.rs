@@ -14,7 +14,8 @@
 //! re-arms intervals, and a plugin that is stopped or fails loses every timer.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::SystemTime;
 
 use serde_json::{json, Value};
@@ -427,6 +428,49 @@ fn normalize_wit_enum(raw: &str) -> String {
     out
 }
 
+/// Tells the app's event pump that there is something new for it: a timer, a queued event, a
+/// call that has to wait, or a failure. The pump sleeps until then.
+#[derive(Debug, Default)]
+pub struct PumpSignal(Mutex<PumpSignalState>);
+
+#[derive(Debug, Default)]
+struct PumpSignalState {
+    raised: bool,
+    pump: Option<Waker>,
+}
+
+impl PumpSignal {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PumpSignalState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Wakes the pump, or keeps it from going to sleep.
+    pub fn raise(&self) {
+        let pump = {
+            let mut state = self.lock();
+            state.raised = true;
+            state.pump.take()
+        };
+        if let Some(pump) = pump {
+            pump.wake();
+        }
+    }
+
+    /// Ready once the signal is raised, and lowers it. Only one pump can wait at a time.
+    pub fn poll_raised(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.lock();
+        if std::mem::take(&mut state.raised) {
+            return Poll::Ready(());
+        }
+        state.pump = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn lower(&self) {
+        self.lock().raised = false;
+    }
+}
+
 /// The event bus: subscriptions, timers, failures and the queue of pending events.
 #[derive(Debug)]
 pub struct PluginEventBus {
@@ -446,6 +490,7 @@ pub struct PluginEventBus {
     next_host: u32,
     next_seq: u32,
     pending: VecDeque<PluginEvent>,
+    signal: Arc<PumpSignal>,
     /// Plugin id -> why it failed. A failed plugin gets no more deliveries.
     failures: BTreeMap<String, String>,
     hidden_windows: bool,
@@ -471,6 +516,7 @@ impl Default for PluginEventBus {
             next_host: 1,
             next_seq: 1,
             pending: VecDeque::new(),
+            signal: Arc::default(),
             failures: BTreeMap::new(),
             hidden_windows: false,
             max_timers: MAX_TIMERS_PER_PLUGIN,
@@ -618,6 +664,7 @@ impl PluginEventBus {
                 busy: false,
             },
         );
+        self.signal.raise();
         Ok(id)
     }
 
@@ -854,6 +901,28 @@ impl PluginEventBus {
     /// guest, so they queue and the pump dispatches).
     pub fn enqueue(&mut self, event: PluginEvent) {
         self.pending.push_back(event);
+        self.signal.raise();
+    }
+
+    /// Raised when the pump has something to do.
+    pub fn signal(&self) -> Arc<PumpSignal> {
+        Arc::clone(&self.signal)
+    }
+
+    pub fn set_signal(&mut self, signal: Arc<PumpSignal>) {
+        self.signal = signal;
+    }
+
+    /// When the pump has to run again without being told, in the caller's clock: at `retry_ms`,
+    /// for the next timer, or now for events that are still queued. The signal is lowered, since
+    /// this covers all that has raised it.
+    pub fn plan_pump(&self, now_ms: u64, retry_ms: Option<u64>) -> Option<u64> {
+        self.signal.lower();
+        let queued = (!self.pending.is_empty()).then_some(now_ms);
+        [self.next_due_ms(), queued, retry_ms]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     pub fn take_queued(&mut self) -> Vec<PluginEvent> {
@@ -1402,6 +1471,39 @@ mod tests {
         assert!(bus
             .deliveries(&PluginEvent::pref_changed(Some("a"), "ui.theme", None))
             .is_empty());
+    }
+
+    #[test]
+    fn whatever_the_pump_has_to_handle_wakes_it() {
+        struct Woken(std::sync::atomic::AtomicUsize);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(Woken(Default::default()));
+        let times = || woken.0.load(std::sync::atomic::Ordering::SeqCst);
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+
+        let mut bus = PluginEventBus::new();
+        let signal = bus.signal();
+        assert!(signal.poll_raised(&mut cx).is_pending());
+        assert_eq!(bus.plan_pump(0, None), None, "nothing to do, however long it takes");
+
+        bus.set_timer("a", TimerKind::Timeout, 5_000, 0).expect("timer");
+        assert_eq!(times(), 1);
+        assert!(signal.poll_raised(&mut cx).is_ready());
+        assert!(signal.poll_raised(&mut cx).is_pending(), "raised once, ready once");
+        assert_eq!(bus.plan_pump(0, None), Some(5_000), "sleeps until the timer is due");
+        assert_eq!(bus.plan_pump(0, Some(400)), Some(400));
+
+        bus.enqueue(PluginEvent::LocaleChanged {
+            locale: "de".to_owned(),
+        });
+        assert_eq!(times(), 2);
+        assert_eq!(bus.plan_pump(7, None), Some(7), "an event that is left over is handled now");
+        assert!(signal.poll_raised(&mut cx).is_pending(), "the plan covers it");
     }
 
     #[test]

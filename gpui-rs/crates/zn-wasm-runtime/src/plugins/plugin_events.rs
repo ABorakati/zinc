@@ -15,11 +15,14 @@ use serde_json::Value;
 use super::*;
 
 use crate::events::{
-    Delivery, LifecycleReason, PluginEvent, PluginEventBus, PluginHook, lifecycle_args,
+    Delivery, LifecycleReason, PluginEvent, PluginEventBus, PluginHook, PumpSignal,
+    lifecycle_args,
 };
 
 /// Events kept for a plugin whose call is waiting for the user; later ones are dropped.
 const MAX_DEFERRED_DELIVERIES: usize = 256;
+/// How soon the pump tries again to deliver them.
+const DEFERRED_RETRY_MS: u64 = 400;
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -183,6 +186,34 @@ impl PluginHostRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             f(&mut bus)
         })
+    }
+
+    /// Raised when [`Self::pump_events_off_lock`] has something to do.
+    pub fn pump_signal(&self) -> Arc<PumpSignal> {
+        self.with_event_bus(|bus| bus.signal()).unwrap_or_default()
+    }
+
+    /// Lets the replacement runtime wake the pump that is already running.
+    pub fn set_pump_signal(&mut self, signal: Arc<PumpSignal>) {
+        self.with_event_bus(|bus| bus.set_signal(signal));
+    }
+
+    /// Keeps a delivery for a plugin whose call is waiting for the user.
+    fn defer(&mut self, delivery: &Delivery) {
+        if delivery.iface != "lifecycle" && self.deferred.len() < MAX_DEFERRED_DELIVERIES {
+            self.deferred.push(delivery.clone());
+            self.pump_signal().raise();
+        }
+    }
+
+    /// Keeps the failures among `reports` for the app.
+    pub(crate) fn defer_failures(&mut self, reports: impl IntoIterator<Item = PluginEventReport>) {
+        let before = self.deferred_reports.len();
+        self.deferred_reports
+            .extend(reports.into_iter().filter(|r| r.failure().is_some()));
+        if self.deferred_reports.len() > before {
+            self.pump_signal().raise();
+        }
     }
 
     /// Registers the reason of the next `lifecycle` plan (install / startup / shutdown /
@@ -459,9 +490,7 @@ impl PluginHostRuntime {
         };
         let Some(mut handle) = idle(&component) else {
             // A call of this plugin is waiting for the user. A lifecycle hook cannot be postponed.
-            if delivery.iface != "lifecycle" && self.deferred.len() < MAX_DEFERRED_DELIVERIES {
-                self.deferred.push(delivery.clone());
-            }
+            self.defer(delivery);
             return PluginEventReport::skipped(delivery, "the plugin is waiting for the user");
         };
         if !handle.has_export(&delivery.iface, &delivery.func) {
@@ -563,9 +592,7 @@ impl PluginHostRuntime {
         queue_worker_job(move || {
             if let Ok(mut runtime) = shared.lock() {
                 let reports = job(&mut runtime);
-                runtime
-                    .deferred_reports
-                    .extend(reports.into_iter().filter(|r| r.failure().is_some()));
+                runtime.defer_failures(reports);
             }
         });
     }
@@ -579,9 +606,7 @@ impl PluginHostRuntime {
             let reports = Self::dispatch_event_off_lock(&shared, event);
             if reports.iter().any(|r| r.failure().is_some()) {
                 if let Ok(mut runtime) = shared.lock() {
-                    runtime
-                        .deferred_reports
-                        .extend(reports.into_iter().filter(|r| r.failure().is_some()));
+                    runtime.defer_failures(reports);
                 }
             }
         });
@@ -591,6 +616,8 @@ impl PluginHostRuntime {
     /// bytecode runs. Each plugin delivery runs under [`EVENT_CALL_DEADLINE_MS`] and inside
     /// [`PluginUiHost::interactive`], so timers and events may show `ui.confirm` / `ui.prompt`
     /// without blocking the UI thread or other plugins.
+    ///
+    /// Returns the reports and when to come back, if [`Self::pump_signal`] is not raised before.
     pub fn pump_events_off_lock(
         host: &Arc<Mutex<Self>>,
         now_ms: u64,
@@ -622,8 +649,20 @@ impl PluginHostRuntime {
         let next_due = host
             .lock()
             .ok()
-            .and_then(|runtime| runtime.next_plugin_timer_due_ms());
+            .and_then(|runtime| runtime.plan_pump(now_ms));
         (reports, next_due)
+    }
+
+    fn plan_pump(&self, now_ms: u64) -> Option<u64> {
+        let retry_ms = if !self.deferred_reports.is_empty() {
+            Some(now_ms)
+        } else if !self.deferred.is_empty() {
+            Some(now_ms.saturating_add(DEFERRED_RETRY_MS))
+        } else {
+            None
+        };
+        self.with_event_bus(|bus| bus.plan_pump(now_ms, retry_ms))
+            .flatten()
     }
 
     /// Dispatches one event without holding `host`'s mutex while guest callbacks run.
@@ -688,11 +727,7 @@ impl PluginHostRuntime {
                             // If this plugin is currently blocked on another interactive call,
                             // defer non-lifecycle deliveries instead of stalling the pump.
                             if idle(&component).is_none() {
-                                if delivery.iface != "lifecycle"
-                                    && runtime.deferred.len() < MAX_DEFERRED_DELIVERIES
-                                {
-                                    runtime.deferred.push(delivery.clone());
-                                }
+                                runtime.defer(&delivery);
                                 Err(PluginEventReport::skipped(
                                     &delivery,
                                     "the plugin is waiting for the user",
@@ -1275,7 +1310,7 @@ impl PluginHostRuntime {
         log::warn!("plugin '{plugin}' trapped in {callback}: {message}");
         let report = self
             .record_plugin_failure(plugin, &format!("It stopped in {callback}: {message}"));
-        self.deferred_reports.push(report);
+        self.defer_failures([report]);
     }
 
     /// Starts a plugin: instantiates its component, stores the handle, then runs the pending
@@ -1645,6 +1680,34 @@ mod tests {
         let (reports, next_due) = PluginHostRuntime::pump_events_off_lock(&host, 10);
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].callback(), "events.on-timer");
+        assert_eq!(next_due, None);
+    }
+
+    #[test]
+    fn the_pump_comes_back_for_what_it_could_not_deliver() {
+        let host = Arc::new(Mutex::new(PluginHostRuntime::empty()));
+        let plan = |now_ms| host.lock().unwrap().plan_pump(now_ms);
+        assert_eq!(plan(10), None);
+
+        let delivery = Delivery {
+            plugin: "demo.plugin".to_owned(),
+            iface: "events".to_owned(),
+            func: "on-locale-changed".to_owned(),
+            args: Vec::new(),
+            priority: 0,
+            subscription: 0,
+            event: "locale-changed".to_owned(),
+            timer: None,
+        };
+        host.lock().unwrap().defer(&delivery);
+        assert_eq!(plan(10), Some(10 + DEFERRED_RETRY_MS));
+
+        let failed = PluginEventReport::new(&delivery, EventOutcome::Failed("x".to_owned()));
+        let skipped = PluginEventReport::skipped(&delivery, "y");
+        host.lock().unwrap().defer_failures([skipped, failed]);
+        assert_eq!(plan(10), Some(10), "the app is told about a failure at once");
+        let (reports, next_due) = PluginHostRuntime::pump_events_off_lock(&host, 20);
+        assert_eq!(reports.iter().filter(|r| r.failure().is_some()).count(), 1);
         assert_eq!(next_due, None);
     }
 

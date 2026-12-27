@@ -67,9 +67,9 @@ pub mod web_extractor;
 
 pub use events::{
     lifecycle_args, lifecycle_data, monotonic_now_ms, reason_for_hook, wall_clock_now_ms, Delivery,
-    LifecycleReason, PluginEvent, PluginEventBus, PluginHook, PrefScope, TimerError, TimerKind,
-    DEFAULT_IDLE_DELAY_MS, DEFAULT_SUBSCRIPTION_PRIORITY, HIDDEN_WINDOW_MIN_INTERVAL_MS,
-    MAX_TIMERS_PER_PLUGIN, MIN_INTERVAL_MS,
+    LifecycleReason, PluginEvent, PluginEventBus, PluginHook, PrefScope, PumpSignal, TimerError,
+    TimerKind, DEFAULT_IDLE_DELAY_MS, DEFAULT_SUBSCRIPTION_PRIORITY,
+    HIDDEN_WINDOW_MIN_INTERVAL_MS, MAX_TIMERS_PER_PLUGIN, MIN_INTERVAL_MS,
 };
 pub use host_bridge::{
     dispatch_host_import, is_supported_host_capability, substitute_fluent_vars,

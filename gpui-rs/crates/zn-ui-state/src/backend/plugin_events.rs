@@ -9,8 +9,11 @@
 //! Wiring: [`AppState::wire_plugin_lifecycle`] is called once the main window exists. Tests
 //! pump by hand with [`AppState::pump_plugin_events`] so no test waits on wall-clock time.
 
+use std::future::Future as _;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use gpui::{AsyncApp, Context, WeakEntity};
@@ -22,21 +25,11 @@ use zn_wasm_runtime::{
 
 use super::*;
 
-/// The pump waits this long when no plugin has a timer, so a new timer starts it again.
-pub const PLUGIN_EVENT_PUMP_IDLE_MS: u64 = 400;
-/// The pump never waits longer than this while a timer is pending.
-pub const PLUGIN_EVENT_PUMP_BUSY_MS: u64 = 25;
+/// The pump looks at its clock at least this often while a timer is pending: its own sleep does
+/// not count the time the computer was suspended.
+const PLUGIN_EVENT_PUMP_LONGEST_SLEEP_MS: u64 = 60_000;
 /// Longest a plugin event pump step waits for the host lock in tests and diagnostics.
 pub const PLUGIN_TIMER_DEADLINE_MS: u64 = 5_000;
-
-fn delay_ms_until(now_ms: u64, next_due_ms: Option<u64>) -> u64 {
-    match next_due_ms {
-        Some(due) => due
-            .saturating_sub(now_ms)
-            .clamp(1, PLUGIN_EVENT_PUMP_BUSY_MS),
-        None => PLUGIN_EVENT_PUMP_IDLE_MS,
-    }
-}
 
 impl AppState {
     /// Wires the plugin lifecycle to the window and the app and starts the timer pump.
@@ -147,18 +140,6 @@ impl AppState {
         count
     }
 
-    /// How long the pump waits before its next step: the next timer when one is pending
-    /// (at most [`PLUGIN_EVENT_PUMP_BUSY_MS`]), else [`PLUGIN_EVENT_PUMP_IDLE_MS`].
-    pub fn plugin_event_pump_delay_ms(&self) -> u64 {
-        let now = self.plugin_clock_ms();
-        let next = self
-            .plugin_host
-            .lock()
-            .ok()
-            .and_then(|ph| ph.next_plugin_timer_due_ms());
-        delay_ms_until(now, next)
-    }
-
     /// Handles the reports of event and lifecycle calls: a failed plugin is already disabled
     /// by the host, so the app shows one toast per failure and refreshes the plugin list.
     pub fn apply_plugin_event_reports(
@@ -197,7 +178,8 @@ impl AppState {
 
     /// Starts the pump on GPUI's background executor. It runs timer ticks and queued plugin
     /// events strictly off the UI thread (only locking `plugin_host` on the background executor)
-    /// and delivers any resulting failure reports back to the UI thread.
+    /// and delivers any resulting failure reports back to the UI thread. In between it sleeps
+    /// until the next timer is due or the host raises its signal.
     fn spawn_plugin_event_pump(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_arch = "wasm32")]
         {
@@ -205,79 +187,58 @@ impl AppState {
             let _ = cx;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        cx.spawn(
-            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let mut next_due_ms: Option<u64> = None;
-                let mut first_pass = true;
+        {
+            let signal = Arc::clone(&self.plugin_pump_signal);
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 loop {
-                    let Ok((host, wired)) = this.update(cx, |st, _| {
-                        (Arc::clone(&st.plugin_host), st.plugin_lifecycle_wired())
-                    }) else {
-                        break;
-                    };
-                    if !wired {
-                        break;
-                    }
-
-                    if first_pass {
-                        first_pass = false;
-                        let host_for_delay = Arc::clone(&host);
-                        next_due_ms = cx
-                            .background_executor()
-                            .spawn(async move {
-                                host_for_delay
-                                    .lock()
-                                    .ok()
-                                    .and_then(|ph| ph.next_plugin_timer_due_ms())
-                            })
-                            .await;
-                    }
-
-                    let delay = delay_ms_until(monotonic_now_ms(), next_due_ms);
-                    cx.background_executor()
-                        .timer(Duration::from_millis(delay))
-                        .await;
-
-                    // Re-read the current `plugin_host` Arc (in case deferred background services
+                    // Read the current `plugin_host` Arc (deferred background services may have
                     // replaced it) and stop if app quit already cleared the wiring.
-                    let Ok((host, wired)) = this.update(cx, |st, _| {
-                        (Arc::clone(&st.plugin_host), st.plugin_lifecycle_wired())
+                    let Ok(Some(host)) = this.update(cx, |st, _| {
+                        st.plugin_lifecycle_wired()
+                            .then(|| Arc::clone(&st.plugin_host))
                     }) else {
                         break;
                     };
-                    if !wired {
-                        break;
-                    }
-
-                    let (reports, due_after) = cx
+                    let (reports, next_due_ms) = cx
                         .background_executor()
                         .spawn(async move {
-                            let now_ms = monotonic_now_ms();
-                            PluginHostRuntime::pump_events_off_lock(&host, now_ms)
+                            PluginHostRuntime::pump_events_off_lock(&host, monotonic_now_ms())
                         })
                         .await;
-                    next_due_ms = due_after;
 
                     if !reports.is_empty() {
                         let mut reports = Some(reports);
-                        let Ok(keep) = this.update(cx, |st, cx| {
+                        let updated = this.update(cx, |st, cx| {
                             zn_ui_theme::hot_call(|| {
                                 if let Some(reports) = reports.take() {
                                     st.apply_plugin_event_reports(reports, cx);
                                 }
-                                st.plugin_lifecycle_wired()
                             })
-                        }) else {
-                            break;
-                        };
-                        if !keep {
+                        });
+                        if updated.is_err() {
                             break;
                         }
                     }
+
+                    let mut due = next_due_ms.map(|due| {
+                        // Two calls are never closer than a millisecond.
+                        let delay = due
+                            .saturating_sub(monotonic_now_ms())
+                            .clamp(1, PLUGIN_EVENT_PUMP_LONGEST_SLEEP_MS);
+                        cx.background_executor().timer(Duration::from_millis(delay))
+                    });
+                    std::future::poll_fn(|cx| {
+                        let raised = signal.poll_raised(cx);
+                        match due.as_mut().map(|timer| Pin::new(timer).poll(cx)) {
+                            Some(Poll::Ready(())) => Poll::Ready(()),
+                            _ => raised,
+                        }
+                    })
+                    .await;
                 }
-            },
-        )
-        .detach();
+            })
+            .detach();
+        }
     }
 
     /// Reasons for a lifecycle situation the app itself starts: enables, disables, uninstalls.

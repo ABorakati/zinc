@@ -9,9 +9,7 @@
 use std::time::Duration;
 
 use gpui::{AppContext as _, Entity, TestAppContext};
-use zn_ui_state::{
-    AppState, EventOutcome, PluginEventReport, ToastKind, PLUGIN_EVENT_PUMP_IDLE_MS,
-};
+use zn_ui_state::{AppState, EventOutcome, PluginEventReport, ToastKind};
 use zn_test_fixtures::{EnvIsolationGuard, TempLibraryFixture};
 use zn_wasm_runtime::{PluginEvent, TimerKind};
 
@@ -93,9 +91,16 @@ impl Rig<'_> {
         });
     }
 
-    fn pump_delay(&mut self) -> u64 {
-        self.cx
-            .update(|cx| self.state.read(cx).plugin_event_pump_delay_ms())
+    fn next_due(&mut self) -> Option<u64> {
+        self.cx.update(|cx| {
+            self.state
+                .read(cx)
+                .plugin_event_bus()
+                .expect("event bus")
+                .lock()
+                .expect("bus lock")
+                .next_due_ms()
+        })
     }
 }
 
@@ -114,16 +119,15 @@ fn a_timer_fires_once_through_the_pump_and_an_interval_repeats(cx: &mut TestAppC
     let mut r = open(cx, "plugin-events-timer");
     let plugin = "demo.timer";
     let timeout = r.set_timeout(plugin, TimerKind::Timeout, 40);
-    let now = r.now();
     assert!(timeout > 0);
     assert_eq!(r.timer_count(plugin), 1);
-    assert_eq!(r.pump_delay(), 25, "a pending timer wakes the pump early");
+    let due = r.next_due().expect("a pending timer");
 
-    assert_eq!(r.pump(now + 39), 0, "nothing is due before its time");
+    assert_eq!(r.pump(due - 1), 0, "nothing is due before its time");
     assert_eq!(r.timer_count(plugin), 1);
 
     assert_eq!(
-        r.pump(now + 40),
+        r.pump(due),
         1,
         "the timeout is attempted (the plugin has no live component here)"
     );
@@ -153,7 +157,7 @@ fn a_timer_fires_once_through_the_pump_and_an_interval_repeats(cx: &mut TestAppC
         "the plugin can clear it"
     );
     assert_eq!(r.timer_count(plugin), 0);
-    assert_eq!(r.pump_delay(), PLUGIN_EVENT_PUMP_IDLE_MS);
+    assert_eq!(r.next_due(), None);
 }
 
 #[gpui::test]
@@ -215,10 +219,33 @@ fn the_main_window_and_quit_run_the_lifecycle_plan(cx: &mut TestAppContext) {
     );
     assert!(r.toasts().is_empty(), "no plugin failed, so no toast");
 
-    // The pump task keeps running on the executor without a plugin timer.
     r.cx.executor().advance_clock(Duration::from_millis(500));
     r.cx.run_until_parked();
-    assert_eq!(r.pump_delay(), PLUGIN_EVENT_PUMP_IDLE_MS);
+    assert_eq!(r.next_due(), None);
+}
+
+#[gpui::test]
+fn an_event_from_a_plugin_wakes_the_sleeping_pump(cx: &mut TestAppContext) {
+    let mut r = open(cx, "plugin-events-wake");
+    r.cx.update(|cx| r.state.update(cx, |st, cx| st.wire_plugin_lifecycle(cx)));
+    r.cx.run_until_parked();
+    for round in 1..=2 {
+        let queued = |r: &mut Rig<'_>| {
+            let bus = r.cx.update(|cx| r.state.read(cx).plugin_event_bus());
+            bus.expect("event bus").lock().expect("bus lock").queued_len()
+        };
+        let bus = r.cx.update(|cx| r.state.read(cx).plugin_event_bus());
+        bus.expect("event bus")
+            .lock()
+            .expect("bus lock")
+            .enqueue(PluginEvent::LocaleChanged {
+                locale: "de".to_owned(),
+            });
+        assert_eq!(queued(&mut r), 1);
+        // The clock stands still: the pump does not find the event by looking now and then.
+        r.cx.run_until_parked();
+        assert_eq!(queued(&mut r), 0, "round {round}");
+    }
 }
 
 #[gpui::test]
@@ -270,5 +297,5 @@ fn a_permission_change_reaches_the_bus_and_a_disabled_plugin_loses_its_timer(
     });
     assert_eq!(r.timer_count(plugin), 0);
     assert_eq!(r.pump(now + 5_000), 0, "a failed plugin has no timers left");
-    assert_eq!(r.pump_delay(), PLUGIN_EVENT_PUMP_IDLE_MS);
+    assert_eq!(r.next_due(), None);
 }
