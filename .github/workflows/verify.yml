@@ -312,6 +312,14 @@ jobs:
         env:
           ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
         run: |
+          # cargo-mutants copies gpui-rs/ into $TMPDIR/cargo-mutants-gpui-rs-*.tmp, so relative
+          # sibling paths (../core, ../plugin-api, ../CHANGELOG.md) resolve inside $TMPDIR.
+          mutants_tmp="$RUNNER_TEMP/mutants-root"
+          mkdir -p "$mutants_tmp"
+          ln -sfn "$GITHUB_WORKSPACE/core" "$mutants_tmp/core"
+          ln -sfn "$GITHUB_WORKSPACE/plugin-api" "$mutants_tmp/plugin-api"
+          ln -sfn "$GITHUB_WORKSPACE/CHANGELOG.md" "$mutants_tmp/CHANGELOG.md"
+          export TMPDIR="$mutants_tmp"
           status=0
           cargo mutants \
             --manifest-path gpui-rs/Cargo.toml \
@@ -446,6 +454,14 @@ jobs:
         env:
           ZN_CITEPROC_WORKER: ${{ steps.citeproc-worker.outputs.path }}
         run: |
+          # cargo-mutants copies gpui-rs/ into $TMPDIR/cargo-mutants-gpui-rs-*.tmp, so relative
+          # sibling paths (../core, ../plugin-api, ../CHANGELOG.md) resolve inside $TMPDIR.
+          mutants_tmp="$RUNNER_TEMP/mutants-root"
+          mkdir -p "$mutants_tmp"
+          ln -sfn "$GITHUB_WORKSPACE/core" "$mutants_tmp/core"
+          ln -sfn "$GITHUB_WORKSPACE/plugin-api" "$mutants_tmp/plugin-api"
+          ln -sfn "$GITHUB_WORKSPACE/CHANGELOG.md" "$mutants_tmp/CHANGELOG.md"
+          export TMPDIR="$mutants_tmp"
           cargo mutants \
             --manifest-path gpui-rs/Cargo.toml \
             -p zn-cite-runtime \
@@ -501,6 +517,14 @@ jobs:
       # Too many mutants for one night: each run takes the next of 16 slices.
       - name: Run nightly cargo-mutants on zn-doc-cite and zn-cite-format
         run: |
+          # cargo-mutants copies gpui-rs/ into $TMPDIR/cargo-mutants-gpui-rs-*.tmp, so relative
+          # sibling paths (../core, ../plugin-api, ../CHANGELOG.md) resolve inside $TMPDIR.
+          mutants_tmp="$RUNNER_TEMP/mutants-root"
+          mkdir -p "$mutants_tmp"
+          ln -sfn "$GITHUB_WORKSPACE/core" "$mutants_tmp/core"
+          ln -sfn "$GITHUB_WORKSPACE/plugin-api" "$mutants_tmp/plugin-api"
+          ln -sfn "$GITHUB_WORKSPACE/CHANGELOG.md" "$mutants_tmp/CHANGELOG.md"
+          export TMPDIR="$mutants_tmp"
           cargo mutants \
             --manifest-path gpui-rs/Cargo.toml \
             -p zn-doc-cite \
