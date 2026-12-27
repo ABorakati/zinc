@@ -2,9 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
-use std::thread::{self, Thread};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -14,6 +12,7 @@ use wasmtime::component::{
 use wasmtime::{Store, Trap};
 
 use super::{DocumentFormatError, DocumentFormatRegistration};
+use crate::epoch_clock::EpochClock;
 use crate::sandbox::{
     ComponentImportDispatcher, ComponentImportError, ComponentStoreState, WasmSandboxEngine,
     strip_iface_version,
@@ -193,52 +192,18 @@ impl From<WitError> for DocumentFormatError {
 
 struct FormatEngine {
     sandbox: WasmSandboxEngine,
-    /// Calls running now. The clock thread sleeps while this is zero.
-    active: Arc<AtomicUsize>,
-    clock: Thread,
+    clock: EpochClock,
 }
-
-/// Marks a call as running, so that the deadline clock ticks.
-struct Running<'a>(&'a FormatEngine);
 
 impl FormatEngine {
     fn start() -> Result<Self, String> {
         let sandbox = WasmSandboxEngine::for_document_formats().map_err(|e| format!("{e:#}"))?;
-        let active = Arc::new(AtomicUsize::new(0));
-        let engine = sandbox.engine().clone();
-        let running = active.clone();
-        let clock = thread::Builder::new()
-            .name("zinc-document-deadlines".to_owned())
-            .spawn(move || {
-                loop {
-                    if running.load(Ordering::Acquire) == 0 {
-                        thread::park();
-                        continue;
-                    }
-                    thread::sleep(TICK);
-                    engine.increment_epoch();
-                }
-            })
-            .map_err(|e| format!("could not start the deadline clock: {e}"))?
-            .thread()
-            .clone();
-        Ok(Self {
-            sandbox,
-            active,
-            clock,
+        let ticking = sandbox.engine().clone();
+        let clock = EpochClock::start("zinc-document-deadlines", TICK, move || {
+            ticking.increment_epoch();
         })
-    }
-
-    fn running(&self) -> Running<'_> {
-        self.active.fetch_add(1, Ordering::AcqRel);
-        self.clock.unpark();
-        Running(self)
-    }
-}
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::AcqRel);
+        .map_err(|e| format!("could not start the deadline clock: {e}"))?;
+        Ok(Self { sandbox, clock })
     }
 }
 
@@ -454,7 +419,7 @@ impl Slot {
         self.store.data_mut().reset_import_calls();
         let ticks = (deadline.as_millis() / TICK.as_millis()).max(1) as u64;
         self.store.set_epoch_deadline(ticks);
-        let _running = engine.running();
+        let _running = engine.clock.running();
         match typed.call(&mut self.store, params) {
             Ok((Ok(value),)) => Ok(value),
             Ok((Err(e),)) => Err(CallFailure::Answered(e)),
@@ -905,6 +870,8 @@ fn clean_words(words: Vec<Word>) -> Vec<Word> {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     #[test]

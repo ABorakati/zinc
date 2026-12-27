@@ -27,6 +27,8 @@ pub mod host_reader;
 pub mod host_ui;
 
 pub mod document_format;
+#[cfg(not(target_arch = "wasm32"))]
+mod epoch_clock;
 pub mod events;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod fuzz_parity;
