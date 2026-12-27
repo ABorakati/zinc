@@ -385,12 +385,12 @@ impl ItemPaneView {
 
     /// Expand the top header pane, as clicking or editing the top pane does.
     pub fn test_expand_top_pane(&mut self, cx: &mut Context<Self>) {
-        self.expand_top_pane(cx);
+        self.click_expand_top_pane(cx);
     }
 
     /// Return the top header pane to default compact (`240px`), as clicking/editing below does.
     pub fn test_compact_top_pane(&mut self, cx: &mut Context<Self>) {
-        self.compact_top_pane(cx);
+        self.click_compact_top_pane(cx);
     }
 
     /// Reset the header height to default compact (`240px`), as double-clicking the splitter does.

@@ -1046,7 +1046,7 @@ pub fn render_header(
         .bg(theme.item_header_bg())
         .rounded_t(px(theme.radius_panel_inner()))
         .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.expand_top_pane(cx);
+            this.click_expand_top_pane(cx);
         }));
 
     if fixed_h {
@@ -1203,7 +1203,7 @@ fn render_header_preview_stage(
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     cx.stop_propagation();
                                     if !this.header_preview_expanded {
-                                        this.expand_top_pane(cx);
+                                        this.click_expand_top_pane(cx);
                                         return;
                                     }
                                     this.state.update(cx, |s, cx| {
@@ -1324,9 +1324,9 @@ fn render_header_preview_stage(
                                     .on_click(cx.listener(|this, _ev, _window, cx| {
                                         cx.stop_propagation();
                                         if this.header_preview_expanded {
-                                            this.compact_top_pane(cx);
+                                            this.click_compact_top_pane(cx);
                                         } else {
-                                            this.expand_top_pane(cx);
+                                            this.click_expand_top_pane(cx);
                                         }
                                     }))
                                     .child(icon(
@@ -1533,7 +1533,7 @@ fn render_header_preview_stage(
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         cx.stop_propagation();
                                         if !this.header_preview_expanded {
-                                            this.expand_top_pane(cx);
+                                            this.click_expand_top_pane(cx);
                                             return;
                                         }
                                         this.state.update(cx, |s, cx| {
@@ -1678,7 +1678,7 @@ fn render_header_preview_stage(
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             cx.stop_propagation();
                             if !this.header_preview_expanded {
-                                this.expand_top_pane(cx);
+                                this.click_expand_top_pane(cx);
                                 return;
                             }
                             this.state.update(cx, |s, cx| {
@@ -1738,9 +1738,9 @@ fn render_header_preview_stage(
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                                 cx.stop_propagation();
                                                 if this.header_preview_expanded {
-                                                    this.compact_top_pane(cx);
+                                                    this.click_compact_top_pane(cx);
                                                 } else {
-                                                    this.expand_top_pane(cx);
+                                                    this.click_expand_top_pane(cx);
                                                 }
                                             }))
                                             .child(icon(

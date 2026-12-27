@@ -129,16 +129,14 @@ pub(crate) struct CachedHeaderFavicon {
     pub(crate) path: Option<std::path::PathBuf>,
 }
 
-/// Where the size of the item pane's top part comes from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HeaderSize {
-    /// `Settings > Layout`.
-    Default,
-    /// Made large or small by a click.
-    Clicked,
-    /// The same height for every item: dragged with the splitter, or made small by a click on a section tab, so
-    /// that the section stays at one place on the screen.
-    Fixed,
+/// The size of the item pane's top part that the reader chose with a click or with the splitter.
+#[derive(Clone, Copy)]
+pub(crate) struct KeptHeader {
+    height: f32,
+    expanded: bool,
+    /// The same height for every item, also for one without a preview: dragged with the splitter, or made small
+    /// by a click on a section tab, so that the section stays at one place on the screen.
+    fixed: bool,
 }
 
 pub struct ItemPaneView {
@@ -163,8 +161,8 @@ pub struct ItemPaneView {
     pub(crate) header_height: f32,
     pub(crate) header_expanded_height: f32,
     pub(crate) header_height_custom: bool,
-    /// The reader changed the size of the top part, so the next items keep it.
-    pub(crate) header_size: HeaderSize,
+    /// The next items keep this size. `None` uses the default from `Settings > Layout`.
+    pub(crate) kept_header: Option<KeptHeader>,
     pub(crate) rendered_header_h: Rc<Cell<f32>>,
     pub(crate) last_header_mode: ItemPaneHeaderMode,
     pub(crate) header_scroll: ScrollHandle,
@@ -233,8 +231,12 @@ pub struct ItemPaneView {
     pub(crate) scroll_spy_last_y: Rc<Cell<Option<f32>>>,
     /// The section held at the top of the body until the reader scrolls or selects another item.
     pub(crate) section_anchor: Rc<RefCell<Option<String>>>,
+    /// The order of the sections when `section_anchor` was first drawn. A new order ends the anchor.
+    pub(crate) section_anchor_order: Option<Vec<ItemSection>>,
     /// Empty space under the last section, so that a short last section can reach the top too.
     pub(crate) body_tail_space: Rc<Cell<f32>>,
+    /// The reader has the scrollbar: `body_tail_space` stays, because the thumb would leave the pointer otherwise.
+    pub(crate) body_tail_frozen: Rc<Cell<bool>>,
     /// Previews of the selected item's attachments (drawn lazily, see `previews.rs`).
     pub(crate) attachment_previews: previews::AttachmentPreviews,
     /// Per-pane cache of note HTML (`note_key -> (cache_stamp, html)`), capped at `NOTE_CACHE_CAP`.
@@ -417,7 +419,7 @@ impl ItemPaneView {
             header_height: init_header_h,
             header_expanded_height: previews::HEADER_DEFAULT_EXPANDED_H,
             header_height_custom: false,
-            header_size: HeaderSize::Default,
+            kept_header: None,
             rendered_header_h: Rc::new(Cell::new(init_header_h)),
             last_header_mode: init_mode,
             header_scroll: ScrollHandle::new(),
@@ -466,7 +468,9 @@ impl ItemPaneView {
             action_row_bounds: Rc::new(RefCell::new(Vec::new())),
             scroll_spy_last_y: Rc::new(Cell::new(None)),
             section_anchor: Rc::new(RefCell::new(None)),
+            section_anchor_order: None,
             body_tail_space: Rc::new(Cell::new(0.)),
+            body_tail_frozen: Rc::new(Cell::new(false)),
             attachment_previews: previews::AttachmentPreviews::default(),
             note_html_cache: RefCell::new(HashMap::new()),
             note_preview_cache: RefCell::new(HashMap::new()),
@@ -562,8 +566,8 @@ impl ItemPaneView {
             }
             self.scroll_spy_last_y.set(None);
             // The next item starts with the section whose tab is highlighted.
-            *self.section_anchor.borrow_mut() = Some(state.read(cx).active_itempane_section.clone());
-            self.make_room_for_section();
+            let highlighted = state.read(cx).active_itempane_section.clone();
+            self.hold_section(&highlighted, cx);
             self.attach_form_mode = AttachFormMode::None;
             self.adding_related = false;
             self.related_results.clear();
@@ -596,7 +600,7 @@ impl ItemPaneView {
                 self.header_height = def_h;
                 self.header_preview_expanded = def_exp;
                 self.header_height_custom = false;
-                self.header_size = HeaderSize::Default;
+                self.kept_header = None;
                 self.rendered_header_h.set(def_h);
                 self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
             }
@@ -1471,13 +1475,19 @@ impl ItemPaneView {
     /// items, so that the section stays at one place on the screen.
     pub(crate) fn click_section_tab(&mut self, id: &str, cx: &mut Context<Self>) {
         self.jump_to_section(id, cx);
-        self.header_height_custom = true;
-        self.header_size = HeaderSize::Fixed;
+        // An item without a preview keeps its own height until the next item, so that the tabs do not move away
+        // from the pointer.
+        self.keep_header_size(true);
     }
 
-    /// Room for any section to reach the top in the next frame, which then takes back what is not needed.
-    fn make_room_for_section(&self) {
-        self.body_tail_space.set(self.pane_size.get().1);
+    /// Hold a section at the top from the next draw on. Every section but the first may need empty space below the
+    /// last one for that. The next draw reduces the space to what the section needs.
+    fn hold_section(&mut self, id: &str, cx: &gpui::App) {
+        *self.section_anchor.borrow_mut() = Some(id.to_owned());
+        self.section_anchor_order = None;
+        self.body_tail_frozen.set(false);
+        let is_first = self.state.read(cx).item_pane_sections().first().is_some_and(|s| s.id() == id);
+        self.body_tail_space.set(if is_first { 0. } else { self.pane_size.get().1 });
     }
 
     /// Bring a section to the top for this item.
@@ -1485,8 +1495,7 @@ impl ItemPaneView {
         if self.only_section.is_none() {
             self.compact_top_pane(cx);
         }
-        *self.section_anchor.borrow_mut() = Some(id.to_owned());
-        self.make_room_for_section();
+        self.hold_section(id, cx);
         self.state.update(cx, |s, cx| {
             s.active_itempane_section = id.to_owned();
             s.collapsed_itempane_sections.remove(id);
@@ -2304,23 +2313,51 @@ impl ItemPaneView {
 
     /// The size of the top part for a newly selected item: the one the reader chose last, or the default.
     fn apply_header_size_to_next_item(&mut self, cx: &gpui::App) {
-        if self.header_size == HeaderSize::Default {
+        if let Some(kept) = self.kept_header {
+            self.header_height = kept.height;
+            self.header_preview_expanded = kept.expanded;
+            if kept.expanded {
+                let max_h = self.max_header_height();
+                let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
+                self.header_height = kept.height.clamp(min_stage, max_h);
+                self.header_preview_expanded = self.header_height >= previews::HEADER_STAGE_THRESHOLD_H;
+            }
+            self.header_height_custom = kept.fixed;
+        } else {
             let (def_h, def_exp) = self.default_header_state(cx);
             self.header_height = def_h;
             self.header_preview_expanded = def_exp;
             self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
-        } else if self.header_preview_expanded {
-            let max_h = self.max_header_height();
-            let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
-            self.header_height = self.header_expanded_height.clamp(min_stage, max_h);
+            self.header_height_custom = false;
         }
-        self.header_height_custom = self.header_size == HeaderSize::Fixed;
         self.rendered_header_h.set(self.header_height);
+    }
+
+    /// The reader chose the present size, so the next items keep it.
+    fn keep_header_size(&mut self, fixed: bool) {
+        let expanded = self.header_preview_expanded;
+        self.kept_header = Some(KeptHeader {
+            height: if expanded { self.header_expanded_height } else { self.header_height },
+            expanded,
+            fixed,
+        });
+    }
+
+    /// A click in the top part or on its preview makes it large, also for the next items.
+    pub(crate) fn click_expand_top_pane(&mut self, cx: &mut Context<Self>) {
+        self.expand_top_pane(cx);
+        self.keep_header_size(false);
+    }
+
+    /// A click below the top part, or on the collapse button, makes it small, also for the next items.
+    pub(crate) fn click_compact_top_pane(&mut self, cx: &mut Context<Self>) {
+        self.compact_top_pane(cx);
+        let fixed = self.kept_header.is_some_and(|k| k.fixed && !k.expanded);
+        self.keep_header_size(fixed);
     }
 
     /// Expand the top header pane (triggered by clicking/editing the top pane or clicking expand).
     pub(crate) fn expand_top_pane(&mut self, cx: &mut Context<Self>) {
-        self.header_size = HeaderSize::Clicked;
         if self.selected_has_tall_preview(cx) {
             let max_h = self.max_header_height();
             let min_stage = previews::HEADER_STAGE_THRESHOLD_H.min(max_h);
@@ -2355,10 +2392,9 @@ impl ItemPaneView {
     pub(crate) fn compact_top_pane(&mut self, cx: &mut Context<Self>) {
         let is_compact = (self.header_height - previews::HEADER_DEFAULT_COMPACT_H).abs() <= 0.5
             && !self.header_preview_expanded;
-        if is_compact && self.header_size == HeaderSize::Fixed {
+        if is_compact && self.kept_header.is_some_and(|k| k.fixed) {
             return;
         }
-        self.header_size = HeaderSize::Clicked;
         let custom = self.selected_has_tall_preview(cx)
             && self.state.read(cx).itempane_header_mode != ItemPaneHeaderMode::Compact;
         let changed = (self.header_height - previews::HEADER_DEFAULT_COMPACT_H).abs() > 0.5
@@ -2384,7 +2420,7 @@ impl ItemPaneView {
         self.header_expanded_height = previews::HEADER_DEFAULT_EXPANDED_H;
         self.header_preview_expanded = def_exp;
         self.header_height_custom = false;
-        self.header_size = HeaderSize::Default;
+        self.kept_header = None;
         self.header_scroll.set_offset(gpui::point(px(0.), px(0.)));
         if changed {
             cx.notify();
@@ -2405,7 +2441,7 @@ impl ItemPaneView {
         self.header_height = clamped;
         self.header_preview_expanded = expanded;
         self.header_height_custom = true;
-        self.header_size = HeaderSize::Fixed;
+        self.keep_header_size(true);
         if changed {
             cx.notify();
         }
@@ -2605,6 +2641,10 @@ impl ItemPaneView {
                 self.first_section = order.first().copied();
                 self.rendered_sections = order.clone();
 
+                if self.section_anchor_order.as_ref().is_some_and(|before| *before != order) {
+                    self.section_anchor.borrow_mut().take();
+                }
+                self.section_anchor_order = Some(order.clone());
                 // Again in every frame, because what is above the section can change its height.
                 let anchor_idx = self
                     .section_anchor
@@ -2641,6 +2681,7 @@ impl ItemPaneView {
                 let spy_handle = self.body_scroll.clone();
                 let spy_last_y = Rc::clone(&self.scroll_spy_last_y);
                 let tail_space = Rc::clone(&self.body_tail_space);
+                let tail_frozen = Rc::clone(&self.body_tail_frozen);
                 let weak_view = cx.entity().downgrade();
 
                 let sections: Vec<gpui::AnyElement> = order
@@ -2670,7 +2711,7 @@ impl ItemPaneView {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _ev, _window, cx| {
-                                    this.compact_top_pane(cx);
+                                    this.click_compact_top_pane(cx);
                                 }),
                             )
                             .on_children_prepainted(move |_bounds, _window, cx| {
@@ -2678,6 +2719,9 @@ impl ItemPaneView {
                                 // body themselves.
                                 if anchor_idx.is_some() {
                                     spy_last_y.set(Some(clamped_scroll_y(&spy_handle)));
+                                }
+                                if anchor_idx.is_none() && tail_frozen.get() {
+                                    return;
                                 }
                                 let needed = needed_tail_space(&spy_handle, anchor_idx, tail_space.get());
                                 if (needed - tail_space.get()).abs() > 0.5 {
@@ -2692,7 +2736,9 @@ impl ItemPaneView {
                                 let anchor = Rc::clone(&self.section_anchor);
                                 let handle = self.body_scroll.clone();
                                 let held_y = Rc::clone(&self.scroll_spy_last_y);
+                                let tail_frozen = Rc::clone(&self.body_tail_frozen);
                                 move |ev, _window, _cx| {
+                                    tail_frozen.set(false);
                                     let dy = f32::from(ev.delta.pixel_delta(px(20.)).y);
                                     if scroll_moves_body(&handle, dy, held_y.get()) {
                                         anchor.borrow_mut().take();
@@ -2724,9 +2770,11 @@ impl ItemPaneView {
                         theme.muted_foreground,
                         {
                             let anchor = Rc::clone(&self.section_anchor);
+                            let tail_frozen = Rc::clone(&self.body_tail_frozen);
                             let elastic = self.elastic.clone();
                             move |_, _| {
                                 anchor.borrow_mut().take();
+                                tail_frozen.set(true);
                                 elastic.reset();
                             }
                         },
@@ -2881,6 +2929,10 @@ fn needed_tail_space(handle: &ScrollHandle, anchor_idx: Option<usize>, current: 
         return current;
     };
     let top_of = |y: f32| (f32::from(viewport.size.height) - (f32::from(tail.top()) - y)).max(0.);
+    // The first section is at the top without any scrolling.
+    if anchor_idx == Some(0) {
+        return 0.;
+    }
     match anchor_idx.and_then(|ix| handle.bounds_for_item(ix)) {
         Some(section) => top_of(f32::from(section.top())),
         None => top_of(f32::from(viewport.top()) + clamped_scroll_y(handle)).min(current),

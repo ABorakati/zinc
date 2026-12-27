@@ -1778,7 +1778,11 @@ fn a_clicked_section_stays_on_top_while_moving_through_papers(cx: &mut TestAppCo
     let mut r = uneven_papers_rig(cx, "section-anchor");
     for (section, tab) in [("notes", "ip-tab-notes"), ("tags", "ip-tab-tags"), ("related", "ip-tab-related")] {
         r.show("LONGPAPR");
+        let before = r.cx.debug_bounds(tab).expect("tab").top();
         r.click(tab);
+        let moved = f32::from(r.cx.debug_bounds(tab).expect("tab").top() - before).abs();
+        assert!(moved <= 4.0, "the tabs moved {moved} px away from the pointer");
+        r.show("BAREPAPR");
         let tab_y = r.cx.debug_bounds(tab).expect("tab").top();
         for key in ["LONGPAPR", "BAREPAPR", "MIDPAPER", "LONGPAPR"] {
             r.show(key);
@@ -1875,7 +1879,7 @@ fn the_top_part_keeps_its_size_for_the_next_papers(cx: &mut TestAppContext) {
     next_and_back(&mut r);
     assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false), "small after a click on a tab");
 
-    // Scrolling lets go of the section, and the top part stays small.
+    // The top part stays small when the reader scrolls.
     r.wheel(30.0);
     next_and_back(&mut r);
     assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false), "small after scrolling");
@@ -1891,4 +1895,69 @@ fn the_top_part_keeps_its_size_for_the_next_papers(cx: &mut TestAppContext) {
     r.cx.update(|_, cx| v.update(cx, |v, cx| v.test_expand_top_pane(cx)));
     r.show(CUSTOM_KEY);
     assert_eq!(size(&r), (HEADER_DEFAULT_EXPANDED_H, true), "large from a paper without a preview");
+}
+
+#[gpui::test]
+fn the_body_follows_its_scrollbar_after_a_click_on_a_tab(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-scrollbar");
+    r.show("MIDPAPER");
+    r.click("ip-tab-related");
+    let strip = r.cx.read(|cx| r.view.read(cx).test_body_scrollbar_bounds()).expect("scrollbar");
+    // The thumb is at the end of its strip.
+    let mut at = point(strip.center().x, strip.bottom() - px(6.0));
+    r.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    r.settle_window();
+    let mut steps = Vec::new();
+    for _ in 0..4 {
+        let before = r.scroll_y();
+        at.y -= px(10.0);
+        r.cx.simulate_mouse_move(at, Some(MouseButton::Left), Modifiers::default());
+        r.settle_window();
+        r.settle_window();
+        steps.push(before - r.scroll_y());
+    }
+    r.cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    assert!(steps[0] > 1.0, "{steps:?}");
+    assert!(steps.iter().all(|s| (s - steps[0]).abs() <= 1.0), "the same way for each 10 px: {steps:?}");
+}
+
+#[gpui::test]
+fn a_menu_command_does_not_change_the_top_part_of_the_next_papers(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "header-size-menu-command");
+    let size = |r: &Rig| {
+        let expanded = r.cx.read(|cx| r.view.read(cx).test_is_header_expanded());
+        (r.cx.read(|cx| r.view.read(cx).test_header_height()), expanded)
+    };
+    r.state.update(r.cx, |s, cx| {
+        s.itempane_header_mode = ItemPaneHeaderMode::Compact;
+        cx.notify();
+    });
+    r.show("BAREPAPR");
+    // As after "Duplicate Item": the title is opened for editing.
+    r.state.update(r.cx, |s, cx| {
+        s.pending_title_edit = Some("BAREPAPR".into());
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(size(&r).1, "large while the title is edited");
+    r.show("MIDPAPER");
+    assert_eq!(size(&r), (HEADER_DEFAULT_COMPACT_H, false));
+}
+
+#[gpui::test]
+fn moving_a_section_does_not_scroll_the_body(cx: &mut TestAppContext) {
+    let mut r = uneven_papers_rig(cx, "section-anchor-reorder");
+    assert_eq!(r.active_section(), "info");
+    assert_eq!(r.scroll_y(), 0.0);
+    r.state.update(r.cx, |s, cx| {
+        s.apply_section_move(zn_ui_state::ItemSection::Info, zn_ui_state::SectionMove::Down, cx);
+        cx.notify();
+    });
+    for _ in 0..4 {
+        r.settle_window();
+    }
+    assert!(r.section_y("info") > 1.0, "{}", r.section_y("info"));
+    assert_eq!(r.scroll_y(), 0.0);
 }

@@ -98,7 +98,7 @@ fn render_section_frame(
         })
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             if this.only_section.is_none() {
-                this.compact_top_pane(cx);
+                this.click_compact_top_pane(cx);
             }
             this.state.update(cx, |s, cx| {
                 if s.collapsed_itempane_sections.contains(id) {
