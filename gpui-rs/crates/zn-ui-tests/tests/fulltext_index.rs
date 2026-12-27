@@ -93,10 +93,10 @@ fn icc_profile_with_curve_tables() -> Vec<u8> {
     profile
 }
 
-fn pdf_with_colour_profile() -> String {
-    let content = "/CS0 cs 0.2 0.4 0.6 sc BT /F1 14 Tf 72 720 Td (numbat stripes) Tj ET";
-    let profile: String =
-        icc_profile_with_curve_tables().iter().map(|byte| format!("{byte:02x}")).collect();
+/// One page, filled with a colour of the ICC profile, with a line of text on it.
+fn pdf_with_colour_profile(profile: &[u8]) -> String {
+    let content = "/CS0 cs 0.2 0.4 0.6 sc 0 0 612 792 re f 0 0 0 sc BT /F1 14 Tf 72 720 Td (numbat stripes) Tj ET";
+    let profile: String = profile.iter().map(|byte| format!("{byte:02x}")).collect();
     pdf_with_objects(&[
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
@@ -108,6 +108,15 @@ fn pdf_with_colour_profile() -> String {
             profile.len() + 1
         ),
     ])
+}
+
+/// The colour in the middle of the first page.
+fn page_colour(pdf: String) -> [u8; 3] {
+    let pdf = hayro::hayro_syntax::Pdf::new(pdf.into_bytes()).unwrap();
+    let pages = hayro::render_pdf(&pdf, 0.1, Default::default(), &Default::default(), None).unwrap();
+    let pixels = pages[0].data();
+    let middle = pixels[pixels.len() / 2 + usize::from(pages[0].width()) / 2];
+    [middle.r, middle.g, middle.b]
 }
 
 fn drop_pdf(cx: &mut TestAppContext, state: &Entity<AppState>, fixture: &TempLibraryFixture) {
@@ -177,11 +186,18 @@ fn dropped_pdf_text_is_searchable_in_everything(cx: &mut TestAppContext) {
 /// test program.
 #[gpui::test]
 fn a_pdf_with_a_colour_profile_is_indexed_on_a_small_stack(cx: &mut TestAppContext) {
+    let profile = icc_profile_with_curve_tables();
+    assert_ne!(
+        page_colour(pdf_with_colour_profile(&profile)),
+        page_colour(pdf_with_colour_profile(b"not a profile")),
+        "the profile must be used: a rejected one never reaches the curve tables"
+    );
+
     let fixture = TempLibraryFixture::empty("colour-profile-index").unwrap();
     let _env = EnvIsolationGuard::enter(Some(&fixture));
     let state = open_state(cx, &fixture);
     let pdf = fixture.dir.join("colours.pdf");
-    fs::write(&pdf, pdf_with_colour_profile()).unwrap();
+    fs::write(&pdf, pdf_with_colour_profile(&profile)).unwrap();
     state.update(cx, |state, cx| state.add_dropped_files(vec![pdf], None, cx));
     cx.run_until_parked();
 
@@ -189,16 +205,19 @@ fn a_pdf_with_a_colour_profile_is_indexed_on_a_small_stack(cx: &mut TestAppConte
     let attachments = db.query_rows("SELECT item_key FROM attachments", &[]).unwrap();
     let key = attachments[0].get_str("item_key").unwrap().to_owned();
     db.execute("DELETE FROM fulltext", &[]).unwrap();
+    db.execute("DELETE FROM search", &[]).unwrap();
+    assert_eq!(everything_count(&db, "numbat"), 0);
     let db_path = fixture.db_path_str().unwrap().to_owned();
-    std::thread::Builder::new()
+    let extracted = std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(move || {
             let db = RusqliteBackend::open_existing(&db_path).unwrap();
-            extract_fulltext(&db, Some(&db_path), &key, ExtractOptions { force: true }).unwrap();
+            extract_fulltext(&db, Some(&db_path), &key, ExtractOptions { force: true }).unwrap()
         })
         .unwrap()
         .join()
         .unwrap();
+    assert!(extracted.skipped.is_none());
     assert_eq!(everything_count(&db, "numbat"), 1);
 }
 
