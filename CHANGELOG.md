@@ -6,6 +6,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Changed
+- **Less battery use on Linux with X11:** the shortcut that opens the citation picker from other apps no longer looks for key presses 25 times a second. It now waits for the key.
+
 ## [0.9.4] - 2026-12-27
 
 ### Added

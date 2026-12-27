@@ -186,6 +186,9 @@ struct SharedHotkeyState {
     stop: AtomicBool,
     detached_listener: AtomicBool,
     status: Mutex<GlobalHotkeyStatus>,
+    /// The connection the X11 listener waits on; closing it for reading ends the wait.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    x11_wait: Mutex<Option<std::os::unix::net::UnixStream>>,
 }
 
 impl SharedHotkeyState {
@@ -195,6 +198,8 @@ impl SharedHotkeyState {
             stop: AtomicBool::new(false),
             detached_listener: AtomicBool::new(false),
             status: Mutex::new(initial),
+            #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+            x11_wait: Mutex::new(None),
         }
     }
 
@@ -327,7 +332,10 @@ impl GlobalHotkeyHandle {
             }
         }
         #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
-        linux::close_wayland_session(&self.wayland_session);
+        {
+            linux::close_wayland_session(&self.wayland_session);
+            linux::end_x11_wait(&self.shared);
+        }
         #[cfg(all(target_os = "macos", not(target_arch = "wasm32")))]
         if let Some(mac) = self.mac_state.take() {
             macos::stop(mac);
@@ -354,10 +362,12 @@ impl Drop for GlobalHotkeyHandle {
 #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 mod linux {
     use std::collections::HashMap;
+    use std::net::Shutdown;
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
-    use std::time::Duration;
 
     use x11rb::connection::Connection;
     use x11rb::protocol::Event;
@@ -734,6 +744,36 @@ mod linux {
         None
     }
 
+    /// Reports every press of `keycode` until [`end_x11_wait`], or until the X server is gone.
+    pub(super) fn wait_for_presses(
+        conn: &RustConnection,
+        keycode: u8,
+        shared: &SharedHotkeyState,
+    ) -> std::io::Result<()> {
+        // A remote display uses a TCP socket, which `shutdown` ends just as well.
+        let connection = UnixStream::from(conn.stream().as_fd().try_clone_to_owned()?);
+        *shared.x11_wait.lock().unwrap_or_else(|e| e.into_inner()) = Some(connection);
+        while !shared.stop.load(Ordering::SeqCst) {
+            match conn.wait_for_event() {
+                Ok(Event::KeyPress(ev)) if ev.detail == keycode => {
+                    shared.triggered.store(true, Ordering::Release);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends [`wait_for_presses`], once `shared.stop` is set. The listener can still write, so it
+    /// gives the shortcut back before it leaves.
+    pub(super) fn end_x11_wait(shared: &SharedHotkeyState) {
+        let connection = shared.x11_wait.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(connection) = connection {
+            let _ = connection.shutdown(Shutdown::Read);
+        }
+    }
+
     fn run_x11_grab(
         spec: &GlobalHotkeySpec,
         shared: &Arc<SharedHotkeyState>,
@@ -778,18 +818,7 @@ mod linux {
 
         shared.set_status(x11_grab_status(spec, wayland_reason));
 
-        while !shared.stop.load(Ordering::Acquire) {
-            match conn.poll_for_event() {
-                Ok(Some(Event::KeyPress(ev))) if ev.detail == keycode => {
-                    shared.triggered.store(true, Ordering::Release);
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    std::thread::sleep(Duration::from_millis(40));
-                }
-                Err(_) => break,
-            }
-        }
+        wait_for_presses(&conn, keycode, shared).map_err(|e| e.to_string())?;
 
         for extra in extra_masks {
             let mask = ModMask::from(base_mask | extra);
@@ -1386,5 +1415,59 @@ mod tests {
         let x11_status = x11_grab_status(&spec, None);
         assert!(matches!(x11_status, GlobalHotkeyStatus::Active { .. }));
         assert!(x11_status.summary().starts_with("Active"));
+    }
+
+    /// Plays the X server, which sends a key press or nothing at all.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn the_x11_listener_reports_its_key_and_ends_while_it_waits() {
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+        use x11rb::rust_connection::{DefaultStream, RustConnection};
+
+        const KEYCODE: u8 = 54;
+        let key_press = |keycode| {
+            let mut event = [0u8; 32];
+            event[..2].copy_from_slice(&[x11rb::protocol::xproto::KEY_PRESS_EVENT, keycode]);
+            event
+        };
+        let (mut server, client) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let (stream, _) = DefaultStream::from_unix_stream(client).expect("stream");
+        let setup = x11rb::protocol::xproto::Setup {
+            resource_id_mask: 0x1f_ffff,
+            ..Default::default()
+        };
+        let conn = RustConnection::for_connected_stream(stream, setup).expect("connection");
+        let shared = Arc::new(SharedHotkeyState::new(GlobalHotkeyStatus::Unavailable {
+            reason: String::new(),
+        }));
+        let listener = std::thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || linux::wait_for_presses(&conn, KEYCODE, &shared)
+        });
+        let within = |limit, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            loop {
+                if done() {
+                    return true;
+                }
+                if start.elapsed() > limit {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let triggered = || shared.triggered.swap(false, Ordering::SeqCst);
+
+        server.write_all(&key_press(KEYCODE + 1)).expect("another key");
+        assert!(!within(Duration::from_millis(100), &triggered), "not the shortcut");
+        server.write_all(&key_press(KEYCODE)).expect("the shortcut");
+        assert!(within(Duration::from_secs(10), &triggered));
+
+        shared.stop.store(true, Ordering::SeqCst);
+        assert!(!within(Duration::from_millis(100), &|| listener.is_finished()), "asleep");
+        linux::end_x11_wait(&shared);
+        assert!(within(Duration::from_secs(10), &|| listener.is_finished()));
+        listener.join().expect("listener").expect("connection");
     }
 }
