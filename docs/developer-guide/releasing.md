@@ -58,9 +58,10 @@ The release job also points the Homebrew cask in [`ABorakati/homebrew-tap`](http
 
 Release notes are sourced from the matching version section in root `CHANGELOG.md` ([Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html)). When cutting a release:
 
-1. Move `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and open a fresh `## [Unreleased]` section above it.
-2. Update the comparison links at the bottom of `CHANGELOG.md` (`[unreleased]` to `compare/v<version>...HEAD`, plus `[<version>]` to `compare/v<previous>...v<version>`).
-3. Paste that section into the GitHub release description.
+1. Check every merged pull request since the previous tag and credit external contributors in `CHANGELOG.md` using plain `@handle` mentions (without backticks so GitHub Release pages link and tag them) alongside PR numbers, both inline on each bullet and in a `### Contributors` subsection at the end of the release entry.
+2. Move `## [Unreleased]` to `## [<version>] - <YYYY-MM-DD>` and open a fresh `## [Unreleased]` section above it.
+3. Update the comparison links at the bottom of `CHANGELOG.md` (`[unreleased]` to `compare/v<version>...HEAD`, plus `[<version>]` to `compare/v<previous>...v<version>`).
+4. Paste that section (including `### Contributors`) into the GitHub release description.
 
 ## How installed copies update
 

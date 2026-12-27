@@ -75,11 +75,11 @@ Put the pictures in the pull request, not in the repository.
 
 ## Changelog entries
 
-For user-visible changes, add a bullet under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) under the appropriate [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) heading (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`). Start each bullet with a short bold label followed by a plain-language summary of the impact.
+For user-visible changes, add a bullet under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) under the appropriate [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) heading (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`). Start each bullet with a short bold label followed by a plain-language summary of the impact. Maintainers tag external contributors with their GitHub `@handle` and PR numbers inline and under `### Contributors` in both `CHANGELOG.md` and the GitHub release notes.
 
 ## Commit messages
 
-Commits and pull request titles use [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (a convention originally introduced to Zinc by Andrea Alberti):
+Commits and pull request titles use [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) (a convention originally introduced to Zinc by Andrea Alberti, @alberti42):
 
 ```text
 type(scope): concise summary

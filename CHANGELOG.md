@@ -2,31 +2,37 @@
 
 Notable user-facing changes to Zinc are tracked here under `## [Unreleased]` and promoted into a versioned heading on release.
 
-Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) (originally introduced to Zinc by Andrea Alberti). Releases `0.1.0` through `0.1.2` shipped under the name Zotero Next; notes for `0.1.0`–`0.2.5` are preserved from their GitHub Releases (minus installation instructions).
+Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) (originally introduced to Zinc by Andrea Alberti, @alberti42). Releases `0.1.0` through `0.1.2` shipped under the name Zotero Next; notes for `0.1.0`–`0.2.5` are preserved from their GitHub Releases (minus installation instructions).
 
 ## [Unreleased]
 
 ### Added
 - **Connect an AI assistant in one click:** in **Settings > Integrations > AI Tools**, add or remove Zinc in Claude Desktop, Claude Code, Cursor, Antigravity, and Pi without editing config files by hand. Zinc only changes its own entry and leaves the rest of your assistant settings untouched.
 - **Browser extension without the zip:** Zinc now comes with its extension for Chrome and Edge. **Settings > Integrations > Get Zinc Extension** puts it in a fixed folder that you load once. Zinc updates that folder, and the Zinc button in your browser shows **Reload** when a new version is ready. This makes the download about 22 MB larger.
-- **Attachment files on your own WebDAV server:** Zinc can keep the files of My Library on a WebDAV server such as Nextcloud, in the same way as Zotero, so both can use the same server. Set it up in **Settings > Sync > Where attachment files are kept**. Before, Zinc asked for a WebDAV address but never moved files there. Items still sync through zotero.org, and files of group libraries stay there.
-- **Sync progress:** while Zinc syncs with zotero.org, the status bar shows how much is done, and pointing at it shows the counts, such as "Getting your library from Zotero: 4,500 of 20,273". An empty library says so in place of "No items".
+- **Attachment files on your own WebDAV server (#55, @alberti42):** Zinc can keep the files of My Library on a WebDAV server such as Nextcloud, in the same way as Zotero, so both can use the same server. Set it up in **Settings > Sync > Where attachment files are kept**. Before, Zinc asked for a WebDAV address but never moved files there. Items still sync through zotero.org, and files of group libraries stay there.
+- **Sync progress (#54, @alberti42):** while Zinc syncs with zotero.org, the status bar shows how much is done, and pointing at it shows the counts, such as "Getting your library from Zotero: 4,500 of 20,273". An empty library says so in place of "No items".
 
 ### Changed
-- **Less battery use while Zinc is idle:** the connection for Word, LibreOffice and WordCraft no longer wakes the processor 50 times a second.
-- **Typing in the search box:** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
-- **Less battery use after saving from a website:** once Zinc had read a web page, it woke the processor 200 times a second until you quit. It now stops when the page is done.
+- **Less battery use while Zinc is idle (#57, @MDrueke):** the connection for Word, LibreOffice and WordCraft no longer wakes the processor 50 times a second.
+- **Typing in the search box (#51, @MDrueke):** letters appear faster in a large library, and the list stays where you scrolled to until the results are there.
+- **Less battery use after saving from a website (#58, @MDrueke):** once Zinc had read a web page, it woke the processor 200 times a second until you quit. It now stops when the page is done.
 - **The zinc command is now optional:** Zinc no longer adds it to your terminal by itself. Turn it on or off in **Settings > Integrations > AI Tools**, or on the first-run screen. If you already have it, it stays.
-- **Less battery use for plugins:** Zinc no longer looks for plugin work a few times a second, or 40 times while a plugin waits for a timer. Plugins now wake it when there is something to do.
+- **Less battery use for plugins (#59, @MDrueke):** Zinc no longer looks for plugin work a few times a second, or 40 times while a plugin waits for a timer. Plugins now wake it when there is something to do.
+- **Less battery use while idle on Linux (#60, @MDrueke):** idle background helper threads now exit instead of waking the processor four times a second.
 
 ### Fixed
-- **PDF text selection for plugins:** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.
-- **Sync settings are followed:** syncing with zotero.org ignored **Attachment files** and **Send changes to zotero.org** in Settings > Sync, and sent changes and files whenever the API key allowed it. It now does what the settings say. **Download only** is the default for attachment files, so choose **Download and upload** if you want Zinc to keep uploading files.
-- **Large attachment files sync:** syncing with zotero.org could not download files over 64 MB, and gave up on a file after 30 seconds. The largest size is now 1 GB, and Zinc says so when a file is larger.
-- **Downloads continue after a broken connection:** when an attachment file stopped arriving halfway while syncing, Zinc could wait 30 minutes before it went on. It now tries the file again on a new connection after 30 seconds without data.
-- **Connecting to zotero.org after importing from Zotero:** the first sync sent most imported items back to zotero.org and reported conflicts for items that were the same. Importing now queues only what Zotero had not sent yet. If you connect another account than the one Zotero uses, everything is queued.
-- **Items appear before their files:** the first sync with zotero.org showed your items only after all attachment files had been downloaded, which can take hours. They now appear as soon as they are saved.
-- **Syncing when the file server disappears:** Zinc tried every remaining attachment file in turn and waited for each one. It now stops after three failed connections in a row, and the next sync continues with the missing files.
+- **PDF text selection for plugins (#56, @letrangerj):** plugins with the reader permission can read the text selected in a PDF and its highlight position, for tools such as translation or dictionaries.
+- **Sync settings are followed (#53, @alberti42):** syncing with zotero.org ignored **Attachment files** and **Send changes to zotero.org** in Settings > Sync, and sent changes and files whenever the API key allowed it. It now does what the settings say. **Download only** is the default for attachment files, so choose **Download and upload** if you want Zinc to keep uploading files.
+- **Large attachment files sync (#53, @alberti42):** syncing with zotero.org could not download files over 64 MB, and gave up on a file after 30 seconds. The largest size is now 1 GB, and Zinc says so when a file is larger.
+- **Downloads continue after a broken connection (#53, #55, @alberti42):** when an attachment file stopped arriving halfway while syncing, Zinc could wait 30 minutes before it went on. It now tries the file again on a new connection after 30 seconds without data.
+- **Connecting to zotero.org after importing from Zotero (#53, @alberti42):** the first sync sent most imported items back to zotero.org and reported conflicts for items that were the same. Importing now queues only what Zotero had not sent yet. If you connect another account than the one Zotero uses, everything is queued.
+- **Items appear before their files (#54, @alberti42):** the first sync with zotero.org showed your items only after all attachment files had been downloaded, which can take hours. They now appear as soon as they are saved.
+- **Syncing when the file server disappears (#55, @alberti42):** Zinc tried every remaining attachment file in turn and waited for each one. It now stops after three failed connections in a row, and the next sync continues with the missing files.
+
+### Contributors
+- **Andrea Alberti (@alberti42):** WebDAV attachment storage (#55), sync progress (#54), zotero.org sync settings, large files, and import queue fixes (#53), and fixing debug PDF indexing crashes (#61).
+- **Moritz Drüke (@MDrueke):** faster search typing (#51) and idle CPU reductions for Word (#57), web translators (#58), plugins (#59), and Linux background threads (#60).
+- **Long Sebastian W (@letrangerj):** PDF text selection API for plugins (#56).
 
 ## [0.9.3] - 2026-12-26
 
@@ -35,12 +41,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Adding papers through AI assistants:** an assistant can add up to 100 papers at once, from DOIs, ISBNs, PubMed and arXiv numbers, or links to article pages. Papers you already have are not added again, and Zinc can attach the free PDFs it finds.
 
 ### Changed
-- **Searching a large library:** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.
+- **Searching a large library (#49, @MDrueke):** Zinc now finds and sorts all matches once instead of again for every 1,000 items, so a search with many matches is complete sooner and takes less work.
 - **Upgrading a library on a full disk:** before an upgrade, Zinc checks that there is room for the backup and the upgrade; if not, it changes nothing and says how much space it needs.
 
 ### Fixed
 - **Opening Zinc:** the window opens about a second sooner if you have downloaded the AI search model. Zinc waited for the graphics card first, and stopped answering for a few seconds when the download finished.
-- **Opening Zinc after a large import or sync:** the window could take seconds to appear, or freeze while it was open, because Zinc first created the citation keys of all new and changed papers. It now opens at once and creates them in the background. A thin strip under the top bar and the status bar show how far it is.
+- **Opening Zinc after a large import or sync (#50, @MDrueke):** the window could take seconds to appear, or freeze while it was open, because Zinc first created the citation keys of all new and changed papers. It now opens at once and creates them in the background. A thin strip under the top bar and the status bar show how far it is.
 - **Grouping by date added or modified:** the list no longer shows the same month many times while your library loads, in search results of several collections, or after you delete a paper.
 - **Selecting a large library:** Zinc stops answering for a shorter time when you select thousands of papers. The item pane lists the first 100 of them.
 - **Changing many papers at once:** starring, tagging, adding to a collection and editing a field are much faster for a large selection. Each change is saved for all the papers or, if something goes wrong, for none, and Zinc tells you. **Unstar All** can now be undone.
@@ -50,10 +56,13 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **AI search and long PDFs:** preparing long PDFs for AI search now stays on the graphics card. Before, it failed there, and AI search used the slower processor until you restarted Zinc.
 - **Upgrade backups:** starting an unfinished library upgrade again no longer removes the backups from earlier upgrades.
 
+### Contributors
+- **Moritz Drüke (@MDrueke):** single-pass large-library search (#49) and background citation-key generation with progress (#50).
+
 ## [0.9.2] - 2026-12-25
 
 ### Added
-- **All annotation colors at once:** right-click the color button in the PDF toolbar to choose one from a list.
+- **All annotation colors at once (#41, @MDrueke):** right-click the color button in the PDF toolbar to choose one from a list.
 - **Recognise text in scanned PDFs:** a bar in the reader offers to read pages that are pictures, so that you can select, search, highlight and listen to them. On Linux it first downloads the free recognition models (about 31 MB). Downloaded recognition models now use the graphics card when available and fall back to the processor automatically.
 - **Graphics & Acceleration settings:** choose whether PDF rendering, local AI search, and scanned PDF text recognition use the graphics card or **CPU only** in **Settings > General > Graphics & Acceleration**.
 
@@ -61,12 +70,12 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Adding a citation in Word is much faster:** in a 200-citation document, adding a citation that does not renumber the others (such as APA, or Vancouver near the end) now finishes in about a second after you pick it instead of 4 to 10 seconds, or about 2 to 3 seconds instead of 12 to 25 with Track Changes on and 50 tracked edits. Adding one at the very start of a 200-citation numbered document, where all 200 numbers change, now takes about 5 to 6 seconds instead of 9 to 11.
 - **Local AI search on Windows, macOS, and Linux:** Zinc now runs the local AI search model directly on your graphics card (and falls back to your processor automatically) without bundling separate AI runtime libraries, reducing the app size. If you already downloaded the AI search model in an earlier version, your existing AI search index is kept; Zinc lets you know on your first AI search and asks for one updated model download (about 202 MB), then deletes the old model files automatically.
 - **Pointer glow:** the soft glow that follows the pointer over items and sidebar rows is now off, because it redrew the window for every movement of the mouse. Turn it on in **Settings > Appearance > Pointer glow**.
-- **Less work while you move the mouse, scroll and click:** the sidebar, the item list and the item pane are now drawn again only when they change, not whenever anything in the window does.
+- **Less work while you move the mouse, scroll and click (#44, @MDrueke):** the sidebar, the item list and the item pane are now drawn again only when they change, not whenever anything in the window does.
 - **Drawing on a PDF:** the pointer is now an arrow for ink and the eraser, and a cross for areas. You can now start a stroke on a link or a citation.
-- **Touchpad scrolling on Linux with Wayland:** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
-- **Faster selecting:** items, and most entries in the sidebars and in Settings react when you press the mouse button, not when you release it. Buttons, menus, tabs and collections still wait for the release.
-- **Selecting items with a PDF:** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
-- **Holding an arrow key in the item list:** the selection moves more smoothly. The item pane shows the new item as soon as you stop.
+- **Touchpad scrolling on Linux with Wayland (#42, @MDrueke):** pages and lists move three times as far, as in Firefox, and glide further after a flick. You can change the speed in **Settings > Appearance > Touchpad scrolling speed**.
+- **Faster selecting (#43, @MDrueke):** items, and most entries in the sidebars and in Settings react when you press the mouse button, not when you release it. Buttons, menus, tabs and collections still wait for the release.
+- **Selecting items with a PDF (#46, @MDrueke):** Zinc draws the pages in the **Attachments** section only when you scroll to them, so going through a list of papers takes less work.
+- **Holding an arrow key in the item list (#48, @MDrueke):** the selection moves more smoothly. The item pane shows the new item as soon as you stop.
 
 ### Fixed
 - **Citations in All Caps text in Word:** adding, editing or refreshing citations inside All Caps text or an All Caps heading style no longer breaks their hidden citation data, while keeping their All Caps look.
@@ -80,21 +89,24 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Saving from the browser:** Zinc no longer also says "Library updated externally" when the browser adds the PDF or a snapshot to a paper it has just saved.
 - **Starting on older processors:** Zinc now starts on 64-bit Intel and AMD processors without AVX2, on Windows and Linux. AI search works there too, more slowly.
 - **Installing on slow Windows computers:** the Word add-in and browser connector are now set up in the background when Zinc first opens. Before, this could take longer than the installer waits, and it then said "Install Partially Succeeded".
-- **PDF pages on some laptops with Intel graphics:** with **Hardware-accelerated PDF rendering** on, a page could take half a second or more to appear. It now takes about a tenth of that.
-- **Citing in Google Docs:** new citations now show their text. Before, they stayed `{Updating}`.
-- **Keyboards without a layout on Linux with Wayland:** Zinc no longer crashes when such a keyboard connects.
-- **Choosing a reference for Google Docs:** you can now take up to 15 minutes to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
-- **Page appearance:** a change in **Settings** now also applies to PDFs that are open or that you opened before. A PDF keeps its own look only if you choose one with its toolbar button. If you did that in an earlier version, choose it again.
+- **PDF pages on some laptops with Intel graphics (#45, @MDrueke):** with **Hardware-accelerated PDF rendering** on, a page could take half a second or more to appear. It now takes about a tenth of that.
+- **Citing in Google Docs (#36, @MDrueke):** new citations now show their text. Before, they stayed `{Updating}`.
+- **Keyboards without a layout on Linux with Wayland (#38, @MDrueke):** Zinc no longer crashes when such a keyboard connects.
+- **Choosing a reference for Google Docs (#37, @MDrueke):** you can now take up to 15 minutes to choose a reference. Before, the citation failed when Zinc's window stayed open for more than 25 seconds, and `{Updating}` stayed in the document.
+- **Page appearance (#40, @MDrueke):** a change in **Settings** now also applies to PDFs that are open or that you opened before. A PDF keeps its own look only if you choose one with its toolbar button. If you did that in an earlier version, choose it again.
 - **Saving to a large library:** each paper you added froze the window, for about a second in a library of 12,000 papers, and saving many at once could fail with "The Zinc library is busy". Both are fixed, and imports finish much sooner.
 - **Your place in a PDF:** closing a PDF before it had loaded, or while it asked for its password, no longer sends you back to the first page.
-- **Areas in a PDF:** click an area to select it and write a comment, also while the area tool is on.
+- **Areas in a PDF (#41, @MDrueke):** click an area to select it and write a comment, also while the area tool is on.
 - **Comments in a PDF:** a comment you are typing on an annotation is saved when you click elsewhere or close the PDF. Press `Esc` to discard it.
 - **Reading view:** the first line of a paragraph was sometimes shown as a heading. This happened on a page where the references are in smaller type than the text above them. It is now one paragraph.
 - **Reading view:** references could be split in two or run together, and could get the wrong number, for example when a line began with a year. Each reference now keeps its own number and all of its lines, also across columns and pages. German and French reference list headings are now recognised too.
 - **Citation card:** the **Add to library** button showed two plus signs (`+ + Add to library`). It now shows one.
 - **Citations in notes:** when Zinc was stopped in the middle of updating a note, it could say at the next start that another program had changed the note. No text was lost. This no longer happens.
 - **Browser extension:** saving to the browser library, or opening it, no longer fails with "Could not establish connection" when two requests arrive at the same moment, for example the options page and a save. Before, the second one could reach the library before it was ready.
-- **Selecting text in a PDF:** all words between the start and the end are selected, also over two lines or into the next column.
+- **Selecting text in a PDF (#39, @MDrueke):** all words between the start and the end are selected, also over two lines or into the next column.
+
+### Contributors
+- **Moritz Drüke (@MDrueke):** Google Docs citation fixes (#36, #37), Wayland keyboard and touchpad scrolling (#38, #42), PDF text selection, page appearance, annotation areas/colors, and Intel GPU rendering (#39, #40, #41, #45), and library responsiveness improvements (#43, #44, #46, #48).
 
 ## [0.9.1] - 2026-12-24
 
@@ -275,7 +287,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Added
 - **Inline Advanced Search & Active Filter Bar:** moved Advanced Search directly into the search dropdown so multi-condition queries can be run without saving them first, and added live active filter pills under the search bar alongside tags.
-- **Contextual Find Results Dropdown in the Reader (#31, #32):** searching in the PDF reader now opens a floating list of every match shown in its sentence with bold highlights, indexes pages past 120 in the background, and floats cleanly on narrow windows without shifting the page.
+- **Contextual Find Results Dropdown in the Reader (#31, #32, @ashutoshjangle):** searching in the PDF reader now opens a floating list of every match shown in its sentence with bold highlights, indexes pages past 120 in the background, and floats cleanly on narrow windows without shifting the page.
 - **In-App PDF Metadata Retrieval (Desktop & Web):** added **Retrieve Metadata from PDF** for sparse or untitled items with attached PDFs in the item list context menu, Item Pane `…` menu, and Attachments toolbar, backed by CORS-safe OpenAlex, Open Library, and local PDF/XMP extraction in Zinc Web.
 
 ### Changed
@@ -283,8 +295,11 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Smooth Kinetic List Scrolling:** added momentum scrolling to virtualized item lists and sidebar panes in Zinc Web and phaseless touchpad streams, and fixed a Linux Wayland single-axis `AxisStop` edge case.
 
 ### Fixed
-- **Reader Find `Esc` & Highlight Clearing (#31, #32):** pressing `Esc` now reliably closes Find from both the search box and the page, clears highlights in PDF View and Reading View, returns focus to the document, and keeps scroll events from leaking through the floating match list.
+- **Reader Find `Esc` & Highlight Clearing (#31, #32, @ashutoshjangle):** pressing `Esc` now reliably closes Find from both the search box and the page, clears highlights in PDF View and Reading View, returns focus to the document, and keeps scroll events from leaking through the floating match list.
 - **Direct Browser PDF Capture & Open in Web:** saving a PDF opened directly in the browser now attaches the PDF automatically, retrieves bibliographic metadata instead of creating an untitled webpage, supports extension `PATCH` requests cleanly (with Native Host fallback), and opens the exact PDF when clicking **Open in Web**.
+
+### Contributors
+- **Ashutosh Jangle (@ashutoshjangle):** contextual Find results dropdown, `Esc` closing, and highlight clearing in the reader (#32).
 
 ## [0.5.2] - 2026-12-15
 
@@ -304,7 +319,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ## [0.5.1] - 2026-12-14
 
 ### Added
-- **Document-Format Plugin API in the Reader (#29):** installed `document-format` WebAssembly plugins (such as the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin by `@ashutoshjangle`) can open additional file types directly in a reader tab like PDFs across Windows, macOS, and Linux — complete with zoom, rotation, page colours, thumbnails, find, outline, links, text selection, highlights, underlines, notes, Reading View, and Read Aloud. Hardened with a 1 GiB per-document Wasmtime memory cap, 512 MiB file size cap, immediate tab-close memory reclamation, and a 1024-byte `%PDF-` guard.
+- **Document-Format Plugin API in the Reader (#29, @ashutoshjangle):** installed `document-format` WebAssembly plugins (such as the community [DjVu Reader](https://github.com/ashutoshjangle/zinc-djvu-reader) plugin by @ashutoshjangle) can open additional file types directly in a reader tab like PDFs across Windows, macOS, and Linux — complete with zoom, rotation, page colours, thumbnails, find, outline, links, text selection, highlights, underlines, notes, Reading View, and Read Aloud. Hardened with a 1 GiB per-document Wasmtime memory cap, 512 MiB file size cap, immediate tab-close memory reclamation, and a 1024-byte `%PDF-` guard.
 - **JS Plugin SDK Web Shims & Updated Agent Skills:** added zero-dependency `URL`, `URLSearchParams`, and `structuredClone` shims to `@zinc/plugin-sdk`, synced `zinc-plugin-create` and `zinc-plugin-port` skills with `plugin-extractor` and `plugin-format`, and fixed downloadable skill zip packaging on the website.
 
 ### Changed
@@ -314,6 +329,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 ### Fixed
 - **Reader Toolbar Responsive Overflow:** replaced fixed 640 px / 980 px toolbar breakpoints with a budget-aware multi-tier layout (compact icon labels, second-row Find strip when space tightens, and a wrapping `...` overflow tray) so `Print` and annotation tools no longer overlap or clip at medium widths or with Find open.
 
+### Contributors
+- **Ashutosh Jangle (@ashutoshjangle):** document-format WebAssembly plugin API in the reader (#29).
+
 ## [0.5.0] - 2026-12-14
 
 ### Added
@@ -321,7 +339,7 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Plugin-Free Live Citations & Surgical `.docx`/`.odt` Scanner:** `#zn-cite:v1:` rich-HTML clipboard refresh across Google Docs, Word for the Web, Word, LibreOffice, and email; surgical `.docx`/`.odt` scanning preserving Track Changes, comments, and layout; automatic Watch-on-Save; and MCP citation tools (`cite_cluster`, `refresh_rich_citations`, `scan_document_citations`, `download_csl_style`).
 - **Reference-Type Style Preview:** preview Journal Article, Book, Book Chapter, Webpage, Conference Paper, Thesis, Selected item, or All types side-by-side in `Settings > Citations` and the Zotero Style Repository preview.
 - **Direct `.bib` Editing & Two-Way Sync:** open `.bib` files directly (`File > Open .bib File…` or CLI) and enable two-way sync on Better BibTeX auto-exports with loss-minimizing round-trip preservation.
-- **Cross-Platform Read Aloud (PDF & Reading View):** listen in both PDF View and Reading View with live sentence shading, word/line marking, auto-scroll, seamless view switching, math/chemistry pronunciation, and free built-in OS System voices on macOS, Windows, Linux, and Zinc Web alongside local Kokoro / OpenAI-compatible servers and cloud providers (OpenAI, Azure Speech, Speechify).
+- **Cross-Platform Read Aloud (PDF & Reading View) (#24, @ashutoshjangle):** listen in both PDF View and Reading View with live sentence shading, word/line marking, auto-scroll, seamless view switching, math/chemistry pronunciation, and free built-in OS System voices on macOS, Windows, Linux, and Zinc Web alongside local Kokoro / OpenAI-compatible servers and cloud providers (OpenAI, Azure Speech, Speechify).
 - **Customizable Themes & Rosé Pine:** Warm Paper, Cool Slate, Sepia, Rosé Pine, and True Black / OLED palettes, contrast and corner radius controls, title font and card/header styles, and custom theme JSON import/export.
 - **What's New After Updates:** automatic release highlights modal after updating Zinc, plus anytime access via `Help > What's New…` and `Settings > About`.
 - **Trackpad Pinch-to-Zoom & Reading View Figure/Table Zoom:** native trackpad pinch-to-zoom across the PDF reader, image viewer, and Reading View; figures and structured tables in Reading View now enlarge into a zoomable lightbox supporting zoom buttons, `Ctrl+`/`Ctrl-`/`Ctrl+0`, `Ctrl+wheel`, trackpad pinch, and 2D scrolling.
@@ -331,11 +349,14 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 - **Security Dependency Upgrades:** resolved all 9 reported Rust security advisories (`zip` 9.9, `velopack` 1.3, `wry` 0.58 / `glib` 0.22, and `citeproc-rs` `salsa` 0.16 / `html5ever` 0.27 / `xml5ever` 0.18).
 
 ### Fixed
-- **Zooming in the PDF reader keeps your place (#27, #28):** zoom buttons, `Ctrl+` / `Ctrl=` / `Ctrl+Numpad+` / `Ctrl-`, Fit Width, and Fit Page keep the reading spot anchored instead of jumping, work immediately on opening or switching to a PDF tab, and `Ctrl`/`Cmd` + mouse wheel zooms around the pointer in the standard direction without scrolling the page.
-- **Page thumbnails follow the pages (#27, #28):** as you scroll through a PDF, the thumbnail list keeps the current page's thumbnail in view and the toolbar page indicator no longer lags a page behind, while preserving manual thumbnail browsing.
-- **Window buttons and resizing on GNOME Wayland (#25, #26):** when the desktop draws no title bar, Zinc draws minimize, maximize/restore, and close buttons in the top bar, supports drag/double-click/window-menu on empty top-bar space, and provides 5 px edge / 10 px corner resize strips (also on the floating citation window).
-- **Restart to Update & Dock Reopen on macOS:** `.pkg` updates prompt cleanly once for administrator permission, and closing the window on macOS restores from the Dock or hands off cleanly to the background daemon.
+- **Zooming in the PDF reader keeps your place (#27, #28, @ashutoshjangle):** zoom buttons, `Ctrl+` / `Ctrl=` / `Ctrl+Numpad+` / `Ctrl-`, Fit Width, and Fit Page keep the reading spot anchored instead of jumping, work immediately on opening or switching to a PDF tab, and `Ctrl`/`Cmd` + mouse wheel zooms around the pointer in the standard direction without scrolling the page.
+- **Page thumbnails follow the pages (#27, #28, @ashutoshjangle):** as you scroll through a PDF, the thumbnail list keeps the current page's thumbnail in view and the toolbar page indicator no longer lags a page behind, while preserving manual thumbnail browsing.
+- **Window buttons and resizing on GNOME Wayland (#25, #26, @ashutoshjangle):** when the desktop draws no title bar, Zinc draws minimize, maximize/restore, and close buttons in the top bar, supports drag/double-click/window-menu on empty top-bar space, and provides 5 px edge / 10 px corner resize strips (also on the floating citation window).
+- **Restart to Update & Dock Reopen on macOS (#22, @ashutoshjangle):** `.pkg` updates prompt cleanly once for administrator permission, and closing the window on macOS restores from the Dock or hands off cleanly to the background daemon.
 - **Better BibTeX Citation-Key Idempotence:** fixed `strip_citation_key_line` on repeated carriage returns (`\r\r\n`) caught by nightly fuzzing.
+
+### Contributors
+- **Ashutosh Jangle (@ashutoshjangle):** Read Aloud (#24), macOS Restart to Update and Dock reopen (#22), GNOME Wayland window controls and resizing (#26), and PDF zoom anchoring and thumbnail tracking (#28).
 
 ## [0.4.11] - 2026-12-11
 
@@ -374,6 +395,9 @@ Structured around [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/)
 
 ### Changed
 - **Browser Extension as Default Web Option & Agent Install Guide:** promoted `Zinc-Extension-<version>.zip` as the default browser/web download on the website and updated the AI agent install guide with both Desktop and Browser Extension installation steps and current Velopack release filenames.
+
+### Contributors
+- **Ashutosh Jangle (@ashutoshjangle):** link cards in PDF View and Reading View (#17).
 
 ## [0.4.8] - 2026-12-09
 
@@ -589,6 +613,9 @@ Opening a library in 0.4.0 upgrades it to a new version, after saving a backup n
 - **WebAssembly narrow layout and HiDPI hit-testing:** auto-collapses the dual-pane layout below 760 px, widens the Settings navigation column so `"Diagnostics & Maintenance"` fits cleanly, and fixes a `1.25×` HiDPI canvas pointer-offset bug after viewport resizes.
 - **Word sidebar and website asset bundling:** stubbed `core/src/native.ts` for browser bundles so `word/sidebar/build.ts` and `website/scripts/sync-assets.ts` bundle cleanly without pulling `node:url` into browser code.
 
+### Contributors
+- **Andrea Alberti (@alberti42):** updating GitHub Actions workflows to Node.js 24 (#14).
+
 ## [0.2.8.1] - 2026-11-26
 
 Smoother, more reliable dragging of the item list's scrollbar.
@@ -715,11 +742,14 @@ Fixes the packaged plugin startup crash, Word citation search on older Windows S
 
 ### Fixed
 
-- **macOS system appearance tracking:** when Settings > Appearance is set to System on macOS, the app now tracks the OS light/dark preference and live theme switches (originally contributed by Andrea Alberti).
-- **Linux system appearance tracking:** when Settings > Appearance is set to System on Linux, the app now tracks the desktop portal `color-scheme` preference in GNOME/KDE (originally contributed by Andrea Alberti).
+- **macOS system appearance tracking (#5, @alberti42):** when Settings > Appearance is set to System on macOS, the app now tracks the OS light/dark preference and live theme switches (contributed by Andrea Alberti, @alberti42).
+- **Linux system appearance tracking (#6, @alberti42):** when Settings > Appearance is set to System on Linux, the app now tracks the desktop portal `color-scheme` preference in GNOME/KDE (contributed by Andrea Alberti, @alberti42).
 - **Packaged app crashed on startup with plugins enabled:** enabling WASM plugins in Settings caused packaged builds on macOS and Windows to exit immediately with an `ENOENT` error scanning `/$bunfs/root/plugin-host/src/imports` (#2, #4). Plugin handlers are now bundled statically, packaged `zhw` signing/lookup is hardened, and plugin startup failures disable plugins cleanly instead of crashing the app.
 - **Word citation search by author or title failed on older Windows SQLite builds:** on Windows builds where `winsqlite3.dll` lacks FTS5, searching by author or title in the Word add-in failed with `no such module: fts5` (#3). The add-in now detects missing FTS5 and falls back to a ranked search across titles, all authors (including co-authors), publication, abstract, DOI, and tags.
 - **PDF reader crashed when jumping from bibliography to in-text citation:** rapid page jumps could upload a tile to an image element that had already unmounted (`Unknown element id`, #1). Image pixel uploads now guard against mount/unmount races cleanly.
+
+### Contributors
+- **Andrea Alberti (@alberti42):** macOS and Linux system appearance tracking (#5, #6), `CHANGELOG.md` (#7), and Conventional Commits CI checks (#8).
 
 ## [0.2.5] - 2026-11-21
 
