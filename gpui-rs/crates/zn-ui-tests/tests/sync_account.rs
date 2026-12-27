@@ -4,7 +4,7 @@
 //! Every key check talks to a loopback `tiny_http` server, so no test touches zotero.org, and the
 //! key is kept in memory, so no test touches the real system keychain.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -437,6 +437,25 @@ impl HttpBackend for GatedZotero {
     }
 }
 
+/// [`GatedZotero`], which also holds back the list of items until `open`.
+struct HeldList {
+    zotero: GatedZotero,
+    open: AtomicBool,
+}
+
+impl HttpBackend for HeldList {
+    fn send(&self, req: HttpRequest) -> CoreResult<HttpResponse> {
+        // Bounded, as in `GatedZotero::wait_for`.
+        for _ in 0..3_000 {
+            if self.open.load(Ordering::SeqCst) || !req.url.contains("format=versions") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.zotero.send(req)
+    }
+}
+
 /// Let the sync thread and the app work until `ready`.
 fn wait_for_sync(
     cx: &mut TestAppContext,
@@ -562,7 +581,10 @@ fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppCon
     let _env = EnvIsolationGuard::enter(Some(&fixture));
     let mut app = AppState::open(Some(fixture.db_path_str().unwrap().to_owned()), false)
         .expect("open the throwaway library");
-    let zotero = Arc::new(GatedZotero { stage: AtomicUsize::new(0) });
+    let zotero = Arc::new(HeldList {
+        zotero: GatedZotero { stage: AtomicUsize::new(0) },
+        open: AtomicBool::new(false),
+    });
     app.web_sync.http_hook = Some(zotero.clone());
     app.suppress_startup_connector_prompt();
     cx.update(|cx| cx.set_global(app.build_theme_tokens()));
@@ -578,6 +600,7 @@ fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppCon
     // Before the number of items is known there is no percentage.
     cx.run_until_parked();
     assert!(cx.debug_bounds("status-sync: Syncing…").is_some());
+    zotero.open.store(true, Ordering::SeqCst);
     wait_for_sync(cx, &state, "the item count", |st| {
         st.web_sync.progress().is_some_and(|p| p.percent == Some(0))
     });
@@ -597,6 +620,6 @@ fn the_status_bar_shows_the_percentage_and_opens_the_details(cx: &mut TestAppCon
     assert!(cx.debug_bounds("status-sync-pill").is_some());
     assert!(cx.debug_bounds("status-sync: Syncing… 0%").is_none());
 
-    zotero.stage.store(2, Ordering::SeqCst);
+    zotero.zotero.stage.store(2, Ordering::SeqCst);
     wait_for_sync(cx, &state, "the end of the sync", |st| !st.web_sync.is_running());
 }
